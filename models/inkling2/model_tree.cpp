@@ -172,7 +172,11 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& layer, const ModuleNod
   s.inter = moe.dims.expert_inter;
   s.has_q8_dense = attn.dims.hc;  // carried flag: whether dense weights use Q8 block inputs
   s.lora_rank = attn.dims.lora_rank;
+  s.lora_in_floats = attn.dims.lora_in_floats;
+  s.lora_out_rank = attn.dims.lora_out_rank;
   s.moe_lora_rank = moe.dims.lora_rank;
+  s.moe_lora_in_floats = moe.dims.lora_in_floats;
+  s.moe_lora_out_rank = moe.dims.lora_out_rank;
   s.attn_dense_bytes = common::sum_node_weight_bytes(attn);
   s.moe_dense_bytes = common::sum_node_weight_bytes(moe);
   for (const auto& child : moe.children) {
@@ -280,6 +284,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     attn.dims.gdn_conv = ls.conv;
     attn.dims.residual_bank_depth = ls.res_push ? 1 : 0;
     attn.dims.lora_rank = ls.lora_rank;
+    attn.dims.lora_in_floats = ls.lora_in_floats;
+    attn.dims.lora_out_rank = ls.lora_out_rank;
     attn.dims.hc = ls.has_q8_dense;
     attn.dims.attn_qkv_bytes = double(ls.attn_dense_bytes);
 
@@ -315,6 +321,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     moe.dims.expert_inter = ls.inter;
     moe.dims.loop_rank = in_loop ? spec.gate_rank : 0;
     moe.dims.lora_rank = ls.moe_lora_rank;
+    moe.dims.lora_in_floats = ls.moe_lora_in_floats;
+    moe.dims.lora_out_rank = ls.moe_lora_out_rank;
     moe.dims.moe_router_bytes = double(ls.moe_dense_bytes);
     if (ls.n_experts > 0) moe.dims.moe_expert_one_bytes = double(ls.expert_bytes) / double(ls.n_experts);
 
@@ -403,17 +411,21 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     const int q_dim = spec_l.n_heads * spec_l.head_dim;
     model_k_max = std::max({model_k_max, q_dim, spec_l.inter, 2 * H, spec_l.lora_rank, spec_l.moe_lora_rank});
     if (spec_l.lora_rank > 0) {
-      model_lora_floats = std::max(model_lora_floats, 3 * spec_l.lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats,
-                                         op_sizing::lora_down_part_floats(3 * spec_l.lora_rank, H, 1),
-                                         op_sizing::lora_down_part_floats(spec_l.lora_rank, q_dim, 1)});
+      const int r_in = spec_l.lora_in_floats;
+      const int r_out = spec_l.lora_out_rank;
+      model_lora_floats = std::max({model_lora_floats, r_in, r_out});
+      if (r_in > 0)
+        model_lora_part_floats = std::max(model_lora_part_floats, op_sizing::lora_down_part_floats(r_in, H, 1));
+      if (r_out > 0)
+        model_lora_part_floats = std::max(model_lora_part_floats, op_sizing::lora_down_part_floats(r_out, q_dim, 1));
     }
     if (spec_l.moe_lora_rank > 0) {
       model_has_moe_lora = true;
-      model_lora_floats = std::max(model_lora_floats, 2 * spec_l.moe_lora_rank);
-      model_lora_part_floats = std::max({model_lora_part_floats,
-                                         op_sizing::lora_down_part_floats(2 * spec_l.moe_lora_rank, H, 1),
-                                         op_sizing::lora_down_part_floats(spec_l.moe_lora_rank, H, 1)});
+      const int r_in = spec_l.moe_lora_in_floats;
+      const int r_out = spec_l.moe_lora_out_rank;
+      model_lora_floats = std::max({model_lora_floats, r_in, r_out});
+      if (r_in > 0)
+        model_lora_part_floats = std::max(model_lora_part_floats, op_sizing::lora_down_part_floats(r_in, H, 1));
     }
   }
   if (unfolded.head_node && unfolded.head_node->dims.lora_rank > 0) {

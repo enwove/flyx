@@ -470,7 +470,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   return true;
 }
 
-void apply_pinned_object_keys(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& pinned_keys,
+void apply_pinned_object_keys(const ResourceManifest& manifest, const KeySet& pinned_keys,
                               WalkPlan* wp) {
   if (!wp || wp->host_pageable.empty() || pinned_keys.empty()) return;
   for (const auto& o : manifest.objects) {
@@ -830,6 +830,22 @@ uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64
   return effective_device_reserve(total_vram, gpu_paged, override_bytes, live_reserve_floor);
 }
 
+uint64_t kept_pinned_bytes(uint64_t own_pinned_peak, uint64_t own_private_pageable, uint64_t session_pinned_peak,
+                           const PrefillBudgets& budgets) {
+  if (session_pinned_peak <= own_pinned_peak) return 0;
+  uint64_t kept = session_pinned_peak - own_pinned_peak;
+  const auto room = [](uint64_t budget, uint64_t used) { return budget > used ? budget - used : uint64_t{0}; };
+  if (const PinnedCap pin = budgets.pinned_cap(); pin.capped())
+    kept = std::min(kept, pin.less(own_pinned_peak).bytes());
+  if (budgets.ram_bytes > 0) {
+    const uint64_t own_ram = own_private_pageable > std::numeric_limits<uint64_t>::max() - own_pinned_peak
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : own_pinned_peak + own_private_pageable;
+    kept = std::min(kept, room(budgets.ram_bytes, own_ram));
+  }
+  return kept;
+}
+
 uint64_t synced_steady_decode_device_bytes(uint64_t frozen_device_bytes, uint64_t post_device_bytes) {
   return post_device_bytes > 0 ? post_device_bytes : frozen_device_bytes;
 }
@@ -866,9 +882,10 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
   if (in.ram_available_bytes > 0) {
     const uint64_t total_ram_pool = saturating_add(
         saturating_add(in.ram_available_bytes, in.legacy_freed_host_bytes), in.live_paged_host_bytes);
-    out.ram_bytes = total_ram_pool > in.pending_session_pinned_host_bytes
-                        ? std::max<uint64_t>(1, total_ram_pool - in.pending_session_pinned_host_bytes)
-                        : 1;
+    // What the host keeps free (the kernel's watermark, the executable's pages, the runtime's growth past its plan,
+    // or --ram-reserve) is no weight's, as the K/V tier and the PLE table leave it (host_room_for).
+    const uint64_t ram_need = saturating_add(in.pending_session_pinned_host_bytes, in.ram_keep_bytes);
+    out.ram_bytes = total_ram_pool > ram_need ? std::max<uint64_t>(1, total_ram_pool - ram_need) : 1;
   }
   return out;
 }
@@ -894,7 +911,7 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const 
                          fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(budgets.device_bytes) +
                          " by shortfall " + fmt_bytes(device_need - budgets.device_bytes));
   }
-  if (budgets.pinned_bytes > 0 && wr.host_peak_bytes > budgets.pinned_bytes) {
+  if (!budgets.pinned_cap().holds(wr.host_peak_bytes)) {
     if (!err) return false;
     return fail(err, "hand plan does not fit the pinned host budget at step " +
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +

@@ -223,6 +223,10 @@ class Scheduler {
   // One unit of work for every running request the device is ready for.
   void advance_all();
   bool launch_rounds();  // several running: their next rounds in rounds of several sessions
+  // Active memory reclamation and fail-closed circuit breaker for runtime OOMs (FLYX_ERR_OOM / FLYX_ERR_HOST_OOM).
+  // Discards `failed_session` (if non-null) and idle sessions without parking, releases SnapshotStore host RAM,
+  // cancels pre-warming, and latches `device_failure_` once consecutive OOMs persist after reclaim.
+  std::string handle_oom(Session* failed_session, uint64_t started_oom_epoch, const std::string& err);
   // The last events, the log line and the record of a request that ended.
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);
@@ -292,6 +296,8 @@ class Scheduler {
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on
+  int consecutive_oom_ = 0;     // scheduler thread only: reset on clean completion; >= 2 latches device_failure_
+  uint64_t oom_reclaim_epoch_ = 0;  // scheduler thread only: bumped on each new reclaim cycle
   double admitted_at_ = 0;
   bool stop_ = false;
   double last_active_ = 0;

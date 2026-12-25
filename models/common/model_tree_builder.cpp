@@ -61,6 +61,7 @@ ModuleNode ModelTreeBuilder::make_node(std::string name, ModuleKind kind, int ph
   n.kind = kind;
   n.physical_layer = physical_layer;
   n.expert_index = expert_index;
+  layers_ = std::max(layers_, physical_layer + 1);
   return n;
 }
 
@@ -513,19 +514,14 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     if (const auto* moe = find_child(*layer, ModuleKind::moe))
       estimate += (moe->children.size() + expert_group - 1) / expert_group;
   }
+  if (!drafter_w.empty()) {
+    for (const ModuleNode& c : unfolded.drafter_node->children)
+      if (c.kind == ModuleKind::moe) estimate += (c.children.size() + expert_group - 1) / expert_group;
+  }
   m.objects.reserve(estimate);
 
-  for (const auto& [p, layer_node] : unfolded.phys_layer_nodes) {
-    const ModuleNode* attn_node = layer_mixer(*layer_node);
-    const ModuleNode* ffn_node = layer_ffn(*layer_node);
-
-    const uint64_t attn_dense_bytes = attn_node ? sum_node_weight_bytes(*attn_node) : 0;
-    const uint64_t ffn_dense_bytes = ffn_node ? sum_node_weight_bytes(*ffn_node) : 0;
-
-    dense_combined_obj[p] = add_obj("L" + std::to_string(p) + " dense", ObjectKind::dense_weights,
-                                    {OwnerKind::layer, p}, attn_dense_bytes + ffn_dense_bytes, 1, false, 0);
-
-    // Group any child ModuleKind::expert leaves by `expert_group`.
+  // Group a layer's ModuleKind::expert leaves (the children of its ModuleKind::moe node) by `expert_group`.
+  const auto add_layer_experts = [&](int p, const ModuleNode* ffn_node) {
     std::vector<const ModuleNode*> exp_leaves;
     if (ffn_node && ffn_node->kind == ModuleKind::moe) {
       exp_leaves.reserve(ffn_node->children.size());
@@ -555,6 +551,28 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           add_obj(ename, ObjectKind::expert_group, {OwnerKind::layer, p}, gbytes, 1, false, part, first_expert, n);
       m.objects[size_t(eid)].prior_heat = gprior;
       layer_experts.push_back({eid, &exp_leaves[size_t(first)]->weights[0]});
+    }
+  };
+  for (const auto& [p, layer_node] : unfolded.phys_layer_nodes) {
+    const ModuleNode* attn_node = layer_mixer(*layer_node);
+    const ModuleNode* ffn_node = layer_ffn(*layer_node);
+
+    const uint64_t attn_dense_bytes = attn_node ? sum_node_weight_bytes(*attn_node) : 0;
+    const uint64_t ffn_dense_bytes = ffn_node ? sum_node_weight_bytes(*ffn_node) : 0;
+
+    dense_combined_obj[p] = add_obj("L" + std::to_string(p) + " dense", ObjectKind::dense_weights,
+                                    {OwnerKind::layer, p}, attn_dense_bytes + ffn_dense_bytes, 1, false, 0);
+    add_layer_experts(p, ffn_node);
+  }
+  // A drafter's routed experts (an MTP's MoE: drafters::mtp_routed_experts) are an expert layer of their own past the
+  // target's, grouped as a target layer's and held wherever the drafter's weights are (a prompt's manifest too, unread,
+  // so that the load reserves and places them); the drafter's round alone reads them.
+  std::vector<int> drafter_expert_layers;
+  if (!drafter_w.empty()) {
+    for (const ModuleNode& c : unfolded.drafter_node->children) {
+      if (c.kind != ModuleKind::moe || c.physical_layer < 0 || experts.count(c.physical_layer)) continue;
+      add_layer_experts(c.physical_layer, &c);
+      drafter_expert_layers.push_back(c.physical_layer);
     }
   }
 
@@ -886,6 +904,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         const uint64_t in_place = unfolded.drafter_node->weights[k].read_in_place_bytes(draft_ctx);
         st.uses.push_back({drafter_w[k], 0, obj_b, Access::read, 0, in_place, 0, 0});
       }
+      // Its routed experts, read in place as a layer step of the round's rows reads its own: an MTP's one-row draft
+      // steps touch, between them, about what that many rows routed at once do.
+      for (int p : drafter_expert_layers) add_experts(st, p, draft_ctx);
       for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
         const uint64_t d_row = drafter_row_bytes[ki];
         const uint64_t d_bytes = m.objects[size_t(drafter_kv[ki])].bytes;

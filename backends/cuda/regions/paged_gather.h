@@ -38,7 +38,7 @@ struct PagedGatherLayer {
   const uint8_t* resident = nullptr;            // device [E]: 1 where the expert's group is in VRAM
   int group_experts = 0;
   bool has_rs = false;
-  int hidden = 0, inter = 0, n_experts = 0, top_k = 0;
+  int hidden = 0, inter = 0, n_experts = 0, top_k = 0;  // hidden: the experts' (MoeBlock::expert_in)
   MoeAct act{};
   bool down_bias = false, lora = false;
   bool separate() const { return up.n_experts > 0; }

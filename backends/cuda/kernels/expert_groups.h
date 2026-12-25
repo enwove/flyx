@@ -20,12 +20,19 @@ struct GroupedGatherPlane {
 };
 
 struct GroupedGatherPlanes {
-  GroupedGatherPlane plane[6]{};
+  static constexpr int kMaxPlanes = 6;  // a gate|up pair's data, scales and gains
+  GroupedGatherPlane plane[kMaxPlanes]{};
   int count = 0, blocks = 0, group_experts = 0;
 };
 
 // Copies cold experts (copy_slot[p] >= 0) from their per-group pinned host buffers into contiguous gather scratch.
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
+
+// A prompt pass's copies of the experts pass_gather_plan ranked (regions/paged_pass_gather.h): ranks first ..
+// first + slots - 1 (those under *count) into planes' targets, rank first + j at slot j.  A plane's group_base names
+// each group's pinned host pages.
+void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
+                      cudaStream_t st);
 
 // Whether moe_bank_gate_up_grouped / moe_bank_down_grouped handle this layer & row count in a single dp4a launch.
 bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
@@ -92,15 +99,16 @@ bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows
                             const MoeScratch* sc, const Launch& L);
 
 // The grouped kernel (one launch over every expert group, through the groups' table) that multiplies a projection of the
-// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.
+// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.  mxfp4: MXFP4
+// blocks on the block kernels too (moe_grouped_blocks_takes: gateless experts').
 enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks };
 inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
-                                     const Launch& L, bool biased) {
+                                     const Launch& L, bool biased, bool mxfp4 = false) {
   if (moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::dp4a;
   if (moe_grouped_mxfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::mxfp4;
   if (biased) return GroupedMoe::none;
   if (moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
-  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::blocks;
+  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L, mxfp4)) return GroupedMoe::blocks;
   return GroupedMoe::none;
 }
 
@@ -165,12 +173,13 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
 
 // Fused gateless RELU2 prompt MMQ -> Q8 activation output (k_moe_q8_0_mmq_fast contiguous 128-col epilogue writing
 // int8 codes, per-32 scales, and optional half-group sums into MoeQ8Out inside rv.b.moe_act, 0-ULP bit-identical to
-// unfused moe_gate_up + swiglu_moe_q8).
+// unfused moe_gate_up + swiglu_moe_q8).  relu2_limit: the experts' act_limit (launchers/moe.cuh moe_relu2_limit; 0:
+// the plain square).
 bool moe_mmq_fast_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
                               const Launch& L, int act);
 int moe_bank_gate_up_mmq_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                                int I, int K, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
-                               const ExpertGroupTable* gt = nullptr, int grouped_in = 0);
+                               const ExpertGroupTable* gt = nullptr, int grouped_in = 0, float relu2_limit = 0.f);
 
 // Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping or logit bias:
 // bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts), each weight times its expert's

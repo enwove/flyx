@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -34,6 +35,9 @@ enum class HostTier : uint8_t {
   pinned = 1,
   pageable = 2,
 };
+
+// An object's host copy as flyx_res_pass_plan::out_object_host_tier codes it (PagedRuntime::fill_live_host_tier).
+inline constexpr uint8_t kLiveHostPinned = 0, kLiveHostPageable = 1, kLiveHostNone = 2;
 
 enum class ObjectClass : uint8_t {
   dense_weights = 0,
@@ -52,6 +56,11 @@ enum class ObjectClass : uint8_t {
 };
 
 constexpr int kMaxObjectClass = int(ObjectClass::workspace);
+
+inline bool is_weight_object_class(ObjectClass k) {
+  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
+         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
+}
 
 const char* object_class_scope(ObjectClass kind);
 
@@ -202,6 +211,12 @@ class ObjectTable {
   void set_compute_target(int id, int8_t compute_target);
   void set_key(int id, uint64_t key);
 
+  // Two objects of one class and size that swap what they are: names, owners, keys and host copies go from one id to the
+  // other, while each id keeps its device addresses, pool binding and plan flags.  For experts whose bytes on the
+  // device were exchanged (expert_cache.h): what is held or marked by id stays true.  Refused (std::logic_error,
+  // nothing changed) where one has bytes only the device holds, no whole host copy, or an arena binding.
+  void exchange_contents(int a, int b);
+
   // O(1) lookup by stable key or (kind, owner_kind, owner_index, part) tuple (returns lowest matching tid, or -1).
   int find_by_key(uint64_t key) const noexcept;
   int find_by_owner(ObjectClass kind, int owner_kind, int owner_index, int part) const noexcept;
@@ -261,7 +276,7 @@ class ObjectTable {
 
   // Explicit budget/reclaim controls on the two unified HostSpanPools (pinned & pageable):
   // - trim_host_span_pool: unmaps empty top chunks via HostSpanPool::trim_to(), then reclaims whole interior free
-  //   granules only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
+  //   granules, the highest first, only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
   // - reclaim_host_span_pool: reclaims up to `need_bytes` of idle backed granules (used by the pinned PagePool's
   //   reclaim callback too).
   size_t trim_host_span_pool(HostTier tier, size_t target_backed_bytes, VmmStats* stats = nullptr) noexcept;
@@ -332,13 +347,19 @@ class ObjectTable {
   // perform zero VMM map/unmap/set-access calls. Reserved at load, mapped/grown only at plan publish, never unmapped
   // during a pass.
   void reserve_stream_arena_va(size_t va_bytes);
+  // Mapped bytes (stream_arena_mapped_bytes) up to `target_bytes`: the held granules first, none of them a mapping
+  // call, then new ones.
   void ensure_stream_arena(size_t target_bytes, VmmStats* stats = nullptr);
-  // Rollback helper used only if a later pin fails inside the same load_plan call (M-7 atomicity) or at decode publish.
-  void unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats = nullptr) noexcept;
+  // The plans use no more than `keep_mapped_bytes` of the arena: the granules past them leave the mapped bytes and are
+  // held for the device pool (PagePool::hold), still mapped, until the pool asks for them back or a publish's
+  // ensure_stream_arena takes them again (a prompt's arena between two decode layouts: no mapping calls either way).
+  void shrink_stream_arena(size_t keep_mapped_bytes) noexcept;
 
   uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
   size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return stream_arena_mapped_bytes_; }
+  // The granules held past the mapped bytes, [mapped, mapped + held).
+  size_t stream_arena_held_bytes() const;
   size_t stream_arena_live_bytes() const { return stream_arena_live_bytes_; }
 
   // Bind/unbind a streamed object's logical range [piece_offset, piece_offset + bytes) at arena_offset inside the
@@ -367,9 +388,14 @@ class ObjectTable {
   void release_all_device(VmmStats* stats = nullptr);
 
   const ObjectRecord& get(int id) const;
-  ObjectRecord& get(int id);
   size_t size() const { return objects_.size(); }
-  size_t total_mapped_device_bytes() const;
+  // The streaming arena's mapped bytes and every object's own mapped pages.
+  size_t total_mapped_device_bytes() const { return stream_arena_mapped_bytes_ + object_mapped_bytes_; }
+  // Counts every change to a weight object's record: what was read of the weights at one value holds while it stays.
+  uint64_t weight_changes() const noexcept { return weight_changes_; }
+  // The other objects (K/V, state, workspace, row results, taps) in id order: a few hundred where a model with many
+  // experts holds tens of thousands of weight objects.
+  const std::vector<int>& non_weight_objects() const noexcept { return non_weight_ids_; }
   size_t granule() const { return device_pool_.granule(); }
 
   PagePool& device_pool() { return device_pool_; }
@@ -432,8 +458,26 @@ class ObjectTable {
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
   void release_pageable_backing(ObjectRecord& rec) noexcept;
 
+  // The record of `id` for a change: one to a weight object counts in weight_changes(), as the walks that clear every
+  // object's bindings do.
+  ObjectRecord& change(int id);
+  // Keeps object_mapped_bytes_ equal to the records' mapped_bytes over a call that maps or unmaps `rec`'s pages,
+  // whichever way it leaves.
+  struct MappedBytesScope {
+    ObjectTable& table;
+    const ObjectRecord& rec;
+    const size_t before;
+    MappedBytesScope(ObjectTable& t, const ObjectRecord& r) : table(t), rec(r), before(r.mapped_bytes) {}
+    MappedBytesScope(const MappedBytesScope&) = delete;
+    MappedBytesScope& operator=(const MappedBytesScope&) = delete;
+    ~MappedBytesScope() { table.object_mapped_bytes_ = table.object_mapped_bytes_ - before + rec.mapped_bytes; }
+  };
+
   void register_audit_for(int id);
   void ensure_stream_arena_audit();
+  // The device pool's ask (PagePool::GiveBackHeld): unmaps the last held granules, at least `need_bytes` of them (all
+  // there are, if fewer), and gives them back.
+  void give_back_stream_arena_held(size_t need_bytes, VmmStats* stats) noexcept;
   // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
   // (so a throwing unmap cannot strand handles), and zeroing their slots/refcounts. Updates mapped_bytes per run.
   void force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats);
@@ -444,6 +488,9 @@ class ObjectTable {
   PageablePool* pageable_pool_ = nullptr;
   bool register_audit_ = true;
   std::vector<ObjectRecord> objects_;
+  std::vector<int> non_weight_ids_;  // sorted
+  uint64_t weight_changes_ = 0;
+  size_t object_mapped_bytes_ = 0;
   // Stable audit identity tokens (pointer addresses remain valid across vector growth).
   std::vector<std::unique_ptr<int>> audit_tokens_;
 
@@ -452,6 +499,9 @@ class ObjectTable {
   size_t stream_arena_mapped_bytes_ = 0;
   size_t stream_arena_live_bytes_ = 0;
   std::vector<uint64_t> stream_arena_granules_;
+  // The held granules: a publish's (residency_mu exclusive) against an acquire's on a round's thread (shared).
+  mutable std::mutex stream_arena_held_mu_;
+  size_t stream_arena_held_bytes_ = 0;
   std::unique_ptr<int> stream_arena_audit_token_;
   struct PoolSpanEntry {
     size_t end = 0;

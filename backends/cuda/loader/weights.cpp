@@ -1656,8 +1656,12 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
 Lin WeightLoader::lin_f32(int w) {
   Lin l = lin(w);
   const auto* v = t(w);
-  if (v->ndim == 2 && (v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64))
+  // FLYX_ACT_F32 (open refuses it on other dtypes): the file's values on float32 inputs in passes of every length
+  const bool act_f32 = weights_[w].activations == FLYX_ACT_F32;
+  if (v->ndim == 2 && (act_f32 || v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64)) {
     l.round = round_weight(w, l.w);
+    l.f32_inputs = act_f32;
+  }
   return l;
 }
 
@@ -1706,11 +1710,11 @@ VisionVec WeightLoader::vision_put(const std::vector<float>& values) {
   return VisionVec{p, values.size(), false, false, 0};
 }
 
-VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_out) {
+VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_out, bool exact) {
   if (ws.empty()) return {};
   const bool disk = m_->opt.vision == FLYX_VISION_DEV_DISK;
   const bool host = m_->opt.vision == FLYX_VISION_DEV_HOST;
-  const int vq = m_->opt.vision_quant;
+  const int vq = exact ? FLYX_VISION_QUANT_EXACT : m_->opt.vision_quant;
   const size_t K = size_t(t(ws[0])->shape[1]);
   size_t total_rows = 0;
   for (int w : ws) {

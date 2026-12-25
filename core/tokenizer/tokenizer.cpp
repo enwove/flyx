@@ -212,20 +212,31 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
   }
 }
 
-// Hand-written equivalent of the GPT-4o / o200k split regex used by Inkling-2, and of Mistral's Tekken (`tekken`:
-// Nemotron-H's), the same without the contractions and with \p{N} for \p{N}{1,3}:
+// Hand-written equivalent of the GPT-4o / o200k split regex used by Inkling-2:
 //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 // | \p{N}{1,3} | ' '?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// and of Mistral's Tekken, the same letter runs without the contractions: `tekken` (Nemotron-H's) with \p{N} for
+// \p{N}{1,3}; `tekken-num3` (NemoChonk's) with a run of numbers cut into threes from its right end (its first piece the
+// run's length mod 3, or 3 when that is 0), the regex's \p{N}{1,3} that leaves the rest of the run a multiple of three.
+struct Gpt4oRules {
+  bool contractions;          // a letter run takes a following 's, 't, 're, 've, 'm, 'll or 'd (any case)
+  size_t numbers;             // the most numbers a piece takes
+  bool numbers_from_right;    // a run of numbers is cut into threes from its end, else from its start
+};
+constexpr Gpt4oRules kO200kRules{true, 3, false};
+constexpr Gpt4oRules kTekkenRules{false, 1, false};
+constexpr Gpt4oRules kTekkenNum3Rules{false, 3, true};
+
 template <class CpAt, class ClsAt, class OffAt, class Emit>
-void pretokenize_gpt4o(std::string_view s, size_t n, bool tekken, CpAt&& cp, ClsAt&& k, OffAt&& off, Emit&& emit) {
+void pretokenize_gpt4o(std::string_view s, size_t n, Gpt4oRules rules, CpAt&& cp, ClsAt&& k, OffAt&& off,
+                       Emit&& emit) {
   constexpr uint8_t kUpper = kLu | kLo | kM;
   constexpr uint8_t kLower = kLl | kLo | kM;
   auto is_U = [&](size_t i) { return i < n && (k(i) & kUpper); };
   auto is_L = [&](size_t i) { return i < n && (k(i) & kLower); };
   auto P = [&](size_t i) { return i < n && !(k(i) & (kWS | kL | kN)); };
-  auto contraction = [&](size_t p) -> size_t { return tekken ? p : match_contraction(p, n, cp); };
-  const size_t digits = tekken ? 1 : 3;
+  auto contraction = [&](size_t p) -> size_t { return rules.contractions ? match_contraction(p, n, cp) : p; };
   // Single forward pass from `st` returning {alt1_end, alt2_end} (0 where an alternative fails).
   auto match_both = [&](size_t st) -> std::pair<size_t, size_t> {
     size_t u = st;
@@ -244,6 +255,7 @@ void pretokenize_gpt4o(std::string_view s, size_t n, bool tekken, CpAt&& cp, Cls
     return {0, u > st ? contraction(u) : 0};
   };
 
+  size_t numbers_end = 0;  // end of the run of numbers being cut from its right end, measured at the run's start
   size_t i = 0;
   while (i < n) {
     size_t e = 0;
@@ -264,10 +276,19 @@ void pretokenize_gpt4o(std::string_view s, size_t n, bool tekken, CpAt&& cp, Cls
       const auto [a1, a2] = match_both(i);
       e = a1 ? a1 : a2;
     }
-    // 3. \p{N}{1,3}, or one number
+    // 3. \p{N}{1,3}, or one number: only this alternative takes one, so a run of them is cut here from its first one
     if (!e && (k(i) & kN)) {
-      e = i + 1;
-      while (e < n && e - i < digits && (k(e) & kN)) ++e;
+      if (rules.numbers_from_right) {
+        if (i >= numbers_end) {
+          numbers_end = i + 1;
+          while (numbers_end < n && (k(numbers_end) & kN)) ++numbers_end;
+        }
+        const size_t rest = numbers_end - i;
+        e = i + (rest % 3 == 0 ? 3 : rest % 3);
+      } else {
+        e = i + 1;
+        while (e < n && e - i < rules.numbers && (k(e) & kN)) ++e;
+      }
     }
     // 4. ' '?[^\s\p{L}\p{N}]+[\r\n/]*
     if (!e) {
@@ -291,8 +312,11 @@ void pretokenize_gpt4o(std::string_view s, size_t n, bool tekken, CpAt&& cp, Cls
 template <class CpAt, class ClsAt, class OffAt, class Emit>
 void pretokenize_kind(std::string_view s, size_t n, Pretokenizer kind, CpAt&& cp, ClsAt&& k, OffAt&& off,
                       Emit&& emit) {
-  if (kind == Pretokenizer::kInkling2 || kind == Pretokenizer::kTekken) {
-    pretokenize_gpt4o(s, n, kind == Pretokenizer::kTekken, cp, k, off, emit);
+  if (kind == Pretokenizer::kInkling2 || kind == Pretokenizer::kTekken || kind == Pretokenizer::kTekkenNum3) {
+    const Gpt4oRules rules = kind == Pretokenizer::kInkling2 ? kO200kRules
+                             : kind == Pretokenizer::kTekken ? kTekkenRules
+                                                             : kTekkenNum3Rules;
+    pretokenize_gpt4o(s, n, rules, cp, k, off, emit);
     return;
   }
   if (kind != Pretokenizer::kMiniCPM5) {
@@ -495,14 +519,14 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   // writes each space U+2581 (SentencePiece's normalizer) in NFC's place.
   const bool byte_tokens = t.contains("byte_ids");
   if ((pre != "qwen35" && pre != "qwen4" && pre != "qwen2" && pre != "minicpm5" && pre != "inkling2" &&
-       pre != "gpt-4o" && pre != "tekken" && pre != "gemma4") ||
+       pre != "gpt-4o" && pre != "tekken" && pre != "tekken-num3" && pre != "gemma4") ||
       (normalizer != "nfc" && normalizer != "none") || (pre == "gemma4" && normalizer != "none") ||
       (pre == "gemma4") != byte_tokens) {
     // A pre-tokenizer splits text by its own expression: one read as another's would give other ids without a word.
     *err = "unsupported tokenizer pipeline (pre-tokenizer '" + pre + "', normalizer '" + normalizer + "', " +
            (byte_tokens ? "" : "no ") +
-           "byte tokens named; this build splits text as qwen35, qwen4, qwen2, minicpm5, inkling2, gpt-4o or tekken, "
-           "with nfc or none, or as gemma4 with none and its byte tokens named)";
+           "byte tokens named; this build splits text as qwen35, qwen4, qwen2, minicpm5, inkling2, gpt-4o, tekken or "
+           "tekken-num3, with nfc or none, or as gemma4 with none and its byte tokens named)";
     return false;
   }
   ignore_merges_ = t.contains("ignore_merges") && t["ignore_merges"].is_boolean() && t["ignore_merges"].get<bool>();
@@ -510,6 +534,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                   : pre == "minicpm5"                      ? Pretokenizer::kMiniCPM5
                   : (pre == "inkling2" || pre == "gpt-4o") ? Pretokenizer::kInkling2
                   : pre == "tekken"                        ? Pretokenizer::kTekken
+                  : pre == "tekken-num3"                   ? Pretokenizer::kTekkenNum3
                   : pre == "gemma4"                        ? Pretokenizer::kGemma4
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";

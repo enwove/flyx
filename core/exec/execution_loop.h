@@ -28,6 +28,7 @@
 #include "core/interfaces/model.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/prompt_touch.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
 
@@ -43,6 +44,14 @@ struct DecodeRoutes {
   plan::RouterHits since(const DecodeRoutes& prefix) const;
 };
 
+// What a decode layout's publish costs past the transfers it was priced for (plan, bind, the backend's mappings): the
+// first swap's solve until a swap has run, then the mean residual of the swaps run.  Each request's loop binds anew,
+// so the engine keeps it for every request after the swaps that measured it.
+struct PublishOverhead {
+  double ms = 0.0;
+  int observed_swaps = 0;
+};
+
 struct LoopContext {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
@@ -52,6 +61,11 @@ struct LoopContext {
   plan::HardwareSpeeds* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
+  // Required: what a publish costs past its copies (the engine's, kept across requests), and the measured share of
+  // experts a prompt pass touches, which build_manifest prices prompt manifests with (its version:
+  // PlanRequest::manifest_revision).
+  PublishOverhead* publish_overhead = nullptr;
+  const plan::PromptTouchTable* prompt_touch = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
@@ -136,15 +150,38 @@ class UnifiedExecutionLoop {
   // matches). Returns ok && already_active when the bound session's active decode home is still valid and active;
   // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
   std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
+  // Whether a prompt of `work`'s rows (its whole remainder, one pass) runs on the bound decode layout as it is, with
+  // nothing solved (UnifiedPlanner::bound_decode_pass): its pass then runs under the published plan.  With `first_round`
+  // (the decode round after the prompt), a session the layout was not walked for joins it first
+  // (UnifiedPlanner::join_bound_decode): the layout walked for its objects, every weight where it is, published as
+  // that round's decode home where its walk is not bound already (prompt_join_ms, bound_layout_joins).
+  bool prompt_on_bound_decode(const plan::WorkBatch& work, const plan::WorkBatch* first_round = nullptr);
+  // What prompt_on_bound_decode asks before the planner, from the allocator alone (no state snapshot): a prompt's
+  // work, its session's decode layout bound and active.
+  bool decode_layout_bound(const plan::WorkBatch& work) const;
+  // The same for a session that would join it: a prompt's work and a decode layout bound, whichever sessions it serves.
+  bool decode_layout_published(const plan::WorkBatch& work) const;
+  // The last prompt_on_bound_decode: the publish that joined its session to the layout, in ms; negative where nothing
+  // was published.  bound_layout_joins counts those publishes.
+  double prompt_join_ms() const { return prompt_join_ms_; }
+  uint64_t bound_layout_joins() const { return bound_layout_joins_; }
+  // The decode home after a prompt that ran on the bound decode layout: that layout, where it still serves the decode
+  // work (UnifiedPlanner::bound_decode: heat and prices not asked), through the allocator's fast path; kept as the
+  // layout of the heat and prices the prompt left (UnifiedPlanner::keep_decode_layout), so the rounds after it take
+  // the steady fast path.  std::nullopt with nothing published where it does not (a full prepare_step then).
+  std::optional<PreparedExecution> try_bound_decode_launch(const plan::WorkBatch& work);
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass);
 
-  // Observe only actual expert swaps in this request, never a prefill return or a KV bucket change.
+  // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
 
   // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
   plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work, const DecodeRoutes& prefix,
                                                     const DecodeRoutes& current, double remaining_rounds_cap) const;
+  // Whether the bound decode plan leaves experts off the device only in layers with a live expert cache, whose rounds
+  // bring in the experts they route to: a rebalance has nothing to move, and its routes nothing to tell.
+  bool expert_cache_takes_every_miss() const;
 
   // Stage 5 of the unified loop: push observed ExecutionMetrics asynchronously (rate-limited on decode rounds).
   // A decode round counts as one round here and is pushed only if sample_decode_round grants it.  A caller that asks
@@ -163,6 +200,12 @@ class UnifiedExecutionLoop {
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
 
+  // Bring the allocator's facts up to what decode rounds left on the device (PlanAllocator::exchange_residents); waits
+  // for the rounds.  Returns whether any changed; a failed expert_cache_moves forgets the bound state
+  // (PlanAllocator::invalidate), a change too.  It reads kExpertMovesRead moves a call of expert_cache_moves and calls
+  // again while more are left.
+  static constexpr size_t kExpertMovesRead = 256;
+  bool learn_expert_moves();
   // Stage 0 of every prepare: queued feedback into HardwareSpeeds.  Before a wide pass: everything, committing any
   // version bump.  On a decode round: only after this loop pushed a sampled round (<= 1% of rounds; the others pay one
   // flag test), at most kMaxDecodeDrain samples, with the version bump held: the rates refine in place, but neither
@@ -209,14 +252,18 @@ class UnifiedExecutionLoop {
   };
   bool matches_steady_decode(const plan::WorkBatch& work) const;
   void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
+  // What bound_decode reads of `work`: the live state, the bound layout's identity for the work's session.
+  plan::PlanRequest bound_request(const plan::WorkBatch& work);
   PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
                        PrefillPreview* preview, bool launch_only);
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
   SteadyDecodeCache steady_decode_;
   DecodeCadenceController decode_cadence_;
-  double publish_overhead_ms_ = 0.0;
-  int observed_swaps_ = 0;
+  double prompt_join_ms_ = -1.0;
+  uint64_t bound_layout_joins_ = 0;
+  PublishOverhead& publish_overhead() { return *ctx_.publish_overhead; }
+  const PublishOverhead& publish_overhead() const { return *ctx_.publish_overhead; }
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   bool decode_drain_due_ = false;    // a sampled round was pushed, or the reply is over: the next drain takes it

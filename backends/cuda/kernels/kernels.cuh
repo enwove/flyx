@@ -15,6 +15,7 @@
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/attn_res.cuh"
 #include "backends/cuda/kernels/launchers/draft.cuh"
+#include "backends/cuda/kernels/launchers/expert_cache.cuh"
 #include "backends/cuda/kernels/launchers/gdn.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"

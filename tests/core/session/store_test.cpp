@@ -547,6 +547,103 @@ int main() {
       }
     }
     check(bounce_frees.load() == bounce_allocs.load(), "destructor releases every pooled pinned bounce buffer");
+
+    // release_ram() evicts RAM snapshots and frees spare + bounce buffers immediately while preserving budget_ and
+    // disk-backed snapshots so caching can resume once host memory recovers.
+    {
+      bounce_allocs = 0;
+      bounce_frees = 0;
+      flyx::SnapshotStore store(3 * 4096, 4096);
+      if (!store.set_disk(flyx::os::from_path(dir), 512 * 1024, &why)) return 1;
+      flyx_seq ram_seq{}, disk_seq{}, dst{};
+      ram_seq.rows.assign(500, 11);
+      ram_seq.pos = 500;
+      disk_seq.rows.assign(5000, 22);
+      disk_seq.pos = 5000;
+      bool ram_on_disk = true, big_on_disk = false;
+      check(store.put(&pinned, &ram_seq, 0, ram_seq.rows, &why, {.on_disk = &ram_on_disk}) && !ram_on_disk,
+            "release_ram: RAM snapshot stored");
+      check(store.make_ready(&pinned, 2), "release_ram: spare piece pre-allocated");
+      check(store.put(&pinned, &disk_seq, 0, disk_seq.rows, &why, {.on_disk = &big_on_disk}) && big_on_disk,
+            "release_ram: disk snapshot stored alongside RAM snapshot");
+      store.settle();
+      const uint64_t reserved_before = store.reserved();
+      const uint64_t pinned_before = store.pinned_reserved();
+      const auto* ram_entry = store.find(ram_seq.rows, ram_seq.rows.size(), 0);
+      const int live_before = bounce_allocs.load() - bounce_frees.load();
+      check(ram_entry != nullptr && pinned_before == 2 * 4096,
+            "pinned_reserved() tracks backend-owned RAM snapshot and spare pieces");
+      const uint64_t freed = store.release_ram();
+      check(reserved_before == 2 * 4096 && live_before > 2 && freed > reserved_before && store.reserved() == 0 &&
+                store.pinned_reserved() == 0 && store.bytes() == 0 && store.budget() == 3 * 4096 &&
+                bounce_frees.load() == bounce_allocs.load(),
+            "release_ram() frees RAM snapshots, spare pieces, and bounce buffers while preserving configured budget");
+      check(!store.set_budget(0, ram_entry) && store.budget() == 3 * 4096,
+            "set_budget() safely rejects an evicted restore pointer without dereferencing it");
+      check(!store.find(ram_seq.rows, ram_seq.rows.size(), 0) && store.on_disk() == 1,
+            "release_ram() evicts RAM snapshots and preserves disk-backed snapshots");
+      const auto* on_disk = store.find(disk_seq.rows, disk_seq.rows.size(), 0);
+      check(on_disk && store.load(&pinned, &dst, *on_disk, 0, &why) == 5000 && dst.rows == disk_seq.rows,
+            "release_ram() leaves disk-backed snapshot restorable");
+      ram_on_disk = true;
+      check(store.put(&pinned, &ram_seq, 0, ram_seq.rows, &why, {.on_disk = &ram_on_disk}) && !ram_on_disk &&
+                store.reserved() == 4096 && store.pinned_reserved() == 4096,
+            "RAM caching resumes cleanly after release_ram()");
+      store.own_memory();
+      check(store.reserved() == 4096 && store.pinned_reserved() == 0,
+            "own_memory() converts backend-owned pieces to pageable and zeroes pinned_reserved()");
+    }
+    check(bounce_frees.load() == bounce_allocs.load(), "release_ram test releases all pinned buffers cleanly");
+  }
+  {
+    // HostBuffer refuses pageable new[] fallback when api->host_alloc fails and live OS headroom is exhausted,
+    // and load_in_parts() propagates FLYX_ERR_HOST_OOM when bounce staging allocation fails.
+    flyx_backend_api fail_pin = api;
+    fail_pin.host_alloc = [](uint64_t) -> void* { return nullptr; };
+    fail_pin.host_free = [](void*) {};
+    {
+      const flyx::os::ScopedHostMemoryForTest low_mem([] {
+        flyx::os::HostMemory m;
+        m.total = m.host_total = 16ull << 30;
+        m.available = m.host_available = 1024;
+        m.process_file = 4096;
+        return m;
+      });
+      flyx::HostBuffer refused(&fail_pin, 4096);
+      check(refused.get() == nullptr && refused.capacity() == 0,
+            "HostBuffer skips pageable fallback when pinning fails under exhausted live host headroom");
+    }
+    {
+      const flyx::os::ScopedHostMemoryForTest roomy_mem([] {
+        flyx::os::HostMemory m;
+        m.total = m.host_total = 16ull << 30;
+        m.available = m.host_available = 1ull << 30;
+        return m;
+      });
+      flyx::HostBuffer fallback(&fail_pin, 4096);
+      check(fallback.get() != nullptr && !fallback.backend_owned() && fallback.capacity() == 4096,
+            "HostBuffer falls back to pageable RAM when live host headroom is plentiful");
+    }
+    {
+      flyx::SnapshotStore store(0, 4096);
+      std::string why;
+      if (!store.set_disk(flyx::os::from_path(dir), 512 * 1024, &why)) return 1;
+      flyx_seq src{}, dst{};
+      src.rows.assign(5000, 77);
+      src.pos = 5000;
+      check(store.put(&api, &src, 0, src.rows, &why), "load_in_parts host-oom setup: stored on disk");
+      store.release_ram();  // empty bounce pool so load_in_parts must allocate fresh bounce buffers
+      const auto* on_disk = store.find(src.rows, src.rows.size(), 0);
+      const flyx::os::ScopedHostMemoryForTest low_mem([] {
+        flyx::os::HostMemory m;
+        m.total = m.host_total = 16ull << 30;
+        m.available = m.host_available = 0;
+        m.watermark_headroom = 4096;
+        return m;
+      });
+      check(on_disk && store.load(&fail_pin, &dst, *on_disk, 0, &why) == FLYX_ERR_HOST_OOM,
+            "load_in_parts() returns FLYX_ERR_HOST_OOM when bounce allocation fails under host memory exhaustion");
+    }
   }
   {
     // Parent-chain deletion, truncation, and same-size corruption in find(), continued_by(), and load(),

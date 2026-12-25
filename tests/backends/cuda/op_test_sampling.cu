@@ -14,7 +14,7 @@ DevGen* gen_params(float T, float top_p, int top_k, uint64_t seed, bool mask = f
   g.seed = seed;
   g.mask = mask;
   DevGen* d = dev<DevGen>(1);
-  CK(cudaMemcpy(d, &g, sizeof(g), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, &g, sizeof(g), cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -45,11 +45,11 @@ void test_penalize() {
                                    40004, 7,     40005, 40006, reply[9], 40007, 40008};
   Reply rep{dev<int>(size_t(V)), dev<int>(seen.size()), dev<int>(1)};
   const int n_seen = static_cast<int>(seen.size());
-  CK(cudaMemcpy(rep.count, count.data(), sizeof(int) * size_t(V), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(rep.seen, seen.data(), sizeof(int) * seen.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(rep.n_seen, &n_seen, sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.count, count.data(), sizeof(int) * size_t(V), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.seen, seen.data(), sizeof(int) * seen.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.n_seen, &n_seen, sizeof(int), cudaMemcpyHostToDevice));
   int* ddrafts = dev<int>(drafts.size());
-  CK(cudaMemcpy(ddrafts, drafts.data(), sizeof(int) * drafts.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(ddrafts, drafts.data(), sizeof(int) * drafts.size(), cudaMemcpyHostToDevice));
   DevParams* P = params(100);
   float* cz = dev<float>(size_t(rows) * V);
   int* ci = dev<int>(size_t(rows) * V);
@@ -72,7 +72,7 @@ void test_penalize() {
     dg.presence = c.presence;
     dg.frequency = c.frequency;
     DevGen* G = dev<DevGen>(1);
-    CK(cudaMemcpy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
+    CK(cuda_copy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
     float* dl = up(lg);
     penalize_rows(dl, V, V, rows, G, rep, c.round ? ddrafts : nullptr, 0);
     choose_rows(dl, V, V, rows, P, 1, G, nullptr, cz, ci, sv, si, out, 0);
@@ -121,7 +121,7 @@ void test_penalize() {
   {  // no penalty: nothing is written
     DevGen dg{};
     DevGen* G = dev<DevGen>(1);
-    CK(cudaMemcpy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
+    CK(cuda_copy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
     float* dl = up(lg);
     penalize_rows(dl, V, V, rows, G, rep, ddrafts, 0);
     const Vec got = down(dl, size_t(rows) * V);
@@ -133,12 +133,12 @@ void test_penalize() {
   {  // The same 65,536th occurrence, as a draft before row 1 and then as a committed token before row 0.
     constexpr int token = 7;
     count[token] = 65535;
-    CK(cudaMemcpy(rep.count + token, &count[token], sizeof(count[token]), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(out, &token, sizeof(token), cudaMemcpyHostToDevice));
+    CK(cuda_copy(rep.count + token, &count[token], sizeof(count[token]), cudaMemcpyHostToDevice));
+    CK(cuda_copy(out, &token, sizeof(token), cudaMemcpyHostToDevice));
     DevGen dg{};
     dg.frequency = 0.25f;
     DevGen* G = dev<DevGen>(1);
-    CK(cudaMemcpy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
+    CK(cuda_copy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
     float* logits = dev<float>(3 * V);
     penalize_rows(logits, V, V, 2, G, rep, out, 0);
     prefill_done(P, 1, out, 1, dev<flyx_round_result>(kRing), G, rep, 0);
@@ -166,11 +166,11 @@ void test_wide_rows_choice() {
   }
   Reply rep{dev<int>(size_t(V)), dev<int>(seen.size()), dev<int>(1)};
   const int n_seen = static_cast<int>(seen.size());
-  CK(cudaMemcpy(rep.count, count.data(), sizeof(int) * size_t(V), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(rep.seen, seen.data(), sizeof(int) * seen.size(), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(rep.n_seen, &n_seen, sizeof(int), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.count, count.data(), sizeof(int) * size_t(V), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.seen, seen.data(), sizeof(int) * seen.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rep.n_seen, &n_seen, sizeof(int), cudaMemcpyHostToDevice));
   int* ddrafts = dev<int>(drafts.size());
-  CK(cudaMemcpy(ddrafts, drafts.data(), sizeof(int) * drafts.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(ddrafts, drafts.data(), sizeof(int) * drafts.size(), cudaMemcpyHostToDevice));
   TreeRows ht{};  // a random tree: each draft continues one of the rows before it
   ht.n = rows;
   std::vector<int> parent(size_t(rows), -1);
@@ -182,11 +182,11 @@ void test_wide_rows_choice() {
     ht.path[r][ht.depth[r]] = static_cast<unsigned char>(r);
   }
   TreeRows* dtree = dev<TreeRows>(1);
-  CK(cudaMemcpy(dtree, &ht, sizeof(ht), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dtree, &ht, sizeof(ht), cudaMemcpyHostToDevice));
   std::vector<uint32_t> mask(size_t((V + 31) / 32), 0);
   for (int v = 0; v < V; v += 3) mask[size_t(v / 32)] |= 1u << (v % 32);
   uint32_t* dmask = dev<uint32_t>(mask.size());
-  CK(cudaMemcpy(dmask, mask.data(), mask.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dmask, mask.data(), mask.size() * 4, cudaMemcpyHostToDevice));
   DevParams* P = params(100);
   float* cz = dev<float>(size_t(rows) * V);
   int* ci = dev<int>(size_t(rows) * V);
@@ -212,7 +212,7 @@ void test_wide_rows_choice() {
     dg.accept_min_p = 0.2f;
     dg.mask = c.masked;
     DevGen* G = dev<DevGen>(1);
-    CK(cudaMemcpy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
+    CK(cuda_copy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
     const TreeRows* tr = c.tree ? dtree : nullptr;
     float *all = up(lg), *part = up(lg);
     penalize_rows(all, V, V, rows, G, rep, ddrafts, 0, tr);
@@ -297,12 +297,12 @@ void test_sample() {
     dg.accept_min_p = 1.f;
     dg.max_ctx = 4096;
     DevGen* G = dev<DevGen>(1);
-    CK(cudaMemcpy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
+    CK(cuda_copy(G, &dg, sizeof(dg), cudaMemcpyHostToDevice));
     const Vec logits = {-2., 0., 4., -2. * T, -double(T), 0.};
     float* tiny = up(logits);
     const uint32_t mask = 3;  // row 0: neither allowed token is in the filtered set
     uint32_t* dmask = dev<uint32_t>(1);
-    CK(cudaMemcpy(dmask, &mask, sizeof(mask), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dmask, &mask, sizeof(mask), cudaMemcpyHostToDevice));
     for (const uint32_t* mk : {static_cast<const uint32_t*>(nullptr), &mask}) {
       choose_rows(tiny, 3, 3, 2, P, 1, G, mk ? dmask : nullptr, cz, ci, sv, si, out, 0);
       const auto got = down_i(out, 2);
@@ -325,11 +325,11 @@ void test_sample() {
            {4., 1., 0., 0., z, std::log(z) + (a + 2. * b) / z}, 1e-6);
     // A maximum-probability draft qualifies for min-p 1 even if not the target's sampled token.
     const int ids[] = {2, 1, 0};
-    CK(cudaMemcpy(out, ids, sizeof(ids), cudaMemcpyHostToDevice));
+    CK(cuda_copy(out, ids, sizeof(ids), cudaMemcpyHostToDevice));
     auto* ring = dev<flyx_round_result>(kRing);
     accept_tree(params(100), G, out, out + 1, 1, ring, {}, nullptr, tiny + 3, 3, stats + 3, 0);
     flyx_round_result result{};
-    CK(cudaMemcpy(&result, ring + 1, sizeof(result), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&result, ring + 1, sizeof(result), cudaMemcpyDeviceToHost));
     const bool accepted = result.n_accepted == 1 && result.tokens[0] == 2;
     std::printf("  %-4s T %.2e: min-p 1 accepts the highest-logit draft\n", accepted ? "ok" : "FAIL", T);
     g_fail += !accepted;
@@ -384,7 +384,7 @@ void test_sample() {
     int mm = 0, n = 0, same_when_allowed = 0, allowed_cases = 0;
     for (const auto* mask : {&quarter, &tail}) {
       uint32_t* dmask = dev<uint32_t>(size_t(words));
-      CK(cudaMemcpy(dmask, mask->data(), sizeof(uint32_t) * size_t(words), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dmask, mask->data(), sizeof(uint32_t) * size_t(words), cudaMemcpyHostToDevice));
       for (const auto& c : cfgs)
         for (uint64_t seed : {1ull, 77ull, 123456789ull}) {
           choose_rows(dl, V, V, rows, P, 1, gen_params(c.T, c.top_p, c.top_k, seed, true), dmask, cz, ci, sv, si, out, 0);
@@ -548,7 +548,7 @@ void test_sample() {
         hg.top_p = c.top_p;
         hg.top_k = c.top_k;
         hg.seed = 998877ULL;
-        CK(cudaMemcpyAsync(d_G, &hg, sizeof(hg), cudaMemcpyHostToDevice, st));
+        CK(cuda_copy_async(d_G, &hg, sizeof(hg), cudaMemcpyHostToDevice, st));
         CK(cudaGraphLaunch(exec, st));
         CK(cudaStreamSynchronize(st));
         const auto got_g = down_i(d_outL, 4);
@@ -648,7 +648,7 @@ void test_selector_tree_calibrated() {
   DevParams hp{};
   hp.position = 10;
   hp.anchor = 1234;
-  CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
   const float temp = 0.8f;
   const uint64_t sample_seed = 4242;
   DevGen* G = gen_params(temp, 1.f, 0, sample_seed);
@@ -661,7 +661,7 @@ void test_selector_tree_calibrated() {
     cal.b[d] = -1.5f + 0.5f * float(d % 7);
   }
   flyx_tree_calibration* dcal = dev<flyx_tree_calibration>(1);
-  CK(cudaMemcpy(dcal, &cal, sizeof(cal), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dcal, &cal, sizeof(cal), cudaMemcpyHostToDevice));
   for (bool confident : {false, true}) {
     std::vector<int> cand(size_t(positions) * k);
     Vec unary = randv(size_t(positions) * k, 1.0), hid = randv(size_t(positions) * rank, 1.0);
@@ -673,7 +673,7 @@ void test_selector_tree_calibrated() {
       }
     for (auto& x : hid) x = double(float(x));
     int* dcand = dev<int>(cand.size());
-    CK(cudaMemcpy(dcand, cand.data(), cand.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dcand, cand.data(), cand.size() * sizeof(int), cudaMemcpyHostToDevice));
     float *dunary = up(unary), *dhid = up(hid);
     auto score = [&](int32_t prev, int d, int c) {
       double e = 0;
@@ -694,7 +694,7 @@ void test_selector_tree_calibrated() {
             selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, std::min(tw, depths), nullptr, dw, 0, 0.f,
                           FLYX_DFLASH2_SOFTCAP_BEFORE, g);
             TreeRows t{};
-            CK(cudaMemcpy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
             const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(std::min(tw, depths)));
             const Vec prob = down(dprob, size_t(tw)), margin = down(dmargin, size_t(tw));
             std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
@@ -841,7 +841,7 @@ void test_select() {
   DevParams hp{};
   hp.position = 10;
   hp.anchor = 1234;
-  CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
   int* dr = dev<int>(16);
   float *dp_walk = dev<float>(16), *dm_walk = dev<float>(16);
   selector_walk(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), width, nullptr, dr, 0, 0.f,
@@ -923,7 +923,7 @@ void test_select() {
       const int tw = 9;
       selector_tree(P, ti, tv, k, dhid, rank, dpred, dsucc, tw, rows, nullptr, dr, dt_sc, 0, sc, mode, nullptr);
       TreeRows t{};
-      CK(cudaMemcpy(&t, dt_sc, sizeof(t), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&t, dt_sc, sizeof(t), cudaMemcpyDeviceToHost));
       const auto got_t = down_i(dr, size_t(tw));
       std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
       auto score_sc = [&](int32_t p, int d, int c) {
@@ -1046,7 +1046,7 @@ void test_select() {
     counts[size_t(want_idx[0])] = 2;  // the best candidate already twice in the reply
     counts[size_t(want_idx[1])] = 1;
     int* dcount = dev<int>(size_t(V));
-    CK(cudaMemcpy(dcount, counts.data(), counts.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dcount, counts.data(), counts.size() * sizeof(int), cudaMemcpyHostToDevice));
     struct Case {
       float temp, top_p;
       int top_k;
@@ -1060,8 +1060,8 @@ void test_select() {
       g.temperature = c.temp, g.top_p = c.top_p, g.top_k = c.top_k, g.seed = seed;
       g.presence = c.presence, g.frequency = c.frequency;
       DevGen* dg = dev<DevGen>(1);
-      CK(cudaMemcpy(dg, &g, sizeof(g), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(mtok, host_mtok.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dg, &g, sizeof(g), cudaMemcpyHostToDevice));
+      CK(cuda_copy(mtok, host_mtok.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
       mtp_choose(P, dg, dcount, ti, tv, k, V, 2, mtok, 0);
       std::vector<int32_t> cand(want_idx.begin(), want_idx.begin() + k);
       std::vector<float> val(k);
@@ -1161,15 +1161,15 @@ void test_select() {
       for (int i = 0; i < k; ++i)
         if (!c.count.empty() && c.cand[size_t(i)] >= 0 && c.cand[size_t(i)] < c.vocab)
           counts[size_t(c.cand[size_t(i)])] = c.count[size_t(i)];
-      CK(cudaMemcpy(dcount, counts.data(), counts.size() * sizeof(int), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dcand, c.cand.data(), size_t(k) * sizeof(int), cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dval, c.logit.data(), size_t(k) * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dcount, counts.data(), counts.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dcand, c.cand.data(), size_t(k) * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dval, c.logit.data(), size_t(k) * sizeof(float), cudaMemcpyHostToDevice));
       bool same = true;
       for (uint64_t seed = 1; seed <= 40; ++seed) {
         DevGen g{};
         g.temperature = c.temp, g.top_p = c.top_p, g.top_k = c.top_k, g.seed = seed;
         g.presence = c.presence, g.frequency = c.frequency;
-        CK(cudaMemcpy(dg, &g, sizeof(g), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dg, &g, sizeof(g), cudaMemcpyHostToDevice));
         mtp_choose(P, dg, dcount, dcand, dval, k, c.vocab, 0, mtok, 0);
         const int64_t pos = 10 + 1;  // P->position + 1 + step 0
         const int32_t want = oracle(c, seed, pos);
@@ -1194,7 +1194,7 @@ void test_select() {
   for (const auto& [tw, depths] : {std::pair{11, rows}, std::pair{FLYX_MAX_ROWS - 1, rows}, std::pair{5, 2}}) {
     selector_tree(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), tw, depths, nullptr, dr, dt, 0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr);
     TreeRows t{};
-    CK(cudaMemcpy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
     const auto got_drafts = down_i(dr, size_t(tw));
     std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
     ops::best_first_tree(tw, depths, k, 1234, want_idx.data(), score, wd.data(), wp.data());
@@ -1224,7 +1224,7 @@ void test_select() {
     DevParams hph{};
     hph.position = 42;
     hph.anchor = 777;
-    CK(cudaMemcpy(Ph, &hph, sizeof(hph), cudaMemcpyHostToDevice));
+    CK(cuda_copy(Ph, &hph, sizeof(hph), cudaMemcpyHostToDevice));
     DevGen* Gh = gen_params(0.75f, 1.f, 0, 987654321ull);
     int* dr_gpu = dev<int>(16);
     int* dr_host = dev<int>(16);
@@ -1242,7 +1242,7 @@ void test_select() {
         }
       }
       int* d_cand = dev<int>(cand_h.size());
-      CK(cudaMemcpy(d_cand, cand_h.data(), cand_h.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_cand, cand_h.data(), cand_h.size() * sizeof(int), cudaMemcpyHostToDevice));
       float* d_unary = up(unary_h);
       Vec hid_h = randv(size_t(hw_rows) * rh, 0.25);
       float* d_hid = up(hid_h);
@@ -1278,10 +1278,10 @@ void test_select() {
           const auto wg = down_i(dr_gpu, hw_width);
           const auto wh = down_i(dr_host, hw_width);
           std::vector<float> pgg(hw_width), pgh(hw_width), mgg(hw_width), mgh(hw_width);
-          CK(cudaMemcpy(pgg.data(), pg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(pgh.data(), pg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(mgg.data(), mg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(mgh.data(), mg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(pgg.data(), pg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(pgh.data(), pg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(mgg.data(), mg_gpu, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(mgh.data(), mg_host, hw_width * sizeof(float), cudaMemcpyDeviceToHost));
           all_exact = all_exact && wg == wh &&
                       std::memcmp(pgg.data(), pgh.data(), hw_width * sizeof(float)) == 0 &&
                       std::memcmp(mgg.data(), mgh.data(), hw_width * sizeof(float)) == 0;
@@ -1315,8 +1315,8 @@ void test_select() {
           const auto tg = down_i(dr_gpu, hw_tw);
           const auto th = down_i(dr_host, hw_tw);
           TreeRows rg{}, rh_tr{};
-          CK(cudaMemcpy(&rg, tg_gpu, sizeof(rg), cudaMemcpyDeviceToHost));
-          CK(cudaMemcpy(&rh_tr, tg_host, sizeof(rh_tr), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(&rg, tg_gpu, sizeof(rg), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(&rh_tr, tg_host, sizeof(rh_tr), cudaMemcpyDeviceToHost));
           all_exact = all_exact && tg == th && std::memcmp(&rg, &rh_tr, sizeof(TreeRows)) == 0;
         }
       }
@@ -1365,7 +1365,7 @@ void test_stop_decide() {
   for (int trial = 0; trial < 32; ++trial) {
     flyx_stop_policy cur = pol;
     if (trial == 0) cur.enabled = 0;
-    CK(cudaMemcpy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
     std::vector<float> hp(FLYX_MAX_ROWS), hm(FLYX_MAX_ROWS);
     std::vector<double> dp(FLYX_MAX_ROWS), dm(FLYX_MAX_ROWS);
     for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
@@ -1379,8 +1379,8 @@ void test_stop_decide() {
       dp[size_t(k)] = hp[size_t(k)];
       dm[size_t(k)] = hm[size_t(k)];
     }
-    CK(cudaMemcpy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
 
     StopCondHandles zero_h{};
     for (const bool earlier : {false, true}) {  // a stop verifies its own checkpoint, or the prefix that pays
@@ -1391,7 +1391,7 @@ void test_stop_decide() {
         const int want_c = ops::stop_decide_step_ref(dp.data(), dm.data(), cur, b, w1, earlier, &ref_s, &want_v);
         stop_decide_step(dprob, dmargin, dpol, dst, b, w1, 0, zero_h, earlier, 0);
         DevStopState got{};
-        CK(cudaMemcpy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
         got_s.push_back(double(got.survival));
         want_s.push_back(ref_s);
         step_ok = step_ok && (got.decision == want_c) && (got.verify_bucket == want_v) && (earlier || want_v == b);
@@ -1401,7 +1401,7 @@ void test_stop_decide() {
     const int want_b = ops::stop_decide_block_ref(dp.data(), dm.data(), cur);
     stop_decide_block(dprob, dmargin, dpol, dst, zero_h, 0);
     DevStopState got_b{};
-    CK(cudaMemcpy(&got_b, dst, sizeof(got_b), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(&got_b, dst, sizeof(got_b), cudaMemcpyDeviceToHost));
     block_ok = block_ok && (got_b.decision == want_b);
   }
   expect("survival probability against float64", got_s, want_s, 1e-5);
@@ -1414,14 +1414,14 @@ void test_stop_decide() {
   oob.enabled = 1;
   oob.n_buckets = FLYX_MAX_STOP_BUCKETS + 7;
   for (int i = 0; i < FLYX_MAX_STOP_BUCKETS; ++i) oob.widths[i] = FLYX_MAX_ROWS + 32;
-  CK(cudaMemcpy(dpol, &oob, sizeof(oob), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dpol, &oob, sizeof(oob), cudaMemcpyHostToDevice));
   StopCondHandles zero_h{};
   stop_decide_step(dprob, dmargin, dpol, dst, 0, FLYX_MAX_ROWS + 5, 0, zero_h, true, 0);
   DevStopState got_oob_s{};
-  CK(cudaMemcpy(&got_oob_s, dst, sizeof(got_oob_s), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(&got_oob_s, dst, sizeof(got_oob_s), cudaMemcpyDeviceToHost));
   stop_decide_block(dprob, dmargin, dpol, dst, zero_h, 0);
   DevStopState got_oob_b{};
-  CK(cudaMemcpy(&got_oob_b, dst, sizeof(got_oob_b), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(&got_oob_b, dst, sizeof(got_oob_b), cudaMemcpyDeviceToHost));
   const bool oob_ok = std::isfinite(got_oob_s.survival) && std::isfinite(got_oob_b.survival) &&
                       got_oob_s.verify_bucket >= 0 && got_oob_s.verify_bucket < FLYX_MAX_STOP_BUCKETS &&
                       got_oob_b.decision >= 0 && got_oob_b.decision < FLYX_MAX_STOP_BUCKETS;
@@ -1500,7 +1500,7 @@ void test_stop_decide() {
     for (int trial = 0; trial < 24; ++trial) {
       flyx_stop_policy cur = pol;
       if (trial == 0) cur.enabled = 0;  // every draft body, the last verify body
-      CK(cudaMemcpy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
       std::vector<float> hp(FLYX_MAX_ROWS), hm(FLYX_MAX_ROWS);
       for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
         hp[size_t(k)] = float(u_prob(rng));
@@ -1512,13 +1512,13 @@ void test_stop_decide() {
           hm[size_t(k)] = k == 0 ? 10.f : 0.05f;
         }
       }
-      CK(cudaMemcpy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
-      CK(cudaMemcpy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
       int stop = 0, verify = 0;  // the bucket whose step stops, the bucket it verifies
       for (;; ++stop) {
         stop_decide_step(dprob, dmargin, dpol, dst, stop, ws[stop], 0, StopCondHandles{}, earlier, 0);
         DevStopState got{};
-        CK(cudaMemcpy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
         verify = got.verify_bucket;
         if (!got.decision || stop + 1 == M) break;
       }

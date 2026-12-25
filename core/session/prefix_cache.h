@@ -99,6 +99,14 @@ class PrefixCache {
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
   void clear();
+  // Destroys the matching non-busy slot without parking its checkpoints into the store. Returns true if removed.
+  bool discard(const Session* s);
+  // Destroys the held session and every idle (non-busy) slot without parking into RAM. Returns the count removed.
+  size_t discard_idle();
+  // True if any resident slot currently has an active Generation (in_use()).
+  bool any_in_use() const;
+  // Refreshes the snapshot store budget against live OS host memory and pinned headroom (no pending session lease).
+  bool refresh_cache_budget(const SnapshotStore::Entry* restore = nullptr);
   // The snapshot in the store that a session without the prompt's tokens starts it from (null: none).
   const SnapshotStore::Entry* stored(const std::vector<int32_t>& prompt,
                                      const std::vector<interfaces::MediaSpan>& media) const;
@@ -139,7 +147,7 @@ class PrefixCache {
   uint64_t cache_budget(uint64_t pending_host, uint64_t pending_mapped) const;
   // Returns false when a non-null `restore` could not be protected and budget fell back to an unprotected shrink.
   bool cache_room(uint64_t pending_host, uint64_t pending_mapped = 0, const SnapshotStore::Entry* restore = nullptr);
-  void save_if_resident(Session& s, const SnapshotStore::Entry* restore = nullptr);
+  void save_if_resident(Session& s, const SnapshotStore::Entry** restore = nullptr);
   std::vector<Slot>::const_iterator slot_of(const Session* s) const;
   std::unique_ptr<Session> make_ahead(const plan::SessionPlan& plan, std::string* err);
   Engine* e_;

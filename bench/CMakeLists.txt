@@ -12,7 +12,7 @@ target_precompile_headers(tree_bench REUSE_FROM flyx_test_pch)
 add_executable(wide_rounds tree/wide_rounds.cpp)  # lookup rounds of more rows replayed on a reply
 target_link_libraries(wide_rounds PRIVATE flyx_core)
 target_precompile_headers(wide_rounds REUSE_FROM flyx_test_pch)
-add_executable(kld quality/kld.cpp)  # next-token distributions against a saved reference
+add_executable(kld quality/kld.cpp quality/llama_kld_base.cpp)  # next-token distributions against a reference
 target_link_libraries(kld PRIVATE flyx_core)
 target_precompile_headers(kld REUSE_FROM flyx_test_pch)
 add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
@@ -24,6 +24,7 @@ target_link_libraries(q4k_panel_bench PRIVATE flyx_cuda_cold_cpu flyx_core)
 if(TARGET flyx_cuda_kernels)
   add_executable(cuda_bench microbench/cuda_bench.cu microbench/mlp_persistent.cu microbench/tune.cu
                             microbench/tune_files.cpp microbench/cold_dot.cpp microbench/graphs.cu microbench/paging.cu
+                            microbench/expert_cache.cu
                             microbench/relflash.cu
                             microbench/relround.cu
                             microbench/loopctl.cu

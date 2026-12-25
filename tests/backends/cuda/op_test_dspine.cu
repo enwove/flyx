@@ -50,7 +50,7 @@ DevParams* anchored(int anchor, int position = 5, int oracle_len = 0) {
   p.anchor = anchor;
   p.oracle_len = oracle_len;
   DevParams* d = dev<DevParams>(1);
-  CK(cudaMemcpy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
+  CK(cuda_copy(d, &p, sizeof(p), cudaMemcpyHostToDevice));
   return d;
 }
 
@@ -130,7 +130,7 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
                      head_row, want.data());
   }
   int* dcand = dev<int>(cand.size());
-  CK(cudaMemcpy(dcand, cand.data(), cand.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(dcand, cand.data(), cand.size() * 4, cudaMemcpyHostToDevice));
   bf16* dW = up_bf16(W);
   float *dnw = up(nw), *dbefore = up(before), *dg = up(g), *drms = up(rms);
   float *dheads = dev<float>(size_t(n) * k * H), *dbase = dev<float>(size_t(n) * k);
@@ -146,7 +146,7 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
     for (int i = 0; i < n * k; ++i)
       for (int h = 0; h < H; ++h) rows[size_t(i) * H + h] = float(W[size_t(cand[size_t(i)]) * H + h]);
     float *dheads2 = dev<float>(rows.size()), *dbase2 = dev<float>(size_t(n) * k);
-    CK(cudaMemcpy(dheads2, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dheads2, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice));
     dspine_heads(dcand, nullptr, dnw, dbefore, H, k, n * k, dheads2, dbase2, 0);
     const bool same = down(dheads2, rows.size()) == down(dheads, rows.size()) &&
                       down(dbase2, size_t(n) * k) == down(dbase, size_t(n) * k);
@@ -201,7 +201,7 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
   std::vector<int> oracle(64);
   for (size_t i = 0; i < oracle.size(); ++i) oracle[i] = int(i) * 7 % V;
   int* doracle = dev<int>(oracle.size());
-  CK(cudaMemcpy(doracle, oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
+  CK(cuda_copy(doracle, oracle.data(), oracle.size() * 4, cudaMemcpyHostToDevice));
   DevParams* Po = anchored(anchor, 5, int(oracle.size()));
   dspine_walk(Po, dcand, dpick, k, n, doracle, ddrafts, 0);
   const std::vector<int> od = down_i(ddrafts, size_t(n));

@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 143u
+#define FLYX_BACKEND_ABI_VERSION 144u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -95,6 +95,12 @@ typedef enum {
   FLYX_ACT_MXFP8 = 4,     /* MXFP4 weights, mxfp8/mxfp8: e4m3 values with a power-of-two scale per 32 (ops/dtype/ref.h:
                              round_mxfp8) on block-scaled tensor cores (SGLang's, FlashInfer's CUTLASS kernels) */
   FLYX_ACT_MXFP8_Q8 = 5,  /* MXFP4 weights, mxfp8/q8: FLYX_ACT_MXFP8's in prefill, FLYX_ACT_Q8's in rounds */
+  FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are (F32 or BF16 weights alone; the backends refuse
+                             it on any other dtype): routers and the small linears llama.cpp keeps in float32 (NemoChonk's
+                             router and indexer head weights).  Only on the weights read with float32 inputs: an MoE
+                             block's router, a DSA attention's index_w, a rel_attn block's sink_proj, k_conv_proj or
+                             v_conv_proj; the backends refuse it on any other weight.  models/ sets it; --activations
+                             never names it. */
 } flyx_activations;
 
 /* Host memory in pieces of one size: bytes go piece after piece, so
@@ -163,7 +169,8 @@ typedef enum {
 
 typedef enum {
   FLYX_STATE_KV = 1,     /* `layers` K/V caches of n_kv x head_dim per position */
-  FLYX_STATE_GDN = 2,    /* gated delta net or Mamba-2: state [nv][dv][dk], conv window [conv - 1][2 nk dk + nv dv] */
+  FLYX_STATE_GDN = 2,    /* gated delta net or Mamba-2: state [nv][dv][dk], conv window [conv - 1][nk dk + u (nk dk +
+                            nv dv)] (u = max(updates, 1): flyx_gdn_state_channels) */
   FLYX_STATE_RING = 3,   /* `width` floats per position, kept for the positions a rollback can reach */
   /* Causal short-convolution recurrent history: `conv - 1` rows of `channels` float32 values per logical
    * layer; folded to accepted rows at commit, rewound inside FLYX_ROUND_SLOTS, and saved in checkpoints/snapshots. */
@@ -185,7 +192,20 @@ typedef struct {
   int32_t window;                      /* KV: sliding window size (> 0: fixed ring); 0 = full context */
   int32_t channels;                    /* SHORTCONV: channel count per logical layer */
   int32_t gdn_rule;                    /* GDN: flyx_gdn_rule, its block's: how a commit folds its rows */
+  int32_t updates;                     /* GDN: delta steps a token, its blocks' updates (0 and 1: one) */
 } flyx_state;
+
+/* A gated delta net's convolved channels: nk dk + u (nk dk + nv dv), u = max(updates, 1) (one update: 2 nk dk + nv
+ * dv), as its block (flyx_gdn_channels) and its state (flyx_gdn_state_channels) give them. */
+FLYX_ABI_INLINE int32_t flyx_gdn_conv_channels(int32_t nk, int32_t nv, int32_t dk, int32_t dv, int32_t updates) {
+  const int32_t u = updates > 1 ? updates : 1;
+  return nk * dk + u * (nk * dk + nv * dv);
+}
+
+/* A gated delta net state's conv window width (flyx_gdn_conv_channels). */
+FLYX_ABI_INLINE int32_t flyx_gdn_state_channels(const flyx_state* s) {
+  return flyx_gdn_conv_channels(s->nk, s->nv, s->dk, s->dv, s->updates);
+}
 
 /* Layouts a model file may store the same weights in.  A description names
  * the one its file has; nobody reorders a tensor on the host, a backend
@@ -262,6 +282,22 @@ typedef struct {
 typedef struct {
   int32_t phase, hidden, streams, rank, down, up, inject;
   flyx_norm norm;
+  /* Read in READ and WRITE alone (EXPAND, MIX, SCATTER and COLLAPSE never read them; a block built zeroed has 0 in
+   * each).
+   * READ: per row, m = 0, then m = fmaf(w[s], X_s, m) for s = 0 .. streams-1 (w = weights, [streams] F32), and
+   *   y = norm(m) (norm.w -1: y = m, the read before a head whose own norm follows); y goes to the pass's rows x.
+   *   has_side 1: also m' from side_weights ([streams] F32) the same way, side = side_norm(m') (side_norm.w >= 0) to
+   *   the pass's side rows, which an MoE with routed_from_side reads later in the same layer visit.  Every X_s is read
+   *   before anything is written.
+   * WRITE: per row and stream s, X_s = fmaf(w[s], x, r_s * X_s) (w = weights, [streams] F32; r_s = retain[s, s] of
+   *   retain, [streams, streams] F32 or BF16, whose other entries are not read: the retention is diagonal, and a
+   *   description whose file has others refuses itself), x the pass's rows (the body's output).
+   * READ and WRITE make the streams static: beside them (a drafter's blocks included) the backends refuse an HC MIX,
+   *   SCATTER or COLLAPSE, an MTP layer with has_hc and a PLE block, whose dynamic reads they keep no rows for.
+   * ops/hc/ref.h. */
+  int32_t weights, retain;
+  int32_t has_side, side_weights;
+  flyx_norm side_norm;
 } flyx_hc_block;
 
 /* Gemma 4's E2B / E4B: an input of its own for every layer, from the pass's tokens and its embedded rows x
@@ -307,7 +343,7 @@ typedef struct {
   int32_t q, k, v, o;
   int32_t kv;                          /* state: its K/V cache (layers 1) */
   /* the block's own adapters on q, k, v and o (flyx_linear order), in every pass that runs it (a V-LoRA,
-   * python/convert --lora, or a PEFT adapter: --lora), one rank and scale on the linears that have one (rank 0
+   * python/convert --lora, or a PEFT adapter: --lora), each adapted linear with its own rank and scale (rank 0
    * on the others, none there).  With a fused output gate (FLYX_GATE_AFTER_Q / FLYX_GATE_PER_HEAD), q's covers the
    * gate's rows too, its b's rows in lora_gate's layout, which may be another than the weight's (a PEFT adapter's
    * are Hugging Face's, FLYX_GATE_PER_HEAD): the backend reads them as it reads the weight's.  With a separate gate
@@ -345,19 +381,33 @@ typedef struct {
   int32_t kv_shared;
   flyx_norm post_norm;
   /* Muse Glimmer: gate_w, the output gate's weight [n_heads * head_dim, hidden] where gate is
-   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), and gate_lora, its low-rank adapter
+   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone). */
+  int32_t gate_w;
+  int32_t pad1;
+  /* index_mode (flyx_index_mode; QSA in a block built zeroed).  DSA (has_indexer 1; the backends refuse it
+   * beside group_size != 1, index_kv_heads != 1, rot_dim != 0, rope_kind, yarn, mrope, a q_norm or k_norm on the
+   * attention, sinks, window, kv_shared, adapters, index_q_norm or index_k_norm other than none, or index_key_bits
+   * other than 16 and 32).  x_n is the block's normed input (x in a body).  A row's index key is
+   * index_k_out(index_k(x_n)) (a LayerNorm with weight and bias, width index_dim), rounded to binary16 once where
+   * index_key_bits is 16 (kept float32 where 32), and written to index_state before the row's scores (its own key
+   * competes).  Its query heads are index_q(index_q_in(x_n)) (index_q_in a LayerNorm of width hidden; index_heads heads
+   * of index_dim, no rotary); its head weights w = index_w(x_n) / sqrt(index_dim * index_heads) ([index_heads, hidden],
+   * signed).  Position s's score is sum_h w_h max(0, q_h . key_s), h in order (ops/qsa/ref.h dsa_score).  The
+   * attention reads the token_budget best positions up to the row's own (equal scores: the earlier position, -0 equal
+   * to +0; ops::qsa_positions with ratio 1), every one where there are no more.  QSA ignores index_key_bits. */
+  int32_t index_mode, index_w, index_key_bits, pad2;
+  flyx_vnorm index_q_in, index_k_out;  /* DSA: kind FLYX_NORM_LAYER, w and b >= 0 */
+  /* Muse Glimmer (ABI 143): gate_lora, the separate output gate's low-rank adapter
    * [rank, hidden] / [n_heads * head_dim, rank] (rank 0: none; refused when rank > 0 and gate != FLYX_GATE_SEPARATE).
    * Distinct from lora_gate, which describes the row layout inside a fused [2 * n_heads * head_dim, hidden] q
    * projection's lora[FLYX_LIN_Q].  For FLYX_ROPE_INTERLEAVED blocks, lora[FLYX_LIN_Q] and lora[FLYX_LIN_K] b rows
    * are in Hugging Face split-half head order across rot_dim > 0 ? rot_dim : head_dim; backends align them with
    * their stored q and k weights. */
-  int32_t gate_w;
-  int32_t pad1;
   flyx_lora gate_lora;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
- * the causal conv (conv_w [2 nk dk + nv dv, conv]) and SiLU, q and k
+ * the causal conv (conv_w [flyx_gdn_channels, conv]: 2 nk dk + nv dv with one update) and SiLU, q and k
  * l2-normalised, beta = sigmoid(b(h)), g = -exp(A_log) * softplus(a(h) +
  * dt_bias), the delta rule per value head over its state (with the q and k
  * of the key head head_order gives it), then x += out(out_norm(o) *
@@ -370,8 +420,8 @@ typedef struct {
   int32_t state;                       /* its GDN state */
   int32_t head_order;                  /* flyx_gdn_head_order, the state's too */
   int32_t decay;                       /* flyx_gdn_decay */
-  /* the block's own adapters on qkv, z, b, a and out (flyx_gdn_linear order), as an attention block's (one
-   * rank and scale on those that have one), their per-value-head rows (qkv's value rows, z's, b's, a's) and out's a's
+  /* the block's own adapters on qkv, z, b, a and out (flyx_gdn_linear order), as an attention block's (each
+   * adapted linear with its own rank and scale), their per-value-head rows (qkv's value rows, z's, b's, a's) and out's a's
    * columns in lora_head_order, which may be another than the weights' (a PEFT adapter's are Hugging Face's,
    * FLYX_GDN_HEADS_GROUPED): the backend reads them as it reads the weights. */
   flyx_lora lora[FLYX_GDN_LINS];
@@ -384,7 +434,27 @@ typedef struct {
    * then x += out(w * rmsnorm(o * silu(z(h)))), the norm over each group's nv / nk dv channels (out_norm's w [nv dv]).
    * Grouped heads, SiLU gates, no adapters, not a body.  rule FLYX_GDN_RULE_DELTA: conv_b and D -1. */
   int32_t rule, conv_b, D;
+  /* NemoChonk's gated delta product (rule FLYX_GDN_RULE_DELTA alone), each off in a block built zeroed:
+   * updates: u, delta steps a token (0 and 1: one).  With u > 1 (the backends refuse it beside nk != nv, adapters,
+   *   out_gate_act 1 or a state of other updates): the convolved channels are [q (nk dk) | k (u nk dk) | v (u nv dv)],
+   *   k's and v's update-major (k channel nk dk + (j nk + h) dk + i: update j's k of key head h, dim i; v's (j nv + h)
+   *   dv + i after the k's), b's rows u nv update-major (row j nv + h); the state decays once by the token's g, then
+   *   takes the steps j = 0 .. u-1 in order (beta_j, k_j, v_j), each the delta rule; o reads the state after the last.
+   *   ops/gdn/ref.h gdn_product_row.
+   * q, k, v: the projections apart where qkv is -1 ([nk dk, hidden], [u nk dk, hidden], [u nv dv, hidden]); their
+   *   rows, in that order, are the convolved channels'.  Read only where qkv is -1.
+   * decay_min < 0: g = max(g, decay_min) (Flash's -20); 0: no floor.
+   * gate_first 1: y = out_norm(o * act(z)), the gate before the norm (in place of out_norm(o) * act(z)).
+   * out_norm_heads 1: out_norm's weight is [nv dv], each value head its own dv values (0: [dv], every head's). */
+  int32_t updates, q, k, v;
+  int32_t gate_first, out_norm_heads, pad1;
+  double decay_min;
 } flyx_gdn_block;
+
+/* A gated delta net's convolved channels (flyx_gdn_conv_channels). */
+FLYX_ABI_INLINE int32_t flyx_gdn_channels(const flyx_gdn_block* g) {
+  return flyx_gdn_conv_channels(g->nk, g->nv, g->dk, g->dv, g->updates);
+}
 
 /* x += down(act(gate(h)) * up(h)), h = norm(x).  With body_only the input is already mixed (a body inside
  * hyper-connections, as an attention, gated delta net or MoE block's), so h = x, norm is none (w -1) and the block
@@ -401,7 +471,8 @@ typedef struct {
                                         * of another activation or with the stages below, which add to the
                                         * residual a body does not write) */
   /* Gemma 4: act, a flyx_moe_act: FLYX_MOE_SWIGLU (silu(gate) * up) or FLYX_MOE_GELU_TANH (gelu_tanh(gate)
-   * * up, Gemma's gelu_pytorch_tanh); the backends refuse the others here, whose parameters an MoE block holds;
+   * * up, Gemma's gelu_pytorch_tanh), or FLYX_MOE_RELU2 (below); the backends refuse the others here, whose
+   * parameters an MoE block holds;
    * has_post_norm 1: x += post_norm(down(...)) instead of x += down(...); has_out_scale 1: then x *= out_scale ([1],
    * Gemma's layer_scalar: the whole residual, after the add), only with has_post_norm (the backends refuse it
    * without; every Gemma MLP has both).  Zero, as a block built zeroed has: SwiGLU, neither. */
@@ -416,6 +487,11 @@ typedef struct {
   int32_t per_layer_gate, per_layer_proj; /* [dim, hidden], [hidden, dim] */
   int32_t pad1;
   flyx_norm per_layer_norm;
+  /* With act FLYX_MOE_RELU2 the block has no gate (gate -1): x += down(relu2(up(h))), or as a body (body_only, of
+   * RELU2 too) x = down(relu2(up(x))); act_limit its limit, as an MoE block's (flyx_moe_act; 0: none); none of the
+   * Gemma 4 stages and no adapters beside it. */
+  float act_limit;
+  int32_t pad2;
 } flyx_mlp_block;
 
 /* logits = w(norm(x)), scaled by logit_scale (0 = 1), optional softcapping (cap * tanh(logit / cap) when
@@ -446,13 +522,22 @@ typedef struct {
  * fc projects each stream independently from [norm_emb(e) | norm_hidden(h_c)],
  * hc_attn (MIX) and hc_ffn (MIX) wrap attn and mlp (which may be FLYX_BLOCK_MOE)
  * with HC scatter, the uncollapsed wide output feeds the next draft step, and
- * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1). */
+ * hc_head (COLLAPSE) collapses to hidden before head (norm.w == -1).
+ * Without has_hc, mlp may be an FLYX_BLOCK_MOE too (with its own norm, the FFN norm); has_side 1: the side rows its
+ * MoE reads (routed_from_side) are side_norm(x0), x0 the block's rows after fc, before the attention (Nano's MTP
+ * routes from them; Flash's MTP has has_side 0 and its MoE reads its own normed input).
+ * expert_layer 1 (mlp an FLYX_BLOCK_MOE): the model's manifest holds that MoE's routed experts as an expert layer of
+ * their own, the one past the target's, grouped as a target layer's (models/drafters/drafter_tree.h
+ * mtp_routed_experts); a backend that places experts by the manifest's groups takes them so.  0: they are the MTP's
+ * like its other weights. */
 typedef struct {
-  int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE when has_hc != 0) */
+  int32_t embed, head, attn, mlp;      /* blocks (mlp may be FLYX_BLOCK_MOE, with or without has_hc) */
   flyx_norm norm_emb, norm_hidden, norm;
   int32_t fc;                          /* [hidden, 2 * hidden] */
   int32_t ring;                        /* state (width hidden, or streams * hidden when has_hc != 0) */
   int32_t has_hc, hc_attn, hc_ffn, hc_head; /* FLYX_BLOCK_HC blocks when has_hc != 0 */
+  int32_t has_side, expert_layer;
+  flyx_norm side_norm;
 } flyx_mtp_block;
 
 /* DFlash2 block drafter (python/reference/flyx_ref/draft.py): `block`
@@ -624,17 +709,12 @@ typedef enum {
 } flyx_vpos_kind;
 
 typedef enum {
-  FLYX_VROPE_NONE = 0,
-  FLYX_VROPE_AXIAL_2D = 1,   /* 2D axial RoPE over patch (h, w) in spatial-merge order (first half H, second half W) */
-  FLYX_VROPE_PAIRWISE_WH = 2 /* adjacent pairs, width then height, one-based patch coordinates */
-} flyx_vrope_kind;
-
-typedef enum {
   FLYX_VMERGE_NONE = 0,
   FLYX_VMERGE_SPATIAL_CONCAT = 1, /* merge_size^2 consecutive rows concatenated -> [N / m^2, hidden * m^2] */
   FLYX_VMERGE_AVG_POOL_2D = 2,    /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
   FLYX_VMERGE_SPATIAL_INTERLEAVE = 3 /* merge_size^2 consecutive rows interleaved channel by channel ->
-                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer) */
+                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer; Mistral
+                                      * 3's patch merger, each m x m window unfolded) */
 } flyx_vmerge_kind;
 
 /* Patch embedding linear (single weight or split temporal pair W0|W1 as in GGUF mmproj),
@@ -661,7 +741,8 @@ typedef struct {
 typedef struct {
   int32_t hidden, n_heads, head_dim;
   int32_t rope_mode;         /* flyx_vrope_kind */
-  int32_t merge_size;        /* spatial merge factor for AXIAL_2D coordinates */
+  int32_t merge_size;        /* spatial merge factor: the patches' order, whose (row, column) the 2D rotaries and the
+                              * windows take */
   int32_t pad0;
   double theta;              /* 2D RoPE base (e.g. 10000.0) */
   flyx_vnorm norm;           /* pre-attention norm */
@@ -700,7 +781,9 @@ typedef struct {
   int32_t fc1_out;           /* intermediate dim of 2-layer projector (e.g. 4608), or 0 for 1-layer (fc2 only) */
   int32_t out_hidden;        /* LLM hidden width (e.g. 5120) */
   int32_t act;               /* flyx_vact_kind between fc1 and fc2 */
-  int32_t pad0;
+  int32_t exact_weights;     /* 1: fc1, fc2 and fc3 held as vision_quant=exact holds them (a float matrix as bf16)
+                              * whatever vision_quant says, for matrices the file keeps finer than 8 bits (Mistral 3's
+                              * float32 patch merger); 0: as vision_quant says */
   flyx_vnorm norm;           /* post_ln (w = -1: none) */
   int32_t fc1, fc1_b;        /* [fc1_out, merged_dim] & [fc1_out] (-1 if fc1_out == 0) */
   int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none); with a third
@@ -734,7 +817,7 @@ typedef struct {
   int32_t kv, sconv;                   /* state indices: FLYX_STATE_KV and FLYX_STATE_SHORTCONV */
   /* the block's own adapters on q, k, v, o, gate and rel (flyx_rel_linear order; a PEFT adapter: --lora), as
    * an attention block's: y = W x + scale b (a x) on the rows the linear reads (q, gate and rel the q input's norm, k
-   * and v their own), one rank and scale on those that have one, rank 0 on the others.  A block that shares its
+   * and v their own), each adapted linear with its own rank and scale, rank 0 on the others.  A block that shares its
    * weights with another visit of the layer (a looped pass) shares these too. */
   flyx_lora lora[FLYX_REL_LINS];
 } flyx_rel_attn_block;
@@ -795,13 +878,28 @@ typedef struct {
   flyx_norm out_norm;
   int32_t out_scale;
   /* the routed experts' own adapters on gate, up and down (flyx_linear's order from FLYX_LIN_GATE; a PEFT
-   * adapter: --lora), one rank and scale on those that have one, rank 0 on the others.  Expert e's
+   * adapter: --lora), each adapted linear with its own rank and scale, rank 0 on the others.  Expert e's
    *   gate_e(h) = W_gate[e] h + scale b[e] (a h)        a [rank, H] every expert's, b [E, I, rank] an expert's own
    *   up_e(h)   likewise
    *   down_e(t) = W_down[e] t + scale b (a[e] t)        a [E, rank, I] an expert's own, b [H, rank] every expert's
    * before the biases and the activation as the weights' products are; whether gate and up are stored fused or apart.
    * The router and the shared expert have none. */
   flyx_lora lora[3];
+  /* NemoChonk's latent experts, each off in a block built zeroed.
+   * latent > 0: the experts are latent wide in hidden's place (gate_up [E, 2 inter, latent], RELU2's [E, inter,
+   *   latent]; down [E, latent, inter]).  z = latent_down(r) ([latent, hidden]); the routed sum s = sum_k w_k
+   *   expert_k(z) (in rank order); the block's routed output is latent_up(latent_norm(s)) ([hidden, latent];
+   *   latent_norm an RMSNorm of width latent).  Without a shared expert of its own (has_shared 0): the beside MLP is it.
+   *   latent <= hidden: the backends refuse latent experts wider than hidden.
+   * routed_from_side 1: r, what the router and latent_down read, is the pass's side rows (an HC READ's has_side, or
+   *   an MTP's side_norm) in place of the block's normed input x_n.
+   * router_bias_on_logits 1: the selection adds router_bias to the router's logits, not to the gated scores; the
+   *   weights still come from the gated scores alone (ops/moe/ref.h moe_route's bias_on_logits).  Not beside
+   *   router_logit_b, which moves the weights too.
+   * With latent > 0, the beside MLP (has_mlp) may come without post_norm, and has_post_norm and has_out_norm are 0:
+   *   x += latent_up(...) + mlp(x_n), a body's x = latent_up(...) + mlp(x), the routed value first. */
+  int32_t latent, latent_down, latent_up, router_bias_on_logits, routed_from_side, pad1;
+  flyx_norm latent_norm;
 } flyx_moe_block;
 
 /* One layer of a DSpark parallel block drafter: per-layer context tap mix + K/V projection,
@@ -966,6 +1064,11 @@ typedef struct {
   int32_t order;
   /* maximum rows per sub-pass for explicit layer_by_layer. Required in that order, zero otherwise. */
   int32_t sub_rows;
+  /* A pass-by-pass prefill plan for prompt passes on a session's bound decode layout wider than the shared prefill
+   * buffers (nonzero): lower allocates no row buffers and leaves the shared ones as they are; a pass of it runs in the
+   * row buffers and workspace its sequence keeps (flyx_seq_layout::bound_pass_rows) and is refused past them.  Not
+   * with temporary. */
+  int32_t bound;
 } flyx_program;
 /* flyx_program path values (0 = auto in each axis). */
 enum {
@@ -1112,6 +1215,10 @@ typedef struct {
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* worker count used to select a concurrent DDR measurement */
+  int32_t pad1;
+  double pass_read_measured; /* a prompt pass's expert GEMM reading the experts in place in host memory mapped as the
+                              * backend maps its weights (bytes/s of weights, 0 if unmeasured or every layer's passes
+                              * copy them: FLYX_COLD_CAP_PASS_GATHER) */
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
@@ -1233,6 +1340,10 @@ typedef struct {
   /* Local checkpoints strictly before this position necessarily expire by prompt_end, even if saved in
    * a separate pass. Zero when none are known to expire. Independent snapshots remain usable. */
   int32_t checkpoint_floor;
+  /* The widest prompt pass the session runs on its bound decode layout with nothing published, its workspace (and, for
+   * a pass wider than the shared prefill buffers, its row buffers) in the session's own memory: the layout's
+   * bound_pass_rows where the backend takes it; 0 where none does. */
+  int32_t bound_rows;
 } flyx_seq_limits;
 
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
@@ -1329,6 +1440,11 @@ typedef struct {
   int32_t paged_kv; /* FLYX_PAGED_KV_* (0: LIVE) */
   uint64_t session_id; /* 0 for the load template and sequences that bind no slots, nonzero for live sessions */
   int64_t demand_end; /* seq_size only: quote demand_device at this token end (0 = full capacity). */
+  /* The widest prompt pass the session runs on its bound decode layout with nothing published (seq_limits'
+   * bound_rows): the sequence keeps that pass's workspace, and its row buffers where they are wider than the shared
+   * prefill buffers, in its own memory, which seq_size counts in device.  The engine chooses it (0: none); a backend
+   * that runs no such pass ignores it. */
+  int32_t bound_pass_rows;
 } flyx_seq_layout;
 
 /* Where one of the target's K/V caches lives (flyx_backend_api::seq_kv_geometry); 0 is never written. */
@@ -1414,7 +1530,7 @@ typedef struct {
 /* Special prefill_snapshot() argument: suppress intra-pass snapshot capture for the next pass. */
 #define FLYX_PREFILL_SNAP_NONE (-2)
 
-/* Projection kind within a target block for prefill-only intermediate activation readout (ABI 143). */
+/* Projection kind within a target block for prefill-only intermediate activation readout (ABI 144). */
 typedef enum {
   FLYX_PROJ_NONE = 0,
   FLYX_PROJ_ATTN_Q = 1,
@@ -1560,7 +1676,7 @@ typedef enum {
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
 
-/* flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5)
+/* flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts (bits 0-5 and 8)
  * and dense MLP (bits 6-7). A CPU bit is structure only (shapes, dtypes, activation, worker slot): it does not mean
  * workers or scratch exist yet; the backend prepares those when a plan first hands it the layer and refuses that plan,
  * changing nothing bound, if it cannot. The exact, mapped and gather bits are evidence, set only where the backend
@@ -1573,7 +1689,10 @@ enum {
   FLYX_COLD_CAP_GATHER_R1 = 1u << 4,       /* a measured side-stream gather serves one-row rounds */
   FLYX_COLD_CAP_GATHER_MULTI = 1u << 5,    /* a measured side-stream gather serves multi-row rounds */
   FLYX_COLD_CAP_DENSE_MLP_CPU = 1u << 6,   /* the CPU can run the layer's dense MLP (gate, up, act, down) */
-  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7  /* the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_DENSE_MLP_EXACT = 1u << 7, /* the dense MLP's CPU arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_PASS_GATHER = 1u << 8      /* a prompt pass (more than FLYX_MAX_ROWS rows) copies the cold experts it
+                                           * routes to onto the device beside its GEMMs; without it such a pass reads
+                                           * them in place (flyx_plan_facts::pass_read_measured) */
 };
 
 typedef enum {
@@ -1736,7 +1855,8 @@ typedef struct {
   uint64_t carried_prefill_bytes;     /* the arena's first bytes, for the carried prefill buffers */
   uint64_t max_workspace_bytes;
   uint64_t held_peak_bytes;           /* core's walk device held peak */
-  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
+  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak, with the pinned room the plan keeps for the
+                                       * session's other passes: the backend keeps its pinned host pool within it */
   uint64_t pageable_peak_bytes;       /* core's walk pageable host peak */
   uint64_t stage_ring_bytes;          /* core's pinned staging ring capacity */
   uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */
@@ -1782,6 +1902,35 @@ typedef struct flyx_prefetch_req {
   const int32_t* prev_tokens; /* the n_prev (at most 8) tokens right before pos, the last at pos - 1; may be NULL */
   int32_t n_prev;
 } flyx_prefetch_req;
+
+/* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
+ * the one that left its device bytes (for host memory, or for the other's slot), and of the one that took them. */
+typedef struct flyx_expert_move {
+  uint64_t out_key, in_key;
+} flyx_expert_move;
+
+/* expert_cache_stats.  An expert is counted once a round and layer that routes to it. */
+typedef struct flyx_expert_cache_stats {
+  int32_t enabled;            /* a decode plan that leaves pinned experts off the device may get a cache */
+  int32_t layers;             /* the bound decode plan's layers with a cache (0: none) */
+  int32_t slots;              /* their experts on the device that rounds may replace, all layers' */
+  int32_t pad0;
+  uint64_t slot_bytes;        /* those experts' bytes */
+  uint64_t rounds;            /* layer visits that planned the cache */
+  uint64_t pinned;            /* routed experts found on the device at a place no round changes */
+  uint64_t hits;              /* ... found in a slot */
+  uint64_t fills;             /* ... copied into one */
+  uint64_t mapped;            /* ... read from host memory: more of them than the layer's slots */
+  uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
+} flyx_expert_cache_stats;
+
+/* expert_cache_layers: a MoE layer whose decode rounds may replace the experts a plan keeps on the device. */
+typedef struct flyx_expert_cache_layer {
+  int32_t layer;          /* physical layer: its expert groups' flyx_res_object::owner_index */
+  int32_t most_slots;     /* the most of its residents rounds may replace (INT32_MAX: no bound but the plan's) */
+  int32_t fixed_percent;  /* the percent of its residents, the hottest, that no round replaces */
+  int32_t live;           /* 1: the bound decode plan gives it the cache */
+} flyx_expert_cache_layer;
 
 typedef struct flyx_backend_api {
   uint32_t abi_version;
@@ -1966,7 +2115,8 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
-  /* optional, read-only router hit counters for target MoE layer `layer` (0-based). On success
+  /* optional, read-only router hit counters for target MoE layer `layer` (0-based; the count of target layers names
+   * the drafter's own routed layer, an MTP's experts where the backend pages them as an expert layer). On success
    * (0) fills *out_distinct (distinct non-resident experts touched) and *out_rows (non-resident rows), plus the
    * per-expert hit counts into per_expert[0..n_per_expert) where per_expert != NULL and n_per_expert covers the
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
@@ -2060,6 +2210,24 @@ typedef struct flyx_backend_api {
    * checkpoint in `slot` no more, so a backend that leaves part of its state where the sequence holds it need not copy it
    * before the sequence writes over it. */
   void (*checkpoint_drop)(flyx_seq* s, int32_t slot);
+  /* optional (NULL: the decode plan's resident experts stay where the plan put them).  Decode rounds may let
+   * an expert the plan keeps on the device and a cold one of its layer change places (the backend's expert cache: the
+   * plan's bytes, other experts in them).  Waits for the model's rounds, then gives what changed since the last call,
+   * oldest first: at most `capacity` moves into `moves`, their number in *n.  Returns 1 while more are left, 0 when
+   * none is, negative on error.  The core renames its layout's residents by them before it plans on it; a plan made
+   * without them stays correct (the backend moves the experts it names back).  Call outside launch / read_result. */
+  int (*expert_cache_moves)(flyx_bmodel* m, flyx_expert_move* moves, uint32_t capacity, uint32_t* n);
+  /* optional (NULL: no expert cache).  The cache's size under the bound decode plan and what its rounds found
+   * in it since the model opened.  Waits for the model's rounds.  0 with *out set, negative on error. */
+  int (*expert_cache_stats)(flyx_bmodel* m, flyx_expert_cache_stats* out);
+  /* optional (NULL: no layer takes a cache).  The layers whose decode rounds may replace their residents:
+   * those whose experts are an object each, of one size, read through tables its rounds can rewrite, with no adapter,
+   * and whose options leave a slot for each expert a token routes to.  A decode plan gives such a layer the cache where
+   * every expert it leaves off the device is read in place by the GPU from pinned memory and its residents with a
+   * pinned host copy, less fixed_percent of them and at most most_slots, are at least the experts a token routes to.
+   * At most `capacity` into `layers` (NULL with 0); *n: the count of every such layer, which may exceed capacity.
+   * Known once the experts are packed (before: none).  Does not wait for rounds.  0, negative on error. */
+  int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

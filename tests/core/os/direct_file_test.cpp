@@ -311,6 +311,8 @@ void test_split_reads(const std::filesystem::path& path) {
 #ifdef _WIN32
   check(unbuffered && unbuffered->is_direct(), "Windows opens a mapped file again unbuffered");
   check(flyx::os::load_reads_unbuffered(), "Windows loads read the model file unbuffered");
+#elif defined(__linux__)
+  check(flyx::os::load_reads_unbuffered(), "Linux loads read the model file unbuffered");
 #else
   check(!flyx::os::load_reads_unbuffered(), "elsewhere loads read the mapping (not measured there)");
 #endif

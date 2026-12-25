@@ -179,11 +179,19 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
 // (hub::safetensors_header) before it allocates it.
 constexpr uint64_t kPeftConfigMaxBytes = uint64_t(16) << 20;
 constexpr uint64_t kSafetensorsHeaderMaxBytes = uint64_t(16) << 20;
-// What an adapter_config.json says of its adapter, for a list of them: rank, scale (alpha / r, or / sqrt(r)), the
-// model it was trained on and the modules it targets ("" and none when not strings; a regex is one).
+// What an adapter_config.json says of its adapter, for a list of them: global rank, global scale (alpha / r, or
+// / sqrt(r); 0 when global rank is 0), alpha, rsLoRA, optional rank_pattern / alpha_pattern in JSON insertion order,
+// min/max active rank from config, the model it was trained on and the modules it targets ("" and none when not
+// strings; a regex is one).
 struct PeftConfig {
   int rank = 0;
   double scale = 0;
+  double alpha = 8.0;
+  bool rslora = false;
+  std::vector<std::pair<std::string, int>> rank_pattern;
+  std::vector<std::pair<std::string, double>> alpha_pattern;
+  int min_rank = 0;
+  int max_rank = 0;
   std::string base;
   std::vector<std::string> targets;
 };
@@ -191,9 +199,10 @@ struct PeftConfig {
 // its tensors' names are checked only when it is read).  false with *why; *out filled as far as the text is JSON.
 bool peft_config_ok(const std::string& text, PeftConfig* out, std::string* why);
 // Whether adapter_model.safetensors's header (its JSON, without the 8 bytes of its length) holds what read_peft_dir
-// reads for an adapter of rank r: decoder layers' linears, F32, BF16 or F16, [r, in] and [out, r].  false with *why;
-// *linears: those it sits beside ("attn.q", "gdn.qkv", ...), *layers: one past its last layer.
-bool peft_header_ok(const std::string& header, int rank, std::string* why, std::vector<std::string>* linears = nullptr,
-                    int* layers = nullptr);
+// reads for an adapter described by `cfg`: decoder layers' linears, F32, BF16 or F16, [r_m, in] and [out, r_m] with
+// each module's rank and scale resolved via rank_pattern / alpha_pattern.  false with *why; *linears: those it sits
+// beside ("attn.q", "gdn.qkv", ...), *layers: one past its last layer.
+bool peft_header_ok(const std::string& header, const PeftConfig& cfg, std::string* why,
+                    std::vector<std::string>* linears = nullptr, int* layers = nullptr);
 
 }  // namespace flyx::modelfile

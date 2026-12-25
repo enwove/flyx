@@ -84,8 +84,8 @@ BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool h
     dp = dev<uint8_t>(payload.size());
     if (!scales.empty()) ds = dev<uint16_t>(scales.size());
   }
-  CK(cudaMemcpy(dp, payload.data(), payload.size(), cudaMemcpyDefault));
-  if (ds) CK(cudaMemcpy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
+  CK(cuda_copy(dp, payload.data(), payload.size(), cudaMemcpyDefault));
+  if (ds) CK(cuda_copy(ds, scales.data(), scales.size() * 2, cudaMemcpyDefault));
   return {dp, ds, dtype, rows};
 }
 
@@ -128,7 +128,7 @@ void q5_0_pass_cases() {
     float *dx = up(x), *db = up(randv(size_t(c.n))), *buf = dev<float>(span), *y = buf + c.off;
     blocks_stage(dx, c.k, c.k, c.rows, TL, true);
     auto after = [&](auto&& gemm) {  // the whole buffer, the columns past N with it
-      CK(cudaMemcpy(buf, y0f.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(buf, y0f.data(), span * sizeof(float), cudaMemcpyHostToDevice));
       gemm();
       CK(cudaGetLastError());
       return down(buf, span);
@@ -216,8 +216,8 @@ void q8_0_bias_case(int N, int K, int R) {
     float* dz = dev<float>(y0.size());
     for (bool acc : {false, true}) {
       auto same = [&](auto with, auto without) {
-        CK(cudaMemcpy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(dz, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dz, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
         with();
         without();
         add_bias(dz, ldy, db, R, N, 0);
@@ -268,7 +268,7 @@ void q8_0_tma_cases() {
   }
   auto down_f = [](const float* d, size_t n) {
     std::vector<float> h(n);
-    CK(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost));
     return h;
   };
   auto bf16_rn = [](float f) {  // finite f to bf16 (round to nearest even): __float2bfloat16_rn's bits
@@ -310,7 +310,7 @@ void q8_0_tma_cases() {
       float* dz = dev<float>(span);
       if (!refused_checked) {  // nothing launched, y untouched
         refused_checked = true;
-        CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
         const bool half_window =
             gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, 128, dy, ldy, sh.M, false, 1, L.st);
         const bool too_many_runs = gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M,
@@ -325,12 +325,12 @@ void q8_0_tma_cases() {
       }
       for (const int runs : runs_list)
         for (bool acc : {false, true}) {
-          CK(cudaMemcpy(dz, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dz, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
           gemm_blocks_q8_cfg(cfg0, W, sh.K, dz + lay.off, ldy, sh.M, acc, L, 0, runs);
           CK(cudaGetLastError());
           const std::vector<float> want = down_f(dz, span);
           for (const int tile : {0, 64, 128}) {
-            CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cuda_copy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
             const bool ran = gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy + lay.off, ldy,
                                            sh.M, acc, runs, L.st, tile);
             CK(cudaGetLastError());
@@ -350,7 +350,7 @@ void q8_0_tma_cases() {
                                                 sh.K, runs, L.st, tile);
             CK(cudaGetLastError());
             std::vector<uint16_t> got16(span);
-            CK(cudaMemcpy(got16.data(), d16, span * sizeof(bf16), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(got16.data(), d16, span * sizeof(bf16), cudaMemcpyDeviceToHost));
             bool same16 = ran;
             for (size_t e = 0; e < span && same16; ++e) {
               const bool in = e >= size_t(lay.off) && int((e - lay.off) % ldy) < sh.N;
@@ -414,8 +414,8 @@ void test_q8_0_pass() {
   const Vec got = down(dy, want.size());
   expect("Q8_0 600 rows, inputs in 8 bits", got, want, 2e-5);
   const Vec y0 = randv(want.size());
-  CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
-                cudaMemcpyHostToDevice));
+  CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+               cudaMemcpyHostToDevice));
   gemm_blocks(dx, K, W, K, dy, N, R, true, TL);
   const Vec got_acc = down(dy, want.size());
   bool same = true, same_acc = true;
@@ -424,8 +424,8 @@ void test_q8_0_pass() {
     CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
     gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, false, TL, 0, 0);
     same = same && down(dy, want.size()) == got;
-    CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
-                  cudaMemcpyHostToDevice));
+    CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                 cudaMemcpyHostToDevice));
     gemm_blocks_q8_cfg(cfg, W, K, dy, N, R, true, TL, 0, 0);
     same_acc = same_acc && down(dy, want.size()) == got_acc;
   }
@@ -455,8 +455,8 @@ void test_q8_0_pass() {
       CK(cudaMemset(dy, 0xFF, want.size() * sizeof(float)));
       gemm_q8_0_pass(W, K, dy, N, R, false, TL, mbar, 0, nullptr, band);
       hands = hands && down(dy, want.size()) == got;
-      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
-                    cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), want.size() * sizeof(float),
+                   cudaMemcpyHostToDevice));
       gemm_q8_0_pass(W, K, dy, N, R, true, TL, mbar, 0, nullptr, band);
       hands = hands && down(dy, want.size()) == got_acc;
     }
@@ -511,7 +511,7 @@ void test_q8_0_pass() {
     // the whole buffer after a GEMM onto it (from yb) or into it (bytes 0x55: a finite pattern the floats it leaves
     // keep, compared as numbers)
     auto into = [&](bool acc, auto&& gemm) {
-      if (acc) CK(cudaMemcpy(buf, yb32.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+      if (acc) CK(cuda_copy(buf, yb32.data(), span * sizeof(float), cudaMemcpyHostToDevice));
       else CK(cudaMemset(buf, 0x55, span * sizeof(float)));
       gemm(acc);
       return down(buf, span);
@@ -629,7 +629,7 @@ void test_blocks() {
       std::vector<int> tokens(N);
       for (int i = 0; i < N; ++i) tokens[i] = (i * 7 + 3) % N;
       int* dt = dev<int>(N);
-      CK(cudaMemcpy(dt, tokens.data(), N * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dt, tokens.data(), N * sizeof(int), cudaMemcpyHostToDevice));
       float* dx = dev<float>(size_t(N) * K);
       embed_blocks(dt, W, K, dx, N, 0);
       Vec want(size_t(N) * K);
@@ -654,7 +654,7 @@ void test_blocks() {
     float* dx = up(x);
     float* dy = dev<float>(want.size());
     auto run = [&](int rows, bool accumulate = false) {
-      if (accumulate) CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), size_t(rows) * N * 4, cudaMemcpyHostToDevice));
+      if (accumulate) CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), size_t(rows) * N * 4, cudaMemcpyHostToDevice));
       gemm_blocks(dx, K, W, K, dy, N, rows, accumulate, TL);
       return down(dy, size_t(rows) * N);
     };
@@ -675,7 +675,7 @@ void test_blocks() {
       Vec want8(size_t(R) * N);
       ops::linear_a8(x.data(), R, K, &view, N, want8.data());
       auto run8 = [&](int rows, bool accumulate = false) {
-        if (accumulate) CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.end()).data(), size_t(rows) * N * 4, cudaMemcpyHostToDevice));
+        if (accumulate) CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.end()).data(), size_t(rows) * N * 4, cudaMemcpyHostToDevice));
         else CK(cudaMemset(dy, 0xFF, size_t(rows) * N * 4));
         gemm_blocks(dx, K, W8, K, dy, N, rows, accumulate, TL);
         CK(cudaGetLastError());
@@ -867,8 +867,8 @@ void test_blocks() {
               const Vec got = down(dy3, want3.size());
               if (base.empty()) base = got;
               same8 = same8 && got == base;
-              CK(cudaMemcpy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
-                            cudaMemcpyHostToDevice));
+              CK(cuda_copy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
+                           cudaMemcpyHostToDevice));
               gemm_blocks_q8_cfg(cfg, W8, K2, dy3, N2, R3, true, L, spread, want_runs);
               CK(cudaGetLastError());
               const Vec on_y = down(dy3, want3.size());
@@ -888,8 +888,8 @@ void test_blocks() {
             gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, false, Lt, -1, want_runs);
             CK(cudaGetLastError());
             const bool same_tma = down(dy3, want3.size()) == base;
-            CK(cudaMemcpy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
-                          cudaMemcpyHostToDevice));
+            CK(cuda_copy(dy3, std::vector<float>(y0.begin(), y0.end()).data(), want3.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
             gemm_blocks_q8_cfg(cfg0, W8, K2, dy3, N2, R3, true, Lt, -1, want_runs);
             CK(cudaGetLastError());
             const bool same_tma_acc = down(dy3, want3.size()) == acc8;
@@ -918,11 +918,11 @@ void test_blocks() {
           float* dy = dev<float>(residual.size());
           for (bool accumulate : {false, true}) {
             auto pass = [&](int rows) {
-              CK(cudaMemcpy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
+              CK(cuda_copy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
               gemm_blocks(dx, K2, W8, K2, dy, N2, rows, accumulate, TL);
               CK(cudaGetLastError());
               std::vector<float> out(size_t(rows) * N2);
-              CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+              CK(cuda_copy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
               return out;
             };
             const auto reference = pass(full_rows);
@@ -1043,18 +1043,18 @@ void test_blocks() {
         {
           const std::vector<float> xf = randf(size_t(full_rows) * K);
           dx = dev<float>(xf.size());
-          CK(cudaMemcpy(dx, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dx, xf.data(), xf.size() * sizeof(float), cudaMemcpyHostToDevice));
         }
         const std::vector<float> residual = randf(size_t(full_rows) * N);
         float* dy = dev<float>(residual.size());
         for (bool accumulate : {false, true}) {
           auto pass = [&](int rows, GemmBlocksQ8LaunchInfo* out_info) {
-            CK(cudaMemcpy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cuda_copy(dy, residual.data(), residual.size() * sizeof(float), cudaMemcpyHostToDevice));
             gemm_blocks(dx, K, W, K, dy, N, rows, accumulate, L);
             CK(cudaGetLastError());
             if (out_info) *out_info = gemm_blocks_q8_last_launch();
             std::vector<float> out(size_t(rows) * N);
-            CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
             return out;
           };
           GemmBlocksQ8LaunchInfo ref_info{}, unbanded_info{};
@@ -1163,7 +1163,7 @@ void test_blocks() {
     auto down_f32 = [&](int rows) {
       CK(cudaDeviceSynchronize());
       std::vector<float> out(size_t(rows) * N);
-      CK(cudaMemcpy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
       return out;
     };
     const int wide_types[] = {FLYX_DT_GGML_Q4_K,    FLYX_DT_GGML_Q5_K,   FLYX_DT_GGML_Q6_K,
@@ -1206,7 +1206,7 @@ void test_blocks() {
       const Vec ref16(ref16_f.begin(), ref16_f.end());
       expect(tag + "16 rows vs float64 linear_a8", ref16, want, 2e-5);
 
-      CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
       if (base_cfg >= 0) gemm_blocks_round_q8_cfg(base_cfg, W, K, dy, N, R, true, L);
       else gemm_blocks_staged(W, K, dy, N, R, true, L);
       CK(cudaGetLastError());
@@ -1247,7 +1247,7 @@ void test_blocks() {
       blocks_stage(dx, K, K, R, L, true);
       for (int kernel : {3, 5, 6, 7}) {
         if (!gemm_blocks_round_kernel_compiled(W.dtype, kernel, R)) continue;
-        CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
         gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, R, true, L);
         CK(cudaGetLastError());
         const auto got = down_f32(R);
@@ -1257,7 +1257,7 @@ void test_blocks() {
         if (kBlocksRoundConfigs[c].rows != 16 || kBlocksRoundConfigs[c].staged != 1 ||
             !gemm_blocks_round_cfg_compiled(W.dtype, c))
           continue;
-        CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
         gemm_blocks_round_q8_cfg(c, W, K, dy, N, R, true, L);
         CK(cudaGetLastError());
         const auto got = down_f32(R);
@@ -1293,8 +1293,8 @@ void test_blocks_round_stacks() {
   float* dy = dev<float>(size_t(R) * ld);
   auto fill = [&](int rows, bool accumulate) {
     if (accumulate)
-      CK(cudaMemcpy(dy, std::vector<float>(y0.begin(), y0.begin() + size_t(rows) * ld).data(), size_t(rows) * ld * 4,
-                    cudaMemcpyHostToDevice));
+      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.begin() + size_t(rows) * ld).data(), size_t(rows) * ld * 4,
+                   cudaMemcpyHostToDevice));
     else CK(cudaMemset(dy, 0xFF, size_t(rows) * ld * 4));
     blocks_stage(dx, K, K, rows, TL, true);
   };
@@ -1409,9 +1409,9 @@ void test_blocks_round_glu() {
     b.q.resize(size_t(rows) * inter);
     b.d.resize(size_t(rows) * inter / 32);
     b.s.resize(size_t(rows) * inter / 16);
-    CK(cudaMemcpy(b.q.data(), q, b.q.size(), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(b.d.data(), d, b.d.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(b.s.data(), s, b.s.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(b.q.data(), q, b.q.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(b.d.data(), d, b.d.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(b.s.data(), s, b.s.size() * 4, cudaMemcpyDeviceToHost));
     const Vec all = down(dy, size_t(rows) * ld);
     for (int r = 0; r < rows; ++r)
       b.y.insert(b.y.end(), all.begin() + size_t(r) * ld, all.begin() + size_t(r) * ld + 2 * inter);
@@ -1600,7 +1600,7 @@ std::vector<uint32_t> device_words(const float* p, size_t n) {
   CK(cudaGetLastError());
   CK(cudaDeviceSynchronize());
   std::vector<uint32_t> v(n);
-  CK(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(v.data(), p, n * 4, cudaMemcpyDeviceToHost));
   return v;
 }
 }  // namespace
@@ -1924,7 +1924,7 @@ void test_blocks_round_wide() {
     auto fresh = [&](bool accumulate) {  // every output a NaN, or the rows to add to
       if (accumulate) {
         const std::vector<float> rows0(y0.begin(), y0.end());
-        CK(cudaMemcpy(dy, rows0.data(), rows0.size() * 4, cudaMemcpyHostToDevice));
+        CK(cuda_copy(dy, rows0.data(), rows0.size() * 4, cudaMemcpyHostToDevice));
       } else {
         CK(cudaMemset(dy, 0xFF, size_t(R + 1) * ld * 4));
       }
@@ -2107,8 +2107,8 @@ void test_quantize_q8_0() {
   CK(cudaDeviceSynchronize());
   std::vector<uint8_t> pay(size_t(nb) * 32), file(size_t(nb) * 34), want_pay(pay.size());
   std::vector<uint16_t> sc(nb), want_sc(nb);
-  CK(cudaMemcpy(pay.data(), dpay, pay.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sc.data(), dsc, sc.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(pay.data(), dpay, pay.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sc.data(), dsc, sc.size() * 2, cudaMemcpyDeviceToHost));
   for (int b = 0; b < nb; ++b) {  // the host's blocks as a GGUF holds them: binary16 d, then 32 codes
     float v[32], amax = 0.f;
     for (int e = 0; e < 32; ++e) {
@@ -2141,8 +2141,8 @@ void test_quantize_q8_0() {
   CK(cudaStreamDestroy(st));
   std::vector<uint8_t> pay2(pay.size());
   std::vector<uint16_t> sc2(nb);
-  CK(cudaMemcpy(pay2.data(), dpay2, pay2.size(), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(sc2.data(), dsc2, sc2.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(pay2.data(), dpay2, pay2.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(sc2.data(), dsc2, sc2.size() * 2, cudaMemcpyDeviceToHost));
   const bool same_chunk = pay == pay2 && sc == sc2;
   std::printf("  %-4s %-60s\n", same_chunk ? "ok" : "FAIL", "chunked streaming == whole matrix (bit-identical)");
   g_fail += !same_chunk;
@@ -2171,7 +2171,7 @@ void test_draft_pick_blocks() {
     std::vector<int> ids(V);
     for (int i = 0; i < V; ++i) ids[size_t(i)] = i;
     int* dids = dev<int>(V);
-    CK(cudaMemcpy(dids, ids.data(), sizeof(int) * V, cudaMemcpyHostToDevice));
+    CK(cuda_copy(dids, ids.data(), sizeof(int) * V, cudaMemcpyHostToDevice));
     float* drows = dev<float>(size_t(V) * K);
     embed_blocks(dids, W, K, drows, V, 0);
     SignHead h;
@@ -2183,8 +2183,8 @@ void test_draft_pick_blocks() {
     std::vector<uint32_t> bits(tiled * K / 32);
     std::vector<uint16_t> sc(tiled * K / 64);
     CK(cudaDeviceSynchronize());
-    CK(cudaMemcpy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(sc.data(), h.scales, sc.size() * 2, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(bits.data(), h.bits, bits.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sc.data(), h.scales, sc.size() * 2, cudaMemcpyDeviceToHost));
     bool same = true;
     for (int n = 0; n < V; ++n)
       for (int g = 0; g < K / 64; ++g) {
@@ -2214,12 +2214,12 @@ void test_draft_pick_blocks() {
         buf[size_t(r) * ld + 2 * cap] = counts[r];
       }
       int* dbuf = dev<int>(buf.size());
-      CK(cudaMemcpy(dbuf, buf.data(), sizeof(int) * buf.size(), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dbuf, buf.data(), sizeof(int) * buf.size(), cudaMemcpyHostToDevice));
       dots_blocks(W, K, dbuf, dbuf + 2 * cap, reinterpret_cast<float*>(dbuf + cap), ld, cap, dx, K, rows, 0);
       std::vector<uint32_t> got(buf.size());
       std::vector<float> wf(size_t(V) * K), xf(x.begin(), x.end());
-      CK(cudaMemcpy(got.data(), dbuf, sizeof(int) * got.size(), cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(wf.data(), drows, sizeof(float) * wf.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(got.data(), dbuf, sizeof(int) * got.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(wf.data(), drows, sizeof(float) * wf.size(), cudaMemcpyDeviceToHost));
       bool exact = true;
       for (int r = 0; r < rows; ++r)
         for (int c = 0; c < cap; ++c) {
@@ -2253,7 +2253,7 @@ void test_draft_pick_blocks() {
     float* dv = dev<float>(size_t(rows) * k);
     draft_pick_blocks(dx, K, h, W, V, K, rows, k, di, dv, rough, TL);
     std::vector<int> gi(size_t(rows) * k);
-    CK(cudaMemcpy(gi.data(), di, sizeof(int) * gi.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(gi.data(), di, sizeof(int) * gi.size(), cudaMemcpyDeviceToHost));
     bool order = true;
     Vec want(size_t(rows) * k);
     for (int r = 0; r < rows; ++r) {
@@ -2337,8 +2337,8 @@ void test_blocks_decode_once() {
         const float* use_bias = (runs == 1 && !acc) ? dbias : nullptr;
         if (acc) {
           std::vector<float> y0f(y0.begin(), y0.end());
-          CK(cudaMemcpy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
-          CK(cudaMemcpy(dy_ref, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dy_ref, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
         } else {
           CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
           CK(cudaMemset(dy_ref, 0xFF, size_t(R) * N * sizeof(float)));

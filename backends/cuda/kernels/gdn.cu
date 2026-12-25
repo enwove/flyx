@@ -14,6 +14,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
 #include <cooperative_groups.h>
@@ -181,7 +182,9 @@ __device__ __forceinline__ void gdn_conv_advance(const GdnConvStream<CK>& st, fl
   }
 }
 
-// Where a conv channel's outputs go: row r's to at[r * stride].  The channels are q | k | v, Mamba-2's v | k | q.
+// Where a conv channel's outputs go: row r's to at[r * stride].  The channels are q | k | v, Mamba-2's v | k | q; a
+// gated delta product's q | its d.updates keys | its d.updates values (GdnDims::C()), a row's keys and values
+// update-major.
 struct GdnConvOut {
   float* at;
   size_t stride;
@@ -194,16 +197,20 @@ __device__ __forceinline__ GdnConvOut gdn_conv_out(const GdnBufs& bufs, float* B
     if (c < vd + kd) return {B + bufs.o_kn() + (c - vd), size_t(kd)};
     return {bufs.qn_ptr(B) + (c - vd - kd), size_t(kd)};
   } else {
+    const int ku = bufs.d.updates * kd;
     if (c < kd) return {bufs.qn_ptr(B) + c, size_t(kd)};
-    if (c < 2 * kd) return {B + bufs.o_kn() + (c - kd), size_t(kd)};
-    return {B + bufs.o_v() + (c - 2 * kd), size_t(vd)};
+    if (c < kd + ku) return {B + bufs.o_kn() + (c - kd), size_t(ku)};
+    return {B + bufs.o_v() + (c - kd - ku), size_t(bufs.d.updates) * vd};
   }
 }
 
-// beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias).
-__device__ __forceinline__ void gdn_gates(float b, float a, float A_log, float dt_bias, float* beta, float* g) {
+// beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias), floored at g_min where that is < 0 (GdnDims::g_min);
+// a NaN g stays NaN, as the reference's std::max keeps it (ops/gdn/ref.h gdn_decay).
+__device__ __forceinline__ void gdn_gates(float b, float a, float A_log, float dt_bias, float g_min, float* beta,
+                                          float* g) {
   *beta = sigm(b);
-  *g = -__expf(A_log) * softplus(a + dt_bias);
+  const float gv = -__expf(A_log) * softplus(a + dt_bias);
+  *g = g_min < 0.f && gv < g_min ? g_min : gv;
 }
 
 // grid (ceil(C / 256), ceil(rows / kConvRows)): one thread per channel and
@@ -341,7 +348,8 @@ __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int o
   }
 }
 
-// grid (nk + 1, ceil(rows / r_step)); block 128.  Blocks < nk normalise one q/k head; the last computes beta and g.
+// grid (u nk + 1, ceil(rows / r_step)) at u = d.updates; block 128.  Block x < u nk normalises key head x % nk of
+// step x / nk (and, at step 0, q's head x); the last computes the betas and g.
 template <class TIn = float>
 __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* a, int ld_ba, const float* A_log,
                            const float* dt_bias, const DevParams* P, int rows, int r_step) {
@@ -349,43 +357,52 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
   if (bufs.slot_stride > 0 && P->stopped) return;
   const GdnDims d = bufs.d;
   const int r0 = int(blockIdx.y) * r_step, r1 = min(rows, r0 + r_step);
-  const int kh = blockIdx.x, i = threadIdx.x;
+  const int x = blockIdx.x, i = threadIdx.x, keys = d.updates * d.nk;
   float* B = slot_base(bufs, P, bufs_sel);
-  if (kh < d.nk) {
+  if (x < keys) {
     // Block is always 128 threads (4 warps): double-buffered sw buffers keep 1 barrier per row in block_sum's order.
     __shared__ float sq[2][4], sk[2][4];
     const int lane = i & 31, warp = i >> 5;
+    const bool with_q = x < d.nk;  // a row's q, beside its first step's key of the same head
     const float inv_sq_dk = __frsqrt_rn(float(d.dk));
-    float* q0 = bufs.qn_ptr(B) + (size_t(r0) * d.nk + kh) * d.dk;
-    float* k0 = B + bufs.o_kn() + (size_t(r0) * d.nk + kh) * d.dk;
-    const size_t stride = size_t(d.nk) * d.dk;
-    float q = i < d.dk ? q0[i] : 0.f;
+    float* q0 = bufs.qn_ptr(B) + (size_t(r0) * d.nk + x) * d.dk;
+    float* k0 = B + bufs.o_kn() + (size_t(r0) * keys + x) * d.dk;
+    const size_t q_stride = size_t(d.nk) * d.dk, k_stride = size_t(keys) * d.dk;
+    float q = with_q && i < d.dk ? q0[i] : 0.f;
     float k = i < d.dk ? k0[i] : 0.f;
     for (int r = r0; r < r1; ++r) {
       const int b = (r - r0) & 1;
-      float* qp = q0 + size_t(r - r0) * stride;
-      float* kp = k0 + size_t(r - r0) * stride;
+      float* qp = q0 + size_t(r - r0) * q_stride;
+      float* kp = k0 + size_t(r - r0) * k_stride;
       const float wq = warp_sum(__fmul_rn(q, q));
       const float wk = warp_sum(__fmul_rn(k, k));
       float q_nxt = 0.f, k_nxt = 0.f;
-      if (r + 1 < r1 && i < d.dk) q_nxt = qp[stride + i], k_nxt = kp[stride + i];
+      if (r + 1 < r1 && i < d.dk) {
+        if (with_q) q_nxt = qp[q_stride + i];
+        k_nxt = kp[k_stride + i];
+      }
       if (lane == 0) sq[b][warp] = wq, sk[b][warp] = wk;
       __syncthreads();
       const float iq = rsqrtf(((sq[b][0] + sq[b][2]) + (sq[b][1] + sq[b][3])) + 1e-6f);
       const float ik = rsqrtf(((sk[b][0] + sk[b][2]) + (sk[b][1] + sk[b][3])) + 1e-6f);
       if (i < d.dk) {
-        qp[i] = q * iq * inv_sq_dk;
+        if (with_q) qp[i] = q * iq * inv_sq_dk;
         kp[i] = k * ik;
       }
       q = q_nxt;
       k = k_nxt;
     }
   } else {
+    // a row's betas [u][nv] from b's u nv columns (update-major), its g [nv]
     for (int h = i; h < d.nv; h += blockDim.x) {
       const float al = A_log[h], dtb = dt_bias[h];
-      for (int r = r0; r < r1; ++r)
-        gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), al, dtb,
-                  &B[bufs.o_beta() + size_t(r) * d.nv + h], &B[bufs.o_g() + size_t(r) * d.nv + h]);
+      for (int r = r0; r < r1; ++r) {
+        const size_t beta_r = bufs.o_beta() + size_t(r) * d.updates * d.nv + h;
+        gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), al, dtb, d.g_min,
+                  &B[beta_r], &B[bufs.o_g() + size_t(r) * d.nv + h]);
+        for (int j = 1; j < d.updates; ++j)
+          B[beta_r + size_t(j) * d.nv] = sigm(in_value(b + size_t(r) * ld_ba + size_t(j) * d.nv + h));
+      }
     }
   }
 }
@@ -504,7 +521,7 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     for (int e = i; e < n * d.nv; e += blockDim.x) {
       const int r = r0 + e / d.nv, h = e % d.nv;
       gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
-                &B[bufs.o_beta() + size_t(r) * d.nv + h], &B[bufs.o_g() + size_t(r) * d.nv + h]);
+                d.g_min, &B[bufs.o_beta() + size_t(r) * d.nv + h], &B[bufs.o_g() + size_t(r) * d.nv + h]);
     }
     return;
   }
@@ -627,7 +644,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
   }
 }
 
-// grid (nv, ceil(dv / 8)); block 256: one warp per state column, 4 key dims per lane (dk <= 128).
+// grid (nv, ceil(dv / 8)); block 256: one warp per state column, 4 key dims per lane (dk <= 128).  U: bufs.d.updates,
+// the delta steps a row (the decay before the first, the output after the last).
+template <int U = 1>
 __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs,
                                                    int bufs_sel, const DevParams* P, float* out, int rows,
                                                    const int* rows_dev, int skip) {
@@ -650,30 +669,35 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, in
     s[e] = i < d.dk ? sin_[i] : 0.f;
   }
   for (int r = 0; r < rows; ++r) {
-    const float* kn = B + bufs.o_kn() + (size_t(r) * d.nk + kh) * d.dk;
-    const float* qn = bufs.qn_ptr(B) + (size_t(r) * d.nk + kh) * d.dk;
-    const float decay = __expf(B[bufs.o_g() + size_t(r) * d.nv + h]);
-    const float beta = B[bufs.o_beta() + size_t(r) * d.nv + h];
-    const float vj = vbuf[size_t(r) * vd + h * d.dv + j];
-    float kk[4], mem = 0.f;
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int i = lane + 32 * e;
-      kk[e] = i < d.dk ? kn[i] : 0.f;
-      s[e] *= decay;
-      mem += s[e] * kk[e];
-    }
-    const float delta = (vj - warp_sum(mem)) * beta;
-    float o = 0.f;
+    for (int u = 0; u < U; ++u) {
+      const size_t sr = size_t(r) * U + u;  // the row's step u
+      const bool last = u == U - 1;
+      const float* kn = B + bufs.o_kn() + (sr * d.nk + kh) * d.dk;
+      const float* qn = bufs.qn_ptr(B) + (size_t(r) * d.nk + kh) * d.dk;
+      const float decay = __expf(B[bufs.o_g() + size_t(r) * d.nv + h]);
+      const float beta = B[bufs.o_beta() + sr * d.nv + h];
+      const float vj = vbuf[sr * vd + h * d.dv + j];
+      float kk[4], mem = 0.f;
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int i = lane + 32 * e;
-      s[e] += kk[e] * delta;
-      if (out) o += s[e] * (i < d.dk ? qn[i] : 0.f);
-    }
-    if (out) {
-      o = warp_sum(o);
-      if (lane == 0) out[(size_t(r) * d.nv + h) * d.dv + j] = o;
+      for (int e = 0; e < 4; ++e) {
+        const int i = lane + 32 * e;
+        kk[e] = i < d.dk ? kn[i] : 0.f;
+        if (u == 0) s[e] *= decay;
+        mem += s[e] * kk[e];
+      }
+      const float delta = (vj - warp_sum(mem)) * beta;
+      float o = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int i = lane + 32 * e;
+        s[e] += kk[e] * delta;
+        if (out && last) o += s[e] * (i < d.dk ? qn[i] : 0.f);
+      }
+      if (out && last) {
+        o = warp_sum(o);
+        if (lane == 0) out[(size_t(r) * d.nv + h) * d.dv + j] = o;
+      }
     }
   }
   if (out_sel >= 0) {
@@ -716,15 +740,16 @@ __device__ __forceinline__ float gdn_kq(const float* k, const float* q, int lane
   return warp_sum(a);
 }
 
-// One row for the lane group of state row j (lane p of the group): updates s,
-// returns o_j when OUTPUT.  k, q: the row's normalised key and query (shared
-// memory, 16-byte aligned); kq = gdn_kq(k, q).  SSM: Mamba-2's step, the same without mem (delta = v beta, beta its
-// dt): S = decay S + delta k^T, o = decay (S q) + delta (k . q).
+// One delta step for the lane group of state row j (lane p of the group), the
+// state decayed by `decay` first: updates s, returns o_j when OUTPUT.  k, q:
+// the step's normalised key and the row's query (shared memory, 16-byte
+// aligned); kq = gdn_kq(k, q).  SSM: Mamba-2's step, the same without mem
+// (delta = v beta, beta its dt): S = decay S + delta k^T, o = decay (S q) +
+// delta (k . q).
 template <int DK, bool OUTPUT, bool SSM = false>
-__device__ __forceinline__ float gdn_lanes_step(float (&s)[DK / 16][4], const float* k, const float* q, float v,
-                                                float beta, float g, float kq, int p) {
+__device__ __forceinline__ float gdn_lanes_decayed(float (&s)[DK / 16][4], const float* k, const float* q, float v,
+                                                   float beta, float decay, float kq, int p) {
   constexpr int M = DK / 16;
-  const float decay = __expf(g);
   float4 kk[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) kk[m] = *reinterpret_cast<const float4*>(k + 16 * m + 4 * p);
@@ -765,6 +790,13 @@ __device__ __forceinline__ float gdn_lanes_step(float (&s)[DK / 16][4], const fl
   return OUTPUT ? __fmaf_rn(delta, kq, __fmul_rn(decay, sq)) : 0.f;
 }
 
+// One row of the gated delta net (Mamba-2's where SSM): its step after the decay exp(g).
+template <int DK, bool OUTPUT, bool SSM = false>
+__device__ __forceinline__ float gdn_lanes_step(float (&s)[DK / 16][4], const float* k, const float* q, float v,
+                                                float beta, float g, float kq, int p) {
+  return gdn_lanes_decayed<DK, OUTPUT, SSM>(s, k, q, v, beta, __expf(g), kq, p);
+}
+
 // A state row (DK floats, 16-byte aligned) into the lane group's registers, and back.
 template <int DK>
 __device__ __forceinline__ void gdn_state_load(float (&s)[DK / 16][4], const float* row, int p) {
@@ -785,16 +817,48 @@ __device__ __forceinline__ void gdn_state_store(const float (&s)[DK / 16][4], fl
 }
 
 // grid (nv, ceil(dv / kGdnJB)); block 128.  The per-row inputs (normalised k
-// and q, v, beta, g) stream through shared memory kGdnRT rows at a time,
-// double-buffered with cp.async; k . q is computed once per row while staging.
-template <int DK, bool FOLD = false>
+// and q, v, beta, g; a row's U keys, values and betas) stream through shared
+// memory RT rows at a time, double-buffered with cp.async; k . q (with the
+// row's last key) is computed once per row while staging.
+template <int DK, bool FOLD = false, int U = 1, int RT = kGdnRT>
 struct GdnStage {
-  float k[kGdnRT][DK], q[kGdnRT][DK], v[kGdnRT][kGdnJB], beta[kGdnRT], g[kGdnRT], kq[kGdnRT];
+  float k[RT * U][DK], q[RT][DK], v[RT * U][kGdnJB], beta[RT * U], g[RT], kq[RT];
 };
-template <int DK>
-struct GdnStage<DK, true> {
-  float k[kGdnRT][DK], v[kGdnRT][kGdnJB], beta[kGdnRT], g[kGdnRT];
+template <int DK, int U, int RT>
+struct GdnStage<DK, true, U, RT> {
+  float k[RT * U][DK], v[RT * U][kGdnJB], beta[RT * U], g[RT];
 };
+// Rows a stage of k_gdn_recur_lanes holds, and its stages: a tree's rows in one stage (a row replays its ancestors'
+// steps from it); a gated delta product's three steps a row fit the 48 KB of static shared memory as two stages of 8
+// rows, or a tree's 16 rows in one.
+template <bool TREE, int U>
+__host__ __device__ constexpr int gdn_stage_rows() {
+  return U == 1 || TREE ? kGdnRT : kGdnRT / 2;
+}
+template <bool TREE, int U>
+__host__ __device__ constexpr int gdn_stages() {
+  return TREE && U > 1 ? 1 : 2;
+}
+
+// Row rr of a stage for the lane group: the state decayed by exp(g) once, then the row's U delta steps
+// (gdn_lanes_decayed); o_j after the last step when OUTPUT.  At U = 1, gdn_lanes_step.
+template <int DK, int U, bool OUTPUT, bool SSM, class Stage>
+__device__ __forceinline__ float gdn_lanes_row(float (&s)[DK / 16][4], const Stage& t, int rr, int jl, int p) {
+  float o = 0.f;
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    const int sr = rr * U + u;
+    const float decay = u == 0 ? __expf(t.g[rr]) : 1.f;
+    if constexpr (OUTPUT) {
+      if (u == U - 1) {
+        o = gdn_lanes_decayed<DK, true, SSM>(s, t.k[sr], t.q[rr], t.v[sr][jl], t.beta[sr], decay, t.kq[rr], p);
+        continue;
+      }
+    }
+    gdn_lanes_decayed<DK, false, SSM>(s, t.k[sr], nullptr, t.v[sr][jl], t.beta[sr], decay, 0.f, p);
+  }
+  return o;
+}
 
 // layers non-null: layer blockIdx.z of them (gdn_fold_layers), its state and replay buffers in place of S and bufs'.
 // TREE (a round's tree, rows <= kGdnRT, no state written): row r goes on from its parent's state; where the parent is
@@ -802,19 +866,22 @@ struct GdnStage<DK, true> {
 // gets the bits of its path decoded alone.
 // FOLD (out == nullptr: commit fold): omits q/kq from shared memory (37 KB -> 20.7 KB) and compiles only the
 // no-output step so 4 blocks/SM fit.
-// SSM: Mamba-2's step, its output with D v added (bufs.D; a fold has no output and reads none).
-template <int DK, bool TREE = false, bool FOLD = false, bool SSM = false>
+// SSM: Mamba-2's step, its output with D v added (bufs.D; a fold has no output and reads none); one update a row.
+// U: bufs.d.updates, the delta steps a row.
+template <int DK, bool TREE = false, bool FOLD = false, bool SSM = false, int U = 1>
 __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stride, int in_sel, int out_sel,
                                                          GdnBufs bufs, int bufs_sel, const DevParams* P, float* out,
                                                          int rows, const int* rows_dev, int skip,
                                                          const GdnLayer* layers, const TreeRows* tree = nullptr) {
+  constexpr int RT = gdn_stage_rows<TREE, U>(), NS = gdn_stages<TREE, U>();
+  static_assert(!SSM || U == 1, "Mamba-2 takes one update a row");
   pdl_trigger();
   if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped)) return;
   if (layers) {
     S = layers[blockIdx.z].S;
     bufs.base = layers[blockIdx.z].replay;
   }
-  __shared__ __align__(16) GdnStage<DK, FOLD> sm[2];
+  __shared__ __align__(16) GdnStage<DK, FOLD, U, RT> sm[NS];
   // TREE: each row's depth and path, read from the tree table once (not two dependent loads between steps).
   __shared__ unsigned char t_depth[TREE ? kGdnRT : 1], t_path[TREE ? kGdnRT : 1][TREE ? kGdnRT : 1];
   const GdnDims d = bufs.d;
@@ -837,63 +904,76 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
   const float skip_w = SSM && !FOLD && bufs.D ? bufs.D[h] : 0.f;
   const bool v_aligned16 = b_aligned16 && ((bufs.o_v() & 3u) == 0) && ((d.dv & 3) == 0) && ((jn & 3) == 0);
 
-  // Copies rows [r0, r0 + n) of the inputs into buffer `buf` (only the rows that exist).
+  // Copies rows [r0, r0 + n) of the inputs into buffer `buf` (only the rows that exist): the keys, values and betas
+  // of their n U steps (step-rows r0 U ..), their queries and g.
   auto stage = [&](int buf, int r0, int n) {
     if (k_aligned16) {
       constexpr int DK4 = DK / 4;
-      for (int idx = tid; idx < n * DK4; idx += 128) {
+      for (int idx = tid; idx < n * U * DK4; idx += 128) {
         const int r = idx / DK4, i = (idx % DK4) * 4;
-        const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
-        cp_async16(&sm[buf].k[r][i], B + bufs.o_kn() + at);
-        if constexpr (!FOLD)
-          if (out) cp_async16(&sm[buf].q[r][i], Q + at);
+        cp_async16(&sm[buf].k[r][i], B + bufs.o_kn() + (size_t(r0 * U + r) * d.nk + kh) * DK + i);
+        if constexpr (!FOLD && U == 1)
+          if (out) cp_async16(&sm[buf].q[r][i], Q + (size_t(r0 + r) * d.nk + kh) * DK + i);
+      }
+      if constexpr (!FOLD && U > 1) {
+        if (out)
+          for (int idx = tid; idx < n * DK4; idx += 128) {
+            const int r = idx / DK4, i = (idx % DK4) * 4;
+            cp_async16(&sm[buf].q[r][i], Q + (size_t(r0 + r) * d.nk + kh) * DK + i);
+          }
       }
     } else {
-      for (int idx = tid; idx < n * DK; idx += 128) {
+      for (int idx = tid; idx < n * U * DK; idx += 128) {
         const int r = idx / DK, i = idx % DK;
-        const size_t at = (size_t(r0 + r) * d.nk + kh) * DK + i;
-        cp_async4(&sm[buf].k[r][i], B + bufs.o_kn() + at);
-        if constexpr (!FOLD)
-          if (out) cp_async4(&sm[buf].q[r][i], Q + at);
+        cp_async4(&sm[buf].k[r][i], B + bufs.o_kn() + (size_t(r0 * U + r) * d.nk + kh) * DK + i);
+        if constexpr (!FOLD && U == 1)
+          if (out) cp_async4(&sm[buf].q[r][i], Q + (size_t(r0 + r) * d.nk + kh) * DK + i);
+      }
+      if constexpr (!FOLD && U > 1) {
+        if (out)
+          for (int idx = tid; idx < n * DK; idx += 128) {
+            const int r = idx / DK, i = idx % DK;
+            cp_async4(&sm[buf].q[r][i], Q + (size_t(r0 + r) * d.nk + kh) * DK + i);
+          }
       }
     }
     if (v_aligned16) {
       constexpr int JB4 = kGdnJB / 4;
-      for (int idx = tid; idx < n * JB4; idx += 128) {
+      for (int idx = tid; idx < n * U * JB4; idx += 128) {
         const int r = idx / JB4, c = (idx % JB4) * 4;
-        if (c < jn) cp_async16(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
+        if (c < jn) cp_async16(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 * U + r) * vd + h * d.dv + j0 + c);
       }
     } else {
-      for (int idx = tid; idx < n * kGdnJB; idx += 128) {
+      for (int idx = tid; idx < n * U * kGdnJB; idx += 128) {
         const int r = idx / kGdnJB, c = idx % kGdnJB;
-        if (c < jn) cp_async4(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 + r) * vd + h * d.dv + j0 + c);
+        if (c < jn) cp_async4(&sm[buf].v[r][c], B + bufs.o_v() + size_t(r0 * U + r) * vd + h * d.dv + j0 + c);
       }
     }
-    if (tid < n)
-      cp_async4(&sm[buf].beta[tid], B + bufs.o_beta() + size_t(r0 + tid) * d.nv + h);
-    else if (tid >= kGdnRT && tid < kGdnRT + n)
-      cp_async4(&sm[buf].g[tid - kGdnRT], B + bufs.o_g() + size_t(r0 + tid - kGdnRT) * d.nv + h);
+    if (tid < n * U)
+      cp_async4(&sm[buf].beta[tid], B + bufs.o_beta() + size_t(r0 * U + tid) * d.nv + h);
+    else if (tid >= RT * U && tid < RT * U + n)
+      cp_async4(&sm[buf].g[tid - RT * U], B + bufs.o_g() + size_t(r0 + tid - RT * U) * d.nv + h);
   };
 
   // Start chunk 0's async copy before loading S so input staging overlaps the DRAM state read.
-  const int chunks = (rows + kGdnRT - 1) / kGdnRT;
-  if (chunks > 0) stage(0, 0, min(kGdnRT, rows));
+  const int chunks = (rows + RT - 1) / RT;
+  if (chunks > 0) stage(0, 0, min(RT, rows));
   cp_async_commit();
   float s[DK / 16][4];
   const float* s_in = S + size_t(slot_of(P, in_sel)) * s_stride + (size_t(h) * d.dv + (live ? j : 0)) * DK;
   gdn_state_load<DK>(s, s_in, p);
   for (int ch = 0; ch < chunks; ++ch) {
-    const int buf = ch & 1, rn = min(kGdnRT, rows - ch * kGdnRT);
-    if (ch + 1 < chunks)  // buf ^ 1 was released by the barrier ending ch - 1
-      stage(buf ^ 1, (ch + 1) * kGdnRT, min(kGdnRT, rows - (ch + 1) * kGdnRT));
+    const int buf = NS > 1 ? ch & 1 : 0, rn = min(RT, rows - ch * RT);
+    if (NS > 1 && ch + 1 < chunks)  // buf ^ 1 was released by the barrier ending ch - 1
+      stage(buf ^ 1, (ch + 1) * RT, min(RT, rows - (ch + 1) * RT));
     cp_async_commit();
     cp_async_wait<1>();
     __syncthreads();
-    GdnStage<DK, FOLD>& t = sm[buf];
+    GdnStage<DK, FOLD, U, RT>& t = sm[buf];
     if constexpr (!FOLD) {
       if (out) {  // k . q per row: warp w takes rows w, w + 4, ...
         for (int rr = warp; rr < rn; rr += 4) {
-          const float a = gdn_kq<DK>(t.k[rr], t.q[rr], lane);
+          const float a = gdn_kq<DK>(t.k[rr * U + U - 1], t.q[rr], lane);
           if (lane == 0) t.kq[rr] = a;
         }
         __syncthreads();
@@ -904,20 +984,17 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
         const int depth = t_depth[rr];
         if (rr > 0 && t_path[rr][depth - 1] != rr - 1) {
           gdn_state_load<DK>(s, s_in, p);
-          for (int e = 0; e < depth; ++e) {
-            const int a = t_path[rr][e];
-            gdn_lanes_step<DK, false, SSM>(s, t.k[a], nullptr, t.v[a][jl], t.beta[a], t.g[a], 0.f, p);
-          }
+          for (int e = 0; e < depth; ++e) gdn_lanes_row<DK, U, false, SSM>(s, t, t_path[rr][e], jl, p);
         }
       }
       if constexpr (FOLD) {
-        gdn_lanes_step<DK, false, SSM>(s, t.k[rr], nullptr, t.v[rr][jl], t.beta[rr], t.g[rr], 0.f, p);
+        gdn_lanes_row<DK, U, false, SSM>(s, t, rr, jl, p);
       } else if (out) {
-        float o = gdn_lanes_step<DK, true, SSM>(s, t.k[rr], t.q[rr], t.v[rr][jl], t.beta[rr], t.g[rr], t.kq[rr], p);
+        float o = gdn_lanes_row<DK, U, true, SSM>(s, t, rr, jl, p);
         if constexpr (SSM) o = __fmaf_rn(skip_w, t.v[rr][jl], o);
-        if (live && p == 0) out[(size_t(ch * kGdnRT + rr) * d.nv + h) * d.dv + j] = o;
+        if (live && p == 0) out[(size_t(ch * RT + rr) * d.nv + h) * d.dv + j] = o;
       } else {
-        gdn_lanes_step<DK, false, SSM>(s, t.k[rr], nullptr, t.v[rr][jl], t.beta[rr], t.g[rr], 0.f, p);
+        gdn_lanes_row<DK, U, false, SSM>(s, t, rr, jl, p);
       }
     }
     __syncthreads();  // buf is restaged at ch + 1
@@ -935,7 +1012,9 @@ __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevPar
   if (!tree_on(tree) || P->noop) return;
   if (layers) bufs.base = layers[blockIdx.y].replay;
   const GdnDims d = bufs.d;
-  const int C = d.C(), kd = d.nk * d.dk, vd = d.nv * d.dv, i = blockIdx.x * blockDim.x + threadIdx.x;
+  // a row's d.updates values, keys and betas, its g
+  const int C = d.C(), kd = d.updates * d.nk * d.dk, vd = d.updates * d.nv * d.dv, nb = d.updates * d.nv;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
   float* B = slot_base(bufs, P, kSlotLast);
   for (int e = 1; e <= tree->n_taken; ++e) {
     const int from = tree->taken[e];
@@ -943,10 +1022,8 @@ __global__ void k_gdn_compact(GdnBufs bufs, const GdnLayer* layers, const DevPar
     if (i < C) B[size_t(e) * C + i] = B[size_t(from) * C + i];
     if (i < vd) B[bufs.o_v() + size_t(e) * vd + i] = B[bufs.o_v() + size_t(from) * vd + i];
     if (i < kd) B[bufs.o_kn() + size_t(e) * kd + i] = B[bufs.o_kn() + size_t(from) * kd + i];
-    if (i < d.nv) {
-      B[bufs.o_beta() + size_t(e) * d.nv + i] = B[bufs.o_beta() + size_t(from) * d.nv + i];
-      B[bufs.o_g() + size_t(e) * d.nv + i] = B[bufs.o_g() + size_t(from) * d.nv + i];
-    }
+    if (i < nb) B[bufs.o_beta() + size_t(e) * nb + i] = B[bufs.o_beta() + size_t(from) * nb + i];
+    if (i < d.nv) B[bufs.o_g() + size_t(e) * d.nv + i] = B[bufs.o_g() + size_t(from) * d.nv + i];
   }
 }
 
@@ -1275,7 +1352,7 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   }
   if (tid < rows) {  // gates (k_gdn_prep)
     const float* pr = proj + size_t(tid) * ld + C + vd;
-    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, &sbeta[tid], &sg[tid]);
+    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
     if (blockIdx.y == 0 && save_replay) {
       B[bufs.o_beta() + size_t(tid) * d.nv + h] = sbeta[tid];
       B[bufs.o_g() + size_t(tid) * d.nv + h] = sg[tid];
@@ -1416,7 +1493,7 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
   }
   if (first && tid < rows) {  // gates (k_gdn_prep)
     const float* pr = proj + size_t(tid) * ld + C + vd;
-    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, &sbeta[tid], &sg[tid]);
+    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
     if (save_replay) {
       B[bufs.o_beta() + size_t(tid) * d.nv + h] = sbeta[tid];
       B[bufs.o_g() + size_t(tid) * d.nv + h] = sg[tid];
@@ -1889,6 +1966,180 @@ __global__ void __launch_bounds__(128 * MAX_PARTS)
 #endif
 }
 
+
+// ---- a gated delta product's round ----
+
+// The rows of k_gdp_round in shared memory, as gdn_lanes_row reads a stage's (GdnStage, v's rows the head's DV).
+template <int DK, int DV, int U, int RT>
+struct GdpRows {
+  float k[RT * U][DK], q[RT][DK], v[RT * U][DV], beta[RT * U], g[RT], kq[RT];
+};
+
+// A round of up to RT rows of one gated delta product: k_gdn_conv, k_gdn_prep, k_gdn_recur_lanes and k_gdp_gated_norm
+// in one kernel, every value from the same operations in the same order as there (the same bits; cuda_op_test checks).
+// grid nv, a head a block of 128 threads for every 32 of its values (PARTS).  A thread takes the head's channels
+// tid, tid + T, ... of its q, then its U keys, then its U rows of values, so a warp holds 32 consecutive values of a
+// vector (k_gdn_prep's warp sums).  Every block convolves its key head's q and keys; the key head's first value head
+// writes them to the replay buffers.  next_sel >= 0 (plain decoding, one row): the advanced window and state go to
+// that slot, unless P->stopped.
+template <int DK, int PARTS, int U, int CK, int RT>
+__global__ void __launch_bounds__(128 * PARTS)
+    k_gdp_round(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
+                size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw, float eps,
+                GdnBufs bufs, const DevParams* P, int rows, Out y) {
+  constexpr int T = 128 * PARTS, DV = 32 * PARTS, KEYS = (1 + U) * DK, SLOTS = (KEYS + U * DV + T - 1) / T;
+  static_assert(DK % 32 == 0 && DK <= 128 && RT <= 4);
+  __shared__ __align__(16) GdpRows<DK, DV, U, RT> sm;
+  __shared__ float so[RT][DV], sums[RT][1 + U][4], spart[RT][4];
+  const GdnDims d = bufs.d;
+  const int ck = CK > 0 ? CK : d.ck, h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int part = tid >> 7, p = tid & 3, j = 32 * part + ((tid & 127) >> 2);  // the lane group's state row
+  const int kh = d.key_head(h), C = d.C(), kd = d.nk * DK, vd = d.nv * d.dv;
+  const bool live = j < d.dv, lead = d.first_of_key(h);
+
+  // What no kernel of the round writes, while the projection before ends: the state rows, the convolution's weights and
+  // window, the gates' and the norm's parameters.
+  const bool save = !P->stopped;  // a round that will be a no-op must not clobber a prior round's replay slot
+  const bool advance = next_sel >= 0 && save;
+  float* B = slot_base(bufs, P, kSlotCur);
+  const float* w_cur = win + size_t(slot_of(P, kSlotCur)) * win_stride;
+  float s[DK / 16][4];
+  gdn_state_load<DK>(s, S + size_t(slot_of(P, kSlotCur)) * s_stride + (size_t(h) * d.dv + (live ? j : 0)) * DK, p);
+  // Slot n's channel: vector `vec` of the head's q and keys at i, or update vec - 1 - U's value i; c its column.
+  struct Channel {
+    int c, vec, i;
+    bool in;
+  };
+  auto channel = [&](int n) {
+    const int e = tid + n * T;
+    Channel ch;
+    if (e < KEYS) {
+      ch.vec = e / DK, ch.i = e % DK, ch.in = true;
+      ch.c = ch.vec * kd + kh * DK + ch.i;
+    } else {
+      const int u = (e - KEYS) / DV;
+      ch.vec = 1 + U + u, ch.i = (e - KEYS) % DV, ch.in = u < U && ch.i < d.dv;
+      ch.c = (1 + U) * kd + u * vd + h * d.dv + ch.i;
+    }
+    return ch;
+  };
+  GdnConvStream<CK> conv[SLOTS];
+#pragma unroll
+  for (int n = 0; n < SLOTS; ++n) {
+    const Channel ch = channel(n);
+    if (ch.in) conv[n].load_before(conv_w, w_cur, C, ck, ch.c);
+  }
+  const int gr = warp & 3, gj = 32 * part + lane;  // the gated norm's: a part's warp w takes row w
+  const bool g_in = gj < d.dv;
+  const float w_j = g_in ? gw[(d.norm_per_head ? h * d.dv : 0) + gj] : 0.f;
+  const float a_log = A_log[h], dt_b = dt_bias[h];
+  pdl_wait();  // the projection's rows
+  pdl_trigger();
+
+  float x[SLOTS][RT], z = 0.f;
+#pragma unroll
+  for (int n = 0; n < SLOTS; ++n) {
+    const Channel ch = channel(n);
+#pragma unroll
+    for (int r = 0; r < RT; ++r)
+      if (ch.in && r < rows) x[n][r] = proj[size_t(r) * ld + ch.c];
+  }
+  if (g_in && gr < rows) z = proj[size_t(gr) * ld + C + h * d.dv + gj];
+  {  // the gates (k_gdn_prep): a thread a beta, a thread a g
+    const float* gates = proj + C + vd;
+    const int r = tid - RT * U;
+    if (tid < rows * U) {
+      const float beta = sigm(gates[size_t(tid / U) * ld + (tid % U) * d.nv + h]);
+      sm.beta[tid] = beta;
+      if (save) B[bufs.o_beta() + size_t(tid) * d.nv + h] = beta;
+    } else if (r >= 0 && r < rows) {
+      float beta, g;
+      gdn_gates(0.f, gates[size_t(r) * ld + U * d.nv + h], a_log, dt_b, d.g_min, &beta, &g);
+      sm.g[r] = g;
+      if (save) B[bufs.o_g() + size_t(r) * d.nv + h] = g;
+    }
+  }
+  // the convolution (k_gdn_conv); q's and the keys' warp sums of squares (k_gdn_prep)
+#pragma unroll
+  for (int n = 0; n < SLOTS; ++n) {
+    const Channel ch = channel(n);
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      if (r >= rows) break;
+      const float raw = x[n][r];
+      const float v = ch.in ? conv[n].step(raw, ck) : 0.f;
+      x[n][r] = v;
+      if (ch.in && save && (ch.vec > U || lead)) B[size_t(r) * C + ch.c] = raw;
+      if (tid + n * T < KEYS) {
+        const float a = warp_sum(__fmul_rn(v, v));
+        if (lane == 0) sums[r][ch.vec][ch.i >> 5] = a;
+      } else if (ch.in) {
+        sm.v[r * U + ch.vec - 1 - U][ch.i] = v;
+        if (save) B[bufs.o_v() + size_t(r * U + ch.vec - 1 - U) * vd + h * d.dv + ch.i] = v;
+      }
+    }
+    if (advance && ch.in && (ch.vec > U || lead))
+      conv[n].store_window(win + size_t(slot_of(P, next_sel)) * win_stride, C, ck, ch.c);
+  }
+  __syncthreads();
+  const float inv_sq_dk = __frsqrt_rn(float(DK));
+#pragma unroll
+  for (int n = 0; n < SLOTS; ++n) {
+    const Channel ch = channel(n);
+    if (ch.vec > U) continue;
+    for (int r = 0; r < rows; ++r) {
+      float t[4];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) t[w] = w < DK / 32 ? sums[r][ch.vec][w] : 0.f;
+      const float inv = rsqrtf(block4_sum(t) + 1e-6f);
+      if (ch.vec == 0) {
+        sm.q[r][ch.i] = x[n][r] * inv * inv_sq_dk;
+      } else {
+        const int sr = r * U + ch.vec - 1;
+        const float kn = x[n][r] * inv;
+        sm.k[sr][ch.i] = kn;
+        if (lead && save) B[bufs.o_kn() + (size_t(sr) * d.nk + kh) * DK + ch.i] = kn;
+      }
+    }
+  }
+  __syncthreads();
+  for (int r = warp; r < rows; r += T / 32) {
+    const float a = gdn_kq<DK>(sm.k[r * U + U - 1], sm.q[r], lane);
+    if (lane == 0) sm.kq[r] = a;
+  }
+  __syncthreads();
+  for (int r = 0; r < rows; ++r) {  // the recurrence (k_gdn_recur_lanes)
+    const float o = gdn_lanes_row<DK, U, true, false>(s, sm, r, j, p);
+    if (live && p == 0) so[r][j] = o;
+  }
+  if (advance && live)
+    gdn_state_store<DK>(s, S + size_t(slot_of(P, next_sel)) * s_stride + (size_t(h) * d.dv + j) * DK, p);
+  __syncthreads();
+  // the gated norm (k_gdp_gated_norm): a warp 32 values of a row
+  const float az = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
+  float xn = 0.f;
+  if (gr < rows) {
+    const float o = g_in ? so[gr][gj] : 0.f;
+    xn = d.gate_first ? __fmul_rn(o, az) : o;
+    const float a = warp_sum(__fmul_rn(xn, xn));
+    if (lane == 0) spart[gr][part] = a;
+  }
+  __syncthreads();
+  if (gr >= rows) return;
+  float t[4];
+#pragma unroll
+  for (int w = 0; w < 4; ++w) t[w] = w < PARTS ? spart[gr][w] : 0.f;
+  const float inv = rsqrtf(block4_sum(t) / d.dv + eps);
+  float v = __fmul_rn(__fmul_rn(xn, inv), w_j);
+  if (!d.gate_first) v = __fmul_rn(v, az);
+  if (y.q8) {
+    put_q8<false, true>(y, gr, (h * d.dv + gj) >> 5, v);
+  } else if (g_in) {
+    const size_t at = size_t(gr) * vd + size_t(h) * d.dv + gj;
+    put<true>(y, at, at, v);
+  }
+}
+
 }  // namespace
 
 void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
@@ -1917,12 +2168,23 @@ namespace {
 // same bits), for heads of up to kGdnRoundParts * kGdnJB values.
 bool gdn_round_clustered(const KernelOptions& opt) { return opt.gdn_round_cluster && sm90_or_newer(); }
 
+// The gated delta products k_gdp_round is compiled for: three updates a row, keys of 128, heads of 33 to 64 values, a
+// conv of 4 taps (NemoChonk's); the gate before or after the norm, a norm weight a head or one.  The others' rounds
+// take the separate kernels.
+constexpr int kGdpUpdates = 3, kGdpDK = 128, kGdpParts = 2, kGdpCK = 4;
+bool gdp_round_takes(const GdnDims& d) {
+  return d.updates == kGdpUpdates && d.dk == kGdpDK && ceil_div(d.dv, 32) == kGdpParts && d.ck == kGdpCK;
+}
+
 bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S, size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
   const int max_rows = std::min(kGdnRoundRows, gdn_round_max_rows(opt.tuning, d.nv));
   const int max_dv = (gdn_round_clustered(opt) ? 8 : kGdnRoundParts) * kGdnJB;
-  return opt.gdn_round && !d.ssm && aligned && rows >= 1 && rows <= max_rows && d.nk > 0 && d.nv % d.nk == 0 &&
-         (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= max_dv && d.ck >= 1 && d.ck <= 8;
+  const bool on = opt.gdn_round && !d.ssm && aligned && rows >= 1 && d.nk > 0 && d.nv % d.nk == 0;
+  if (d.updates > 1) return on && rows <= kGdnRoundFew && gdp_round_takes(d);  // more: the separate kernels' warps
+  return on && rows <= max_rows &&
+         (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= max_dv && d.ck >= 1 && d.ck <= 8 &&
+         !d.gate_first && !d.norm_per_head;
 }
 
 bool ssm_round_cluster_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S,
@@ -2023,6 +2285,17 @@ void launch_gdn_round_ck(const GdnDims& d, const Launch& L, Args... args) {
   }
 }
 
+// One CTA a value head, a programmatic dependent of the input projection as the gated delta net's round is.
+template <int RT, class... Args>
+void launch_gdp_round(const GdnDims& d, const Launch& L, Args... args) {
+  KernelOptions o = opts(L);
+  o.pdl = true;
+  Launch l = L;
+  l.opt = &o;
+  launch_dependent(k_gdp_round<kGdpDK, kGdpParts, kGdpUpdates, kGdpCK, RT>, dim3(d.nv), dim3(128 * kGdpParts), l,
+                   args...);
+}
+
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8, bool tree) {
   if (d.ssm) return ssm_round_cluster_supported(opts(L), d, rows, S, s_stride);
   return !tree && gdn_round_supported(opts(L), d, rows, S, s_stride) && (!q8 || d.dv % 32 == 0);
@@ -2059,6 +2332,15 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
       case 128: return launch_ssm(std::integral_constant<int, 128>{});
       default: return false;
     }
+  }
+  if (bufs.d.updates > 1) {
+    auto gdp = [&](auto rt) {
+      launch_gdp_round<decltype(rt)::value>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log,
+                                            dt_bias, gw, eps, bufs, P, rows, out);
+      return true;
+    };
+    if (rows == 1) return gdp(std::integral_constant<int, 1>{});
+    return gdp(std::integral_constant<int, kGdnRoundFew>{});
   }
   auto launch = [&](auto dk) {
     constexpr int DK = decltype(dk)::value;
@@ -2132,8 +2414,8 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld
     return;
   }
   const int r_step = gdn_prep_row_step(sku, rows);
-  k_gdn_prep<<<dim3(bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(bufs, bufs_sel, b, a, ld_ba, A_log, dt_bias,
-                                                                          P, rows, r_step);
+  k_gdn_prep<<<dim3(bufs.d.updates * bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(
+      bufs, bufs_sel, b, a, ld_ba, A_log, dt_bias, P, rows, r_step);
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
@@ -2143,8 +2425,8 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_b
     return;
   }
   const int r_step = gdn_prep_row_step(sku, rows);
-  k_gdn_prep<bf16><<<dim3(bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(bufs, bufs_sel, b, a, ld_ba, A_log,
-                                                                                dt_bias, P, rows, r_step);
+  k_gdn_prep<bf16><<<dim3(bufs.d.updates * bufs.d.nk + 1, ceil_div(rows, r_step)), 128, 0, st>>>(
+      bufs, bufs_sel, b, a, ld_ba, A_log, dt_bias, P, rows, r_step);
 }
 
 void gdn_conv(const bf16* mixed, int ld_mixed, const float* conv_w, float* win, size_t win_stride, int win_sel,
@@ -2190,7 +2472,8 @@ bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TI
       return true;
     }
   }
-  if (bufs.slot_stride != 0 || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8) return false;
+  // one update a row: a gated delta product's prefill takes gdp_conv_prep (gdn_chunk's pseudo-rows)
+  if (bufs.slot_stride != 0 || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8 || d.updates != 1) return false;
   if (rows <= 0) return true;
   if (r_step <= 0) r_step = gdn_conv_prep_rows(rows);
   r_step = std::max(r_step, 8);  // >= ck - 1: only the first block reads the window
@@ -2253,28 +2536,38 @@ bool gdn_conv_prep_all16(const bf16* mixed, int ld_mixed, const bf16* b, const b
 
 namespace {
 // Room for two 37 KB blocks of k_gdn_recur_lanes<DK> (or four 20.7 KB fold blocks) per SM, set once before first launch.
-template <int DK, bool SSM = false>
+template <int DK, bool SSM, int U>
 void lanes_carveout() {
   static const bool done = [&] {
-    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, false, false, SSM>, cudaFuncAttributePreferredSharedMemoryCarveout,
+    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, false, false, SSM, U>, cudaFuncAttributePreferredSharedMemoryCarveout,
                          int(cudaSharedmemCarveoutMaxShared));
-    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, true, false, SSM>, cudaFuncAttributePreferredSharedMemoryCarveout,
+    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, true, false, SSM, U>, cudaFuncAttributePreferredSharedMemoryCarveout,
                          int(cudaSharedmemCarveoutMaxShared));
-    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, false, true, SSM>, cudaFuncAttributePreferredSharedMemoryCarveout,
+    cudaFuncSetAttribute(k_gdn_recur_lanes<DK, false, true, SSM, U>, cudaFuncAttributePreferredSharedMemoryCarveout,
                          int(cudaSharedmemCarveoutMaxShared));
     return true;
   }();
   (void)done;
 }
-}  // namespace
 
-namespace {
-// fn(DK, SSM), both as constants, for the key dims the lanes kernels take; false: another.
+// Calls f with std::integral_constant<int, U> for d's delta steps a row, U one of GdnDims::UpdatesBuilt (plan.cpp's
+// supported() refuses the others).
+template <class F, int... U>
+void with_updates_in(const GdnDims& d, F&& f, std::integer_sequence<int, U...>) {
+  (void)((d.updates == U && (f(std::integral_constant<int, U>{}), true)) || ...);
+}
+template <class F>
+void with_updates(const GdnDims& d, F&& f) {
+  with_updates_in(d, f, GdnDims::UpdatesBuilt{});
+}
+
+// fn(DK, SSM, U), all as constants, for the key dims the lanes kernels take (Mamba-2 at one update a row); false:
+// another.
 template <class Fn>
 bool lanes_dk(const GdnDims& d, Fn&& fn) {
   auto rule = [&](auto dk) {
-    if (d.ssm) fn(dk, std::true_type{});
-    else fn(dk, std::false_type{});
+    if (d.ssm) fn(dk, std::true_type{}, std::integral_constant<int, 1>{});
+    else with_updates(d, [&](auto u) { fn(dk, std::false_type{}, u); });
     return true;
   };
   switch (d.dk) {
@@ -2300,18 +2593,21 @@ void gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs,
   const GdnDims& d = bufs.d;
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
   const dim3 lanes_grid(d.nv, ceil_div(d.dv, kGdnJB));
-  const bool done = aligned && lanes_dk(d, [&](auto dk, auto ssm) {
-    constexpr int DK = decltype(dk)::value;
+  const bool done = aligned && lanes_dk(d, [&](auto dk, auto ssm, auto u) {
+    constexpr int DK = decltype(dk)::value, U = decltype(u)::value;
     constexpr bool SSM = decltype(ssm)::value;
-    lanes_carveout<DK, SSM>();
-    const auto kernel = out ? k_gdn_recur_lanes<DK, false, false, SSM> : k_gdn_recur_lanes<DK, false, true, SSM>;
+    lanes_carveout<DK, SSM, U>();
+    const auto kernel =
+        out ? k_gdn_recur_lanes<DK, false, false, SSM, U> : k_gdn_recur_lanes<DK, false, true, SSM, U>;
     kernel<<<lanes_grid, 128, 0, st>>>(S, s_stride, in_sel, out_sel, bufs, bufs_sel, P, out, rows, rows_dev,
                                        skip_if_noop, nullptr, nullptr);
   });
   if (done) return;
   if (d.ssm) throw std::runtime_error("gdn_recur: a Mamba-2 state the lanes kernels do not take (ssm_takes)");
-  k_gdn_recur<<<dim3(d.nv, ceil_div(d.dv, 8)), 256, 0, st>>>(S, s_stride, in_sel, out_sel, bufs, bufs_sel, P, out,
-                                                             rows, rows_dev, skip_if_noop);
+  with_updates(d, [&](auto u) {
+    k_gdn_recur<decltype(u)::value><<<dim3(d.nv, ceil_div(d.dv, 8)), 256, 0, st>>>(
+        S, s_stride, in_sel, out_sel, bufs, bufs_sel, P, out, rows, rows_dev, skip_if_noop);
+  });
 }
 
 bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
@@ -2322,12 +2618,12 @@ bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, i
   if (!aligned || rows > kGdnRT) return false;
   const dim3 grid(d.nv, ceil_div(d.dv, kGdnJB));
   float* Sm = const_cast<float*>(S);  // read only: out_sel < 0
-  return lanes_dk(d, [&](auto dk, auto ssm) {
-    constexpr int DK = decltype(dk)::value;
+  return lanes_dk(d, [&](auto dk, auto ssm, auto u) {
+    constexpr int DK = decltype(dk)::value, U = decltype(u)::value;
     constexpr bool SSM = decltype(ssm)::value;
-    lanes_carveout<DK, SSM>();
-    k_gdn_recur_lanes<DK, true, false, SSM><<<grid, 128, 0, st>>>(Sm, s_stride, in_sel, -1, bufs, bufs_sel, P, out,
-                                                                  rows, nullptr, kSkipNever, nullptr, tree);
+    lanes_carveout<DK, SSM, U>();
+    k_gdn_recur_lanes<DK, true, false, SSM, U><<<grid, 128, 0, st>>>(Sm, s_stride, in_sel, -1, bufs, bufs_sel, P,
+                                                                     out, rows, nullptr, kSkipNever, nullptr, tree);
   });
 }
 
@@ -2352,11 +2648,11 @@ bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_st
   const GdnDims& d = bufs.d;
   const dim3 lanes_grid(d.nv, ceil_div(d.dv, kGdnJB), n);
   // the kernels gdn_recur takes for these key dims (an aligned state: gdn_fold_layers' caller checks)
-  if (!lanes_dk(d, [&](auto dk, auto ssm) {
-        constexpr int DK = decltype(dk)::value;
+  if (!lanes_dk(d, [&](auto dk, auto ssm, auto u) {
+        constexpr int DK = decltype(dk)::value, U = decltype(u)::value;
         constexpr bool SSM = decltype(ssm)::value;
-        lanes_carveout<DK, SSM>();
-        k_gdn_recur_lanes<DK, false, true, SSM><<<lanes_grid, 128, 0, st>>>(
+        lanes_carveout<DK, SSM, U>();
+        k_gdn_recur_lanes<DK, false, true, SSM, U><<<lanes_grid, 128, 0, st>>>(
             nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, kSkipIfNoop, layers, nullptr);
       }))
     return false;
@@ -2462,6 +2758,361 @@ void gdn_gated_norm_split_o16_row_i8(const bf16* o16, const bf16* z, int ld_z, c
     case 3: launch(std::integral_constant<int, 3>{}); break;
     default: launch(std::integral_constant<int, 4>{}); break;
   }
+}
+
+// ---- the gated delta product's gated norm ---------------------------------------------------------------------------
+namespace {
+// gdp_gated_norm: one warp a (row, value head) and no barrier, as k_gdn_gated_norm_o16: lane l holds values l + 32 u
+// (u < U = ceil(dv / 32)), each u's warp sum k_gdn_gated_norm's warp u's and block4_sum their block_sum's order.
+// gate_first: y = (o act(z)) inv w; else y = o inv w act(z), k_gdn_gated_norm's products.  w: the head's own
+// (norm_per_head) or [dv].  Four warps a block, warp w the pair 4 blockIdx.x + w in row-major (row, head) order.
+template <int U>
+__global__ void __launch_bounds__(128)
+    k_gdp_gated_norm(const float* __restrict__ o, int ld_o, const float* __restrict__ z, int ld_z,
+                     const float* __restrict__ w, float eps, Out y, int nv, int dv, int rows, bool sigmoid_output,
+                     bool gate_first, bool norm_per_head) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31;
+  const int pair = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
+  if (pair >= rows * nv) return;  // whole warps: every lane of a live warp reaches the shuffles below
+  const int r = pair / nv, h = pair - r * nv;
+  const float* oh = o + size_t(r) * ld_o + size_t(h) * dv;
+  const float* zh = z + size_t(r) * ld_z + size_t(h) * dv;
+  const float* wh = w + (norm_per_head ? size_t(h) * dv : 0);
+  const size_t at = size_t(r) * nv * dv + size_t(h) * dv + lane;
+  float x[U], az[U], wj[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    const int j = lane + 32 * u;
+    const bool in = j < dv;
+    const float zv = in ? zh[j] : 0.f;
+    az[u] = in ? (sigmoid_output ? 1.f / (1.f + expf(-zv)) : silu(zv)) : 0.f;
+    wj[u] = in ? wh[j] : 0.f;
+    const float ov = in ? oh[j] : 0.f;
+    x[u] = gate_first ? ov * az[u] : ov;  // the values the norm reads
+  }
+  float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int u = 0; u < U; ++u) part[u] = warp_sum(__fmul_rn(x[u], x[u]));
+  const float inv = rsqrtf(block4_sum(part) / dv + eps);
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    const float val = gate_first ? x[u] * inv * wj[u] : x[u] * inv * wj[u] * az[u];
+    if (y.q8) put_q8<false, true>(y, r, (h * dv + 32 * u) >> 5, val);  // dv % 32 == 0: a group within the head
+    else if (lane + 32 * u < dv) put<true>(y, at + 32 * u, at + 32 * u, val);
+  }
+}
+
+// k_gdp_gated_norm's operations and sums on heads of U whole groups of 32 values, U = 1 to 4 (the same bits): a thread
+// four consecutive values of a head, asked for together (o's, z's; the weights, which no kernel writes, while the
+// kernel before still runs), a warp 4 / U heads (U = 3: one).  Lane xors 4, 2, 1 and the thread's own four values are
+// warp_sum's tree of a group, lane xors 16 and 8 block4_sum of the head's groups.
+template <int U, NormStage STAGE>
+__global__ void __launch_bounds__(128)
+    k_gdp_gated_norm4(const float* o, int ld_o, const float* z, int ld_z, const float* __restrict__ w, float eps,
+                      Out y, int nv, int rows, bool sigmoid_output, bool gate_first, bool norm_per_head) {
+  constexpr int DV = 32 * U, SPAN = U == 3 ? 4 : U, HW = 4 / SPAN;  // heads a warp, 8 SPAN threads a head
+  const int tid = int(threadIdx.x), j = 4 * (tid % (8 * SPAN));
+  const int pair = int(blockIdx.x) * 4 * HW + tid / (8 * SPAN);
+  const bool in = pair < rows * nv && j < DV;
+  const int r = pair / nv, h = pair - r * nv, at = h * DV + j;
+  float4 wj = make_float4(0.f, 0.f, 0.f, 0.f), ov = wj, zv = wj;
+  if (in) wj = *reinterpret_cast<const float4*>(w + (norm_per_head ? at : j));
+  pdl_wait();
+  pdl_trigger();
+  if (in) {
+    ov = *reinterpret_cast<const float4*>(o + size_t(r) * ld_o + at);
+    zv = *reinterpret_cast<const float4*>(z + size_t(r) * ld_z + at);
+  }
+  float x[4] = {ov.x, ov.y, ov.z, ov.w}, az[4] = {zv.x, zv.y, zv.z, zv.w}, s[4];
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    az[e] = sigmoid_output ? 1.f / (1.f + expf(-az[e])) : silu(az[e]);
+    if (gate_first) x[e] = __fmul_rn(x[e], az[e]);
+    s[e] = __fmul_rn(x[e], x[e]);
+  }
+#pragma unroll
+  for (int off = 4; off; off >>= 1)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) s[e] = __fadd_rn(s[e], __shfl_xor_sync(0xffffffffu, s[e], off));
+  float sum = __fadd_rn(__fadd_rn(s[0], s[2]), __fadd_rn(s[1], s[3]));
+  if constexpr (SPAN == 4) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 16));
+  if constexpr (SPAN >= 2) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 8));
+  const float inv = rsqrtf(sum / DV + eps);
+  const float wv[4] = {wj.x, wj.y, wj.z, wj.w};
+#pragma unroll
+  for (int e = 0; e < 4; ++e) {
+    x[e] = __fmul_rn(__fmul_rn(x[e], inv), wv[e]);
+    if (!gate_first) x[e] = __fmul_rn(x[e], az[e]);
+  }
+  store_norm_vec4<STAGE>(y, r, nv * DV, nv * DV, at, x[0], x[1], x[2], x[3], in);
+}
+
+// Whether k_gdp_gated_norm4 takes the rows: heads of whole groups, rows and weights aligned in fours.
+bool gdp_gated_norm4_takes(const float* o, int ld_o, const float* z, int ld_z, const float* w, const Out& y,
+                           const GdnDims& d) {
+  return d.dv % 32 == 0 && ld_o % 4 == 0 && ld_z % 4 == 0 && norm_aligned(o, 16) && norm_aligned(z, 16) &&
+         norm_aligned(w, 16) && norm_out_aligned_vec4(y, norm_stage_of(y), d.nv * d.dv, d.nv * d.dv);
+}
+
+void launch_gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, Out y,
+                           int rows, const GdnDims& d, cudaStream_t st, const Launch* L = nullptr) {
+  if (d.dv < 1 || d.dv > 128 || (y.q8 && d.dv % 32))
+    throw std::logic_error("gdp_gated_norm: value heads of up to 128 values (8-bit rows: a multiple of 32)");
+  if (rows <= 0) return;
+  if (int64_t(rows) * d.nv > 0x7ffffff0LL) throw std::runtime_error("gdp_gated_norm: too many (row, head) pairs");
+  const dim3 grid(unsigned(ceil_div(rows * d.nv, 4)));
+  const bool sig = d.sigmoid_output != 0, first = d.gate_first != 0, per_head = d.norm_per_head != 0;
+  const int groups = ceil_div(d.dv, 32);
+  if (gdp_gated_norm4_takes(o, ld_o, z, ld_z, w, y, d)) {
+    const dim3 grid4(unsigned(ceil_div(rows * d.nv, groups == 1 ? 16 : groups == 2 ? 8 : 4)));
+    auto run = [&](auto u, auto stage) {
+      launch_dependent_if(L && opts(*L).pdl, k_gdp_gated_norm4<decltype(u)::value, decltype(stage)::value>, grid4,
+                          dim3(128), 0, -1, st, o, ld_o, z, ld_z, w, eps, y, d.nv, rows, sig, first, per_head);
+    };
+    norm_stage_visit(norm_stage_of(y), [&](auto stage) {
+      switch (groups) {
+        case 1: return run(std::integral_constant<int, 1>{}, stage);
+        case 2: return run(std::integral_constant<int, 2>{}, stage);
+        case 3: return run(std::integral_constant<int, 3>{}, stage);
+        default: return run(std::integral_constant<int, 4>{}, stage);
+      }
+    });
+    return;
+  }
+  switch (groups) {
+    case 1:
+      k_gdp_gated_norm<1><<<grid, 128, 0, st>>>(o, ld_o, z, ld_z, w, eps, y, d.nv, d.dv, rows, sig, first, per_head);
+      break;
+    case 2:
+      k_gdp_gated_norm<2><<<grid, 128, 0, st>>>(o, ld_o, z, ld_z, w, eps, y, d.nv, d.dv, rows, sig, first, per_head);
+      break;
+    case 3:
+      k_gdp_gated_norm<3><<<grid, 128, 0, st>>>(o, ld_o, z, ld_z, w, eps, y, d.nv, d.dv, rows, sig, first, per_head);
+      break;
+    default:
+      k_gdp_gated_norm<4><<<grid, 128, 0, st>>>(o, ld_o, z, ld_z, w, eps, y, d.nv, d.dv, rows, sig, first, per_head);
+      break;
+  }
+}
+}  // namespace
+
+void gdp_gated_norm(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
+                    GdnDims d, cudaStream_t st) {
+  launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, Out{y, nullptr, nullptr}, rows, d, st);
+}
+
+void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, const float* w, float eps, int rows,
+                          GdnDims d, const Launch& L, bool q8) {
+  launch_gdp_gated_norm(o, ld_o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), rows, d, L.st, &L);
+}
+
+// ---- the gated delta product's prefill on gdn_chunk's pseudo-rows ---------------------------------------------------
+namespace {
+// k_gdn_conv_prep at U updates a token, written as the pseudo-rows (token r's update j is row U r + j of `pseudo`).
+// grid (U nk + ceil(U vd / 128) + 1, ceil(rows / r_step)), block 128: block x < U nk takes key head x % nk of update
+// x / nk (and, where x < nk, q's head x: to the token's last row, zeros to its others), the next ceil(U vd / 128) the
+// U values (a token's, update-major, are its rows' in order), the last the betas and g (g on the token's first row,
+// zeros on the others).  Each value comes from k_gdn_conv_prep's operations in its order (the shared stream and gates,
+// k_gdn_prep's sums), so the bits are gdn_conv and gdn_prep's followed by gdp_spread's copies.
+template <int CK, int U>
+__global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
+    k_gdp_conv_prep(const float* __restrict__ mixed, int ld_mixed, const float* __restrict__ b,
+                    const float* __restrict__ a, int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win,
+                    size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                    const float* __restrict__ A_log, const float* __restrict__ dt_bias, const DevParams* P, int rows,
+                    int r_step, int snap_sel, int snap_row) {
+  pdl_trigger();
+  constexpr int kPipe = 4;  // rows whose inputs load together
+  const int C = d.C(), ck = CK > 0 ? CK : d.ck;
+  const int kd = d.nk * d.dk, vd = d.nv * d.dv, keys = U * d.nk, v_blocks = (U * vd + 127) / 128;
+  const int bx = blockIdx.x, i = threadIdx.x;
+  const int r0 = int(blockIdx.y) * r_step, n = min(r_step, rows - r0);
+  float* __restrict__ B = pseudo.base;
+  if (bx == keys + v_blocks) {  // gates: (token, head) pairs across the block
+    for (int e = i; e < n * d.nv; e += blockDim.x) {
+      const int r = r0 + e / d.nv, h = e % d.nv;
+      const size_t at = size_t(U) * r * d.nv + h;  // row U r, head h
+      float* beta = B + pseudo.o_beta() + at;
+      float* g = B + pseudo.o_g() + at;
+      gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
+                d.g_min, beta, g);
+#pragma unroll
+      for (int j = 1; j < U; ++j) {
+        beta[size_t(j) * d.nv] = sigm(in_value(b + size_t(r) * ld_ba + size_t(j) * d.nv + h));
+        g[size_t(j) * d.nv] = 0.f;
+      }
+    }
+    return;
+  }
+  const float* w = win + size_t(slot_of(P, win_sel)) * win_stride;
+  float* w_out = win_out_sel >= 0 && blockIdx.y == 0 ? win + size_t(slot_of(P, win_out_sel)) * win_stride : nullptr;
+  const int snap_local = (snap_sel >= 0 && int(blockIdx.y) == max(snap_row - 1, 0) / r_step) ? (snap_row - r0) : -1;
+  float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
+
+  if (bx >= keys) {  // value channels: k_gdn_conv's loop
+    const int v = (bx - keys) * 128 + i, c = (U + 1) * kd + v;
+    if (v >= U * vd) return;
+    GdnConvStream<CK> st;
+    gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
+    if (snap_local == 0) st.store_window(ws, C, ck, c);
+    float* out = B + pseudo.o_v() + size_t(r0) * U * vd + v;
+    float xv[kPipe];
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
+    for (int rb = 0; rb < n; rb += kPipe) {
+      float nx[kPipe];  // the next rows' inputs load while these compute
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k)
+        if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) {
+        const int r = rb + k;
+        if (r < n) {
+          out[size_t(r) * U * vd] = st.step(xv[k], ck);
+          if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
+    }
+    if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
+    return;
+  }
+
+  // Key head bx % nk of update bx / nk, and q's head bx where bx < nk (uniform across the block): dim i, normalised as
+  // k_gdn_prep (4 warps, double-buffered partial sums: 1 barrier per kPipe rows, the same bits).
+  __shared__ float sq[2][kPipe][4], sk[2][kPipe][4];
+  const int lane = i & 31, warp = i >> 5;
+  const bool dim = i < d.dk, with_q = bx < d.nk;
+  const int cq = bx * d.dk + i, ckey = kd + bx * d.dk + i;
+  const float inv_sq_dk = __frsqrt_rn(float(d.dk));
+  GdnConvStream<CK> sq_st, sk_st;
+  if (dim) {
+    if (with_q) gdn_conv_start(sq_st, mixed, ld_mixed, conv_w, w, C, ck, cq, r0);
+    gdn_conv_start(sk_st, mixed, ld_mixed, conv_w, w, C, ck, ckey, r0);
+    if (snap_local == 0) {
+      if (with_q) sq_st.store_window(ws, C, ck, cq);
+      sk_st.store_window(ws, C, ck, ckey);
+    }
+  }
+  float* qn = pseudo.qn_ptr(B) + size_t(r0) * U * kd + cq;                // the token's first row; q on its last
+  float* kn = B + pseudo.o_kn() + size_t(r0) * U * kd + size_t(bx) * d.dk + i;  // row U r + bx / nk, head bx % nk
+  float xq[kPipe] = {}, xk[kPipe] = {};
+#pragma unroll
+  for (int k = 0; k < kPipe; ++k)
+    if (dim && k < n) {
+      if (with_q) xq[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + cq);
+      xk[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + ckey);
+    }
+  for (int rb = 0; rb < n; rb += kPipe) {
+    float nq[kPipe] = {}, nk[kPipe] = {};
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (dim && rb + kPipe + k < n) {
+        if (with_q) nq[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + cq);
+        nk[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + ckey);
+      }
+    const int sb = (rb / kPipe) & 1;
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (r < n) {
+        float q = 0.f, kv = 0.f;
+        if (dim) {
+          if (with_q) q = sq_st.step(xq[k], ck);
+          kv = sk_st.step(xk[k], ck);
+          if (r + 1 == snap_local) {
+            if (with_q) sq_st.store_window(ws, C, ck, cq);
+            sk_st.store_window(ws, C, ck, ckey);
+          }
+        }
+        xq[k] = q;
+        xk[k] = kv;
+        const float wk = warp_sum(__fmul_rn(kv, kv));
+        if (lane == 0) sk[sb][k][warp] = wk;
+        if (with_q) {
+          const float wq = warp_sum(__fmul_rn(q, q));
+          if (lane == 0) sq[sb][k][warp] = wq;
+        }
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (dim && r < n) {
+        const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
+        kn[size_t(r) * U * kd] = xk[k] * ik;
+        if (with_q) {
+          const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
+          float* qr = qn + size_t(r) * U * kd;
+#pragma unroll
+          for (int j = 0; j + 1 < U; ++j) qr[size_t(j) * kd] = 0.f;
+          qr[size_t(U - 1) * kd] = xq[k] * iq * inv_sq_dk;
+        }
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) xq[k] = nq[k], xk[k] = nk[k];
+  }
+  if (w_out && dim) {
+    if (with_q) gdn_conv_advance(sq_st, w_out, mixed, ld_mixed, C, ck, cq, rows, r_step);
+    gdn_conv_advance(sk_st, w_out, mixed, ld_mixed, C, ck, ckey, rows, r_step);
+  }
+}
+
+// One block a pseudo-row p = u t + j (u: the token set's updates), block 128: its key, value and beta from the token
+// set's same index, g token t's on j = 0 (else 0), q token t's on j = u - 1 (else 0).
+__global__ void __launch_bounds__(128) k_gdp_spread(GdnBufs tok, GdnBufs pseudo) {
+  pdl_trigger();
+  const GdnDims d = pseudo.d;
+  const int u = tok.d.updates, p = int(blockIdx.x), t = p / u, j = p - t * u;
+  const int kd = d.nk * d.dk, vd = d.nv * d.dv;
+  const float* T = tok.base;
+  float* B = pseudo.base;
+  const float* tk = T + tok.o_kn() + size_t(p) * kd;
+  const float* tq = tok.qn_ptr(T) + size_t(t) * kd;
+  float* k = B + pseudo.o_kn() + size_t(p) * kd;
+  float* q = pseudo.qn_ptr(B) + size_t(p) * kd;
+  for (int e = threadIdx.x; e < kd; e += blockDim.x) {
+    k[e] = tk[e];
+    q[e] = j == u - 1 ? tq[e] : 0.f;
+  }
+  const float* tv = T + tok.o_v() + size_t(p) * vd;
+  float* v = B + pseudo.o_v() + size_t(p) * vd;
+  for (int e = threadIdx.x; e < vd; e += blockDim.x) v[e] = tv[e];
+  for (int e = threadIdx.x; e < d.nv; e += blockDim.x) {
+    B[pseudo.o_beta() + size_t(p) * d.nv + e] = T[tok.o_beta() + size_t(p) * d.nv + e];
+    B[pseudo.o_g() + size_t(p) * d.nv + e] = j == 0 ? T[tok.o_g() + size_t(t) * d.nv + e] : 0.f;
+  }
+}
+
+}  // namespace
+
+void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel, int snap_row) {
+  constexpr int U = kGdpUpdates;
+  if (rows <= 0) return;
+  const int r_step = std::max(gdn_conv_prep_rows(rows), 8);  // >= ck - 1: only the first block reads the window
+  if (snap_row < 0 || snap_row > rows) snap_sel = -1;
+  const dim3 grid(U * d.nk + ceil_div(U * d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
+  if (d.ck == 4)
+    k_gdp_conv_prep<4, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
+                                                snap_row);
+  else
+    k_gdp_conv_prep<0, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
+                                                snap_row);
+}
+
+void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st) {
+  if (rows <= 0) return;
+  k_gdp_spread<<<unsigned(rows) * unsigned(tok.d.updates), 128, 0, st>>>(tok, pseudo);
 }
 
 }  // namespace flyx::cuda

@@ -110,6 +110,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
   BackgroundLane& lane = rt.transfers().background();
   lane.reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited for it, or none ran)
+  if (rt.weights_settled()) return;  // every decode weight is in its slot, and the pass writes over none
 
   // Shared phase pool mode:
   //   1) High-zone decode weights (disjoint from the prefill arena and other active phase-0 pool residents)
@@ -396,8 +397,10 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       ready_step = last_embed_step;
     } else if (rec.kind == ObjectClass::head_weights) {
       ready_step = last_head_step;
-    } else if (rec.kind == ObjectClass::drafter_weights) {
-      ready_step = last_drafter_step;
+    } else if (rec.kind == ObjectClass::drafter_weights ||
+               (rec.kind == ObjectClass::expert_group && rec.owner_kind == FLYX_RES_OWNER_LAYER &&
+                rec.owner_index == st.drafter_expert_layer)) {
+      ready_step = last_drafter_step;  // a drafter's weights, its own routed experts among them
     } else if ((rec.kind == ObjectClass::dense_weights || rec.kind == ObjectClass::expert_group) &&
                rec.owner_kind == FLYX_RES_OWNER_LAYER) {
       if (auto pit = last_phys_step.find(rec.owner_index); pit != last_phys_step.end()) ready_step = pit->second;

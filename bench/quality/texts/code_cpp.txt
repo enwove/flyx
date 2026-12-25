@@ -1,0 +1,261 @@
+  load_options.prepare_reply_vocab = true;
+  if (store_.disk_enabled()) {
+    // Disk-only caching still uses a pinned header and a bounded set of bounce buffers.
+    const uint64_t staging = (SnapshotStore::kBounce + 1) * SnapshotStore::kPieceBytes;
+    load_options.host_reserved += std::min(staging, UINT64_MAX - load_options.host_reserved);
+  }
+  if (!e->load(model_, load_options, err, opt_.max_sessions)) {
+    telemetry_->unloaded();
+    return false;
+  }
+  int full_context = std::min(wanted, e->sessions_that_fit());
+  if (e->api()->kv_pool_usage && full_context > 1) {
+    // A capacity estimate for telemetry, not a reservation. No pages are mapped by these walks.
+    std::vector<Engine::KvForecast> full;
+    Engine::KvForecast next;
+    while (int(full.size()) < full_context &&
+           e->fits_shared_kv(e->options().max_ctx, nullptr, full, &next))
+      full.push_back(next);
+    full_context = int(full.size());
+  }
+  {
+    std::unique_lock<std::shared_mutex> lock(engine_mu_);
+    max_sessions_ = wanted;
+    full_context_sessions_ = full_context;
+    const bool has_v = e->has_vision();
+    has_vision_.store(has_v);
+    vision_adapter_ = has_v ? e->model().vision_shared() : nullptr;
+    engine_ = std::move(e);
+  }
+  batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
+                    engine_->lookup_ms());
+  log::info("flyx: up to %d resident sessions, %d at full context", wanted, full_context_sessions_);
+  const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
+  store_.set_budget(opt_.host_cache_bytes);
+  prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_, credit);
+  ctx_ = engine_->options().max_ctx;
+  load_s_ = (os::now_ms() - t0) / 1000;
+  last_active_ = os::now_ms();
+  unreserved_.clear();
+  publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
+  reserve_session();
+  if (opt_.verbose || thread_.joinable())
+    log::info("flyx: model loaded in %.2f s", (os::now_ms() - t0) / 1000);
+  return true;
+}
+
+namespace {
+
+// The loaded sessions' method with every K/V position and copy on the GPU, at the fewest positions whose device bytes
+// reach `like`'s, or where those exceed `room`, the most that stay within it (seq_size grows with the positions:
+// bisected): `like`'s GPU memory without its host part.
+bool gpu_part_of(const Engine& engine, const plan::SessionPlan& like, uint64_t room, plan::SessionPlan* out,
+                 std::string* err) {
+  flyx_seq_layout layout = like.layout;
+  layout.device_positions = INT32_MAX;
+  layout.copy_host = 0;
+  plan::SessionPlan reaching, within;
+  for (int lo = 1, hi = like.layout.max_ctx; lo <= hi;) {
+    layout.max_ctx = lo + (hi - lo) / 2;
+    plan::SessionPlan p;
+    if (!engine.session_plan(layout, &p, err)) return false;
+    if (p.size.device >= like.size.device) {
+      reaching = p;
+      hi = layout.max_ctx - 1;
+    } else {
+      within = p;
+      lo = layout.max_ctx + 1;
+    }
+  }
+  *out = reaching.layout.max_ctx && reaching.size.device <= room ? reaching : within;
+  if (!out->layout.max_ctx || out->size.device > room) *err = "not one position on the GPU in the room left";
+  return out->layout.max_ctx && out->size.device <= room;
+}
+
+}  // namespace
+
+// The GPU memory the load counted for the first request's session, taken with the load: a program that takes the GPU's
+// memory after the load would otherwise leave that request no session.  Sized for a request with no max_tokens (the
+// engine's default output limit: --max-tokens, the model's own, else to the context's end), which a chat request
+// takes unless it names a shorter reply; a long context's host K/V is not pinned for it:
+// - where that session keeps every K/V position and copy on the GPU, it is made now (PrefixCache::reserve), and the
+//   first request runs in it, as does any request it is long enough for; one that needs more grows it;
+// - where part of it would be host memory (K/V past the GPU's part, copies kept there), only its GPU memory is held,
+//   in a session with every position on the GPU that no request runs in (PrefixCache::hold), given back as the first
+//   request asks for its session, which is then made in that memory.
+// The backend can refuse what the plan counted on: Windows' driver gives page-locked memory by the machine's free
+// memory, which another program's build held in run 1 of v0.3.0's re-release (the 6.52 GB of host memory a 1M
+// context's held session takes, refused while 7.17 GB were counted free).  The backend tries pages of its own at a fresh
+// address itself where the device reads them (flyx_seq::host_arena_alloc); one still refused leaves the load with no
+// session reserved, said plainly (a log line, ModelInfo::unreserved: the server's load lines and /v1/load notes), and
+// the first request makes its own, which tries again then.
+void Scheduler::reserve_session() {
+  GenerateRequest unbounded;
+  unbounded.prompt = {0};
+  const plan::SessionPlan wanted = max_sessions_ == 1 ? engine_->full_session()
+                                                      : engine_->plan_for_capacity(request_capacity(*engine_, unbounded));
+  const bool on_gpu = wanted.size.device_positions >= wanted.layout.max_ctx &&
+                      std::min(wanted.layout.copy_host, wanted.size.copies) == 0;
+  const double t0 = os::now_ms();
+  std::string err;
+  plan::SessionPlan part;
+  const uint64_t room = engine_->ledger().budget() ? engine_->ledger().available() : UINT64_MAX;
+  const Session* s = on_gpu                                             ? prefix_cache_->reserve(wanted, &err)
+                     : gpu_part_of(*engine_, wanted, room, &part, &err) ? prefix_cache_->hold(part, &err)
+                                                                        : nullptr;
+  if (!s) {
+    unreserved_ = err;
+    log::warn("flyx: no session reserved at load (%s): the first request makes its own session, and is refused if "
+              "this memory is refused again then",
+              err.c_str());
+    publish_model();
+    return;
+  }
+  if (on_gpu) {
+    log::info("flyx: a session reserved at load for the first request: %d tokens (a request with no max_tokens fits), "
+              "%s of GPU memory and %s of host memory (%.0f ms); a request needing more grows it",
+              s->capacity(), gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0);
+  } else {
+    log::info("flyx: GPU memory held at load for the first request's session: %s (and %s of host memory, %.0f ms), "
+              "the GPU part of the %d-token session a request with no max_tokens takes (%s on the GPU, %s in host "
+              "memory), made in it when the first request comes",
+              gb(s->bytes().device).c_str(), gb(s->bytes().host).c_str(), os::now_ms() - t0, wanted.layout.max_ctx,
+              gb(wanted.size.device).c_str(), gb(wanted.size.host).c_str());
+  }
+  publish_memory(session_slots(*prefix_cache_));
+}
+
+void Scheduler::publish_model() {
+  ModelInfo m;
+  m.device = engine_->device().name;
+  m.backend = engine_->backend_name();
+  m.drafter = engine_->drafter();
+  m.draft_weights = engine_->draft_weights();
+  m.chat_format = chat_.format();
+  m.chat_ok = chat_.ok();
+  m.chat_native = chat_.native();
+  m.vision = engine_->has_vision();
+  if (m.vision) {
+    m.vision_device = engine_->options().vision_device;
+    m.vision_quant = engine_->options().vision_quant;
+    m.vision_max_tokens = engine_->options().vision_max_tokens;
+  }
+  m.memory = engine_->memory_report();
+  m.width = engine_->width();
+  m.max_ctx = max_ctx();
+  m.max_sessions = max_sessions_;
+  m.full_context_sessions = full_context_sessions_;
+  m.ledger_budget = engine_->ledger().budget();
+  m.device_reserve = engine_->budget().device_reserve;
+  m.host_keep_profile = engine_->host_keep_profile();
+  m.load_s = load_s_;
+  m.unreserved = unreserved_;
+  m.ctx_limit = engine_->budget().ctx_limit;
+  m.wanted_ctx = engine_->wanted_ctx();
+  m.kv_gpu_tokens = std::max(0, std::min(engine_->budget().layout.device_positions, m.max_ctx));
+  m.ctx_short = engine_->ctx_short();
+  m.sessions_room = engine_->budget().sessions_room;
+  m.host_budget = engine_->host_budget();
+  m.held = engine_->budget().held;
+  telemetry_->loaded(m, engine_->ledger().used(), host_held());
+}
+
+uint64_t Scheduler::host_held() const { return engine_->host_weight_bytes() + engine_->host_in_use(); }
+
+void Scheduler::publish_memory(std::vector<TelemetrySnapshot::Slot> sessions) {
+  telemetry_->memory(engine_->ledger().used(), engine_->host_mapped_in_use(), host_held(), std::move(sessions));
+}
+
+void Scheduler::unload() {
+  {
+    std::unique_lock<std::shared_mutex> lock(engine_mu_);
+    if (prefix_cache_) prefix_cache_->clear();  // the conversations' checkpoints stay in host memory for the next load
+    prefix_cache_.reset();
+    store_.own_memory();  // in memory of its own: the backend's goes with the engine
+    engine_.reset();
+  }
+  telemetry_->unloaded();
+}
+
+void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, bool* device_ok) const {
+  telemetry_->snapshot(out);
+  out->queued = queued();
+  std::shared_lock<std::shared_mutex> lock(engine_mu_);
+  *device_ok = engine_ && engine_->device_stats(device);
+}
+
+void Scheduler::cancel_all_locked(bool closing) {
+  for (auto& j : queue_) {
+    if (!j->cancelled_.exchange(true) && closing) j->closed_.store(true);
+  }
+  for (auto& r : running_) {
+    if (!r->job->cancelled_.exchange(true) && closing) r->job->closed_.store(true);
+    r->session->cancel();
+  }
+}
+
+Scheduler::~Scheduler() {
+  {
+    std::lock_guard<std::mutex> glock(gate_->mu);
+    gate_->sched = nullptr;
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    stop_ = true;
+    cancel_all_locked();
+  }
+  cv_.notify_all();
+  if (thread_.joinable()) thread_.join();
+  telemetry_->unloaded();  // its model's sessions and memory go with it; the server's telemetry counts on
+}
+
+void Scheduler::close() {
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    closed_ = true;
+    cancel_all_locked(/*closing=*/true);
+    admit_due_ = true;
+  }
+  cv_.notify_all();
+}
+
+int Scheduler::queued() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return static_cast<int>(queue_.size());
+}
+
+void Scheduler::cancel(Job* job) {
+  job->cancelled_.store(true);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& r : running_)
+      if (r->job.get() == job) r->session->cancel();
+    admit_due_ = true;  // a queued job: its error goes out at the next look
+  }
+  cv_.notify_all();
+}
+
+int Scheduler::count_tokens(const Request& in, std::string* err) {
+  RenderedChat rc;
+  if (!render_request(chat_, tok_, in, &rc, err, false)) return -1;
+  const std::vector<int32_t> base = tok_.encode(rc.text, &rc.literal);
+  int total = static_cast<int>(base.size());
+  if (!rc.images.empty()) {
+    std::shared_ptr<const interfaces::VisionAdapter> va;
+    int budget_ctx = max_ctx();
+    int vmax = eo_.vision_max_tokens;
+    {
+      std::shared_lock<std::shared_mutex> lock(engine_mu_);
+      va = vision_adapter_;
+      if (engine_) {
+        budget_ctx = engine_->options().max_ctx;
+        vmax = engine_->options().vision_max_tokens;
+      }
+    }
+    if (!va) {
+      *err = "this model has no vision encoder loaded (pass --mmproj <mmproj.gguf>)";
+      return -1;
+    }
+    bool exact_offsets = true;
+    for (const auto& ri : rc.images)
+      if (ri.byte_offset == std::string::npos || ri.byte_end == std::string::npos || ri.byte_end < ri.byte_offset ||

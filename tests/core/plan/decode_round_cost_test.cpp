@@ -8,12 +8,16 @@
 //   * cold experts on the CPU (ObjectLocation::host_compute) cost what the CPU/GPU split adds past the hot GPU work:
 //     more than every expert resident, less than the hot work plus the cold experts read serially on the CPU;
 //     pinned host reads cost more than resident ones;
+//   * a layer whose rounds bring in the experts they route to (an expert cache) reads them from the device where
+//     neither heat nor a prior names them, else as the placement keeps them;
 //   * dense layers whose MLP the CPU runs cost what the CPU takes for the round's rows (flat while its memory rate
 //     bounds it, then a step up a row), streamed ones what their copies add past the round's other work;
 //   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
 //     a dense read grows); K/V read in place from host memory costs more;
 //   * plan::price_drafter_reads: a drafter's weights by where they live (device, pinned in place, pageable copied),
-//     a sparse codebook by what a round reads of it, the context step's parts apart;
+//     a sparse codebook by what a round reads of it, the context step's parts apart; a drafter's own routed experts
+//     (an expert layer only its draft round reads, an MTP's) by what one draft step, a MoE call of its own, touches of
+//     them, apart from its parts, priced as a layer's groups (pinned ones in place, a pageable group copied whole);
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -188,6 +192,38 @@ void cold_experts_where_they_live() {
                                                       ms(pinned.ms) + ")");
 }
 
+// A layer whose rounds bring in the experts they route to (an expert cache): with neither heat nor a prior, its cold
+// experts priced as the device's; with either, as the placement keeps them.
+void cache_layers_read_the_device() {
+  const HardwareSpeeds sp = speeds();
+  const Model x = make(), prior = make(95.0, 5.0);
+  const WalkPlan res = resident(x);
+  WalkPlan cold = res;
+  cold.keep[size_t(x.g1)] = Keep::host_read;
+  const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
+  const auto price = [&](const Model& m, const WalkPlan& wp, const ExpertHeatTable* heat, const std::vector<int>* c) {
+    DecodeRoundModel model{&m.m, &wp, nullptr, estimate(), heat, &sp};
+    model.cache_layers = c;
+    return price_decode_round(model, 4, 64);
+  };
+  const DecodeRoundPrice all = price(x, res, nullptr, nullptr), pinned = price(x, cold, nullptr, nullptr);
+  const DecodeRoundPrice served = price(x, cold, nullptr, &cached);
+  check(served.ok && served.ms == all.ms && served.cold_expert_bytes == 0 && pinned.ms > served.ms,
+        "uniform shares on a cached layer: its experts read from the device (" + ms(served.ms) + ", every expert "
+            "resident " + ms(all.ms) + ", without the cache " + ms(pinned.ms) + ")");
+  check(price(x, cold, nullptr, &other).ms == pinned.ms, "another layer's cache: priced as without it");
+  ExpertHeatTable heat;
+  heat.observe_decode(kLayer, std::vector<uint64_t>(kExperts, 50));
+  const DecodeRoundPrice hot = price(x, cold, &heat, &cached);
+  check(heat.has_signal(kLayer) && hot.ms == price(x, cold, &heat, nullptr).ms && hot.cold_expert_bytes > 0,
+        "measured heat on a cached layer: priced as the placement keeps its experts (" + ms(hot.ms) + ")");
+  const WalkPlan prior_res = resident(prior);
+  WalkPlan prior_cold = prior_res;
+  prior_cold.keep[size_t(prior.g1)] = Keep::host_read;
+  check(price(prior, prior_cold, nullptr, &cached).ms == price(prior, prior_cold, nullptr, nullptr).ms,
+        "the model's prior on a cached layer: priced as the placement keeps its experts");
+}
+
 // Eight dense layers of 64 MiB, `off` of them off the device.
 void dense_layers_where_they_run() {
   constexpr int kLayers = 8;
@@ -312,6 +348,100 @@ void drafter_reads_where_they_live() {
         "the context part off the device: its step pays more (" + ms(ctx_off.context_ms) + ")");
 }
 
+// An MTP's dense part (64 MiB) and its own routed experts: an expert layer past the target's (128 experts of 1 MiB in
+// two groups of 64, top-4 by its MoE node), which only its draft round reads.  The round states what its four rows
+// routed at once touch; a draft step is one row, a MoE call of its own.
+void drafter_experts_apart() {
+  const HardwareSpeeds sp = speeds();
+  constexpr int kOwn = kLayer + 1, kOwnTopK = 4, kOwnExperts = 128, kRoundRows = 4;
+  Model x = make();
+  ResourceManifest& m = x.m;
+  const int part = add(&m, ObjectKind::drafter_weights, OwnerKind::model, 0, 64 * kMiB, 0);
+  const int e0 = add(&m, ObjectKind::expert_group, OwnerKind::layer, kOwn, 64 * kMiB, 0);
+  const int e1 = add(&m, ObjectKind::expert_group, OwnerKind::layer, kOwn, 64 * kMiB, 1);
+  m.objects[size_t(e0)].expert_count = m.objects[size_t(e1)].expert_count = 64;
+  m.objects[size_t(e1)].expert_first = 64;
+  const double round_touch = interfaces::op_sizing::expected_expert_touch_share(kRoundRows, kOwnTopK, kOwnExperts);
+  ResourceStep d;
+  d.kind = StepKind::drafter_round;
+  d.rows = 1;
+  StepUse u0{e0, 0, 64 * kMiB}, u1{e1, 0, 64 * kMiB};
+  u0.read_in_place_bytes = u1.read_in_place_bytes = uint64_t(std::ceil(64.0 * double(kMiB) * round_touch));
+  d.uses = {StepUse{part, 0, 64 * kMiB}, u0, u1};
+  m.steps.push_back(d);
+  interfaces::ModuleNode tree, moe;
+  moe.kind = interfaces::ModuleKind::moe;
+  moe.physical_layer = kOwn;
+  moe.dims.n_experts = kOwnExperts;
+  moe.dims.top_k = kOwnTopK;
+  tree.children.push_back(moe);
+  check(tree_routed_top_k(&tree, kOwn) == kOwnTopK && tree_routed_top_k(&tree, kLayer) == 0 &&
+            tree_routed_top_k(nullptr, kOwn) == 0,
+        "the top_k of a layer's MoE node; none without a node");
+
+  WalkPlan wp = resident(x);
+  const interfaces::ModuleNode* node = &tree;
+  const auto price = [&] {
+    DecodeRoundModel model{&m, &wp, nullptr, estimate(), nullptr, &sp};
+    model.tree = node;
+    return price_drafter_reads(model);
+  };
+  const double hbm = sp.gpu_hbm_bytes_per_ms;
+  // One step's row touches a given expert with top_k / experts: 2 MiB of each group.
+  const double step_b = 64.0 * double(kMiB) * double(kOwnTopK) / double(kOwnExperts);
+  const DrafterReadPrice held = price();
+  check(std::fabs(held.bytes - 192.0 * double(kMiB)) < 1.0 &&
+            std::fabs(held.draft_ms - 64.0 * double(kMiB) / hbm) < 1e-9 &&
+            std::fabs(held.experts_ms - 2.0 * step_b / hbm) < 1e-9 && held.context_ms == 0.0 && held.own_experts,
+        "held: the part whole a step, the experts by what one draft step touches (" + ms(held.experts_ms) +
+            "), none in the context step");
+  check(held.experts_ms < 2.0 * 64.0 * double(kMiB) * round_touch / hbm,
+        "a step: less than the round's four rows routed at once touch (" + ms(held.experts_ms) + ")");
+  m.steps.back().rows = 2;
+  const double two_rows = 64.0 * double(kMiB) * (1.0 - std::pow(1.0 - double(kOwnTopK) / kOwnExperts, 2.0));
+  check(std::fabs(price().experts_ms - 2.0 * two_rows / hbm) < 1e-9, "a step of two rows: what two rows touch");
+  m.steps.back().rows = 1;
+
+  // Without a tree no MoE node states the layer's routes: its experts are not priced.
+  node = nullptr;
+  const DrafterReadPrice no_node = price();
+  check(no_node.experts_ms == 0.0 && no_node.draft_ms == held.draft_ms && no_node.own_experts,
+        "no MoE node: the drafter's own experts are not priced");
+  node = &tree;
+
+  wp.keep[size_t(e1)] = Keep::host_read;
+  wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+  const DrafterReadPrice cold = price();
+  const ColdMoeCost gc = sp.price_cold_moe_ms(1, 0.0, step_b, 0.0, 2.0, 0, false);
+  check(std::fabs(cold.experts_ms - step_b / hbm - std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms)) < 1e-9 &&
+            cold.experts_ms > held.experts_ms && cold.draft_ms == held.draft_ms,
+        "a group in pinned host memory: what a step touches of it read in place, as a layer's cold experts (" +
+            ms(cold.experts_ms) + ")");
+
+  wp.host_tier[size_t(e1)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  const DrafterReadPrice pageable = price();
+  const double hit = 1.0 - std::pow(0.5, double(kOwnTopK));
+  check(std::fabs(pageable.experts_ms - 2.0 * step_b / hbm -
+                  hit * (sp.pcie_transfer_ms(64 * kMiB, true, false) + kExpertPageableLaunchMs)) < 1e-9 &&
+            pageable.experts_ms > cold.experts_ms,
+        "a pageable group: copied whole with its launch in a step that hits it, then read from the device (" +
+            ms(pageable.experts_ms) + ")");
+  m.objects[size_t(e0)].prior_heat = 15.0;
+  m.objects[size_t(e1)].prior_heat = 1.0;
+  const DrafterReadPrice skewed = price();
+  // A row touches an expert of the hot group with 4 x 15/16 / 64, of the cold one with 4 x 1/16 / 64: between them
+  // the same 4 MiB; the cold group is hit by a step's four routes with 1 - (15/16)^4.
+  const double cold_hit = 1.0 - std::pow(1.0 - 1.0 / 16.0, double(kOwnTopK));
+  check(std::fabs(skewed.experts_ms - 2.0 * step_b / hbm -
+                  cold_hit * (sp.pcie_transfer_ms(64 * kMiB, true, false) + kExpertPageableLaunchMs)) < 1e-9 &&
+            skewed.experts_ms < pageable.experts_ms,
+        "the prior names the pageable group cold: it is hit, and copied, less (" + ms(skewed.experts_ms) + ")");
+
+  m.steps.back().uses.resize(1);
+  const DrafterReadPrice unread = price();
+  check(unread.experts_ms == 0.0 && unread.own_experts, "experts no draft round reads: nothing, still their own");
+}
+
 void nothing_without_inputs() {
   const HardwareSpeeds sp = speeds();
   HardwareSpeeds none;
@@ -332,9 +462,11 @@ int main() {
   flyx::test::print_passes = true;
   skewed_experts_read_less();
   cold_experts_where_they_live();
+  cache_layers_read_the_device();
   dense_layers_where_they_run();
   kv_follows_the_step_work();
   drafter_reads_where_they_live();
+  drafter_experts_apart();
   nothing_without_inputs();
   return flyx::test::finish("decode_round_cost_test");
 }
