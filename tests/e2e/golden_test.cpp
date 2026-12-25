@@ -5031,22 +5031,37 @@ int main(int argc, char** argv) {
     // recurs makes rounds take their drafts from where it appeared before;
     // its rounds verify them with no drafter run, up to 15 at once.  MTP,
     // DFlash2 and no drafter with lookup still give plain decoding's tokens,
-    // greedy and sampled.
+    // greedy and sampled: with the lookup rounds the chooser rates worth their
+    // cost (on cpu_ref how many pay follows the CPU's measured round costs:
+    // none in a loaded ctest run, a dozen in a run alone), and with every
+    // proposal a lookup round whatever the costs say.
     {
       auto mtp_l = make(model, backend, true, "mtp", KvFormat::binary16, "", true);
       auto spec_l = make(model, backend, true, g_block, KvFormat::binary16, "", true);
       auto plain_l = make(model, backend, true, "none", KvFormat::binary16, "", true);  // no drafter: lookup rounds only
       std::vector<int32_t> twice = prompt;  // a prompt that repeats itself
       twice.insert(twice.end(), prompt.begin(), prompt.end());
+      // A session that looks up every proposal: its chooser configured as the generation configures it (core/exec/
+      // generation.cpp), but for its lookup rounds' costs `least`, the least a round may cost (kept until the session
+      // ends): a lookup round pays wherever the sequence holds a proposal, whatever the CPU's load.
+      auto look_up_every_proposal = [](Engine* e, Session& s, const std::vector<double>& least) {
+        std::vector<int> chains(size_t(std::max(e->model().drafters(), 0)));
+        for (size_t d = 0; d < chains.size(); ++d) chains[d] = e->model().block_drafts(int(d));
+        s.rounds().configure(&e->widths(), &e->round_drafters(), &e->round_ms(), &e->lookup_widths(),
+                             &e->round_trunks(), &least, &e->adaptive_checkpoints(), &e->round_ms_per_token(),
+                             e->round_ms_at(), e->round_tokens(), e->round_costs(), nullptr, &chains);
+      };
       for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
         const std::string mode = sp_cfg.temperature > 0 ? "sampled" : "greedy";
-        auto run = [&](Engine* e, int* lookups) {
+        auto run = [&](Engine* e, int* lookups, bool every_proposal = false) {
           GenerateRequest rq;
           rq.prompt = twice;
           rq.max_new_tokens = 64;
           rq.sampling = sp_cfg;
+          const std::vector<double> least(e->lookup_widths().size(), SpecController::kLeastMs);
           Session s(e);
           init_checked(s);
+          if (every_proposal) look_up_every_proposal(e, s, least);
           std::vector<int32_t> toks;
           GenerateResult res;
           if (generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
@@ -5057,20 +5072,32 @@ int main(int argc, char** argv) {
           if (lookups) *lookups = res.lookup_rounds;
           return toks;
         };
-        int lm = 0, ls = 0, lp = 0;
+        int lm = 0, ls = 0, lp = 0, em = 0, es = 0, ep = 0;
         const auto ref = run(plain.get(), nullptr), a = run(mtp_l.get(), &lm), b = run(spec_l.get(), &ls),
-                   c = run(plain_l.get(), &lp);
-        if (lm + ls + lp == 0) std::printf("       plain: %s\n", str(ref, 64).c_str());
-        check(a == ref && b == ref && c == ref && (mode == "sampled" || (lm > 0 && ls > 0 && lp > 0)),
-              "lookup drafts (" + mode + "): MTP, DFlash2 and no drafter == plain (" + std::to_string(lm) + ", " +
-                  std::to_string(ls) + ", " + std::to_string(lp) + " lookup rounds)");
+                   c = run(plain_l.get(), &lp), ea = run(mtp_l.get(), &em, true), eb = run(spec_l.get(), &es, true),
+                   ec = run(plain_l.get(), &ep, true);
+        const std::string counts = std::to_string(lm) + ", " + std::to_string(ls) + ", " + std::to_string(lp) +
+                                   " lookup rounds rated worth it; " + std::to_string(em) + ", " +
+                                   std::to_string(es) + ", " + std::to_string(ep) + " with every proposal looked up";
+        if (em + es + ep == 0) std::printf("       plain: %s\n", str(ref, 64).c_str());
+        check(a == ref && b == ref && c == ref && ea == ref && eb == ref && ec == ref,
+              "lookup drafts (" + mode + "): MTP, DFlash2 and no drafter == plain (" + counts + ")");
+        if (mode == "greedy")
+          check(em > 0 && es > 0 && ep > 0,
+                "lookup drafts (greedy): every proposal looked up, lookup rounds with MTP, DFlash2 and no drafter (" +
+                    counts + ")");
       }
       // The same request again on the same session: its tokens are cut back
-      // to the prompt, and entries indexed past the cut must not hide the
-      // prompt's own occurrences (the second request found no match at all).
+      // to the prompt, and the lookup index with them, or the first reply's
+      // entries, past the second's end, hide the second's matches and it
+      // finds none.  The session looks up every proposal, so the second
+      // request takes lookup rounds wherever it finds its matches, whatever
+      // the CPU's load.
       {
+        const std::vector<double> least(mtp_l->lookup_widths().size(), SpecController::kLeastMs);
         Session s(mtp_l.get());
         init_checked(s);
+        look_up_every_proposal(mtp_l.get(), s, least);
         GenerateRequest rq;
         rq.prompt = twice;
         rq.max_new_tokens = 64;
