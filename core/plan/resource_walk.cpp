@@ -1265,7 +1265,7 @@ bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr) {
 
 uint32_t round_graph_bits(const ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr) {
   (void)manifest;
-  if (wr.pageable_stage_bytes > 0) return 0;
+  if (wr.pageable_stage_bytes > 0 || wp.disable_own_graphs) return 0;
   return FLYX_ROUND_GRAPHS_OWN | (rounds_share_launch(wp, wr) ? FLYX_ROUND_GRAPHS_BATCH : 0u);
 }
 

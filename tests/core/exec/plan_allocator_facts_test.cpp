@@ -2118,8 +2118,16 @@ void test_decode_round_graphs_published() {
   rp.device_budget_ceiling_bytes = need_device(paged_stage.walk_result) + paged_stage.walk_result.pageable_stage_bytes;
   CHECK(f.alloc.prepare(rp).ok && f.mock.round_graphs == 0);
   CHECK(bound.size() == 3 && bound[2].first == 0 && bound[2].second == 6 * kMiB);
+  UnifiedPlan ungraphed = make_plan(1, 1, {0, 1}, true, 0xD0B5, true, -1, /*dense_streamed=*/true);
+  ungraphed.walk_plan.disable_own_graphs = true;
+  ungraphed.lent_graph_bytes = 8 * kMiB;
+  AllocateRequest ru = f.req(&ungraphed);
+  ru.device_budget_ceiling_bytes = need_device(ungraphed.walk_result);
+  CHECK(f.alloc.prepare(ru).ok && f.mock.round_graphs == 0);
+  CHECK(f.mock.last_device_budget_bytes == ru.device_budget_ceiling_bytes + 8 * kMiB);
+  CHECK(bound.size() == 4 && bound[3].first == 0 && bound[3].second == 8 * kMiB);
   const UnifiedPlan pf = make_plan(0, 256, {0, 1}, true, 0xD0B3);
-  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.round_graphs == 0 && bound.size() == 3);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.round_graphs == 0 && bound.size() == 4);
 }
 
 int main() {

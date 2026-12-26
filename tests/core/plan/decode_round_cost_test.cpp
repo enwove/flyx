@@ -314,6 +314,20 @@ void dense_layers_where_they_run() {
     const double cpu_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
     check(std::fabs((cpu_d - res_d) - 8.0 * 2.0 * delta) < 1e-9,
           "segmented launch cost: 4 CPU-MLP layers add 2 * 4 * 2 * delta launch overhead beyond step floors");
+
+    // When disable_own_graphs is set (planner lent graph_room.own to weights), launch overhead switches from
+    // per-segment to per-step ungraphed launch cost (kLayers * delta) for both offloaded and all-resident layouts.
+    WalkPlan wp_cpu_dis = wp;
+    wp_cpu_dis.disable_own_graphs = true;
+    const double cpu_dis_d = price_fast(wp_cpu_dis, locs, delta) - price_fast(wp_cpu_dis, locs, 0.0);
+    check(std::fabs((cpu_dis_d - res_d) - double(kLayers) * delta) < 1e-9,
+          "disable_own_graphs: CPU-MLP layout pays per-step ungraphed launch overhead (kLayers * delta)");
+
+    WalkPlan wp_res_dis = wp_res;
+    wp_res_dis.disable_own_graphs = true;
+    const double res_dis_d = price_fast(wp_res_dis, loc_res, delta) - price_fast(wp_res_dis, loc_res, 0.0);
+    check(std::fabs((res_dis_d - res_d) - double(kLayers) * delta) < 1e-9,
+          "disable_own_graphs: all-resident layout still pays per-step ungraphed launch overhead (kLayers * delta)");
   }
 }
 

@@ -816,6 +816,7 @@ struct PlanGraph {
   size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
+  size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   // bytes are a session's round whose head chose one way (Pass::choose): its room until seq_size counts the round
@@ -3044,7 +3045,7 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 // gather_flips as the caller read them ahead of the capture), or one of a round whose head chose one way where this
 // graph's chooses either (one_way: its head chose its request's way alone, PlanGraph::one_way).
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false,
-                  size_t extra_segs = 0, size_t extra_fork_segs = 0);
+                  size_t extra_segs = 0, size_t extra_fork_segs = 0, size_t forks = 0);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 // The drafter block whose adaptive graph runs flat plan p's rounds on s (a chain of its drafts no wider than a counted
@@ -3060,6 +3061,7 @@ struct GraphRoom {
 };
 GraphRoom graph_keep_parts(const flyx_seq& s, bool count = false);
 size_t graph_keep(const flyx_seq& s, bool count = false);
+size_t active_graph_keep(const flyx_seq& s);
 GraphRoom graph_room(const flyx_seq& s, bool count = false);
 bool make_graph_room(flyx_seq* s, size_t bytes);
 // Destroys the round graphs of `kinds` (FLYX_ROUND_GRAPHS_*) every sequence holds: their own rounds' (OWN), the batch

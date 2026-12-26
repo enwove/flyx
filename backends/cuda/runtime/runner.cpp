@@ -2921,8 +2921,9 @@ bool prewarm_round_graph(flyx_seq* s) {
         if (captured) size = graph_size(c.graph, m->graph_prices);
       }
       if (!captured) continue;
-      plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either);
-      if (s->graph_held + size.bytes > graph_keep(*s)) return false;  // none gives way to one not run yet
+      plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either,
+                   size.extra_graph_segs, size.extra_fork_segs, size.forks);
+      if (s->graph_held + size.bytes > active_graph_keep(*s)) return false;  // none gives way to one not run yet
       cudaGraphExec_t exec = nullptr;
       if (!instantiate(c, &exec, m)) continue;
       if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
@@ -3126,13 +3127,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           failed = true;
         } else {
           plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
-                       size.extra_graph_segs, size.extra_fork_segs);
+                       size.extra_graph_segs, size.extra_fork_segs, size.forks);
           if (!make_graph_room(s, size.bytes)) {
             s->graph_retry = s->seq_no + kGraphRecent;
             if (s->m->verbose && !s->graph_short)
               std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
                                    "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
-                           double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
+                           double(s->graph_held) / 1048576.0, active_graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else {
             std::vector<flyx_seq::RoundGraph::Segment> execs;
@@ -3170,13 +3171,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           failed = true;
         } else {
           plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
-                       size.extra_graph_segs, size.extra_fork_segs);
+                       size.extra_graph_segs, size.extra_fork_segs, size.forks);
           if (!make_graph_room(s, size.bytes)) {
             s->graph_retry = s->seq_no + kGraphRecent;
             if (s->m->verbose && !s->graph_short)
               std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
                                    "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
-                           double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
+                           double(s->graph_held) / 1048576.0, active_graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else if (instantiate(c, &exec, s->m)) {
             flyx_seq::RoundGraph rg{};

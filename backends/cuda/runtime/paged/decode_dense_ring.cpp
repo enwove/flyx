@@ -364,42 +364,60 @@ size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) 
     return false;
   };
   if (!wst.block_to_dense.empty()) {
-    // Count worst-case extra graphed segments over this plan's actual node sequence (handles looped dense layers too):
-    // each dense_weights object entry can start a new ring segment, and each CPU-MLP-capable MlpBlock can split the
-    // node after it (or emit a trailing copy_ring segment) when rows <= FLYX_MAX_ROWS.
+    // Tight upper bound over all 3^L {resident, streamed, cpu_split} dense-object assignments on this plan's node
+    // sequence: eager CPU-MLP nodes are not graphed, so an already-entered object's CPU-MLP only splits the following
+    // graphed node (or a trailing copy_ring_tail segment) when that node does not already start a new dense_weights
+    // object. Yields L + 1 for standard [Embed, (Attn, Mlp)*L, Head] plans (L without CPU-MLP).
     int cur_obj = -1;
+    bool saw_graphed = false;
+    bool after_cpu_mlp = false;
     size_t extra = 0;
     for (size_t i = 0; i < p->nodes.size(); ++i) {
       const flyx_node& nd = p->nodes[i];
-      if (nd.kind != FLYX_NODE_RUN) continue;
-      const auto it = wst.block_to_dense.find(nd.block);
-      if (it == wst.block_to_dense.end()) continue;
-      const DenseObject& obj = wst.dense_objs[it->second];
-      if (obj.kind != ObjectClass::dense_weights) continue;
-      if (int(it->second) != cur_obj) {
-        ++extra;
-        cur_obj = int(it->second);
-      }
-      if (plan_allows_cpu && nd.block >= 0 && size_t(nd.block) < m->blocks.size()) {
-        if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(nd.block)])) {
-          if (!f->lora && (obj.cpu_hi > obj.cpu_lo ||
-                           dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4))) {
-            ++extra;
-          }
+      int obj_idx = -1;
+      const DenseObject* dense_obj = nullptr;
+      if (nd.kind == FLYX_NODE_RUN) {
+        const auto it = wst.block_to_dense.find(nd.block);
+        if (it != wst.block_to_dense.end() && wst.dense_objs[it->second].kind == ObjectClass::dense_weights) {
+          obj_idx = int(it->second);
+          dense_obj = &wst.dense_objs[it->second];
         }
       }
+      bool is_cpu_mlp = false;
+      if (dense_obj && plan_allows_cpu && nd.block >= 0 && size_t(nd.block) < m->blocks.size()) {
+        if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(nd.block)])) {
+          is_cpu_mlp = !f->lora &&
+                       (dense_obj->cpu_hi > dense_obj->cpu_lo ||
+                        dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4));
+        }
+      }
+      if (is_cpu_mlp && obj_idx == cur_obj) {
+        after_cpu_mlp = true;
+      } else if (obj_idx >= 0 && obj_idx != cur_obj) {
+        cur_obj = obj_idx;
+        after_cpu_mlp = false;
+        if (saw_graphed) ++extra;
+        saw_graphed = true;
+      } else {
+        if (after_cpu_mlp) {
+          if (saw_graphed) ++extra;
+          after_cpu_mlp = false;
+        }
+        saw_graphed = true;
+      }
     }
+    if (after_cpu_mlp && saw_graphed) ++extra;
     return extra;
   }
   // Fallback for synthetic fixtures that populate dense_objs without block_to_dense/plan block pointers.
   size_t dense_objs = 0;
-  size_t cpu_objs = 0;
+  bool any_cpu_obj = false;
   for (const DenseObject& obj : wst.dense_objs) {
     if (obj.kind != ObjectClass::dense_weights) continue;
     ++dense_objs;
-    if (plan_allows_cpu && obj_can_cpu_mlp(obj)) ++cpu_objs;
+    if (plan_allows_cpu && !any_cpu_obj && obj_can_cpu_mlp(obj)) any_cpu_obj = true;
   }
-  return dense_objs + cpu_objs;
+  return dense_objs + (plan_allows_cpu && any_cpu_obj ? 1 : 0);
 }
 
 void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m) {

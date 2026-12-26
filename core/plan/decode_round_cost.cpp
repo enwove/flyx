@@ -319,10 +319,13 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     piece.holds_link = dense_host_b + rr.pinned_b > 0.0;
     ring.push_back(piece);
   }
+  const bool no_own_graphs = any_pageable_stage || (wp && wp->disable_own_graphs);
   if (off_gpu) {
-    const double launch_ms = any_pageable_stage ? double(ring.size()) * sp.gpu_launch_overhead_ms
-                                                : double(extra_segments) * 2.0 * sp.gpu_launch_overhead_ms;
+    const double launch_ms = no_own_graphs ? double(ring.size()) * sp.gpu_launch_overhead_ms
+                                           : double(extra_segments) * 2.0 * sp.gpu_launch_overhead_ms;
     total += std::max(0.0, dense_ring_round_ms(ring) - total) + launch_ms;
+  } else if (wp && wp->disable_own_graphs) {
+    total += double(ring.size()) * sp.gpu_launch_overhead_ms;
   }
   out.ms = total;
   out.cold_ms = std::max(0.0, total - gpu_only);

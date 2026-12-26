@@ -794,6 +794,7 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
   h = fnv1a_mix(h, uint64_t(shape.sub_rows));
   h = fnv1a_mix(h, uint64_t(wp.pull_ahead));
   h = fnv1a_mix(h, uint64_t(wp.stage_ahead));
+  if (wp.disable_own_graphs) h = fnv1a_mix(h, 0x6469736f776e6772ull);
   for (const auto& split : wp.cold_splits)
     for (uint32_t v : std::bit_cast<std::array<uint32_t, 10>>(split)) h = fnv1a_mix(h, v);
   for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {
@@ -1406,7 +1407,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     bool has_heat = false;
   };
   std::array<DecodeInputs, 2> inputs;
-  auto solve_candidate = [&](bool use_indexed, bool native_kv_host, bool dense_offload) -> SteadyCandidate {
+  auto solve_candidate = [&](bool use_indexed, bool native_kv_host, bool dense_offload,
+                             bool disable_own_graphs = false) -> SteadyCandidate {
     SteadyCandidate cand;
     cand.native_kv_on_host = native_kv_host;
     cand.dense_offload = dense_offload;
@@ -1482,6 +1484,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
 
     const size_t N = m.objects.size();
     WalkPlan wp = floor_plan(m);
+    wp.disable_own_graphs = disable_own_graphs;
     wp.host_pageable.assign(N, 0);
     wp.ownership.assign(N, OwnershipPolicy::single_copy);
     wp.host_tier.assign(N, int8_t(FLYX_RES_HOST_UNSPECIFIED));
@@ -2633,8 +2636,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       dc.rows = dec_rows;
       dc.decode_sessions = std::max(1, req.state.decode_sessions);
       dc.streaming_allowed = req.state.decode_streamed_weights;
-      dc.graph_loss_ms = any_pageable_expert_host_read ? round_graph_loss_ms : 0.0;
-      dc.segment_launch_ms = any_pageable_expert_host_read ? 0.0 : segment_launch_ms;
+      const bool no_round_graphs = any_pageable_expert_host_read || disable_own_graphs;
+      dc.graph_loss_ms = no_round_graphs ? round_graph_loss_ms : 0.0;
+      dc.segment_launch_ms = no_round_graphs ? 0.0 : segment_launch_ms;
       dc.allow_auto_cpu = req.work.allow_host_compute;
       dc.force_cpu = req.work.force_host_compute;
       dc.force_streamed = stream_all;
@@ -3274,7 +3278,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           cpu_run = cur_cpu;
         }
-        step_sum += (wr.pageable_stage_bytes > 0) ? round_graph_loss_ms : double(extra_segments) * segment_launch_ms;
+        step_sum += (wr.pageable_stage_bytes > 0 || disable_own_graphs) ? round_graph_loss_ms
+                                                                        : double(extra_segments) * segment_launch_ms;
+      } else if (disable_own_graphs) {
+        step_sum += round_graph_loss_ms;
       }
       // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
       // own quote (once for the whole model; the rows [ctx - R, ctx), the old chooser's clamp(length - sink, 0, R)).
@@ -3314,8 +3321,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // after the last is refused rather than admitted past the budget.  A pool past the budget on its own is the solve's
   // as before (the stage does not decide it); nothing changes for a plan with no pageable group or no device limit.
   // `lent`: device bytes past the budget the candidate's residency may take (solve_staged).
-  auto solve_staged_on = [&](uint64_t lent, bool use_indexed, bool native_kv_host,
-                             bool dense_offload) -> SteadyCandidate {
+  auto solve_staged_on = [&](uint64_t lent, bool use_indexed, bool native_kv_host, bool dense_offload,
+                             bool disable_own_graphs = false) -> SteadyCandidate {
     constexpr int kStageSolves = 4;
     PrefillBudgets given = home_given;
     if (given.device_bytes) given.device_bytes += lent;
@@ -3326,7 +3333,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       return c.plan.ok && stage_of(c) > 0 && walk_device_need(c.plan.walk_result) > budget;
     };
     home_b = given;
-    SteadyCandidate c = solve_candidate(use_indexed, native_kv_host, dense_offload);
+    SteadyCandidate c = solve_candidate(use_indexed, native_kv_host, dense_offload, disable_own_graphs);
     home_b = home_given;
     if (unlimited_vram) return c;
     uint64_t reserve = 0;
@@ -3335,7 +3342,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       if (reserve >= budget) break;
       home_b = given;
       home_b.device_bytes = budget - reserve;
-      SteadyCandidate again = solve_candidate(use_indexed, native_kv_host, dense_offload);
+      SteadyCandidate again = solve_candidate(use_indexed, native_kv_host, dense_offload, disable_own_graphs);
       home_b = home_given;
       if (!again.plan.ok) break;  // keep the last solve that placed the layout
       c = std::move(again);
@@ -3351,21 +3358,47 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     return c;
   };
 
+  const auto host_fits = [&](const UnifiedPlan& p) {
+    if (!p.ok) return false;
+    if (!home_given.pinned_cap().holds(p.walk_result.host_peak_bytes)) return false;
+    const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
+    return home_given.ram_bytes == 0 || ram <= home_given.ram_bytes;
+  };
+
   // The sessions' room for round graphs is the decode budget's only while the layout's rounds capture graphs: a layout
   // whose rounds capture none of a kind is solved again with that room past the budget (what graphs took of it aside)
-  // and kept where its rounds still capture none of what it was lent.
+  // and kept where its rounds still capture none of what it was lent. For dense-ring / CPU-MLP offload keeping
+  // FLYX_ROUND_GRAPHS_OWN (segmented graphs), also weigh lending graph_room.own to weights (disable_own_graphs = true)
+  // against round_graph_loss_ms, keeping ungraphed only if it uses more lent bytes and prices strictly faster.
   auto solve_staged = [&](bool use_indexed, bool native_kv_host = false, bool dense_offload = false) -> SteadyCandidate {
     SteadyCandidate c = solve_staged_on(0, use_indexed, native_kv_host, dense_offload);
     if (unlimited_vram || !c.plan.ok) return c;
     const uint32_t bits = round_graph_bits(c.plan);
     const uint64_t lent = req.state.graph_room.lent(bits);
-    if (lent == 0) return c;
-    SteadyCandidate wider = solve_staged_on(lent, use_indexed, native_kv_host, dense_offload);
-    if (!wider.plan.ok || (round_graph_bits(wider.plan) & ~bits) != 0) return c;
-    // What its weights took of the room, which the allocator, the backend and the engine's session room count alone.
-    const uint64_t need = walk_device_need(wider.plan.walk_result);
-    wider.plan.lent_graph_bytes = need > home_given.device_bytes ? std::min(lent, need - home_given.device_bytes) : 0;
-    return wider;
+    if (lent > 0) {
+      SteadyCandidate wider = solve_staged_on(lent, use_indexed, native_kv_host, dense_offload);
+      if (wider.plan.ok && (round_graph_bits(wider.plan) & ~bits) == 0) {
+        // What its weights took of the room, which the allocator, the backend and the engine's session room count alone.
+        const uint64_t need = walk_device_need(wider.plan.walk_result);
+        wider.plan.lent_graph_bytes = need > home_given.device_bytes ? std::min(lent, need - home_given.device_bytes) : 0;
+        c = std::move(wider);
+      }
+    }
+    const uint64_t lent_all = req.state.graph_room.lent(0);
+    if (dense_offload && (c.dense.any_streamed || c.dense.any_cpu) &&
+        round_graph_bits(c.plan) == FLYX_ROUND_GRAPHS_OWN && !holds_every_weight(c.plan) && lent_all > lent) {
+      SteadyCandidate ungraphed =
+          solve_staged_on(lent_all, use_indexed, native_kv_host, dense_offload, /*disable_own_graphs=*/true);
+      if (ungraphed.plan.ok && host_fits(ungraphed.plan) && round_graph_bits(ungraphed.plan) == 0) {
+        const uint64_t need = walk_device_need(ungraphed.plan.walk_result);
+        ungraphed.plan.lent_graph_bytes =
+            need > home_given.device_bytes ? std::min(lent_all, need - home_given.device_bytes) : 0;
+        if (ungraphed.plan.lent_graph_bytes > c.plan.lent_graph_bytes && ungraphed.plan.exec_ms < c.plan.exec_ms) {
+          return ungraphed;
+        }
+      }
+    }
+    return c;
   };
 
   // The overflow dense weights' paths (core/plan/dense_offload.h) are a second solve of the same candidate, kept only
@@ -3375,12 +3408,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // never solved twice: its plan is the legacy one, bit for bit.
   const bool dense_offload_possible =
       !unlimited_vram && req.speeds && (req.state.decode_streamed_weights || !req.dense_cpu_fits.empty());
-  const auto host_fits = [&](const UnifiedPlan& p) {
-    if (!p.ok) return false;
-    if (!home_given.pinned_cap().holds(p.walk_result.host_peak_bytes)) return false;
-    const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
-    return home_given.ram_bytes == 0 || ram <= home_given.ram_bytes;
-  };
   auto solve_dense = [&](bool use_indexed, bool native_kv_host = false) -> SteadyCandidate {
     SteadyCandidate legacy = solve_staged(use_indexed, native_kv_host, /*dense_offload=*/false);
     if (!dense_offload_possible) return legacy;
@@ -5879,6 +5906,7 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
+  if (a.walk_plan.disable_own_graphs != b.walk_plan.disable_own_graphs) return false;
   const auto& sa = a.walk_plan.cold_splits;
   const auto& sb = b.walk_plan.cold_splits;
   if (sa.size() != sb.size() || (!sa.empty() && std::memcmp(sa.data(), sb.data(), sa.size() * sizeof(sa[0])) != 0))

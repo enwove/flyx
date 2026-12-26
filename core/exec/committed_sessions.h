@@ -22,6 +22,7 @@ struct CommittedSessionBills {
   uint64_t first_pinned = 0, additional_pinned = 0;        // page-locked host bytes (flyx_seq_size::pinned)
   uint64_t first_host = 0, additional_host = 0;            // all host bytes (flyx_seq_size::host)
   uint64_t first_unmapped = 0, additional_unmapped = 0;    // host less host_mapped: the pageable ledger's part
+  uint64_t graph_device = 0, graph_batch_device = 0;       // round-graph room per session (flyx_seq_size::graph_*)
 };
 CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const flyx_seq_size& off);
 

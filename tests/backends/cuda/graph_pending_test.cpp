@@ -31,6 +31,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
@@ -412,9 +413,10 @@ void dense_ring_headroom() {
   require(base.own == expected_base_own && base.batch == count + heads,
           "dense_ring_headroom: baseline without paged_weights adds zero extra bytes");
 
-  // 1) Pure streamed dense model (embed + head + 5 dense_weights, none CPU-MLP capable):
-  //    each flat round plan adds 5 * (kGraphBytes + (kGraphForkBytes - kGraphForkMoreBytes)) to `own`
-  //    (never to `batch` or adaptive plans).
+  // 1) Fallback (block_to_dense empty) with small D = 5 dense objects:
+  //    max_extra is D (5) pure streamed and D + 1 (6) with any CPU-MLP-capable object for rows <= FLYX_MAX_ROWS
+  //    (still 5 for wide plans). Because the single-active-plan envelope takes max(sum_base, max_seg_solo) rather
+  //    than adding seg headroom to every plan, 4 plans of 1 MiB each already cover max_seg_solo with zero inflation.
   m.paged_weights.reset(new paged::PagedWeightsState);
   auto add_obj = [&](paged::ObjectClass kind, int layer, size_t cpu_hi = 0) {
     paged::DenseObject o;
@@ -428,44 +430,78 @@ void dense_ring_headroom() {
   add_obj(paged::ObjectClass::head_weights, -1);
   for (int l = 0; l < 5; ++l) add_obj(paged::ObjectClass::dense_weights, l);
 
-  const GraphRoom streamed_parts = graph_keep_parts(s, false);
-  require(streamed_parts.own == expected_base_own + 3 * (size_t(5) * kPerSeg),
-          "dense_ring_headroom: pure streamed flat plans reserve D * (kGraphBytes + fork surcharge) each");
-  require(streamed_parts.batch == base.batch,
-          "dense_ring_headroom: batch graph share is unaffected by segmented headroom");
-  const GraphRoom streamed_room = graph_room(s, false);
-  require(streamed_room.own == streamed_parts.own + streamed_parts.own / kGraphPoolPart &&
-              streamed_room.batch == streamed_parts.batch + streamed_parts.batch / kGraphPoolPart,
-          "dense_ring_headroom: graph_room applies pool slack over segmented headroom");
+  require(paged::paged_dense_max_extra_segments(&m, &flat_plain) == 5 &&
+              paged::paged_dense_max_extra_segments(&m, &flat_wide) == 5 &&
+              paged::paged_dense_max_extra_segments(&m, &flat_over_max) == 5 &&
+              paged::paged_dense_max_extra_segments(&m, &adaptive) == 0,
+          "dense_ring_headroom: pure streamed fallback yields D extra segments on flat plans, 0 on adaptive");
+  const GraphRoom small_parts = graph_keep_parts(s, false);
+  require(small_parts.own == expected_base_own && small_parts.batch == base.batch,
+          "dense_ring_headroom: single-plan envelope adds zero phantom bytes when sum(base) >= max_seg_solo");
 
-  // 2) cpu_split capable layers: mark 3 of the 5 dense_weights as CPU-MLP capable (cpu_hi > cpu_lo).
-  //    Narrow flat plans (rows <= FLYX_MAX_ROWS) can split post-MLP nodes/tail -> (5 + 3) = 8 extra segments each;
-  //    wide flat plans (rows > FLYX_MAX_ROWS) never run eager CPU MLP -> still 5 extra segments.
   for (size_t i = 2; i < 5; ++i) m.paged_weights->dense_objs[i].cpu_hi = 4096;
-  const GraphRoom cpu_parts = graph_keep_parts(s, false);
-  const size_t expected_cpu_extra = 2 * (size_t(8) * kPerSeg) + size_t(5) * kPerSeg;
-  require(cpu_parts.own == expected_base_own + expected_cpu_extra && cpu_parts.batch == base.batch,
-          "dense_ring_headroom: cpu_split adds extra segments for rows <= FLYX_MAX_ROWS and not wide plans");
+  require(paged::paged_dense_max_extra_segments(&m, &flat_plain) == 6 &&
+              paged::paged_dense_max_extra_segments(&m, &flat_wide) == 6 &&
+              paged::paged_dense_max_extra_segments(&m, &flat_over_max) == 5,
+          "dense_ring_headroom: cpu_split fallback yields D + 1 for rows <= FLYX_MAX_ROWS and D for wide plans");
 
-  // 3) Avoid double-counting when a plan was already counted while segmented: recount flat_plain with
-  //    3 extra graphed segments and 2 extra forked segments already priced inside `count`.
+  // 2) Large-L (52 dense layers) where max_seg_solo dominates sum(base): verify forks_at_count bounds max_fork_extra,
+  //    graph_room applies pool slack, and recounting a segmented plan leaves both own and batch strictly invariant.
+  for (int l = 5; l < 52; ++l) add_obj(paged::ObjectClass::dense_weights, l, /*cpu_hi=*/4096);
+  require(paged::paged_dense_max_extra_segments(&m, &flat_plain) == 53 &&
+              paged::paged_dense_max_extra_segments(&m, &flat_over_max) == 52,
+          "dense_ring_headroom: 52-layer dense model yields L + 1 = 53 narrow and L = 52 wide");
+
+  // With forks_at_count == 0 (no side-stream forks): max_fork_extra == 0 -> max_seg = 53 * kGraphBytes.
+  const GraphRoom no_fork_parts = graph_keep_parts(s, false);
+  const size_t expected_no_fork = count + heads + size_t(53) * kGraphBytes;
+  require(no_fork_parts.own == expected_no_fork && no_fork_parts.batch == base.batch,
+          "dense_ring_headroom: forks_at_count == 0 reserves zero fork surcharge");
+  const GraphRoom no_fork_room = graph_room(s, false);
+  require(no_fork_room.own == no_fork_parts.own + no_fork_parts.own / kGraphPoolPart &&
+              no_fork_room.batch == no_fork_parts.batch + no_fork_parts.batch / kGraphPoolPart,
+          "dense_ring_headroom: graph_room applies pool slack over single-plan segmented envelope");
+
+  // forks_at_count == 1 still has at most 1 forked segment -> max_fork_extra == 0.
   m.gather_flips.fetch_add(1);
-  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, /*extra_segs=*/3, /*extra_fork_segs=*/2);
-  const GraphRoom partial_parts = graph_keep_parts(s, false);
-  const size_t flat_plain_rem = (8 - 3) * kGraphBytes + (8 - 2) * kSegForkSurcharge;
-  require(partial_parts.own == expected_base_own + flat_plain_rem + size_t(8) * kPerSeg + size_t(5) * kPerSeg,
-          "dense_ring_headroom: subtracts already-counted extra segments and forked segments without double-counting");
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, 0, 0, /*forks=*/1);
+  require(graph_keep_parts(s, false).own == expected_no_fork,
+          "dense_ring_headroom: forks_at_count == 1 bounds max_fork_extra to 0");
 
-  // Counted at full worst-case segmentation (8 extra segments, 8 extra forked segments): 0 remaining headroom.
+  // forks_at_count == 10 bounds max_fork_extra to min(53, 9) = 9.
   m.gather_flips.fetch_add(1);
-  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, /*extra_segs=*/8, /*extra_fork_segs=*/8);
-  const GraphRoom full_parts = graph_keep_parts(s, false);
-  require(full_parts.own == expected_base_own + size_t(8) * kPerSeg + size_t(5) * kPerSeg,
-          "dense_ring_headroom: fully segmented count adds zero redundant headroom");
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, 0, 0, /*forks=*/10);
+  const size_t expected_10_forks = count + heads + size_t(53) * kGraphBytes + size_t(9) * kSegForkSurcharge;
+  const GraphRoom load_10_forks = graph_keep_parts(s, false);
+  require(load_10_forks.own == expected_10_forks && load_10_forks.batch == base.batch,
+          "dense_ring_headroom: forks_at_count == 10 bounds max_fork_extra to 9");
 
-  // 4) Adaptive drafter + subsumed flat plans on paged dense_weights (page_spill_auto == false):
-  //    load-time seq_size() (paged_streamed_dense_decode == false) reserves max(adaptive, sum(subsumed flat + headroom))
-  //    so a later phase-1 dense spill flipping may_stop_on_device to false never grows live graph_keep() past seq_size().
+  // Recounting flat_plain while segmented (K = 1, 20, 53 extra segments, up to 9 extra forked segments):
+  // live graph_keep_parts().own and .batch stay strictly invariant (never exceed load-time seq_size).
+  for (const auto& [k_seg, k_fork] : {std::pair<size_t, size_t>{1, 0}, std::pair<size_t, size_t>{20, 5},
+                                      std::pair<size_t, size_t>{53, 9}}) {
+    const size_t seg_bytes = count + k_seg * kGraphBytes + k_fork * kSegForkSurcharge;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &flat_plain, seg_bytes, m.gather_flips.load(), false, k_seg, k_fork, /*forks=*/10);
+    const GraphRoom recounted = graph_keep_parts(s, false);
+    require(recounted.own == load_10_forks.own && recounted.batch == load_10_forks.batch,
+            "dense_ring_headroom: recounting segmented plan keeps own and batch strictly invariant");
+  }
+
+  // forks_at_count == 200 saturates max_fork_extra at max_extra (53).
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, 0, 0, /*forks=*/200);
+  const size_t expected_200_forks = count + heads + size_t(53) * kPerSeg;
+  require(graph_keep_parts(s, false).own == expected_200_forks,
+          "dense_ring_headroom: large forks_at_count caps max_fork_extra at max_extra");
+  // Reset flat_plain back to unsegmented 0 forks for adaptive/subsumed check below.
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, 0, 0, /*forks=*/0);
+
+  // 3) Adaptive drafter + subsumed flat plans on paged dense_weights:
+  //    load-time seq_size() (paged_streamed_dense_decode == false) reserves
+  //    max(other_base + max(adaptive, sum(subsumed_base)), max_seg_solo) so a later phase-1 dense spill
+  //    flipping may_stop_on_device to false never grows live graph_keep() past seq_size().
   flyx_plan sub1{}, sub3{};
   auto init_sub = [&](flyx_plan& p, int width) {
     p.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, width, 0});
@@ -479,18 +515,134 @@ void dense_ring_headroom() {
   };
   init_sub(sub1, 1);
   init_sub(sub3, 3);
-  const size_t sub_sum = 2 * (count + heads + size_t(8) * kPerSeg);
+  const size_t sub_base_sum = 2 * (count + heads);
   const size_t ad_room = count + 3 * heads;
+  const size_t load_base = 3 * (count + heads) + std::max(ad_room, sub_base_sum);
   const GraphRoom env_load = graph_keep_parts(s, false);
-  require(env_load.own == (full_parts.own - ad_room) + std::max(ad_room, sub_sum),
-          "dense_ring_headroom: adaptive drafter on paged dense_weights reserves max(adaptive, subsumed flats)");
+  require(env_load.own == std::max(load_base, expected_no_fork),
+          "dense_ring_headroom: adaptive drafter envelope combines max(adaptive, subsumed_base) with max_seg_solo");
   m.paged_streamed_dense_decode = true;
   const GraphRoom env_spilled = graph_keep_parts(s, false);
-  require(env_spilled.own == (full_parts.own - ad_room) + sub_sum && env_spilled.own <= env_load.own,
+  const size_t spill_base = 3 * (count + heads) + sub_base_sum;
+  require(env_spilled.own == std::max(spill_base, expected_no_fork) && env_spilled.own <= env_load.own,
           "dense_ring_headroom: spilling dense layers unsubsumes flat plans within load-time envelope");
   m.paged_streamed_dense_decode = false;
 
+  // 4) active_graph_keep() honors lent batch room: when FLYX_ROUND_GRAPHS_BATCH is cleared (segmented dense plan),
+  //    active_graph_keep() returns parts.own alone and make_graph_room() refuses to spill into lent batch memory.
+  const GraphRoom full_keep = graph_keep_parts(s, false);
+  require(full_keep.batch > 0, "dense_ring_headroom: batch share is nonzero");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
+  require(active_graph_keep(s) == full_keep.own + full_keep.batch && active_graph_keep(s) == graph_keep(s),
+          "dense_ring_headroom: active_graph_keep includes batch when BATCH bit is set");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN;
+  require(active_graph_keep(s) == full_keep.own,
+          "dense_ring_headroom: active_graph_keep excludes lent batch room when BATCH bit is cleared");
+  s.graph_held = full_keep.own;
+  require(!make_graph_room(&s, 1),
+          "dense_ring_headroom: make_graph_room refuses to spill past parts.own into lent batch memory");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
+  require(make_graph_room(&s, 1),
+          "dense_ring_headroom: make_graph_room allows using batch share when BATCH bit is set");
+  s.graph_held = 0;
+
   for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive, &sub1, &sub3}) forget_graphs(&m, p);
+
+  // 5) Exact node-sequence verification of paged_dense_max_extra_segments() with block_to_dense populated:
+  //    verify L = 1 (L + 1 = 2) and L = 4 (L + 1 = 5), and exhaustively check all 3^4 = 81 {resident, streamed,
+  //    cpu_split} assignments against decode_dense_plan_segments() for soundness and exact tightness.
+  for (int L : {1, 4}) {
+    flyx_bmodel dm(options);
+    dm.graph_prices = graph_prices(120);
+    // Blocks: 0 = Embed, [1 + 2*l] = L_l.Attn, [2 + 2*l] = L_l.Mlp, [1 + 2*L] = Head.
+    const int n_blocks = 2 + 2 * L;
+    dm.blocks.resize(static_cast<size_t>(n_blocks));
+    dm.blocks[0].emplace<EmbedBlock>();
+    for (int l = 0; l < L; ++l) {
+      dm.blocks[static_cast<size_t>(1 + 2 * l)].emplace<AttnBlock>();
+      dm.blocks[static_cast<size_t>(2 + 2 * l)].emplace<MlpBlock>();
+    }
+    dm.blocks[static_cast<size_t>(1 + 2 * L)].emplace<HeadBlock>();
+
+    dm.paged_weights.reset(new paged::PagedWeightsState);
+    dm.paged_weights->migrated = true;
+    auto push_dense_obj = [&](paged::ObjectClass kind, int layer, std::vector<int> blks, size_t cpu_hi) {
+      const size_t idx = dm.paged_weights->dense_objs.size();
+      paged::DenseObject o;
+      o.kind = kind;
+      o.layer_index = layer;
+      o.blocks = blks;
+      o.cpu_lo = 0;
+      o.cpu_hi = cpu_hi;
+      dm.paged_weights->dense_objs.push_back(std::move(o));
+      for (int bi : blks) dm.paged_weights->block_to_dense[bi] = idx;
+    };
+    push_dense_obj(paged::ObjectClass::embed_weights, -1, {0}, 0);
+    for (int l = 0; l < L; ++l)
+      push_dense_obj(paged::ObjectClass::dense_weights, l, {1 + 2 * l, 2 + 2 * l}, /*cpu_hi=*/4096);
+    push_dense_obj(paged::ObjectClass::head_weights, -1, {1 + 2 * L}, 0);
+
+    auto init_dense_plan = [&](flyx_plan& p, int width) {
+      p.m = &dm;
+      p.phase = FLYX_PHASE_ROUND;
+      p.width = width;
+      for (int bi = 0; bi < n_blocks; ++bi) {
+        p.nodes.push_back(flyx_node{FLYX_NODE_RUN, bi, 0, 0});
+        p.block.push_back(&dm.blocks[static_cast<size_t>(bi)]);
+        p.impl.push_back(nullptr);
+      }
+      p.nodes.push_back(flyx_node{FLYX_NODE_ACCEPT, -1, 0, 0});
+      p.block.push_back(nullptr);
+      p.impl.push_back(nullptr);
+      p.nodes.push_back(flyx_node{FLYX_NODE_COMMIT, -1, 0, 0});
+      p.block.push_back(nullptr);
+      p.impl.push_back(nullptr);
+    };
+    flyx_plan p_narrow{}, p_wide{};
+    init_dense_plan(p_narrow, 0);
+    init_dense_plan(p_wide, FLYX_MAX_ROWS);
+    const size_t bound_narrow = paged::paged_dense_max_extra_segments(&dm, &p_narrow);
+    const size_t bound_wide = paged::paged_dense_max_extra_segments(&dm, &p_wide);
+    require(bound_narrow == static_cast<size_t>(L + 1) && bound_wide == static_cast<size_t>(L),
+            "dense_ring_headroom: node-walking bound yields L + 1 narrow and L wide");
+
+    int combos = 1;
+    for (int l = 0; l < L; ++l) combos *= 3;
+    size_t max_seen_narrow = 0, max_seen_wide = 0;
+    for (int mask = 0; mask < combos; ++mask) {
+      dm.paged_weights->dense_ring.member.clear();
+      bool any_ring = false, any_cpu = false;
+      int tmp = mask;
+      for (int l = 0; l < L; ++l) {
+        const int mode = tmp % 3;  // 0 = resident, 1 = streamed, 2 = cpu_split
+        tmp /= 3;
+        auto& mlp = std::get<MlpBlock>(dm.blocks[static_cast<size_t>(2 + 2 * l)]);
+        mlp.paged_cpu_mlp = (mode == 2);
+        if (mode == 1 || mode == 2) {
+          dm.paged_weights->dense_ring.member.insert(static_cast<size_t>(1 + l));
+          any_ring = true;
+        }
+        if (mode == 2) any_cpu = true;
+      }
+      dm.paged_streamed_dense_decode = any_ring;
+      dm.paged_any_cpu_dense_decode = any_cpu;
+      auto count_extra_graphed = [&](const flyx_plan& p, int rows) -> size_t {
+        const auto segs = paged::decode_dense_plan_segments(&dm, &p, rows);
+        size_t graphed = 0;
+        for (const auto& seg : segs)
+          if (!seg.eager_cpu_mlp) ++graphed;
+        return graphed > 1 ? graphed - 1 : 0;
+      };
+      const size_t en = count_extra_graphed(p_narrow, 1);
+      const size_t ew = count_extra_graphed(p_wide, FLYX_MAX_ROWS + 1);
+      require(en <= bound_narrow && ew <= bound_wide,
+              "dense_ring_headroom: bound holds over every 3^L {resident, streamed, cpu_split} assignment");
+      max_seen_narrow = std::max(max_seen_narrow, en);
+      max_seen_wide = std::max(max_seen_wide, ew);
+    }
+    require(max_seen_narrow == bound_narrow && max_seen_wide == bound_wide,
+            "dense_ring_headroom: bound is tight (achieved over 3^L assignments)");
+  }
 }
 
 void refusals() {
