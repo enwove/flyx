@@ -482,7 +482,7 @@ void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused
     if (gdp_norm)
       gdp_gated_norm_split(o, ld_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
     else
-      gdn_gated_norm_split(o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
+      gdn_gated_norm_split(o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs(), /*z_ready=*/true);
     gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
   } else {
     if (gdp_norm)
@@ -1678,7 +1678,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     } else if (out_f32) {
       gdn_gated_norm(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, rv.b.act, R, gd, st, opts(L).tuning);
     } else {
-      gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
+      gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs(),
+                           /*z_ready=*/true);
     }
     if (gdn_out_done) {
       // g.w_out already ran on sc.q8 / sc.row_scale above
@@ -1835,13 +1836,18 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!(fused_mixer && gd.ssm &&
           ssm_round_recur(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log,
                           g.dt_bias, bf, s->P, rv.b.gdn_o, R, L, tree))) {
-      gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-               R, st, -1, -1, tree);
-      gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      const Launch* pdl_L = fused_mixer ? &L : nullptr;
+      if (!(fused_mixer &&
+            gdn_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, bf,
+                          kSlotCur, g.A_log, g.dt_bias, s->P, R, st, -1, -1, 0, kSkipIfStopped, tree, &L))) {
+        gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur,
+                 s->P, R, st, -1, -1, tree);
+        gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      }
       if (!tree) {
         gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr,
-                  direct ? kSkipIfStopped : kSkipNever, st);
-      } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st)) {
+                  direct ? kSkipIfStopped : kSkipNever, st, pdl_L);
+      } else if (!gdn_recur_tree(sb.S, sb.s_stride, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, tree, st, pdl_L)) {
         throw std::runtime_error("tree rounds: a gated delta net of key dim " + std::to_string(gd.dk) +
                                  " (16 to 128 with an aligned state are taken)");
       }

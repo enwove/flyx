@@ -378,6 +378,7 @@ void run_shard_attention() {
   for (int rows = 1; rows <= 8; ++rows) test_gdn(GdnDims{16, 32, 128, 128, 4, 0, true}, rows, 1e-5);
   test_gdn(GdnDims{16, 48, 128, 128, 4}, 8, 1e-5);
   test_gdn_fold_piece();  // gdn_fold_due's layers a launch: its rule on several GPUs, its launches on this one
+  test_gdn_round_pipeline();  // PDL round & tree pipeline (conv_prep_round + recur_lanes + gated_norm_warp)
   for (const bool bf16_rows : {false, true}) {
     test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
     test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block
@@ -498,6 +499,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
     if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
     if (std::strcmp(argv[2], "swiglu_vec4") == 0) filtered_test = test_swiglu_vec4;
+    if (std::strcmp(argv[2], "gdn_round_pipeline") == 0) filtered_test = test_gdn_round_pipeline;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -515,7 +517,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache|head_screen|swiglu_vec4]\n");
+                 "expert_cache|head_screen|swiglu_vec4|gdn_round_pipeline]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

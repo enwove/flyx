@@ -81,11 +81,16 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
     return;
   const float* b = proj + C + vd;
   const float* a = b + gd.updates * gd.nv;  // b: a row's u nv betas' inputs
-  gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
-           st);
-  gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
+  const Launch* pdl_L = fused_recur ? &L : nullptr;
+  if (!(fused_recur &&
+        gdn_conv_prep(proj, v.ld_proj, b, a, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, bf, kSlotCur,
+                      g.A_log, g.dt_bias, s->P, ps.rows, st, -1, -1, 0, kSkipIfStopped, nullptr, &L))) {
+    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
+             ps.rows, st);
+    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
+  }
   gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + first * vd, ps.rows, nullptr,
-            direct ? kSkipIfStopped : kSkipNever, st);
+            direct ? kSkipIfStopped : kSkipNever, st, pdl_L);
 }
 
 void own_node(const Pass& ps, size_t k, cudaStream_t st) {

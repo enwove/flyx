@@ -106,13 +106,15 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);  // bf16 rows (gdn_conv's)
-// gdn_conv then gdn_prep in one kernel for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8, one update; else
-// false and nothing launched): the bits of the two, without the raw q and k rows in memory.  r_step: rows a block
-// takes (0 = the launcher's choice; any value gives the same bits).
+// gdn_conv then gdn_prep in one kernel: for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8, one update;
+// r_step: rows a block takes, 0 = the launcher's choice), or for a round (rows <= 16, bufs.slot_stride > 0 and/or
+// tree / L / skip set; k_gdn_conv_prep_round with PDL preload of conv_w, win, A_log and dt_bias ahead of pdl_wait()):
+// the bits of the two, without the raw q and k rows in memory.  False: shapes not taken (nothing launched).
 bool gdn_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
-                   int snap_sel = -1, int snap_row = -1, int r_step = 0);
+                   int snap_sel = -1, int snap_row = -1, int r_step = 0, int skip = kSkipNever,
+                   const TreeRows* tree = nullptr, const Launch* L = nullptr);
 bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
@@ -123,14 +125,16 @@ bool ssm_takes(const GdnDims& d);
 // A row decays S once by exp(g), then takes d.updates delta steps; its output is read after the last.
 // d.updates: 1 or 3.
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
-// skip: a SkipWhen (true = kSkipIfNoop).
+// skip: a SkipWhen (true = kSkipIfNoop).  L non-null (pdl): programmatic dependent launch preloading state S before
+// pdl_wait() for output rounds of up to 16 rows.
 void gdn_recur(float* S, size_t s_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
-               float* out, int rows, const int* rows_dev, int skip, cudaStream_t st);
+               float* out, int rows, const int* rows_dev, int skip, cudaStream_t st, const Launch* L = nullptr);
 // A tree round's recurrence: row r from its parent's state, every row's arithmetic gdn_recur's (where a row's parent
 // is not the row before it, the slot's state again and the parent's path replayed); no state written.  False: shapes
-// it does not take (gdn_recur's lanes kernel's: key dims 16 to 128, an aligned state; up to 16 rows).
+// it does not take (gdn_recur's lanes kernel's: key dims 16 to 128, an aligned state; up to 16 rows).  L non-null
+// (pdl): programmatic dependent launch preloading state S before pdl_wait().
 bool gdn_recur_tree(const float* S, size_t s_stride, int in_sel, GdnBufs bufs, int bufs_sel, const DevParams* P,
-                    float* out, int rows, const TreeRows* tree, cudaStream_t st);
+                    float* out, int rows, const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr);
 // Prefill: the recurrence over `rows` rows in chunks of gdn_chunk_align()
 // positions aligned to absolute positions (pos0: the position of row 0), on
 // bf16 tensor cores (each product's inputs split into a high part and its
@@ -185,8 +189,10 @@ int gdn_fold_piece(const GdnDims& d, int sms);
 void gdn_compact(const GdnLayer* layers, int n, GdnBufs bufs, const DevParams* P, const TreeRows* tree,
                  cudaStream_t st);
 // y = rmsnorm(o per head, w) * silu(z)   (o: [rows, nv*dv])
+// L non-null: 1-warp-per-head zero-barrier PDL kernel for dv in {32, 64, 96, 128} (z_ready: z was finalized before
+// the immediately preceding kernel, so preload z alongside static w before pdl_wait()).
 void gdn_gated_norm(const float* o, const float* z, int ld_z, const float* w, float eps, float* y, int rows,
-                    GdnDims d, cudaStream_t st, int sku = -1);
+                    GdnDims d, cudaStream_t st, int sku = -1, const Launch* L = nullptr, bool z_ready = false);
 // z, and o too, in bf16 rows (gdn_conv's and gdn_chunk_all16's): on the converted values, the bits of float32 rows
 // holding them.  bf16 o: not a Mamba-2 block's (d.ssm).
 void gdn_gated_norm(const float* o, const bf16* z, int ld_z, const float* w, float eps, float* y, int rows,
@@ -221,9 +227,9 @@ bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win,
                      size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, GdnBufs bufs,
                      const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree = nullptr);
 void gdn_gated_norm_split(const float* o, const float* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
-                          const Launch& L, bool q8 = false);
+                          const Launch& L, bool q8 = false, bool z_ready = false);
 void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
-                          const Launch& L, bool q8 = false);  // z: bf16 rows (gdn_conv's bf16 overload)
+                          const Launch& L, bool q8 = false, bool z_ready = false);  // z: bf16 rows (gdn_conv's bf16 overload)
 
 // ---- the gated delta product (gdn.cu) ----
 // The gated norm of a gated delta product's output: y = rmsnorm(o * act(z); w_h, eps) per value head h where

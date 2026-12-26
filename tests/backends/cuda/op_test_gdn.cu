@@ -7457,4 +7457,540 @@ void test_hc_prefill_tma_mix() {
   }
 }
 
+namespace {
+
+TreeRows make_gdn_test_tree(int rows) {
+  TreeRows t{};
+  t.n = rows;
+  t.depth[0] = 0;
+  t.path[0][0] = 0;
+  // Deterministic branching tree mixing contiguous chains and multi-depth jumps so both ancestor conv taps and
+  // recurrence state reloads are exercised.
+  for (int r = 1; r < rows; ++r) {
+    int parent = 0;
+    if (r == 1) parent = 0;
+    else if (r == 2) parent = 0;
+    else if (r == 3) parent = 1;
+    else if (r == 4) parent = 3;
+    else if (r == 5) parent = 2;
+    else if (r == 6) parent = 4;
+    else if (r == 7) parent = 1;
+    else parent = (r % 3 == 0) ? (r - 1) : ((r - 1) / 3);
+    const int d = t.depth[parent] + 1;
+    t.depth[r] = d;
+    for (int e = 0; e < d; ++e) t.path[r][e] = t.path[parent][e];
+    t.path[r][d] = static_cast<unsigned char>(r);
+  }
+  return t;
+}
+
+void gdn_step_f64(const GdnDims& d, const double* row, const Vec& convw, const Vec& alog, const Vec& dtb, const Vec& gw,
+                  Vec& S, Vec& win, double* y_row) {
+  const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk;
+  Vec conv(size_t(C));
+  ops::conv_row(win.data(), row, convw.data(), C, d.ck, conv.data());
+  ops::conv_push(win.data(), row, C, d.ck);
+  for (int kh = 0; kh < d.nk; ++kh) {
+    ops::l2norm(&conv[size_t(kh) * d.dk], d.dk, 1e-6);
+    ops::l2norm(&conv[size_t(kd) + size_t(kh) * d.dk], d.dk, 1e-6);
+    for (int i = 0; i < d.dk; ++i) conv[size_t(kh) * d.dk + i] /= std::sqrt(double(d.dk));
+  }
+  for (int h = 0; h < d.nv; ++h) {
+    const int kh = d.key_head(h);
+    const double beta = ops::sigmoid(row[C + vd + h]);
+    double g = -std::exp(alog[size_t(h)]) * ops::softplus(row[C + vd + d.nv + h] + dtb[size_t(h)]);
+    if (d.g_min < 0.f && g < double(d.g_min)) g = double(d.g_min);
+    Vec o(size_t(d.dv)), on(size_t(d.dv));
+    ops::gdn_row(&S[size_t(h) * d.dv * d.dk], &conv[size_t(kh) * d.dk], &conv[size_t(kd) + size_t(kh) * d.dk],
+                 &conv[size_t(2) * kd + size_t(h) * d.dv], beta, g, d.dk, d.dv, o.data());
+    ops::rmsnorm(o.data(), gw.data(), d.dv, 1e-6, 0.0, on.data());
+    for (int j = 0; j < d.dv; ++j) {
+      const double z = row[C + h * d.dv + j];
+      y_row[size_t(h) * d.dv + j] = on[size_t(j)] * (d.sigmoid_output ? ops::sigmoid(z) : ops::silu(z));
+    }
+  }
+}
+
+bool same_f32_bits(const std::vector<float>& a, const std::vector<float>& b) {
+  return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+}
+
+std::vector<float> down_f32(const float* p, size_t n) {
+  CK(cudaDeviceSynchronize());
+  std::vector<float> f(n);
+  CK(cuda_copy(f.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+  return f;
+}
+
+bool split3_matches_f32(const Launch& L, const std::vector<float>& ref, int rows, int vd) {
+  CK(cudaDeviceSynchronize());
+  const Out o = split_out(L, rows, vd, false);
+  const size_t n = size_t(rows) * size_t(vd);
+  std::vector<uint16_t> hi(n), mid(n), lo(n);
+  CK(cuda_copy(hi.data(), o.hi, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(mid.data(), o.mid, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(lo.data(), o.lo, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < n; ++i) {
+    const float v = ref[i];
+    const uint16_t eh = bf16_bits_rn(v);
+    const float r = v - float(from_bf16(eh));
+    const uint16_t em = bf16_bits_rn(r);
+    const uint16_t el = bf16_bits_rn(r - float(from_bf16(em)));
+    if (hi[i] != eh || mid[i] != em || lo[i] != el) return false;
+  }
+  return true;
+}
+
+void test_gdn_round_pipeline_case(const GdnDims& d, const std::vector<int>& row_counts, bool check_trees,
+                                  bool check_graph_and_late) {
+  const int max_rows = *std::max_element(row_counts.begin(), row_counts.end());
+  const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, ld = C + vd + 2 * d.nv;
+  seed("gdn round pipeline", d.nk, d.nv, d.dk, d.dv, d.ck, d.sigmoid_output, int(-d.g_min), max_rows);
+  const Vec proj = randv(size_t(max_rows) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(size_t(d.nv), 0.5),
+            dtb = randv(size_t(d.nv), 0.5), S0 = randv(size_t(d.nv) * d.dv * d.dk, 0.2),
+            W0 = randv(size_t(d.ck - 1) * C);
+  Vec gw = randv(size_t(d.dv), 0.3);
+  for (double& x : gw) x += 1.0;
+
+  const size_t s_stride = S0.size(), w_stride = W0.size();
+  Vec S4(4 * s_stride, 0.0), W4(4 * w_stride, 0.0);
+  std::copy(S0.begin(), S0.end(), S4.begin() + s_stride);
+  std::copy(W0.begin(), W0.end(), W4.begin() + w_stride);
+  const std::vector<float> S4f = as_f32(S4), W4f = as_f32(W4);
+
+  float* dproj = up(proj);
+  float* dcw = up(convw);
+  float* dal = up(alog);
+  float* ddt = up(dtb);
+  float* dgw = up(gw);
+  float* dS = dev<float>(S4.size());
+  float* dW = dev<float>(W4.size());
+  float* dout = dev<float>(size_t(max_rows) * vd);
+  float* dy = dev<float>(size_t(max_rows) * vd);
+  GdnBufs bf = GdnBufs::round(std::max(16, max_rows), d);
+  bf.base = dev<float>(4 * bf.slot_stride);
+  bf.qn = dev<float>(size_t(bf.rows_cap) * kd);
+  DevParams* P = params(0, 1);
+
+  KernelOptions ko_pdl = opts(TL), ko_nopdl = opts(TL);
+  ko_pdl.pdl = true;
+  ko_nopdl.pdl = false;
+  Launch L_pdl = TL, L_nopdl = TL;
+  L_pdl.opt = &ko_pdl;
+  L_nopdl.opt = &ko_nopdl;
+
+  auto flag = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  const std::string shape_tag = "nk=" + std::to_string(d.nk) + " nv=" + std::to_string(d.nv) +
+                                " dk=" + std::to_string(d.dk) + " dv=" + std::to_string(d.dv) +
+                                " ck=" + std::to_string(d.ck) + (d.sigmoid_output ? " sig" : " silu") +
+                                (d.g_min < 0.f ? " floor" : "");
+
+  // Chain float64 reference across max_rows (prefix rows 0..R-1 give each R's reference).
+  Vec S_chain_f64 = S0, W_chain_f64 = W0, y_chain_f64(size_t(max_rows) * vd);
+  for (int r = 0; r < max_rows; ++r)
+    gdn_step_f64(d, &proj[size_t(r) * ld], convw, alog, dtb, gw, S_chain_f64, W_chain_f64,
+                 &y_chain_f64[size_t(r) * vd]);
+
+  std::vector<float> y_r16_pdl;
+  for (const int rows : row_counts) {
+    const size_t y_n = size_t(rows) * vd;
+    const size_t qn_n = size_t(rows) * kd;
+    const std::string rtag = shape_tag + " chain R=" + std::to_string(rows);
+
+    // 1. Unfused baseline (verify mode: next = -1).
+    CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+    CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+    CK(cudaMemset(dout, 0x5a, y_n * sizeof(float)));
+    CK(cudaMemset(dy, 0x5a, y_n * sizeof(float)));
+    gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, -1, kSkipIfStopped, bf, kSlotCur, P, rows, 0);
+    gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+    gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, rows, nullptr, kSkipNever, 0);
+    gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0);
+    const std::vector<float> y_ref = down_f32(dy, y_n);
+    const std::vector<float> rep_ref = down_f32(bf.base + bf.slot_stride, bf.floats());
+    const std::vector<float> qn_ref = down_f32(bf.qn, qn_n);
+    Q8Rows q8_ref{};
+    if (d.dv % 32 == 0) {
+      blocks_stage(dy, vd, vd, rows, TL, true);
+      q8_ref = q8_rows(rows, vd);
+    }
+
+    // 2. New fused + PDL pipeline (both pdl=false and pdl=true).
+    for (const bool use_pdl : {false, true}) {
+      const Launch& L = use_pdl ? L_pdl : L_nopdl;
+      const std::string ptag = rtag + (use_pdl ? " pdl=1" : " pdl=0");
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+      CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+      CK(cudaMemset(dout, 0x5a, y_n * sizeof(float)));
+      CK(cudaMemset(dy, 0x5a, y_n * sizeof(float)));
+      const bool took_cp =
+          gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur, -1, bf,
+                        kSlotCur, dal, ddt, P, rows, 0, -1, -1, 0, kSkipIfStopped, nullptr, &L);
+      flag(took_cp, ptag + ": gdn_conv_prep round accepted");
+      gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, rows, nullptr, kSkipNever, 0, &L);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0, -1, &L, /*z_ready=*/true);
+
+      const std::vector<float> y_got = down_f32(dy, y_n);
+      const std::vector<float> rep_got = down_f32(bf.base + bf.slot_stride, bf.floats());
+      const std::vector<float> qn_got = down_f32(bf.qn, qn_n);
+      const std::vector<float> S_got = down_f32(dS, S4.size());
+      const std::vector<float> W_got = down_f32(dW, W4.size());
+      if (use_pdl)
+        expect(ptag + " vs float64", Vec(y_got.begin(), y_got.end()),
+               Vec(y_chain_f64.begin(), y_chain_f64.begin() + std::ptrdiff_t(y_n)), 1e-5);
+      flag(same_f32_bits(y_got, y_ref) && same_f32_bits(rep_got, rep_ref) && same_f32_bits(qn_got, qn_ref) &&
+               same_f32_bits(S_got, S4f) && same_f32_bits(W_got, W4f),
+           ptag + ": 0-ULP y, replay, qn, S/W untouched");
+
+      // Split3 staging (bf16 planes) 0-ULP check.
+      poison_staged(rows, vd, false);
+      gdn_gated_norm_split(dout, dproj + C, ld, dgw, 1e-6f, rows, d, L, false, /*z_ready=*/true);
+      flag(split3_matches_f32(L, y_ref, rows, vd), ptag + ": split3 0-ULP vs unfused");
+
+      // Q8 staging 0-ULP check.
+      if (d.dv % 32 == 0) {
+        poison_staged(rows, vd, true);
+        gdn_gated_norm_split(dout, dproj + C, ld, dgw, 1e-6f, rows, d, L, true, /*z_ready=*/true);
+        flag(q8_rows(rows, vd) == q8_ref, ptag + ": Q8 staged 0-ULP vs blocks_stage");
+      }
+
+      if (use_pdl && rows == max_rows) y_r16_pdl = y_got;
+    }
+
+    // Gate 4: row-count invariance against max_rows (once max_rows is recorded, or checked after loop).
+    // Plain decode (next = kSlotNext) and P->stopped = 1 at R = 1.
+    if (rows == 1) {
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, kSlotNext, kSkipIfStopped, bf, kSlotCur, P, 1, 0);
+      gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, 1, 0);
+      gdn_recur(dS, s_stride, kSlotCur, kSlotNext, bf, kSlotCur, P, dout, 1, nullptr, kSkipIfStopped, 0);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, 1, d, 0);
+      const std::vector<float> yn_ref = down_f32(dy, size_t(vd));
+      const std::vector<float> Sn_ref = down_f32(dS, S4.size());
+      const std::vector<float> Wn_ref = down_f32(dW, W4.size());
+
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      const bool took_plain =
+          gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur, kSlotNext,
+                        bf, kSlotCur, dal, ddt, P, 1, 0, -1, -1, 0, kSkipIfStopped, nullptr, &L_pdl);
+      gdn_recur(dS, s_stride, kSlotCur, kSlotNext, bf, kSlotCur, P, dout, 1, nullptr, kSkipIfStopped, 0, &L_pdl);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, 1, d, 0, -1, &L_pdl, /*z_ready=*/true);
+      flag(took_plain && same_f32_bits(down_f32(dy, size_t(vd)), yn_ref) &&
+               same_f32_bits(down_f32(dS, S4.size()), Sn_ref) && same_f32_bits(down_f32(dW, W4.size()), Wn_ref),
+           shape_tag + " plain R=1 kSlotNext pdl=1: 0-ULP y, S, W");
+
+      // Stopped round (P->stopped == 1): leaves replay, qn, S, W untouched.
+      DevParams hp{};
+      hp.round = 1;
+      hp.stopped = 1;
+      DevParams* Ps = upload_values(&hp, 1);
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(bf.base + bf.slot_stride, 0x3f, bf.floats() * sizeof(float)));
+      CK(cudaMemset(bf.qn, 0x3f, size_t(kd) * sizeof(float)));
+      const std::vector<float> rep_before = down_f32(bf.base + bf.slot_stride, bf.floats());
+      const std::vector<float> qn_before = down_f32(bf.qn, size_t(kd));
+      gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur, kSlotNext, bf,
+                    kSlotCur, dal, ddt, Ps, 1, 0, -1, -1, 0, kSkipIfStopped, nullptr, &L_pdl);
+      gdn_recur(dS, s_stride, kSlotCur, kSlotNext, bf, kSlotCur, Ps, dout, 1, nullptr, kSkipIfStopped, 0, &L_pdl);
+      flag(same_f32_bits(down_f32(bf.base + bf.slot_stride, bf.floats()), rep_before) &&
+               same_f32_bits(down_f32(bf.qn, size_t(kd)), qn_before) && same_f32_bits(down_f32(dS, S4.size()), S4f) &&
+               same_f32_bits(down_f32(dW, W4.size()), W4f),
+           shape_tag + " stopped pdl=1: replay, qn, S, W untouched");
+      CK(cudaFree(Ps));
+    }
+  }
+
+  // Gate 4 chain row-count invariance: every shorter R matches prefix of max_rows bit-for-bit.
+  if (!y_r16_pdl.empty()) {
+    bool inv_ok = true;
+    for (const int rows : row_counts) {
+      if (rows == max_rows) continue;
+      const size_t y_n = size_t(rows) * vd;
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur, -1, bf,
+                    kSlotCur, dal, ddt, P, rows, 0, -1, -1, 0, kSkipIfStopped, nullptr, &L_pdl);
+      gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, rows, nullptr, kSkipNever, 0, &L_pdl);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0, -1, &L_pdl, /*z_ready=*/true);
+      const std::vector<float> y_sub = down_f32(dy, y_n);
+      if (std::memcmp(y_sub.data(), y_r16_pdl.data(), y_n * sizeof(float)) != 0) inv_ok = false;
+    }
+    flag(inv_ok, shape_tag + " Gate 4: all R prefix-identical to R=" + std::to_string(max_rows));
+  }
+
+  // 3. Tree topologies (--draft-trees) across row counts >= 2 (lanes-compatible dk only).
+  const bool lanes_ok = (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128);
+  if (check_trees && lanes_ok) {
+    for (const int rows : row_counts) {
+      if (rows < 2) continue;
+      const size_t y_n = size_t(rows) * vd, qn_n = size_t(rows) * kd;
+      const TreeRows htree = make_gdn_test_tree(rows);
+      TreeRows* dtree = upload_values(&htree, 1);
+      const std::string ttag = shape_tag + " tree R=" + std::to_string(rows);
+
+      // Float64 reference along each tree node's ancestor path.
+      Vec y_tree_f64(y_n, 0.0);
+      for (int r = 0; r < rows; ++r) {
+        Vec Sr = S0, Wr = W0, yr(size_t(vd), 0.0);
+        for (int e = 0; e <= htree.depth[r]; ++e)
+          gdn_step_f64(d, &proj[size_t(htree.path[r][e]) * ld], convw, alog, dtb, gw, Sr, Wr, yr.data());
+        std::copy(yr.begin(), yr.end(), y_tree_f64.begin() + std::ptrdiff_t(size_t(r) * vd));
+      }
+
+      // Unfused tree baseline.
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+      CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+      gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, -1, kSkipIfStopped, bf, kSlotCur, P, rows, 0, -1, -1, dtree);
+      gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+      const bool took_ref = gdn_recur_tree(dS, s_stride, kSlotCur, bf, kSlotCur, P, dout, rows, dtree, 0);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0);
+      const std::vector<float> y_ref = down_f32(dy, y_n);
+      const std::vector<float> rep_ref = down_f32(bf.base + bf.slot_stride, bf.floats());
+      const std::vector<float> qn_ref = down_f32(bf.qn, qn_n);
+      Q8Rows q8_ref{};
+      if (d.dv % 32 == 0) {
+        blocks_stage(dy, vd, vd, rows, TL, true);
+        q8_ref = q8_rows(rows, vd);
+      }
+
+      // New PDL tree pipeline (pdl=0 and pdl=1).
+      std::vector<float> y_tree_pdl;
+      for (const bool use_pdl : {false, true}) {
+        const Launch& L = use_pdl ? L_pdl : L_nopdl;
+        const std::string ptag = ttag + (use_pdl ? " pdl=1" : " pdl=0");
+        CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+        CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+        CK(cudaMemset(dout, 0x5a, y_n * sizeof(float)));
+        CK(cudaMemset(dy, 0x5a, y_n * sizeof(float)));
+        const bool took_cp =
+            gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur, -1, bf,
+                          kSlotCur, dal, ddt, P, rows, 0, -1, -1, 0, kSkipIfStopped, dtree, &L);
+        const bool took_rt = gdn_recur_tree(dS, s_stride, kSlotCur, bf, kSlotCur, P, dout, rows, dtree, 0, &L);
+        gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0, -1, &L, /*z_ready=*/true);
+        const std::vector<float> y_got = down_f32(dy, y_n);
+        const std::vector<float> rep_got = down_f32(bf.base + bf.slot_stride, bf.floats());
+        const std::vector<float> qn_got = down_f32(bf.qn, qn_n);
+        if (use_pdl) {
+          expect(ptag + " vs float64", Vec(y_got.begin(), y_got.end()), y_tree_f64, 1e-5);
+          y_tree_pdl = y_got;
+        }
+        flag(took_ref && took_cp && took_rt && same_f32_bits(y_got, y_ref) && same_f32_bits(rep_got, rep_ref) &&
+                 same_f32_bits(qn_got, qn_ref) && same_f32_bits(down_f32(dS, S4.size()), S4f) &&
+                 same_f32_bits(down_f32(dW, W4.size()), W4f),
+             ptag + ": 0-ULP y, replay, qn, S/W untouched");
+        if (d.dv % 32 == 0) {
+          poison_staged(rows, vd, true);
+          gdn_gated_norm_split(dout, dproj + C, ld, dgw, 1e-6f, rows, d, L, true, /*z_ready=*/true);
+          flag(q8_rows(rows, vd) == q8_ref, ptag + ": Q8 staged 0-ULP vs blocks_stage");
+        }
+      }
+
+      // Gate 4 tree-vs-chain path invariance at R = max_rows: every tree node equals decoding its path as a chain.
+      if (rows == max_rows) {
+        bool path_ok = true;
+        float* dpath_proj = dev<float>(size_t(rows) * ld);
+        for (int r = 0; r < rows; ++r) {
+          const int plen = htree.depth[r] + 1;
+          std::vector<float> pbuf(size_t(plen) * ld);
+          for (int e = 0; e < plen; ++e) {
+            const int src_r = int(htree.path[r][e]);
+            for (int c = 0; c < ld; ++c) pbuf[size_t(e) * ld + c] = float(proj[size_t(src_r) * ld + c]);
+          }
+          CK(cuda_copy(dpath_proj, pbuf.data(), pbuf.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          gdn_conv_prep(dpath_proj, ld, dpath_proj + C + vd, dpath_proj + C + vd + d.nv, ld, dcw, dW, w_stride,
+                        kSlotCur, -1, bf, kSlotCur, dal, ddt, P, plen, 0, -1, -1, 0, kSkipIfStopped, nullptr, &L_pdl);
+          gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, plen, nullptr, kSkipNever, 0, &L_pdl);
+          gdn_gated_norm(dout, dpath_proj + C, ld, dgw, 1e-6f, dy, plen, d, 0, -1, &L_pdl, /*z_ready=*/true);
+          const std::vector<float> yp = down_f32(dy + size_t(plen - 1) * vd, size_t(vd));
+          if (std::memcmp(yp.data(), y_tree_pdl.data() + size_t(r) * vd, size_t(vd) * sizeof(float)) != 0)
+            path_ok = false;
+        }
+        flag(path_ok, ttag + " Gate 4: every tree node 0-ULP == linear chain along ancestor path");
+        CK(cudaFree(dpath_proj));
+      }
+
+      CK(cudaFree(dtree));
+    }
+  }
+
+  // 4. PDL Rule 5 late-writer poison test + CUDA Graph capture & warm replay (both chain R=16 and tree R=16).
+  if (check_graph_and_late && lanes_ok && d.dv % 32 == 0) {
+    const int rows = max_rows;
+    const size_t proj_bytes = size_t(rows) * ld * sizeof(float);
+    const size_t y_n = size_t(rows) * vd, qn_n = size_t(rows) * kd;
+    float* dproj_late = dev<float>(size_t(rows) * ld);
+    const TreeRows htree = make_gdn_test_tree(rows);
+    TreeRows* dtree = upload_values(&htree, 1);
+    cudaStream_t st = late_stream();
+    Launch L_late = L_pdl;
+    L_late.st = st;
+
+    for (const bool is_tree : {false, true}) {
+      const TreeRows* tr = is_tree ? dtree : nullptr;
+      const std::string ltag = shape_tag + (is_tree ? " tree" : " chain") + " R=" + std::to_string(rows);
+      // Baseline reference.
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+      CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+      gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, -1, kSkipIfStopped, bf, kSlotCur, P, rows, 0, -1, -1, tr);
+      gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+      if (is_tree) gdn_recur_tree(dS, s_stride, kSlotCur, bf, kSlotCur, P, dout, rows, tr, 0);
+      else gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, rows, nullptr, kSkipNever, 0);
+      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dy, rows, d, 0);
+      blocks_stage(dy, vd, vd, rows, TL, true);
+      const Q8Rows q8_ref = q8_rows(rows, vd);
+      const std::vector<float> rep_ref = down_f32(bf.base + bf.slot_stride, bf.floats());
+      const std::vector<float> qn_ref = down_f32(bf.qn, qn_n);
+
+      auto enqueue_pipeline = [&]() {
+        const LateSpan sp{dproj_late, dproj, proj_bytes};
+        write_late(&sp, 1, st);
+        gdn_conv_prep(dproj_late, ld, dproj_late + C + vd, dproj_late + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur,
+                      -1, bf, kSlotCur, dal, ddt, P, rows, st, -1, -1, 0, kSkipIfStopped, tr, &L_late);
+        if (is_tree) gdn_recur_tree(dS, s_stride, kSlotCur, bf, kSlotCur, P, dout, rows, tr, st, &L_late);
+        else gdn_recur(dS, s_stride, kSlotCur, -1, bf, kSlotCur, P, dout, rows, nullptr, kSkipNever, st, &L_late);
+        gdn_gated_norm_split(dout, dproj_late + C, ld, dgw, 1e-6f, rows, d, L_late, true, /*z_ready=*/true);
+      };
+
+      // Direct stream run with write_late poisoning proj (qkv + z + b + a).
+      CK(cuda_copy(dS, S4f.data(), S4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dW, W4f.data(), W4f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+      CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+      poison_staged(rows, vd, true);
+      CK(cudaDeviceSynchronize());
+      enqueue_pipeline();
+      CK(cudaStreamSynchronize(st));
+      flag(q8_rows(rows, vd) == q8_ref && same_f32_bits(down_f32(bf.base + bf.slot_stride, bf.floats()), rep_ref) &&
+               same_f32_bits(down_f32(bf.qn, qn_n), qn_ref),
+           ltag + " write_late PDL stream: 0-ULP Q8, replay, qn");
+
+      // CUDA Graph capture & 2x warm replay with write_late inside the graph.
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+      enqueue_pipeline();
+      CK(cudaStreamEndCapture(st, &graph));
+      CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      bool graph_ok = true;
+      for (int iter = 0; iter < 2; ++iter) {
+        CK(cudaMemset(bf.base, 0x5a, 4 * bf.slot_stride * sizeof(float)));
+        CK(cudaMemset(bf.qn, 0x5a, size_t(bf.rows_cap) * kd * sizeof(float)));
+        CK(cudaMemset(dout, 0x5a, y_n * sizeof(float)));
+        poison_staged(rows, vd, true);
+        CK(cudaDeviceSynchronize());
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        graph_ok = graph_ok && (q8_rows(rows, vd) == q8_ref) &&
+                   same_f32_bits(down_f32(bf.base + bf.slot_stride, bf.floats()), rep_ref) &&
+                   same_f32_bits(down_f32(bf.qn, qn_n), qn_ref);
+      }
+      flag(graph_ok, ltag + " write_late PDL CUDA graph (2x replay): 0-ULP Q8, replay, qn");
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaGraphDestroy(graph));
+    }
+
+    // Standalone gdn_gated_norm_split / gdn_gated_norm with z_ready=false: must wait before reading BOTH o and z
+    // (tested on both float32 z and bf16 z, on stream and inside a CUDA graph).
+    {
+      const Vec ov = randv(y_n), zv = randv(size_t(rows) * ld);
+      Vec zv16 = zv;
+      round_bf16(zv16);
+      float *do_src = up(ov), *dz_src = up(zv), *do_dst = dev<float>(y_n), *dz_dst = dev<float>(size_t(rows) * ld);
+      bf16 *dz16_src = up_bf16(zv16), *dz16_dst = dev<bf16>(size_t(rows) * ld);
+      gdn_gated_norm(do_src, dz_src, ld, dgw, 1e-6f, dy, rows, d, 0);
+      const std::vector<float> yf_ref = down_f32(dy, y_n);
+      blocks_stage(dy, vd, vd, rows, TL, true);
+      const Q8Rows q8f_ref = q8_rows(rows, vd);
+      gdn_gated_norm(do_src, dz16_src, ld, dgw, 1e-6f, dy, rows, d, 0);
+      blocks_stage(dy, vd, vd, rows, TL, true);
+      const Q8Rows q8h_ref = q8_rows(rows, vd);
+
+      const LateSpan spans_f32[2] = {{do_dst, do_src, y_n * sizeof(float)},
+                                     {dz_dst, dz_src, size_t(rows) * ld * sizeof(float)}};
+      const LateSpan spans_bf16[2] = {{do_dst, do_src, y_n * sizeof(float)},
+                                      {dz16_dst, dz16_src, size_t(rows) * ld * sizeof(bf16)}};
+      poison_staged(rows, vd, true);
+      CK(cudaDeviceSynchronize());
+      write_late(spans_f32, 2, st);
+      gdn_gated_norm_split(do_dst, dz_dst, ld, dgw, 1e-6f, rows, d, L_late, true, /*z_ready=*/false);
+      CK(cudaStreamSynchronize(st));
+      flag(q8_rows(rows, vd) == q8f_ref, shape_tag + " standalone gated_norm_split f32 z (z_ready=0) write_late: 0-ULP");
+
+      CK(cudaMemset(dy, 0x5a, y_n * sizeof(float)));
+      CK(cudaDeviceSynchronize());
+      write_late(spans_f32, 2, st);
+      gdn_gated_norm(do_dst, dz_dst, ld, dgw, 1e-6f, dy, rows, d, st, -1, &L_late, /*z_ready=*/false);
+      CK(cudaStreamSynchronize(st));
+      flag(same_f32_bits(down_f32(dy, y_n), yf_ref),
+           shape_tag + " standalone gated_norm f32 z (z_ready=0) write_late: 0-ULP");
+
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+      write_late(spans_bf16, 2, st);
+      gdn_gated_norm_split(do_dst, dz16_dst, ld, dgw, 1e-6f, rows, d, L_late, true, /*z_ready=*/false);
+      CK(cudaStreamEndCapture(st, &graph));
+      CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      poison_staged(rows, vd, true);
+      CK(cudaDeviceSynchronize());
+      CK(cudaGraphLaunch(exec, st));
+      CK(cudaStreamSynchronize(st));
+      flag(q8_rows(rows, vd) == q8h_ref,
+           shape_tag + " standalone gated_norm_split bf16 z (z_ready=0) write_late graph: 0-ULP");
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaGraphDestroy(graph));
+
+      for (void* p : {static_cast<void*>(do_src), static_cast<void*>(dz_src), static_cast<void*>(do_dst),
+                      static_cast<void*>(dz_dst), static_cast<void*>(dz16_src), static_cast<void*>(dz16_dst)})
+        CK(cudaFree(p));
+    }
+
+    CK(cudaFree(dproj_late));
+    CK(cudaFree(dtree));
+  }
+
+  for (void* p : {static_cast<void*>(dproj), static_cast<void*>(dcw), static_cast<void*>(dal), static_cast<void*>(ddt),
+                  static_cast<void*>(dgw), static_cast<void*>(dS), static_cast<void*>(dW), static_cast<void*>(dout),
+                  static_cast<void*>(dy), static_cast<void*>(bf.base), static_cast<void*>(bf.qn),
+                  static_cast<void*>(P)})
+    CK(cudaFree(p));
+}
+
+}  // namespace
+
+void test_gdn_round_pipeline() {
+  std::printf("gated delta net PDL round & tree pipeline (conv_prep_round + recur_lanes + gated_norm_warp)\n");
+  expect_dependents_start_early();
+  // Qwen4-35B-A3B exact shape (nk=16, nv=32, dk=128, dv=128, ck=4, sigmoid): R = 1, 4, 8, 9, 12, 16, chains + trees +
+  // write_late PDL poison + CUDA graph replay.
+  test_gdn_round_pipeline_case(GdnDims{16, 32, 128, 128, 4, 0, 1}, {1, 4, 8, 9, 12, 16}, true, true);
+  // SiLU + decay floor + U=2 (dv=64) + dk=64.
+  test_gdn_round_pipeline_case(GdnDims{2, 4, 64, 64, 4, 0, 0, 0, 1, -1.f}, {1, 9, 16}, true, true);
+  // U=3 (dv=96, non-power-of-2 runtime division) + generic ck=3 + dk=32.
+  test_gdn_round_pipeline_case(GdnDims{2, 4, 32, 96, 3, 0, 1}, {4, 9, 12}, true, false);
+  // U=1 (dv=32) + ck=2 + dk=16.
+  test_gdn_round_pipeline_case(GdnDims{2, 4, 16, 32, 2, 0, 0}, {1, 8, 16}, true, false);
+  // Partial value block (dv=48, fallback to k_gdn_gated_norm) and non-lanes key dim (dk=24, fallback to k_gdn_recur).
+  test_gdn_round_pipeline_case(GdnDims{2, 4, 64, 48, 4, 0, 0}, {9}, true, false);
+  test_gdn_round_pipeline_case(GdnDims{2, 2, 24, 32, 3, 0, 1}, {9}, false, false);
+}
+
 }  // namespace flyx::optest
