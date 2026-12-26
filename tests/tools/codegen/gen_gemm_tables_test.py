@@ -1794,7 +1794,40 @@ if text is not None:
               f"{{{sid}, 1, 4, 8, 1, 2, 8, 1, 1, 0}}", f"{{{sid}, 5, 6, 6, 2, 2, 6, 1, 1, 0}}",
               f"{{{sid}, 7, 8, 8, 2, 2, 8, 1, 1, 0}}", f"{{{sid}, 9, 12, 6, 2, 2, 6, 1, 1, 0}}",
               f"{{{sid}, 13, 16, 8, 2, 2, 8, 1, 1, 0}}",
-          ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+              f"{{{sid}, 1, 4, 8, 1, 2, 8, 2, 1, 256}}", f"{{{sid}, 5, 6, 6, 2, 2, 6, 2, 1, 256}}",
+              f"{{{sid}, 7, 8, 8, 2, 2, 8, 2, 1, 256}}", f"{{{sid}, 9, 12, 6, 2, 2, 6, 2, 1, 256}}",
+              f"{{{sid}, 13, 16, 8, 2, 2, 8, 2, 1, 256}}",
+              f"{{{sid}, 5, 6, 6, 2, 2, 6, 1, 2, 128}}",
+              f"{{{sid}, 5, 6, 6, 2, 2, 6, 2, 2, 128}}", f"{{{sid}, 7, 16, 8, 2, 2, 8, 2, 2, 128}}",
+          ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 32, 2, 128, 70}}", f"{{{sid}, 16, 2, 256, 70}}",
+          ], "RTX 5070 Ti emits its measured FP8/NVFP4 WR=1/WR=2 decode ranges and 70-split Muse/Qwen4 rules")
+    check(entries(text, "kBlocksRoundWide")[0].split(", ")[sid] == "32" and
+          entries(text, "kGdnAheadBlocks")[0].split(", ")[sid] == "8" and
+          entries(text, "kMixerAheadBlocks")[0].split(", ")[sid] == "4" and
+          entries(text, "kHeadScreen")[0].split(", ")[sid] == "1" and
+          entries(text, "kScatterAhead")[0].split(", ")[sid] == "1" and
+          entries(text, "kSideAhead")[0].split(", ")[sid] == "1" and
+          entries(text, "kContextBeside")[0].split(", ")[sid] == "1" and
+          entries(text, "kHcDownSlices")[0].split(", ")[sid] == "0" and
+          entries(text, "kHcUpRows4")[0].split(", ")[sid] == "0" and
+          entries(text, "kMoeGuUnits2")[0].split(", ")[sid] == "0" and
+          entries(text, "kSelectLoads16")[0].split(", ")[sid] == "0",
+          "RTX 5070 Ti emits its measured GPU-only decode switches and leaves omitted switches off")
+    committed_half = moe_down_half_reach(text)
+    sm120_b, any_b = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
+    for dt, want_r1, want_r2 in (("Q4_K", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ3_XXS", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ3_S", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ2_XXS", 1 << 2, 1 << 4),
+                                 ("IQ2_XS", 1 << 2, 1 << 4),
+                                 ("IQ2_S", 1 << 2, 1 << 4)):
+        di = gen.GGML_TYPES.index(dt)
+        check(committed_half[sm120_b][0][di] == want_r1 and committed_half[sm120_b][1][di] == want_r2 and
+              committed_half[any_b][0][di] == want_r1 and committed_half[any_b][1][di] == want_r2 and
+              all(committed_half[bi][0][di] == 0 and committed_half[bi][1][di] == 0
+                  for bi in range(len(gen.ARCH_BUCKETS)) if bi not in (sm120_b, any_b)),
+              f"RTX 5070 Ti moe_down half reachability for {dt} stays scoped to sm_120 and any buckets")
     s90 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
               f"{{{s90}, 1, 4, 8, 0, 3, 8, 1, 1, 0}}", f"{{{s90}, 5, 8, 6, 2, 2, 8, 1, 1, 0}}",
@@ -1857,7 +1890,7 @@ if text is not None:
           "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 88, "RTX 5070 Ti emits its 88 measured decode-once shape rules", len(do_5070))
+    check(len(do_5070) == 93, "RTX 5070 Ti emits its 93 measured decode-once shape rules", len(do_5070))
     do_owners = sorted({int(r[1:r.index(",")]) for r in do_all})
     do_measured = [i for i, match in enumerate(skus) if raw_tables[match.group(1)].get("blocks_decode_once")]
     check(do_owners == do_measured, "decode-once rules come only from the GPUs whose own table measured some",
@@ -1868,6 +1901,11 @@ if text is not None:
     check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ3_S, 39936, 6656, 512}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 4608, 6656, 384}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_S, 4608, 6656, 384}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ2_S, 4608, 6656, 768}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_Q4_K, 4608, 6656, 1536}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_Q5_K, 4608, 6656, 1536}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ4_XS, 12288, 2048, 257}}" in do_5070,
           "RTX 5070 Ti keeps distinct crossovers across 27B, Muse, and Qwen4 shapes", do_5070[:6])
     names = {}

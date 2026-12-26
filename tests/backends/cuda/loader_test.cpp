@@ -921,33 +921,36 @@ int own_table_of(int tuning, int arch_cc) {
 // names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
 // count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
 // 5090's).  A gated delta net's output projection asks from a count of its own (gemm_tuning_gdn_ahead_blocks): 8 on
-// the RTX 5090, whose gated delta nets' rounds were timed with it, none on the Server Edition, whose table names
-// ahead_blocks alone (timed on relative attention groups), and none on the GPUs above; so does a gated delta net or
-// attention block's input projection after a MoE block (gemm_tuning_mixer_ahead_blocks), 8 on the RTX 5090 alone.
+// the RTX 5090 and RTX 5070 Ti, whose gated delta nets' rounds were timed with it, none on the Server Edition, whose
+// table names ahead_blocks alone (timed on relative attention groups), and none on the GPUs above; so does a gated
+// delta net or attention block's input projection after a MoE block (gemm_tuning_mixer_ahead_blocks), 8 on the
+// RTX 5090 and 4 on the RTX 5070 Ti.
 // And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the blocks of its
 // wide rounds' relative attention: its table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
-  require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+  const int rtx5070ti = gemm_tuning_named("rtx5070ti");
+  require(rtx5090 >= 0 && rtx5070ti >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_ahead_blocks(rtx5070ti) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
           "the tables' blocks that ask L2 ahead");
-  require(gemm_tuning_gdn_ahead_blocks(rtx5090) == 8 &&
+  require(gemm_tuning_gdn_ahead_blocks(rtx5090) == 8 && gemm_tuning_gdn_ahead_blocks(rtx5070ti) == 8 &&
               gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 0 &&
               gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_gdn_ahead_blocks(-1) == 0,
-          "the tables' blocks that ask a gated delta net's output projection of L2 ahead: the RTX 5090's alone");
-  require(gemm_tuning_mixer_ahead_blocks(rtx5090) == 8 &&
+          "the tables' blocks that ask a gated delta net's output projection of L2 ahead");
+  require(gemm_tuning_mixer_ahead_blocks(rtx5090) == 8 && gemm_tuning_mixer_ahead_blocks(rtx5070ti) == 4 &&
               gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 0 &&
               gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_mixer_ahead_blocks(-1) == 0,
-          "the tables' blocks that ask a mixer's input projection of L2 ahead: the RTX 5090's alone");
+          "the tables' blocks that ask a mixer's input projection of L2 ahead");
   auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
   const char* const unnamed = "An sm_120 GPU no table names";
   bool by_arch = false;
@@ -963,11 +966,17 @@ void tuning_ahead_blocks() {
               gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8 &&
               gemm_tuning_mixer_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
           "the RTX 5090 asks from its own table's blocks");
+  require(gemm_tuning_auto("NVIDIA GeForce RTX 5070 Ti", 120, 120, &arch_cc, every) == rtx5070ti && arch_cc == 0 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 8 &&
+              gemm_tuning_mixer_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 4,
+          "the RTX 5070 Ti asks from its own table's blocks");
   // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
   // else 16.
   require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
+              gemm_tuning_round_wide(rtx5070ti) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtx5070")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
@@ -975,6 +984,7 @@ void tuning_ahead_blocks() {
   require(gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 5 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
+              gemm_tuning_rel_round_wide_least(rtx5070ti) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_rel_round_wide_least(-1) == 0,
@@ -6809,8 +6819,8 @@ void tuning_table_counts() {
           "a wide round's table values: the GPUs the table names, no option given");
   // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
   // the named table's counts, whichever GPU runs the test (and the blocks that ask a gated delta net's output
-  // projection, and a mixer's input projection, of L2 ahead: the RTX 5090's 8, none under the Server Edition's table,
-  // which names ahead_blocks alone).
+  // projection, and a mixer's input projection, of L2 ahead: the RTX 5090's 8 / 8 and RTX 5070 Ti's 8 / 4, none under
+  // the Server Edition's table, which names ahead_blocks alone).
   // A release build without a table's kernels for the loaded code refuses its name: that table's cell is left out.
   {
     struct Settled {
@@ -6825,6 +6835,7 @@ void tuning_table_counts() {
                              Settled{"tuning=rtxpro6000,mixer_ahead_blocks=8", {kRoundWideRows, 5}, 0, 8},
                              Settled{"tuning=rtxpro6000ws", {16, 0}, 0, 0},
                              Settled{"tuning=rtx5090", {kRoundWideRows, 5}, 8, 8},
+                             Settled{"tuning=rtx5070ti", {kRoundWideRows, 0}, 8, 4},
                              Settled{"tuning=defaults", {16, 0}, 0, 0}}) {
       BackendOptions o = resolved(c.text, {});
       std::string why;
@@ -6852,10 +6863,11 @@ void tuning_table_counts() {
 
 // A round's side stream goes ahead of the stream it forks from (BackendOptions::side_ahead: at the device's greatest
 // priority, its graphs with their kernels' priorities, a MoE round's shared expert on it from the layer's input read)
-// on the GPU whose own table names it, the one those rounds were timed on (the RTX 5090): no other table names it, the
-// tables that inherit the RTX 5090's take none, and neither does a GPU that runs a table as its architecture's nor a
-// GPU without a table, which keep the side stream at the default priority and the shared expert after the routing.
-// An option given stands on any GPU, and the options' line says it.  create_side makes its stream at the priority asked.
+// on the GPUs whose own tables name it, the ones those rounds were timed on (the RTX 5090 and RTX 5070 Ti): no other
+// table names it, the tables that inherit the RTX 5090's take none, and neither does a GPU that runs a table as its
+// architecture's nor a GPU without a table, which keep the side stream at the default priority and the shared expert
+// after the routing.  An option given stands on any GPU, and the options' line says it.  create_side makes its stream
+// at the priority asked.
 void tuning_side_ahead() {
   const std::string names = gemm_tuning_names();
   for (size_t at = 0; at < names.size();) {
@@ -6863,8 +6875,8 @@ void tuning_side_ahead() {
     const std::string name = names.substr(at, end - at);
     at = end + 2;
     const int tuning = gemm_tuning_named(name.c_str());
-    require(gemm_tuning_side_ahead(tuning) == (name == "rtx5090"),
-            ("table " + name + ": the side stream ahead on the GPU it was timed on alone").c_str());
+    require(gemm_tuning_side_ahead(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": the side stream ahead on the GPUs it was timed on alone").c_str());
     require(!gemm_tuning_side_ahead(own_table_of(tuning, 120)),
             ("table " + name + " as an architecture's: the side stream not ahead").c_str());
   }
@@ -6874,11 +6886,11 @@ void tuning_side_ahead() {
     int cc;
     bool ahead;  // the GPU's own table names side_ahead
   };
-  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070", 120, false},
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070 Ti", 120, true},
+                          Device{"NVIDIA GeForce RTX 5080", 120, false}, Device{"NVIDIA GeForce RTX 5070", 120, false},
                           Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
                           Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
-                          Device{"An sm_120 GPU no table names", 120, false},
-                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, false}, Device{"NVIDIA B200", 100, false},
+                          Device{"An sm_120 GPU no table names", 120, false}, Device{"NVIDIA B200", 100, false},
                           Device{"NVIDIA H100 80GB HBM3", 90, false}, Device{"NVIDIA GeForce RTX 4090", 89, false},
                           Device{"NVIDIA GeForce RTX 3090", 86, false}}) {
     const BackendOptions o = settled_on(d.name, d.cc);
@@ -6906,11 +6918,11 @@ void tuning_side_ahead() {
 
 // Whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows, and computes the shared
 // expert's gate, before it waits for their down projection (BackendOptions::scatter_ahead, hc_moe_scatter_rmsnorm's
-// inputs_ahead) is a schedule of the GPU whose own table names it, the one its rounds were timed on (the RTX 5090): no
-// other table names it, and the tables that inherit the RTX 5090's (the RTX PRO 6000 Blackwell's, the RTX 5070's), a
-// GPU that runs a table as its architecture's and a GPU without a table, with programmatic dependent launches or
-// without, read every input after the wait.  An option given stands on any GPU, a 0 against the table's too, and the
-// options' line says what a load runs.
+// inputs_ahead) is a schedule of the GPUs whose own tables name it, the ones their rounds were timed on (the RTX 5090
+// and RTX 5070 Ti): no other table names it, and the tables that inherit the RTX 5090's (the RTX PRO 6000 Blackwell's,
+// the RTX 5070's), a GPU that runs a table as its architecture's and a GPU without a table, with programmatic dependent
+// launches or without, read every input after the wait.  An option given stands on any GPU, a 0 against the table's
+// too, and the options' line says what a load runs.
 void tuning_scatter_ahead() {
   require(!BackendOptions{}.scatter_ahead && !resolved(nullptr, {}).scatter_ahead_given,
           "the options' own: the scatter's reads after its wait");
@@ -6920,8 +6932,8 @@ void tuning_scatter_ahead() {
     const std::string name = names.substr(at, end - at);
     at = end + 2;
     const int tuning = gemm_tuning_named(name.c_str());
-    require(gemm_tuning_scatter_ahead(tuning) == (name == "rtx5090"),
-            ("table " + name + ": the scatter's reads ahead of its wait on the GPU it was timed on alone").c_str());
+    require(gemm_tuning_scatter_ahead(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": the scatter's reads ahead of its wait on the GPUs it was timed on alone").c_str());
     require(!gemm_tuning_scatter_ahead(own_table_of(tuning, 120)),
             ("table " + name + " as an architecture's: the scatter's reads after its wait").c_str());
   }
@@ -6931,7 +6943,8 @@ void tuning_scatter_ahead() {
     int cc;
     bool ahead;  // the GPU's own table names scatter_ahead
   };
-  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070", 120, false},
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070 Ti", 120, true},
+                          Device{"NVIDIA GeForce RTX 5070", 120, false},
                           Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
                           Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
                           Device{"An sm_120 GPU no table names", 120, false},
@@ -6962,27 +6975,31 @@ void tuning_scatter_ahead() {
 }
 
 // Whether a target's Q8_0 head is held as planes (option head_screen, head_planes.cuh) is a GPU's own table's
-// (gemm_tuning_head_screen, take_table_counts): the RTX 5090's, where its rounds were timed.  No other table names it,
-// so a GPU that runs the RTX 5090's table as its architecture's, the RTX PRO 6000 Blackwell and a GPU without a table
-// keep the head as the file lays it out; the option given stands on any GPU, a 0 against the table's too; and the
-// options' line says what a load runs.
+// (gemm_tuning_head_screen, take_table_counts): the RTX 5090's and RTX 5070 Ti's, where their rounds were timed.  No
+// other table names it, so a GPU that runs the RTX 5090's table as its architecture's, the RTX PRO 6000 Blackwell and
+// a GPU without a table keep the head as the file lays it out; the option given stands on any GPU, a 0 against the
+// table's too; and the options' line says what a load runs.
 void tuning_head_screen() {
   require(!BackendOptions{}.head_screen && !resolved(nullptr, {}).head_screen_given,
           "the options' own: the head as the file lays it out");
   require(gemm_tuning_head_screen(gemm_tuning_named("rtx5090")) &&
+              gemm_tuning_head_screen(gemm_tuning_named("rtx5070ti")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtx5080")) &&
               !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000")) &&
               !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000ws")) &&
               !gemm_tuning_head_screen(gemm_tuning_named("rtx5070")) &&
               !gemm_tuning_head_screen(gemm_tuning_named("h100sxm")) && !gemm_tuning_head_screen(-1),
-          "the tables' head_screen: the RTX 5090's alone");
+          "the tables' head_screen: the RTX 5090's and RTX 5070 Ti's alone");
   const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions rtx5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120);
   const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
   const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
-  require(rtx5090.kernels.tuning_arch == 0 && rtx5090.head_screen &&
-              unnamed.kernels.tuning == gemm_tuning_named("rtx5090") && unnamed.kernels.tuning_arch == 120 &&
-              !unnamed.head_screen && !pro.head_screen && !taken(nullptr, nullptr, 0).head_screen,
-          "a Q8_0 head held as planes on the RTX 5090, not on a GPU that runs its table as its architecture's, the RTX "
-          "PRO 6000 Blackwell or a GPU without a table");
+  require(rtx5090.kernels.tuning_arch == 0 && rtx5090.head_screen && rtx5070ti.kernels.tuning_arch == 0 &&
+              rtx5070ti.head_screen && unnamed.kernels.tuning == gemm_tuning_named("rtx5090") &&
+              unnamed.kernels.tuning_arch == 120 && !unnamed.head_screen && !pro.head_screen &&
+              !taken(nullptr, nullptr, 0).head_screen,
+          "a Q8_0 head held as planes on the RTX 5090 and RTX 5070 Ti, not on a GPU that runs a table as its "
+          "architecture's, the RTX PRO 6000 Blackwell or a GPU without a table");
   const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "head_screen=0");
   const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "head_screen=1");
   require(off.head_screen_given && !off.head_screen && on.head_screen_given && on.head_screen &&
@@ -6990,6 +7007,7 @@ void tuning_head_screen() {
           "head_screen given: it stands against any table's");
   const std::string said = describe(rtx5090);
   require(said.find("head_screen=1") != std::string::npos &&
+              describe(rtx5070ti).find("head_screen=1") != std::string::npos &&
               describe(off).find("head_screen=0") != std::string::npos &&
               describe(on).find("head_screen=1") != std::string::npos &&
               describe(unnamed).find("head_screen") == std::string::npos,
@@ -7043,17 +7061,19 @@ void tuning_attn_far() {
     int cc;
     const char* table;  // null: none
     int arch;           // the compute capability it runs the table by; 0: by its name
+    bool defaults_line; // true where the table names no other describe()-visible counts/switches
   };
-  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0},
-                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120},
-                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0},
-                          Device{"NVIDIA B200", 100, nullptr, 0},
-                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0},
-                          Device{"NVIDIA L4", 89, "l4", 0},
-                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89},
-                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0},
-                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0},
-                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80}}) {
+  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0, true},
+                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120, true},
+                          Device{"NVIDIA GeForce RTX 5060 Ti", 120, "rtx5060ti", 0, true},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0, false},
+                          Device{"NVIDIA B200", 100, nullptr, 0, true},
+                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0, true},
+                          Device{"NVIDIA L4", 89, "l4", 0, true},
+                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89, true},
+                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0, true},
+                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0, true},
+                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80, true}}) {
     const BackendOptions o = settled_on(d.name, d.cc);
     require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
             (std::string(d.name) + ": the table it runs").c_str());
@@ -7061,8 +7081,11 @@ void tuning_attn_far() {
     int own_round = -1, own_pairs = -1;
     gemm_tuning_attn_far(o.kernels.tuning, &own_round, &own_pairs);
     const int pairs = d.arch ? 0 : own_pairs;
+    const std::string said = describe(o);
     require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == pairs &&
-                (pairs || describe(o) == "defaults"),
+                (d.defaults_line ? (pairs || said == "defaults")
+                                 : (said.find("attn_round_far") == std::string::npos &&
+                                    (pairs || said.find("attn_far_pairs") == std::string::npos))),
             (std::string(d.name) + ": no far tile on tensor cores, a prompt pass's far kernel by its own table alone")
                 .c_str());
     const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96,attn_far_pairs=4096");
@@ -7128,7 +7151,8 @@ void tuning_select_loads16() {
               !taken(nullptr, nullptr, 0).kernels.select_loads16,
           "the RTX 5090: its table's select_loads16, as its own table alone");
   for (const auto& [device, cc] :
-       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5080", 120},
+       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5070 Ti", 120},
+        std::pair{"NVIDIA GeForce RTX 5080", 120},
         std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
         std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89}, std::pair{"NVIDIA GeForce RTX 3090", 86},
         std::pair{"NVIDIA A100-PCIE-40GB", 80}})
@@ -7181,11 +7205,11 @@ void tuning_selector_pairs() {
 }
 
 // Whether a drafted round's context step on the rows kept runs beside its drafting (KernelOptions::context_beside,
-// kept_context) is a GPU's own table's switch (gemm_tuning_context_beside, take_table_counts): the RTX 5090's, the GPU
-// it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none, and neither does a GPU
-// that runs the RTX 5090's table as its architecture's nor one without a table: there the step runs ahead of the
-// drafting.  The option given stands on any GPU, a 0 against the table's too, and the options' line says what a load
-// runs.
+// kept_context) is a GPU's own table's switch (gemm_tuning_context_beside, take_table_counts): the RTX 5090's and
+// RTX 5070 Ti's, the GPUs it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none,
+// and neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a table: there the step
+// runs ahead of the drafting.  The option given stands on any GPU, a 0 against the table's too, and the options' line
+// says what a load runs.
 void tuning_context_beside() {
   require(!KernelOptions{}.context_beside && !resolved(nullptr, {}).context_beside_given,
           "the options' own: the context step ahead of the drafting");
@@ -7195,18 +7219,21 @@ void tuning_context_beside() {
     const std::string name = names.substr(at, end - at);
     at = end + 2;
     const int tuning = gemm_tuning_named(name.c_str());
-    require(gemm_tuning_context_beside(tuning) == (name == "rtx5090"),
-            ("table " + name + ": context_beside on the GPU it was timed on alone").c_str());
+    require(gemm_tuning_context_beside(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": context_beside on the GPUs it was timed on alone").c_str());
     require(!gemm_tuning_context_beside(own_table_of(tuning, 120)),
             ("table " + name + " as an architecture's: no context_beside").c_str());
   }
   require(!gemm_tuning_context_beside(-1), "no table: no context_beside");
   const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions rtx5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120);
   const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
   require(rtx5090.kernels.context_beside && taken("rtx5090", nullptr, 0).kernels.context_beside &&
-              !taken("rtx5090", nullptr, 120).kernels.context_beside && !unnamed.kernels.context_beside &&
+              !taken("rtx5090", nullptr, 120).kernels.context_beside && rtx5070ti.kernels.context_beside &&
+              taken("rtx5070ti", nullptr, 0).kernels.context_beside &&
+              !taken("rtx5070ti", nullptr, 120).kernels.context_beside && !unnamed.kernels.context_beside &&
               !taken(nullptr, nullptr, 0).kernels.context_beside,
-          "the RTX 5090: its table's context_beside, as its own table alone");
+          "the RTX 5090 and RTX 5070 Ti: their tables' context_beside, as their own tables alone");
   for (const auto& [device, cc] :
        {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5080", 120},
         std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
@@ -7215,13 +7242,17 @@ void tuning_context_beside() {
     require(!settled_on(device, cc).kernels.context_beside,
             (std::string(device) + ": the context step ahead of the drafting").c_str());
   const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "context_beside=0");
+  const BackendOptions off_5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120, "context_beside=0");
   const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "context_beside=1");
-  require(off.context_beside_given && !off.kernels.context_beside && on.context_beside_given &&
-              on.kernels.context_beside && taken(nullptr, "context_beside=1", 0).kernels.context_beside,
+  require(off.context_beside_given && !off.kernels.context_beside && off_5070ti.context_beside_given &&
+              !off_5070ti.kernels.context_beside && on.context_beside_given && on.kernels.context_beside &&
+              taken(nullptr, "context_beside=1", 0).kernels.context_beside,
           "context_beside given: it stands against any table's");
   const std::string said = describe(rtx5090);
   require(said.find("context_beside=1") != std::string::npos &&
+              describe(rtx5070ti).find("context_beside=1") != std::string::npos &&
               describe(off).find("context_beside=0") != std::string::npos &&
+              describe(off_5070ti).find("context_beside=0") != std::string::npos &&
               describe(on).find("context_beside=1") != std::string::npos &&
               describe(unnamed).find("context_beside") == std::string::npos,
           ("context_beside in the options' line: where a table or the option sets it (" + said + ")").c_str());
