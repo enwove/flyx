@@ -456,17 +456,6 @@ void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, in
                            bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
                            int total_rows, const Launch& L);
 
-// Cold slots use a valid temporary expert until the CPU result replaces them.
-struct ResidentRoutes {
-  int* ids = nullptr;
-  int experts = 0;
-  int* host_ids = nullptr;
-  const float* input = nullptr;
-  float* host_input = nullptr;
-  int width = 0;
-  uint32_t* ticket = nullptr;
-  uint32_t generation = 0;
-};
 // A round's plan for gathering only its host-resident experts (ids: physical experts of `pairs` pairs, at most
 // kGatherPlanPairs).  Pair p keeps its id where resident[id], or once `copies` copies are taken; else its expert's
 // copy is `rank`, the experts' order of first occurrence, and p's id becomes split + rank.  copy_slot[p]: the copy pair
@@ -595,8 +584,7 @@ void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
-void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
-                   ResidentRoutes resident = {});
+void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st);
 // A prompt pass's grouping of its M routed pairs (eidx [M]; first >= 0: only those of experts [first, first + E), a
 // bank's) into sc's tasks of bm pairs (option moe_group_wide): one block of 1024 threads, or a cluster of such blocks
 // (passes take it where moe_group_cluster_takes(E)).  The same tasks either way; each expert's pairs fill its range in

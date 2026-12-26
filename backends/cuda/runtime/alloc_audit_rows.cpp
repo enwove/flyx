@@ -24,7 +24,7 @@ void row_extents(const RowBufs& b, const void* base, size_t total) {
       FLYX_AUDIT_FIELD(index_proj), FLYX_AUDIT_FIELD(index_selected), FLYX_AUDIT_FIELD(hc_wide),
       FLYX_AUDIT_FIELD(hc_norm), FLYX_AUDIT_FIELD(res_bank), FLYX_AUDIT_FIELD(prelude_cur),
       FLYX_AUDIT_FIELD(prelude_blocks), FLYX_AUDIT_FIELD(loop_bank),
-      FLYX_AUDIT_FIELD(loop_bank_out), FLYX_AUDIT_FIELD(loop_msg), FLYX_AUDIT_FIELD(inp_saved),
+      FLYX_AUDIT_FIELD(loop_bank_out), FLYX_AUDIT_FIELD(loop_msg),
       FLYX_AUDIT_FIELD(attn_in), FLYX_AUDIT_FIELD(ctrl_cat), FLYX_AUDIT_FIELD(ctrl_gate), FLYX_AUDIT_FIELD(ctrl_gf),
       FLYX_AUDIT_FIELD(ctrl_scratch), FLYX_AUDIT_FIELD(rel_q), FLYX_AUDIT_FIELD(rel_btab), FLYX_AUDIT_FIELD(sink),
       FLYX_AUDIT_FIELD(kv_conv), FLYX_AUDIT_FIELD(kv_dyn), FLYX_AUDIT_FIELD(post_raw), FLYX_AUDIT_FIELD(post_out),

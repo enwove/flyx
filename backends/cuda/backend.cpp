@@ -1580,7 +1580,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
-      resolved.host_room = opts->ple_host_room;
       resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
     std::string nvfp4_decode, expert_path;
@@ -1769,27 +1768,17 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m.reset();
     return fail_exception(e, "uploading weights: ");
   }
-  // Bind copied the draft-only experts' blocks to the GPU and to the offload's own host pages (which the estimate's
-  // host bytes count) and reads none of them later: their heap copy goes, so the model holds no host memory the
-  // estimate leaves out.
+  // Paged skeleton defers MTP MoE materialization to phase=2; keep requantized blocks alive until materialize.
   if (draft_blocks) {
-    if (m->skeleton) {
-      // Paged skeleton defers MTP MoE materialization to phase=2; keep requantized blocks alive until materialize.
-      DraftExperts* db = draft_blocks;
-      const bool verbose = m->verbose != 0;
-      m->release_draft_blocks = [db, verbose]() {
-        const uint64_t freed = db->release_blocks();
-        if (verbose)
-          std::fprintf(stderr,
-                       "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after materialize\n",
-                       double(freed) / (1 << 20));
-      };
-    } else {
-      const uint64_t freed = draft_blocks->release_blocks();
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
+    DraftExperts* db = draft_blocks;
+    const bool verbose = m->verbose != 0;
+    m->release_draft_blocks = [db, verbose]() {
+      const uint64_t freed = db->release_blocks();
+      if (verbose)
+        std::fprintf(stderr,
+                     "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after materialize\n",
                      double(freed) / (1 << 20));
-    }
+    };
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);

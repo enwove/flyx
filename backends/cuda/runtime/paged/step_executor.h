@@ -368,7 +368,6 @@ class StepExecutor {
   struct StagePending {
     StepPiece piece;
     size_t ring_off = 0;
-    size_t ring_len = 0;
     uint64_t seq = 0;
   };
   struct StageAlloc {

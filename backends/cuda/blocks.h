@@ -248,7 +248,6 @@ struct AttnBlock {
   Norm post_norm;
   bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
-  int in_lora_count() const { return separate_gate ? 4 : 3; }
   int out_lora_index() const { return separate_gate ? 4 : int(FLYX_LIN_O); }
   int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
   int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
@@ -342,7 +341,6 @@ struct HeadBlock {
   Lin wn;                      // the head as the file's NVFP4 planes (q null: none; w null then; bind native_fp4_head)
   Lin draft;                   // NVFP4 rows draft logits read (wn's own where the head is NVFP4); empty: w
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
-  bool coarse_paged = false;   // true when coarse lives inside a paged drafter_weights object (not m->alloc)
   Adapters lora;               // its own adapter (ABI 92): a_out [rank, hidden], b[0] [vocab rows, rank]
 };
 
@@ -644,7 +642,6 @@ struct MoeBlock {
   // Between migration and the first binding, the matrices have metadata but no group addresses.
   std::shared_ptr<const PagedExpertLayer> described_experts;
   uint32_t* route_histogram = nullptr;
-  const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f;
@@ -749,7 +746,6 @@ struct DSparkBlock {
   BlockMat markov_w1_blk{};         // packed GGML blocks for markov_w1 (data null: bf16)
   Lin markov_w2;                    // [vocab_out, markov_rank]
   SignHead markov_coarse;           // its 1-bit copy, read beside the head's (HeadBlock::coarse); bits null: none
-  bool markov_coarse_paged = false; // true when markov_coarse lives inside a paged drafter_weights object
   float* markov_w2_b = nullptr;     // [vocab_out] (nullable)
   Lin joint_proj;                   // [3 * markov_rank, 2 * hidden + 2 * markov_rank]
   float* joint_proj_b = nullptr;    // [3 * markov_rank]

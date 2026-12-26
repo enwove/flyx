@@ -369,7 +369,7 @@ void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring
     // Track each piece individually in stage_live_ so pieces pulled in different ring slots (e.g. from
     // stage_before_first) retire at their exact pull completion slot while still sharing one striped copy task.
     stage_live_.push_back({ring_off + rel, p.bytes, seq, -1, false});
-    stage_pending_.push_back({p, ring_off + rel, p.bytes, seq});
+    stage_pending_.push_back({p, ring_off + rel, seq});
     ++stage_pending_by_obj_[p.object];
     rel += p.bytes;
   }
@@ -384,7 +384,7 @@ void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size
   }
   const uint64_t seq = stage_next_seq_++;
   stage_live_.push_back({ring_off, aligned_len, seq, -1, false});
-  stage_pending_.push_back({p, ring_off, aligned_len, seq});
+  stage_pending_.push_back({p, ring_off, seq});
   ++stage_pending_by_obj_[p.object];
   submit_stage_copy(seq, 1u, rec.host_ptr() + p.offset, transfer_engine_->pass_stage_buf() + ring_off, p.bytes);
 }

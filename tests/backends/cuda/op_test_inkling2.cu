@@ -4576,25 +4576,7 @@ void test_inkling2_moe() {
     counts.assign(ids.size(), UINT32_MAX);
     CK(cuda_copy(d, invalid_ids.data(), invalid_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(cuda_copy(histogram, counts.data(), counts.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    int* resident = dev<int>(ids.size());
-    // The handoff uses mapped host pointers in production. Exercise both output planes and the grid-stride tail.
-    const std::vector<float> input(257, -3.25f);
-    float* source = dev<float>(input.size());
-    float* copy = dev<float>(input.size());
-    int* physical = dev<int>(ids.size());
-    CK(cuda_copy(source, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
-    moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, invalid, 0,
-                  {resident, 3, physical, source, copy, int(input.size())});
-    std::vector<float> downloaded(input.size());
-    CK(cuda_copy(downloaded.data(), copy, downloaded.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    if (downloaded != input || down_i(physical, ids.size()) != std::vector<int>({-1, -1, 3, 2, 2, 4}))
-      throw std::runtime_error("expert handoff activation or physical ID");
-    cudaFree(source);
-    cudaFree(copy);
-    cudaFree(physical);
-    if (down_i(resident, ids.size()) != std::vector<int>({0, 0, 0, 2, 2, 0}))
-      throw std::runtime_error("bounded resident routes");
-    cudaFree(resident);
+    moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, invalid, 0);
     int flag = 0;
     CK(cuda_copy(&flag, invalid, sizeof(flag), cudaMemcpyDeviceToHost));
     CK(cuda_copy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));

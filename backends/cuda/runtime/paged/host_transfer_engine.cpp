@@ -468,7 +468,6 @@ int HostTransferEngine::ensure_wc_ring_locked(StagingFallback* why) {
       }
       wc_buf_[s] = buf;
       wc_pending_[s] = false;
-      wc_ring_alloc_bytes_ += kWcRingChunkBytes;
       n = s + 1;
       wc_slots_.store(n, std::memory_order_relaxed);
     }
@@ -624,7 +623,6 @@ void HostTransferEngine::release_wc_ring() noexcept {
     wc_pending_[s] = false;
   }
   wc_next_slot_ = 0;
-  wc_ring_alloc_bytes_ = 0;
   wc_slots_.store(0, std::memory_order_relaxed);
   wc_alloc_refused_.store(false, std::memory_order_relaxed);
 }
