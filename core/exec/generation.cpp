@@ -597,7 +597,9 @@ bool Generation::prefill() {
     in.score = &score_spec;
   }
   const bool sample = pass.last && !req_.prefill_only && !req_.score;
+  if (unified_active_ && !pass.last) compile_next_pass_ahead();
   const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+  if (unified_active_) unified_loop_.join_ahead();
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, is_oom_rc(rc));
   if (pass.last && req_.score) {
@@ -1673,6 +1675,9 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   if (max_new_ > 0 && remaining_tok < 64) return;
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
   if (unified_loop_.expert_cache_takes_every_miss()) return;  // (no router reads)
+  // A layout with every expert on the device has none to bring in: no route counts read (a copy and a wait each layer)
+  // and no candidate layout solved (some 20 ms of host time on a 40-layer MoE) between its rounds.
+  if (e_->plan_allocator().keeps_every_expert()) return;
   const int total_rounds = result_.usage.rounds;
   const auto prefix = std::exchange(previous_routes_, e_->sample_decode_routes(total_rounds));
   if (prefix.hits.empty() || previous_routes_.hits.empty()) return;
@@ -1805,9 +1810,20 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
   for (;;) {
     if (sched.split) {
       if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
+      const double t_publish0 = os::now_ms();
       const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(out->rows, pos_, false),
-                                                           unified_prefill_plan_, *out);
-      if (prep.ok) return adopt(prep);
+                                                           unified_prefill_plan_, *out, *sched.split);
+      if (prep.ok) {
+        if (!adopt(prep)) return false;
+        // A later pass that published its own bind: its host time, the lowering of its plan included, is what the GPU
+        // waited for.  Not one riding a bind it already has, nor one bound on its prompt's shared manifest, which maps
+        // the K/V of the passes after it as well (not the granules its plan priced for it).
+        const std::vector<uint64_t>& granules = unified_prefill_plan_.pass_publish_granules;
+        const bool own_publish = !prep.already_active && !prep.shared_bind;
+        unified_prefill_publish_ms_ = own_publish ? std::max(0.0, os::now_ms() - t_publish0) : 0.0;
+        unified_prefill_publish_granules_ = size_t(out->index) < granules.size() ? granules[size_t(out->index)] : 0;
+        return true;
+      }
       if (prep.failure != exec::PrepareFailure::rejected || recomputed)
         return fail(prep.error, reset, exec::is_backend_oom(prep.failure));
       recomputed = true;
@@ -1875,11 +1891,22 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
         one_pass ? plan::mapped_equivalent_host_read_bytes(*prep.plan.manifest, prep.plan.walk_result,
                                                            *unified_loop_.context().speeds)
                  : 0.0;
+    unified_prefill_publish_ms_ = 0.0;  // a solve's first pass: its bind is the plan's allocation
+    unified_prefill_publish_granules_ = 0;
     unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
     if (!sched.next(out)) return fail("unified prefill pass schedule exhausted", reset);
     return adopt(prep.allocated);
   }
+}
+
+void Generation::compile_next_pass_ahead() {
+  const plan::PrefillPassSchedule& sched = prefill_schedule_;
+  plan::PrefillPassCursor at = sched.cursor;
+  plan::PrefillPass next;
+  if (!sched.split || !sched.split->next(&at, &next)) return;
+  unified_loop_.compile_prefill_pass_ahead(unified_work_batch(next.rows, next.pos, false), unified_prefill_plan_, next,
+                                           *sched.split);
 }
 
 void Generation::end_prefill_timing() {
@@ -2001,6 +2028,8 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.stage_ms = pt.stage_ms;  // a sum over stage workers, beside the copies: never stage_exclusive
   m.compute_ms = pt.compute_ms;
   m.compute_events = pt.compute_ms > 0.0;
+  m.publish_ms = std::exchange(unified_prefill_publish_ms_, 0.0);
+  m.publish_granules = std::exchange(unified_prefill_publish_granules_, 0);
   if (const plan::ExactStepWorkModel* sw = e_->step_work_model(); sw && m.compute_events) {
     const plan::PrefillPassWork w = sw->prefill_pass_work(rows, pos_begin, slice);
     m.total_flops = w.gemm_flops + w.attn_flops;

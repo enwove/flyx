@@ -1668,4 +1668,15 @@ bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::Own
   return kind == ObjectKind::row_result || kind == ObjectKind::feature_tap || held_by_session(kind, owner);
 }
 
+bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const WalkPlan& wp) {
+  using interfaces::ObjectKind;
+  for (const auto& o : manifest.objects) {
+    const bool state =
+        o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft || o.kind == ObjectKind::recurrent_state;
+    const size_t id = size_t(o.id);
+    if (state && o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != Keep::resident) return false;
+  }
+  return true;
+}
+
 }  // namespace flyx::plan

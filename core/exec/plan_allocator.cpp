@@ -190,7 +190,10 @@ uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape&
   return h;
 }
 
-interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+// A prefill pass's request is at its own position, or (shared) at the prompt's last pass of its rows on its grid (its
+// position plus a multiple of its rows): the same rows, and K/V spans from the prompt's first row on.
+interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p,
+                                             bool shared = false) {
   const auto& shape = req.shape();
   const bool decode = p.phase == 1;
   const int pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
@@ -225,7 +228,8 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
     if (req.bound_model) mr.kv_geometry = req.bound_model->session.kv_geometry;
   }
   if (decode && p.manifest && p.manifest_req.phase == interfaces::ManifestPhase::decode) {
-    // Reuse the decode planner's active-bucket position so demand-paged resident_spans match and manifest_req_matches hits.
+    // Reuse the decode planner's active-bucket position so demand-paged resident_spans match and
+    // plan::same_manifest_request hits.
     mr.pos_begin = p.manifest_req.pos_begin;
     mr.context = std::max(ctx, p.manifest_req.context);
   } else if (decode) {
@@ -235,21 +239,20 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
                                       : std::max<int64_t>(ctx - dec_rows, 0);
     mr.context = ctx;
   } else {
-    mr.pos_begin = pos0;
-    mr.context = ctx;
+    mr.pos_begin = shared ? pos0 + ((req.prompt_end - pos0) / rows - 1) * rows : pos0;
+    mr.context = shared ? std::max(ctx, req.prompt_end) : ctx;
+    if (shared) mr.prompt_begin = req.prompt_begin;
   }
   mr.kv_indexed = kv_indexed;
   return mr;
 }
 
-bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces::ManifestRequest& b) {
-  return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
-         a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
-         a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
-         a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
-         a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
-         a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
-         plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
+// Whether a prefill pass shares its prompt's bind: every row of it in a prompt of more rows.
+bool shares_prompt_bind(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+  if (p.phase != 0 || req.prompt_end <= 0) return false;
+  const interfaces::ManifestRequest own = manifest_request(req, p);
+  return req.prompt_begin <= own.pos_begin && own.pos_begin + own.rows <= req.prompt_end &&
+         req.prompt_end - req.prompt_begin > own.rows;
 }
 
 }  // namespace
@@ -277,6 +280,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
   h = mix(h, uint64_t(k.context));
   h = mix(h, uint64_t(k.pos_begin));
+  h = mix(h, uint64_t(k.prompt_begin));
   h = mix(h, k.session_id);
   h = mix(h, k.kv_geometry.hash);
   h = mix(h, uint64_t(uint32_t(k.expert_group)) | (uint64_t(k.active_classes_mask) << 32));
@@ -305,6 +309,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   k.sub_rows = mr.sub_rows;
   k.context = mr.context;
   k.pos_begin = mr.pos_begin;
+  k.prompt_begin = mr.prompt_begin;
   k.session_id = mr.session_id;
   k.kv_geometry = kv_geometries_.key_of(mr.kv_geometry);
   k.round_rows = mr.round_rows;
@@ -337,9 +342,7 @@ bool PlanAllocator::matches_active(const CompileKey& k, uint64_t budget, uint64_
   auto matches_one = [&](const ActiveEntry& active) noexcept -> bool {
     if (budget && active.padded_need > budget) return false;
     if (active.key.pos_begin == kAnyPos) {
-      CompileKey any = k;
-      any.pos_begin = kAnyPos;
-      if (any != active.key) return false;
+      if (any_position(k) != active.key) return false;
     } else if (k != active.key) {
       return false;
     }
@@ -377,6 +380,17 @@ void PlanAllocator::evict_lru_if_full() {
     }
     cache_.erase(victim != cache_.end() ? victim : fallback);
   }
+}
+
+bool PlanAllocator::keeps_every_expert() const noexcept {
+  if (!active_valid_ || active_phase_ != 1) return false;
+  bool experts = false;
+  for (const plan::LayerResidency2D& l : active_layers_) {
+    if (l.total_experts <= 0) continue;
+    if (l.resident_experts < l.total_experts) return false;
+    experts = true;
+  }
+  return experts;
 }
 
 bool PlanAllocator::has_active_decode_session(uint64_t session_id) const noexcept {
@@ -471,9 +485,12 @@ void PlanAllocator::invalidate() noexcept {
 }
 
 void PlanAllocator::clear() {
+  join_ahead();
+  ahead_.clear();
   cache_.clear();
   lru_clock_ = 0;
   invalidate();
+  refused_share_.reset();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
   expert_cache_live_layers_.clear();
@@ -656,6 +673,41 @@ bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecut
 }
 
 PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
+  join_ahead();
+  // What was compiled ahead serves this prepare only.
+  struct DropAhead {
+    std::vector<CompiledAhead>& ahead;
+    ~DropAhead() { ahead.clear(); }
+  } drop_ahead{ahead_};
+  if (!req.plan || !req.plan->ok || !req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api))
+    return prepare_on(req, nullptr, /*shared=*/false);
+  const plan::UnifiedPlan& p = *req.plan;
+  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
+  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
+  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
+  std::optional<plan::PrefillBudgets> prefetched_budget;
+  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
+  const std::optional<plan::PrefillBudgets>* prefetched = prefetch_budget ? &prefetched_budget : nullptr;
+  if (const std::optional<interfaces::ManifestRequest> mr = shared_request(req, p)) {
+    // Refused before the backend was called: nothing changed, and the pass binds its own manifest.
+    PreparedExecution shared = prepare_on(req, prefetched, /*shared=*/true);
+    shared.shared_bind = shared.ok;
+    if (shared.ok || shared.failure != PrepareFailure::rejected) return shared;
+    refused_share_ = shared_bind_of(*mr);
+  }
+  return prepare_on(req, prefetched, /*shared=*/false);
+}
+
+std::optional<interfaces::ManifestRequest> PlanAllocator::shared_request(const AllocateRequest& req,
+                                                                         const plan::UnifiedPlan& p) const {
+  if (!shares_prompt_bind(req, p)) return std::nullopt;
+  interfaces::ManifestRequest mr = manifest_request(req, p, /*shared=*/true);
+  if (refused_share_ == shared_bind_of(mr)) return std::nullopt;
+  return mr;
+}
+
+PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
+                                            const std::optional<plan::PrefillBudgets>* prefetched, bool shared) {
   PreparedExecution out;
   if (!req.plan || !req.plan->ok) {
     out.failure = PrepareFailure::rejected;
@@ -674,17 +726,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
 
-  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
-  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
-  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
-  std::optional<plan::PrefillBudgets> prefetched_budget;
-  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
-  const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
+  const plan::PrefillBudgets* budgets = prefetched && *prefetched ? &**prefetched : nullptr;
+  const uint64_t carried_bytes = p.phase == 0 && budgets ? budgets->carried_prefill_bytes : 0;
 
-  const interfaces::ManifestRequest mr = manifest_request(req, p);
+  const interfaces::ManifestRequest mr = manifest_request(req, p, shared);
   const CompileKey ckey = make_key(req, p, mr, carried_bytes);
-  const uint64_t budget = device_limit(prefetched_budget ? prefetched_budget->device_bytes : 0,
-                                        req.device_budget_ceiling_bytes);
+  const uint64_t budget = device_limit(budgets ? budgets->device_bytes : 0, req.device_budget_ceiling_bytes);
   // What a layout's pool may take in all. A decode pool may also take decode_pool_fragment_bytes_ past its budget: the
   // steady decode budget leaves that room out (Engine::prefill_budgets), so an expert swap that places incoming experts
   // in it, rather than moving the slots that stay, is still a layout that fits, and is neither refused below nor
@@ -700,7 +747,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (matches_active(ckey, limit, &matched_layout_hash)) {
     if (active_recheck_ &&
         !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
-                           prefetch_budget ? &prefetched_budget : nullptr))
+                           prefetched))
       return out;
     ++fast_path_skips_;
     out.ok = true;
@@ -709,10 +756,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
 
-  CompileKey any_pos_key = ckey;
-  any_pos_key.pos_begin = kAnyPos;
-  auto it = cache_.find(any_pos_key);
-  if (it == cache_.end()) it = cache_.find(ckey);
+  auto it = find_compiled(ckey);
   // A compact walk can still fit after another session takes the room used by stationary slots.
   // Repack only on that boundary. Keying by free memory would defeat reuse on every small fluctuation.
   if (it != cache_.end() && limit && it->second.padded_need > limit) {
@@ -728,313 +772,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     entry = &it->second;
   } else {
     ++compile_misses_;
-    if (!req.build_manifest) {
-      out.failure = PrepareFailure::rejected;
-      out.error = "PlanAllocator::prepare: missing build_manifest callback";
-      return out;
-    }
-
-    const bool reuse_manifest = p.manifest && manifest_req_matches(mr, p.manifest_req);
-    interfaces::ResourceManifest built_manifest;
-    const interfaces::ResourceManifest& manifest = reuse_manifest ? *p.manifest : (built_manifest = req.build_manifest(mr));
-    // A refused manifest (a session geometry too small for the pass, a cache with no home, ...) binds nothing: it is
-    // never "nothing to bind", which would leave the backend running the previous binding for this pass.
-    if (!manifest.refusal.empty()) {
-      out.failure = PrepareFailure::rejected;
-      out.error = "PlanAllocator::prepare: the model refused the pass's manifest: " + manifest.refusal;
-      return out;
-    }
-    if (manifest.objects.empty()) {
-      // Nothing to bind: the backend keeps whatever it holds.
-      out.ok = true;
-      out.already_active = true;
-      return out;
-    }
-
-    // The plan's decisions on this pass's own manifest, by stable key, with the session's host-tier facts.
-    plan::WalkSource src;
-    src.phase = p.phase;
-    src.walk_plan = &p.walk_plan;
-    src.manifest = p.manifest.get();
-    src.layout_hash = p.layout_hash;
-    src.shape = req.shape();
-    src.hashed_classes_mask = req.active_classes_mask;
-    src.kv_indexed = p.kv_indexed;
-    src.resident_keys = &p.resident_keys;
-    src.host_read_keys = &p.host_read_keys;
-    src.host_compute_keys = &p.host_compute_keys;
-    src.off_gpu_keys = &p.off_gpu_keys;
-    // A manual plan's rules with or without its manifest: without one they place the pass, with one they leave its
-    // residents' moves_off open to completion by key (walk_projection.h; UnifiedPlanner prices the same source).
-    // Manual is the plan's explicit origin, never inferred from its hand_plan content (an automatic winner may
-    // carry an exported one; an all-default manual plan is still manual).
-    src.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
-    plan::HostTierFacts facts;
-    facts.session_pinned_keys = &session_pinned_keys_;
-    facts.other_phase_off_gpu_keys = &other_phase_off_gpu_keys_;
-    facts.fixed = has_fixed_host_tiers_;
-    facts.fixed_pageable_keys = &host_pageable_keys_;
-    const plan::PassProjection proj = plan::project_pass_walk_plan(src, manifest, mr.kv_indexed, facts);
-    if (!proj.ok) {
-      out.failure = PrepareFailure::rejected;
-      out.error = "PlanAllocator::prepare: " + proj.error;
-      return out;
-    }
-    const plan::WalkPlan& wp = proj.wp;
-    // The plan's own walk plan on the pass shape it was solved for: anything else is another layout.
-    const bool own_shape = proj.source == plan::ProjectionSource::own && solved_pass_shape(p, mr);
-    // The planner's decisions on its own shape keep its layout name (the steady decode fast path compares it); its
-    // walk (peaks) is its own only under the classes it walked.
-    const bool planners_layout = proj.same_as_source && own_shape;
-    const bool planners_walk = planners_layout && (!p.manifest || p.walk_arena_mask == req.active_classes_mask);
-
-    plan::PassWalkContract contract;
-    contract.phase = p.phase;
-    contract.active_classes_mask = req.active_classes_mask;
-    contract.vmm = req.vmm_cost;
-    contract.held_granule_bytes = req.held_granule_bytes;
-    contract.include_lent_in_arena = req.include_lent_in_arena;
-    contract.carried_prefill_bytes = carried_bytes;
-    contract.stage_ring_floor_bytes = p.stage_ring_floor_bytes;
-    const plan::WalkOptions wopt = plan::pass_walk_options(contract);
-
-    const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
-                            p.walk_arena_mask == wopt.stream_arena_kind_mask &&
-                            p.walk_include_lent == wopt.include_lent_in_arena &&
-                            p.walk_granule_bytes == wopt.held_granule_bytes &&
-                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
-                            p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
-    const std::vector<plan::DenseCpuFit> no_fits;
-    const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
-    plan::WalkResult computed_wr;
-    if (!reuse_walk) {
-      computed_wr = plan::walk(manifest, wp, wopt);
-      // A decode walk plan of its own (projected or re-walked) stages the groups it leaves pageable for the same
-      // rounds the planner priced, and holds its dense ring in place of the walk's arena share as the planner's walk
-      // does; a prefill plan has neither.
-      if (computed_wr.valid && p.phase == 1) {
-        computed_wr.pageable_stage_bytes = plan::decode_pageable_stage_bytes(manifest, wp, p.pageable_stage_rounds);
-        computed_wr.held_peak_bytes =
-            plan::decode_ring_held_bytes(manifest, wp, computed_wr, fits, wopt.held_granule_bytes);
-      }
-    }
-    const plan::WalkResult& wr = reuse_walk ? p.walk_result : computed_wr;
-    if (!wr.valid) {
-      out.failure = PrepareFailure::rejected;
-      out.error = std::string("PlanAllocator::prepare walk failed: ") + (wr.error ? wr.error : "invalid walk");
-      return out;
-    }
-
-    // The decode pool's slots on this pass's manifest, by key (ids may differ across manifests): `cur_decode_layout`
-    // holds those of the weights this pass knows, `decode_slots_taken` every slot (object -1: only the decode reads it).
-    plan::PoolLayout cur_decode_layout, decode_slots_taken;
-    if (decode_pool_) plan::bound_pool_on(manifest, *decode_pool_, &cur_decode_layout, &decode_slots_taken);
-
-    plan::StreamArenaOptions arena_opt;
-    arena_opt.object_kind_mask = req.active_classes_mask;
-    arena_opt.include_workspace = (p.phase == 0);
-    arena_opt.include_lent = ckey.include_lent;
-    arena_opt.carried_prefill_bytes = carried_bytes;
-    if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
-      arena_opt.decode_layout = &cur_decode_layout;
-    }
-    plan::StreamArenaPlan arena_plan;
-    if (p.phase == 1) {
-      // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
-      // the ring's two slots, placed above its slots below, where a prompt's arena takes the same granules
-      // (prefill_arena_offset) while the decode is not bound.
-      arena_plan.arena_bytes = plan::decode_ring_bytes(manifest, wp, fits);
-    } else {
-      arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
-      std::string arena_why;
-      if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
-        out.failure = PrepareFailure::rejected;
-        out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
-                    (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
-        return out;
-      }
-    }
-
-    // Build core-owned PoolLayout for this pass's resident objects.
-    plan::PoolLayoutRequest lreq;
-    lreq.fixed_va.assign(manifest.objects.size(), 0);
-    const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
-    const auto round_up = [gran](uint64_t bytes) { return ((bytes + gran - 1) / gran) * gran; };
-    uint64_t packable_sum = 0, fixed_weights = 0;
-    for (const auto& o : manifest.objects) {
-      const size_t id = size_t(o.id);
-      if (id >= wp.keep.size() || wp.keep[id] != plan::Keep::resident || o.bytes == 0) continue;
-      lreq.objects.push_back(o.id);
-      if (!is_weight_kind(o.kind) || fixed_va_weight_keys_.count(key_of(o)) != 0) {
-        lreq.fixed_va[id] = 1;
-        if (is_weight_kind(o.kind)) fixed_weights += round_up(o.bytes);
-      } else {
-        packable_sum += (o.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
-      }
-    }
-    plan::PoolLayout active_pool_layout;
-    // The decode pool's end (its ring's where it has one), or its last known slot's.
-    const uint64_t prev_end = decode_slots_taken.end_bytes;
-    const uint64_t floor_aligned =
-        (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
-    const uint64_t packed = round_up(floor_aligned + packable_sum);
-    // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
-    // Keeping old offsets spends *additional* pages on holes. Only the walk's spare granules can pay for
-    // those, even when the previous decode already mapped them. A zero budget means no ceiling supplied.
-    const uint64_t compact_need = std::max(device_need(wr), packed + fixed_weights);
-    const uint64_t spare = limit - std::min(limit, compact_need);
-    // A decode pool's room (in `limit`) counts as spare, so its hard ceiling is at least packed + room where the walk
-    // fills its budget; with no budget supplied, the room is anchored to what this plan packs, so that swap after swap
-    // the pool never grows past it.
-    const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran
-                                     : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
-    uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
-    if (p.phase == 1) {
-      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
-      // goes above the slots, inside both.
-      const auto below_ring = [&](uint64_t ceil) { return ceil - std::min(ceil, floor_aligned); };
-      active_pool_layout =
-          cur_decode_layout.slots.empty()
-              ? plan::build_pool_layout(manifest, lreq)
-              : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, below_ring(soft_ceil), below_ring(hard_ceil));
-      if (active_pool_layout.valid) {
-        arena_plan.move_to((active_pool_layout.end_bytes + plan::kPoolSlotAlignment - 1) &
-                           ~(plan::kPoolSlotAlignment - 1));
-        active_pool_layout.dual_copy_bytes = 0;
-        active_pool_layout.dual_copy_boundary = 0;
-        for (plan::PoolSlotLayout& s : active_pool_layout.slots) {
-          const size_t id = size_t(s.object_id);
-          const bool single_copy =
-              (id < wp.ownership.size() && wp.ownership[id] == plan::OwnershipPolicy::single_copy) ||
-              (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_NONE));
-          s.dual_copy = !single_copy;
-          if (s.dual_copy) {
-            active_pool_layout.dual_copy_bytes += s.bytes;
-            active_pool_layout.dual_copy_boundary =
-                std::max(active_pool_layout.dual_copy_boundary, s.offset + s.bytes);
-          }
-        }
-      }
-    } else {
-      // Where every weight the pass keeps has its decode slot and the slots leave the arena a range, nothing moves: the
-      // pass reads them there and the decode after it finds them.
-      std::vector<uint8_t> kept(manifest.objects.size(), 0);
-      size_t without_slot = 0;
-      for (int id : lreq.objects)
-        if (lreq.fixed_va[size_t(id)] == 0) kept[size_t(id)] = 1, ++without_slot;
-      for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) without_slot -= kept[size_t(s.object_id)];
-      std::optional<uint64_t> arena_at;
-      // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
-      if (without_slot == 0) arena_at = plan::prefill_arena_offset(decode_slots_taken, kept, floor_aligned, hard_ceil);
-      if (arena_at) arena_plan.move_to(*arena_at);
-      if (!arena_at && !cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
-        // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
-        // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
-        // above prev_end. Raising soft_ceil (clamped to hard_ceil) avoids triggering try_slide_under's full-pool
-        // cascade when the GPU has ample free room (e.g. dense/roomy models), while tight pools stay clamped.
-        std::vector<uint8_t> is_packable_res(manifest.objects.size(), 0);
-        for (int id : lreq.objects) {
-          if (id >= 0 && size_t(id) < lreq.fixed_va.size() && lreq.fixed_va[size_t(id)] == 0)
-            is_packable_res[size_t(id)] = 1;
-        }
-        std::vector<uint8_t> in_decode(manifest.objects.size(), 0);
-        uint64_t displaced_sum = 0;
-        uint64_t freed_above_floor = 0;
-        for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) {
-          const uint64_t sb = (s.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
-          const bool valid_id = s.object_id >= 0 && size_t(s.object_id) < is_packable_res.size();
-          if (valid_id) in_decode[size_t(s.object_id)] = 1;
-          const bool stays = valid_id && is_packable_res[size_t(s.object_id)] != 0;
-          if (s.offset < floor_aligned) {
-            if (stays) displaced_sum += sb;
-          } else if (!stays) {
-            freed_above_floor += sb;
-          }
-        }
-        for (int id : lreq.objects) {
-          if (id >= 0 && size_t(id) < is_packable_res.size() && is_packable_res[size_t(id)] != 0 &&
-              in_decode[size_t(id)] == 0) {
-            const uint64_t sb =
-                (manifest.objects[size_t(id)].bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
-            displaced_sum += sb;
-          }
-        }
-        if (displaced_sum > freed_above_floor) {
-          const uint64_t extra = displaced_sum - freed_above_floor;
-          const uint64_t stationary_end = (prev_end <= UINT64_MAX - extra) ? (prev_end + extra) : UINT64_MAX;
-          const uint64_t stationary_ceil =
-              (stationary_end <= UINT64_MAX - (gran - 1)) ? (((stationary_end + gran - 1) / gran) * gran) : UINT64_MAX;
-          soft_ceil = std::min(hard_ceil, std::max(soft_ceil, stationary_ceil));
-        }
-      }
-      active_pool_layout = plan::build_prefill_resident_slots(
-          manifest, lreq, arena_at ? 0 : arena_plan.arena_bytes,
-          cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout, soft_ceil, hard_ceil);
-    }
-    if (!active_pool_layout.valid) {
-      out.failure = PrepareFailure::rejected;
-      out.error = "PlanAllocator::prepare pool layout failed: " + active_pool_layout.error;
-      return out;
-    }
-
     CompiledEntry compiled;
-    const uint64_t mapped =
-        round_up(std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes));
-    if (mapped > packed) {
-      const uint64_t padding = mapped - packed;
-      compiled.padded_need = compact_need + std::min(padding, UINT64_MAX - compact_need);
-    }
-    compiled.flat = plan::flatten_resource_plan(
-        manifest, wr, mr, 0, nullptr, &wp, &arena_plan, &active_pool_layout,
-        (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
-        /*emit_promotions=*/(p.phase == 0 && !cur_decode_layout.slots.empty()));
-    if (p.phase == 1) {
-      auto pool = std::make_shared<DecodePool>();
-      pool->slots.reserve(active_pool_layout.slots.size());
-      for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
-        pool->slots.push_back(
-            {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
-      pool->end_bytes = std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes);
-      pool->seal();
-      compiled.decode_pool = std::move(pool);
-    }
-    compiled.weights = bound_weights(manifest, compiled.flat, active_weights_);
-    compiled.projected = !own_shape;
-    compiled.retiered = proj.retiered;
-    compiled.source = proj.source;
-    compiled.missing = proj.missing;
-    compiled.pass_shape = req.shape();
-    // A walk plan or shape the planner did not hash is named by its own layout.
-    compiled.layout_hash =
-        planners_layout ? p.layout_hash
-                        : plan::pass_layout_hash(manifest, wp,
-                                                 plan::HandPlanShape{mr.rows, mr.order, mr.sub_rows, mr.pass_rows},
-                                                 p.phase, req.active_classes_mask, mr.kv_indexed);
-    // Every prefill pass: its budgets are live. A decode round: only a walk the planner did not choose (its own was
-    // solved against the steady decode budgets, and a steady round must not query).
-    compiled.recheck_peaks = p.phase == 0 || !planners_walk;
-    compiled.peaks = peak_fields(wr);
-    compiled.pos_invariant = wr.resident_spans.empty();
-    for (const auto& o : manifest.objects) {
-      const size_t id = size_t(o.id);
-      if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
-        const bool is_explicit_pg =
-            (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ||
-            (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
-        if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
-        else compiled.host_read_keys.push_back(key_of(o));
-      }
-      if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
-           o.kind == interfaces::ObjectKind::recurrent_state) &&
-          o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) {
-        compiled.pos_invariant = false;
-      }
-    }
-
+    std::optional<Compile> made = take_ahead(ckey, limit, compiled, out);
+    if (!made) made = compile(req, mr, ckey, limit, room, carried_bytes, shared, /*ahead=*/false, compiled, out);
+    if (*made != Compile::entry) return out;
     // Cap cache size with LRU eviction (preferring non-active entries) to keep memory bounded across prompt lengths.
     evict_lru_if_full();
     compiled.last_used = ++lru_clock_;
-    auto [inserted, _] = cache_.emplace(compiled.pos_invariant ? any_pos_key : ckey, std::move(compiled));
+    auto [inserted, _] = cache_.emplace(compiled.pos_invariant ? any_position(ckey) : ckey, std::move(compiled));
     entry = &inserted->second;
   }
   out.projected = entry->projected;
@@ -1048,7 +793,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   uint64_t live_device_budget = 0;
   if (entry->recheck_peaks &&
       !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
-                         prefetch_budget ? &prefetched_budget : nullptr)) {
+                         prefetched)) {
     return out;
   }
 
@@ -1129,10 +874,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // The pinned room another plan of the session needs past this one's (a long prompt's host copies and stage ring
   // through the decode after it) stays mapped while this plan's budgets hold it: its pinned peak says so, and the
   // backend keeps what the published peak names.
-  const std::optional<plan::PrefillBudgets>& kept_budgets = p.phase == 1 ? req.decode_budgets : prefetched_budget;
+  const plan::PrefillBudgets* kept_budgets =
+      p.phase == 1 ? (req.decode_budgets ? &*req.decode_budgets : nullptr) : budgets;
   out.kept_pinned_bytes =
       plan::kept_pinned_bytes(entry->peaks.host_peak_bytes, entry->peaks.private_pageable_bytes,
-                              session_pinned_peak_bytes_, kept_budgets.value_or(plan::PrefillBudgets{}));
+                              session_pinned_peak_bytes_, kept_budgets ? *kept_budgets : plan::PrefillBudgets{});
   cplan.pinned_peak_bytes += out.kept_pinned_bytes;
   std::vector<uint8_t> live_host_tier;
   if (cplan.n_objects > 0) {
@@ -1280,7 +1026,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // The backend's own active classes bound what is known.
   if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
   CompileKey next_active_key = ckey;
-  if (entry->pos_invariant) next_active_key.pos_begin = kAnyPos;
+  if (entry->pos_invariant) next_active_key = any_position(next_active_key);
   // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
   // same request again would bind the same tiers, so the bound key carries the post-publish version.
   next_active_key.inputs_version = inputs_version_;
@@ -1349,6 +1095,411 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   out.out_active_classes_mask = out_mask;
   out.ok = true;
   return out;
+}
+
+PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const interfaces::ManifestRequest& mr,
+                                              const CompileKey& ckey, uint64_t limit, uint64_t room,
+                                              uint64_t carried_bytes, bool shared, bool ahead,
+                                              CompiledEntry& compiled, PreparedExecution& out) const {
+  const plan::UnifiedPlan& p = *req.plan;
+  if (!req.build_manifest) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare: missing build_manifest callback";
+    return Compile::refused;
+  }
+
+  const bool reuse_manifest = p.manifest && plan::same_manifest_request(mr, p.manifest_req);
+  interfaces::ResourceManifest built_manifest;
+  if (!reuse_manifest && ahead) {
+    std::optional<interfaces::ResourceManifest> quoted = req.build_manifest_ahead(mr);
+    if (!quoted) return Compile::needs_backend;
+    built_manifest = std::move(*quoted);
+  } else if (!reuse_manifest) {
+    built_manifest = req.build_manifest(mr);
+  }
+  const interfaces::ResourceManifest& manifest = reuse_manifest ? *p.manifest : built_manifest;
+  // A refused manifest (a session geometry too small for the pass, a cache with no home, ...) binds nothing: it is
+  // never "nothing to bind", which would leave the backend running the previous binding for this pass.
+  if (!manifest.refusal.empty()) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare: the model refused the pass's manifest: " + manifest.refusal;
+    return Compile::refused;
+  }
+  if (manifest.objects.empty()) {
+    // Nothing to bind: the backend keeps whatever it holds.
+    out.ok = true;
+    out.already_active = true;
+    return Compile::nothing_to_bind;
+  }
+
+  // The plan's decisions on this pass's own manifest, by stable key, with the session's host-tier facts.
+  plan::WalkSource src;
+  src.phase = p.phase;
+  src.walk_plan = &p.walk_plan;
+  src.manifest = p.manifest.get();
+  src.layout_hash = p.layout_hash;
+  src.shape = req.shape();
+  src.hashed_classes_mask = req.active_classes_mask;
+  src.kv_indexed = p.kv_indexed;
+  src.resident_keys = &p.resident_keys;
+  src.host_read_keys = &p.host_read_keys;
+  src.host_compute_keys = &p.host_compute_keys;
+  src.off_gpu_keys = &p.off_gpu_keys;
+  // A manual plan's rules with or without its manifest: without one they place the pass, with one they leave its
+  // residents' moves_off open to completion by key (walk_projection.h; UnifiedPlanner prices the same source).
+  // Manual is the plan's explicit origin, never inferred from its hand_plan content (an automatic winner may
+  // carry an exported one; an all-default manual plan is still manual).
+  src.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
+  plan::HostTierFacts facts;
+  facts.session_pinned_keys = &session_pinned_keys_;
+  facts.other_phase_off_gpu_keys = &other_phase_off_gpu_keys_;
+  facts.fixed = has_fixed_host_tiers_;
+  facts.fixed_pageable_keys = &host_pageable_keys_;
+  const plan::PassProjection proj = plan::project_pass_walk_plan(src, manifest, mr.kv_indexed, facts);
+  if (!proj.ok) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare: " + proj.error;
+    return Compile::refused;
+  }
+  const plan::WalkPlan& wp = proj.wp;
+  if (shared && !plan::keeps_state_on_device(manifest, wp)) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare: the pass keeps K/V or state off the device: no shared bind";
+    return Compile::refused;
+  }
+  // The plan's own walk plan on the pass shape it was solved for: anything else is another layout.
+  const bool own_shape = proj.source == plan::ProjectionSource::own && solved_pass_shape(p, mr);
+  // The planner's decisions on its own shape keep its layout name (the steady decode fast path compares it); its
+  // walk (peaks) is its own only under the classes it walked.
+  const bool planners_layout = proj.same_as_source && own_shape;
+  const bool planners_walk = planners_layout && (!p.manifest || p.walk_arena_mask == req.active_classes_mask);
+
+  plan::PassWalkContract contract;
+  contract.phase = p.phase;
+  contract.active_classes_mask = req.active_classes_mask;
+  contract.vmm = req.vmm_cost;
+  contract.held_granule_bytes = req.held_granule_bytes;
+  contract.include_lent_in_arena = req.include_lent_in_arena;
+  contract.carried_prefill_bytes = carried_bytes;
+  contract.stage_ring_floor_bytes = p.stage_ring_floor_bytes;
+  const plan::WalkOptions wopt = plan::pass_walk_options(contract);
+
+  const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
+                          p.walk_arena_mask == wopt.stream_arena_kind_mask &&
+                          p.walk_include_lent == wopt.include_lent_in_arena &&
+                          p.walk_granule_bytes == wopt.held_granule_bytes &&
+                          p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes &&
+                          p.walk_result.stage_ring_floor_bytes == wopt.stage_ring_floor_bytes;
+  const std::vector<plan::DenseCpuFit> no_fits;
+  const auto& fits = req.dense_cpu_fits ? *req.dense_cpu_fits : no_fits;
+  plan::WalkResult computed_wr;
+  if (!reuse_walk) {
+    computed_wr = plan::walk(manifest, wp, wopt);
+    // A decode walk plan of its own (projected or re-walked) stages the groups it leaves pageable for the same
+    // rounds the planner priced, and holds its dense ring in place of the walk's arena share as the planner's walk
+    // does; a prefill plan has neither.
+    if (computed_wr.valid && p.phase == 1) {
+      computed_wr.pageable_stage_bytes = plan::decode_pageable_stage_bytes(manifest, wp, p.pageable_stage_rounds);
+      computed_wr.held_peak_bytes =
+          plan::decode_ring_held_bytes(manifest, wp, computed_wr, fits, wopt.held_granule_bytes);
+    }
+  }
+  const plan::WalkResult& wr = reuse_walk ? p.walk_result : computed_wr;
+  if (!wr.valid) {
+    out.failure = PrepareFailure::rejected;
+    out.error = std::string("PlanAllocator::prepare walk failed: ") + (wr.error ? wr.error : "invalid walk");
+    return Compile::refused;
+  }
+
+  // The decode pool's slots on this pass's manifest, by key (ids may differ across manifests): `cur_decode_layout`
+  // holds those of the weights this pass knows, `decode_slots_taken` every slot (object -1: only the decode reads it).
+  plan::PoolLayout cur_decode_layout, decode_slots_taken;
+  if (decode_pool_) plan::bound_pool_on(manifest, *decode_pool_, &cur_decode_layout, &decode_slots_taken);
+
+  plan::StreamArenaOptions arena_opt;
+  arena_opt.object_kind_mask = req.active_classes_mask;
+  arena_opt.include_workspace = (p.phase == 0);
+  arena_opt.include_lent = ckey.include_lent;
+  arena_opt.carried_prefill_bytes = carried_bytes;
+  if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
+    arena_opt.decode_layout = &cur_decode_layout;
+  }
+  plan::StreamArenaPlan arena_plan;
+  if (p.phase == 1) {
+    // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
+    // the ring's two slots, placed above its slots below, where a prompt's arena takes the same granules
+    // (prefill_arena_offset) while the decode is not bound.
+    arena_plan.arena_bytes = plan::decode_ring_bytes(manifest, wp, fits);
+  } else {
+    arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+    std::string arena_why;
+    if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+      out.failure = PrepareFailure::rejected;
+      out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
+                  (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
+      return Compile::refused;
+    }
+  }
+
+  // Build core-owned PoolLayout for this pass's resident objects.
+  plan::PoolLayoutRequest lreq;
+  lreq.fixed_va.assign(manifest.objects.size(), 0);
+  const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
+  const auto round_up = [gran](uint64_t bytes) { return ((bytes + gran - 1) / gran) * gran; };
+  uint64_t packable_sum = 0, fixed_weights = 0;
+  for (const auto& o : manifest.objects) {
+    const size_t id = size_t(o.id);
+    if (id >= wp.keep.size() || wp.keep[id] != plan::Keep::resident || o.bytes == 0) continue;
+    lreq.objects.push_back(o.id);
+    if (!is_weight_kind(o.kind) || fixed_va_weight_keys_.count(key_of(o)) != 0) {
+      lreq.fixed_va[id] = 1;
+      if (is_weight_kind(o.kind)) fixed_weights += round_up(o.bytes);
+    } else {
+      packable_sum += (o.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+    }
+  }
+  plan::PoolLayout active_pool_layout;
+  // The decode pool's end (its ring's where it has one), or its last known slot's.
+  const uint64_t prev_end = decode_slots_taken.end_bytes;
+  const uint64_t floor_aligned =
+      (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+  const uint64_t packed = round_up(floor_aligned + packable_sum);
+  // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
+  // Keeping old offsets spends *additional* pages on holes. Only the walk's spare granules can pay for
+  // those, even when the previous decode already mapped them. A zero budget means no ceiling supplied.
+  const uint64_t compact_need = std::max(device_need(wr), packed + fixed_weights);
+  const uint64_t spare = limit - std::min(limit, compact_need);
+  // A decode pool's room (in `limit`) counts as spare, so its hard ceiling is at least packed + room where the walk
+  // fills its budget; with no budget supplied, the room is anchored to what this plan packs, so that swap after swap
+  // the pool never grows past it.
+  const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran
+                                   : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
+  // A shared bind maps the K/V of every pass of its width at once: it is taken only where that K/V fits beside the
+  // pool the decode left, so that no slot moves for it.  Where the pool fills the card, the passes grow their K/V one
+  // by one and the pool gives way as they go.
+  if (shared && limit && hard_ceil < round_up(prev_end)) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare: the prompt's K/V does not fit beside the pool: no shared bind";
+    return Compile::refused;
+  }
+  uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
+  if (p.phase == 1) {
+    // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
+    // goes above the slots, inside both.
+    const auto below_ring = [&](uint64_t ceil) { return ceil - std::min(ceil, floor_aligned); };
+    active_pool_layout =
+        cur_decode_layout.slots.empty()
+            ? plan::build_pool_layout(manifest, lreq)
+            : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, below_ring(soft_ceil), below_ring(hard_ceil));
+    if (active_pool_layout.valid) {
+      arena_plan.move_to((active_pool_layout.end_bytes + plan::kPoolSlotAlignment - 1) &
+                         ~(plan::kPoolSlotAlignment - 1));
+      active_pool_layout.dual_copy_bytes = 0;
+      active_pool_layout.dual_copy_boundary = 0;
+      for (plan::PoolSlotLayout& s : active_pool_layout.slots) {
+        const size_t id = size_t(s.object_id);
+        const bool single_copy =
+            (id < wp.ownership.size() && wp.ownership[id] == plan::OwnershipPolicy::single_copy) ||
+            (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_NONE));
+        s.dual_copy = !single_copy;
+        if (s.dual_copy) {
+          active_pool_layout.dual_copy_bytes += s.bytes;
+          active_pool_layout.dual_copy_boundary =
+              std::max(active_pool_layout.dual_copy_boundary, s.offset + s.bytes);
+        }
+      }
+    }
+  } else {
+    // Where every weight the pass keeps has its decode slot and the slots leave the arena a range, nothing moves: the
+    // pass reads them there and the decode after it finds them.
+    std::vector<uint8_t> kept(manifest.objects.size(), 0);
+    size_t without_slot = 0;
+    for (int id : lreq.objects)
+      if (lreq.fixed_va[size_t(id)] == 0) kept[size_t(id)] = 1, ++without_slot;
+    for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) without_slot -= kept[size_t(s.object_id)];
+    std::optional<uint64_t> arena_at;
+    // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
+    if (without_slot == 0) arena_at = plan::prefill_arena_offset(decode_slots_taken, kept, floor_aligned, hard_ceil);
+    if (arena_at) arena_plan.move_to(*arena_at);
+    if (!arena_at && !cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
+      // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
+      // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
+      // above prev_end. Raising soft_ceil (clamped to hard_ceil) avoids triggering try_slide_under's full-pool
+      // cascade when the GPU has ample free room (e.g. dense/roomy models), while tight pools stay clamped.
+      std::vector<uint8_t> is_packable_res(manifest.objects.size(), 0);
+      for (int id : lreq.objects) {
+        if (id >= 0 && size_t(id) < lreq.fixed_va.size() && lreq.fixed_va[size_t(id)] == 0)
+          is_packable_res[size_t(id)] = 1;
+      }
+      std::vector<uint8_t> in_decode(manifest.objects.size(), 0);
+      uint64_t displaced_sum = 0;
+      uint64_t freed_above_floor = 0;
+      for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) {
+        const uint64_t sb = (s.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+        const bool valid_id = s.object_id >= 0 && size_t(s.object_id) < is_packable_res.size();
+        if (valid_id) in_decode[size_t(s.object_id)] = 1;
+        const bool stays = valid_id && is_packable_res[size_t(s.object_id)] != 0;
+        if (s.offset < floor_aligned) {
+          if (stays) displaced_sum += sb;
+        } else if (!stays) {
+          freed_above_floor += sb;
+        }
+      }
+      for (int id : lreq.objects) {
+        if (id >= 0 && size_t(id) < is_packable_res.size() && is_packable_res[size_t(id)] != 0 &&
+            in_decode[size_t(id)] == 0) {
+          const uint64_t sb =
+              (manifest.objects[size_t(id)].bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+          displaced_sum += sb;
+        }
+      }
+      if (displaced_sum > freed_above_floor) {
+        const uint64_t extra = displaced_sum - freed_above_floor;
+        const uint64_t stationary_end = (prev_end <= UINT64_MAX - extra) ? (prev_end + extra) : UINT64_MAX;
+        const uint64_t stationary_ceil =
+            (stationary_end <= UINT64_MAX - (gran - 1)) ? (((stationary_end + gran - 1) / gran) * gran) : UINT64_MAX;
+        soft_ceil = std::min(hard_ceil, std::max(soft_ceil, stationary_ceil));
+      }
+    }
+    active_pool_layout = plan::build_prefill_resident_slots(
+        manifest, lreq, arena_at ? 0 : arena_plan.arena_bytes,
+        cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout, soft_ceil, hard_ceil);
+  }
+  if (!active_pool_layout.valid) {
+    out.failure = PrepareFailure::rejected;
+    out.error = "PlanAllocator::prepare pool layout failed: " + active_pool_layout.error;
+    return Compile::refused;
+  }
+
+  const uint64_t mapped =
+      round_up(std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes));
+  if (mapped > packed) {
+    const uint64_t padding = mapped - packed;
+    compiled.padded_need = compact_need + std::min(padding, UINT64_MAX - compact_need);
+  }
+  compiled.flat = plan::flatten_resource_plan(
+      manifest, wr, mr, 0, nullptr, &wp, &arena_plan, &active_pool_layout,
+      (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
+      /*emit_promotions=*/(p.phase == 0 && !cur_decode_layout.slots.empty()));
+  if (p.phase == 1) {
+    auto pool = std::make_shared<DecodePool>();
+    pool->slots.reserve(active_pool_layout.slots.size());
+    for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
+      pool->slots.push_back(
+          {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
+    pool->end_bytes = std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes);
+    pool->seal();
+    compiled.decode_pool = std::move(pool);
+  }
+  compiled.weights = bound_weights(manifest, compiled.flat, active_weights_);
+  compiled.projected = !own_shape;
+  compiled.retiered = proj.retiered;
+  compiled.source = proj.source;
+  compiled.missing = proj.missing;
+  compiled.pass_shape = req.shape();
+  // A walk plan or shape the planner did not hash is named by its own layout.
+  compiled.layout_hash =
+      planners_layout ? p.layout_hash
+                      : plan::pass_layout_hash(manifest, wp,
+                                               plan::HandPlanShape{mr.rows, mr.order, mr.sub_rows, mr.pass_rows},
+                                               p.phase, req.active_classes_mask, mr.kv_indexed);
+  // Every prefill pass: its budgets are live. A decode round: only a walk the planner did not choose (its own was
+  // solved against the steady decode budgets, and a steady round must not query).
+  compiled.recheck_peaks = p.phase == 0 || !planners_walk;
+  compiled.peaks = peak_fields(wr);
+  compiled.pos_invariant = wr.resident_spans.empty() && plan::keeps_state_on_device(manifest, wp);
+  for (const auto& o : manifest.objects) {
+    const size_t id = size_t(o.id);
+    if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
+      const bool is_explicit_pg =
+          (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ||
+          (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+      if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
+      else compiled.host_read_keys.push_back(key_of(o));
+    }
+  }
+
+  return Compile::entry;
+}
+
+void PlanAllocator::compile_ahead(const AllocateRequest& req) {
+  join_ahead();
+  ahead_.clear();
+  if (!req.plan || !req.plan->ok || req.plan->phase != 0 || !req.api || !req.bmodel ||
+      !flyx_backend_has_resource_plan(req.api) || !req.build_manifest || !req.build_manifest_ahead)
+    return;
+  const plan::UnifiedPlan& p = *req.plan;
+  // The budgets, key and limit prepare_on derives for this request now; its prepare derives its own again.
+  std::optional<plan::PrefillBudgets> budgets;
+  if (req.budget_for_shape) budgets = req.budget_for_shape(req.shape());
+  auto work = std::make_unique<AheadWork>();
+  work->req = req;
+  work->req.bound_model = nullptr;  // the jobs carry the manifest requests built from the caller's binding
+  work->carried_bytes = budgets ? budgets->carried_prefill_bytes : 0;
+  work->limit = device_limit(budgets ? budgets->device_bytes : 0, req.device_budget_ceiling_bytes);
+  work->epoch = epoch_;
+  // Served without a compile: the fast path, or a cached bind under the limit (prepare_on's own tests).
+  const auto served = [&](const CompileKey& key) {
+    uint64_t matched_layout_hash = 0;
+    if (matches_active(key, work->limit, &matched_layout_hash)) return true;
+    const auto it = find_compiled(key);
+    return it != cache_.end() && !(work->limit && it->second.padded_need > work->limit);
+  };
+  // prepare()'s order: the prompt's shared bind where it is tried, and the pass's own should that be refused.
+  if (const std::optional<interfaces::ManifestRequest> shared = shared_request(req, p)) {
+    const CompileKey key = make_key(req, p, *shared, work->carried_bytes);
+    if (served(key)) return;
+    work->jobs.push_back({*shared, key, /*shared=*/true});
+  }
+  const interfaces::ManifestRequest mr = manifest_request(req, p);
+  const CompileKey key = make_key(req, p, mr, work->carried_bytes);
+  if (!served(key)) work->jobs.push_back({mr, key, /*shared=*/false});
+  if (work->jobs.empty()) return;
+  ahead_thread_ = std::thread([this, work = std::move(work)] { run_ahead(*work); });
+}
+
+void PlanAllocator::join_ahead() {
+  if (ahead_thread_.joinable()) ahead_thread_.join();
+}
+
+void PlanAllocator::run_ahead(const AheadWork& work) {
+  try {
+    for (const AheadJob& job : work.jobs) {
+      CompiledAhead done;
+      done.key = job.key;
+      done.limit = work.limit;
+      done.epoch = work.epoch;
+      PreparedExecution out;
+      const Compile made = compile(work.req, job.mr, job.key, work.limit, /*room=*/0, work.carried_bytes, job.shared,
+                                   /*ahead=*/true, done.entry, out);
+      if (made != Compile::entry && made != Compile::refused) return;  // compiled at its prepare
+      done.refused = made == Compile::refused;
+      done.failure = out.failure;
+      done.error = std::move(out.error);
+      ahead_.push_back(std::move(done));
+      if (!job.shared || made == Compile::entry) return;  // a shared bind refused: the pass's own is next
+    }
+  } catch (...) {
+    // Whatever throws here throws again where its prepare compiles it.
+  }
+}
+
+std::optional<PlanAllocator::Compile> PlanAllocator::take_ahead(const CompileKey& key, uint64_t limit,
+                                                                CompiledEntry& compiled, PreparedExecution& out) {
+  for (auto it = ahead_.begin(); it != ahead_.end(); ++it) {
+    if (it->key != key || it->limit != limit || it->epoch != epoch_) continue;
+    ++ahead_hits_;
+    const Compile made = it->refused ? Compile::refused : Compile::entry;
+    if (it->refused) {
+      out.failure = it->failure;
+      out.error = std::move(it->error);
+    } else {
+      compiled = std::move(it->entry);
+    }
+    ahead_.erase(it);
+    return made;
+  }
+  return std::nullopt;
 }
 
 }  // namespace flyx::exec

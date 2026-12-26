@@ -12,8 +12,9 @@
 //     solves, and each request it leaves to the solve (another budget, host tier, low-bit or native K/V placement);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
-//     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
-//     against such a file (from the same platform: these digests include every priced double);
+//     deterministic, the same to the bit with its quotes on 4 threads, with its time printed.  `--dump FILE` writes
+//     each plan's digest; `--expect FILE` checks them against such a file (from the same platform: these digests
+//     include every priced double);
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
 //     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
@@ -189,6 +190,7 @@ struct MoeRig {
   HardwareSpeeds hw = moe_speeds();
   int builds = 0;
   double build_ms = 0.0;
+  int draft_pick_rows = 0;  // ManifestGenOptions::draft_pick_rows
   PlanRequest req;
 
   explicit MoeRig(const MoeShape& sh, uint32_t seed = 7) : shape(sh), tree(build_moe_tree(sh, seed)) {
@@ -196,6 +198,7 @@ struct MoeRig {
     req.build_manifest = [this](const ManifestRequest& mr) {
       const double t0 = now_ms();
       interfaces::ManifestGenOptions opts;
+      opts.draft_pick_rows = draft_pick_rows;
       auto m = models::common::generate_tree_manifest(tree, mr, opts).manifest;
       build_ms += now_ms() - t0;
       ++builds;
@@ -779,9 +782,10 @@ struct Timed {
   double ms = 0.0;
 };
 
-Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0) {
+Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0, int quote_threads = 1) {
   UnifiedPlanner planner;
   PlanRequest req = rig.req;
+  req.quote_threads = quote_threads;
   if (prefill_shave) {
     // The decode layout fills its own budget; the prompt's budget is smaller, so the stay-at-home layout must trim.
     req.state.decode_budgets = req.state.budgets;
@@ -832,6 +836,8 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
       }
     }
     check(first.ok, std::string(c.name) + ": plan ok: " + first.error);
+    check(plan_hash(timed_plan(rig, c.rows, c.decode, c.shave, /*quote_threads=*/4).plan) == h,
+          std::string(c.name) + ": quotes on 4 threads give the same plan to the bit");
     std::printf("  %-6s plan %8.2f ms (manifest builds %7.2f ms, planner %8.2f ms) objects %zu steps %zu "
                 "hash %016" PRIx64 " total %.4f ms walks %zu (depth probe %zu) shape %s/%d/%d d%d/%d\n",
                 c.name, best, build, best - build, first.manifest ? first.manifest->objects.size() : size_t(0),
@@ -1726,11 +1732,184 @@ void test_drafter_experts_in_the_fallback() {
             std::to_string(held_share(zero, false)) + ")");
 }
 
-// Draft trees on by default stay only where the decode layout holds every weight on the device
-// (plan::keeps_draft_trees): the same model, its budget room for all of it or for its dense weights and part of its
-// experts (as a tree's rounds' graphs and rows take room a VRAM-tight load had for weights).  The whole model keeps the
-// trees; the one in part runs chains; trees asked for stay either way; no layout solved (a host backend) keeps them.
-void test_default_trees_need_every_weight_on_device() {
+// A drafter that drafts a step at a time (an MTP) reads its parts once a draft.  The drafters' round step reads every
+// part once (a block drafter's pass, a sequential drafter's first step); a round's price reads each part of a
+// sequential drafter again for each further step a round runs on average (draft_share x draft_steps - 1), by what one
+// step reads of it (ResourceObject::draft_step_bytes: of its layer part here, the quarter its row routes to).  Beside
+// it, a block drafter's part is read once whatever the steps, and a layout no round of which drafts, or one with no
+// part that drafts a step at a time, costs a round what it did.  Every GEMM here far under its reads: a round's price
+// is its bytes over the device's rate.
+void test_sequential_drafter_steps_priced_a_draft() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  constexpr uint64_t kContext = 96 * kMiB, kLayer = 160 * kMiB, kLayerStep = 40 * kMiB, kBlock = 576 * kMiB;
+  auto rig_of = [&](bool sequential, bool block, bool own_kv = false) {
+    auto rig = std::make_unique<MoeRig>(sh, 41);
+    rig->hw.gemm_anchors = {ComputeAnchor{1, 1e15}, ComputeAnchor{64, 1e15}, ComputeAnchor{512, 1e15}};
+    rig->hw.gpu_compute_flops_per_ms = 1e15;
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    auto add_part = [&](const char* name, uint64_t bytes, uint64_t step_bytes, bool ctx) {
+      WeightBlock w;
+      w.name = name;
+      w.kind = ObjectKind::drafter_weights;
+      w.part = int(drafter.weights.size());
+      w.bytes = bytes;
+      w.draft_step_bytes = step_bytes;
+      w.read_by_context = ctx;
+      drafter.weights.push_back(std::move(w));
+    };
+    if (sequential) {
+      add_part("drafter 0 MTP context weights", kContext, kContext, true);
+      add_part("drafter 0 MTP layer weights", kLayer, kLayerStep, false);
+    }
+    if (block) add_part("drafter 1 DFlash2 weights", kBlock, 0, true);
+    if (own_kv) {  // an MTP layer's own K/V, which each draft step attends over (ModuleNode::draft_step_kv)
+      KvCache kv;
+      kv.n_kv = 4;
+      kv.head_dim = 256;
+      drafter.draft_step_kv.push_back(kv);
+    }
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+    return rig;
+  };
+  // A round's price at `steps` draft steps, in a layout whose rounds draft (share 1: every drafter part on the device)
+  // or none of them does (share 0).
+  auto round_ms = [](MoeRig& rig, int steps, double share, const char* what) {
+    PlanRequest r = rig.req;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = share > 0.0 ? 5 : 0;
+    r.work.rows = r.work.round_width + 1;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    r.work.draft_steps = steps;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    bool held = p.ok && p.manifest;
+    for (size_t i = 0; held && share > 0.0 && i < p.manifest->objects.size(); ++i)
+      held = p.manifest->objects[i].kind != ObjectKind::drafter_weights || p.walk_plan.keep[i] == Keep::resident;
+    const char* where = share > 0.0 ? ", every drafter part on the device" : "";
+    check(held, std::string("draft steps, ") + what + ": solved" + where + ": " + p.error);
+    return p.exec_ms;
+  };
+  const double further_step_ms = double(kContext + kLayerStep) / rig_of(true, false)->hw.gpu_hbm_bytes_per_ms;
+
+  auto mtp = rig_of(true, false), both = rig_of(true, true), block = rig_of(false, true);
+  const double mtp1 = round_ms(*mtp, 1, 1.0, "MTP"), mtp5 = round_ms(*mtp, 5, 1.0, "MTP");
+  check(std::abs((mtp5 - mtp1) - 4.0 * further_step_ms) < 1e-9,
+        "draft steps: five a round read the MTP's parts four times more, its layer part's routed share (" +
+            std::to_string(mtp5 - mtp1) + " ms against " + std::to_string(4.0 * further_step_ms) + ")");
+  // The K/V an MTP layer's draft steps attend over, which the backend keeps in the sequence: each draft step reads all
+  // of it, the first in the round step, each further one by draft_steps.
+  auto mtp_kv = rig_of(true, false, /*own_kv=*/true);
+  const double d1 = round_ms(*mtp_kv, 1, 1.0, "MTP, own K/V") - mtp1;
+  const double d3 = round_ms(*mtp_kv, 3, 1.0, "MTP, own K/V") - round_ms(*mtp, 3, 1.0, "MTP");
+  const double d5 = round_ms(*mtp_kv, 5, 1.0, "MTP, own K/V") - mtp5;
+  check(d1 > 0.0 && d3 - d1 > 0.0 && std::abs((d5 - d1) - 2.0 * (d3 - d1)) < 1e-9,
+        "draft steps: an MTP layer's own K/V read once a draft (" + std::to_string(d1) + ", " + std::to_string(d3) +
+            ", " + std::to_string(d5) + " ms more at one, three and five steps)");
+  const double both1 = round_ms(*both, 1, 1.0, "both"), both5 = round_ms(*both, 5, 1.0, "both");
+  check(both1 > mtp1 && std::abs((both5 - both1) - 4.0 * further_step_ms) < 1e-9,
+        "draft steps beside a block drafter: its pass read once a round, the MTP's parts once a draft (" +
+            std::to_string(both5 - both1) + " ms more for four steps)");
+  check(round_ms(*block, 5, 1.0, "block") == round_ms(*block, 1, 1.0, "block"),
+        "draft steps: a block drafter alone costs a round what it did");
+  check(round_ms(*both, 5, 0.0, "share 0") == round_ms(*both, 1, 0.0, "share 0"),
+        "draft steps: a layout no round of which drafts costs a round what it did");
+}
+
+// A drafter that picks its drafts through the target's head (WeightBlock::draft_reads_target_head) reads the head in
+// its round as well, as the backend's pick does (ManifestGenOptions::draft_pick_rows): a block drafter's pass once, a
+// drafter that drafts a step at a time once a draft (the head's ResourceObject::draft_step_bytes, priced as the
+// drafter's further steps are), each pick the whole head where the backend scans no 1-bit copy of it, else the rows it
+// scores for a row drafted.  The head on the device and every GEMM far under its reads: each read costs a round its
+// bytes over the device's rate.
+void test_drafter_picks_priced_through_the_target_head() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  sh.top_k = 4;
+  sh.attention_every = 4;
+  sh.expert_bytes_per_layer = 256 * kMiB;
+  auto rig_of = [&](bool sequential, bool picks, int pick_rows) {
+    auto rig = std::make_unique<MoeRig>(sh, 43);
+    rig->draft_pick_rows = pick_rows;
+    rig->hw.gemm_anchors = {ComputeAnchor{1, 1e15}, ComputeAnchor{64, 1e15}, ComputeAnchor{512, 1e15}};
+    rig->hw.gpu_compute_flops_per_ms = 1e15;
+    models::common::ModelTreeBuilder tb;
+    ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+    drafter.dims.hidden = 2048;
+    WeightBlock w;
+    w.name = sequential ? "drafter 0 MTP context weights" : "drafter 0 DFlash2 weights";
+    w.kind = ObjectKind::drafter_weights;
+    w.bytes = 96 * kMiB;
+    w.draft_step_bytes = sequential ? w.bytes : 0;
+    w.draft_reads_target_head = picks;
+    drafter.weights.push_back(std::move(w));
+    auto& kids = rig->tree.children;
+    kids.insert(kids.end() - 1, std::move(drafter));
+    return rig;
+  };
+  // A round's price at `steps` draft steps and draft share `share`, and the head's bytes, in a layout that holds every
+  // weight on the device.
+  auto round_ms = [](MoeRig& rig, int steps, double share, uint64_t* head_bytes, const char* what) {
+    PlanRequest r = rig.req;
+    r.work.is_decode_round = true;
+    r.work.speculation = true;
+    r.work.round_width = 5;
+    r.work.rows = 6;
+    r.work.max_ctx = 8192;
+    r.work.pos_begin = 2048;
+    r.work.draft_share = share;
+    r.work.draft_steps = steps;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
+    bool held = p.ok && p.manifest;
+    for (size_t i = 0; held && i < p.manifest->objects.size(); ++i) {
+      const ObjectKind k = p.manifest->objects[i].kind;
+      if (k == ObjectKind::head_weights) *head_bytes = p.manifest->objects[i].bytes;
+      held = share == 0.0 || (k != ObjectKind::head_weights && k != ObjectKind::drafter_weights) ||
+             p.walk_plan.keep[i] == Keep::resident;
+    }
+    const char* where = share > 0.0 ? ", the head and the drafter on the device" : "";
+    check(held, std::string("head picks, ") + what + ": solved" + where + ": " + p.error);
+    return p.exec_ms;
+  };
+  for (const int pick_rows : {0, 512}) {
+    const std::string how = pick_rows ? " (a 1-bit copy, 512 rows a pick)" : " (the whole head a pick)";
+    auto mtp = rig_of(true, false, pick_rows), mtp_picks = rig_of(true, true, pick_rows);
+    auto block = rig_of(false, false, pick_rows), block_picks = rig_of(false, true, pick_rows);
+    uint64_t head = 0;
+    const double plain1 = round_ms(*mtp, 1, 1.0, &head, "MTP"), plain5 = round_ms(*mtp, 5, 1.0, &head, "MTP");
+    const double picks1 = round_ms(*mtp_picks, 1, 1.0, &head, "MTP, picks"),
+                 picks5 = round_ms(*mtp_picks, 5, 1.0, &head, "MTP, picks");
+    // The make_head of build_moe_tree: 248320 rows.
+    const double read = pick_rows ? std::ceil(double(head) * (double(pick_rows) / 248320.0)) : double(head);
+    const double pick_ms = read / mtp->hw.gpu_hbm_bytes_per_ms;
+    check(head > 0 && std::abs((picks1 - plain1) - pick_ms) < 1e-9 &&
+              std::abs((picks5 - plain5) - 5.0 * pick_ms) < 1e-9,
+          "head picks: an MTP's round reads a pick once a draft step (" + std::to_string(picks5 - plain5) +
+              " ms more at five steps against " + std::to_string(5.0 * pick_ms) + ")" + how);
+    const double bplain = round_ms(*block, 5, 1.0, &head, "block"),
+                 bpicks5 = round_ms(*block_picks, 5, 1.0, &head, "block");
+    check(std::abs((bpicks5 - bplain) - pick_ms) < 1e-9 && bpicks5 == round_ms(*block_picks, 1, 1.0, &head, "block"),
+          "head picks: a block drafter's pass reads a pick once a round, whatever the steps" + how);
+    check(round_ms(*mtp_picks, 5, 0.0, &head, "share 0") == round_ms(*mtp_picks, 1, 0.0, &head, "share 0"),
+          "head picks: a layout no round of which drafts reads the head no more for its steps" + how);
+  }
+}
+
+// What a layout says of the device (holds_every_weight; to --auto, holds_weights_and_kv and bytes_off_gpu): the same
+// model, its budget room for all of it or for its dense weights and part of its experts.
+void test_what_a_layout_holds() {
   MoeShape sh;
   sh.layers = 8;
   sh.experts = 32;
@@ -1753,45 +1932,57 @@ void test_default_trees_need_every_weight_on_device() {
     return planner.solve_decode_layout(r, r.work.post_ctx(), /*use_cache=*/false);
   };
   const UnifiedPlan whole = solve(8 * kGiB);
-  check(whole.ok && whole.manifest, "default trees: the ample decode layout is solved: " + whole.error);
-  check(holds_every_weight(whole), "default trees: an ample budget holds every weight (embed and head included)");
-  check(keeps_draft_trees(false, &whole) && keeps_draft_trees(true, &whole),
-        "default trees: kept where the device holds the whole model");
+  check(whole.ok && whole.manifest, "layout: the ample decode layout is solved: " + whole.error);
+  check(holds_every_weight(whole), "layout: an ample budget holds every weight (embed and head included)");
+  check(holds_weights_and_kv(whole), "layout: an ample budget holds every weight and the K/V caches");
+  check(whole.ok && whole.manifest && bytes_off_gpu(whole) == 0, "layout: a round reads nothing over the link");
 
   const UnifiedPlan part = solve(2200 * kMiB);
-  check(part.ok && part.manifest, "default trees: the tight decode layout is solved: " + part.error);
-  check(!holds_every_weight(part), "default trees: a tight budget leaves weights off the device");
-  check(!keeps_draft_trees(false, &part), "default trees: left out where weights are off the device");
-  check(keeps_draft_trees(true, &part), "default trees: trees asked for (--draft-trees) stay where weights are off");
-  check(keeps_draft_trees(false, nullptr), "default trees: kept where no decode layout is solved (a host backend)");
+  check(part.ok && part.manifest, "layout: the tight decode layout is solved: " + part.error);
+  check(!holds_every_weight(part) && !holds_weights_and_kv(part),
+        "layout: a tight budget leaves weights off the device");
+  check(part.ok && part.manifest && bytes_off_gpu(part) > 0, "layout: and its rounds read part over the link");
 
-  // Weights decide alone: a weight read in place leaves the model in part; a K/V cache in host memory does not.
+  // A weight or a K/V cache read in place from host memory is off the device; the embedding table there costs nothing.
   if (whole.ok && whole.manifest) {
-    int dense = -1, kv = -1;
+    int dense = -1, kv = -1, embed = -1;
     for (const auto& o : whole.manifest->objects) {
       if (dense < 0 && o.kind == ObjectKind::dense_weights && o.bytes) dense = o.id;
-      if (kv < 0 && !is_weight_object_kind(o.kind) && o.bytes) kv = o.id;
+      if (kv < 0 && o.kind == ObjectKind::kv_exact && o.bytes) kv = o.id;
+      if (embed < 0 && o.kind == ObjectKind::embed_weights && o.bytes) embed = o.id;
     }
-    check(dense >= 0 && kv >= 0, "default trees: the manifest has a dense weight and a non-weight object");
-    if (dense >= 0 && kv >= 0) {
+    check(dense >= 0 && kv >= 0 && embed >= 0,
+          "layout: the manifest has a dense weight, a K/V cache and the embedding table");
+    if (dense >= 0 && kv >= 0 && embed >= 0) {
+      const auto bytes = [&](int id) { return whole.manifest->objects[size_t(id)].bytes; };
       UnifiedPlan host_dense = whole;
       host_dense.walk_plan.keep[size_t(dense)] = Keep::host_read;
-      check(!holds_every_weight(host_dense), "default trees: a dense layer read from host memory is off the device");
+      check(!holds_every_weight(host_dense) && !holds_weights_and_kv(host_dense) &&
+                bytes_off_gpu(host_dense) == bytes(dense),
+            "layout: a dense layer read from host memory is off the device, read over the link");
       UnifiedPlan host_kv = whole;
       host_kv.walk_plan.keep[size_t(kv)] = Keep::host_read;
-      check(holds_every_weight(host_kv), "default trees: an object other than a weight off the device does not count");
+      check(holds_every_weight(host_kv) && !holds_weights_and_kv(host_kv) && bytes_off_gpu(host_kv) == bytes(kv),
+            "layout: a K/V cache read from host memory is no weight, and is off the device");
+      UnifiedPlan host_embed = whole;
+      host_embed.walk_plan.keep[size_t(embed)] = Keep::host_read;
+      check(holds_weights_and_kv(host_embed) && bytes_off_gpu(host_embed) == 0,
+            "layout: the embedding table in host memory costs a round nothing");
     }
     // Without a manifest, the layer summary: an expert of a layer off the device leaves the model in part.
     UnifiedPlan summary = whole;
     summary.manifest.reset();
-    check(holds_every_weight(summary), "default trees: the layer summary of the whole model holds every weight");
+    check(holds_every_weight(summary), "layout: the layer summary of the whole model holds every weight");
     if (summary.layers.size() > 2) {
       summary.layers[1].resident_experts = summary.layers[1].total_experts - 1;
-      check(!holds_every_weight(summary), "default trees: a layer summary with an expert on the host holds part");
+      check(!holds_every_weight(summary), "layout: a layer summary with an expert on the host holds part");
     }
+    UnifiedPlan indexed = whole;
+    indexed.kv_indexed = true;
+    check(holds_every_weight(indexed) && !holds_weights_and_kv(indexed), "layout: a low-bit copy is not the K/V");
     UnifiedPlan failed = whole;
     failed.ok = false;
-    check(!holds_every_weight(failed), "default trees: a plan not solved holds no weight");
+    check(!holds_every_weight(failed) && !holds_weights_and_kv(failed), "layout: a plan not solved holds nothing");
   }
 }
 
@@ -2778,6 +2969,75 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
         "bound pool arena: the weight at offset 0 of the bound pool leaves the device for the arena");
 }
 
+// The ranking and the quote price every pass's publish (HardwareSpeeds::pass_publish_price): a 40K prompt on the MoE
+// rig, everything kept on the device.  Every pass pays the K/V granules its rows add, the first included, so a cost a
+// granule charges every candidate the same and never picks one: the 8K and 16K splits alike, and one pass (its 8K
+// sub-batches the 8K split's passes) alike with the 8K split.  Passes of the split's width share the prompt's bind from
+// the third on (the second binds it, the first bound under the plan's own shape); the 16K split's last pass (8K rows)
+// binds its own.  Free publishes leave the 16K split first (fewer passes); a fixed part of 100 s takes the 8K split,
+// which pays it once to the 16K split's twice.
+void test_publish_term_ranks_widths() {
+  constexpr int kRows = 40960;
+  const HandPlanShape narrow{kRows, ManifestOrder::pass_by_pass, 0, 8192};
+  const HandPlanShape wide{kRows, ManifestOrder::pass_by_pass, 0, 16384};
+  const HandPlanShape one_pass{kRows, ManifestOrder::layer_by_layer, 8192, 0};
+  const auto same = [](const HandPlanShape& a, const HandPlanShape& b) {
+    const auto passes = [](const HandPlanShape& x) {
+      return x.pass_rows <= 0 || x.pass_rows >= x.rows ? 0 : x.pass_rows;
+    };
+    return a.order == b.order && a.sub_rows == b.sub_rows && passes(a) == passes(b);
+  };
+  struct Pick {
+    HandPlanShape chosen;
+    std::vector<double> publish_ms;  // each candidate's (its quote), in order; -1: not evaluated
+  };
+  auto pick = [&](const std::vector<HandPlanShape>& cands, double fixed_ms, double per_granule_ms) {
+    MoeShape sh;
+    MoeRig rig(sh);
+    rig.hw.prefill_publish_ms = fixed_ms;
+    rig.hw.prefill_publish_ms_per_granule = per_granule_ms;
+    rig.req.state.budgets.device_bytes = 64 * kGiB;
+    rig.req.work.max_ctx = kRows + 4096;
+    PlanRequest req = rig.req;
+    req.work.rows = kRows;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    req.candidate_shapes = cands;
+    std::vector<ShapeCandidateSummary> shapes;
+    req.evaluated_shapes = &shapes;
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.plan(req);
+    check(p.ok, "publish ranking: plan ok: " + p.error);
+    Pick out{p.shape, std::vector<double>(cands.size(), -1.0)};
+    for (const auto& s : shapes)
+      for (size_t i = 0; i < cands.size(); ++i)
+        if (same(s.shape, cands[i])) out.publish_ms[i] = s.publish_ms;
+    std::printf("  publish ranking: fixed %.0f ms, %.1f ms a granule: %s %d/%d chosen; publishes", fixed_ms,
+                per_granule_ms, p.shape.order == ManifestOrder::pass_by_pass ? "pbp" : "lbl", p.shape.pass_rows,
+                p.shape.sub_rows);
+    for (size_t i = 0; i < cands.size(); ++i)
+      std::printf(" %d/%d: %.1f ms", cands[i].pass_rows, cands[i].sub_rows, out.publish_ms[i]);
+    std::printf("\n");
+    return out;
+  };
+  const std::vector<HandPlanShape> splits{narrow, wide};
+  const Pick free_pub = pick(splits, 0.0, 0.0), fixed_pub = pick(splits, 100000.0, 0.0),
+             granule_pub = pick(splits, 0.0, 50.0);
+  check(same(free_pub.chosen, wide) && free_pub.publish_ms[1] == 0.0, "free publishes: the 16K split, fewer passes");
+  check(same(fixed_pub.chosen, narrow) && fixed_pub.publish_ms[0] == 100000.0 && fixed_pub.publish_ms[1] == 200000.0,
+        "a fixed part of 100 s: the 8K split, its second pass binding the prompt's shared manifest and the rest "
+        "sharing it; the 16K split's second pass and its last, narrower one each bind");
+  check(same(granule_pub.chosen, wide) && granule_pub.publish_ms[0] > 0.0 &&
+            granule_pub.publish_ms[0] == granule_pub.publish_ms[1],
+        "a cost a granule: both splits pay for each granule once, the 16K split stays");
+
+  const std::vector<HandPlanShape> one_or_split{one_pass, narrow};
+  const Pick one_free = pick(one_or_split, 0.0, 0.0), one_granule = pick(one_or_split, 0.0, 50.0);
+  check(one_granule.publish_ms[0] > 0.0 && one_granule.publish_ms[0] == one_granule.publish_ms[1],
+        "a cost a granule: one pass pays for each granule once, as the split of its sub-batches does");
+  check(same(one_granule.chosen, one_free.chosen), "a cost a granule: the same choice between one pass and a split");
+}
+
 }  // namespace
 
 // The room every session keeps for prompt passes on its bound decode layout (Engine::priced_bound_pass_rows), on a
@@ -2990,7 +3250,9 @@ int main(int argc, char** argv) {
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
   test_drafter_experts_in_the_fallback();
-  test_default_trees_need_every_weight_on_device();
+  test_sequential_drafter_steps_priced_a_draft();
+  test_drafter_picks_priced_through_the_target_head();
+  test_what_a_layout_holds();
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
@@ -3005,6 +3267,7 @@ int main(int argc, char** argv) {
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_long_prompt_layer_major();
   test_layer_major_winner_against_pass_major();
+  test_publish_term_ranks_widths();
   if (dump) std::fclose(dump);
   return flyx::test::finish("unified_planner_test");
 }

@@ -2681,14 +2681,31 @@ void dflash_file(const std::string& dir, const std::string& backend) {
                 ", plain decoding's tokens, greedy and seeded");
     }
   }
-  {  // The drafters a model holds unless one is named (models/model.h: choose_drafters).
+  {  // The drafters a model holds unless one is named (models/model.h: choose_drafters).  Where the load searches
+     // setups, --auto keeps a block drafter beside the MTP layer only where the rounds of both were measured on the
+     // model (plan::SetupSearch), never on these tiny ones: the MTP layer drafts alone there.
     auto own = engine(dir + "/tiny.flyx", backend, {.speculative = true, .drafter = ""});
     auto all = engine(dir + "/tiny.flyx", backend, {.speculative = true, .drafter = "all"});
     auto beside = engine(dir + "/tiny_gguf.gguf", backend, {.speculative = true, .drafter = "", .drafter_files = {drafter}});
     const std::string a = own->drafter(), b = all->drafter(), c = beside->drafter();
-    check(a == "mtp" && b == "mtp+dflash2" && c == "mtp+dflash2",
+    const bool weighed = beside->unified_manifest_load();
+    check(a == "mtp" && b == "mtp+dflash2" && c == (weighed ? "mtp" : "mtp+dflash2"),
           "the drafters held unless named: the model file's MTP layer of its two (" + a + "), all (" + b +
-              "), and with a drafter file beside it, its drafter too (" + c + ")");
+              "), and with a drafter file beside it, " +
+              (weighed ? "the MTP layer alone, their rounds not measured (" : "its drafter too (") + c + ")");
+    // --auto's setups without the block drafters nobody named: the MTP layer drafts alone.
+    ModelFile both;
+    std::string err;
+    std::unique_ptr<interfaces::Model> without;
+    if (both.open(dir + "/tiny_gguf.gguf", &err) && both.add(drafter, &err, {}, ModelFile::CompanionRole::Drafter))
+      without = interfaces::open_model(both, {.drafter = "", .block_drafters = false}, &err);
+    const std::string held = without ? std::string(without->drafter()) : err;
+    check(held == "mtp", "without its block drafters, the MTP layer alone (" + held + ")");
+    // And without the MTP layer beside them: the model opened as naming its block drafter opens it.
+    std::unique_ptr<interfaces::Model> alone;
+    if (without) alone = interfaces::open_model(both, {.drafter = "dflash2"}, &err);
+    const std::string blocks = alone ? std::string(alone->drafter()) : err;
+    check(blocks == "dflash2", "without the MTP layer, the block drafter alone (" + blocks + ")");
   }
   std::string why = refusal(drafter, backend, {});
   check(why.find("a drafter alone, not a model") != std::string::npos, "a drafter file alone is no model (" + why + ")");

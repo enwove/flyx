@@ -80,6 +80,9 @@ struct LoopContext {
   std::function<void(bool)> set_prefill_budget_scope;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
+  // build_manifest's manifest where it needs no backend call (AllocateRequest::build_manifest_ahead); unset beside a
+  // build_manifest: nothing is compiled ahead.
+  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
   // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
@@ -101,6 +104,7 @@ plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::Bo
 // Diagnostic constraints apply only to this solve. An empty preview uses the production search.
 struct PrefillPreview {
   int max_sub_rows = 0;
+  int quote_threads = 0;  // PlanRequest::quote_threads for this solve (0: the engine's, the CPU pools')
   std::vector<plan::HandPlanShape> candidates;
   std::vector<plan::ShapeCandidateSummary> evaluated_shapes;
 };
@@ -174,8 +178,14 @@ class UnifiedExecutionLoop {
   // layout of the heat and prices the prompt left (UnifiedPlanner::keep_decode_layout), so the rounds after it take
   // the steady fast path.  std::nullopt with nothing published where it does not (a full prepare_step then).
   std::optional<PreparedExecution> try_bound_decode_launch(const plan::WorkBatch& work);
+  // `split`: the solve's, `pass` one of its passes; its passes of the split's width share binds (PlanAllocator).
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
-                                         const plan::PrefillPass& pass);
+                                         const plan::PrefillPass& pass, const plan::PrefillPassSplit& split);
+  // While the pass before it runs, compiles what prepare_prefill_pass of the same arguments would compile
+  // (PlanAllocator::compile_ahead); join_ahead() before anything else here.
+  void compile_prefill_pass_ahead(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                  const plan::PrefillPass& pass, const plan::PrefillPassSplit& split);
+  void join_ahead();
 
   // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
@@ -260,6 +270,13 @@ class UnifiedExecutionLoop {
   plan::PlanRequest bound_request(const plan::WorkBatch& work);
   PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
                        PrefillPreview* preview, bool launch_only);
+  // `pass` is one of `split`'s at `work`'s rows and position, of a solved prompt plan, on a bound loop.
+  bool pass_matches(const plan::WorkBatch& work, const plan::UnifiedPlan& solved, const plan::PrefillPass& pass,
+                    const plan::PrefillPassSplit& split) const;
+  // The allocate request of a pass of `split` on `bound` (the loop's binding, or a copy synced to the same work).
+  AllocateRequest prefill_pass_request(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                       const plan::PrefillPass& pass, const plan::PrefillPassSplit& split,
+                                       const interfaces::BoundModelTree& bound) const;
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
   SteadyDecodeCache steady_decode_;

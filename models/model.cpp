@@ -119,25 +119,49 @@ bool target_drafts_trees_by_default(const std::vector<flyx_block>& blocks, const
                      [recurrent](Drafter d) { return drafts_trees_by_default(d, recurrent); });
 }
 
+namespace {
+// The widths short of `widest` a block drafter's adaptive round stops at by its block (FLYX_STOP_BLOCK), on a target
+// whose verify cost climbs with width: 1, 2, 3, 5 and 7 (one or two drafts often pay on a sparse MoE where three do
+// not), then 4 and 6 while its stop's checkpoints (0, these and `widest`) fit FLYX_MAX_STOP_BUCKETS.  Each verified
+// row costs its own experts, so a stop between 3 and 5 or 5 and 7 drafts verifies the drafts its confidence says pay
+// and no row more (Qwen4-35B-A3B NVFP4 at 260K tokens on an RTX 5090: rounds of 3 to 7 drafts 5.29, 5.80, 6.06, 6.31
+// and 6.57 ms).
+std::vector<int> block_stop_ladder(int widest) {
+  std::vector<int> ladder;
+  for (int k : {1, 2, 3, 5, 7})
+    if (k < widest) ladder.push_back(k);
+  for (int k : {4, 6})
+    if (k < widest && int(ladder.size()) + 2 < FLYX_MAX_STOP_BUCKETS) ladder.push_back(k);
+  std::sort(ladder.begin(), ladder.end());
+  return ladder;
+}
+}  // namespace
+
 // Width ladder, driven by drafter traits + target structure (drafter_stop: the checkpoints of its adaptive rounds):
 // - Sequential drafters (MTP, EAGLE-4): tensor-core aligned 1, 3, 5, 7, ..., max_drafts (<= 15).
 // - Parallel block drafters: {1, 2, 3, 5, 7} when target verify cost scales steeply with width (e.g. sparse MoE, where
-//   each draft row reads its own experts: one or two drafts often pay where three do not), {3, 7} on dense targets,
-//   plus FLYX_MAX_ROWS - 1 when its block stretches past max_drafts (DrafterReach::stretch).
-std::vector<int> Model::draft_widths(int d) const {
-  const DrafterBlock& b = drafters_.at(size_t(d));
-  if (b.max_drafts <= 0) return {};
-  const DrafterTraits tr = drafter_traits(b.kind);
-  const int widest = b.stretch ? b.max_drafts : std::min(FLYX_MAX_ROWS - 1, b.max_drafts);
-  const std::vector<int> ladder = tr.sequential                ? std::vector<int>{1, 3, 5, 7}
-                                  : verify_scales_with_width_ ? std::vector<int>{1, 2, 3, 5, 7}
-                                                              : std::vector<int>{3, 7};
+//   each draft row reads its own experts: one or two drafts often pay where three do not), those whose adaptive
+//   rounds stop by the block 4 and 6 as well (block_stop_ladder); {3, 7} on dense targets; plus FLYX_MAX_ROWS - 1 when
+//   its block stretches past max_drafts (DrafterReach::stretch).
+std::vector<int> drafter_widths(Drafter d, DrafterReach reach, bool verify_scales_with_width) {
+  if (reach.max_drafts <= 0) return {};
+  const DrafterTraits tr = drafter_traits(d);
+  const int widest = reach.stretch ? reach.max_drafts : std::min(FLYX_MAX_ROWS - 1, reach.max_drafts);
+  const std::vector<int> ladder = tr.sequential                   ? std::vector<int>{1, 3, 5, 7}
+                                  : !verify_scales_with_width     ? std::vector<int>{3, 7}
+                                  : tr.stop == FLYX_STOP_BLOCK    ? block_stop_ladder(widest)
+                                                                  : std::vector<int>{1, 2, 3, 5, 7};
   std::vector<int> widths;
   for (int k : ladder)
     if (k < widest) widths.push_back(k);
   widths.push_back(widest);
-  if (b.stretch && widest < FLYX_MAX_ROWS - 1) widths.push_back(FLYX_MAX_ROWS - 1);
+  if (reach.stretch && widest < FLYX_MAX_ROWS - 1) widths.push_back(FLYX_MAX_ROWS - 1);
   return widths;
+}
+
+std::vector<int> Model::draft_widths(int d) const {
+  const DrafterBlock& b = drafters_.at(size_t(d));
+  return drafter_widths(b.kind, {b.max_drafts, b.stretch}, verify_scales_with_width_);
 }
 
 DrafterStop drafter_stop(Drafter d, const std::vector<int>& widths, int max_drafts, bool verify_scales_with_width) {
@@ -157,11 +181,10 @@ DrafterStop drafter_stop(Drafter d, const std::vector<int>& widths, int max_draf
   int widest = 0;
   for (int w : widths)
     if (w <= max_drafts) widest = std::max(widest, w);
-  // Of its widths up to the widest: a step drafter's tensor-core aligned 1, 3, 5, 7; a block drafter's 1, 2, 3, 5, 7
-  // (one or two drafts often pay on a sparse MoE where three do not), after 0: its block is drafted before the stop,
-  // which may verify none of it where its confidence says none pays.
-  const std::vector<int> ladder =
-      mode == FLYX_STOP_BLOCK ? std::vector<int>{1, 2, 3, 5, 7} : std::vector<int>{1, 3, 5, 7};
+  // Of its widths up to the widest: a step drafter's tensor-core aligned 1, 3, 5, 7; a block drafter's
+  // block_stop_ladder, after 0: its block is drafted before the stop, which may verify none of it where its confidence
+  // says none pays.
+  const std::vector<int> ladder = mode == FLYX_STOP_BLOCK ? block_stop_ladder(widest) : std::vector<int>{1, 3, 5, 7};
   DrafterStop out{mode, {}};
   if (mode == FLYX_STOP_BLOCK) out.checkpoints.push_back(0);
   for (int w : widths)
@@ -185,21 +208,6 @@ int Model::block_drafts(int d) const {
 
 bool Model::widest_trees(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).widest_trees; }
 
-std::vector<std::string> Model::drafter_fallbacks() const {
-  std::vector<std::string> modes;
-  bool tapped = false;
-  for (const auto& d : drafters_) {
-    if (tables_.blocks[size_t(d.block)].kind == FLYX_BLOCK_DSPARK) {
-      if (drafters_.size() > 1) modes.emplace_back(models::drafter_name(d.kind));
-    } else if (is_tapped_drafter(d.kind)) {
-      tapped = true;
-    }
-  }
-  if (tapped || drafters_.size() > 1) modes.emplace_back(models::drafter_name(Drafter::kMtp));
-  for (const Drafter d : passed_over_) modes.emplace_back(models::drafter_name(d));
-  return modes;
-}
-
 void Model::add_drafter(Drafter kind, int block, DrafterReach reach) {
   drafters_.push_back({kind, block, reach.max_drafts, reach.stretch});
   drafter_names_.clear();
@@ -207,10 +215,8 @@ void Model::add_drafter(Drafter kind, int block, DrafterReach reach) {
     drafter_names_ += (drafter_names_.empty() ? "" : "+") + std::string(models::drafter_name(d.kind));
 }
 
-bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
-                     std::vector<Drafter>* passed_over) {
+bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err) {
   out->clear();
-  if (passed_over) passed_over->clear();
   interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
   if (!interfaces::parse_drafter_mode(o.drafter, &mode))
     return *err = "unknown drafter '" + o.drafter + "' (" + interfaces::drafter_mode_words() + ")", false;
@@ -233,8 +239,8 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       // choosing between them every round is measured there).
       const bool own_mtp = has.mtp && !has.mtp_beside, own_block = has_block && !has.block_beside;
       mtp = has.mtp_beside || own_mtp;
-      block = has.block_beside || (own_block && !own_mtp);
-      dspark_gguf = has.dspark_gguf;  // always a file of its own
+      block = o.block_drafters && (has.block_beside || (own_block && !own_mtp));
+      dspark_gguf = o.block_drafters && has.dspark_gguf;  // always a file of its own
       break;
     }
     case interfaces::DrafterMode::kNone: break;
@@ -259,10 +265,6 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
   if (mtp) out->push_back(Drafter::kMtp);
   if (block) out->push_back(has.block);  // its drafter of the target's taps
   if (dspark_gguf) out->push_back(Drafter::kDSpark);
-  // The model file's own drafter of the target's taps where AUTO keeps its MTP layer instead: the load tries it where
-  // the MTP layer does not fit (Model::drafter_fallbacks).
-  if (passed_over && mode == interfaces::DrafterMode::kAuto && mtp && !block && has_block && !has.block_beside)
-    passed_over->push_back(has.block);
   return true;
 }
 
@@ -997,5 +999,6 @@ std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, 
 
 std::vector<std::string> model_architectures() { return models::architectures(); }
 std::vector<std::string> vision_architectures() { return models::vision_architectures(); }
+std::string canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
 
 }  // namespace flyx::interfaces

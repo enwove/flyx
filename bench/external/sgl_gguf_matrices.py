@@ -20,6 +20,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trace"))
 import per_matrix  # noqa: E402
+from trace_io import iter_trace_rows  # noqa: E402
 
 
 def run(model, ran_path, passes):
@@ -53,14 +54,7 @@ def run(model, ran_path, passes):
 def analyze(model, ran_path, trace):
     order = per_matrix.model_order(model)
     ran = [int(i) for i in open(ran_path).read().split()]
-    rows = []
-    with open(trace, encoding="utf-8") as f:
-        next(f)
-        for line in f:
-            p = line.rstrip("\n").split("\t")
-            if p[0] == "K":
-                rows.append((int(p[1]), int(p[2]) - int(p[1]), p[10]))
-    rows.sort()
+    rows = sorted((int(p[1]), int(p[2]) - int(p[1]), p[10]) for p in iter_trace_rows(trace) if p[0] == "K")
     gemv = [d for _, d, n in rows if "mul_mat_vec" in n]
     passes = len(gemv) // len(ran)
     times = collections.defaultdict(list)

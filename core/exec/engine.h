@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
+#include "core/plan/auto_config.h"
 #include "core/plan/budget.h"
 #include "core/plan/layout_rental.h"
 #include "core/plan/expert_heat.h"
@@ -70,13 +72,18 @@ struct EngineOptions {
   // A positive caller-supplied length is exact. Zero and --ctx max request capacity fitting.
   int max_ctx = 0;
   bool ctx_given = false;
+  // --auto: how much precision the settings nobody named may give for speed or context (core/plan/auto_config.h).
+  plan::AutoLevel auto_level = plan::AutoLevel::kDefault;
   bool ctx_max = false;
   std::string backend;       // empty = auto
   std::string backend_dir;   // empty = next to the executable
   bool speculative = true;
   // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" | "none") |
   // empty = the drafter files' drafters and the model file's MTP layer, else its block drafter (models/model.h:
-  // choose_drafters).  With several, the drafter is chosen every round.
+  // choose_drafters); on CUDA a block drafter only where it costs the model no room on the GPU and the model has no MTP
+  // layer, or where its rounds pay for it, its and the model's without it both measured; the MTP layer beside it only
+  // where its measured rounds pay for it too (auto_level); a host backend keeps every drafter nobody named.  With
+  // several, the drafter is chosen every round.
   std::string drafter;
   // The most tokens a reply takes where its request names no limit (serve --max-tokens); 0: the model file's own
   // (ModelFile::max_new_tokens), else up to the end of the context, as other servers do.
@@ -118,12 +125,12 @@ struct EngineOptions {
   // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
   int bound_pass_rows = -1;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
-  // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head),
-  // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: resolved from interfaces::Model::default_kv_format()
-  // (NVFP4 on Muse Glimmer global layers, FP8 on other architectures with FP8 K/V kernels, binary16 on Gemma 4).
-  // The default is a preference: where the backend refuses it for the model's shapes or options (a plain -1 from
-  // open), the load cascades nvfp4 -> fp8 -> binary16 and leaves the accepted format here, while an explicit
-  // FLYX_KV_FP8 or FLYX_KV_NVFP4 refuses the load.
+  // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head), FLYX_KV_16
+  // (binary16, llama.cpp's), or FLYX_KV_DEFAULT: --auto's choice (plan::load_setups), which a load leaves here.  It
+  // starts from interfaces::Model::default_kv_format() (NVFP4 on Muse Glimmer global layers, FP8 on other
+  // architectures with FP8 K/V kernels, binary16 on Gemma 4), takes the next finer format where the backend refuses
+  // one for the model's shapes or options, and a coarser one where auto_level allows it and it pays.  A format named
+  // here is the only one tried.
   int kv = FLYX_KV_DEFAULT;
   kv_storage::KvFormat kv_format() const {
     return kv == FLYX_KV_NVFP4 ? kv_storage::KvFormat::nvfp4
@@ -179,10 +186,10 @@ struct EngineOptions {
   // Rounds whose drafter drafts a tree of drafts (FLYX_DRAFT_TREE; DFlash2's and DSpark's candidates, best first by
   // their calibrated edge probabilities) besides its chains, the controller choosing among all of them by measured cost
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
-  // says too.  Not given: on where the model's drafter takes them by default and no width is pinned
+  // says too.  Not given: --auto's choice, on where the model's drafter takes them by default and no width is pinned
   // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
-  // delta net too) and the device holds every weight beside them (plan::keeps_draft_trees: else chains, the load opened
-  // again without them).  The output is the same either way.
+  // delta net too) and the device holds every layer beside them (plan::SetupOption::needs_weights: else chains).  The
+  // output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
@@ -431,6 +438,7 @@ class Engine {
     drafter_ = std::move(drafter);
     opt_.drafter = std::move(opt_drafter);
     decode_shape_.round_width = compute_unified_decode_round_width();
+    decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
@@ -479,7 +487,14 @@ class Engine {
   // weights at open and keeps the static sizing, even where the unified loop runs on it.
   bool unified_manifest_load() const { return unified_manifest_load_; }
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
-  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
+  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
+    return adjusted_manifest(req, nullptr);
+  }
+  // build_adjusted_manifest's manifest where every workspace floor it needs was quoted before
+  // (prefill_workspace_minimum asked once a load), so that no backend call is made; nullopt where one was not.  Any
+  // thread, while the load stands.
+  std::optional<interfaces::ResourceManifest> build_adjusted_manifest_quoted(
+      const interfaces::ManifestRequest& req) const;
   bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes over the model's routed
@@ -636,6 +651,9 @@ class Engine {
   struct PlacedWeights;
   struct LoadRoom;
   void clear_unified_runtime();
+  // The model's manifest for `req` with the backend's workspace floors and packed weight sizes; `unquoted` set: a floor
+  // not quoted before is not asked, and *unquoted says one was missing.
+  interfaces::ResourceManifest adjusted_manifest(const interfaces::ManifestRequest& req, bool* unquoted) const;
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
   void close_model();
@@ -650,8 +668,10 @@ class Engine {
   // (phase 3): no weight is placed and nothing is mapped.
   bool reserve_load_resource_vas(const flyx_seq_layout& layout, std::string* err);
   // Solves where the weights live and places them there (phase 2).  pack_reads (ABI 114): the reads of the file the
-  // open was given, for the experts that open deferred; valid for the call.
-  bool place_load_weights(const flyx_file_reads* pack_reads, PlacedWeights* out, std::string* err);
+  // open was given, for the experts that open deferred; valid for the call.  setups: --auto's walk, which takes the
+  // decode layout's quote here, before a weight is read (false with *err: another setup is opened instead).
+  bool place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSearch* setups, PlacedWeights* out,
+                          std::string* err);
   // Then enters the decode layout (phase 1), or a hand plan's prefill pass, and fits the context and the sessions the
   // load commits to into the memory the weights left.
   bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
@@ -730,6 +750,9 @@ class Engine {
   bool settle_context(const char* when, plan::ContextFit (Engine::*check)(), std::string* err);
   plan::ContextFit context_fits_before_weights();
   plan::ContextFit context_fits_after_weights();
+  // Reads through the copy (KvReadConfig::split_open): beside the context taken, the GPU keeps the most positions that
+  // make a round no slower.  The context stays.
+  bool split_load_kv(std::string* err);
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
                                        const SessionChange& change = {});
@@ -755,7 +778,9 @@ class Engine {
   // the weights still on disk, materializes all weights in a single sequential file sweep directly into their final
   // VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and enters the decode layout (phase=1).
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                    int dw_abi, bool ahead_started, std::string* err);
+                    int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err);
+  // The context the options ask for: --ctx max, or none given, the model's own.
+  int asked_ctx() const;
   bool load_backend(std::string* err);
   // The round prices of the lowered plans (prices_), timed on a host backend (spec::time_rounds).
   bool time_load_rounds(std::string* err);
@@ -812,9 +837,12 @@ class Engine {
   // The kept rows of taps one read of the drafter's waiting context weights serves (flyx_backend_abilities::
   // context_read_rows; 0: the backend keeps none, every round runs the step).
   int context_read_rows_ = 0;
+  // The rows of a head a drafter's pick scores for each row it drafts (flyx_backend_abilities, 0: the whole head).
+  int draft_pick_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
+  int compute_sequential_draft_steps() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
   void note_generation(int by) const {
@@ -890,6 +918,9 @@ class Engine {
   struct DecodeShape {
     int round_width = 0;
     int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
+    // The steps a round of a drafter that drafts a step at a time runs: the widest such drafter's own expected
+    // drafts (WorkBatch::draft_steps), never a block drafter's beside it.
+    int sequential_draft_steps = 0;
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
@@ -899,6 +930,8 @@ class Engine {
   mutable std::atomic<uint64_t> generation_epoch_{0};
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
+  // The logits a grammar masks, read before the load builds the grammar beside --auto's setups, which swap model_.
+  int grammar_vocab_ = 0;
   std::unique_ptr<Grammar> grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;
@@ -954,6 +987,10 @@ class Engine {
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
+  // The backend's prefill workspace floors by (rows, enclosing rows, step kind): pure host answers from what the load
+  // settled, asked once a load (build_adjusted_manifest).
+  mutable std::mutex workspace_floors_mu_;
+  mutable std::map<std::tuple<int32_t, int32_t, int32_t>, uint64_t> workspace_floors_;
   bool decode_layout_published_ = false;  // has_paged_resource_plan
   mutable std::recursive_mutex resource_plan_mu_;
   int active_resource_phase_ = -1;
@@ -982,11 +1019,10 @@ class Engine {
   std::optional<uint64_t> decode_pool_fragment_room_override_;
   bool unified_manifest_ready_ = false;
   bool unified_manifest_load_ = false;  // unified_manifest_load()
-  // This load's draft trees came on by default (Model::draft_trees_by_default), not asked for; and the decode layout it
-  // solved with them left a weight off the device (plan::keeps_draft_trees), so Engine::load opens it again with
-  // chains, before any weight is read.
-  bool trees_by_default_ = false;
-  bool trees_leave_weights_off_ = false;
+  plan::SetupQuote load_quote_;  // what the setup being opened does on this machine, for plan::SetupSearch::take
+  // How the setup being opened rounds its prompt passes' attention inputs (flyx_prompt_attention): e4m3 where --auto
+  // allows it over the setup's K/V (plan::prompt_e4m3_precision).
+  int32_t prompt_attention_ = FLYX_PROMPT_ATTENTION_OWN;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;

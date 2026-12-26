@@ -270,6 +270,7 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
       for (const auto& st : attn->states) {
         if (st.object_kind == ObjectKind::kv_exact && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv = true;
+          uv.kv_cache = out.kv_caches++;
           uv.kv_spec = std::get<KvCache>(st.data);
         } else if (st.object_kind == ObjectKind::kv_draft && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv_draft = true;
@@ -344,19 +345,17 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   const auto& visits = unfolded.visits;
   const int V = int(visits.size());
   // A bound request's K/V geometry sizes every cache below (KvCache): one that cannot is refused before any object is
-  // stated.  Only the count of the target caches declared here is checked against cache_home: which home each one has
-  // is the backend's (and a model's own manifest's), never inferred here from a layer.
+  // stated.  Which home each one has is the backend's (and a model's own manifest's), never inferred here from a layer.
   //
   // An explicit FLYX_PAGED_KV_OFF geometry (PagedKvMode::off, frozen by its successful dry quote in
   // core/exec/seq_geometry.h) states no visit K/V, draft or recurrent objects below: the quote already priced them
-  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Unknown (the
-  // default), owner and live publish exactly as before, whatever the homes say; a caller that wraps this builder and
-  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering.
+  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Under any other
+  // geometry the same holds for a cache in tiers (KvHome::tiered) and its low-bit copy, which never take the slots; an
+  // arena home alone says nothing (the session's caches may still move to the slots).  A caller that wraps this builder
+  // and filters by home itself afterwards (Qwen4) keeps its own filtering.
   const bool paged_off = req.kv_geometry && req.kv_geometry->paged_kv_off();
   {
-    size_t target_caches = 0;
-    for (const UnfoldedVisit& uv : visits) target_caches += uv.has_kv ? 1 : 0;
-    std::string why = interfaces::kv_geometry_refusal(req, target_caches);
+    std::string why = interfaces::kv_geometry_refusal(req, size_t(unfolded.kv_caches));
     if (!why.empty()) {
       m.refusal = std::move(why);
       return gen;
@@ -428,6 +427,21 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   std::vector<int> drafter_w;
   bool any_drafter_context_part = false;
   bool drafter_context_reads_target_head = false;
+  // A drafter that picks its drafts through the target's untied head: its round reads what a pick reads of the head,
+  // once a draft step where a part of it is read a step at a time (WeightBlock::draft_reads_target_head).
+  bool drafter_round_reads_target_head = false, drafter_steps_read_target_head = false;
+  // What a pick of `rows` drafted rows reads of a head of `bytes` and `vocab` rows: where the backend scans a 1-bit
+  // copy of it (held in a drafter part's bound bytes), the rows it scores exactly for each; else the whole head.
+  const auto pick_read = [&](uint64_t bytes, int vocab, int rows) -> uint64_t {
+    if (opts.draft_pick_rows <= 0 || vocab <= 0) return bytes;
+    const double share = double(opts.draft_pick_rows) * double(std::max(rows, 1)) / double(vocab);
+    return share >= 1.0 ? bytes : std::max<uint64_t>(1, uint64_t(std::ceil(double(bytes) * share)));
+  };
+  // The head's rows: its vocabulary (make_head), or where it names none (a head block's vocab_out 0: all of them) the
+  // embedding table's.
+  const int head_rows = unfolded.head_node && unfolded.head_node->dims.inter > 0 ? unfolded.head_node->dims.inter
+                        : unfolded.embed_node                                    ? unfolded.embed_node->dims.inter
+                                                                                 : 0;
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
@@ -457,12 +471,22 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k)));
       m.objects[size_t(drafter_w.back())].read_by_context = w.read_by_context;
       m.objects[size_t(drafter_w.back())].context_may_wait = w.context_may_wait;
+      // A step's pick through a head of the drafter's own reads what the backend's pick does of it.
+      m.objects[size_t(drafter_w.back())].draft_step_bytes =
+          w.draft_step_bytes > 0 && w.draft_head_bytes > 0 && w.draft_head_bytes <= w.draft_step_bytes
+              ? w.draft_step_bytes - w.draft_head_bytes + pick_read(w.draft_head_bytes, w.draft_head_rows, 1)
+              : w.draft_step_bytes;
       any_drafter_context_part = any_drafter_context_part || w.read_by_context;
       drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
+      drafter_round_reads_target_head = drafter_round_reads_target_head || w.draft_reads_target_head;
+      drafter_steps_read_target_head =
+          drafter_steps_read_target_head || (w.draft_reads_target_head && w.draft_step_bytes > 0);
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
       if (w.read_by_context)
         drafter_context_embed_read = wider_embed_read(drafter_context_embed_read, w.context_embed_read);
     }
+    if (drafter_steps_read_target_head && head_w >= 0)
+      m.objects[size_t(head_w)].draft_step_bytes = pick_read(m.objects[size_t(head_w)].bytes, head_rows, 1);
     // A sliding block drafter computes each context row from that row's taps alone. The
     // session tells us which rows can survive this pass. A window does not imply a ring.
     const auto* g = unfolded.drafter_node->dims.sliding_window > 0 ? interfaces::bound_kv_geometry(req) : nullptr;
@@ -632,15 +656,19 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     return gen;
   }
 
-  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state).  Under an explicit
-  // OFF geometry none is stated (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state), but those the session
+  // keeps in its own memory (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  const auto kv_in_slots = [&](const UnfoldedVisit& uv) {
+    return !paged_off &&
+           !(req.kv_geometry && req.kv_geometry->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered);
+  };
   std::vector<int> kv_obj(size_t(V), -1), kv_obj_v(size_t(V), -1), kv_draft_obj(size_t(V), -1), sc_obj(size_t(V), -1);
   std::vector<KvCache> kv_draft_specs(static_cast<size_t>(V));
   for (int v = 0; v < V; ++v) {
     const UnfoldedVisit& uv = visits[size_t(v)];
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(uv.physical_layer) + ")";
 
-    if (uv.has_kv && !paged_off) {
+    if (uv.has_kv && kv_in_slots(uv)) {
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
       const kv_storage::KvFormat fmt = uv.kv_spec.format(req);
@@ -663,7 +691,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
     if (req.kv_draft && uv.has_kv_draft && kv_storage::copy_takes(uv.kv_spec.head_dim, uv.kv_spec.format(req))) {
       kv_draft_specs[size_t(v)] = uv.kv_draft_spec;
-      if (!paged_off) {
+      if (kv_in_slots(uv)) {
         kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
                                           uv.kv_draft_spec.capacity_bytes(req), 1, true, 0);
       }
@@ -956,9 +984,18 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // The round's rows and the block its drafter writes past them.
       for (const DrafterKv& c : drafter_kv)
         add_drafter_kv_uses(st, c, ctx0.pos_begin, ctx0.pos_end + drafter_lead_rows);
+      // Its draft steps attend over K/V the backend keeps in the sequence (an MTP layer's own), each step all of it.
+      for (const KvCache& kv : unfolded.drafter_node->draft_step_kv)
+        for (const ValidSpan& sp : kv.valid_spans(req, ctx0)) st.draft_step_kv_bytes += sp.bytes;
       // The round gathers its tokens' rows (a block of B, or an MTP chain as wide as the round) from the target's
       // table, or reads it whole through a tied target head.
       add_embed_read(st, drafter_round_embed_read, std::max(B, req.round_rows));
+      // ... and picks its drafts through the target's untied head: the rows the pick of each of its first step's rows
+      // scores, read in place, or the whole head.
+      if (drafter_round_reads_target_head && head_w >= 0) {
+        const uint64_t hb = m.objects[size_t(head_w)].bytes;
+        st.uses.push_back({head_w, 0, hb, Access::read, 0, pick_read(hb, head_rows, B), 0, 0});
+      }
       for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx0, Access::read);
       const uint64_t proj = std::max<uint64_t>(u(dnh + 2 * dnkv) * u(dhd), 2 * u(dinter));
       const uint64_t ws_b = u(B) * (2 * u(dh) + proj + std::max<uint64_t>(u(dnh) * u(dhd), u(dinter)) +

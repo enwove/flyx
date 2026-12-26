@@ -2791,6 +2791,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       sum.compute_ms = r.timing.compute_total_ms;
       sum.exposed_transfer_ms = r.timing.exposed_transfer_total_ms;
       sum.vmm_pass_ms = r.timing.vmm_pass_total_ms;
+      sum.publish_ms = r.prefill_quote ? r.prefill_quote->publish_ms : 0.0;
       sum.held_vram_bytes = r.held_vram_bytes;
       sum.resident_weight_bytes = r.resident_weight_bytes;
       sum.resident_weight_objects = r.resident_weight_objects;

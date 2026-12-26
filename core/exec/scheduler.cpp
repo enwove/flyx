@@ -357,7 +357,6 @@ std::vector<Engine::KvForecast> Scheduler::running_forecasts() const {
 // weighs its room against theirs, for the request that wants it).
 bool Scheduler::prepare_next() {
   constexpr int kPromptPositions = 256;  // a question behind a chat template's opening
-  constexpr int kPromptCheckpoints = 3;  // what the template opens with, the last message's end and the prompt's
   if (!next_due_ || !engine_ || !prefix_cache_) return false;
   // The first session with host K/V is measured where its request ends (HostKeepMonitor): nothing is made beside it
   // till then, or the measure would take it for the request's.  One that ended short of it is measured now.
@@ -382,7 +381,7 @@ bool Scheduler::prepare_next() {
   }
   prefix_cache_->refresh_cache_budget();
   if (store_.make_ready(engine_->api(), *next_fits_ ? SnapshotStore::kReady : SnapshotStore::kReadyToPark)) return true;
-  next_due_ = *next_fits_ && reserved && reserved->commit(kPromptPositions, kPromptCheckpoints);
+  next_due_ = *next_fits_ && reserved && reserved->commit(kPromptPositions, Session::kFirstCheckpoints);
   return next_due_;
 }
 

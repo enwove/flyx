@@ -209,6 +209,7 @@ add_library(flyx_core STATIC
   core/plan/prefill_pricing.cpp
   core/plan/file_fit.cpp
   core/plan/decode_placement.cpp
+  core/plan/auto_config.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

@@ -11,7 +11,8 @@
 # build tree to $BUILD and models to $MODELS, all on the Linux file system:
 # WSL reads /mnt/<drive> through a slow network file system, so a model there
 # takes minutes to load instead of seconds.  If no CUDA 13 toolkit is
-# installed, the CUDA 13.0 compiler is installed into the venv from PyPI.
+# installed outside the venv, the CUDA 13.5 compiler is installed into the
+# venv from PyPI, at its pinned versions over any others the venv holds.
 # Output of every step also goes to logs/<step>.log.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -57,8 +58,8 @@ if want deps; then CUR=deps
     run "GPU" "$SMI" --query-gpu=name,driver_version,memory.total --format=csv
     DRV=$("$SMI" --query-gpu=driver_version --format=csv,noheader | head -1 | cut -d. -f1)
     if (( DRV < 580 )); then
-      if (( IS_WSL )); then echo "driver $DRV is too old for CUDA 13.0 (need 580 or newer): update the Windows NVIDIA driver"
-      else echo "driver $DRV is too old for CUDA 13.0 (need 580 or newer): update the NVIDIA driver"; fi
+      if (( IS_WSL )); then echo "driver $DRV is too old for CUDA 13 (need 580 or newer): update the Windows NVIDIA driver"
+      else echo "driver $DRV is too old for CUDA 13 (need 580 or newer): update the NVIDIA driver"; fi
       exit 1
     fi
   else
@@ -88,10 +89,12 @@ if want deps; then CUR=deps
   run "pip" python -m pip install -q -U pip
   run "python packages" python -m pip install -q "cmake>=3.24" ninja sccache "torch==2.15.0" transformers tokenizers \
       gguf safetensors "huggingface_hub[cli]"
-  if ! find_nvcc; then
-    echo "no CUDA toolkit found: installing the CUDA 13.0 compiler into $VENV"
-    run "CUDA 13.0 compiler" python -m pip install -q "nvidia-cuda-nvcc==13.0.88" "nvidia-nvvm==13.0.88" \
-        "nvidia-cuda-runtime==13.0.96" "nvidia-cuda-cccl==13.0.85" "nvidia-cuda-crt==13.0.88"
+  # A toolkit outside the venv is the user's choice; the venv's own (PyPI's) is quickstart's, held at these versions
+  # (pip does nothing where they are installed).
+  if ! find_nvcc || [[ "$NVCC" == "$(readlink -f "$VENV")"/* ]]; then
+    echo "installing the CUDA 13.5 compiler into $VENV"
+    run "CUDA 13.5 compiler" python -m pip install -q "nvidia-cuda-nvcc==13.5.79" "nvidia-nvvm==13.5.79" \
+        "nvidia-cuda-runtime==13.5.76" "nvidia-cuda-cccl==13.3.5.0.6" "nvidia-cuda-crt==13.5.79"
     CU=$(ls -d "$VENV"/lib/python3*/site-packages/nvidia/cu13 | head -1)
     ln -sfn lib "$CU/lib64"                          # nvcc looks for lib64
     ln -sfn libcudart.so.13 "$CU/lib/libcudart.so"   # CMake looks for the unversioned name

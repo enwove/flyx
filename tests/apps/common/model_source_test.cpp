@@ -1,16 +1,25 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // apps/common/model_source: the DSpark drafter published beside a model, taken by default (wants_dspark): the one a
 // GGUF on disk has beside it (dspark_beside: its name, then its header), and the default dspark-*.gguf of the model's
-// repository, here a Hugging Face cache read offline.  Neither replaces a drafter that was named.
+// repository, here a Hugging Face cache read offline.  Neither replaces a drafter that was named.  A Hub GGUF's
+// drafter kind, uncached, from its first bytes read by ranged requests of a Hub on this machine (where libcurl is
+// missing, not tested).
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #include "apps/common/engine_flags.h"
 #include "apps/common/model_source.h"
@@ -18,6 +27,8 @@
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "httplib/httplib.h"
+#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
 namespace fs = std::filesystem;
@@ -60,6 +71,180 @@ flyx::EngineOptions options(bool speculative, const std::string& drafter) {
 bool fetched(const std::string& model, const std::vector<std::string>& drafters, bool want_dspark,
              flyx::apps::Fetched* f, std::string* err) {
   return flyx::apps::fetch_model(model, drafters, false, {}, nullptr, f, err, "", false, want_dspark);
+}
+
+// A GGUF as a Hub repository holds it: general.architecture, a DSpark drafter's Markov flag (markov >= 0), an MTP
+// layer count (mtp > 0), `strings` entries of a tokenizer's table of strings and `floats` of a table of 32-bit values,
+// then `tail` bytes standing for the tensors.
+std::string hub_gguf(const std::string& arch, int markov, uint32_t mtp, size_t strings, size_t floats, size_t tail) {
+  std::string b = "GGUF";
+  auto u32 = [&](uint32_t v) { b.append(reinterpret_cast<const char*>(&v), 4); };
+  auto u64 = [&](uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); };
+  auto str = [&](const std::string& s) { u64(s.size()), b += s; };
+  u32(3);
+  u64(0);
+  u64(1 + (markov >= 0) + (mtp > 0) + (strings > 0) + (floats > 0));
+  str("general.architecture"), u32(8), str(arch);
+  if (strings) {
+    str("tokenizer.ggml.tokens"), u32(9), u32(8), u64(strings);
+    for (size_t i = 0; i < strings; ++i) str("tok" + std::to_string(i));
+  }
+  if (floats) str("tokenizer.ggml.scores"), u32(9), u32(6), u64(floats), b.append(floats * 4, '\0');
+  if (markov >= 0) str("dflash.has_markov_context"), u32(7), b += char(markov);
+  if (mtp > 0) str(arch + ".nextn_predict_layers"), u32(4), u32(mtp);
+  return b.append(tail, '\0');
+}
+
+// A Hub on this machine (HF_ENDPOINT) with one repository of GGUFs, answering ranges of them (206), or each request
+// with the whole file (200) where it serves no ranges; the requests for the files' bytes and the bytes they asked for,
+// counted.
+struct RangedHub {
+  static constexpr const char* kRepo = "acme/Drafters-GGUF";
+  const std::string commit = std::string(40, 'e');
+  std::map<std::string, std::string> files;
+  httplib::Server http;
+  int port = 0;
+  std::thread serving;
+  std::atomic<int> requests{0};
+  std::atomic<uint64_t> asked{0};
+  std::atomic<bool> no_ranges{false};
+
+  explicit RangedHub(std::map<std::string, std::string> held) : files(std::move(held)) {
+    const std::string listing = std::string("/api/models/") + kRepo + "/revision/main";
+    http.Get(listing, [this](const httplib::Request&, httplib::Response& res) {
+      nlohmann::json sib = nlohmann::json::array();
+      int n = 0;
+      for (const auto& [path, content] : files) {
+        const std::string id = std::string(63, '0') + char('1' + n++);
+        sib.push_back({{"rfilename", path}, {"size", content.size()}, {"blobId", id.substr(24)},
+                       {"lfs", {{"sha256", id}, {"size", content.size()}}}});
+      }
+      res.set_content(nlohmann::json({{"sha", commit}, {"siblings", sib}}).dump(), "application/json");
+    });
+    const std::string resolve = std::string("/") + kRepo + R"(/resolve/([0-9a-f]+)/(.*))";
+    http.Get(resolve, [this](const httplib::Request& q, httplib::Response& res) {
+      ++requests;
+      const auto it = files.find(q.matches[2].str());
+      if (it == files.end()) return void(res.status = 404);
+      unsigned long long a = 0, b = it->second.size() - 1;
+      if (no_ranges) const_cast<httplib::Request&>(q).ranges.clear();  // else httplib answers with the range (206)
+      else std::sscanf(q.get_header_value("Range").c_str(), "bytes=%llu-%llu", &a, &b);
+      asked += b - a + 1;
+      res.set_content(it->second, "application/octet-stream");
+    });
+    port = http.bind_to_any_port("127.0.0.1");
+    serving = std::thread([this] { http.listen_after_bind(); });
+    http.wait_until_ready();
+  }
+  ~RangedHub() {
+    http.stop();
+    serving.join();
+  }
+};
+
+// Whether this build's HTTP client is here: WinHTTP on Windows, else libcurl, loaded where it is installed.
+bool http_client() {
+#if defined(_WIN32)
+  return true;
+#else
+  return dlopen("libcurl.so.4", RTLD_NOW) || dlopen("libcurl.4.dylib", RTLD_NOW);
+#endif
+}
+
+// What GET /v1/hub/drafter says of a Hub name whose GGUF is not in the cache: the kind its header says, read from the
+// file's first bytes (one ranged request of 64 KiB, or of the whole of a shorter file; where the metadata runs on, a
+// tokenizer's tables, the rest of the first 16 MiB, or of a shorter file, in one more), never from its name; none
+// where they do not come.  hub::gguf_metadata, which reads them, gives none for metadata past 16 MiB, and asks
+// nothing where the policy refuses the file's place in the cache.
+void ranged_kinds(const fs::path& tmp) {
+  if (!http_client()) {
+    std::printf("skip: no libcurl here, a Hub GGUF's kind by ranges not tested\n");
+    return;
+  }
+  constexpr uint64_t kHead = 64u << 10, kMost = 16u << 20;
+  RangedHub hub({{"Tokenizer-Q8_0.gguf", hub_gguf("dflash", 0, 0, 400000, 0, 12u << 20)},
+                 {"Shorter-Q8_0.gguf", hub_gguf("dflash", 0, 0, 10000, 0, 256u << 10)},
+                 {"Tiny-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 0, 1000)},
+                 {"Markov-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 0, 256u << 10)},
+                 {"Layers-Q8_0.gguf", hub_gguf("qwen35", -1, 1, 0, 0, 256u << 10)},
+                 {"Long-Q8_0.gguf", hub_gguf("dflash", 1, 0, 1100000, 0, 0)},
+                 {"Wide-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 5u << 20, 0)}});
+  set_env("HF_ENDPOINT", "http://127.0.0.1:" + std::to_string(hub.port));
+  set_env("HF_TOKEN", "");
+  set_env("HF_HOME", from_path(tmp / "home"));
+  set_env("HF_HUB_CACHE", from_path(tmp / "cache"));
+  flyx::hub::Repo r;
+  std::string err;
+  check(flyx::hub::describe(RangedHub::kRepo, "main", &r, &err) && !r.from_cache, "the drafters' repository: " + err);
+  // What `read` gives, the requests it took and the bytes they asked for kept in `cost`.
+  std::string cost;
+  const auto counted = [&](auto read) {
+    const int requests = hub.requests;
+    const uint64_t bytes = hub.asked;
+    const std::string got = read();
+    cost = std::to_string(hub.requests - requests) + " requests, " + std::to_string(hub.asked - bytes) + " bytes";
+    return got;
+  };
+  // The kind of the file named.
+  const auto kind = [&](const std::string& file) {
+    flyx::hub::Name n;
+    return counted([&] { return flyx::hub::parse_name(r.id + ":" + file, &n) ? flyx::apps::drafter_kind(r, n) : "?"; });
+  };
+  const auto took = [](int requests, uint64_t bytes) {
+    return std::to_string(requests) + " requests, " + std::to_string(bytes) + " bytes";
+  };
+  const std::string &shorter = hub.files.at("Shorter-Q8_0.gguf"), &tiny = hub.files.at("Tiny-Q8_0.gguf");
+  check(hub.files.at("Tokenizer-Q8_0.gguf").size() > kMost + kHead, "the tokenized drafter's file runs past 16 MiB");
+  check(shorter.size() < kMost && flyx::gguf_metadata_bytes(shorter) > kHead && tiny.size() < kHead,
+        "a tokenizer's table past 64 KiB in a file shorter than 16 MiB, and a file shorter than 64 KiB");
+  std::string k = kind("Markov-Q8_0.gguf");
+  check(k == "dspark" && cost == took(1, kHead),
+        "a DSpark drafter by its Markov flag, its header in one request of 64 KiB: " + k + ", " + cost);
+  k = kind("Layers-Q8_0.gguf");
+  check(k == "mtp" && cost == took(1, kHead), "a GGUF of MTP layers: mtp, one request of 64 KiB: " + k + ", " + cost);
+  k = kind("Tokenizer-Q8_0.gguf");
+  check(k == "dflash2" && cost == took(2, kMost),
+        "DFlash2's header past 64 KiB, a tokenizer's table in it: the rest of the first 16 MiB in one more request: " +
+            k + ", " + cost);
+  k = kind("Shorter-Q8_0.gguf");
+  check(k == "dflash2" && cost == took(2, shorter.size()),
+        "a tokenizer's table past 64 KiB in a file shorter than 16 MiB: the rest of the file in one more request: " +
+            k + ", " + cost);
+  k = kind("Tiny-Q8_0.gguf");
+  check(k == "dspark" && cost == took(1, tiny.size()),
+        "a file shorter than 64 KiB: all of it in one request: " + k + ", " + cost);
+  k = kind("Long-Q8_0.gguf");
+  check(k.empty() && cost == took(2, kMost),
+        "a table of strings running past 16 MiB: none, after two requests: " + cost);
+  // What hub::gguf_metadata reads of the file at `path`, refused by `allow_path` where it is given.
+  const auto metadata = [&](const std::string& path, const flyx::PathAllowFn& allow_path = {}) {
+    const auto f =
+        std::find_if(r.files.begin(), r.files.end(), [&](const flyx::hub::RepoFile& x) { return x.path == path; });
+    return f == r.files.end() ? "?" : counted([&] { return flyx::hub::gguf_metadata(r, *f, allow_path); });
+  };
+  std::string m = metadata("Long-Q8_0.gguf");
+  check(m.empty() && cost == took(2, kMost),
+        "hub::gguf_metadata of it: none, not the 16 MiB read: " + std::to_string(m.size()) + " bytes, " + cost);
+  m = metadata("Markov-Q8_0.gguf", [](std::string_view) { return false; });
+  check(m.empty() && cost == took(0, 0), "a policy that refuses the file's place in the cache: none, nothing asked: " +
+                                             std::to_string(m.size()) + " bytes, " + cost);
+  k = kind("Wide-Q8_0.gguf");
+  check(k.empty() && cost == took(1, kHead),
+        "a table of fixed-size values the first 64 KiB say runs past 16 MiB: none, no second request: " + cost);
+  hub.no_ranges = true;
+  k = kind("Markov-Q8_0.gguf");
+  check(k.empty() && cost.starts_with("1 requests"), "a mirror that answers no range, the whole file: none: " + cost);
+  k = kind("Tiny-Q8_0.gguf");
+  check(k == "dspark" && cost == took(1, tiny.size()),
+        "from it, a file shorter than 64 KiB: its kind, the whole file being all that was asked for: " + k + ", " +
+            cost);
+  hub.no_ranges = false;
+  set_env("HF_HUB_OFFLINE", "1");
+  k = kind("Markov-Q8_0.gguf");
+  check(k.empty() && cost == took(0, 0), "offline: none, nothing asked: " + cost);
+  set_env("HF_HUB_OFFLINE", "");
+  set_env("HF_ENDPOINT", "");
+  set_env("HF_HOME", "");
 }
 
 }  // namespace
@@ -476,11 +661,12 @@ int main(int argc, char** argv) {
   auto listing = flyx::apps::hub_ggufs(generic);
   check(listing.size() == 1 && !listing[0].cached && listing[0].cls.kind == "drafter" &&
             listing[0].cls.drafter_kind.empty(), "uncached dflash GGUF is a selectable drafter of unknown type");
-  // What GET /v1/hub/drafter says of a name the dashboard was given: the selected file's own kind, unknown (the
-  // loader's auto) until its header is in the cache, never DFlash2 for the repository's architecture.
+  // What GET /v1/hub/drafter says of a name the dashboard was given: the selected file's own kind, as its header says
+  // (offline here: none until the file is in the cache; online, its first bytes read from the Hub, ranged_kinds),
+  // never DFlash2 for the repository's architecture.
   flyx::hub::Name generic_name;
   check(flyx::hub::parse_name(generic.id, &generic_name) && flyx::apps::drafter_kind(generic, generic_name).empty(),
-        "a Hub name's uncached dflash GGUF is of unknown kind, not DFlash2 by its repository's architecture");
+        "offline, a Hub name's uncached dflash GGUF is of unknown kind, not DFlash2 by its repository's architecture");
   write_gguf(to_path(flyx::hub::snapshot_dir(generic)) / "helper.gguf", "dflash", 1);
   listing = flyx::apps::hub_ggufs(generic);
   check(listing.size() == 1 && listing[0].cached && listing[0].cls.drafter_kind == "dspark",
@@ -503,7 +689,7 @@ int main(int argc, char** argv) {
     const auto named_listing = flyx::apps::hub_ggufs(named);
     check(named_listing.size() == 1 && named_listing[0].cls.drafter_kind == "dspark" &&
               named_listing[0].header_drafter_kind().empty(),
-          "a misleadingly named uncached companion: listed as its name says, its mode left to the loader");
+          "a misleadingly named uncached companion: listed as its name says, the list naming no mode for a load");
     check(listing.size() == 1 && listing[0].header_drafter_kind() == "dspark",
           "a cached one: the mode its header says");
     // A repository with a drafter's config (DFlash2) and a GGUF of another kind beside it, the GGUF named: the
@@ -1023,6 +1209,7 @@ int main(int argc, char** argv) {
     }
   }
   set_env("HF_HUB_OFFLINE", "");
+  ranged_kinds(tmp / "ranged");
   set_env("HF_HUB_CACHE", "");
   fs::remove_all(tmp, ec);
 

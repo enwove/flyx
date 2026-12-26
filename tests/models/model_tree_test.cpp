@@ -54,6 +54,7 @@ using interfaces::StepContext;
 using interfaces::StepKind;
 using interfaces::StepUse;
 using interfaces::TokenIds;
+using interfaces::ValidSpan;
 using interfaces::WeightBlock;
 namespace op_sizing = interfaces::op_sizing;
 namespace inkling2 = flyx::models::inkling2;
@@ -167,6 +168,58 @@ void test_typed_ports_and_valid_bytes() {
   check(sink_spans[1].offset == 6ull * sink_kv.row_bytes(req) &&
             sink_spans[1].bytes == 106ull * sink_kv.row_bytes(req),
         "ring span starts after sink + ring_pad = slot 6 and covers 106 positions [4, 110)");
+
+  // A bind its prompt's passes share (ManifestRequest::prompt_begin) holds what the prompt's earlier passes read: from
+  // the window before the prompt's first row, never less than the step's own reads; the writes stay the step's own.
+  const auto same_spans = [](const std::vector<ValidSpan>& a, const std::vector<ValidSpan>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].slice != b[i].slice || a[i].offset != b[i].offset || a[i].bytes != b[i].bytes ||
+          a[i].has_write != b[i].has_write || a[i].write_offset != b[i].write_offset ||
+          a[i].write_bytes != b[i].write_bytes)
+        return false;
+    }
+    return true;
+  };
+  StepContext later = step;
+  later.rows = 100;
+  later.pos_begin = 3000;
+  later.pos_end = 3100;
+  const uint64_t srb = skv.row_bytes(req);
+  const auto ring_own = skv.valid_spans(req, later);
+  check(ring_own.size() == 2 && ring_own[0].offset == 697 * srb && ring_own[0].bytes == 583 * srb &&
+            ring_own[1].offset == 0 && ring_own[1].bytes == 540 * srb,
+        "a ring step reads its window and rows [1977, 3100): slots [697, 1280) and [0, 540)");
+  ManifestRequest shared = req;
+  shared.prompt_begin = 2000;
+  const auto ring_shared = skv.valid_spans(shared, later);
+  check(ring_shared.size() == 1 && ring_shared[0].offset == 0 && ring_shared[0].bytes == 1280 * srb &&
+            ring_shared[0].write_bytes == 100 * srb,
+        "a ring its prompt's passes share from 2000 holds [977, 3100), a period and more: the whole ring");
+  shared.prompt_begin = 3000;
+  check(same_spans(skv.valid_spans(shared, later), ring_own), "a prompt beginning at the step: the step's own reads");
+  shared.prompt_begin = 2000;
+  check(same_spans(gkv.valid_spans(shared, step), gkv.valid_spans(req, step)),
+        "a global cache reads every position before the step anyway");
+
+  ManifestRequest small = req;
+  small.context = 480;  // 512 positions: a 256-row window's ring would be no fewer slots, so its cache is linear
+  KvCache lkv = skv;
+  lkv.window = 256;
+  check(!lkv.is_ring(small) && lkv.total_slots(small) == 512, "a 256-row window over 512 positions is linear");
+  StepContext mid = step;
+  mid.rows = 50;
+  mid.pos_begin = 400;
+  mid.pos_end = 450;
+  const uint64_t lrb = lkv.row_bytes(small);
+  const auto lin_own = lkv.valid_spans(small, mid);
+  check(lin_own.size() == 1 && lin_own[0].offset == 145 * lrb && lin_own[0].bytes == 305 * lrb,
+        "a linear window step reads [145, 450)");
+  small.prompt_begin = 300;
+  const auto lin_shared = lkv.valid_spans(small, mid);
+  check(lin_shared.size() == 1 && lin_shared[0].offset == 45 * lrb && lin_shared[0].bytes == 405 * lrb &&
+            lin_shared[0].write_offset == 400 * lrb && lin_shared[0].write_bytes == 50 * lrb,
+        "a linear window its prompt's passes share from 300 reads [45, 450) and writes the step's [400, 450)");
 
   // RecurrentState (ShortConv): the backend window is FLYX_ROUND_SLOTS rounds of (conv - 1) frames
   // (ShortConvBuf::win, state.cpp), and paged binding requires the object to hold exactly that.

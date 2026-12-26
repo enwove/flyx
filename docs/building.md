@@ -13,7 +13,7 @@ Build prerequisites, CMake presets, CMake options, and release packaging for Lin
 | **CPU-only CLI (`-DFLYX_CUDA=OFF -DFLYX_TESTS=OFF`)** | CMake ≥ 3.24, Ninja, C++20 compiler (no Python required) |
 | **Runtime (release packages)** | Linux x86-64 requires glibc ≥ 2.35, the NVIDIA driver ≥ 580 for CUDA, and the system's `libcurl` to fetch models by name. Windows requires the NVIDIA driver ≥ 580 for CUDA (CUDA and C++ runtimes linked statically). The wheel requires Python ≥ 3.9. |
 
-**CUDA 13.0.88 on Linux.** On glibc 2.41 or newer (Ubuntu 26.04 and recent Fedora and Arch releases), `nvcc` fails because the declarations of `rsqrt` and `rsqrtf` in `crt/math_functions.h` have different exception specifications from glibc's. Use Ubuntu 24.04, build in the Ubuntu 22.04 CUDA 13 container with [packaging/package_linux_docker.sh](../packaging/package_linux_docker.sh), or use a newer CUDA toolkit that supports your host distribution.
+**CUDA 13.0 on Linux.** On glibc 2.42 or newer (Ubuntu 26.04 and recent Fedora and Arch releases), CUDA 13.0's `nvcc` fails because the declarations of `rsqrt` and `rsqrtf` in its `crt/math_functions.h` have different exception specifications from glibc's. CUDA 13.5, the release's compiler (what `tools/quickstart.sh` installs into its venv where no toolkit is found outside it), declares them as glibc does.
 
 ---
 
@@ -71,7 +71,7 @@ On a Linux release host with Docker, NVIDIA Container Toolkit and a supported GP
 JOBS=6 bash packaging/package_linux_docker.sh
 ```
 
-The helper uses the pinned CUDA 13.0.2 development image for Ubuntu 22.04. An optional positional argument selects another CUDA development image. `JOBS` limits parallel compiles. The container runs the release tests, then smoke-tests the unpacked tarball and installed wheel before placing both in `dist/`.
+The helper uses the pinned CUDA 13.5.1 development image for Ubuntu 22.04. An optional positional argument selects another CUDA development image. `JOBS` limits parallel compiles. The container runs the release tests, then smoke-tests the unpacked tarball and installed wheel before placing both in `dist/`.
 
 For a native build on the same baseline, activate a Python 3.12+ environment, install the Linux build prerequisites above and GNU binutils, then run
 
@@ -92,7 +92,7 @@ python3 packaging/check_glibc.py --max-glibc 2.35 /path/to/extracted-package dis
 powershell -ExecutionPolicy Bypass -File packaging\package_windows.ps1 -Assets DIR [-Exe]
 ```
 
-- Installs CUDA 13.0 PyPI wheels into `~\.venvs\flyx-win` automatically when that environment has no `nvcc` yet, and builds with it (an installed CUDA toolkit is not used).
+- Installs the pinned CUDA 13.5 PyPI wheels into `~\.venvs\flyx-win` where that environment holds other versions or none, and builds with them (an installed CUDA toolkit is not used).
 - Produces:
   - `dist\flyx-<version>-windows-x86_64-cuda13.zip` (`bin\flyx.exe`, `lib\flyx.dll`, `lib\flyx.lib`, `lib\flyx\`, `include\`, `python\`; self-contained with zero runtime DLL dependencies beyond Windows + NVIDIA driver; note Windows uses `flyx.exe serve`, with no `flyx-server.exe`).
   - `dist\flyx-<version>-py3-none-win_amd64.whl` (self-contained ctypes Python wheel with the same DLLs bundled inside, no PyTorch required).

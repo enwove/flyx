@@ -2570,7 +2570,8 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->pinned = locked;
   out->demand_device = s.dry_demand_bytes;
-  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
+  out->unpaged_device =
+      s.arena_dev_bytes + s.dry_tier_bytes + arena_pad + s.page_spill_vram + room.total() + lazy_device;
   out->graph_device = room.own;
   out->graph_batch_device = room.batch;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);

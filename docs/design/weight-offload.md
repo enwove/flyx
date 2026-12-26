@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 149. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 151. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -421,7 +421,7 @@ With its MTP sidecar (`--drafter-file`, the drafter chosen per round) a token co
 one draft giving the 1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five
 drafts costs 129 ms: the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the
 bound layout. What Flash decodes and prefills on that card, and its times to the first token, are in
-[benchmarks §7](../benchmarks.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
+[benchmarks §7](../benchmarks_backup.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
 
 NemoChonk Nano MXFP4 at 40,960 positions, whose decode layout holds every weight on the device, rounds at 5.33 ms
 whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows
@@ -434,8 +434,8 @@ a load keeping 64 runs at 148 (ten chat prompts, back to back, the same text). W
 8.18 ms, the chooser's round of one draft giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64
 rows add 0.054 ms a token against 72 ms saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten
 chat prompts run on the bound layout. Nano's speeds end to end are in benchmarks §7
-([RTX PRO 6000](../benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
-[RTX 5090](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
+([RTX PRO 6000](../benchmarks_backup.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
+[RTX 5090](../benchmarks_backup.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
 holds whether its prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the
 room (348 MiB on the RTX 5090), which the price does not count.
 
@@ -544,7 +544,7 @@ resident is a slot (`expert_cache_static=0`) and the prior has no weight (`exper
 The defaults rest on that table. The cache changes the split as well as the misses: without it the layout gives its
 hot layers more of their experts, with it every layer takes an equal share (**The plan**, above); `expert_cache_mb=0`
 turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
-its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
+its default, is in [benchmarks §7](../benchmarks_backup.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
 `cuda_bench expert_cache` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
@@ -554,7 +554,7 @@ to 28.6 GB/s.
 
 A latent block's copies beside its mixer take 16 blocks (`kExpertCacheBesideBlocks`), on decodes that ran faster with
 them than with 32: Mistral 5 Nano (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`, its MXFP4 file alone,
-the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md)'s 256K request
+the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md#how-these-were-measured)'s 256K request
 (259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
 `flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
 36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.

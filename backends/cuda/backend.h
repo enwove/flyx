@@ -2010,6 +2010,7 @@ struct flyx_seq {
     return false;
   }
   size_t dry_bytes = 0, dry_host_bytes = 0, dry_demand_bytes = 0;
+  size_t dry_tier_bytes = 0;    // of dry_bytes: the tiers' device parts and the pool of copies and stagings, not the arena's
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
   size_t dry_pageable_bytes = 0;  // of dry_host_bytes: the K/V's pageable layers (pageable_alloc_raw), never pinned
   // Per-session slab arenas: sized in a dry pass so seq_new() does 1 cudaMalloc + 1 cudaHostAlloc instead of
@@ -2349,6 +2350,10 @@ struct flyx_seq {
   // A prefill's windows of a cache's keys: none when its stagings hold what it reads, else the ones
   // past the device part's whole 64s, of the stagings' positions each (the first starts at window_from).
   int windows(const flyx::cuda::KvBuf& kb, int rows) const;
+  // Whether the caches keep every position in device memory at any capacity: the layout's (no GPU/host split, which
+  // the engine chooses once for a load and gives every session it opens), so no prompt pass of any of the load's
+  // sessions reads its keys in windows.
+  bool kv_on_device() const { return device_positions == INT32_MAX && device_positions_per_cache.empty(); }
   int window_from(const flyx::cuda::KvBuf& kb) const {
     return kb.device_positions / flyx::cuda::kFlashWindowAlign * flyx::cuda::kFlashWindowAlign;
   }

@@ -251,6 +251,11 @@ PrefillPass PrefillPassSplit::first() const {
   return p;
 }
 
+bool PrefillPassSplit::first_binds_planned_shape() const {
+  const PrefillPass f = first();
+  return !f.narrowed && f.order == planned_.order;
+}
+
 HandPlanShape prefill_pass_shape(const PrefillPass& pass) {
   HandPlanShape s;
   s.rows = pass.rows;

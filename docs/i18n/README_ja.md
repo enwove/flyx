@@ -82,9 +82,9 @@
 | **RTX 5070 Ti** (16 GB) | `UD-IQ2_M` | 59.2 | **112.9** (1.91×) | **228.4** (3.90×) | **117.6** *（32K Strata、2.06×）* |
 | **A100 PCIe** (40 GB) | `UD-IQ2_M` | 62.4 | **107.0** (1.72×) | **172.7** (2.79×) | **92.8** *（32K Strata、1.56×）* |
 
-<sub>**×** は同一プロンプト集合での通常デコードに対する高速化率（丸め前の速度から算出）。Muse 表の**通常**列は `chat_short` の値です（`code_short` および 32K Strata の通常デコード基準値は [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照）。`—` は今回の計測で未測定の項目を示します。すべての投機デコード実行で通常デコードと**トークン単位で完全一致**（Gate 4 100% 一致）を確認しました。RTX 5070 Ti のみネイティブ Windows 11、ほかは Linux です。</sub>
+<sub>**×** は同一プロンプト集合での通常デコードに対する高速化率（丸め前の速度から算出）。Muse 表の**通常**列は `chat_short` の値です（`code_short` および 32K Strata の通常デコード基準値は [docs/benchmarks_backup.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照）。`—` は今回の計測で未測定の項目を示します。すべての投機デコード実行で通常デコードと**トークン単位で完全一致**（Gate 4 100% 一致）を確認しました。RTX 5070 Ti のみネイティブ Windows 11、ほかは Linux です。</sub>
 
-<sub>**そのほかの測定：** Muse `INT4-Q4_K` + DFlash2 は RTX 5090 の `chat_short` で **199.6 tok/s**（通常：93.4、2.14×）、A100 PCIe の `code_short` で **176.5 tok/s**（`chat_short` は 107.9、通常 62.6、1.72×）。従来の **Qwen3.8-27B**（RTX 5090 で最大 **565.5 tok/s**・6.03×、W4A4 プリフィル **15,496 tok/s**）や **Inkling-2-Mini**（DSpark で **438.9 tok/s**）の測定表、ならびに `v0.4.1` のハードウェア・ドライバ・再現コマンドの詳細は [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照してください。</sub>
+<sub>**そのほかの測定：** Muse `INT4-Q4_K` + DFlash2 は RTX 5090 の `chat_short` で **199.6 tok/s**（通常：93.4、2.14×）、A100 PCIe の `code_short` で **176.5 tok/s**（`chat_short` は 107.9、通常 62.6、1.72×）。従来の **Qwen3.8-27B**（RTX 5090 で最大 **565.5 tok/s**・6.03×、W4A4 プリフィル **15,496 tok/s**）や **Inkling-2-Mini**（DSpark で **438.9 tok/s**）の測定表、ならびに `v0.4.1` のハードウェア・ドライバ・再現コマンドの詳細は [docs/benchmarks_backup.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) を参照してください。</sub>
 
 ## クイックスタート
 

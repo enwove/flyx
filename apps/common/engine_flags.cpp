@@ -75,6 +75,10 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     eo->ctx_max = v == "max";
     if (!eo->ctx_max) eo->max_ctx = whole_flag("--ctx", v, 1, kMaxCtx);
     eo->ctx_given = true;
+  } else if (a == "--auto") {
+    const std::string v = value();
+    if (!plan::parse_auto_level(v, &eo->auto_level))
+      std::fprintf(stderr, "error: --auto default or aggressive, not '%s'\n", v.c_str()), std::exit(2);
   } else if (a == "--prefill-chunk") {
     eo->prefill_chunk = whole_flag("--prefill-chunk", value(), 1, INT_MAX);
   } else if (a == "--kv") {
@@ -188,16 +192,18 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
 }
 
 std::string engine_flags_help() {
-  return "  --ctx N|max          default max fits the largest context up to the training limit\n"
+  return "  --auto LEVEL         flyx chooses what no flag below names from the GPU, the memory and the model, by what each\n"
+         "                       choice would do there; LEVEL says how much precision that may cost: default (only what\n"
+         "                       was verified on this model at this context) or aggressive (any small measured loss)\n"
+         "  --ctx N|max          default max fits the largest context up to the training limit\n"
          "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    request a prefill width in rows, adjusted for backend alignment\n"
          "                       by default the planner chooses a split for each prompt\n"
          "  --kv fp8|nvfp4|16    the K/V cache: fp8 (e4m3, a scale per position and head: half the memory and\n"
-         "                       attention reads; default on most architectures whose kernels support FP8 K/V),\n"
-         "                       nvfp4 (4-bit K/V, about 0.58x FP8's bytes; default on Muse Glimmer 1.5 global\n"
-         "                       layers; opt-in on other standard-attention and QSA / Qwen4Exp models; works\n"
-         "                       with Strata) or 16 (binary16, llama.cpp's; default on Gemma 4, which has no\n"
-         "                       head-dim-512 scaled kernels yet)\n"
+         "                       attention reads), nvfp4 (4-bit K/V, about 0.58x FP8's bytes; CUDA, not on Inkling-2)\n"
+         "                       or 16 (binary16, llama.cpp's); by default --auto's choice, from the model's own:\n"
+         "                       nvfp4 on Muse Glimmer 1.5 global layers, 16 on Gemma 4 (which has no head-dim-512\n"
+         "                       scaled kernels yet), else fp8 where the kernels support it\n"
          "  --kv-ram GB|auto     host memory for the K/V a context's GPU part does not hold: the GPU reads it over\n"
          "                       the bus, the same bits, slower past that part (default auto: what the machine can\n"
          "                       spare, serve's --host-cache getting what it leaves; 0: none, the context shrinks\n"
@@ -234,13 +240,18 @@ std::string engine_flags_help() {
          "                       drafts in place of its chain; on by default (without --width) with a DFlash2,\n"
          "                       DSpark or EAGLE-4 drafter on an attention-only target (Qwen3, Llama, Muse\n"
          "                       Glimmer), and with EAGLE-4 beside a gated delta net (Qwen3.5) too, where the GPU\n"
-         "                       holds every weight beside them (else chains); never on a target whose layers\n"
+         "                       holds every layer beside them (else chains); never on a target whose layers\n"
          "                       read a round's rows in order (Inkling-2)\n"
          "  --no-draft-trees     chains only (also FLYX_DRAFT_TREES=0)\n"
          "  --drafter D          mtp | dflash2 | dflash | dspark | dspine | eagle4 | all | none; with several, the\n"
          "                       drafter is chosen every round (default: every drafter given in a file of its own,\n"
          "                       and the model file's MTP layer if it has one, else its block drafter (DFlash2,\n"
-         "                       DFlash, DSpark, DSpine or EAGLE-4). EAGLE-4 replaces MTP.\n"
+         "                       DFlash, DSpark, DSpine or EAGLE-4); on CUDA a block drafter only where it costs\n"
+         "                       the model no room on the GPU and the model has no MTP layer, or where its rounds\n"
+         "                       pay for it, its and the model's without it both measured; the MTP layer beside it\n"
+         "                       only where its measured rounds pay for it too (--auto); --backend cpu_ref keeps\n"
+         "                       every drafter nobody named).\n"
+         "                       Where EAGLE-4 drafts (eagle4, all, or kept by --auto), MTP does not.\n"
          "  --drafter-file F     a drafter in a file of its own (repeatable): the MTP layer from a GGUF, for a GGUF\n"
          "                       without it (unsloth's MTP/mtp-*.gguf; a Gemma 4 model's is its assistant), Gemma 4's\n"
          "                       assistant as Google ships it (its directory: the model's MTP drafter), or a block\n"

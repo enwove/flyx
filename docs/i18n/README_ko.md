@@ -82,9 +82,9 @@ GPU별 튜닝 테이블을 적용해 5종의 GPU에서 검증한 디코딩 속�
 | **RTX 5070 Ti** (16 GB) | `UD-IQ2_M` | 59.2 | **112.9** (1.91×) | **228.4** (3.90×) | **117.6** *(32K Strata, 2.06×)* |
 | **A100 PCIe** (40 GB) | `UD-IQ2_M` | 62.4 | **107.0** (1.72×) | **172.7** (2.79×) | **92.8** *(32K Strata, 1.56×)* |
 
-<sub>**×**는 같은 프롬프트 세트에서 기본 디코딩 대비 속도 향상 배수이며 반올림 전 속도로 계산했습니다. Muse 표의 **기본** 열은 `chat_short` 기준입니다(`code_short` 및 32K Strata 기본 기준값은 [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) 참고). `—`는 이번 측정에서 제외된 항목입니다. 모든 추측 디코딩 실행이 기본 디코딩과 **토큰 단위로 완전히 일치**했습니다(Gate 4 100% 일치). RTX 5070 Ti만 네이티브 Windows 11이고 나머지는 Linux입니다.</sub>
+<sub>**×**는 같은 프롬프트 세트에서 기본 디코딩 대비 속도 향상 배수이며 반올림 전 속도로 계산했습니다. Muse 표의 **기본** 열은 `chat_short` 기준입니다(`code_short` 및 32K Strata 기본 기준값은 [docs/benchmarks_backup.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041) 참고). `—`는 이번 측정에서 제외된 항목입니다. 모든 추측 디코딩 실행이 기본 디코딩과 **토큰 단위로 완전히 일치**했습니다(Gate 4 100% 일치). RTX 5070 Ti만 네이티브 Windows 11이고 나머지는 Linux입니다.</sub>
 
-<sub>**추가 측정:** Muse `INT4-Q4_K` + DFlash2는 RTX 5090의 `chat_short`에서 **199.6 tok/s**(기본: 93.4, 2.14×), A100 PCIe의 `code_short`에서 **176.5 tok/s**(`chat_short` 107.9 vs 기본 62.6, 1.72×)입니다. 이전 **Qwen3.8-27B**(RTX 5090 최대 **565.5 tok/s**, 6.03×; W4A4 프리필 **15,496 tok/s**) 및 **Inkling-2-Mini**(DSpark **438.9 tok/s**) 결과와 전체 `v0.4.1` 하드웨어·드라이버·재현 명령어는 [docs/benchmarks.md](../benchmarks.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)를 참고하세요.</sub>
+<sub>**추가 측정:** Muse `INT4-Q4_K` + DFlash2는 RTX 5090의 `chat_short`에서 **199.6 tok/s**(기본: 93.4, 2.14×), A100 PCIe의 `code_short`에서 **176.5 tok/s**(`chat_short` 107.9 vs 기본 62.6, 1.72×)입니다. 이전 **Qwen3.8-27B**(RTX 5090 최대 **565.5 tok/s**, 6.03×; W4A4 프리필 **15,496 tok/s**) 및 **Inkling-2-Mini**(DSpark **438.9 tok/s**) 결과와 전체 `v0.4.1` 하드웨어·드라이버·재현 명령어는 [docs/benchmarks_backup.md](../benchmarks_backup.md#6-muse-glimmer-15-30b-and-qwen4-35b-a3b-on-five-gpus-v041)를 참고하세요.</sub>
 
 ## 빠른 시작
 

@@ -1,6 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #
-# run_tiers.sh's configuration for Qwen3.5-9B, for the cards too small for Qwen3.8-27B (README step 6: merged
+# run_tiers.sh's configuration for Qwen3.5-9B, for the cards too small for Qwen3.8-27B (README step 5: merged
 # into one card table). See qwen38-27b.sh for what each setting is.
 MODEL=Qwen3.5-9B
 PPL_BASIS=qwen3.5-vocab

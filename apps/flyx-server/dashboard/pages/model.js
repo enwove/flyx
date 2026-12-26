@@ -13,7 +13,7 @@ import { t, tErr } from "../lib/i18n.js";
 import { fmt, gib, gb, secs, shortDevice, baseName, psQuote, psArg, shArg, compact, ago, contextLimit } from "../lib/format.js";
 import { Icon, CodeSnippet, CopyButton, confirmBox, defaultShell, ShellPicker } from "../lib/ui.js";
 import { live, poll, busyLoad } from "../lib/telemetry.js";
-import { unloadServed, reloadServed, stopFetch } from "../lib/actions.js";
+import { unloadServed, reloadServed, stopFetch, dropWaitingLoad } from "../lib/actions.js";
 import { VramApps, isVramError, parseVramNeeded } from "../components/vram_apps.js";
 
 const hostOf = (u) => String(u || "").replace(/^https?:\/\//i, "").replace(/\/.*$/, "") || "huggingface.co";
@@ -243,7 +243,7 @@ function Serving({ tm, again, retry, browse, winPaths = null }) {
 // A model the library can load by itself: not a drafter, a vision projector or a LoRA adapter (they go with one).
 const standalone = (m) => m.kind !== "drafter" && m.kind !== "mmproj" && m.kind !== "lora";
 // The drafter kinds one drafter file can be (--drafter's words for them).  A drafter's kind is the server's word for
-// it (its file's own fields, GET /v1/hub/drafter), never its name's; unknown, the loader reads it.
+// it (its file's own fields, GET /v1/hub/drafter), never its name's; where the server cannot say, a load names none.
 const kFileDrafterKinds = ["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
 // The settings a drafter or a vision projector picked in a list sets (pickedDrafter, the projector's below).
 const kDraftKeys = ["spec", "draftSource", "savedDraft", "drafter", "drafterKind", "draftAuto", "draftPicked"];
@@ -261,7 +261,7 @@ const normDraftWeights = (v) => (v === "nvfp4" || v === "fp4") ? "nvfp4" : (v ==
 function shown(w) {
   const vOn = w.vision !== false;
   const dw = normDraftWeights(w.draft_weights);
-  return { ctx: w.ctx || "auto", kv: w.kv === "16" ? "16-bit" : w.kv === "nvfp4" ? "nvfp4" : w.kv === "fp8" ? "fp8" : "auto",
+  return { ctx: w.ctx || "auto", auto: w.auto || "default", kv: w.kv === "16" ? "16-bit" : w.kv === "nvfp4" ? "nvfp4" : w.kv === "fp8" ? "fp8" : "auto",
            kv_ram: typeof w.kv_ram === "number" ? w.kv_ram + " GB" : "auto", kv_gpu: typeof w.kv_gpu === "number" ? fmt(w.kv_gpu) : "as many as fit",
            vram_reserve: typeof w.vram_reserve === "number" ? w.vram_reserve + " GB" : "auto",
            ram_reserve: typeof w.ram_reserve === "number" ? w.ram_reserve + " GB" : "auto",
@@ -282,8 +282,9 @@ function draftingOf(w) {
   // The single custom-file control also selects its kind. Keep configurations it cannot express as a separate choice.
   const custom = w.speculative !== false && files.length === 1 && own === own.trim() && (!mode || kFileDrafterKinds.includes(mode));
   const savedDraft = !custom && (mode || files.length) ? { drafter: mode, drafters: files } : null;
-  // A file loaded without a kind ran in the default mode, beside the model's own MTP layer: draftAuto keeps it so
-  // (the kind a typed file's lookup fills in would run the file alone, a change nobody made).
+  // A file loaded without a kind ran in the default mode, which keeps it or leaves it out as --auto decides (on CUDA,
+  // beside an MTP layer whose rounds were not measured, it is left out unopened): draftAuto keeps that mode at a
+  // reload, where the kind its lookup gives would run the file alone, a change nobody made.
   return { draftSource: savedDraft ? "saved" : custom ? "custom" : "default", savedDraft, drafter: own, drafterKind: custom ? mode : "",
            draftAuto: custom && !mode };
 }
@@ -291,7 +292,7 @@ function draftingOf(w) {
 // The form's fields from a want ({model, ctx, kv, drafters, ...}).
 function formOf(w) {
   const vOn = w.vision !== false;
-  return { ctx: w.ctx || "", kv: w.kv === "16" || w.kv === "fp8" || w.kv === "nvfp4" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
+  return { ctx: w.ctx || "", auto: w.auto || "", kv: w.kv === "16" || w.kv === "fp8" || w.kv === "nvfp4" ? w.kv : "", kvram: typeof w.kv_ram === "number" ? String(w.kv_ram) : "",
            kvgpu: typeof w.kv_gpu === "number" ? String(w.kv_gpu) : "",
            vramres: typeof w.vram_reserve === "number" ? String(w.vram_reserve) : "",
            ramres: typeof w.ram_reserve === "number" ? String(w.ram_reserve) : "",
@@ -330,8 +331,9 @@ function loadBody(chosen, f, hasLoaded = false) {
   const vis = { vision: f.vision, mmproj, vision_device: normVisionDev(f.vision_device),
                 vision_quant: normVisionQuant(f.vision_quant),
                 vision_max_tokens: Number.isFinite(vmax) && vmax > 0 ? vmax : null };
-  // kv "auto": the engine's default, not the server's --kv (null would keep that)
-  return Object.assign({ model: chosen, ctx, kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
+  // kv "auto" and auto "default", as the form shows them: the engine's defaults, not the server's --kv and --auto (null
+  // would keep those)
+  return Object.assign({ model: chosen, ctx, auto: f.auto || "default", kv: f.kv || "auto", kv_ram: kvRam >= 0 ? kvRam : "auto",
                          kv_gpu: kvGpu >= 0 ? kvGpu : blankReserve,
                          vram_reserve: vramRes >= 0 ? vramRes : blankReserve, ram_reserve: ramRes >= 0 ? ramRes : blankReserve,
                          name: name || null, lora: lora || null, prefer: f.prefer || null, speculative: f.spec },
@@ -350,6 +352,7 @@ function commandOf(b, shell) {
   const parts = [b.model ? q(b.model) : "MODEL"];
   for (const s of b.shards || []) parts.push("--shard " + q(s));
   if (b.ctx) parts.push("--ctx " + b.ctx);
+  if (b.auto && b.auto !== "default") parts.push("--auto " + b.auto);
   if (b.kv !== "auto") parts.push("--kv " + b.kv);
   if (b.kv_ram !== "auto") parts.push("--kv-ram " + b.kv_ram);
   if (typeof b.kv_gpu === "number") parts.push("--kv-gpu " + b.kv_gpu);
@@ -488,15 +491,30 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   // the model to load, and how
   const [target, setTarget] = useState("");
   const [f, setF] = useState(EMPTY_FORM);
-  // A drafter typed in: its kind as its file's fields say it (GET /v1/hub/drafter), asked once typing stops.
+  // A drafter's kind as its file's fields say it (GET /v1/hub/drafter; "" where the server cannot say), asked once a
+  // name: the lookup below and a load share an answer, or wait for the same one.  An answer without a kind is not kept:
+  // asked again, the server may say it then (the file's header since in the cache, the Hub reached).
+  const kinds = useRef(new Map());
+  const drafterKindOf = (name) => {
+    if (!kinds.current.has(name)) {
+      const asked = ask("/v1/hub/drafter?name=" + encodeURIComponent(name)).then((a) => {
+        const kind = (!a.error && a.j.kind) || "";
+        if (!kind && kinds.current.get(name) === asked) kinds.current.delete(name);
+        return kind;
+      });
+      kinds.current.set(name, asked);
+    }
+    return kinds.current.get(name);
+  };
+  // A drafter typed in or picked without its kind: the kind, asked once typing stops.
   useEffect(() => {
     const name = f.drafter.trim();
     if (f.draftSource !== "custom" || !name || f.drafterKind || f.draftAuto) return;
     let live = true;
     const timer = setTimeout(async () => {
-      const a = await ask("/v1/hub/drafter?name=" + encodeURIComponent(name));
-      if (live && !a.error && a.j.kind)
-        setF((cur) => cur.drafter.trim() === name && !cur.drafterKind ? Object.assign({}, cur, { drafterKind: a.j.kind }) : cur);
+      const kind = await drafterKindOf(name);
+      if (live && kind)
+        setF((cur) => cur.drafter.trim() === name && !cur.drafterKind ? Object.assign({}, cur, { drafterKind: kind }) : cur);
     }, 400);
     return () => { live = false; clearTimeout(timer); };
   }, [f.draftSource, f.drafter, f.drafterKind, f.draftAuto]);
@@ -527,6 +545,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   const loraSeq = useRef(0);
   const [shell, setShell] = useState(defaultShell);
   const [msg, setMsg] = useState("");
+  // What a load waiting for a drafter's kind says until it posts or is dropped, where no other message is shown.
+  const [waitingMsg, setWaitingMsg] = useState("");
   const filled = useRef(false), sawState = useRef(""), sawLoaded = useRef("");
   const searchSeq = useRef(0), repoSeq = useRef(0), dirSeq = useRef(0), placed = useRef(false), hubPickedOnce = useRef(false);
   const lastAttempt = useRef(null);
@@ -875,6 +895,15 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     return next;
   }
   const body = (name, overrides) => loadBody(name, settingsFor(name, overrides), Boolean(base));
+  // A load of `name`: the body it posts (body's), and `asking`, a drafter's file picked or typed without its kind (not
+  // one loaded so, draftAuto), whose kind the body waits for.  Named by the kind the server reads, the load is the one
+  // a pick of the file posts where the cache holds its header (a companion's drafter_kind): the same, cached or not.
+  function loadRequest(name, overrides) {
+    const next = settingsFor(name, overrides), file = next.spec && next.draftSource === "custom" ? next.drafter.trim() : "";
+    const asking = file && !next.drafterKind && !next.draftAuto ? file : "";
+    const kind = asking ? drafterKindOf(asking) : Promise.resolve(next.drafterKind);
+    return { asking, body: kind.then((drafterKind) => loadBody(name, { ...next, drafterKind }, Boolean(base))) };
+  }
 
   // Loads `name` with the settings; or `want`, a load the server remembers, as it was.  True once the load is asked.
   // same: a reload of the model served (by default, its name the load's; a Hub row says whether its file is the one).
@@ -882,6 +911,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   async function loadModel(name, want, overrides, same = !!loadedWant && name === loadedWant.model,
                            fetches = isHub(name) && !entryOf(name)) {
     if (!name) { setMsg("Choose a model first."); return false; }
+    // What it posts, a drafter's kind asked while one confirms.
+    const request = want ? { asking: "", body: Promise.resolve(want) } : loadRequest(name, overrides);
     const st = tm.state || {}, served = model.id;
     if (served) {
       const lines = [];
@@ -893,8 +924,17 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       if (!await confirmBox(same ? "Reload " + served + " with these settings?" : "Switch to " + (describe(entryOf(name) || { name }, winPaths).quant || name) + "?",
                             lines, same ? "Reload" : "Switch")) return false;
     }
+    // Asked: a load that still waits to post is dropped.  While this one waits for a drafter's kind, a load or an
+    // unload the dashboard asks after it drops it in turn (dropWaitingLoad), and so does closing the gear it was asked
+    // in: it posts nothing, and its message goes.
+    let dropped = false;
+    dropWaitingLoad(() => { dropped = true; setWaitingMsg(""); });
+    askedInGear.current = gearOpen.current;
     setMsg("");
-    const reqBody = want || body(name, overrides);
+    setWaitingMsg(request.asking ? "Reading which drafter " + baseName(request.asking, winPaths) + " is ..." : "");
+    const reqBody = await request.body;
+    if (dropped) return false;
+    setWaitingMsg("");
     lastAttempt.current = reqBody;
     const r = await call("POST", "/v1/load", reqBody);
     if (!r.ok) { setMsg(r.error); return false; }
@@ -976,7 +1016,15 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     }
     setGear(mode);
   }
+  // Whether the gear is open (as last drawn, for a load past its confirm), and whether the load asked last was asked
+  // in it: waiting there for a drafter's kind, that load is the gear's, and closing the gear in any way drops it.
+  const gearOpen = useRef(false), askedInGear = useRef(false);
+  gearOpen.current = !!gear;
   function closeGear() {
+    if (askedInGear.current) {
+      askedInGear.current = false;
+      dropWaitingLoad();
+    }
     if (gear === "again" && stash.current && !loadedWant) setF(stash.current);
     stash.current = null;
     setGear("");
@@ -1006,7 +1054,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     return { tag: "", tone: "", line: t("Auto-loads mmproj from Hugging Face if available.") };
   };
   const vdflt = visDefault();
-  const genChg = ["ctx", "kv", "kv_ram", "kv_gpu", "vram_reserve", "ram_reserve", "name"].filter((k) => changed.includes(k)).length;
+  const genChg = ["ctx", "auto", "kv", "kv_ram", "kv_gpu", "vram_reserve", "ram_reserve", "name"].filter((k) => changed.includes(k)).length;
   const specChg = ["spec", "drafter", "width", "head", "weights", "lookup", "trees"].filter((k) => changed.includes(k)).length;
   const loraChg = changed.includes("lora") ? 1 : 0;
   const visChg = ["vision", "mmproj", "vision_device", "vision_quant", "vision_max_tokens"].filter((k) => changed.includes(k)).length;
@@ -1088,7 +1136,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
             ${loadedWant && !dialog ? html`<button class="btn primary" id="mf-reload" disabled=${busy} onClick=${() => loadModel(loadedWant.model)}>
               ${t("Reload with these settings")}</button>` : ""}` : ""}
         </div>
-        ${msg ? html`<div class="banner bad" id="mf-setmsg" style="margin-bottom: 12px">${t(msg)}</div>` : ""}
+        ${msg || waitingMsg ? html`<div class="banner bad" id="mf-setmsg" style="margin-bottom: 12px">${t(msg || waitingMsg)}</div>` : ""}
         <div class="lset-nav">
           <div class="seg lset-seg" role="tablist" id="lset-tabs">
             <button role="tab" data-stab="general" aria-selected=${String(stab === "general")} onClick=${() => setStab("general")}>
@@ -1121,8 +1169,10 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
             <${Field} k="ctx" label="Context length" was=${was("ctx")} hint="Tokens, or empty (auto) for the model's full context, or the longest the GPU and host memory hold.">
               <input type="text" id="mf-ctx" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder=${t("auto")}
                      value=${f.ctx} onInput=${set("ctx")}/><//>
-            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context; nvfp4 (opt-in) is about 0.58x fp8.">
-              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="nvfp4">${t("NVFP4 (4-bit, opt-in)")}</option><option value="16">${t("16-bit")}</option></select><//>
+            <${Field} k="auto" label="Automatic choices" was=${was("auto")} hint="The precision flyx may give for speed or context: only what was verified, or any small measured loss.">
+              <select id="mf-auto" value=${f.auto || "default"} onChange=${set("auto")}><option value="default">${t("default")}</option><option value="aggressive">${t("aggressive")}</option></select><//>
+            <${Field} k="kv" label="KV cache" was=${was("kv")} hint="fp8 holds twice the context of 16-bit; nvfp4 is about 0.58x fp8.">
+              <select id="mf-kv" value=${f.kv} onChange=${set("kv")}><option value="">${t("auto")}</option><option value="fp8">fp8</option><option value="nvfp4">${t("NVFP4 (4-bit)")}</option><option value="16">${t("16-bit")}</option></select><//>
             <${Field} k="kv_ram" label="KV in host RAM" was=${was("kv_ram")} hint="GB, for context past the GPU.">
               <input type="number" id="mf-kvram" min="0" step="1" placeholder=${t("auto")} value=${f.kvram} onInput=${set("kvram")}/><//>
             <${Field} k="kv_gpu" label="KV on the GPU" was=${was("kv_gpu")} hint="Tokens, at most.">
@@ -1458,7 +1508,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           <div class="what">
             ${action.title ? html`<div class="tn" id="mf-chosen" title=${action.title}>${action.title}</div>` : ""}
             <div class="ts" id="mf-chosen-s">${t(action.sub || note)}</div>
-            ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
+            ${msg || waitingMsg ? html`<div class="ts bad" id="mf-msg">${t(msg || waitingMsg)}</div>` : ""}
           </div>
           <button class="btn primary" id="mf-load" disabled=${!!action.disabled} onClick=${action.onClick}>${t(action.label)}</button>
         </div>`;
@@ -1496,7 +1546,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
           ${name ? html`<div class="tn" id="mf-chosen" title=${name}>${name}</div>
                         <div class="ts" id="mf-chosen-s">${t(what)}<span class="with"> · ${brief.map(([k, v]) => t(k) + " " + t(v)).join(" · ")}</span></div>`
                  : html`<div class="ts" id="mf-chosen-s">${t(note || "Choose one of these to load.")}</div>`}
-          ${msg ? html`<div class="ts bad" id="mf-msg">${t(msg)}</div>` : ""}
+          ${msg || waitingMsg ? html`<div class="ts bad" id="mf-msg">${t(msg || waitingMsg)}</div>` : ""}
         </div>
         <button class=${"btn gearbtn" + (changed.length ? " on" : "")} id="mf-gear" aria-haspopup="dialog"
                 title=${t("Load settings")} aria-label=${t("Load settings")} onClick=${() => openGear("library", overrides, name)}>
@@ -1573,7 +1623,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     // checks the cache's file against the Hub's, which a path loaded as it is would not be.
     const comps = rawComps.map((c) => ({ ...c, key: c.name, spec: c.name,
       // kind: what the list shows (the server's, from a cached header else the file's name); mode: what a load is
-      // told, the cached header's kind alone (drafter_kind), "" leaving it to the loader.
+      // told, the cached header's kind alone (drafter_kind); where it is "", the load asks the server (loadRequest).
       kind: c.kind === "mmproj" ? c.kind : (c.kind || c.drafter_kind || ""),
       mode: c.kind === "mmproj" ? "" : (c.drafter_kind || "") }));
     const hubDraft = hubView.draft, hubMmproj = hubView.mmproj;

@@ -4,7 +4,7 @@
 #   ab/               A/B runs of two builds or two option sets, alternating
 #   external/         other engines run the same way (llama.cpp)
 #   replay/           multi-turn agent sessions against an OpenAI-compatible server
-#   quality/          next-token distributions against a reference (kld)
+#   quality/          next-token distributions against a reference (kld), a server's answers to real tasks (tasks.py)
 #   resource/         where a model's weights go on a card (resource_report)
 #   tiers/            which quantization and drafter a model ships for each card size
 #   trace/            kernel timelines of unchanged programs (CUPTI), and where a round's time goes
@@ -14,9 +14,6 @@
 add_executable(tree_bench tree/tree_bench.cpp)
 target_link_libraries(tree_bench PRIVATE flyx_core)
 target_precompile_headers(tree_bench REUSE_FROM flyx_test_pch)
-add_executable(wide_rounds tree/wide_rounds.cpp)  # lookup rounds of more rows replayed on a reply
-target_link_libraries(wide_rounds PRIVATE flyx_core)
-target_precompile_headers(wide_rounds REUSE_FROM flyx_test_pch)
 add_executable(kld quality/kld.cpp quality/llama_kld_base.cpp)  # next-token distributions against a reference
 target_link_libraries(kld PRIVATE flyx_core)
 target_precompile_headers(kld REUSE_FROM flyx_test_pch)

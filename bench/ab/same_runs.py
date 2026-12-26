@@ -6,13 +6,12 @@
 A change that should change no output (and, with a drafter, no round) is held to a build before it: over the
 prompts both records hold (by their index in the prompt set: a --limit run against a whole one compares its first
 N), every prompt's generated tokens must be the older record's and, unless --answers-only, its rounds too, round by
-round (each round's tokens and drafts accepted; a record made before `trace` had a third field compares on these
-two).  --answers-only: the answers alone, also across drafters, widths, lookup and backend options (speculation must
-not change an answer: a drafter's record against the plain one's).  Fails (exit 1) when they differ, when the two ran
-another command (model file, prompt set, suffix, K/V, context, sampling, drafter, lookup, backend options, end tokens,
-token limit, the rounds offered), when either run failed (its record's `error`), when a prompt's tokens differ, or when
-no prompt is shared.  Prints what it compared and each record's decode tok/s over those
-prompts, as its own run measured them (two builds' speed is an A/B taking turns: bench/ab/ab.sh).
+round (each round's tokens and drafts accepted).  --answers-only: the answers alone, also across drafters, widths,
+lookup and backend options (speculation must not change an answer: a drafter's record against the plain one's).  Fails
+(exit 1) when they differ, when the two ran another command (model file, prompt set, suffix, K/V, context, sampling,
+drafter, lookup, backend options, end tokens, token limit, the rounds offered), when either run failed (its record's
+`error`), when a prompt's tokens differ, or when no prompt is shared.  Prints what it compared and each record's decode
+tok/s over those prompts, as its own run measured them (two builds' speed is an A/B taking turns: bench/ab/ab.sh).
 """
 from __future__ import annotations
 
@@ -20,7 +19,7 @@ import argparse
 import json
 import sys
 
-# What the two runs must share (the record's fields; compared where both records have one).
+# What the two runs must share.
 SAME = ("model", "prompt_set", "suffix", "kv", "ctx", "sampling", "drafter", "lookup", "backend_options", "eos_ids",
         "max_new_tokens", "ignore_eos", "rounds")
 # How the answers were drafted, which --answers-only compares across.
@@ -33,8 +32,8 @@ def read(path):
 
 
 def rounds_of(prompt):
-    """A prompt's rounds as (tokens, drafts accepted): the fields every record's trace has."""
-    return [tuple(step[:2]) for step in prompt.get("trace", [])]
+    """A prompt's rounds as (tokens, drafts accepted)."""
+    return [tuple(step[:2]) for step in prompt["trace"]]
 
 
 def first_difference(a, b):
@@ -51,10 +50,10 @@ def compare(new, old, answers_only=False):
     for key in SAME:
         if answers_only and key in DRAFTING:
             continue
-        if key in new and key in old and new[key] != old[key]:
+        if new[key] != old[key]:
             fails.append(f"the runs differ in {key}: {new[key]!r} against {old[key]!r}")
-    by_index = {p["i"]: p for p in old.get("prompts", [])}
-    shared = [p for p in new.get("prompts", []) if p["i"] in by_index]
+    by_index = {p["i"]: p for p in old["prompts"]}
+    shared = [p for p in new["prompts"] if p["i"] in by_index]
     if not shared:
         fails.append("no prompt is in both records")
     answers = rounds = n_rounds = tokens = 0
@@ -62,7 +61,7 @@ def compare(new, old, answers_only=False):
     ms = {"new": 0.0, "old": 0.0}
     for p in shared:
         q = by_index[p["i"]]
-        if p.get("prompt_ids") != q.get("prompt_ids"):
+        if p["prompt_ids"] != q["prompt_ids"]:
             fails.append(f"prompt {p['i']}: other prompt tokens")
             continue
         if p["ids"] == q["ids"]:
@@ -79,11 +78,11 @@ def compare(new, old, answers_only=False):
         n_rounds += len(r)
         tokens += len(p["ids"])
         for side, rec in (("new", p), ("old", q)):
-            toks[side] += max(0, rec.get("new_tokens", 0) - 1)  # after the first, as flyx bench counts decode
-            ms[side] += rec.get("decode_ms", 0.0)
+            toks[side] += max(0, rec["new_tokens"] - 1)  # after the first, as flyx bench counts decode
+            ms[side] += rec["decode_ms"]
     n = len(shared)
     rate = {side: (toks[side] / ms[side] * 1000 if ms[side] > 0 else 0.0) for side in toks}
-    lines = [f"{n} prompts compared (of {len(new.get('prompts', []))} and {len(old.get('prompts', []))}), "
+    lines = [f"{n} prompts compared (of {len(new['prompts'])} and {len(old['prompts'])}), "
              f"{tokens} tokens, {n_rounds} rounds: answers the same {answers} of {n}, rounds the same {rounds} of {n}"
              + (" (not required)" if answers_only else ""),
              f"decode tok/s over these prompts, as each run measured it: new {rate['new']:.1f}, old {rate['old']:.1f}"]

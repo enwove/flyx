@@ -125,8 +125,8 @@ def repository(repo_spec, helper_cached=False, mtp_read=True, uncached=()):
                                 "file": "helper.gguf", "kind": "dspark" if helper_cached else "drafter",
                                 "drafter_kind": "dspark" if helper_cached else "",
                                 "size": int(0.5 * GB), "cached": helper_cached, "default": True},
-                               # Named as DSpark's, its header not read (not in the cache): listed by its name, its
-                               # mode left to the loader (drafter_kind empty).
+                               # Named as DSpark's, its header not read (not in the cache): listed by its name, the
+                               # list naming no mode for a load (drafter_kind empty).
                                {"name": repo + ":dspark-Misnamed-Q8_0.gguf" + rev_sfx, "path": "dspark-Misnamed-Q8_0.gguf",
                                 "file": "dspark-Misnamed-Q8_0.gguf", "kind": "dspark", "drafter_kind": "",
                                 "size": int(0.4 * GB), "cached": False, "default": False}],
@@ -233,6 +233,10 @@ class Server:
         self.dir_asked = []
         self.hub_configs = []
         self.lora_asked = []
+        self.drafter_kinds = dict(DRAFTER_KINDS)  # what GET /v1/hub/drafter says, and the names it was asked of
+        self.kinds_asked = []
+        self.kinds_held = None  # a list: GET /v1/hub/drafter waits in it, unanswered, until release_kinds()
+        self.kind_error = None  # (status, message): what GET /v1/hub/drafter answers in place of a kind, when set
         page.route("**/dashboard/**", lambda r: serve(r, ROOT / "apps/flyx-server/dashboard"))
         page.route("**/v1/**", self.answer)
 
@@ -328,8 +332,10 @@ class Server:
                 res["models"] = [m for m in res["models"] if m.get("architecture") == arch]
             return route.fulfill(json=res)
         if "/v1/hub/drafter" in url:  # a drafter's kind, as its fields say (none read from its name)
-            name = query.get("name", [""])[0]
-            return route.fulfill(json={"name": name, "kind": DRAFTER_KINDS.get(name)})
+            self.kinds_asked.append(query.get("name", [""])[0])
+            if self.kinds_held is not None:
+                return self.kinds_held.append(route)
+            return self.answer_kind(route)
         if "/v1/hub/files" in url:
             self.files_asked.append(query["repo"][0])
             if self.files_fail:
@@ -345,6 +351,19 @@ class Server:
             return route.fulfill(json=self.folders[path]) if path in self.folders else route.fulfill(
                 status=404, json={"error": {"message": path + ": no such folder or file on this machine"}})
         route.fulfill(json={})
+
+    def answer_kind(self, route):
+        if self.kind_error:
+            status, message = self.kind_error
+            return route.fulfill(status=status, json={"error": {"message": message}})
+        name = parse_qs(urlparse(route.request.url).query).get("name", [""])[0]
+        route.fulfill(json={"name": name, "kind": self.drafter_kinds.get(name)})
+
+    def release_kinds(self):
+        """Answers the GET /v1/hub/drafter held, and the next ones as they come."""
+        held, self.kinds_held = self.kinds_held, None
+        for route in held:
+            self.answer_kind(route)
 
 
 def view(page, name):
@@ -612,6 +631,185 @@ def check_two_drafters(open_page, want):
 
     drop("mtp", "dspark", ["./drafts/Speedy"])  # the file's drafter alone
     drop("dspark", "", [])                     # the default: the model's own MTP layer
+    # Another setting changed: the reload keeps the file without a kind, its kind not asked.
+    page.locator('#lset-tabs [data-stab="general"]').click()
+    page.locator("#mf-ctx").fill("4096")
+    confirm(page, "#mf-reload", "Reload")
+    body = server.posted[-1]
+    assert (body["ctx"], body["drafter"], body["drafters"]) == (4096, "", ["./drafts/Speedy"]), body
+    assert "./drafts/Speedy" not in server.kinds_asked, server.kinds_asked
+    page.close()
+
+
+def check_load_waiting_for_a_kind(open_page, want):
+    """A load of a drafter's file typed without its kind waits for the server to say it (GET /v1/hub/drafter), the
+    page saying so: typed and loaded before the typing lookup's answer, the file is asked once; loaded twice meanwhile,
+    it is posted once; a reload cancelled at its confirm meanwhile (the Model page's, the Serving card's or the top
+    bar's), an unload (the Serving card's or the top bar's) or a load asked in the library's gear (the gear then
+    closed) leaves it waiting, its message shown (also in the box of a drafter picked in the library), and posted once
+    answered; and a newer load posted in the meantime is the only one posted, as is the Serving card's Reload or the
+    top bar's, while an unload leaves none: the load waiting is dropped, its message with it, before their own POST,
+    which may be answered after the kind.  Where the server cannot say the kind (an error answer), the load is posted
+    without one, and the next load asks again.  With drafting off, a reload does not wait for the kind of the file left
+    in the form, and the kind answered posts nothing more."""
+    name = "acme/Slow-GGUF:dflash2-Q8_0.gguf"
+    waiting = "Reading which drafter Slow-GGUF:dflash2-Q8_0.gguf is ..."
+    loaded = [(want["ctx"], "dflash2", [name])]
+
+    def typed():  # a page where the file is typed, the kind's answer held
+        page, server = open_page(telemetry(want))
+        server.drafter_kinds[name] = "dflash2"
+        server.kinds_held = []
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        page.locator("#sd-file").fill(name)
+        return page, server
+
+    def reload(page):  # asked and confirmed, the POST waiting for the kind
+        page.locator("#mf-reload").click()
+        page.locator(".modal").get_by_role("button", name="Reload").click()
+
+    def posts(page, server):  # the kind answered: the POST that follows, and any other given time to come
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+            server.release_kinds()
+        page.wait_for_timeout(500)
+        return [(b["ctx"], b["drafter"], b["drafters"]) for b in server.posted]
+
+    page, server = typed()
+    page.wait_for_timeout(800)  # past the typing lookup's pause: asked
+    assert server.kinds_asked == [name], server.kinds_asked
+    reload(page)
+    expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+    assert server.posted == [], server.posted
+    assert posts(page, server) == loaded and server.kinds_asked == [name], (server.posted, server.kinds_asked)
+    expect(page.locator("#mf-setmsg")).to_have_count(0)
+    page.close()
+    page, server = typed()
+    reload(page)
+    reload(page)
+    expect(page.locator("#mf-setmsg")).to_have_text(waiting)  # the newer one's, the one dropped gone
+    assert posts(page, server) == loaded and server.kinds_asked == [name], (server.posted, server.kinds_asked)
+    page.close()
+    # A reload cancelled at its confirm meanwhile, the Model page's, the Serving card's or the top bar's, or an unload,
+    # the Serving card's or the top bar's: the load goes on waiting, its message shown.
+    for button in ("#mf-reload", "#ld-reload", "#mm-reload", "#ld-unload", "#mm-unload"):
+        page, server = typed()
+        reload(page)
+        if button.startswith("#mm-"):
+            page.locator("#mchip").click()  # the top bar's menu
+        page.locator(button).click()
+        page.locator(".modal").get_by_role("button", name="Cancel").click()
+        expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+        assert posts(page, server) == loaded, (button, server.posted)
+        page.close()
+    # A load asked in the library's gear and cancelled at its Switch confirm is not the gear's: the gear closed, the
+    # load asked outside it goes on waiting, its message shown.
+    page, server = typed()
+    reload(page)
+    view(page, "library")
+    page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+    page.locator("#mf-gear").click()
+    page.locator("#mf-gear-load").click()
+    page.locator(".modal").get_by_role("button", name="Cancel").click()
+    page.locator("#mf-gear-done").click()
+    view(page, "current")
+    expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+    assert posts(page, server) == loaded, server.posted
+    page.close()
+    # A drafter picked in a Hub repository's list, no model row chosen: its box (Draft with it) shows the message.
+    page, server = typed()
+    reload(page)
+    view(page, "library")
+    page.locator('#hf-companions .mrow[data-comp$=":mtp.gguf"]').click()
+    expect(page.locator("#mf-load")).to_have_text("Draft with it")
+    expect(page.locator("#mf-msg")).to_have_text(waiting)
+    assert posts(page, server) == loaded, server.posted
+    page.close()
+    page, server = typed()
+    reload(page)
+    page.locator("#sd-default").click()
+    page.locator('#lset-tabs [data-stab="general"]').click()
+    page.locator("#mf-ctx").fill("4096")
+    confirm(page, "#mf-reload", "Reload")  # no kind to wait for: posted at once
+    server.release_kinds()
+    page.wait_for_timeout(500)  # time for the older load's POST, were it to come
+    assert [(b["ctx"], b["drafter"], b["drafters"]) for b in server.posted] == [(4096, "", [])], server.posted
+    page.close()
+
+    # Asked by the page's other ways meanwhile: the reload of the load served, from the Serving card or the top bar's
+    # menu, or an unload.
+    def reload_served(page):
+        confirm(page, "#ld-reload", "Reload")
+
+    def reload_from_the_top_bar(page):
+        page.locator("#mchip").click()
+        confirm(page, "#mm-reload", "Reload")
+
+    def unload(page):
+        page.locator("#ld-unload").click()
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/unload")):
+            page.locator(".modal").get_by_role("button", name="Unload").click()
+
+    for ask, posted in ((reload_served, [want]), (reload_from_the_top_bar, [want]), (unload, [])):
+        page, server = typed()
+        reload(page)
+        expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+        ask(page)
+        expect(page.locator("#mf-setmsg")).to_have_count(0)
+        server.release_kinds()
+        page.wait_for_timeout(500)  # time for the dropped load's POST, were it to come
+        assert server.posted == posted, (ask.__name__, server.posted)
+        page.close()
+
+    # Dropped before their own POST: the kind answered while the unload's POST is unanswered (flyx-server answers it
+    # once the model's memory is back), or the top bar's reload's, nothing more is posted.
+    def holding(page, path):  # the page's POST to `path` held unanswered: its routes, to pass on to the stub later
+        held = []
+        page.route("**" + path, lambda route: held.append(route) if route.request.method == "POST" else route.fallback())
+        return held
+
+    for ask, path, posted in ((unload, "/v1/unload", []), (reload_from_the_top_bar, "/v1/load", [want])):
+        page, server = typed()
+        reload(page)
+        held = holding(page, path)
+        ask(page)
+        server.release_kinds()
+        page.wait_for_timeout(500)  # time for the dropped load's POST, were it to come
+        for route in held:
+            route.fallback()  # the stub answers it now
+        page.wait_for_timeout(300)
+        assert server.posted == posted, (ask.__name__, server.posted)
+        page.close()
+
+    # The server cannot say the kind (an error answer: the Hub not reached, or a name it does not have): the load is
+    # posted without one, its message gone, and the next load of the file asks again.
+    for status, error in ((502, "cannot reach the Hub (timed out)"),
+                          (404, "acme/Slow-GGUF: not on the Hub (a typo, or a private repository: set HF_TOKEN)")):
+        page, server = typed()
+        page.wait_for_timeout(800)  # past the typing lookup's pause: asked
+        reload(page)
+        expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+        server.kind_error = (status, error)
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+            server.release_kinds()
+        expect(page.locator("#mf-setmsg")).to_have_count(0)
+        server.kind_error = None
+        confirm(page, "#mf-reload", "Reload")
+        posted = [(b["drafter"], b["drafters"]) for b in server.posted]
+        assert posted == [("", [name]), ("dflash2", [name])] and server.kinds_asked == [name, name], (
+            status, posted, server.kinds_asked)
+        page.close()
+
+    # Drafting switched off, the file typed staying in the form: the reload drafts with nothing, and is posted at once,
+    # the file's lookups held, with no message; the kind answered later posts nothing more.
+    page, server = typed()
+    page.locator("#sd-on").uncheck(force=True)
+    expect(page.locator("#sd-file")).to_have_value(name)
+    confirm(page, "#mf-reload", "Reload")
+    expect(page.locator("#mf-setmsg")).to_have_count(0)
+    assert [(b["speculative"], b["drafter"], b["drafters"]) for b in server.posted] == [(False, "", [])], server.posted
+    server.release_kinds()
+    page.wait_for_timeout(500)  # time for another POST, were the kind to bring one
+    assert len(server.posted) == 1, server.posted
     page.close()
 
 
@@ -843,7 +1041,8 @@ def check_hub(page, server, want):
     assert (body["model"], body["ctx"], body["kv"], body["kv_gpu"], body["drafters"], body["mmproj"]) == (
         REPO + ":Q5_K_M", want["ctx"], want["kv"], want["kv_gpu"], [], None), body
     # The MTP file's header not read (drafter_kind empty): its badge still MTP, the list's kind, and a model loaded
-    # with it is told no drafter mode, the loader reading the file.
+    # with it is told the kind the server reads before the load goes (GET /v1/hub/drafter), no drafter mode where it
+    # cannot say.
     server.mtp_read = False
     page.reload()  # the repository's files asked for again, not the page's copy
     page.locator("#mv-tabs").wait_for()
@@ -862,6 +1061,19 @@ def check_hub(page, server, want):
     confirm(page, "#mf-load", "Switch")
     body = server.posted[-1]
     assert (body["model"], body["drafter"], body["drafters"]) == (REPO + ":Q5_K_M", "", [REPO + ":mtp.gguf"]), body
+    # The server reading it now (the file's first bytes from the Hub): the load is told mtp.  The answer without a kind
+    # was not kept: asked again.
+    server.drafter_kinds[REPO + ":mtp.gguf"] = "mtp"
+    view(page, "library")
+    if q5.get_attribute("aria-selected") != "true":
+        q5.click()
+    unread.click()
+    expect(page.locator("#mf-load")).to_have_text("Switch to this model")
+    confirm(page, "#mf-load", "Switch")
+    body = server.posted[-1]
+    assert (body["model"], body["drafter"], body["drafters"]) == (REPO + ":Q5_K_M", "mtp", [REPO + ":mtp.gguf"]), body
+    assert server.kinds_asked.count(REPO + ":mtp.gguf") == 2, server.kinds_asked
+    del server.drafter_kinds[REPO + ":mtp.gguf"]
     server.mtp_read = True
     # Hub mirror endpoint selector: validate bad URL, apply mirror, update links, and reset back to default.
     view(page, "library")
@@ -1313,18 +1525,21 @@ def check_switch_companions(open_page, want):
 
 
 # What a load from the library posts with nothing served and its settings never opened: the defaults, as before the
-# settings could be opened first.  kv "auto": the engine's default, not the server's --kv (null would keep that);
-# kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and --ram-reserve hold.
-DEFAULT_LOAD = {"ctx": None, "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
+# settings could be opened first.  kv "auto" and auto "default": the engine's defaults, not the server's --kv and --auto
+# (null would keep those); kv_gpu, vram_reserve and ram_reserve null, so that the server's --kv-gpu, --vram-reserve and
+# --ram-reserve hold.
+DEFAULT_LOAD = {"ctx": None, "auto": "default", "kv": "auto", "kv_ram": "auto", "kv_gpu": None, "vram_reserve": None, "ram_reserve": None,
                 "name": None, "lora": None, "prefer": None, "speculative": True, "drafter": "", "drafters": [],
                 "width": None, "draft_trees": None, "lookup": True, "draft_head": None, "draft_weights": None,
                 "vision": True, "mmproj": None, "vision_device": "disk", "vision_quant": "q8", "vision_max_tokens": None}
 
 
 def posting(page, button):
-    """Clicks `button` and waits for the POST /v1/load it makes."""
-    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+    """Clicks `button` and waits for the POST /v1/load it makes, answered: the stub has it (a drafter's kind may be
+    asked first, the POST then made after the click returns)."""
+    with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")) as load:
         page.locator(button).click()
+    load.value.response()
 
 
 def check_nothing_served(page, server, remembered):
@@ -1507,6 +1722,102 @@ def check_settings_before_load(open_page, remembered):
     posting(page, "#mf-load")
     assert server.posted[-1] == dict(DEFAULT_LOAD, model=other), server.posted[-1]
     page.close()
+
+
+def check_load_waiting_without_a_model(open_page, remembered):
+    """Nothing served, a load whose drafter's file, typed in the load settings, waits for its kind: the top bar's Load
+    model, Load the last model again and a failed load's Retry loading each post the load remembered alone where the
+    load box asked the one waiting (each drops it), and so does the top bar's where the library's gear asked it
+    (closing the gear by Done drops it).  A gear's own load, waiting in it, is dropped by closing the gear in any way,
+    where a load asked outside the gear goes on waiting through it, its message shown.  Dropped, a load posts nothing
+    once the kind is answered, and its message goes."""
+    name = "acme/Slow-GGUF:dflash2-Q8_0.gguf"
+    waiting = "Reading which drafter Slow-GGUF:dflash2-Q8_0.gguf is ..."
+
+    def typed(gear, tm=None):  # the file typed in the settings `gear` opens, the kind's answer held
+        page, server = open_page(tm or telemetry(None, remembered))
+        server.drafter_kinds[name] = "dflash2"
+        server.kinds_held = []
+        if gear == "#ld-again-gear":
+            view(page, "current")
+        else:
+            view(page, "library")  # where the page opens, unless a load failed
+            page.locator('#mf-files .mrow[data-name$=":Q5_K_M"]').click()
+        page.locator(gear).click()
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        page.locator("#sd-file").fill(name)
+        return page, server
+
+    def answered(page, server):  # the kind answered: what was posted, a dropped load's POST given time to come
+        server.release_kinds()
+        page.wait_for_timeout(500)
+        return server.posted
+
+    def load_remembered(page):  # the top bar's Load model
+        page.locator("#mchip").click()
+        with page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/v1/load")):
+            page.locator("#mm-load").click()
+
+    def load_again(page):  # the Current model view's Load the last model again
+        view(page, "current")
+        posting(page, "#ld-again")
+
+    def retry_loading(page):  # a load that failed short of VRAM: its card's Retry loading
+        view(page, "current")
+        posting(page, "#ld-vram-apps-retry")
+
+    failed = telemetry(None, remembered)
+    failed["load"].update(state="failed", target=remembered["model"],
+                          error="Not enough VRAM: 3.88 / 17.09 GB used by other apps.")
+    for ask, tm in ((load_remembered, None), (load_again, None), (retry_loading, failed)):
+        page, server = typed("#mf-gear", tm)
+        page.locator("#mf-gear-done").click()
+        page.locator("#mf-load").click()
+        expect(page.locator("#mf-msg")).to_have_text(waiting)
+        ask(page)
+        view(page, "library")
+        expect(page.locator("#mf-msg")).to_have_count(0)
+        assert answered(page, server) == [remembered], (ask.__name__, server.posted)
+        page.close()
+    page, server = typed("#mf-gear")
+    page.locator("#mf-gear-done").click()
+    page.locator("#mf-load").click()
+    page.locator("#mf-gear").click()
+    expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+    page.locator("#mf-gear-done").click()
+    expect(page.locator("#mf-msg")).to_have_text(waiting)
+    posted = [(body["model"], body["drafter"], body["drafters"]) for body in answered(page, server)]
+    assert posted == [(REPO + ":Q5_K_M", "dflash2", [name])], posted
+    page.close()
+    page, server = typed("#mf-gear")
+    page.locator("#mf-gear-load").click()
+    expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+    page.locator("#mf-gear-done").click()
+    expect(page.locator("#mf-msg")).to_have_count(0)
+    load_remembered(page)
+    assert answered(page, server) == [remembered], server.posted
+    page.close()
+
+    def leave_the_page(page):  # its number key: the Overview, then back
+        page.keyboard.press("1")
+        expect(page.locator("#tab-overview")).to_be_visible()
+        page.locator('.side nav .navi[data-tab="model"]').click()
+
+    closings = (("Cancel", lambda page: page.locator("#mf-gear-done").click()),
+                ("its close button", lambda page: page.locator("#mf-gear-close").click()),
+                ("Escape", lambda page: page.keyboard.press("Escape")),
+                ("a click beside it", lambda page: page.locator("#mf-gear-dialog").click(position={"x": 4, "y": 4})),
+                ("leaving the page", leave_the_page))
+    for closing, close in closings:
+        page, server = typed("#ld-again-gear")
+        page.locator("#mf-gear-load").click()
+        expect(page.locator("#mf-setmsg")).to_have_text(waiting)
+        close(page)
+        expect(page.locator("#mf-gear-dialog")).to_have_count(0)
+        view(page, "library")
+        expect(page.locator("#mf-msg")).to_have_count(0)
+        assert answered(page, server) == [], (closing, server.posted)
+        page.close()
 
 
 def check_settings_over_library(open_page, want):
@@ -2134,6 +2445,7 @@ def check(browser):
     page.close()
     check_prefer(open_page, want)
     check_two_drafters(open_page, want)
+    check_load_waiting_for_a_kind(open_page, want)
     check_context_limit(open_page, want)
     check_degraded_and_draft_weights(open_page, want)
     check_vram_apps(open_page, want)
@@ -2153,6 +2465,7 @@ def check(browser):
     check_nothing_served(page, server, remembered)
     page.close()
     check_settings_before_load(open_page, remembered)
+    check_load_waiting_without_a_model(open_page, remembered)
     check_settings_over_library(open_page, plain)
     check_fit(open_page, remembered)
     assert not errors, errors

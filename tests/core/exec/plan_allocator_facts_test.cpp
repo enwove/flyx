@@ -348,6 +348,27 @@ void test_seed_is_not_bound_state() {
   CHECK(f.alloc.epoch() == e1);
 }
 
+// A bound decode layout with every expert of every layer on the device keeps every expert (the mid-decode heat check
+// skips its reads and solve then); one short of an expert, a prompt pass's layout, or none bound does not.
+void test_keeps_every_expert() {
+  Fixture f;
+  CHECK(!f.alloc.keeps_every_expert());
+  std::vector<int> all;
+  for (int e = 0; e < kExperts; ++e) all.push_back(e);
+  const UnifiedPlan whole = make_plan(1, 1, all, true, 0xE1);
+  CHECK(f.alloc.prepare(f.req(&whole)).ok);
+  CHECK(f.alloc.keeps_every_expert());
+  const UnifiedPlan part = make_plan(1, 1, {0, 1, 2}, true, 0xE2);
+  CHECK(f.alloc.prepare(f.req(&part)).ok);
+  CHECK(!f.alloc.keeps_every_expert());
+  CHECK(f.alloc.prepare(f.req(&whole)).ok && f.alloc.keeps_every_expert());
+  const UnifiedPlan prompt = make_plan(0, 512, all, true, 0xE3);
+  CHECK(f.alloc.prepare(f.req(&prompt)).ok);
+  CHECK(!f.alloc.keeps_every_expert());
+  f.alloc.invalidate();
+  CHECK(!f.alloc.keeps_every_expert());
+}
+
 // Known-empty vs unknown: an all-streamed bind is known to hold no weight; classes the backend or the manifest cannot
 // vouch for are unknown.
 void test_known_empty_and_unknown_classes() {
@@ -2117,6 +2138,7 @@ int main() {
   test_publish_and_pointer_reuse();
   test_backend_failure_then_same_plan();
   test_seed_is_not_bound_state();
+  test_keeps_every_expert();
   test_known_empty_and_unknown_classes();
   test_same_count_different_keys();
   test_fast_path_and_compile_key();

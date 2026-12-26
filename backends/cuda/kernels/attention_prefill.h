@@ -24,6 +24,12 @@ bool attention_flash_scaled(const float* q, KvRef kv, int nh, int nkv, int hd, i
                             const DevParams* P, const float* gate, int ld_gate, const Out& out, int ld_out,
                             const Launch& L, int pos_add, const FlashWindow& win, const FlashSplit& split = {});
 
+// attention_flash_scaled's shapes on FP8 caches over FP8 tensor cores where KernelOptions::flash_fp8 asks for them, q and
+// p rounded to e4m3 (k_flash_gqa_fp8); false (nothing launched): the option off, another cache or shape.
+bool attention_flash_fp8(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
+                         const float* gate, int ld_gate, const Out& out, int ld_out, const Launch& L, int pos_add,
+                         const FlashWindow& win, const FlashSplit& split);
+
 // FP8 grouped prefill over a long prefix, its keys in splits that run at once, combined in their order.  The cuts
 // depend on `prefix` alone. The caller reserves rows * nh * splits * (hd + 2) floats.
 bool attention_flash_gqa_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, int prefix, int splits,

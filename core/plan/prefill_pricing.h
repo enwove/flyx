@@ -17,11 +17,15 @@
 // may be bound is the first pass's own projection and walk (PrefillFirstPass).
 //
 // PrefillPricing is built once per (work, shape): pass manifests, step speeds, budgets (one query per distinct pass
-// shape), the decode mask and the move-in codes are read there, never per candidate.  quote() is const and pure (safe
-// from several threads): per pass one projection, one walk (held only while that pass is checked and priced, the first
-// pass's kept as binding data), one fit check and one price.  A one-pass split whose manifest is the candidate's own
-// manifest object is not walked again when the caller hands the walk it made under walk_options() and the projection
-// reproduces the candidate's walk plan field for field (same_as_source).
+// shape), the decode mask and the move-in codes are read there, never per candidate.  What a pass manifest alone
+// decides (its step speeds, its hosted fetch's placement, its WalkIndex) is read once per manifest object however many
+// pricings price it, through the request's PrefillPassMemo.  quote() is const and pure (safe from several threads):
+// per pass one projection, one walk, one fit check and one price.  The passes are computed apart, up to
+// PrefillPricingInputs::threads at once (each walk held until its pass is read, the first pass's kept as binding data),
+// and read in pass order exactly as one thread reads them (the walk budget charged, the first refusal stopping the
+// quote), so a quote is the same to the bit for every thread count.  A one-pass split whose manifest is the
+// candidate's own manifest object is not walked again when the caller hands the walk it made under walk_options() and
+// the projection reproduces the candidate's walk plan field for field (same_as_source).
 //
 // A session's hosted K/V caches (KvHome::hosted_qsa) are no manifest object: the backend quotes their fetch for the
 // whole model (SessionKvGeometry::hosted_prompt_row_bytes, a prompt row's, every hosted cache together).  Each pass
@@ -30,10 +34,21 @@
 // write-backs (PrefillStepSpeeds::hosted_read_bytes).  Only a pass with no such step, or whose readers' rows do not
 // tile it, takes the quote as one serial block after its walk price (the old rule).  Never both: a pass's fetch is
 // priced once, on the timeline or after it.
+//
+// A pass after the first publishes its bind before its first step, and the GPU waits through it
+// (HardwareSpeeds::pass_publish_price): a fixed part, and the K/V granules its rows add to the resident K/V of its walk
+// plan.  A pass of the split's width after another of it shares its prompt's bind (PlanAllocator) where its walk plan
+// keeps every K/V and state object on the device: the bind it shares maps its granules, at the same cost a granule,
+// and it pays no fixed part.  The second pass after a first bound under the plan's own shape (not narrowed, in the
+// plan's order) binds the shared manifest under its own shape and pays the fixed part.  The bind may still refuse to
+// share where that K/V does not fit beside the pool the decode left, which only the live pool shows.  The first pass's
+// bind is the plan's own allocation: it maps the first pass's K/V granules at the same cost a granule (every candidate
+// pays for each granule once, however many passes it takes), and its fixed part is no candidate's.
 #pragma once
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,6 +75,8 @@ inline uint64_t decode_placement_key(const interfaces::ResourceObject& o, std::o
   }
   return object_key_of(o);
 }
+
+class PrefillPassMemo;
 
 // Everything one (work, shape) is priced against, read once.
 struct PrefillPricingInputs {
@@ -97,6 +114,13 @@ struct PrefillPricingInputs {
   // built once here (build_projection_index_map) and held with it, so quoting a candidate on this very manifest never
   // re-keys the pass manifests.  Any other source is projected as project_pass_walk_plan projects it.
   std::shared_ptr<const interfaces::ResourceManifest> source_manifest;
+  // The request's memo of pass bases (nullable: every basis read here, for this pricing alone).  Read and filled while
+  // the pricing is built, never by a quote; the pricing holds the bases it uses, the memo need not outlive it.  With a
+  // memo, pass_manifest hands out owning pointers only (PrefillPassMemo::keep).
+  PrefillPassMemo* pass_memo = nullptr;
+  // Threads a quote computes its passes on, the caller's own among them (1: every pass on the caller's thread).  A pass
+  // past a refusal that stops the quote may still be computed (at most threads - 1 of them), never read.
+  int threads = 1;
 };
 
 // The time the hosted caches take to fetch `bytes` from host memory alone: their in-place reads at the H2D rate, as the
@@ -152,15 +176,66 @@ HostedFetchAttribution attribute_hosted_fetch(const interfaces::ResourceManifest
                                               const interfaces::SessionKvGeometry* geometry, int64_t pos,
                                               int64_t rows);
 
-// A shared budget over real walk() calls, charged at the call site.  max_walks = 0 means unlimited (the default
-// everywhere: no walk is ever refused).  take() charges one walk before it is made: a walk that is then refused by
-// walk() itself still counts, a reused walk (PrefillPricing::quote's one-pass reuse) is never charged again, and
-// once walks_used reaches a positive max_walks the next take() refuses and latches `exhausted`.  Exhaustion is
-// sticky and caller-owned: quote() with a budget mutates it, so one budget must not be shared across threads
-// (without one, quote() stays const and pure as before).
+// What PrefillPricing reads of one pass manifest beyond the manifest itself, which that manifest and the pass's
+// position and rows alone decide once the request's speeds, step-work estimate and session geometry are fixed: its
+// step speeds, its hosted fetch's placement (attribute_hosted_fetch) and its WalkIndex, built by the first quote that
+// walks the pass (thread-safe: once).
+struct PrefillPassBasis {
+  PrefillStepSpeeds speeds;
+  HostedFetchAttribution hosted;
+  double hosted_serial_ms = 0.0;  // the hosted fetch placed serially: its time after the walk price (else 0)
+  const WalkIndex& index(const interfaces::ResourceManifest& m) const;
+
+ private:
+  mutable std::once_flag index_once_;
+  mutable std::shared_ptr<const WalkIndex> index_;
+};
+
+// The bases of one request's pass manifests (PrefillPricingInputs::pass_memo), for every pricing of that request: a
+// pass manifest several pricings share (the same object, handed to each) is read once.  Keyed by the manifest object
+// and the pass's position and rows.  keep() takes owning pointers only: the memo holds the manifest, so while kept its
+// address names no other object (a non-owning pointer, a no-op deleter's, would let a later manifest at the same
+// address find this one's basis).  It must not serve two requests (their speeds, estimates or geometry may differ).
+// Not thread-safe: pricings are built one at a time; quotes only read the bases they hold.
+class PrefillPassMemo {
+ public:
+  PrefillPassMemo() = default;
+  PrefillPassMemo(const PrefillPassMemo&) = delete;
+  PrefillPassMemo& operator=(const PrefillPassMemo&) = delete;
+
+  std::shared_ptr<const PrefillPassBasis> find(const interfaces::ResourceManifest* m, const PrefillPass& p) const;
+  void keep(std::shared_ptr<const interfaces::ResourceManifest> m, const PrefillPass& p,
+            std::shared_ptr<const PrefillPassBasis> basis);
+
+ private:
+  struct Key {
+    const interfaces::ResourceManifest* manifest;
+    int64_t pos;
+    int rows;
+    bool operator<(const Key& o) const {
+      if (manifest != o.manifest) return std::less<const interfaces::ResourceManifest*>()(manifest, o.manifest);
+      if (pos != o.pos) return pos < o.pos;
+      return rows < o.rows;
+    }
+  };
+  struct Entry {
+    std::shared_ptr<const interfaces::ResourceManifest> manifest;
+    std::shared_ptr<const PrefillPassBasis> basis;
+  };
+  std::map<Key, Entry> entries_;
+};
+
+// A shared budget over the walk() calls quotes read, charged at the call site in pass order: exactly the walks a
+// one-thread quote makes.  max_walks = 0 means unlimited (the default everywhere: no walk is ever refused).  take()
+// charges one pass's walk: a walk refused by walk() itself still counts, a reused walk (PrefillPricing::quote's
+// one-pass reuse) is never charged again, and once walks_used reaches a positive max_walks the next take() refuses
+// and latches `exhausted`; a pass the budget refuses is never walked.  A quote on several threads
+// (PrefillPricingInputs::threads) may walk a pass before charging it, and up to threads - 1 passes past a refusal
+// that stops the quote are walked, never charged.  Exhaustion is sticky and caller-owned: quote() with a budget
+// mutates it, so one budget must not be shared across threads (without one, quote() stays const and pure).
 struct PrefillWalkBudget {
   size_t max_walks = 0;    // 0 = unlimited
-  size_t walks_used = 0;   // walks actually made under this budget, refused ones included
+  size_t walks_used = 0;   // walks read under this budget, refused ones included
   bool exhausted = false;  // latched when a take() at the cap refused a walk (the search was truncated there)
   bool take() {
     if (max_walks != 0 && walks_used >= max_walks) {
@@ -194,7 +269,14 @@ struct PrefillPassPrice {
   PrefillPass pass;
   bool fits = false;               // inside its own shape's budgets (check_hand_plan_fit)
   bool priced = false;             // price_walk_pass priced it (only while every pass before it fit and priced)
-  double pass_ms = 0.0;            // its makespan alone (no move-in, no return home), hosted_kv_ms included
+  // Its makespan alone (no move-in, no return home), hosted_kv_ms and publish_ms included.
+  double pass_ms = 0.0;
+  // The publish of its bind before its first step (HardwareSpeeds::pass_publish_price), the resident K/V granules
+  // its rows add (mapped by its own bind, by the one it shares, or for the first pass by the plan's own allocation),
+  // and whether it shares its prompt's bind (file comment).  The first pass pays its granules alone.
+  double publish_ms = 0.0;
+  uint64_t publish_granules = 0;
+  bool shares_bind = false;
   // Its hosted caches' fetch (PrefillPricingInputs::kv_geometry): on its steps, their busy time on the in-place lane
   // (inside the walk price's makespan, contended or not); placed serially, the block added after it.
   double hosted_kv_ms = 0.0;
@@ -223,10 +305,12 @@ struct PrefillQuote {
   // The first refusal in pass order: vram, pinned or ram (a pass over that budget: need and budget), or other (a
   // projection, walk or price refused, the pricing itself unusable, or a callback that threw or answered nothing).
   ResidencyFailKind fail_kind = ResidencyFailKind::none;
-  // Real walk() calls this quote made, settled at each call site on every return (refused quotes included): a walk
-  // refused by walk() counts, a pass refused before its walk (projection, depth) does not, and a reused source walk
-  // is never counted here (the caller already made it).  budget_exhausted: a PrefillWalkBudget refused a pass walk
-  // and the quote stopped mid-way; its peaks are then partial (valid/feasible stay false).
+  // The walk() calls this quote read in pass order (a one-thread quote's walks), settled at each call site on every
+  // return (refused quotes included): a walk refused by walk() counts, a pass refused before its walk (projection,
+  // depth) does not, and a reused source walk is never counted here (the caller already made it), nor is a pass
+  // walked on another thread past a refusal that stopped the quote (threads - 1 at most).  budget_exhausted: a
+  // PrefillWalkBudget refused a pass walk and the quote stopped mid-way; its peaks are then partial (valid/feasible
+  // stay false).
   size_t walks_evaluated = 0;
   bool budget_exhausted = false;
   int fail_pass = -1;
@@ -251,6 +335,7 @@ struct PrefillQuote {
   uint64_t stage_bytes = 0;
   uint64_t host_read_bytes = 0;
   double pass_ms = 0.0;              // the passes one after another (each its makespan, in-pass VMM inside)
+  double publish_ms = 0.0;           // part of pass_ms: the passes' publishes, summed
   double hosted_kv_ms = 0.0;         // part of pass_ms (and of keys.total_ms): the hosted caches' fetches, summed
   uint64_t hosted_bytes = 0;         // what they fetch, summed (never in traffic_bytes: the same for every candidate)
   double hosted_serial_ms = 0.0;     // of hosted_kv_ms: the passes that placed it serially (no reader step)
@@ -265,8 +350,8 @@ struct PrefillQuote {
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
   // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's serially placed
-  // hosted fetch (0 without one: then the sum is a one-pass candidate's keys_of to the bit).  A fetch placed on the
-  // last pass's steps is inside its ttft already.
+  // hosted fetch and its publish (a one-pass candidate's keys_of and its publish, to the bit without a serial fetch).
+  // A fetch placed on the last pass's steps is inside its ttft already.
   PrefillQuoteKeys keys;
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked
@@ -310,28 +395,24 @@ class PrefillPricing {
   const PrefillBudgets& budgets(int k) const { return passes_[size_t(k)].budgets; }
 
  private:
-  struct LazyIndex {
-    std::once_flag once;
-    std::shared_ptr<const WalkIndex> value;
-  };
   struct PassFacts {
     PrefillPass pass;
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
-    PrefillStepSpeeds speeds;
     PrefillBudgets budgets;
-    // The pass's hosted fetch: on its steps (speeds.hosted_read_bytes, priced inside the walk), or serial: then
-    // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
-    HostedFetchAttribution hosted;
-    double hosted_serial_ms = 0.0;
-    // `manifest`'s WalkIndex, built once by the first quote that walks this pass; paired with its once_flag in a
-    // shared cell so quote() is thread-safe and PassFacts / PrefillPricing remain safely copyable and movable.
-    std::shared_ptr<LazyIndex> index = std::make_shared<LazyIndex>();
+    // `manifest`'s step speeds, hosted fetch and WalkIndex.  The hosted fetch: on its steps (speeds.hosted_read_bytes,
+    // priced inside the walk), or serial: then hosted_serial_ms, the same for every candidate (no object moves it), is
+    // added after the walk price.  Shared (PrefillPassMemo), so PassFacts / PrefillPricing stay copyable and movable.
+    std::shared_ptr<const PrefillPassBasis> basis;
     ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
+  struct PassQuote;  // one pass's part of a quote, computed apart (prefill_pricing.cpp)
   void build(const PrefillPricingInputs& in);
   bool refuse(std::string why);
+  PassQuote quote_pass(size_t k, const WalkSource& src, const WalkResult* walked, const WalkOptions* walked_with,
+                       bool may_walk) const;
 
   bool ok_ = false;
+  int threads_ = 1;
   std::string error_;
   std::vector<PassFacts> passes_;
   std::shared_ptr<const interfaces::ResourceManifest> source_manifest_;  // held: its address keys from_source
@@ -339,6 +420,9 @@ class PrefillPricing {
   HostTierFacts facts_;
   std::vector<uint8_t> decode_resident_;  // per object of the last pass's manifest; empty: no return home
   uint64_t decode_held_peak_bytes_ = 0;
+  PassPublishPrice publish_;               // HardwareSpeeds::pass_publish_price
+  int width_ = 0;                          // the split's width: its passes of it may share a bind
+  bool first_binds_planned_shape_ = false;  // PrefillPassSplit::first_binds_planned_shape: the second pass binds again
   bool price_move_in_ = false;
   std::vector<uint8_t> move_in_source_;    // per object of the first pass's manifest
   std::vector<uint8_t> must_be_resident_;  // idem (empty: none)

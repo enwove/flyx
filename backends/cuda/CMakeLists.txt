@@ -55,7 +55,7 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu kernels/gemm_q8_0_pass.cu
-    kernels/attention.cu kernels/attention_flash.cu kernels/attention_flash_scaled.cu kernels/attention_rows.cu
+    kernels/attention.cu kernels/attention_flash.cu kernels/attention_flash_fp8.cu kernels/attention_flash_scaled.cu kernels/attention_rows.cu
     kernels/probe_gate.cu kernels/rel_attn_prep.cu kernels/rel_attention.cu kernels/rel_attention_pass.cu
     kernels/shortconv.cu kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu

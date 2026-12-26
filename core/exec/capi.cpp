@@ -129,6 +129,12 @@ flyx_engine* flyx_load(const char* path, const flyx_load_options* opts, flyx_err
         set_err(err, "kv: unknown value " + std::to_string(opts->kv));
         return nullptr;
       }
+      if (opts->auto_level == FLYX_AUTO_AGGRESSIVE) {
+        o.auto_level = flyx::plan::AutoLevel::kAggressive;
+      } else if (opts->auto_level != FLYX_AUTO_DEFAULT) {
+        set_err(err, "auto_level: unknown value " + std::to_string(opts->auto_level));
+        return nullptr;
+      }
       if (opts->backend_options) o.backend_options = opts->backend_options;
       if (opts->activations) o.activations = opts->activations;
       if (opts->chat_template) o.chat_template = opts->chat_template;

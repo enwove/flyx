@@ -5,28 +5,21 @@
 //   tree_bench MODEL [--ctx-at P] [--widths 1,2,...] [--rounds N] [--backend-options O] [--kv 16|fp8|nvfp4] [--check T]
 //   tree_bench MODEL --drafted T [--drafter D] [--drafter-file F] [--backend-options O] [--kv 16|fp8|nvfp4]
 //
-// Widths up to FLYX_MAX_WIDE_ROWS - 1 (63): trees of more than 16 rows on the backend's wide rows (backend option
-// wide=1, added where a width past 15 is asked and the options name none).  --kv: the K/V cache's format (the
-// model's default without it).
+// The drafts are random tokens (nearly none accepted), so the rows' work is the round's whole cost.  Every timing
+// starts from the prompt's P tokens, prefilled again before it (exit 1 when one starts elsewhere): the attention grows
+// with the keys.  Rounds go two in flight, as the engine runs them.  Prints ms a round per width and shape, and each
+// as a multiple of the plain round: the tokens a round of that tree has to emit on average to beat plain decoding.
+// Widths go up to FLYX_MAX_WIDE_ROWS - 1; past 15 the trees run on the backend's wide rows (option wide=1, added where
+// the options name none).
 //
 // --check T: instead, T tokens of tree rounds that hide plain decoding's greedy continuation on random paths of random
-// trees: exit 0 when every token is plain decoding's and every round accepts its hidden path (rule 4 on a real model
-// at a context).
+// trees: exit 0 when every token is plain decoding's and every round accepts its hidden path.
 //
-// --drafted T: instead, the drafter's own rounds (D, default dflash2: its chains and its trees, FLYX_DRAFT_TREE)
-// taking turns on `flyx bench`'s three prompts, T tokens each, greedy: per round, the drafts it accepted on average,
-// its tokens a round, and the tokens a millisecond that gives at its cost measured at load, against plain decoding's
-// (what the speculation controller weighs; the text is the same whichever round runs).  Then, paired: only the
-// widest tree drafts, and every round says what the tree of its first W drafts would have accepted at the same point
-// (the trees grow greedily, so the tree of W drafts is the widest's first W; up to the drafter's depth, its chain of
-// W): tokens a round by W on the same rounds, and tokens a ms where a round of W has a plan (and so a cost).
-//
-// The drafts are random tokens (nearly none accepted: every round advances one position), so the rows' work is the
-// round's whole cost.  Every timing (the plain round's, each width's and shape's) starts from the prompt's P tokens,
-// prefilled again before it (exit 1 when a timing's first round starts elsewhere): a width timed after others would
-// else read their positions too (100 rounds of 4 shapes move the context by 400 a width), and the tree's attention
-// grows with the keys.  Rounds go two in flight, as the engine runs them.  Prints ms a round per width and shape, and
-// each as a multiple of the plain round: the tokens a round of that tree has to emit on average to beat plain decoding.
+// --drafted T: instead, the rounds of drafter D (dflash2 by default), its chains and its trees taking turns on `flyx
+// bench`'s three prompts, T tokens each, greedy: per round, the drafts accepted on average, the tokens a round and the
+// tokens a ms at its cost measured at load, against plain decoding's.  Then, paired: only the widest tree drafts, and
+// every round says what the tree of its first W drafts would have accepted at the same point (trees grow greedily, so
+// the tree of W drafts is the widest's first W).
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +71,32 @@ const char* kPrompts[] = {
     "juliet, kilo, lima, mike, november, oscar, papa, quebec, romeo, sierra, tango, uniform, victor, whiskey.",
 };
 
+// `tokens` greedy tokens on one of kPrompts, the rounds `kinds` in turn; every round's result in *trace where given.
+// false, and why on stderr, where a step fails.
+bool decode_prompt(Engine& e, const char* prompt, int tokens, const std::vector<size_t>& kinds,
+                   std::vector<flyx_round_result>* trace, GenerateResult* res) {
+  std::string err;
+  const auto failed = [&](const char* step) { return std::fprintf(stderr, "%s: %s\n", step, err.c_str()), false; };
+  Session s(&e);
+  if (!s.init(&err)) return failed("session");
+  Request rq;
+  ChatMessage m;
+  m.role = "user";
+  m.content = prompt;
+  rq.messages = {m};
+  rq.chat_options.enable_thinking = false;
+  rq.split_output = false;
+  rq.gen.max_new_tokens = tokens;
+  rq.gen.ignore_eos = true;
+  RenderedChat rc;
+  PreparedRequest pr;
+  if (!render_request(e.chat(), e.tokenizer(), rq, &rc, &err) || !prepare_request(e, s, rq, rc, &pr, &err))
+    return failed("prompt");
+  s.rounds().cycle(kinds);
+  s.trace = trace;
+  return generate(s, pr.gen, TextSink(), res, &err) == 0 || failed("generate");
+}
+
 int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
   o.speculative = true;
   o.lookup = false;
@@ -97,24 +116,8 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
   }
   std::vector<double> rounds(e.widths().size()), accepted(e.widths().size());
   for (const char* p : kPrompts) {
-    Session s(&e);
-    if (!s.init(&err)) return std::fprintf(stderr, "session: %s\n", err.c_str()), 1;
-    Request rq;
-    ChatMessage m;
-    m.role = "user";
-    m.content = p;
-    rq.messages = {m};
-    rq.chat_options.enable_thinking = false;
-    rq.split_output = false;
-    rq.gen.max_new_tokens = tokens;
-    rq.gen.ignore_eos = true;
-    RenderedChat rc;
-    PreparedRequest pr;
-    if (!render_request(e.chat(), e.tokenizer(), rq, &rc, &err) || !prepare_request(e, s, rq, rc, &pr, &err))
-      return std::fprintf(stderr, "prompt: %s\n", err.c_str()), 1;
-    s.rounds().cycle(kinds);
     GenerateResult res;
-    if (generate(s, pr.gen, TextSink(), &res, &err) != 0) return std::fprintf(stderr, "generate: %s\n", err.c_str()), 1;
+    if (!decode_prompt(e, p, tokens, kinds, nullptr, &res)) return 1;
     for (size_t i = 0; i < res.round_choices.size(); ++i) {
       rounds[i] += res.round_choices[i];
       accepted[i] += res.round_accepted[i];
@@ -139,26 +142,9 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
   std::vector<double> got(size_t(W) + 1, 0.0);  // accepted drafts summed, by the tree's first w drafts
   int n_rounds = 0;
   for (const char* p : kPrompts) {
-    Session s(&e);
-    if (!s.init(&err)) return std::fprintf(stderr, "session: %s\n", err.c_str()), 1;
-    Request rq;
-    ChatMessage m;
-    m.role = "user";
-    m.content = p;
-    rq.messages = {m};
-    rq.chat_options.enable_thinking = false;
-    rq.split_output = false;
-    rq.gen.max_new_tokens = tokens;
-    rq.gen.ignore_eos = true;
-    RenderedChat rc;
-    PreparedRequest pr;
-    if (!render_request(e.chat(), e.tokenizer(), rq, &rc, &err) || !prepare_request(e, s, rq, rc, &pr, &err))
-      return std::fprintf(stderr, "prompt: %s\n", err.c_str()), 1;
-    s.rounds().cycle({widest});
     std::vector<flyx_round_result> trace;
-    s.trace = &trace;
     GenerateResult res;
-    if (generate(s, pr.gen, TextSink(), &res, &err) != 0) return std::fprintf(stderr, "generate: %s\n", err.c_str()), 1;
+    if (!decode_prompt(e, p, tokens, {widest}, &trace, &res)) return 1;
     for (const flyx_round_result& r : trace) {
       if (r.n_drafts != W || r.n_tokens == 0) continue;  // the prefill's entry, a round past the end
       ++n_rounds;
@@ -203,7 +189,9 @@ int drafted_rounds(const std::string& model, EngineOptions o, int tokens) {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: tree_bench MODEL [--ctx-at P] [--widths 1,2,...] [--rounds N] [--backend-options O] "
-                         "[--kv 16|fp8|nvfp4] [--check T]\n");
+                         "[--kv 16|fp8|nvfp4] [--check T]\n"
+                         "       tree_bench MODEL --drafted T [--drafter D] [--drafter-file F] [--backend-options O] "
+                         "[--kv 16|fp8|nvfp4]\n");
     return 2;
   }
   const std::string model = argv[1];
@@ -250,11 +238,14 @@ int main(int argc, char** argv) {
   }
   const auto* api = e.api();
   const int vocab = e.model().desc().vocab;
-  // Plans: plain decoding, the chain of given drafts (15), and a tree plan for every width.
+  // Plans: plain decoding, a full round's chain of given drafts, and a tree plan for every width.
   flyx_plan* plain = nullptr;
   for (size_t i = 0; i < e.widths().size(); ++i)
     if (e.widths()[i] == 0) plain = e.round_plan(i);
-  flyx_plan* chain15 = e.lookup_widths().empty() ? nullptr : e.lookup_plan(0);
+  constexpr int kChain = FLYX_MAX_ROWS - 1;
+  flyx_plan* chain = nullptr;
+  for (size_t i = 0; i < e.lookup_widths().size(); ++i)
+    if (e.lookup_widths()[i] == kChain) chain = e.lookup_plan(i);
   std::vector<flyx_plan*> trees;
   for (int w : widths) {
     auto rnd = e.model().round_program(w, -1, true);
@@ -422,9 +413,9 @@ int main(int argc, char** argv) {
   };
   const double base = time(plain, 0, nullptr);
   std::printf("context %d, %d rounds each; plain round %.3f ms\n", at, rounds, base);
-  if (chain15) {
-    const double c = time(chain15, 15, nullptr);
-    std::printf("chain of 15 given drafts (no tree): %.3f ms (%.3f x plain)\n", c, c / base);
+  if (chain) {
+    const double c = time(chain, kChain, nullptr);
+    std::printf("chain of %d given drafts (no tree): %.3f ms (%.3f x plain)\n", kChain, c, c / base);
   }
   const char* kinds[] = {"chain", "star", "binary", "random"};
   std::printf("%5s", "width");

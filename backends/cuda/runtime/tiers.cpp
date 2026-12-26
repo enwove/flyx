@@ -469,6 +469,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
         t.at = alloc<uint8_t>(ring_bytes);
       } else {
         dry_bytes += dev + round_up(ring_vmm_bytes, v.gran);
+        dry_tier_bytes += dev + round_up(ring_vmm_bytes, v.gran);
         t.at = reinterpret_cast<void*>(uintptr_t(256));
       }
       t.view = reinterpret_cast<void*>(uintptr_t(256));
@@ -517,6 +518,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
   if (cache_dev_pos < 0) device_positions = std::min(device_positions, t.device_rows);  // what every cache keeps on the device, at most
   if (dry) {
     dry_bytes += dev;
+    dry_tier_bytes += dev;
     dry_host_bytes += host;
     dry_mapped_bytes += host;
     t.at = t.view = reinterpret_cast<void*>(uintptr_t(256));
@@ -653,6 +655,7 @@ void flyx_seq::pool_finish() {
     }
   if (dry) {
     dry_bytes += owned_pool_bytes;
+    dry_tier_bytes += owned_pool_bytes;
     return;
   }
   CUmemAllocationProp dp{};

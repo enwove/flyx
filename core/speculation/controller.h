@@ -103,8 +103,8 @@ class SharedTokens {
     return (weight * guess + (known ? accepted_[drafter][size_t(i)] : 0.0)) /
            (weight + (known ? tested_[drafter][size_t(i)] : 0.0));
   }
-  // Prompt lookup's drafts put to the test and those missed over the engine's sessions' lookup rounds
-  // (RoundChooser: where a reply's start): false before any.
+  // Prompt lookup's drafts put to the test over the engine's sessions' rounds (RoundChooser's: each weighed by how
+  // likely a draft at its copy's length is to be missed) and those missed, where a reply starts: false before any.
   bool lookup_seen(double* look, double* miss) const {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) return false;
@@ -112,8 +112,8 @@ class SharedTokens {
     *miss = miss_;
     return true;
   }
-  // A lookup round put `tested` drafts to the test and missed `missed`: the counts kept `keep`, from `look0`, `miss0`
-  // before any.
+  // A round put drafts weighing `tested` to the test and missed `missed`: the counts kept `keep`, from `look0`,
+  // `miss0` before any.
   void lookup_add(double tested, double missed, double keep, double look0, double miss0) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) look_ = look0, miss_ = miss0;

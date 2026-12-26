@@ -7,6 +7,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/mma_e4m3.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -18,8 +19,10 @@
 
 namespace flyx::cuda {
 
-bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window) {
-  const long long far_keys = (long long)position + rows - rel_extent, pairs = opts(L).attn_far_pairs;
+bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window, bool e4m3) {
+  const KernelOptions& o = opts(L);
+  const long long far_keys = (long long)position + rows - rel_extent;
+  const long long pairs = e4m3 && o.attn_far_tiles ? 1 : o.attn_far_pairs;
   return window <= 0 && rel_extent > 0 && far_keys > 0 && pairs > 0 && rows * far_keys >= pairs;
 }
 
@@ -30,12 +33,13 @@ __host__ __device__ constexpr int rel_flash_kt() {
   return HD >= 128 ? 32 : 64;
 }
 
-// The far key tiles of a group of 16 rows that starts at pass row wrow0 (the pass's first row at position base): the
-// keys [0, rel_far_keys), a multiple of the key tile KT, each at least the bias extent before every row of the group,
-// so none of their pairs takes a bias or a mask.  The far kernel (k_rel_flash_prefill_far) computes them and the
-// pass's other kernel the rest: both by this one rule.
-__device__ __forceinline__ int rel_far_keys(int base, int wrow0, int rel_extent, int KT) {
-  return max(0, (base + wrow0 - rel_extent + 1) & ~(KT - 1));
+// The far keys of pass row `row` (the pass's first row at position base): the keys [0, rel_far_keys), a multiple of
+// the key tile KT, each at least the bias extent before the row, so none of their pairs takes a bias or a mask.  A
+// group of 16 rows has its first row's (every later row has them, and up to a tile more): the far kernel
+// (k_rel_flash_prefill_far) computes a group's and the pass's other kernel the rest, both by this one rule; on FP8
+// tensor cores (k_rel_flash_prefill_far_fp8, far_on 2) each row takes its own.
+__device__ __forceinline__ int rel_far_keys(int base, int row, int rel_extent, int KT) {
+  return max(0, (base + row - rel_extent + 1) & ~(KT - 1));
 }
 
 // Option attn_rb_stage: a key tile's relative-bias rows (d_rel 16) staged in shared memory, one row a distance the
@@ -254,9 +258,11 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // A block takes 64 positions of one query head (4 warps x 16 rows).  A pair's logit and the online softmax round each
 // operation on its own (__fmaf_rn, __fsub_rn, __fmul_rn, __fadd_rn: the compiler fuses no product into a sum), the
 // one sequence that k_rel_flash_prefill_gqa3, k_rel_flash_prefill_hd128_fast and k_rel_flash_prefill_far compute too,
-// whatever the compiler and the architecture.  far_on: the far kernel took each 16-row group's far key tiles
-// (rel_far_keys) and left the group's softmax state in `state`: a group that has such tiles starts from that state at
-// its first key past them.
+// whatever the compiler and the architecture.  far_on 1: the far kernel took each 16-row group's far key tiles
+// (rel_far_keys of its first row) and left the group's softmax state in `state`: a group that has such tiles starts
+// from that state at its first key past them.  far_on 2: the far kernel took each row's own on FP8 tensor cores
+// (k_rel_flash_prefill_far_fp8) and left each row's state: a group starts past its first row's and masks each later
+// row's keys below its own.
 template <int HD, bool FP8>
 __global__ void __launch_bounds__(128)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
@@ -302,6 +308,9 @@ __global__ void __launch_bounds__(128)
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
   // This warp's first key after its far key tiles; the block's first tile is its first group's.
   const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  // far_on 2 (k_rel_flash_prefill_far_fp8 took each row's own far keys): a group's later rows have up to a tile more,
+  // which the tile from far_k masks for them (whole: a fully masked tile changes no sum).
+  const int far_last = far_on == 2 ? rel_far_keys(base, min(wrow0 + 15, rows - 1), rel_extent, KT) : far_k;
   // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
   const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
@@ -312,7 +321,8 @@ __global__ void __launch_bounds__(128)
   // Virtual 0 sink: logit 0 (0 in log2 units) with value 0 -> exp2(0 - 0) = 1 summed across the 4 lanes (t==0 holds 1).
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_last > 0 : !first_win))
+    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -444,12 +454,13 @@ __global__ void __launch_bounds__(128)
         use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
     const bool tile_full_causal = (wrow0 + 15 < rows) &&
                                   (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) &&
-                                  (k0 + KT <= kwin);
+                                  (k0 + KT <= kwin) && k0 >= far_last;
 
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       const int row = wrow0 + g + 8 * half, qpos = base + row;
-      const int row_first = window > 0 ? max(0, qpos - window + 1) : 0;
+      const int row_first = max(window > 0 ? max(0, qpos - window + 1) : 0,
+                                  far_on == 2 ? rel_far_keys(base, row, rel_extent, KT) : 0);
       const float sv = sv_half[half];
       float mx = -INFINITY;
       if (tile_full_causal && !tile_has_rel) {
@@ -677,6 +688,9 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
   // This warp's first key after its far key tiles; the block's first tile is its first group's.
   const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  // far_on 2 (k_rel_flash_prefill_far_fp8 took each row's own far keys): a group's later rows have up to a tile more,
+  // which the tile from far_k masks for them (whole: a fully masked tile changes no sum).
+  const int far_last = far_on == 2 ? rel_far_keys(base, min(wrow0 + 15, rows - 1), rel_extent, KT) : far_k;
   const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
   const int n_tiles = kstart < kwin ? (kwin - kstart + KT - 1) / KT : 0;
@@ -694,7 +708,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_last > 0 : !first_win))
+    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -782,7 +797,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
       return;
     const int d_lo = base + r0 - (k0 + KT - 1);
     const int q_lo = base + wrow0, q_hi = base + min(wrow0 + 15, rows - 1);
-    const bool full = k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1);
+    const bool full = k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1) &&
+                      k0 >= far_last;
     const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
     const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
 
@@ -836,8 +852,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     } else {
       const bool tile_has_rel =
           use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
-      tile_full_causal =
-          (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) && (k0 + KT <= kwin);
+      tile_full_causal = (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) &&
+                         (k0 + KT <= kwin) && k0 >= far_last;
       if ((tile_full_causal && !tile_has_rel) || full_plain) {
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -855,7 +871,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
           const int row = wrow0 + g + 8 * half, qpos = base + row;
-          const int row_first = window > 0 ? max(0, qpos - window + 1) : 0;
+          const int row_first = max(window > 0 ? max(0, qpos - window + 1) : 0,
+                                  far_on == 2 ? rel_far_keys(base, row, rel_extent, KT) : 0);
           const float sv = sv_half[half];
           const float* rq_ptr = tile_has_rel ? &Rs[(warp * 16 + g + 8 * half) * rs_ld] : nullptr;
           const float4 r0_v = half == 0 ? rq0_0 : rq0_1, r1_v = half == 0 ? rq1_0 : rq1_1;
@@ -1350,6 +1367,9 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   const int last_row = min(rows, r0 + Q_ROWS) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
   const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  // far_on 2 (k_rel_flash_prefill_far_fp8 took each row's own far keys): a group's later rows have up to a tile more,
+  // which the tile from far_k masks for them (whole: a fully masked tile changes no sum).
+  const int far_last = far_on == 2 ? rel_far_keys(base, min(wrow0 + 15, rows - 1), rel_extent, KT) : far_k;
   const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
   const int n_tiles = kstart < kwin ? (kwin - kstart + KT - 1) / KT : 0;
@@ -1359,7 +1379,8 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_last > 0 : !first_win))
+    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -1404,7 +1425,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
         use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
     const bool tile_full_causal =
         (wrow0 + 15 < rows) && (k0 >= (window > 0 ? max(0, base + wrow0 + 15 - window + 1) : 0)) &&
-        (k0 + KT - 1 <= base + wrow0) && (k0 + KT <= kwin);
+        (k0 + KT - 1 <= base + wrow0) && (k0 + KT <= kwin) && k0 >= far_last;
     const int rb_d_lo = stage_rb ? max(0, base + r0 - (k0 + KT - 1)) : 0;
     const bool tile_all_rel_smem =
         tile_full_causal && tile_has_rel && stage_rb && (base + wrow0 + 15 - k0 < rel_extent);
@@ -1412,7 +1433,8 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       const int row = wrow0 + g + 8 * half, qpos = base + row;
-      const int row_first = window > 0 ? max(0, qpos - window + 1) : 0;
+      const int row_first = max(window > 0 ? max(0, qpos - window + 1) : 0,
+                                  far_on == 2 ? rel_far_keys(base, row, rel_extent, KT) : 0);
       const float sv = sv_half[half];
       float mx = -INFINITY;
       if (tile_full_causal && !tile_has_rel) {
@@ -1804,6 +1826,243 @@ __global__ void __launch_bounds__(kRelFarThreads)
   if (wn > 0) rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
 }
 
+// The far key tiles of a prompt pass on FP8 tensor cores (KernelOptions::flash_fp8, an FP8 cache): the far kernel's
+// blocks and softmax state, k_flash_gqa_fp8's arithmetic.  The cache's e4m3 bytes go into mma.m16n8k32 as they are,
+// each query times its power of two rounded to e4m3 (e4m3_query_fit), a score one binary16 sum moved into float32
+// once; P times the value scales, scaled to kE4m3ProbSum a row over a tile, rounded to e4m3, and a tile's P V one
+// binary16 sum.  Each row takes its own far keys (rel_far_keys of the row: its position alone gives them, a multiple
+// of 32) in key tiles of 64 on absolute positions, the keys past them masked, so a row's bits depend neither on its
+// pass's rows nor on where they start.  The virtual 0 sink and each row's sink logit as the far kernel's: a pair's
+// log2 logit is q k scale log2(e) less the sink's, so the state it leaves (rel_flash_state's layout, m in those units,
+// l a lane's share; every row of a warp that has far keys) is one the pass's other kernel goes on from (far_on 2).
+constexpr int kRelFarFp8Keys = 64;
+constexpr size_t kRelFarFp8Smem = size_t(2) * 2 * kRelFarFp8Keys * 128 + size_t(2) * 2 * kRelFarFp8Keys * sizeof(float);
+
+__global__ void __launch_bounds__(kRelFarThreads)
+    k_rel_flash_prefill_far_fp8(const float* __restrict__ q, KvRef kv, const float* __restrict__ sink, int ld_sink,
+                                int nh, int nkv, int rel_extent, int rows, float scale, const DevParams* P,
+                                int pos_add, float* __restrict__ state) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 890
+  __trap();
+#else
+  constexpr int HD = 128, KT = 32, KEYS = kRelFarFp8Keys, KS = HD / 32, CH = HD / 16, SG = KEYS / 8;
+  constexpr float kLog2e = 1.4426950408889634f;
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char smem[];
+  unsigned char* const raw = smem;  // [buffer][K, V][key][HD], chunk c of key r at 16 (c ^ (r & 7))
+  auto row_scales = reinterpret_cast<float (*)[2][KEYS]>(smem + size_t(2) * 2 * KEYS * HD);  // [buffer][K, V][key]
+  // The last rows have the most far keys: they start first, the short blocks fill the tail.
+  const int kvh = blockIdx.x, r0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * kRelFarRows;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int h = kvh * 3 + (warp >> 2), wrow0 = r0 + (warp & 3) * 16;
+  const int base = P->position + pos_add;
+  // This warp's far keys (its last row has the most), and the block's.
+  const int wn = wrow0 < rows ? rel_far_keys(base, min(wrow0 + 15, rows - 1), rel_extent, KT) : 0;
+  const int n = rel_far_keys(base, min(r0 + kRelFarRows, rows) - 1, rel_extent, KT);
+  if (n <= 0) return;
+
+  const int pitch = nkv * HD;
+  const uint8_t* const codes[2] = {static_cast<const uint8_t*>(kv.k) + size_t(kvh) * HD,
+                                   static_cast<const uint8_t*>(kv.v) + size_t(kvh) * HD};
+  auto load = [&](int buf, int k0) {  // keys from n on: zeros
+    unsigned char* to = raw + size_t(buf) * 2 * KEYS * HD;
+    for (int i = tid; i < 2 * KEYS * CH; i += kRelFarThreads) {
+      const int v = i / (KEYS * CH), r = (i / CH) % KEYS, c = i % CH;
+      const bool ok = k0 + r < n;
+      cp_async16(to + (v * KEYS + r) * HD + 16 * (c ^ (r & 7)), codes[v] + size_t(ok ? k0 + r : k0) * pitch + 16 * c,
+                 ok);
+    }
+    if (tid < 2 * KEYS) {
+      const int v = tid / KEYS, r = tid % KEYS;
+      const bool ok = k0 + r < n;
+      const int key = ok ? k0 + r : k0;
+      cp_async4(&row_scales[buf][v][r], (v ? kv.vscales(key) : kv.kscales(key)) + size_t(key) * nkv + kvh, ok);
+    }
+    cp_async_commit();
+  };
+  load(0, 0);
+
+  // The rows' A fragments: words 0, 1 dims 32 s + 4 t .. + 3 of rows g, g + 8; words 2, 3 the same + 16.
+  uint32_t qa[KS][4];
+  float unit[2], sink2[2];  // what a product times its key's scale is multiplied by; the sink's log2 logit
+  int far[2];               // the row's far keys
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int row = wrow0 + g + 8 * half;
+    far[half] = row < rows ? rel_far_keys(base, row, rel_extent, KT) : 0;
+    const float* at = row < rows ? q + (size_t(row) * nh + h) * HD + 4 * t : nullptr;
+    auto part = [&](int s, int hh) {
+      return at ? *reinterpret_cast<const float4*>(at + 32 * s + 16 * hh) : make_float4(0.f, 0.f, 0.f, 0.f);
+    };
+    float n2 = 0.f;
+#pragma unroll
+    for (int s = 0; s < KS; ++s)
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const float4 v = part(s, hh);
+        n2 = __fmaf_rn(v.x, v.x, __fmaf_rn(v.y, v.y, __fmaf_rn(v.z, v.z, __fmaf_rn(v.w, v.w, n2))));
+      }
+    n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
+    n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
+    float fit;
+    e4m3_query_fit(n2, scale, &fit, &unit[half]);
+#pragma unroll
+    for (int s = 0; s < KS; ++s)
+#pragma unroll
+      for (int hh = 0; hh < 2; ++hh) {
+        const float4 v = part(s, hh);
+        qa[s][2 * hh + half] = pack_e4m3x4(v.x * fit, v.y * fit, v.z * fit, v.w * fit);
+      }
+    sink2[half] = row < rows ? __fmul_rn(sink[size_t(row) * ld_sink + h], kLog2e) : 0.f;
+  }
+  // The online softmax from the virtual 0 sink: o[c][half][i] is dim 16 c + 4 t + i of row g (half 0) or g + 8.
+  float o[CH][2][4], m[2] = {0.f, 0.f}, l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
+#pragma unroll
+  for (int c = 0; c < CH; ++c)
+#pragma unroll
+    for (int half = 0; half < 2; ++half) o[c][half][0] = o[c][half][1] = o[c][half][2] = o[c][half][3] = 0.f;
+
+  for (int k0 = 0; k0 < n; k0 += KEYS) {
+    const int buf = (k0 / KEYS) & 1;
+    cp_async_wait<0>();
+    __syncthreads();  // the tile landed, and every warp is done with the other buffer
+    if (k0 + KEYS < n) load(buf ^ 1, k0 + KEYS);
+    if (k0 >= wn) continue;
+    const unsigned char* const kt = raw + size_t(buf) * 2 * KEYS * HD;
+    const unsigned char* const vt = kt + KEYS * HD;
+
+    // S = Q K^T: s[j] holds keys 8 j + 2 t (+1) of rows g (0, 1) and g + 8 (2, 3), times the keys' scales.
+    float s[SG][4];
+    {
+      uint32_t c16[SG][2];
+#pragma unroll
+      for (int j = 0; j < SG; ++j) c16[j][0] = c16[j][1] = 0u;
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+        for (int j = 0; j < SG; j += 2) {  // key groups j and j + 1 in one load: dims 32 ks .., 32 ks + 16 .. of each
+          const int mi = lane >> 3, r = 8 * (j + (mi >> 1)) + (lane & 7), chunk = 2 * ks + (mi & 1);
+          uint32_t b[4];
+          ldmatrix_x4(b, kt + r * HD + 16 * (chunk ^ (r & 7)));
+          mma_e4m3_sum16(c16[j], qa[ks], b);
+          mma_e4m3_sum16(c16[j + 1], qa[ks], b + 2);
+        }
+#pragma unroll
+      for (int j = 0; j < SG; ++j) {
+        const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][0]));
+        const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][1]));
+        s[j][0] = x.x, s[j][1] = x.y, s[j][2] = y.x, s[j][3] = y.y;
+      }
+    }
+    auto row_scale = [&](int v, int j, int e) { return row_scales[buf][v][j * 8 + 2 * t + e]; };
+
+    // The online softmax, then P times the value scales, scaled to kE4m3ProbSum a row, as e4m3.  All: every key of
+    // the tile is a far key of every row of the warp, the same operations without the mask's tests.
+    float alpha[2], undo[2];
+    auto softmax = [&](auto all) {
+      constexpr bool All = decltype(all)::value;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        float most = -INFINITY;
+#pragma unroll
+        for (int j = 0; j < SG; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& x = s[j][2 * half + e];
+            x = !All && k0 + j * 8 + 2 * t + e >= far[half]
+                    ? -INFINITY
+                    : __fsub_rn(__fmul_rn(__fmul_rn(x, row_scale(0, j, e)), unit[half]), sink2[half]);
+            most = fmaxf(most, x);
+          }
+        most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, 1));
+        most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, 2));
+        const float mnew = fmaxf(m[half], most);
+        alpha[half] = mnew == m[half] ? 1.f : ex2_ftz(__fsub_rn(m[half], mnew));
+        m[half] = mnew;
+        float sum = 0.f, mass = 0.f;
+#pragma unroll
+        for (int j = 0; j < SG; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) {
+            float& x = s[j][2 * half + e];
+            const float p = !All && x == -INFINITY ? 0.f : ex2_ftz(__fsub_rn(x, mnew));
+            sum = __fadd_rn(sum, p);
+            x = __fmul_rn(p, row_scale(1, j, e));
+            mass = __fadd_rn(mass, fabsf(x));
+          }
+        l[half] = __fadd_rn(__fmul_rn(l[half], alpha[half]), sum);
+        mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 1));
+        mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 2));
+        const float fit = mass > kE4m3ProbFloor ? kE4m3ProbSum / mass : 0.f;
+        undo[half] = mass > kE4m3ProbFloor ? mass * (1.f / kE4m3ProbSum) : 0.f;
+#pragma unroll
+        for (int j = 0; j < SG; ++j)
+#pragma unroll
+          for (int e = 0; e < 2; ++e) s[j][2 * half + e] *= fit;
+      }
+    };
+    if (k0 + KEYS <= rel_far_keys(base, wrow0, rel_extent, KT)) softmax(std::true_type{});
+    else softmax(std::false_type{});
+    // A fragments of P, one a 32 keys (key groups 4 hh ..): rows g (0, 2) and g + 8 (1, 3), keys (2 t, 2 t + 1,
+    // 2 t + 8, 2 t + 9) and the same + 16.
+    uint32_t pa[KEYS / 32][4];
+#pragma unroll
+    for (int hh = 0; hh < KEYS / 32; ++hh) {
+      const float(*x)[4] = s + 4 * hh;
+      pa[hh][0] = pack_e4m3x4(x[0][0], x[0][1], x[1][0], x[1][1]);
+      pa[hh][1] = pack_e4m3x4(x[0][2], x[0][3], x[1][2], x[1][3]);
+      pa[hh][2] = pack_e4m3x4(x[2][0], x[2][1], x[3][0], x[3][1]);
+      pa[hh][3] = pack_e4m3x4(x[2][2], x[2][3], x[3][2], x[3][3]);
+    }
+    if (__any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f)) {
+#pragma unroll
+      for (int c = 0; c < CH; ++c)
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) o[c][half][i] = __fmul_rn(o[c][half][i], alpha[half]);
+    }
+    // O += P V, 16 dims at a time, as k_flash_gqa_fp8's: words of ldmatrix.trans, two byte_perms a pair of dims.
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+      uint32_t ce[2] = {0u, 0u}, co[2] = {0u, 0u};
+#pragma unroll
+      for (int hh = 0; hh < KEYS / 32; ++hh) {
+        const int key = 32 * hh + lane;
+        uint32_t rv[4];
+        ldmatrix_x4_t(rv, vt + key * HD + 16 * (c ^ (key & 7)));
+        const uint32_t even[2] = {__byte_perm(rv[0], rv[1], 0x6420u), __byte_perm(rv[2], rv[3], 0x6420u)};
+        const uint32_t odd[2] = {__byte_perm(rv[0], rv[1], 0x7531u), __byte_perm(rv[2], rv[3], 0x7531u)};
+        mma_e4m3_sum16(ce, pa[hh], even);
+        mma_e4m3_sum16(co, pa[hh], odd);
+      }
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const float2 ev = __half22float2(*reinterpret_cast<const __half2*>(&ce[half]));
+        const float2 od = __half22float2(*reinterpret_cast<const __half2*>(&co[half]));
+        o[c][half][0] = __fmaf_rn(ev.x, undo[half], o[c][half][0]);
+        o[c][half][1] = __fmaf_rn(od.x, undo[half], o[c][half][1]);
+        o[c][half][2] = __fmaf_rn(ev.y, undo[half], o[c][half][2]);
+        o[c][half][3] = __fmaf_rn(od.y, undo[half], o[c][half][3]);
+      }
+    }
+  }
+  if (wn <= 0) return;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {  // rel_flash_state's layout: m, a lane's l, the output by dim
+    const int row = wrow0 + g + 8 * half;
+    if (row >= rows) continue;
+    float* p = state + (size_t(row) * nh + h) * kFlashStateFloats(HD);
+    if (t == 0) p[0] = m[half];
+    p[1 + t] = l[half];
+#pragma unroll
+    for (int c = 0; c < CH; ++c)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) p[8 + 16 * c + 4 * t + i] = o[c][half][i];
+  }
+#endif
+}
+
 }  // namespace
 
 template <int HD, bool FP8>
@@ -1813,15 +2072,22 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       const RelWindow& win, bool q8) {
   if (d_rel > 64 || (q8 && (out || win.state || HD % 32 || !FP8))) return false;
   // Option attn_far_tiles: where the caller lends the pass a softmax state (RelWindow::far_state), the far kernel
-  // takes the key tiles beyond the bias extent first, and the pass's other kernel goes on from the state it leaves.
+  // takes the key tiles beyond the bias extent first, and the pass's other kernel goes on from the state it leaves:
+  // each 16-row group's tiles in binary16 (far_on 1), or under RelWindow::far_e4m3 each row's own on FP8 tensor
+  // cores (far_on 2).
   float* state = win.state;
   int far_on = 0;
   if constexpr (HD == 128) {
     if (win.far_state && !win.state && opts(L).attn_far_tiles && nkv > 0 && nh == 3 * nkv && window <= 0 &&
         kv.ring <= 0 && rel_bias && d_rel > 0 && rel_extent > 0) {
+      const dim3 grid(nkv, ceil_div(rows, kRelFarRows));
       static const bool ready_far = set_dynamic_smem(k_rel_flash_prefill_far<FP8>, rel_flash_far_smem(FP8));
-      if (ready_far) {
-        const dim3 grid(nkv, ceil_div(rows, kRelFarRows));
+      if (FP8 && win.far_e4m3) {
+        k_rel_flash_prefill_far_fp8<<<grid, kRelFarThreads, kRelFarFp8Smem, L.st>>>(
+            q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add, win.far_state);
+        state = win.far_state;
+        far_on = 2;
+      } else if (ready_far) {
         k_rel_flash_prefill_far<FP8><<<grid, kRelFarThreads, rel_flash_far_smem(FP8), L.st>>>(
             q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add, win.far_state);
         state = win.far_state;

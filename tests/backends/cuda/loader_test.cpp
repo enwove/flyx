@@ -6717,15 +6717,24 @@ void tuning_attn_far() {
   KernelOptions k;
   Launch L;
   L.opt = &k;
-  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0), "no count: no pass takes the far kernel");
+  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0, false), "no count: no pass takes the far kernel");
   k.attn_far_pairs = 1 << 20;
-  require(rel_far_pass(L, 1024, 1024, 1024, 0) && !rel_far_pass(L, 1023, 1024, 1024, 0) &&
-              rel_far_pass(L, 0, 4096, 1024, 0) && !rel_far_pass(L, 2048, 64, 1024, 0) &&
-              !rel_far_pass(L, 1 << 20, 4096, 1024, 1024) && !rel_far_pass(L, 0, 1024, 1024, 0),
+  require(rel_far_pass(L, 1024, 1024, 1024, 0, false) && !rel_far_pass(L, 1023, 1024, 1024, 0, false) &&
+              rel_far_pass(L, 0, 4096, 1024, 0, false) && !rel_far_pass(L, 2048, 64, 1024, 0, false) &&
+              !rel_far_pass(L, 1 << 20, 4096, 1024, 1024, false) && !rel_far_pass(L, 0, 1024, 1024, 0, false),
           "a pass takes the far kernel from the count's rows times far keys on, on a layer without a sliding window");
   k.attn_far_pairs = 1;
-  require(rel_far_pass(L, 1024, 17, 1024, 0) && !rel_far_pass(L, 1000, 24, 1024, 0),
+  require(rel_far_pass(L, 1024, 17, 1024, 0, false) && !rel_far_pass(L, 1000, 24, 1024, 0, false),
           "a count of 1: every pass whose last row has a key beyond the bias extent");
+  // The far tiles in e4m3 (RelWindow::far_e4m3): every pass whose last row has a far key, whatever the table's
+  // count; none on a sliding-window layer, before the extent, or without attn_far_tiles.
+  k.attn_far_pairs = 0;
+  require(rel_far_pass(L, 1023, 2, 1024, 0, true) && rel_far_pass(L, 1 << 20, 4096, 1024, 0, true) &&
+              !rel_far_pass(L, 1022, 2, 1024, 0, true) && !rel_far_pass(L, 1 << 20, 4096, 1024, 1024, true) &&
+              !rel_far_pass(L, 1 << 20, 4096, 1024, 0, false),
+          "the far tiles in e4m3: every pass with a far key, the table's count aside");
+  k.attn_far_tiles = false;
+  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0, true), "the far tiles in e4m3 without attn_far_tiles: no pass");
 }
 
 // Whether draft_select_cands' partitioned selector reads a scanner's row over 4 threads, each with up to 16 loads in

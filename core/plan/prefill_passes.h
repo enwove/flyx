@@ -142,6 +142,9 @@ class PrefillPassSplit {
   // The pass at *cursor, advancing it; false at the end.  No allocation.
   bool next(PrefillPassCursor* cursor, PrefillPass* out) const;
   PrefillPass first() const;
+  // Whether the first pass binds under the plan's own shape (not narrowed, in the plan's order): the second pass then
+  // binds the prompt's shared manifest again under its own shape, where it would otherwise share the first's bind.
+  bool first_binds_planned_shape() const;
 
   const PrefillPassInputs& inputs() const { return in_; }
   const HandPlanShape& planned() const { return planned_; }

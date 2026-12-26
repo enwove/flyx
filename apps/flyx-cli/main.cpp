@@ -91,6 +91,7 @@ struct Args {
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
+  int solve_quote_threads = 0; // solve-plan --quote-threads N (0: the engine's count)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -114,7 +115,9 @@ constexpr int kPromptSetMaxNew = 512;
                "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"
                "                       Preview a fresh prefill with the runtime planner and export its JSON plan.\n"
                "                       Optional constraints: --max-sub-rows N, --solve-order lbl|pbp,\n"
-               "                       --solve-pass-rows N, --solve-sub-rows N.\n"
+               "                       --solve-pass-rows N, --solve-sub-rows N.  --quote-threads N: the threads\n"
+               "                       a quote computes its passes on (default: as many as the CPU pools keep\n"
+               "                       busy; every count gives the same plan).\n"
                "       flyx serve [MODEL] [options]   (the HTTP API; flyx serve --help lists its options)\n"
                "       flyx --version\n"
                "  MODEL                a .gguf or .flyx file, or a Hugging Face name (org/name:QUANT), fetched into\n"
@@ -259,6 +262,8 @@ Args parse(int argc, char** argv) {
         bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
+    else if (a.cmd == "solve-plan" && s == "--quote-threads")
+      a.solve_quote_threads = apps::whole_flag("--quote-threads", next(), 1, INT_MAX);
     else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
@@ -753,14 +758,7 @@ ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_e
   return {b.rounds - a.rounds, b.pinned + b.hits - a.pinned - a.hits, b.fills - a.fills, b.mapped - a.mapped};
 }
 
-// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
-// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
-// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
-// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
-// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
-// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
-// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
-// record still has the prompts before it, and the error.
+// What both kinds of bench record start with.
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
@@ -769,16 +767,23 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"device", std::string(e.device().name)},
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
+                           {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},
                            {"round_ms", e.round_ms()},
-                           {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(e, "before")}};
   return record;
 }
 
+// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
+// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
+// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
+// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
+// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
+// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
+// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
+// record still has the prompts before it, and the error.
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
   if (!in) return std::fprintf(stderr, "error: cannot read %s\n", a.prompts.c_str()), 1;
@@ -988,10 +993,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
-                                   {"plan", nullptr},
-                                   {"plan_changes", nlohmann::json::array()},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
-                                   {"forced_shape", nullptr},  // Keep the bench JSON schema stable.
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -1058,8 +1060,7 @@ int cmd_bench(const Args& a) {
                                  {"drafter_rounds", res.drafter_rounds},
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds},
-                                 {"plan_changes", nlohmann::json::array()}});
+                                 {"lookup_rounds", res.lookup_rounds}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
@@ -1493,6 +1494,7 @@ int cmd_solve_plan(const Args& a) {
   }
   exec::PrefillPreview preview;
   preview.max_sub_rows = a.solve_max_sub_rows;
+  preview.quote_threads = a.solve_quote_threads;
   if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
     plan::HandPlanShape sh;
     sh.rows = a.solve_rows;
@@ -1534,10 +1536,11 @@ int cmd_solve_plan(const Args& a) {
         std::fprintf(
             stderr,
             "  cand pass_rows=%d order=%s sub_rows=%d pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f "
-            "vmm=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
+            "vmm=%.1f pub=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
             "h2d=%.1f d2h=%.1f stg=%.1f MiB | FEASIBLE\n",
             c_pr, c_ord, cs.shape.sub_rows, cs.pull_ahead, cs.stage_ahead, cs.total_ms, cs.pass_ms, cs.compute_ms,
-            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.decode_copy_back_ms, cs.kv_reload_ms, cs.transition_vmm_ms,
+            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.publish_ms, cs.decode_copy_back_ms, cs.kv_reload_ms,
+            cs.transition_vmm_ms,
             double(cs.held_vram_bytes) / double(1ull << 20), double(cs.resident_weight_bytes) / double(1ull << 20),
             double(cs.pinned_peak_bytes) / double(1ull << 20), double(cs.pageable_bytes) / double(1ull << 20),
             double(cs.private_host_ram_bytes) / double(1ull << 20), double(cs.h2d_total_bytes) / double(1ull << 20),
@@ -1558,11 +1561,11 @@ int cmd_solve_plan(const Args& a) {
   std::fprintf(stderr,
                "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
                "ttft=%.1f ms (move_in=%.1f pass=%.1f return_to_decode=%.1f) | "
-               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB\n",
+               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB | solved in %.1f ms\n",
                pass, sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
                solved.walk_plan.pull_ahead, solved.walk_plan.stage_ahead, solved.total_cost_ms, solved.move_in_ms,
                solved.exec_ms, solved.move_to_decode_ms, double(solved.held_peak_bytes) / (1 << 20),
-               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20));
+               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20), step.plan_ms);
   const auto name = a.solve_plan_name.empty() ? "solved-" + std::to_string(sh.rows) : a.solve_plan_name;
   plan::HandPlan hand;
   std::string json, err;

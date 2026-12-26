@@ -180,6 +180,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   if (cached) *cached = false;
   const double t_start = os::now_ms();
   out.vmm = req.vmm_cost;
+  if (req.vmm_cost) out.seed_publish_granule_cost(*req.vmm_cost);
 
   // ABI 112: what each physical layer's cold experts can execute, read before any probe (so before the first solve)
   // from the weights the load's phase-2 publish bound.  No hook, nothing bound yet, or an error: none, so no layer's
@@ -212,6 +213,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     out.gpu_attn_flops_per_ms = 1.0e8;
     out.gpu_launch_overhead_ms = 0.001;
     out.kv_index_scan_overhead_ms = 0.005;
+    out.prefill_publish_ms = 0.0;  // a pass's bind maps no device memory
+    out.prefill_publish_ms_per_granule = 0.0;
     out.version = 1;
     for (size_t i = 0; i < plan::kSpeedParamCount; ++i) out.stamp_prior(plan::SpeedParam(i));  // fixed, never measured
     return out;

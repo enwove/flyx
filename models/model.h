@@ -66,6 +66,9 @@ struct DrafterReach {
   int max_drafts = 0;
   bool stretch = false;
 };
+// The round widths a drafter of this kind and reach offers (Model::draft_widths), by whether the target's verify
+// cost climbs steeply with the rows a round verifies.
+std::vector<int> drafter_widths(Drafter d, DrafterReach reach, bool verify_scales_with_width);
 
 // What a .flyx file says of its NVFP4 weights' inputs ("quant": {"activations": ...}; "" if nothing).
 std::string declared_activations(const ModelFile& file);
@@ -83,12 +86,9 @@ struct DrafterSources {
 // named; "all": every one it has; none named: every drafter given in a file of
 // its own, and of the model file's own the MTP layer if it has one, else its
 // block drafter (a file with both keeps the one measured faster on it, until
-// choosing between them is measured there); none when the options say so.
-// EAGLE-4 and a DSpark GGUF both given
-// are refused unless one is named.  passed_over: the model file's own drafter
-// none named passed over for its MTP layer (Model::drafter_fallbacks).
-bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err,
-                     std::vector<Drafter>* passed_over = nullptr);
+// choosing between them is measured there), the MTP layer alone without block drafters (ModelOptions::block_drafters);
+// none when the options say so.  EAGLE-4 and a DSpark GGUF both given are refused unless one is named.
+bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
 
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().
 struct AttnBlockSpec {
@@ -238,7 +238,6 @@ class Model : public interfaces::Model {
   int drafters() const override { return int(drafters_.size()); }
   const char* drafter_name(int d) const override { return models::drafter_name(drafters_[size_t(d)].kind); }
   const char* drafter_title(int d) const override { return models::drafter_title(drafters_[size_t(d)].kind); }
-  std::vector<std::string> drafter_fallbacks() const override;
   const char* drafter() const override { return drafter_names_.c_str(); }
   std::vector<int> draft_widths(int d) const override;
   std::vector<int> adaptive_checkpoints(int d) const override { return stop(d).checkpoints; }
@@ -273,7 +272,6 @@ class Model : public interfaces::Model {
   };
   Tables tables_;
   std::vector<DrafterBlock> drafters_;
-  std::vector<Drafter> passed_over_;  // choose_drafters': fallbacks past drafters_ (drafter_fallbacks)
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;
   std::vector<flyx_node> vision_nodes_;
   kv_storage::KvFormat default_kv_format_ = kv_storage::KvFormat::fp8;  // default K/V format for global layers

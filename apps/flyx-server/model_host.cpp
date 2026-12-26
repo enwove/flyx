@@ -44,6 +44,7 @@ ojson want_json(const ModelHost::Want& w) {
           {"drafter", w.eo.drafter},
           {"speculative", w.eo.speculative},
           {"prefer", w.eo.prefer_quality ? "quality" : "context"},
+          {"auto", plan::auto_level_name(w.eo.auto_level)},
           {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")
                  : w.eo.kv == FLYX_KV_NVFP4 ? ojson("nvfp4")
                  : w.eo.kv == FLYX_KV_16 ? ojson("16")
@@ -403,6 +404,11 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   if (j.contains("prefer") && !j["prefer"].is_null()) {
     if (j["prefer"] != "context" && j["prefer"] != "quality") return *err = "\"prefer\": context or quality", false;
     out.eo.prefer_quality = j["prefer"] == "quality";
+  }
+  // --auto: how much precision the load may give for speed or context; absent or null: the server's own
+  if (j.contains("auto") && !j["auto"].is_null()) {
+    if (!j["auto"].is_string() || !plan::parse_auto_level(j["auto"].get_ref<const std::string&>(), &out.eo.auto_level))
+      return *err = "\"auto\": default or aggressive", false;
   }
   if (j.contains("kv") && !j["kv"].is_null()) {
     if (!j["kv"].is_string()) return *err = "\"kv\": fp8, nvfp4, 16 or auto", false;

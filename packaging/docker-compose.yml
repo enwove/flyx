@@ -22,7 +22,7 @@ services:
       dockerfile: packaging/Dockerfile.server
       args:
         CUDA_IMAGE: >-
-          ${CUDA_IMAGE:-nvidia/cuda:13.0.2-devel-ubuntu22.04@sha256:1c517d4fb96528c8999e14e6e6b16d7e2ff9ae8d194fd788d60fdc88e693e982}
+          ${CUDA_IMAGE:-nvidia/cuda:13.5.1-devel-ubuntu22.04@sha256:45a781aa4eba7fee37221327b9f1b07cb1ed4c796c54041ece74c9566e5c3122}
         RUNTIME_IMAGE: >-
           ${RUNTIME_IMAGE:-ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb}
         FLYX_CUDA_ARCHS: ${FLYX_CUDA_ARCHS:-80-real;89-real;90-real;100-real;120-real;120-virtual}

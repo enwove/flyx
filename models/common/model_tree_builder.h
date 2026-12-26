@@ -60,6 +60,7 @@ struct UnfoldedVisit {
   const interfaces::ModuleNode* ffn_node = nullptr;   // ModuleKind::moe or ModuleKind::mlp
   int active_loop_rank = 0;
   bool has_kv = false;
+  int kv_cache = -1;  // its place in SessionKvGeometry::cache_home: a description lists its caches as its visits read them
   interfaces::KvCache kv_spec{};
   bool has_kv_draft = false;
   interfaces::KvCache kv_draft_spec{};
@@ -76,6 +77,7 @@ struct UnfoldedTree {
   const interfaces::ModuleNode* head_node = nullptr;
   const interfaces::ModuleNode* drafter_node = nullptr;
   std::vector<UnfoldedVisit> visits;
+  int kv_caches = 0;  // the visits that read one
   std::map<int, const interfaces::ModuleNode*> phys_layer_nodes;
   int core_start_visit = -1;
 };
@@ -170,7 +172,8 @@ class ModelTreeBuilder {
 
   // Attach one drafter_weights block per drafter weight part (part = its index), in `dtype`.  Part: any type with
   // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context, context_may_wait,
-  // context_reads_target_head, draft_embed_read, context_embed_read, sparse_read_bytes_per_step).
+  // context_reads_target_head, draft_reads_target_head, draft_embed_read, context_embed_read,
+  // sparse_read_bytes_per_step, draft_step_bytes, draft_head_bytes, draft_head_rows).
   template <class Part>
   static void add_drafter_weight_blocks(interfaces::ModuleNode& drafter, const std::vector<Part>& parts,
                                         flyx_dtype dtype) {
@@ -184,9 +187,13 @@ class ModelTreeBuilder {
       w.read_by_context = parts[k].read_by_context;
       w.context_may_wait = parts[k].context_may_wait;
       w.context_reads_target_head = parts[k].context_reads_target_head;
+      w.draft_reads_target_head = parts[k].draft_reads_target_head;
       w.embed_read = parts[k].draft_embed_read;
       w.context_embed_read = parts[k].context_embed_read;
       w.sparse_read_bytes_per_step = parts[k].sparse_read_bytes_per_step;
+      w.draft_step_bytes = parts[k].draft_step_bytes;
+      w.draft_head_bytes = parts[k].draft_head_bytes;
+      w.draft_head_rows = parts[k].draft_head_rows;
       drafter.weights.push_back(std::move(w));
     }
   }

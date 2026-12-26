@@ -239,6 +239,15 @@ int32_t decode_rate_bucket(double v) {
 // its anchor holds still.  Before the first sample there is no anchor, and the rate itself has not moved.
 double versioned_rate(double live, double anchor) { return anchor > 0.0 ? anchor : live; }
 
+// UnifiedPlan::pass_publish_granules of a quote.
+std::vector<uint64_t> pass_publish_granules_of(const PrefillQuote& q) {
+  std::vector<uint64_t> out;
+  if (q.passes.size() < 2) return out;
+  out.reserve(q.passes.size());
+  for (const PrefillPassPrice& p : q.passes) out.push_back(p.publish_granules);
+  return out;
+}
+
 // Every input of a wide solve that WideCacheKey does not already name (budgets are re-checked on the hit itself, and
 // the bound layout is held by the entry).
 uint64_t wide_constraints_hash(const PlanRequest& req) {
@@ -472,25 +481,15 @@ WalkSource bind_source_of(const UnifiedPlan& p, uint32_t active_classes_mask) {
   return s;
 }
 
-bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
-  return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
-         a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
-         a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
-         a.kv_format == b.kv_format && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
-         a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
-         a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
-         same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
-}
-
 // The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
 // each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and decode layout
 // as the decode layout resumed after the last pass.  Holds references into the call: never outlives it.  Actual pass
-// manifests this pricer builds itself are reused within this one call only (cached_pass_manifest): a shape priced
-// again (the solver's search, then the depth probe on its winner) asks for the very same pass requests, and building
-// them again was the duplicate.  The cache is small and bounded, keyed by the complete request, and holds only
-// independently owned, usable builds -- never a caller's borrowed manifest, never a refused or empty one, and nothing
-// across calls.  Budgets, projections, walks and prices are still read and made per pricing and per quote.
+// manifests this pricer builds itself are built once per distinct request in this call (cached_pass_manifest): the
+// stay-at-home plan and the solver's shape of the same width, a shape priced again, all ask for the same pass
+// requests.  What a pass manifest alone decides (its step speeds, hosted fetch and WalkIndex) is read once per
+// manifest object for every pricing of the call (pass_memo_).  Nothing is kept across calls.  Budgets, projections,
+// walks and prices are still read and made per pricing and per quote.
 class PrefillPricer {
  public:
   // `budget_for_shape`: the request's budget callback as this plan() reads it (UnifiedPlanner::budget_callback), empty
@@ -538,11 +537,10 @@ class PrefillPricer {
     return false;
   }
 
-  // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable):
-  // a manifest the caller built for the shape from `own_req`; the pass whose bind asks for that very request prices on
-  // that object (on a one-pass split a candidate walked on it is then not walked again), and that object is returned
-  // for this pricing only -- a caller's borrowed manifest (the solver's `&m`) is never put in the reuse cache below,
-  // where it could dangle.  Every other pass manifest is built here, once per distinct request in this call (see
+  // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable;
+  // an owning pointer, as pass_memo_ keeps it): a manifest the caller built for the shape from `own_req`; the pass
+  // whose bind asks for that very request prices on that object (on a one-pass split a candidate walked on it is then
+  // not walked again).  Every other pass manifest is built here, once per distinct request in this call (see
   // cached_pass_manifest).  A pricing that is not ok() refuses every quote with its error.
   std::shared_ptr<const PrefillPricing> make(const HandPlanShape& shape, std::shared_ptr<const ResourceManifest> own,
                                              const ManifestRequest* own_req, std::string* err) const {
@@ -575,6 +573,8 @@ class PrefillPricer {
     // The request's own geometry, for its hosted fetch quote (the wide cache keys that price apart, kv_price).
     in.kv_geometry = request_kv_geometry(req_);
     in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
+    in.pass_memo = &pass_memo_;
+    in.threads = req_.quote_threads;
     return std::make_shared<const PrefillPricing>(in);
   }
 
@@ -617,45 +617,46 @@ class PrefillPricer {
     return mr;
   }
 
-  // An actual pass manifest for `mr`, built here and reused within this plan() call only: the same shape priced
-  // again (the depth probe re-solves the winner's shape through a fresh PrefillPricing) asks for the same pass
-  // requests, and rebuilding them re-emitted identical thousand-object manifests.  Equality is the complete
+  // An actual pass manifest for `mr`, built here once per distinct request in this plan() call: the stay-at-home
+  // plan and the solver's shape of the same width, and any shape priced again (the depth probe re-solves the winner's
+  // shape through a fresh PrefillPricing), ask for the same pass requests.  Equality is the complete
   // same_manifest_request (phase, order, rows, pass/sub rows, absolute position, context, session, round width,
   // speculation, KV mode and geometry, expert group, graph/gather/ring), so a pass at another position or context
   // never takes another segment's manifest -- its tail keeps its own build and its own price.  Only manifests built
   // by this pricer and independently owned (the shared_ptr just made) enter, and only usable ones: a refused or
-  // empty manifest is returned uncached, so every pricing re-reads its refusal.  The cache is a small LRU bounded
-  // to kPassManifestCacheCap entries whatever the prompt's segment count: lookup scans at most that many complete
-  // requests (never O(segments^2)), eviction drops the least recently used, and a pricing that holds a manifest
-  // keeps it alive through its own shared_ptr after eviction.  Nothing here reuses a budget, a projection, a walk
-  // or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and price every pass.
+  // empty manifest is returned uncached, so every pricing re-reads its refusal.  Lookup goes by position, rows and
+  // context first (PassKey), so it stays logarithmic in the prompt's segment count.  A kept manifest lives until the
+  // call ends, as the solver's per-shape pricings (ShapeInputs) hold theirs.  Nothing here reuses a budget, a
+  // projection, a walk or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and
+  // price every pass.
   std::shared_ptr<const ResourceManifest> cached_pass_manifest(const ManifestRequest& mr) const {
-    for (PassEntry& e : pass_cache_) {
-      if (same_manifest_request(e.request, mr)) {
-        e.last_use = ++pass_cache_tick_;
-        return e.manifest;
-      }
+    std::vector<PassEntry>& same_key = pass_cache_[PassKey{mr.pos_begin, mr.rows, mr.context}];
+    for (const PassEntry& e : same_key) {
+      if (same_manifest_request(e.request, mr)) return e.manifest;
     }
     std::shared_ptr<const ResourceManifest> built =
         std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
     if (!built->refusal.empty() || built->objects.empty() || built->steps.empty()) return built;
-    if (pass_cache_.size() >= kPassManifestCacheCap) {
-      const auto lru = std::min_element(pass_cache_.begin(), pass_cache_.end(),
-                                        [](const PassEntry& a, const PassEntry& b) { return a.last_use < b.last_use; });
-      pass_cache_.erase(lru);
-    }
-    pass_cache_.push_back(PassEntry{mr, built, ++pass_cache_tick_});
+    same_key.push_back(PassEntry{mr, built});
     return built;
   }
 
+  struct PassKey {
+    int64_t pos_begin;
+    int rows;
+    int64_t context;
+    bool operator<(const PassKey& o) const {
+      if (pos_begin != o.pos_begin) return pos_begin < o.pos_begin;
+      if (rows != o.rows) return rows < o.rows;
+      return context < o.context;
+    }
+  };
   struct PassEntry {
     ManifestRequest request;
     std::shared_ptr<const ResourceManifest> manifest;
-    uint64_t last_use = 0;
   };
-  static constexpr size_t kPassManifestCacheCap = 8;
-  mutable std::vector<PassEntry> pass_cache_;
-  mutable uint64_t pass_cache_tick_ = 0;
+  mutable std::map<PassKey, std::vector<PassEntry>> pass_cache_;
+  mutable PrefillPassMemo pass_memo_;
 
   const PlanRequest& req_;
   const UnifiedPlan& decode_plan_;
@@ -995,16 +996,19 @@ void UnifiedPlan::update_pinned_reads(KeySet& pinned) const {
     if (pageable_host_read(walk_plan, size_t(o.id))) pinned.erase(object_key_of(o));
 }
 
+uint64_t weight_bytes_off_gpu(const UnifiedPlan& plan) {
+  uint64_t bytes = 0;
+  for (const ResourceObject& o : plan.manifest->objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
+      bytes += o.bytes;
+  }
+  return bytes;
+}
+
 bool holds_every_weight(const UnifiedPlan& plan) {
   if (!plan.ok) return false;
-  if (plan.manifest) {
-    for (const ResourceObject& o : plan.manifest->objects) {
-      if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
-      if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
-        return false;
-    }
-    return true;
-  }
+  if (plan.manifest) return weight_bytes_off_gpu(plan) == 0;
   return std::all_of(plan.layers.begin(), plan.layers.end(), [](const LayerResidency2D& l) {
     return l.dense_on_device && l.resident_experts >= l.total_experts;
   });
@@ -1045,8 +1049,21 @@ uint64_t RuntimeStateSnapshot::GraphRoom::lent(uint32_t round_graphs) const {
          ((round_graphs & FLYX_ROUND_GRAPHS_BATCH) ? 0 : left(batch, batch_taken));
 }
 
-bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
-  return asked || !decode_layout || holds_every_weight(*decode_layout);
+uint64_t bytes_off_gpu(const UnifiedPlan& plan) {
+  uint64_t bytes = 0;
+  for (const ResourceObject& o : plan.manifest->objects) {
+    const Keep keep = o.id >= 0 && size_t(o.id) < plan.walk_plan.keep.size() ? plan.walk_plan.keep[size_t(o.id)]
+                                                                             : Keep::streamed;
+    const bool off = o.kind == ObjectKind::kv_exact ? keep == Keep::streamed || keep == Keep::host_read
+                     : is_weight_kind(o.kind) && o.kind != ObjectKind::embed_weights ? keep != Keep::resident
+                                                                                     : false;
+    if (off) bytes += o.bytes;
+  }
+  return bytes;
+}
+
+bool holds_weights_and_kv(const UnifiedPlan& plan) {
+  return plan.ok && plan.manifest && !plan.kv_indexed && bytes_off_gpu(plan) == 0;
 }
 
 UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanRequest& req, int64_t post_ctx,
@@ -1889,10 +1906,23 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const uint64_t kv_vram_freed =
             cand.global_kv_bytes > cand.global_draft_bytes ? cand.global_kv_bytes - cand.global_draft_bytes : 0ull;
         // A drafter's draft steps a round runs on average: draft_steps in each round that drafts, draft_share of them.
-        // The head is read for the round's logits and again in each draft step.
         const double draft_reads =
             req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
-        const double spec_reads = 1.0 + draft_reads;
+        // The head's reads a round, in wholes of it: the round's logits, and what a drafter's picks through it read as
+        // the round's price reads them (the drafters' round step's use of it, each further draft step's
+        // draft_step_bytes).
+        const auto head_reads = [&](int id) {
+          const ResourceObject& o = m.objects[size_t(id)];
+          if (!req.work.speculation || o.bytes == 0) return 1.0;
+          double picked = 0.0;
+          for (const auto& st : m.steps) {
+            if (st.kind != interfaces::StepKind::drafter_round) continue;
+            for (const auto& u : st.uses)
+              if (u.object == id) picked += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+          }
+          picked += std::max(0.0, draft_reads - 1.0) * double(o.draft_step_bytes);
+          return 1.0 + picked / double(o.bytes);
+        };
         // A context part's reads a round: every round's, but a part whose context may wait for a round that drafts
         // where the backend keeps the taps: the rounds that draft, and the others' rows once in context_read_rows of
         // them (a plain round's one row, a lookup round's many).
@@ -1995,7 +2025,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) *
                 double(m.objects[size_t(id)].bytes) * dense_save_scale(id, mapped_read_save);
           for (int id : head_ids)
-            read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
+            read_bytes[size_t(id)] = head_reads(id) * head_read_scale * double(m.objects[size_t(id)].bytes);
           for (int id : drafter_ids) read_bytes[size_t(id)] = drafter_read_bytes(id);
           for (int id : embed_ids) read_bytes[size_t(id)] = double(embed_read_bytes(id));
           std::vector<uint8_t> host_pageable(N, 0);
@@ -2046,11 +2076,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double gain = double(v) * double(o.bytes) * per_byte_save * dense_save_scale(id, per_byte_save);
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
-          // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
+          // 2. Output head weights (read on target logits and by a drafter's picks through it: head_reads).
           for (int id : head_ids) {
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
-            const double gain = spec_reads * double(o.bytes) * head_per_byte_save;
+            const double gain = head_reads(id) * double(o.bytes) * head_per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 3. Drafter weights (P11: competes dynamically against experts & KV! Dense parts read whole; sparse lookup
@@ -3115,10 +3145,25 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         bool step_has_pageable_kv = false;
         double cpu_cold_share = 0.0;
         double total_moe_share = 0.0;
+        // A drafter that drafts a step at a time (an MTP) runs a step a draft: draft_steps in a round that drafts, in
+        // draft_share of the rounds, as the placement counts its reads.  The drafters' round step prices its first
+        // step beside the other drafters' passes; each further step reads its parts again, and the target's head where
+        // it picks its drafts through it (ResourceObject::draft_step_bytes), from where the layout keeps them.
+        const double further_steps =
+            m.steps[s].kind == interfaces::StepKind::drafter_round && req.work.speculation
+                ? std::max(0.0, req.work.draft_share * double(req.work.draft_steps) - 1.0)
+                : 0.0;
+        // ... and the K/V it attends over that the backend keeps in the sequence, from device memory
+        // (ResourceStep::draft_step_kv_bytes).
+        w.kv_read_bytes += further_steps * double(m.steps[s].draft_step_kv_bytes);
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           const ResourceObject& obj = m.objects[size_t(u.object)];
           const ObjectKind kind = obj.kind;
+          const uint64_t further = further_steps > 0.0 && obj.draft_step_bytes > 0
+                                       ? uint64_t(std::llround(further_steps * double(obj.draft_step_bytes)))
+                                       : 0;
+          w.weight_read_bytes += double(further);
           double obj_sh = 0.0;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer &&
               layer_total_experts[obj.owner.index] > 0) {
@@ -3134,7 +3179,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           // Native indexers already describe each plane's traffic for the whole decode bucket.
           // Pricing just the first position would undercharge host reads until the next solve.
-          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          uint64_t b = (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes) + further;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && any_heat_signal &&
               layer_total_experts[obj.owner.index] > 0) {
             const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) /
@@ -3860,6 +3905,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       return refused;
     }
     out.exec_ms = q.pass_ms;
+    out.pass_publish_granules = pass_publish_granules_of(q);
     out.move_in = q.move_in;
     out.move_in_ms = q.move_in.ms;
     out.move_to_decode_ms = q.home_ms();
@@ -4594,6 +4640,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       PrefillQuote q = pricer.quote(cand, sm_ptr, &smr, &cand.walk_result, &swopt);
       if (!q.feasible) return false;
       cand.exec_ms = q.pass_ms;
+      cand.pass_publish_granules = pass_publish_granules_of(q);
       cand.move_in = q.move_in;
       cand.move_in_ms = q.move_in.ms;
       cand.move_to_decode_ms = q.home_ms();
@@ -4826,6 +4873,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pinned_fixed = 0, g_w_pair_max = 0, g_kv_step_max = 0;
   uint64_t g_max_layer_pg = 0, g_kv_non_res_bytes = 0, g_kv_all_bytes = 0;
   double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
+  double g_kv_row_bytes = 0.0;  // the K/V the decode layout keeps resident, a prompt row's (the passes' publishes)
   double g_hbm_fixed_weight_bytes = 0.0, g_hbm_kv_bytes = 0.0, g_hbm_act_per_row = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
   if (automatic && rows > 1 && req.speeds && req.speeds->valid()) {
@@ -4864,6 +4912,19 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
       const uint64_t rank_gran = held_granule_of(req.state);
       const WalkIndex index_hi(m_hi);
+      {
+        const WalkIndex index_lo(m_lo);
+        const auto resident_kv = [&](const ResourceManifest& m, const WalkIndex& index) {
+          double bytes = 0.0;
+          for (const auto& o : m.objects) {
+            if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) &&
+                decode_plan.resident_keys.count(object_key_of(o)) != 0)
+              bytes += double(index.committed_bytes(size_t(o.id), HardwareSpeeds::publish_granule_bytes));
+          }
+          return bytes;
+        };
+        g_kv_row_bytes = std::max(0.0, (resident_kv(m_hi, index_hi) - resident_kv(m_lo, index_lo)) / dr);
+      }
       for (const auto& o : m_hi.objects) {
         const uint64_t k = object_key_of(o);
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
@@ -4982,8 +5043,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + carried + workspace + row_result + KV).
       const double ws_need = g_ws_base + g_ws_slope * double(w_kern);
       const double act_need = g_act_base + g_act_slope * double(pass_r);
-      const double v_low = double(sb.carried_prefill_bytes) + double(g_w_pair_max) + ws_need + act_need +
-                           double(std::max(g_kv_step_max, g_kv_all_bytes - g_kv_non_res_bytes));
+      const double kv_low = double(std::max(g_kv_step_max, g_kv_all_bytes - g_kv_non_res_bytes));
+      const double v_low = double(sb.carried_prefill_bytes) + double(g_w_pair_max) + ws_need + act_need + kv_low;
       const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget);
 
       // Fixed tiers: staged weights need pinned scratch. Single-copy residents release backing.
@@ -5029,7 +5090,15 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
       const double w_stream_pg_pass = w_pg_shape * g_visit_mult;
       const double t_io = prefill::transfer_ms(w_stream_pass, h2d_rate, w_stream_pg_pass, stage_rate);
-      double t_exec = 0.0;
+      // Each pass's publish (prefill_pricing.h): every pass maps the K/V granules its rows add (so every width pays for
+      // each granule once), and a pass after the first pays the fixed part too unless it shares its prompt's bind: one
+      // of the shape's width after another, from the third on (the second binds the shared manifest itself), where
+      // every K/V and state object stays on the device and the decode layout, the prompt's K/V in it, keeps its place
+      // beside the pass's working set (sizes alone, as the bind decides).
+      const bool shares = g_kv_non_res_bytes == 0 &&
+                          (sb.device_bytes == 0 || double(decode_plan.held_peak_bytes) + v_low - kv_low <= v_budget);
+      const PassPublishPrice publish = req.speeds->pass_publish_price();
+      double t_exec = 0.0, t_publish = 0.0;
       const double ctx_eff_hi = double(std::max<int64_t>(req.work.pos_begin, 0)) + 0.5 * double(g_r_hi);
       for (int p = 0; p < n_passes; ++p) {
         const int pr = std::min(pass_r, rows - p * pass_r);
@@ -5044,7 +5113,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                                                    g_attn_flops_per_row * pr, attn_rate,
                                                    pass_hbm_bytes, hbm_rate, g_base_launch_ms * pc);
         t_exec += prefill::execution_ms(compute, t_io, f_str);
+        const double granules = std::ceil(g_kv_row_bytes * double(pr) / double(HardwareSpeeds::publish_granule_bytes));
+        t_publish += publish.ms(uint64_t(granules), p == 0 || (shares && pr == pass_r && p > 1));
       }
+      t_exec += t_publish;
 
       // One move-in and one return. Under the shared pre-mapped phase pool (pack_resident_weights_in_pool), pool
       // granules stay mapped across phase=0 <-> phase=1, so VMM touches only net pool growth back to decode.
@@ -5617,6 +5689,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // from the bound layout and the return home once each.  walk_plan and walk_result above stay the solve's own.
   const PrefillQuote& win_q = *solved.prefill_quote;
   out.exec_ms = win_q.pass_ms;
+  out.pass_publish_granules = pass_publish_granules_of(win_q);
   out.move_to_decode_ms = win_q.home_ms();
   out.move_in = win_q.move_in;
   out.move_in_ms = out.move_in.ms;

@@ -204,6 +204,7 @@ class KvCache {
 
   // Exact non-overlapping physical slot spans touched by `step` ([read_lo, pos_end) read, [pos_begin, pos_end) written),
   // honoring sink, ring_pad, and KvRef::slot_of wrapping without double-counting when the step spans >= ring period.
+  // A request whose prompt's passes share its bind (ManifestRequest::prompt_begin) reads from its prompt's first row.
   std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step) const {
     const int64_t slots = total_slots(req);
     if (slots <= 0 || step.pos_end <= 0) return {};
@@ -238,7 +239,8 @@ class KvCache {
 
     const uint64_t rb = row_bytes(req);
     if (rb == 0) return {};
-    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, pos_begin - window + 1) : 0;
+    const int64_t first_read = req.prompt_begin >= 0 ? std::min(pos_begin, req.prompt_begin) : pos_begin;
+    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, first_read - window + 1) : 0;
 
     if (!is_ring(req)) {
       const int64_t seen = std::min<int64_t>(pos_end, slots);
@@ -446,6 +448,14 @@ class WeightBlock {
   // > 0 on sparse-lookup drafter_weights (e.g., DFlash2 selector codebooks): bytes read in place per draft step
   // (0: whole object read in place).
   uint64_t sparse_read_bytes_per_step = 0;
+  // drafter_weights only: > 0 on a part of a drafter that drafts a step at a time (an MTP's), what one draft step reads
+  // of it (ResourceObject::draft_step_bytes); 0: a block drafter's part, which its one pass a round reads.
+  uint64_t draft_step_bytes = 0;
+  // drafter_weights only: of draft_step_bytes, a head of the drafter's own that each step picks its draft through
+  // whole, and its rows: the generator prices the step's pick as the backend binds it (ManifestGenOptions::
+  // draft_pick_rows).
+  uint64_t draft_head_bytes = 0;
+  int draft_head_rows = 0;
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
@@ -455,6 +465,10 @@ class WeightBlock {
   // drafter_weights only: the drafter's prefill context step reads the target's head_weights object (head.norm in
   // plain non-HC MTP context and kv-shared MTP context), so StepKind::drafter_context adds a read of head_weights.
   bool context_reads_target_head = false;
+  // drafter_weights only: the drafter picks its drafts through the target's head_weights object, so
+  // StepKind::drafter_round reads what a pick reads of it (ManifestGenOptions::draft_pick_rows), once a draft step
+  // where this part has draft_step_bytes.
+  bool draft_reads_target_head = false;
   // The embedding table this block's steps read as well (EmbedRead), never a copy: the generator names the embed
   // object in that step, once a step, with no bytes of its own.  head_weights: the head step (a tied head);
   // drafter_weights: the draft round (embed_read) and, for a part read_by_context, the prefill context step
@@ -544,6 +558,10 @@ struct ModuleNode {
   std::vector<WeightBlock> weights;
   // Per-visit persistent states owned by this leaf (KV cache, ShortConv state).
   std::vector<PortDecl> states;
+  // drafter only: the K/V that each draft step of a drafter that drafts a step at a time attends over and that the
+  // backend keeps in the sequence beside every object of the manifest (an MTP layer's own attention): the drafters'
+  // round step reads it once a draft step (ResourceStep::draft_step_kv_bytes).
+  std::vector<KvCache> draft_step_kv;
   // Typed I/O ports declared on this module.
   std::vector<PortDecl> inputs;
   std::vector<PortDecl> outputs;
@@ -581,6 +599,10 @@ struct ManifestGenOptions {
   bool drafter_context_before_head = false;
   // Backend quantized a drafter's float weights to Q8_0 (e.g. draft_weights=q8), enabling Q8 GEMM scratch buffers.
   bool force_q8_workspace = false;
+  // What a drafter's pick through a head reads of it (flyx_backend_abilities::draft_pick_rows): > 0, the backend scans
+  // a 1-bit copy of the head that the drafter's parts' bound bytes hold and scores this many of its rows for each row
+  // drafted; 0, the whole head, once a pass.
+  int draft_pick_rows = 0;
   // The load's unbound target view. Emit the same shared weight objects as execution, one per expert,
   // plus layer visits. No session, steps, workspace, placement or assumed K/V home exists at this point.
   bool target_weights_only = false;

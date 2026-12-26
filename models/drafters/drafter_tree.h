@@ -60,6 +60,22 @@ struct DrafterWeightPart {
   // > 0 for sparse-lookup drafter parts (e.g. DFlash2 selector codebooks: 1 pred row + sel_topk succ rows per step):
   // bytes read in place per draft step (0: whole object read in place).
   uint64_t sparse_read_bytes_per_step = 0;
+  // > 0 on a part of a drafter that drafts a step at a time (MTP, KV-shared MTP, EAGLE-4): what one of its draft steps
+  // reads of the part, so a round of w drafts reads it w times.  The part whole, but the routed experts it holds by
+  // the share of them a row routes to, its own embedding table a row, a head whose candidates it scores (a KV-shared
+  // MTP's clusters, EAGLE-4's) by their rows, and none of what only its context step reads (EAGLE-4's tap projection).
+  // 0: a block drafter's part, read once a round by its pass.
+  uint64_t draft_step_bytes = 0;
+  // Of draft_step_bytes, a head of the drafter's own whose every row a step reads to pick its draft (an MTP layer's, a
+  // KV-shared MTP's without clusters), and its rows: the manifest prices the pick as the backend binds it
+  // (ManifestGenOptions::draft_pick_rows).
+  uint64_t draft_head_bytes = 0;
+  int draft_head_rows = 0;
+  // The drafter picks its drafts through the target's own head, of which its draft round reads what a pick reads
+  // (ManifestGenOptions::draft_pick_rows): once a draft step where the part is read a step at a time
+  // (draft_step_bytes), else once.  False for a head of the drafter's own (its part's bytes) and for a tied target
+  // head, whose table the round reads as the embedding (draft_embed_read).
+  bool draft_reads_target_head = false;
 };
 
 // Why the MTP block `b` of `d` is malformed and cannot produce weight parts ("" for every valid MTP block, with or

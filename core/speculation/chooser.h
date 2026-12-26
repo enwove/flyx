@@ -11,30 +11,48 @@
 // must have been read when it is launched: while the text just written also
 // appears earlier, one round is in flight instead of two.  Only where a lookup
 // round pays (lookup_pays): what the width it would launch (lookup_pick) is
-// expected to give a millisecond (lookup_rate: each draft accepted with the
-// chance lookup rounds have shown, at the width's measured cost) against what
-// the round the controller would launch in its place is expected to give (the
-// drafter's or plain decoding's tokens at its cost).
+// expected to give a millisecond (lookup_rate: at the width's measured cost)
+// against what the round the controller would launch in its place is expected
+// to give (the drafter's or plain decoding's tokens at its cost).
+// A lookup draft is accepted where the copy it continues goes on.  Two things
+// say how likely that is (kept()): the copy's length at the draft (LookupDrafter::
+// copied() at the proposal, one more for each draft before it: a copy that has
+// gone on longer is likelier to go on), and what the reply's drafts at that
+// length have shown, from how often copies have broken off at any length
+// (the hazard) where they have shown little.  Most short matches in source code
+// are chance ones (Qwen4-35B-A3B writing C++ at a 256K-token context: proposals
+// that continued copies of 4 to 15 tokens kept about two drafts in three), so a
+// reply that writes new code takes lookup rounds only at long copies, while one
+// that copies its context, where few copies break off, takes them at once, also
+// where it goes back to its source after an edit.  Every round read teaches the
+// chances, a lookup round or not (the shadow): the proposal at the end of the
+// sequence a round started from, held against the tokens the round gave
+// (verification keeps the target's tokens whatever was drafted: they are what a
+// lookup round there would have been held to).  The hazard starts from the
+// engine's: a reply begins with what the last rounds read in any of the
+// engine's sessions showed (SharedTokens::lookup_seen: each round that put
+// lookup drafts to the test, a lookup round or a shadow, kept kLookDecay a
+// later one: the last ten or so), one that begins before any was read with
+// kLookPriorHazard.  Such a reply probes (one that opens by copying its context
+// shows it there, before its copy is long): until a draft of its own has been
+// put to the test, a proposal made with no round in flight is looked up
+// whatever its chances say, at lookup_pick's width where that pays and at the
+// widest narrow width where it does not; one made with a round in flight is
+// put to the test by that round's shadow instead, which ends the probe as a
+// lookup round would.
 // Where the drafter's rounds give more (Qwen4-35B-A3B's MTP on a 16 GB card,
 // its experts partly in host memory: a 16-row lookup round reads more cold
 // experts than an MTP round of 2 to 4 rows), the repeat neither waits for the
-// round ahead nor takes a lookup round.  The chance a draft is accepted is the
-// engine's (SharedTokens::lookup_seen: a reply starts from what the replies
-// before it showed, the first from one miss in 64 drafts), and each reply's
-// first lookup round is taken whatever it says (its probe: a reply that copies
-// its context brings lookup back).  A lookup round
-// that accepts fewer than kLookupWorth drafts cost more than the drafter's
-// round would have (a chance match): lookup then rests for kLookupRest tokens.
+// round ahead nor takes a lookup round.
 //
 // Among several sessions' rounds (the scheduler's: candidates(), commit()) the
 // same rule says whether a lookup round is due, and the scheduler places it,
-// rating it as that rule does (lookup_tokens: the engine's chance, a reply's
-// probe as a copy): it goes out only in the rows the other sessions' rounds
-// leave it (commit()'s `room`), and holding one round in flight makes every
-// session's next round wait for the host.  So the session keeps to its
-// drafter's rounds, two in flight, while no lookup round fits those rows, and a
-// lookup round that was due and was passed over rests lookup twice as long each
-// time in a row (a probe passed over is still the reply's to take).
+// rating it as that rule does (lookup_tokens): it goes out only in the rows the
+// other sessions' rounds leave it (commit()'s `room`), and holding one round in
+// flight makes every session's next round wait for the host.  So the session
+// keeps to its drafter's rounds, two in flight, while no lookup round fits those
+// rows, and a lookup round that was due and was passed over rests lookup twice
+// as long each time in a row.
 //
 // The generation loop launches what next() names and reports each result; it
 // holds no speculation policy of its own.
@@ -90,10 +108,10 @@ class RoundChooser {
   RoundChooser() = default;
   RoundChooser(const RoundChooser&) = delete;  // its controller prices rounds through priced_, a member
   RoundChooser& operator=(const RoundChooser&) = delete;
-  static constexpr int kLookupWorth = 4, kLookupRest = 32;
   // A lookup round passed over (commit() of another of the session's candidates) rests lookup kLookupRest tokens,
   // twice as long for each one passed over since the last lookup round taken or the reply's start, up to
   // kLookupRest << kPassedMost.
+  static constexpr int kLookupRest = 32;
   static constexpr int kPassedMost = 6;
   // commit()'s room of a round that goes out alone.
   static constexpr int kAnyRoom = FLYX_MAX_WIDE_ROWS;
@@ -201,11 +219,13 @@ class RoundChooser {
   void cut(size_t n) {
     lookup_.cut(n);
     spec_.clear_in_flight();
+    shadow_at_ = 0;
   }
   // The sequence is gone (after an error).
   void forget() {
     lookup_.reset();
     spec_.clear_in_flight();
+    shadow_at_ = 0;
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
@@ -262,7 +282,6 @@ class RoundChooser {
   const std::vector<double>* lookup_cost_ = nullptr;
   const RoundCostModel* lookup_costs_ = nullptr;
   bool lookup_on_ = false;       // this reply may use lookup rounds
-  bool probed_ = false;          // this reply has taken a lookup round (its probe)
   SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
   // The text just written appears earlier: the next round is to be a lookup
   // round.  Looked at again whenever nothing is in flight (where no round may
@@ -274,7 +293,7 @@ class RoundChooser {
   // Per drafter and position: the rounds committed in a row that put no draft of the drafter's to the test there
   // (plain decoding, a narrower round, another drafter's), up to kUnreadRounds.
   std::vector<std::array<int, FLYX_MAX_ROWS>> unread_;
-  size_t rests_until_ = 0;       // sequence length before which lookup proposes nothing
+  size_t rests_until_ = 0;       // sequence length before which no lookup round is taken
   // Wide lookup rounds (lookup widths past FLYX_MAX_ROWS - 1, as YASAKANI's wide copy passes): taken after
   // wide_need_ lookup rounds of FLYX_MAX_ROWS - 1 drafts in a row were accepted whole (full_runs_); every
   // kWideJudge wide rounds (or at one not accepted whole) their tokens a millisecond, by the rounds' measured costs,
@@ -284,27 +303,63 @@ class RoundChooser {
   bool wide_ok_ = false;         // this reply may take wide rounds (no penalty, relaxed acceptance or grammar)
   int full_runs_ = 0, wide_need_ = kWideNeed, wide_rounds_ = 0;
   double wide_tokens_ = 0, wide_ms_ = 0;
-  // Which width once widened: each lookup draft taken as accepted with one chance p (miss_ of the drafts the lookup
-  // rounds put to the test, look_, the last ten rounds or so), a round of w drafts gives 1 + p (1 - p^w) / (1 - p)
-  // tokens; the width that gives the most a millisecond (a copy that breaks every 30 tokens or so: 31, an unbroken
-  // one: 63).  Before any round: one miss in 64 drafts.
-  static constexpr double kLookDecay = 0.9, kLookPriorDrafts = 16, kLookPriorMisses = 0.25;
-  double look_ = kLookPriorDrafts, miss_ = kLookPriorMisses;
+  // The chance a lookup draft is missed, by the copy's length at it (copy_bucket: a copy of under 8, 16, 32 or 64
+  // tokens, or longer): in bucket b, missed_[b] of the tested_[b] drafts the reply put to the test there, from the
+  // hazard there counting as kLookPriorDrafts drafts.  The hazard (miss_ / look_) times kCopyHazard[b]: miss_ counts
+  // the drafts put to the test that were missed, look_ those put to the test, each weighed by its kCopyHazard (a
+  // draft at a long copy says less of how often copies break off than one at a short copy).  A reply starts them from
+  // the engine's (SharedTokens::lookup_seen, which every learn_lookup of the engine's sessions adds to: the last ten
+  // or so rounds that put drafts to the test) and adds its own; the engine's start from kLookPriorHazard counting as
+  // kLookPriorDrafts drafts at a short copy.  So a bucket the reply has put few drafts to the test in goes by how
+  // often copies have broken off at any length, and one it has put many to the test in by its own.  Each round's
+  // counts are kept kLookDecay a later round that tested drafts (the last ten or so).  The shape and the prior are
+  // what Qwen4-35B-A3B's 256K-token prompt of C++ showed written token by token (0.38, 0.25, 0.13, 0.06 and 0.02 to
+  // 0.07 of the drafts missed), the prior a little above it: before any of the engine's lookup drafts has been put to
+  // the test, drafts at copies of under 8, 16, 32 and 64 tokens and longer are kept with the chances 0.6, 0.75, 0.85,
+  // 0.93 and 0.95.  A round of w drafts at a copy of c tokens gives 1 plus, for each i <= w, the product of the
+  // chances at c to c + i - 1 (lookup_tokens); the width that gives the most a millisecond is launched (a copy that
+  // breaks every 30 tokens or so: 31, an unbroken one: 63).
+  static constexpr int kCopyBuckets = 5;
+  static constexpr double kCopyHazard[kCopyBuckets] = {1.0, 0.625, 0.375, 0.175, 0.125};
+  static constexpr double kLookPriorHazard = 0.4, kLookDecay = 0.9, kLookPriorDrafts = 16;
+  static size_t copy_bucket(int copied) {
+    return copied < 8 ? 0 : copied < 16 ? 1 : copied < 32 ? 2 : copied < 64 ? 3 : 4;
+  }
+  double look_ = kLookPriorDrafts, miss_ = kLookPriorDrafts * kLookPriorHazard;
+  std::array<double, kCopyBuckets> tested_{}, missed_{};
+  double kept(int copied) const;  // the chance a lookup draft at a copy of `copied` tokens is accepted
+  // A proposal made at a copy of `copied` tokens had its first `accepted` drafts accepted, then one missed where
+  // `missed` (the drafts past it not put to the test): the counts learn it, and the engine's hazard.
+  void learn_lookup(int copied, int accepted, bool missed);
+  // The proposal at the end of `tokens` (proposal_), the shadow until the tokens after it are read; returns the widest
+  // lookup width it fills (-1: none).
+  int propose(const std::vector<int32_t>& tokens);
+  int proposal_copied_ = 0;  // LookupDrafter::copied() of proposal_
+  int launched_copied_ = 0;  // of the lookup round in flight (one at most)
+  // The proposal where the last round was read (or the last candidates() ran with none in flight), held against the
+  // tokens written after it once a round gives them: what a lookup round there would have kept (result()).
+  std::vector<int32_t> shadow_;
+  size_t shadow_at_ = 0;  // the sequence's length it was made at (0: none)
+  int shadow_copied_ = 0;
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
-  // The tokens a lookup round of width k is expected to give, each draft accepted with the one chance lookup rounds
-  // have shown (look_, miss_); probe: with the chance before any lookup round (a reply's first is taken expecting a
-  // copy).  What lookup_rate divides by the cost, and what candidates() rates its lookup rounds by.
-  double lookup_tokens(size_t k, bool probe) const;
+  // The tokens a lookup round of width k of the current proposal is expected to give, each draft accepted with the
+  // chance at its copy's length (kept()); probe: as a copy that has gone on (LookupDrafter::kCopyMost).  What
+  // lookup_rate divides by the cost, and what candidates() rates its lookup rounds by.
+  double lookup_tokens(size_t k, bool probe = false) const;
   double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
-  // The lookup width to launch where the proposal fills widths up to max_lookup: the widest narrow one (at most
-  // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths), or a wide one expected to give more tokens a millisecond once
-  // wide rounds are ready (wide_ready).
+  // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
+  // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
+  // expected to give more once wide rounds are ready (wide_ready).
   int lookup_pick(int max_lookup) const;
   // Whether lookup width k is expected to give more tokens a millisecond at `context` than the round the controller
   // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
   bool lookup_pays(size_t k, int context) const;
-  bool lookup_due(size_t k, int context) const { return !probed_ || lookup_pays(k, context); }
+  // The lookup width to launch at `context` where the proposal fills widths up to max_lookup: lookup_pick's where it
+  // pays, else the widest narrow one where the reply's probe is due (*probe), else none (-1).
+  int lookup_due(int max_lookup, int context, bool* probe) const;
+  // The probe: the engine had put no lookup draft to the test when the reply began, nor has the reply since.
+  bool probe_due_ = false;
   // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many
   // drafts, all but one accepted): the next round of that drafter goes one width wider (a DFlash2 block of 8, its
   // trained chain 7, drafting 15: basalt's wide block after a window that kept most of a block).  Its drafts past the

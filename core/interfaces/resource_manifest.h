@@ -121,6 +121,13 @@ struct ResourceObject {
   // where the backend keeps a round's taps for it (flyx_backend_abilities::context_kept_rows), the rounds that draft
   // read them, and the rounds of no drafts once in so many of their rows (flyx_backend_abilities::context_read_rows).
   bool context_may_wait = false;
+  // > 0 on a part of a drafter that drafts a step at a time (an MTP's, EAGLE-4's), and on the target's head where such
+  // a drafter picks its drafts through it (WeightBlock::draft_reads_target_head): what each of a round's draft steps
+  // reads of it (WeightBlock::draft_step_bytes, a pick's head reads as the backend binds them), its first step priced
+  // in the drafter's round step beside every other part, each further one by these bytes (WorkBatch::draft_steps).
+  // Scaled with bytes where the backend binds the object at another size.  0: a block drafter's part, read by its one
+  // pass.
+  uint64_t draft_step_bytes = 0;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
@@ -190,6 +197,10 @@ struct ResourceStep {
   std::vector<StepUse> uses;
   // What lives through the whole layer step beside the ops (loop messages the attention writes and the MoE reads).
   uint64_t workspace_carry_bytes = 0;
+  // StepKind::drafter_round: what each draft step of a drafter that drafts a step at a time reads of the K/V it attends
+  // over that the backend keeps in the sequence (ModuleNode::draft_step_kv: an MTP layer's own, over the context), from
+  // device memory: the step's first draft step once, each further one by WorkBatch::draft_steps.
+  uint64_t draft_step_kv_bytes = 0;
   std::vector<WorkspaceOp> workspace_ops;  // run in turn: the workspace holds the largest
   uint64_t workspace_bytes() const {
     uint64_t most = 0;
@@ -421,6 +432,9 @@ struct ManifestRequest {
   int sub_rows = 0;         // layer-by-layer: rows of one sub-batch; 0: the pass's
   int64_t context = 0;      // KV positions the sessions holds at the end of the request (cap)
   int64_t pos_begin = 0;    // prefill: starting KV position for this pass (0 for fresh prompt; >0 for continuation chunks/turns)
+  // Prefill: where the prompt begins whose passes, up to this one, share its bind: the K/V spans also hold every
+  // position those passes read (a sliding window's earlier rows).  -1: this pass's own reads.
+  int64_t prompt_begin = -1;
   uint64_t session_id = 0;  // 0: primary/default session; >0: session id stamped onto ObjectScope::session objects
   int round_rows = 0;       // decode: rows of one round (width + 1)
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)

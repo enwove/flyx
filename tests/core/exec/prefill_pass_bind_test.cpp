@@ -2,9 +2,13 @@
 // UnifiedExecutionLoop::prepare_step with a prompt's pass list (WorkBatch::prefill_passes): the solve's real first pass
 // is bound, once, before any wider shape; the split is refused before anything binds; a later pass runs the same
 // split; seq_limits are read once, before the solve, and the solve and the bind share them; another publish makes the
-// schedule recompute the whole remaining prompt (pure CPU, mock backend, no CUDA).
+// schedule recompute the whole remaining prompt; a prompt whose K/V stays on the device binds the passes of its split's
+// width on the last of them, sharing a bind that holds what every one reads, unless that K/V does not fit beside the
+// pool a decode left; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare
+// (pure CPU, mock backend, no CUDA).
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -19,6 +23,7 @@
 #include "core/plan/prefill_passes.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "tests/common/abi_recorder.h"
 
 namespace {
 
@@ -42,9 +47,15 @@ void check_impl(bool ok, const char* expr, int line) {
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kExperts = 4;
+constexpr int64_t kWindow = 600;
 
-// One layer (dense + 4 experts), embed/head, one visit's K/V and the row results.
-ResourceManifest tiny_manifest(const ManifestRequest& req) {
+// What the layer's K/V use spans: the whole object; a global cache's (the positions written so far and its own rows);
+// or a sliding window's (kWindow positions before its first row on, or before its prompt's first in a bind the
+// prompt's passes share, as KvCache::valid_spans reads ManifestRequest::prompt_begin).
+enum class KvSpans { whole, global, window };
+
+// One layer (dense + 4 experts), embed/head, one visit's K/V (1 KiB a position) and the row results.
+ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = KvSpans::whole) {
   ResourceManifest m;
   m.visits = 1;
   const int rows = std::max(req.rows, 1);
@@ -91,8 +102,18 @@ ResourceManifest tiny_manifest(const ManifestRequest& req) {
     s.rows = rows;
     s.uses.push_back(StepUse{rws, 0, rb, Access::read_write, rb});
     s.uses.push_back(StepUse{dense, 0, 4 * kMiB, Access::read});
-    s.uses.push_back(StepUse{kv, 0, m.objects[size_t(kv)].bytes,
-                             req.pos_begin > 0 ? Access::read_write : Access::write, uint64_t(rows) * 1024ull});
+    if (kv_spans != KvSpans::whole) {
+      const int64_t first_read = req.prompt_begin >= 0 ? std::min(req.pos_begin, req.prompt_begin) : req.pos_begin;
+      const int64_t read_lo = kv_spans == KvSpans::window ? std::max<int64_t>(0, first_read - kWindow + 1) : 0;
+      StepUse u{kv, 0, uint64_t(req.pos_begin + rows - read_lo) * 1024ull, Access::read_write,
+                uint64_t(rows) * 1024ull};
+      u.offset = uint64_t(read_lo) * 1024ull;
+      u.write_offset = uint64_t(req.pos_begin) * 1024ull;
+      s.uses.push_back(u);
+    } else {
+      s.uses.push_back(StepUse{kv, 0, m.objects[size_t(kv)].bytes,
+                               req.pos_begin > 0 ? Access::read_write : Access::write, uint64_t(rows) * 1024ull});
+    }
     for (int e = 0; e < kExperts; ++e) s.uses.push_back(StepUse{exp[e], 0, 8 * kMiB, Access::read});
     m.steps.push_back(std::move(s));
   }
@@ -110,7 +131,7 @@ ResourceManifest tiny_manifest(const ManifestRequest& req) {
 
 class TinyModel final : public Model {
  public:
-  TinyModel() {
+  explicit TinyModel(KvSpans kv_spans = KvSpans::whole) : kv_spans_(kv_spans) {
     tree_.name = "tiny_moe";
     tree_.kind = ModuleKind::model;
     ModuleNode reg;
@@ -129,21 +150,33 @@ class TinyModel final : public Model {
   std::vector<flyx_node> prefill_program() const override { return {}; }
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
   const ModuleNode* model_tree() const override { return &tree_; }
-  ResourceManifest resource_manifest(const ManifestRequest& req) const override { return tiny_manifest(req); }
+  ResourceManifest resource_manifest(const ManifestRequest& req) const override {
+    return tiny_manifest(req, kv_spans_);
+  }
   GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {}) const override {
     GeneratedManifest gm;
-    gm.manifest = tiny_manifest(req);
+    gm.manifest = tiny_manifest(req, kv_spans_);
     return gm;
   }
 
  private:
+  KvSpans kv_spans_ = KvSpans::whole;
   flyx_model_desc desc_{};
   ModuleNode tree_;
+};
+
+// A range of the K/V object's bytes.
+struct KvRange {
+  uint64_t begin = UINT64_MAX;
+  uint64_t end = 0;
+  bool holds(const KvRange& r) const { return begin <= r.begin && r.end <= end; }
 };
 
 struct MockBackend {
   int calls = 0;
   std::vector<uint32_t> phases;
+  std::vector<KvRange> prefill_kv;  // each prefill publish: the K/V it holds on the device
+  std::vector<std::string> prefill_plans;  // each prefill publish: its plan (abi_recorder's pass_plan) and budget
 };
 
 int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
@@ -152,6 +185,19 @@ int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
   mock->phases.push_back(plan ? 0u : 99u);
+  KvRange kv;
+  for (uint32_t i = 0; plan && i < plan->n_resident_spans; ++i) {
+    const flyx_res_piece& sp = plan->resident_spans[i];
+    for (uint32_t o = 0; o < plan->n_objects; ++o) {
+      if (plan->objects[o].id == sp.object && plan->objects[o].kind == FLYX_RES_OBJ_KV_EXACT) {
+        kv.begin = std::min(kv.begin, sp.offset);
+        kv.end = std::max(kv.end, sp.offset + sp.bytes);
+      }
+    }
+  }
+  mock->prefill_kv.push_back(kv);
+  mock->prefill_plans.push_back(flyx::test::abi_detail::pass_plan(plan) + " budget=" +
+                                 std::to_string(plan ? plan->device_budget_bytes : 0));
   return 0;
 }
 int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
@@ -178,6 +224,7 @@ HardwareSpeeds test_speeds() {
 }
 
 struct Fixture {
+  explicit Fixture(KvSpans kv_spans = KvSpans::whole) : model(kv_spans) { init(); }
   TinyModel model;
   HardwareSpeeds speeds = test_speeds();
   UnifiedPlanner planner;
@@ -189,7 +236,7 @@ struct Fixture {
   UnifiedExecutionLoop loop;
   static constexpr int64_t kCtx = 16384;
 
-  Fixture() {
+  void init() {
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
     api.struct_size = sizeof(flyx_backend_api);
     api.reserve_resources = mock_reserve;
@@ -269,9 +316,22 @@ void test_narrow_first_pass_binds_once() {
   CHECK(sched.next(&p) && p.pos == 100);
   const auto* storage = prep.plan.walk_plan.keep.data();
   const auto calls = f.mock.calls;
-  CHECK(!f.loop.prepare_prefill_pass(f.prompt(101, 101 + p.rows), prep.plan, p).ok);
+  // A pass outside the split it is bound on is refused before anything binds.
+  PrefillPassInputs short_in = in;
+  short_in.end = p.end() - 1;
+  PrefillPassInputs late_in = in;
+  late_in.begin = p.pos + 1;
+  late_in.cut_count = 0;
+  PrefillPassSplit short_prompt;
+  PrefillPassSplit late_prompt;
+  std::string err;
+  CHECK(PrefillPassSplit::make(short_in, prep.passes->planned(), {}, &short_prompt, &err) == PrefillSplitStatus::ok);
+  CHECK(PrefillPassSplit::make(late_in, prep.passes->planned(), {}, &late_prompt, &err) == PrefillSplitStatus::ok);
+  CHECK(!f.loop.prepare_prefill_pass(f.prompt(101, 101 + p.rows), prep.plan, p, *prep.passes).ok);
+  CHECK(!f.loop.prepare_prefill_pass(f.prompt(100, 100 + p.rows), prep.plan, p, short_prompt).ok);
+  CHECK(!f.loop.prepare_prefill_pass(f.prompt(100, 100 + p.rows), prep.plan, p, late_prompt).ok);
   CHECK(f.mock.calls == calls);
-  const auto second = f.loop.prepare_prefill_pass(f.prompt(100, 100 + p.rows), prep.plan, p);
+  const auto second = f.loop.prepare_prefill_pass(f.prompt(100, 100 + p.rows), prep.plan, p, *prep.passes);
   CHECK(second.ok && second.shape.rows == p.rows);
   CHECK(prep.plan.walk_plan.keep.data() == storage && prep.plan.shape.rows == 6000);
 
@@ -474,10 +534,236 @@ void test_epoch_recompute_from_position() {
   CHECK(end == 6000);
 }
 
+// The K/V a pass reads and writes: its window's positions (every one before it without a window) and its own rows.
+KvRange pass_reads(const PrefillPass& p, KvSpans kv) {
+  const int64_t lo = kv == KvSpans::window ? std::max<int64_t>(0, p.pos - kWindow + 1) : 0;
+  return KvRange{uint64_t(lo) * 1024ull, uint64_t(p.end()) * 1024ull};
+}
+
+// A prompt whose K/V stays on the device: its passes of the split's width share binds.  The first pass holds what every
+// pass of its width reads; every later pass of that width takes the fast path, but for the second where the first was
+// bound under the plan's own shape (its own key); the last, narrower pass binds its own manifest.  Every pass runs on a
+// bind holding what it reads.  Returns the passes bound after the first; -1 when the prompt did not split as the case
+// needs.
+int shared_binds(Fixture& f, KvSpans kv, int64_t n, const PrefillPassLimits& limits, bool narrowed_first) {
+  WorkBatch w = f.prompt(0, n);
+  PrefillPassInputs in;
+  in.begin = 0;
+  in.end = n;
+  in.base_chunk = 16;  // any planned pass is wider: max_rows decides
+  w.prefill_passes = in;
+  const PreparedStep prep = f.loop.prepare_step(w, [&] { return limits; });
+  if (!prep.ok) std::fprintf(stderr, "  prepare_step: %s\n", prep.error.c_str());
+  CHECK(prep.ok && prep.passes && f.mock.calls == 1);
+  if (!prep.ok || !prep.passes) return -1;
+  CHECK(prep.passes->first().narrowed == narrowed_first);
+  CHECK(prep.passes->passes() >= 4 && !prep.passes->first().last);
+  PrefillPassSchedule sched;
+  sched.begin(*prep.passes);
+  PrefillPass p;
+  int64_t width_end = 0;  // the end of the last pass of the first one's width
+  while (sched.next(&p))
+    if (p.rows == prep.passes->first().rows) width_end = p.end();
+  CHECK(width_end < n);  // the last pass is narrower
+  const KvRange shared{0, uint64_t(width_end) * 1024ull};
+  CHECK(f.mock.prefill_kv.back().holds(shared));  // what every pass of that width reads, from the first pass on
+
+  sched.begin(*prep.passes);
+  CHECK(sched.next(&p) && p.index == 0);
+  const uint64_t skips0 = f.alloc.fast_path_skips();
+  int bound = 0;
+  while (sched.next(&p)) {
+    const int calls = f.mock.calls;
+    const auto pass = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, *prep.passes);
+    CHECK(pass.ok);
+    CHECK(pass.shared_bind == !p.last);  // the passes of the width ride the shared bind, the narrower last its own
+    const KvRange reads = pass_reads(p, kv);
+    CHECK(f.mock.prefill_kv.back().holds(reads));
+    if (f.mock.calls == calls) {
+      CHECK(pass.already_active);
+      continue;
+    }
+    ++bound;
+    CHECK((p.index == 1 && !narrowed_first && f.mock.prefill_kv.back().holds(shared)) || p.last);
+    if (p.last) CHECK(f.mock.prefill_kv.back().begin == reads.begin && f.mock.prefill_kv.back().end == reads.end);
+  }
+  CHECK(f.alloc.fast_path_skips() == skips0 + uint64_t(prep.passes->passes() - 1 - bound));
+
+  // A pass that is a prompt of its own binds its own manifest: the K/V it reads, no more.
+  sched.begin(*prep.passes);
+  CHECK(sched.next(&p) && sched.next(&p));
+  PrefillPassInputs alone_in = in;
+  alone_in.begin = p.pos;
+  alone_in.end = p.end();
+  alone_in.limits = limits;
+  PrefillPassSplit alone;
+  std::string err;
+  CHECK(PrefillPassSplit::make(alone_in, prep.passes->planned(), {}, &alone, &err) == PrefillSplitStatus::ok);
+  CHECK(alone.passes() == 1 && alone.width() == p.rows);
+  const auto own = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, alone);
+  CHECK(own.ok && !own.already_active && !own.shared_bind);
+  const KvRange reads = pass_reads(p, kv);
+  CHECK(f.mock.prefill_kv.back().begin == reads.begin && f.mock.prefill_kv.back().end == reads.end);
+  return bound;
+}
+
+void test_prompt_passes_share_binds() {
+  {
+    // The planner's own passes (pass-major, at most 1024 rows): the first binds the plan's shape, the second its own.
+    Fixture f(KvSpans::global);
+    LoopContext ctx = f.loop.context();
+    ctx.snapshot_state = [base = ctx.snapshot_state](const WorkBatch& w) {
+      RuntimeStateSnapshot st = base(w);
+      st.max_prefill_rows = 1024;
+      st.allow_layer_by_layer = false;
+      return st;
+    };
+    f.loop.bind(ctx, f.loop.bound_model().session);
+    CHECK(shared_binds(f, KvSpans::global, 5600, PrefillPassLimits{INT32_MAX, INT32_MAX},
+                           /*narrowed_first=*/false) == 2);
+  }
+  {
+    // The backend's max_rows narrows every pass: the first binds its own shape, which the later passes share.
+    Fixture f(KvSpans::global);
+    CHECK(shared_binds(f, KvSpans::global, 5600, PrefillPassLimits{1000, INT32_MAX}, /*narrowed_first=*/true) == 1);
+  }
+  {
+    // A sliding window: the shared bind holds the window before the prompt's first row on, which the prompt's last
+    // pass alone does not read.
+    Fixture f(KvSpans::window);
+    CHECK(shared_binds(f, KvSpans::window, 5600, PrefillPassLimits{1000, INT32_MAX}, /*narrowed_first=*/true) == 1);
+  }
+}
+
+// What a prompt's passes bind on a card of `device_mib`, after a decode round where `decode_first`: the passes, those
+// bound after the first, the K/V the first holds, and whether every pass bound held exactly the K/V it reads (its own
+// manifest).
+struct BindsAfterDecode {
+  int passes = 0;
+  int bound = 0;
+  KvRange first;
+  int64_t width_end = 0;  // the end of the last pass of the split's width
+  bool own_manifests = true;
+  std::vector<std::string> plans;  // every prefill publish's plan and budget
+  uint64_t compiles = 0;        // the allocator's compile cache misses
+  uint64_t ahead_hits = 0;
+};
+
+// How each pass after the first is prepared: alone, or compiled ahead while the pass before it would run, under the
+// budgets its prepare sees or (other_budget) under a device budget a MiB larger.
+enum class Ahead { none, same_budget, other_budget };
+
+BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true, Ahead ahead = Ahead::none) {
+  Fixture f(KvSpans::global);
+  LoopContext ctx = f.loop.context();
+  ctx.snapshot_state = [base = ctx.snapshot_state, device_mib](const WorkBatch& w) {
+    RuntimeStateSnapshot st = base(w);
+    st.budgets.device_bytes = device_mib * kMiB;
+    return st;
+  };
+  auto compiling_ahead = std::make_shared<bool>(false);
+  ctx.budget_for_shape = [device_mib, compiling_ahead,
+                          ahead](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+    PrefillBudgets b;
+    b.device_bytes = (device_mib + (*compiling_ahead && ahead == Ahead::other_budget ? 1 : 0)) * kMiB;
+    b.pinned_bytes = 4096 * kMiB;
+    b.ram_bytes = 8192 * kMiB;
+    return b;
+  };
+  f.loop.bind(ctx, f.loop.bound_model().session);
+  BindsAfterDecode out;
+  WorkBatch dec = f.prompt(64, 65);
+  dec.is_decode_round = true;
+  if (decode_first) {
+    const PreparedStep round = f.loop.prepare_step(dec);
+    CHECK(round.ok && f.mock.phases.back() == 1u);
+  }
+
+  const int64_t n = 5600;
+  WorkBatch w = f.prompt(0, n);
+  PrefillPassInputs in;
+  in.begin = 0;
+  in.end = n;
+  in.base_chunk = 16;
+  w.prefill_passes = in;
+  const PreparedStep prep = f.loop.prepare_step(w, [] { return PrefillPassLimits{1000, INT32_MAX}; });
+  if (!prep.ok) std::fprintf(stderr, "  prepare_step: %s\n", prep.error.c_str());
+  CHECK(prep.ok && prep.passes);
+  if (!prep.ok || !prep.passes) return out;
+  out.passes = prep.passes->passes();
+  out.first = f.mock.prefill_kv.back();
+  PrefillPassSchedule sched;
+  sched.begin(*prep.passes);
+  PrefillPass p;
+  CHECK(sched.next(&p));
+  out.own_manifests = out.first.begin == pass_reads(p, KvSpans::global).begin &&
+                      out.first.end == pass_reads(p, KvSpans::global).end;
+  for (PrefillPassSchedule all = sched; all.next(&p);)
+    if (p.rows == prep.passes->width()) out.width_end = p.end();
+  // As the generation does: the next pass's compile starts before this one runs and ends before the next prepare.
+  const auto compile_next = [&] {
+    PrefillPassSchedule peek = sched;
+    PrefillPass next;
+    if (ahead == Ahead::none || !peek.next(&next)) return;
+    *compiling_ahead = true;
+    f.loop.compile_prefill_pass_ahead(f.prompt(next.pos, next.end()), prep.plan, next, *prep.passes);
+    *compiling_ahead = false;
+    f.loop.join_ahead();
+  };
+  const uint64_t misses0 = f.alloc.compile_cache_misses();
+  compile_next();
+  while (sched.next(&p)) {
+    const int calls = f.mock.calls;
+    const auto pass = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, *prep.passes);
+    CHECK(pass.ok);
+    compile_next();
+    const KvRange reads = pass_reads(p, KvSpans::global);
+    CHECK(f.mock.prefill_kv.back().holds(reads));
+    if (f.mock.calls == calls) continue;
+    ++out.bound;
+    out.own_manifests = out.own_manifests && f.mock.prefill_kv.back().begin == reads.begin &&
+                        f.mock.prefill_kv.back().end == reads.end;
+  }
+  out.plans = f.mock.prefill_plans;
+  out.compiles = f.alloc.compile_cache_misses() - misses0;
+  out.ahead_hits = f.alloc.ahead_hits();
+  return out;
+}
+
+// After a decode on a tight card the prompt's K/V does not fit beside the pool the decode left: its passes take no
+// shared bind (no slot moves for one) and each binds its own manifest.  With no decode before it, or room beside the
+// pool, the first pass holds the K/V of every pass of the split's width; only the second (where the first was bound
+// under the plan's own shape) and the last, narrower, bind again.
+void test_shared_bind_fits_beside_pool() {
+  const BindsAfterDecode tight = binds_after_decode(40);
+  CHECK(tight.passes >= 4 && tight.own_manifests && tight.bound == tight.passes - 1);
+  for (const BindsAfterDecode& shared : {binds_after_decode(40, /*decode_first=*/false), binds_after_decode(64)}) {
+    CHECK(shared.passes >= 4 && !shared.own_manifests && shared.bound >= 1 && shared.bound <= 2);
+    CHECK(shared.first.begin == 0 && shared.first.end == uint64_t(shared.width_end) * 1024ull);
+  }
+}
+
+// A pass compiled ahead binds exactly what its prepare compiles alone: every publish the same plan, the same compiles.
+// Each compile is taken from the one made ahead where the budgets it was made under are the prepare's, and none where
+// they are not (a device budget a MiB larger).
+void test_compile_ahead_binds_the_same() {
+  for (const uint64_t device_mib : {40ull, 64ull}) {
+    const BindsAfterDecode alone = binds_after_decode(device_mib);
+    const BindsAfterDecode ahead = binds_after_decode(device_mib, true, Ahead::same_budget);
+    const BindsAfterDecode other = binds_after_decode(device_mib, true, Ahead::other_budget);
+    CHECK(alone.bound >= 1 && alone.compiles >= uint64_t(alone.bound) && alone.ahead_hits == 0);
+    for (const BindsAfterDecode* run : {&ahead, &other}) {
+      CHECK(run->plans == alone.plans && run->bound == alone.bound && run->compiles == alone.compiles);
+      CHECK(run->own_manifests == alone.own_manifests);
+    }
+    CHECK(ahead.ahead_hits == ahead.compiles && other.ahead_hits == 0);
+  }
+}
+
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 149u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 151u);
   CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 
@@ -505,6 +791,9 @@ int main() {
   test_refused_before_bind_and_lazy_limits();
   test_limits_frozen_before_solve();
   test_epoch_recompute_from_position();
+  test_prompt_passes_share_binds();
+  test_shared_bind_fits_beside_pool();
+  test_compile_ahead_binds_the_same();
   test_optional_prefetch_inputs();
   std::printf("prefill_pass_bind_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;

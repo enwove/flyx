@@ -1001,6 +1001,7 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.context_beside ? "context_beside=1" : "context_beside=0";
        }},
       kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
+      kernel_flag_opt("flash_fp8", &KernelOptions::flash_fp8),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
@@ -1526,6 +1527,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         resolved.draft_weights = interfaces::DraftWeightsMode::kExact;
       else
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
+      resolved.kernels.flash_fp8 = opts->prompt_attention == FLYX_PROMPT_ATTENTION_E4M3;  // flash_fp8= wins
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     const std::string_view options = opts && opts->options ? opts->options : "";
@@ -1647,6 +1649,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     const int dev_cc = prop.major * 10 + prop.minor;
     const int code_cc = compiled_arch();
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
+    // FP8 tensor cores summing in binary16 (prompt attention, flash_fp8): sm_89 and later.
+    resolved.kernels.flash_fp8 = resolved.kernels.flash_fp8 && dev_cc >= 89 && code_cc >= 89;
     // The GPU's own table, else its architecture's, unless the options name one or none.
     if (!resolve_tuning(&resolved, &err)) return fail(err);
     const int grid_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);

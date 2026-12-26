@@ -7,6 +7,8 @@
 //     bounded step, and no observation leaves [0.25x, 4x] of its anchor;
 //   * the rates the decode layout key reads live (host_read, cpu_cold) take a fit only at a version bump, and a drain
 //     with the bump held (steady decode) moves no version;
+//   * a later prompt pass's measured publish: beyond its granules, the running mean of the fixed part (the first
+//     replaces the prior), the cost a granule kept; a decode round or a pass without a publish moves nothing;
 //   * ExactStepWorkModel::decode_round_reads splits a round's bytes by placement and sums to the plain decode read.
 #include <array>
 #include <cmath>
@@ -276,6 +278,66 @@ void test_outliers_and_bounds() {
   check(bad.decode_regression.n_eff() == 0.0, "a negative, NaN or zero-time round adds nothing");
 }
 
+// The cost a granule is the backend's measured VMM map and access of a granule, scaled to the publish's 2 MiB
+// granule; a model that is not valid keeps the prior; a measured publish's fixed part is what it took beyond them.
+void test_prefill_publish_granule_cost_from_vmm() {
+  HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+  const double prior = sp.prefill_publish_ms_per_granule;
+  sp.seed_publish_granule_cost(VmmCostModel{});
+  check(sp.prefill_publish_ms_per_granule == prior, "no measured VMM costs: the prior a granule");
+  VmmCostModel v;
+  v.granule_bytes = 4ull << 20;  // a backend granule of twice the publish's
+  v.map_ms_per_granule = 0.02;
+  v.unmap_ms_per_granule = 0.01;
+  v.access_ms_per_granule = 0.18;
+  sp.seed_publish_granule_cost(v);
+  check(near(sp.prefill_publish_ms_per_granule, 0.1, 1e-12), "map and access a granule, scaled to 2 MiB");
+  check(near(sp.pass_publish_price().ms(10, true), 1.0, 1e-12), "a shared bind's pass pays its granules at that cost");
+  ExecutionMetrics pass;
+  pass.rows = 16384;
+  pass.publish_ms = 30.0;
+  pass.publish_granules = 80;
+  sp.ingest(pass);
+  check(near(sp.prefill_publish_ms, 30.0 - 0.1 * 80.0, 1e-12), "the fixed part is the publish beyond those granules");
+}
+
+// A later prompt pass's publish: beyond its granules (at the prior a granule), the first one measured replaces the
+// fixed part's prior and those after it average in; a pass without one and a decode round move nothing.
+void test_prefill_publish_running_mean() {
+  HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+  const double prior = sp.prefill_publish_ms, per_granule = sp.prefill_publish_ms_per_granule;
+  ExecutionMetrics shared;
+  shared.rows = 16384;
+  check(!sp.ingest(shared) && sp.prefill_publish_ms == prior && sp.prefill_publish_samples == 0,
+        "a pass that published nothing moves nothing");
+  ExecutionMetrics round = decode_round(1.0 * kGb, 0.0, 0.0, round_ms(1.0 * kGb, 0.0, 0.0));
+  round.publish_ms = 50.0;
+  sp.ingest(round);
+  check(sp.prefill_publish_ms == prior && sp.prefill_publish_samples == 0, "a decode round's publish is not a pass's");
+
+  ExecutionMetrics pass;
+  pass.rows = 16384;
+  pass.publish_ms = 30.0;
+  pass.publish_granules = 80;
+  const uint64_t revision = sp.price_revision;
+  check(sp.ingest(pass) && sp.price_revision == revision + 1, "a measured publish revises the prices");
+  const double first = 30.0 - per_granule * 80.0;
+  check(sp.prefill_publish_ms == first && sp.prefill_publish_samples == 1, "the first replaces the prior");
+  check(sp.prefill_publish_ms_per_granule == per_granule, "the cost a granule stays the prior");
+  pass.publish_ms = 20.0;
+  pass.publish_granules = 0;
+  sp.ingest(pass);
+  check(near(sp.prefill_publish_ms, (first + 20.0) / 2.0, 1e-12) && sp.prefill_publish_samples == 2,
+        "the next averages in");
+  pass.publish_ms = 1.0;
+  pass.publish_granules = 160;
+  sp.ingest(pass);
+  check(near(sp.prefill_publish_ms, (first + 20.0) / 3.0, 1e-12), "a publish under its granules' part counts as 0");
+  check(sp.pass_publish_price().ms(10, true) == per_granule * 10.0 &&
+            sp.pass_publish_price().ms(10, false) == sp.prefill_publish_ms + per_granule * 10.0,
+        "a shared bind pays its granules, its own the fixed part too");
+}
+
 // One attention + MoE layer (8 experts of 8 MiB, top-2, K/V 1 KiB a token) and a 2 MiB head.
 std::shared_ptr<ExactStepWorkModel> reads_model(std::vector<flyx_tensor_view>* tensors,
                                                 std::vector<flyx_weight>* weights) {
@@ -397,6 +459,8 @@ int main() {
   test_regression_converges_on_many_regimes();
   test_unidentified_rates_stay_anchored();
   test_outliers_and_bounds();
+  test_prefill_publish_granule_cost_from_vmm();
+  test_prefill_publish_running_mean();
   test_decode_round_reads_by_placement();
   return flyx::test::finish("online_calibration_test");
 }

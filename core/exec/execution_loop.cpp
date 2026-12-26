@@ -8,26 +8,47 @@
 #include <utility>
 
 #include "core/os/os.h"
+#include "core/resources/core_ledger.h"
 
 namespace flyx::exec {
 namespace {
 
-// Every manifest a step builds is the bound session's: a request that carries no K/V geometry is built on the
-// session's (the very pointer the binding holds, never a default or the static sizing in its place); one that carries
-// its own keeps it.  Only a build copies the request: a steady round builds nothing.
-plan::BuildManifestForRequestFn manifest_builder(const LoopContext& ctx,
-                                                 std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
-  return [fn = ctx.build_manifest, model = ctx.model, geometry = std::move(geometry)](
-             const interfaces::ManifestRequest& mr) {
-    auto build = [&](const interfaces::ManifestRequest& r) {
-      if (fn) return fn(r);
-      return model ? model->resource_manifest(r) : interfaces::ResourceManifest{};
-    };
+// `build` on the bound session's K/V geometry: a request that carries none is built on the session's (the very pointer
+// the binding holds, never a default or the static sizing in its place); one that carries its own keeps it.  Only a
+// build copies the request: a steady round builds nothing.
+template <typename Build>
+auto on_session_geometry(Build build, std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
+  return [build = std::move(build), geometry = std::move(geometry)](const interfaces::ManifestRequest& mr) {
     if (!geometry || mr.kv_geometry) return build(mr);
     interfaces::ManifestRequest bound = mr;
     bound.kv_geometry = geometry;
     return build(bound);
   };
+}
+
+// Every manifest a step builds is the bound session's (on_session_geometry).
+plan::BuildManifestForRequestFn manifest_builder(const LoopContext& ctx,
+                                                 std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
+  return on_session_geometry(
+      [fn = ctx.build_manifest, model = ctx.model](const interfaces::ManifestRequest& r) {
+        if (fn) return fn(r);
+        return model ? model->resource_manifest(r) : interfaces::ResourceManifest{};
+      },
+      std::move(geometry));
+}
+
+// manifest_builder's manifests where they need no backend call (LoopContext::build_manifest_ahead); a context that
+// builds through the model alone builds them all so.
+std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> manifest_builder_ahead(
+    const LoopContext& ctx, std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
+  if (!ctx.build_manifest_ahead && (ctx.build_manifest || !ctx.model)) return {};
+  return on_session_geometry(
+      [fn = ctx.build_manifest_ahead, model = ctx.model](
+          const interfaces::ManifestRequest& r) -> std::optional<interfaces::ResourceManifest> {
+        if (fn) return fn(r);
+        return model->resource_manifest(r);
+      },
+      std::move(geometry));
 }
 
 // The work's position and flags; never the binding's K/V geometry, which only bind() (or the caller, through
@@ -67,6 +88,14 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   }
   if (plan && plan->phase == 1) areq.decode_budgets = state.decode_budgets;
   return areq;
+}
+
+// A pass of its split's width shares the bind of its prompt's passes (PlanAllocator); a narrower one (ending at a cut,
+// or the prompt's last) binds its own manifest.
+void share_prompt_bind(const plan::PrefillPassSplit& split, int rows, AllocateRequest* req) {
+  if (rows != split.width()) return;
+  req->prompt_begin = split.inputs().begin;
+  req->prompt_end = split.inputs().end;
 }
 
 // Copy only the scalar fields read by UnifiedPlanner::active_decode() and PlanAllocator::try_active_decode(),
@@ -112,6 +141,9 @@ void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->budget_for_shape = ctx.budget_for_shape;
   req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
   req->model_name = ctx.model_name;
+  // A prompt's solve is on its way to the first token: its quotes compute their passes on as many threads as the CPU
+  // pools may keep busy now (the plan is the same for any count).
+  req->quote_threads = resources::CoreLedger::process().pools();
 }
 
 struct PrefillBudgetScopeGuard {
@@ -469,6 +501,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     preview->evaluated_shapes.clear();
     preq.evaluated_shapes = &preview->evaluated_shapes;
     preq.candidate_shapes = preview->candidates;
+    if (preview->quote_threads > 0) preq.quote_threads = preview->quote_threads;
     for (const auto& shape : preq.candidate_shapes) {
       if (!state.allow_layer_by_layer && shape.order == interfaces::ManifestOrder::layer_by_layer) {
         out.error = "backend does not support layer-by-layer prefill";
@@ -528,8 +561,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       out.error = err.empty() ? "prefill passes refused" : err;
       return out;
     }
-    const plan::PrefillPass first = split.first();
-    if (first.narrowed || first.order != out.plan.shape.order) {
+    if (!split.first_binds_planned_shape()) {
+      const plan::PrefillPass first = split.first();
       out.bound_shape = plan::prefill_pass_shape(first);
       preq.work.rows = first.rows;
       preq.work.prefill_passes.reset();
@@ -545,6 +578,10 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
   auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, preq.build_manifest);
   areq.pass_shape = out.bound_shape;
+  if (out.passes) {
+    share_prompt_bind(*out.passes, out.passes->first().rows, &areq);
+    ctx_.allocator->forget_refused_share(preq.work.session_id);
+  }
   const double t_alloc0 = os::now_ms();
   out.allocated = ctx_.allocator->prepare(areq);
   out.allocate_ms = std::max(0.0, os::now_ms() - t_alloc0);
@@ -613,9 +650,9 @@ void UnifiedExecutionLoop::reply_ended() {
 
 PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
                                                              const plan::UnifiedPlan& solved,
-                                                             const plan::PrefillPass& pass) {
-  if (!bound() || !solved.ok || solved.phase != 0 || work.is_decode_round || pass.rows != work.rows ||
-      pass.pos != work.pos_begin) {
+                                                             const plan::PrefillPass& pass,
+                                                             const plan::PrefillPassSplit& split) {
+  if (!pass_matches(work, solved, pass, split)) {
     PreparedExecution out;
     out.failure = PrepareFailure::rejected;
     out.error = "prefill pass does not match its bound work or plan";
@@ -623,13 +660,42 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   }
   sync_session(work, &bound_model_.session);
   steady_decode_.valid = false;
+  return ctx_.allocator->prepare(prefill_pass_request(work, solved, pass, split, bound_model_));
+}
+
+bool UnifiedExecutionLoop::pass_matches(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                        const plan::PrefillPass& pass, const plan::PrefillPassSplit& split) const {
+  return bound() && solved.ok && solved.phase == 0 && !work.is_decode_round && pass.rows == work.rows &&
+         pass.pos == work.pos_begin && split.inputs().begin <= pass.pos && pass.end() <= split.inputs().end;
+}
+
+void UnifiedExecutionLoop::compile_prefill_pass_ahead(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                                      const plan::PrefillPass& pass,
+                                                      const plan::PrefillPassSplit& split) {
+  if (!pass_matches(work, solved, pass, split)) return;
+  // The binding prepare_prefill_pass syncs to `work`, synced here on a copy: the pass now running keeps its own.
+  interfaces::BoundModelTree bound = bound_model_;
+  sync_session(work, &bound.session);
+  AllocateRequest req = prefill_pass_request(work, solved, pass, split, bound);
+  req.build_manifest_ahead = manifest_builder_ahead(ctx_, bound.session.kv_geometry);
+  ctx_.allocator->compile_ahead(req);
+}
+
+void UnifiedExecutionLoop::join_ahead() {
+  if (ctx_.allocator) ctx_.allocator->join_ahead();
+}
+
+AllocateRequest UnifiedExecutionLoop::prefill_pass_request(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                                           const plan::PrefillPass& pass,
+                                                           const plan::PrefillPassSplit& split,
+                                                           const interfaces::BoundModelTree& bound) const {
   // The allocator has its own live tier facts. Only the engine's masks and granule size enter a bind.
   plan::RuntimeStateSnapshot state;
   if (ctx_.snapshot_state) state = ctx_.snapshot_state(work);
-  auto req = allocate_request(ctx_, &bound_model_, &solved, work, state,
-                              manifest_builder(ctx_, bound_model_.session.kv_geometry));
+  auto req = allocate_request(ctx_, &bound, &solved, work, state, manifest_builder(ctx_, bound.session.kv_geometry));
   req.pass_shape = plan::prefill_pass_shape(pass);
-  return ctx_.allocator->prepare(req);
+  share_prompt_bind(split, pass.rows, &req);
+  return req;
 }
 
 void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedStep& step) {

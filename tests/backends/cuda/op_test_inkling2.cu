@@ -2111,6 +2111,114 @@ void test_inkling2_rel_attn() {
         cudaFree(d_fs);
         staged = opts(TL);
       }
+      // The far tiles in e4m3 over an FP8 cache (RelWindow::far_e4m3, sm_89 and later): each row's own far keys on
+      // FP8 tensor cores (k_rel_flash_prefill_far_fp8), the rest from the state it leaves.  Against the reference
+      // whose far keys take the query as the kernel rounds it (each row times 2^k, k = 3 - floor((e + 2) / 2) for
+      // |q|^2 in [2^e, 2^(e + 1)), to the nearest e4m3, and back): within 2^-4 of those keys' p |v| (P's rounding to
+      // e4m3) and the FP8 cache's tolerance; and a pass cut at a row off the groups of 16 rows gives the same bits.
+      // Over a binary16 cache the flag leaves the far kernel's bits.
+      int cc_major = 0, cc_minor = 0;
+      CK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0));
+      CK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0));
+      if (c.hd == 128 && c.nh == 3 * c.nkv && c.window == 0 && cc_major * 10 + cc_minor >= 89) {
+        const size_t state_n = size_t(c.rows) * c.nh * kFlashStateFloats(c.hd);
+        float* d_fs = dev<float>(state_n);
+        RelWindow lent;
+        lent.far_state = d_fs;
+        lent.far_e4m3 = true;
+        staged = opts(TL);
+        staged.attn_far_tiles = staged.flash_fp8 = true;
+        auto run = [&](int start, int count) {
+          rel_attention(d_qout + start * q_dim, d_rout + start * c.nh * c.d_rel, kv, d_rb, d_sink + start * c.nh,
+                        c.nh, d_gate + start * q_dim, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent, c.window,
+                        count, P, d_os + start * q_dim, q_dim, d_part, splits, Ls, start, lent);
+        };
+        CK(cudaMemset(d_fs, 0xFF, state_n * sizeof(float)));
+        run(0, c.rows);
+        const Vec whole = down(d_os, size_t(c.rows) * q_dim);
+        int far_rows = 0;
+        for (int r = 0; r < c.rows; ++r) far_rows += ((c.ctx + r - c.rel_extent + 1) & ~31) > 0;
+        if (!c.fp8 || far_rows == 0) {
+          expect_bits(std::string("rel_attn far tiles in e4m3 asked, ") + (c.fp8 ? "no far keys" : "binary16 cache") +
+                          " == generic " + c.name,
+                      whole, got_o);
+        } else {
+          const Vec qk = down(d_qout, size_t(c.rows) * q_dim);
+          Vec q8(qk.size());
+          for (size_t at = 0; at < qk.size(); at += c.hd) {
+            double n2 = 0;
+            for (int d = 0; d < c.hd; ++d) n2 += qk[at + d] * qk[at + d];
+            int ex = 0;
+            std::frexp(n2, &ex);  // |q|^2 in [2^(ex - 1), 2^ex)
+            const int k = 3 - int(std::floor((ex + 1) / 2.0));
+            for (int d = 0; d < c.hd; ++d)
+              q8[at + d] = std::ldexp(ops::e4m3_to_double(__nv_cvt_float_to_fp8(float(std::ldexp(qk[at + d], k)),
+                                                                                 __NV_SATFINITE, __NV_E4M3)),
+                                      -k);
+          }
+          Vec want8(size_t(c.rows) * q_dim), weighed(want8.size());
+          for (int r = 0; r < c.rows; ++r) {
+            const int far_keys = std::max(0, (c.ctx + r - c.rel_extent + 1) & ~31);
+            for (int hh = 0; hh < c.nh; ++hh) {
+              const size_t at = (size_t(r) * c.nh + hh) * c.hd;
+              ops::attend_rel(&q_att[at], &r_att[(size_t(r) * c.nh + hh) * c.d_rel], K_att.data(), V_att.data(),
+                              rel_bias.data(), sink[size_t(r) * c.nh + hh], c.ctx + r, c.window, c.nkv, c.hd,
+                              c.d_rel, c.rel_extent, hh / (c.nh / c.nkv), scale, &want8[at], &q8[at], far_keys,
+                              &weighed[at]);
+            }
+          }
+          for (size_t i = 0; i < want8.size(); ++i) {
+            const double gv = ops::sigmoid(gate[i]);
+            want8[i] *= gv, weighed[i] *= gv;
+          }
+          double most = 1e-30, worst = 0;
+          for (double w : want8) most = std::max(most, std::fabs(w));
+          for (size_t i = 0; i < want8.size(); ++i)
+            worst = std::max(worst, std::isfinite(whole[i])
+                                        ? std::fabs(whole[i] - want8[i]) / (weighed[i] / 16 + 3e-3 * most)
+                                        : INFINITY);
+          const bool ok = worst <= 1.0;
+          std::printf("  %-4s rel_attn far tiles on FP8 tensor cores (%s, %d rows with far keys): error / (P's half "
+                      "step + 3e-3) %.2f (limit 1)\n",
+                      ok ? "ok" : "FAIL", c.name, far_rows, worst);
+          g_fail += !ok;
+          constexpr int far_cut = FLYX_MAX_ROWS + 1;
+          if (c.rows >= 2 * far_cut) {
+            CK(cudaMemset(d_os, 0xFF, size_t(c.rows) * q_dim * sizeof(float)));
+            run(0, far_cut);
+            run(far_cut, c.rows - far_cut);
+            expect_bits(std::string("rel_attn far tiles on FP8 tensor cores, cut vs whole ") + c.name,
+                        down(d_os, whole.size()), whole);
+          }
+          // The pass's other kernels go on from each row's state as the per-head one does: the grouped kernel
+          // (attn_gqa_block, either width) and the full-tile one (attn_full_tiles, 4 or 8 warps), with and without the
+          // staged bias rows and prefetched key tiles, give `whole`'s bits, whole and cut off the groups of 16 rows.
+          struct Form {
+            const char* what;
+            int gqa_block;
+            bool full;
+          };
+          for (const Form f : {Form{"gqa_block", 1, false},
+                               Form{"gqa_block + rb_stage + kv_prefetch + full_tiles", 1, true},
+                               Form{"rb_stage + kv_prefetch + full_tiles", 0, true}}) {
+            staged.attn_gqa_block = f.gqa_block;
+            staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = f.full;
+            CK(cudaMemset(d_fs, 0xFF, state_n * sizeof(float)));
+            CK(cudaMemset(d_os, 0xFF, size_t(c.rows) * q_dim * sizeof(float)));
+            run(0, c.rows);
+            const std::string tag = std::string("rel_attn far tiles on FP8 tensor cores + ") + f.what;
+            expect_bits(tag + " == per-head " + c.name, down(d_os, whole.size()), whole);
+            if (c.rows >= 2 * far_cut) {
+              CK(cudaMemset(d_os, 0xFF, size_t(c.rows) * q_dim * sizeof(float)));
+              run(0, far_cut);
+              run(far_cut, c.rows - far_cut);
+              expect_bits(tag + ", cut vs whole " + c.name, down(d_os, whole.size()), whole);
+            }
+          }
+        }
+        cudaFree(d_fs);
+        staged = opts(TL);
+      }
       // the output projection's 8-bit rows from the flash kernel (option attn_out_q8 in the layer, FP8 caches):
       // blocks_stage's bits of the generic kernel's float32 rows (d_out), with no options and with every attention
       // option; binary16 caches refuse them (the layer does not ask)
