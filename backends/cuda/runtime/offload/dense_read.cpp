@@ -67,6 +67,9 @@ struct DeviceBuffer {
 
 struct EventGuard {
   cudaEvent_t ev = nullptr;
+  EventGuard() = default;
+  EventGuard(const EventGuard&) = delete;
+  EventGuard& operator=(const EventGuard&) = delete;
   ~EventGuard() {
     if (ev) cudaEventDestroy(ev);
   }
