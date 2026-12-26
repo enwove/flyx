@@ -214,12 +214,14 @@ HostTier ensure_backing_immediate_spill(PagedRuntime& rt, VmmStats* stats, int t
   return tier;
 }
 
-void enqueue_d2h_save(PagedRuntime& rt, int tid, size_t lo, size_t len, const uint8_t* dev_src, bool* any_async) {
+void enqueue_d2h_save(PagedRuntime& rt, int tid, size_t lo, size_t len, const uint8_t* dev_src, bool* any_async,
+                      bool* any_issued = nullptr) {
   const auto& drec = rt.objects().get(tid);
   (void)rt.lanes().d2h([&](cudaStream_t lane) {
     const auto copy = copy_d2h_host_aware(rt.transfer_engine(), drec.host_ptr() + lo, drec.host_tier, dev_src, len, lane);
     if (any_async && !copy.destination_ready) *any_async = true;
   });
+  if (any_issued) *any_issued = true;
   rt.objects().add_host_valid_range(tid, lo, len);
 }
 
@@ -496,7 +498,7 @@ struct PhaseSwitch::ReservePlan {
 };
 
 struct PhaseSwitch::SwapState {
-  SwapState(ReservePlan& rp_in, TransferEngine& lanes_in, uint8_t* base, size_t mapped) noexcept
+  SwapState(ReservePlan& rp_in, TransferEngine& lanes_in, uint8_t* base, size_t mapped)
       : rp(rp_in), lanes(lanes_in), arena_base(base), arena_mapped(mapped) {}
   ReservePlan& rp;
   TransferEngine& lanes;
@@ -547,8 +549,7 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
           rt.reclaim_emergency_pinned_memory(len + (size_t(128) << 20));
           return true;
         });
-        enqueue_d2h_save(rt, tid, lo, len, rec.device_ptr() + lo, nullptr);
-        any_saved = true;
+        enqueue_d2h_save(rt, tid, lo, len, rec.device_ptr() + lo, /*any_async=*/nullptr, /*any_issued=*/&any_saved);
       }
       if (any_saved) lanes.sync(FenceStream::kD2H);
     } catch (...) {
