@@ -1618,7 +1618,7 @@ struct flyx_seq {
   }
   bool failed_launch_due() const { return !failed_launch.empty() && read_no >= failed_launch_after; }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
-  flyx_bmodel* m;
+  flyx_bmodel* m = nullptr;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
   // window rings; pass_cap: the rows of a prefill pass of the model's shared buffers at most (a temporary plan's, a
   // prefill loan's, runs as one up to max_pass_rows).
