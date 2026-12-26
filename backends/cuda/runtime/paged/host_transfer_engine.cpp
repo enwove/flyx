@@ -2,13 +2,17 @@
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/own_pages.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
@@ -72,8 +76,72 @@ void HostTransferEngine::account_pinned(int64_t delta) noexcept {
 
 void HostTransferEngine::set_transient_pin_limit(size_t bytes) noexcept {
   transient_budget_.set_limit(bytes);
-  // Under a new limit, ask the driver again for the ring slots it refused before.
+  // Under a new limit, ask the driver again for the ring slots and the own pages it refused before.
   wc_alloc_refused_.store(false, std::memory_order_relaxed);
+  own_pages_refused_.store(false, std::memory_order_relaxed);
+}
+
+namespace {
+
+// A driver call's answer forced by a test: `error` for the next `left` calls.
+struct DriverFault {
+  std::atomic<int> error{0};
+  std::atomic<int> left{0};
+  void set(int e, int count) {
+    error.store(e, std::memory_order_relaxed);
+    left.store(count, std::memory_order_relaxed);
+  }
+  // The forced answer while calls of it are left, else success: the driver is asked.
+  cudaError_t take() {
+    int n = left.load(std::memory_order_relaxed);
+    while (n > 0 && !left.compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {
+    }
+    return n > 0 ? cudaError_t(error.load(std::memory_order_relaxed)) : cudaSuccess;
+  }
+};
+DriverFault g_alloc_fault;
+DriverFault g_register_fault;
+
+cudaError_t driver_alloc(uint8_t** ptr, size_t bytes, unsigned flags) {
+  const cudaError_t forced = g_alloc_fault.take();
+  return forced != cudaSuccess ? forced : cuda_alloc_pinned(ptr, bytes, flags);
+}
+
+}  // namespace
+
+void HostTransferEngine::pinned_alloc_fault_for_test(int error, int count) { g_alloc_fault.set(error, count); }
+void HostTransferEngine::host_register_fault_for_test(int error, int count) { g_register_fault.set(error, count); }
+
+size_t HostTransferEngine::own_pinned_buffers_for_test() {
+  std::lock_guard<std::mutex> lk(own_pinned_mu_);
+  return own_pinned_.size();
+}
+
+uint8_t* HostTransferEngine::register_own_pages(size_t bytes, cudaError_t* answer) {
+  // Whole pages: a range the driver locks is made of them.
+  const size_t page_bytes = vmm::round_up(bytes, size_t(4096));
+  for (int at = 0; at < kOwnPageAddresses; ++at) {
+    void* pages = own_pages(page_bytes);
+    if (!pages) {
+      *answer = cudaErrorMemoryAllocation;
+      return nullptr;
+    }
+    const cudaError_t forced = g_register_fault.take();
+    *answer = forced != cudaSuccess ? forced : cuda_register_host(pages, page_bytes, cudaHostRegisterDefault);
+    if (*answer == cudaSuccess) {
+      std::lock_guard<std::mutex> lk(own_pinned_mu_);
+      own_pinned_.push_back({static_cast<uint8_t*>(pages), page_bytes});
+      return static_cast<uint8_t*>(pages);
+    }
+    (void)cudaGetLastError();
+    if (!cuda_address_refused(*answer)) {
+      free_own_pages(pages, page_bytes);
+      return nullptr;
+    }
+    set_aside_own_pages(pages, page_bytes);  // the address refused: the next pages elsewhere
+  }
+  own_pages_refused_.store(true, std::memory_order_relaxed);
+  return nullptr;
 }
 
 uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, PinUse use, StagingFallback* why) {
@@ -83,24 +151,41 @@ uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, Pin
     if (why) *why = StagingFallback::pin_limit;
     return nullptr;
   }
+  // A planned buffer is a pass's staging ring, up to gigabytes: the page file grown for it first (commit_room.h),
+  // since an allocation the driver refuses while the file grows leaves its next ones refused as already mapped.
+  if (use == PinUse::planned && !ensure_commit_headroom(bytes)) {
+    staging_counter_.pin_alloc_failure();
+    throw OutOfHostMemory("HostTransferEngine: a prompt pass's staging ring (" + std::to_string(bytes) +
+                          " B of page-locked host memory) could not be committed (system commit limit reached)");
+  }
   uint8_t* ptr = nullptr;
   const unsigned int flags = write_combined ? wc_alloc_flags() : cudaHostAllocDefault;
-  cudaError_t err = cuda_alloc_pinned(&ptr, bytes, flags);
+  cudaError_t err = driver_alloc(&ptr, bytes, flags);
   if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
     (void)cudaGetLastError();
     ptr = nullptr;
-    err = cuda_alloc_pinned(&ptr, bytes, cudaHostAllocDefault);
+    err = driver_alloc(&ptr, bytes, cudaHostAllocDefault);
+  }
+  const cudaError_t alloc_err = err;
+  const bool own_pages_tried = cuda_address_refused(alloc_err) && !own_pages_refused_.load(std::memory_order_relaxed);
+  if (own_pages_tried) {
+    // The driver refused the address it picked, not the memory, and a retry meets the same answer (own_pages.h).
+    (void)cudaGetLastError();
+    ptr = register_own_pages(bytes, &err);
   }
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
     if (budgeted) transient_budget_.release(bytes);
+    if (err != cudaErrorMemoryAllocation && !cuda_address_refused(err)) CK(err);
     if (err == cudaErrorMemoryAllocation) staging_counter_.pin_alloc_failure();
-    // A planned buffer's caller has no fallback: it surfaces every error as before.
-    if (err == cudaErrorMemoryAllocation && use != PinUse::planned) {
+    if (use != PinUse::planned) {
       if (why) *why = StagingFallback::pin_alloc_failed;
       return nullptr;
     }
-    CK(err);
+    // Page-locked host memory refused: the host's refusal, not the device's.
+    throw OutOfHostMemory("HostTransferEngine: a prompt pass's staging ring (" + std::to_string(bytes) +
+                          " B of page-locked host memory) was refused: allocated, " + cuda_refusal(alloc_err) +
+                          (own_pages_tried ? "; registered, " + cuda_refusal(err) : std::string()));
   }
   account_pinned(int64_t(bytes));
   return ptr;
@@ -108,7 +193,21 @@ uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, Pin
 
 void HostTransferEngine::free_pinned(uint8_t* ptr, size_t bytes, PinUse use) noexcept {
   if (!ptr) return;
-  (void)cudaFreeHost(ptr);
+  size_t own_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lk(own_pinned_mu_);
+    const auto it = std::find_if(own_pinned_.begin(), own_pinned_.end(), [&](const auto& b) { return b.first == ptr; });
+    if (it != own_pinned_.end()) {
+      own_bytes = it->second;
+      own_pinned_.erase(it);
+    }
+  }
+  if (own_bytes > 0) {
+    (void)cudaHostUnregister(ptr);
+    free_own_pages(ptr, own_bytes);
+  } else {
+    (void)cudaFreeHost(ptr);
+  }
   if (bytes > 0) account_pinned(-int64_t(bytes));
   if (use != PinUse::planned) transient_budget_.release(bytes);
 }

@@ -481,21 +481,15 @@ void PhaseSwitch::reserve_and_evict() {
     const size_t eff_host_cap = host_pool_live_cap();
 
     // Cut 3b/3c: async reverse-layer eviction for clobbered single-copy pool weights on enter_prefill.
-    // Core's clobbers[] gives each clobbered decode weight's first_write_step; we route pinned-first under
-    // remaining pinned headroom and direct to PageablePool via the 4 x 16 MiB cached D2H ring when tight,
-    // validate fence ordering against tp_.lists BEFORE mutating anything, and reserve host spans atomically
-    // (M-7) with ZERO upfront cudaStreamSynchronize.
+    // Core's clobbers[] names the decode weights the pass overwrites; each is evicted from the slot bytes it holds
+    // (tp_.prev_pool_by_tid), in the order of the first step of tp_.lists that writes there.  We route pinned-first
+    // under remaining pinned headroom and direct to PageablePool via the 4 x 16 MiB cached D2H ring when tight, and
+    // reserve host spans atomically (M-7) with ZERO upfront cudaStreamSynchronize.
     // async_evict_tids keeps its iteration order for the rollback below; lookups go to the flat mirror.
     std::unordered_set<int> async_evict_tids;
     TidFlags async_evict_flags(rt_.table_.size());
     pending_async_evict_segments_.clear();
-    if (plan_.phase == 0u && !tp_.clobbers.empty() && !tp_.lists.steps.empty() && can_use_arena_inplace) {
-      std::unordered_map<int, int> clobber_step_by_tid;
-      clobber_step_by_tid.reserve(tp_.clobbers.size());
-      for (const EvictClobber& ec : tp_.clobbers) {
-        auto [it, ins] = clobber_step_by_tid.emplace(ec.object_id, ec.first_write_step);
-        if (!ins && ec.first_write_step < it->second) it->second = ec.first_write_step;
-      }
+    if (plan_.phase == 0u && !tp_.clobbered_tids.empty() && !tp_.lists.steps.empty() && can_use_arena_inplace) {
       std::unordered_set<int> staged_tids;
       for (const auto& p : tp_.lists.stage_before_first) {
         if (p.bytes > 0 && p.object >= 0) staged_tids.insert(p.object);
@@ -518,8 +512,7 @@ void PhaseSwitch::reserve_and_evict() {
       for (const auto& old : retired_from_residency) {
         if (old.offset != 0 || old.bytes == 0) continue;
         if (tp_.host_read_tids.count(old.object) != 0) continue;
-        const auto clit = clobber_step_by_tid.find(old.object);
-        if (clit == clobber_step_by_tid.end()) continue;
+        if (tp_.clobbered_tids.count(old.object) == 0) continue;
         const auto pit = tp_.prev_pool_by_tid.find(old.object);
         if (pit == tp_.prev_pool_by_tid.end() || old.bytes > pit->second.bytes) continue;
         const size_t slot_lo = pit->second.offset;
@@ -534,8 +527,6 @@ void PhaseSwitch::reserve_and_evict() {
         ec.object_id = old.object;
         ec.slot_offset = slot_lo;
         ec.slot_bytes = old.bytes;
-        ec.first_write_step = std::max(0, clit->second);
-        ec.is_evict = true;
         const bool is_pulled = (pulled_ranges(old.object) != nullptr);
         const bool must_be_pinned =
             is_streamed_pinned_retire(old.object, rec) || (is_pulled && staged_tids.count(old.object) == 0);
@@ -555,13 +546,43 @@ void PhaseSwitch::reserve_and_evict() {
         }
       }
       if (!forced_pinned.empty() || !forced_pageable.empty() || !flexible.empty()) {
+        // The pass's writes into the arena, by step: the carried buffers and the first pulls at step 0, then each
+        // step's workspace, allocations and pulls.
+        std::vector<StepSpan> writes;
+        if (tp_.carried_bytes > 0) writes.push_back({tp_.arena_begin, tp_.arena_begin + tp_.carried_bytes, 0});
+        for (const auto& p : tp_.lists.pull_before_first) {
+          if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
+            writes.push_back({p.arena_offset, p.arena_offset + p.bytes, 0});
+          }
+        }
+        for (size_t si = 0; si < tp_.lists.steps.size(); ++si) {
+          const auto& st = tp_.lists.steps[si];
+          if (tp_.ws_active && st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+            writes.push_back({st.workspace_arena_offset, st.workspace_arena_offset + st.workspace_bytes, int(si)});
+          }
+          for (const auto& p : st.allocate) {
+            if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
+              writes.push_back({p.arena_offset, p.arena_offset + p.bytes, int(si)});
+            }
+          }
+          for (const auto& p : st.pull_for_next) {
+            if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
+              writes.push_back({p.arena_offset, p.arena_offset + p.bytes, int(si)});
+            }
+          }
+        }
+        const int past_last_step = int(tp_.lists.steps.size());
+        for (auto* group : {&forced_pinned, &forced_pageable, &flexible}) {
+          set_first_write_steps(group, writes, past_last_step);
+        }
         if (!flexible.empty()) {
           size_t flex_pinned_room = std::numeric_limits<size_t>::max();
           if (eff_host_cap < std::numeric_limits<size_t>::max()) {
             const size_t active_lent = rt_.active_host_lent_bytes();
             const size_t free_backed = rt_.table_.pinned_span_free_bytes();
-            const size_t d2h_extra = size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes -
-                                     rt_.transfer_engine_.d2h_ring_bytes();
+            const size_t d2h_ring_full =
+                size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes;
+            const size_t d2h_extra = d2h_ring_full - rt_.transfer_engine_.d2h_ring_bytes();
             const size_t d2h_ring_need = std::min(d2h_extra, rt_.transfer_engine_.transient_headroom());
             // host_pool_live_cap() already deducted sim_stage_ring_bytes and current transfer_engine_ rings.
             const size_t reserve_for_pass = tp_.sim_host_peak + d2h_ring_need;
@@ -580,46 +601,6 @@ void PhaseSwitch::reserve_and_evict() {
         all_async.insert(all_async.end(), flexible.begin(), flexible.end());
 
         std::vector<EvictSegment> segs = build_evict_segments(all_async);
-
-        // Translate-time fence validation (evict_schedule.h): verify every arena write in tp_.lists respects
-        // its overlapping segment's fence_step before allocating host spans or mutating pool bindings.
-        std::vector<EvictAccess> accesses;
-        if (tp_.carried_bytes > 0) {
-          accesses.push_back(
-              {EvictAccessKind::step_write, 0, tp_.arena_begin, tp_.arena_begin + tp_.carried_bytes, -1, {}});
-        }
-        for (const auto& p : tp_.lists.pull_before_first) {
-          if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
-            accesses.push_back({EvictAccessKind::step_write, 0, p.arena_offset, p.arena_offset + p.bytes, -1, {}});
-          }
-        }
-        for (size_t si = 0; si < tp_.lists.steps.size(); ++si) {
-          const auto& st = tp_.lists.steps[si];
-          if (tp_.ws_active && st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
-            accesses.push_back({EvictAccessKind::step_write, int(si), st.workspace_arena_offset,
-                                st.workspace_arena_offset + st.workspace_bytes, -1, {}});
-          }
-          for (const auto& p : st.allocate) {
-            if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
-              accesses.push_back(
-                  {EvictAccessKind::step_write, int(si), p.arena_offset, p.arena_offset + p.bytes, -1, {}});
-            }
-          }
-          for (const auto& p : st.pull_for_next) {
-            if (p.bytes > 0 && p.arena_offset != kNoArenaOffset && is_active(p.object)) {
-              accesses.push_back(
-                  {EvictAccessKind::step_write, int(si), p.arena_offset, p.arena_offset + p.bytes, -1, {}});
-            }
-          }
-        }
-        const auto violations = validate_evict_fences(segs, accesses);
-        if (!violations.empty()) {
-          const auto& v = violations.front();
-          throw std::logic_error("paged PhaseSwitch: eviction fence violation (err=" +
-                                 std::to_string(int(v.error)) + ", step=" + std::to_string(v.step) + ", seg=" +
-                                 std::to_string(v.segment_index) + ", range=[" + std::to_string(v.lo) + ", " +
-                                 std::to_string(v.hi) + "))");
-        }
 
         // Pre-allocate host spans in contiguous pinned/pageable batches (M-7 fallible reserve before commit).
         std::vector<std::pair<int, size_t>> pinned_async_batch;

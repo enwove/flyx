@@ -292,7 +292,7 @@ struct FlatResourcePlan {
   std::vector<flyx_res_piece> pieces;
   std::vector<flyx_res_piece> stage_before_first;
   std::vector<flyx_res_slot> resident_slots;
-  std::vector<flyx_res_clobber> clobbers;
+  std::vector<int32_t> clobbers;
   std::vector<flyx_res_piece> resident_spans;
   std::vector<flyx_cold_split> cold_splits;
   bool is_decode = false;

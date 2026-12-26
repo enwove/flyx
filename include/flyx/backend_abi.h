@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 149u
+#define FLYX_BACKEND_ABI_VERSION 150u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1802,18 +1802,6 @@ typedef struct {
   uint64_t bytes;       /* logical slot bytes */
 } flyx_res_slot;
 
-typedef enum {
-  FLYX_RES_CLOBBER_DROP = 0,  /* host mirror valid: invalidate device slot */
-  FLYX_RES_CLOBBER_EVICT = 1  /* single copy: async D2H before first_write_step */
-} flyx_res_clobber_action;
-
-typedef struct {
-  int32_t object;
-  int32_t first_write_step;
-  uint8_t action; /* flyx_res_clobber_action */
-  uint8_t pad[7];
-} flyx_res_clobber;
-
 typedef struct {
   int32_t kind;  /* flyx_res_step_kind */
   int32_t visit;
@@ -1897,7 +1885,7 @@ typedef struct {
   const flyx_res_slot* resident;      /* core-assigned pool slots & fixed-VA markers */
   uint32_t n_resident;
   uint32_t n_clobbers;
-  const flyx_res_clobber* clobbers;   /* enter_prefill: decode slots overwritten by the pass */
+  const int32_t* clobbers;            /* enter_prefill: the objects whose decode slots the pass overwrites */
   const flyx_res_piece* resident_spans;
   uint32_t n_resident_spans;
   uint32_t n_cold_splits;

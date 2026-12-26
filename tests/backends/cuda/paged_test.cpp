@@ -5794,6 +5794,165 @@ void test_host_transfer_low_pin_fallback() {
   EXPECT(accounted.load() == 0);
 }
 
+// A page-locked allocation the driver refuses as already mapped (Windows: its next ones, at the address it picks
+// again, are refused the same way) is pages of the engine's own, registered: a pass's staging ring carries bytes to
+// the device and back exactly, its pages go back with it, pages refused at their address too are set aside for
+// others, and with neither to be had a ring is refused as host memory while a transient buffer is done without.
+// Only memory the host does not have counts as a failed pinned allocation; a refused address does not.
+void test_host_transfer_refused_address() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  constexpr int kEveryCall = 1 << 20;
+  struct AskTheDriverAgain {
+    ~AskTheDriverAgain() {
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      HostTransferEngine::host_register_fault_for_test(0, 0);
+    }
+  } ask_the_driver_again;
+  auto known_to_cuda = [](const void* p) {
+    cudaPointerAttributes a{};
+    const cudaError_t e = cudaPointerGetAttributes(&a, p);
+    (void)cudaGetLastError();
+    return e == cudaSuccess && a.type != cudaMemoryTypeUnregistered;
+  };
+  const std::string already_mapped = "(" + std::to_string(int(cudaErrorAlreadyMapped)) + ")";
+  std::atomic<int64_t> accounted{0};
+  for (bool use_wc : {false, true}) {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); }, use_wc);
+    const size_t kRing = 24 * kMiB + 1000u;  // not whole pages
+    std::vector<uint8_t> src(kRing), back(kRing, 0);
+    for (size_t i = 0; i < kRing; ++i) src[i] = uint8_t((i * 167u + 29u) & 0xFFu);
+    uint8_t* dev = nullptr;
+    CK(cudaMalloc(reinterpret_cast<void**>(&dev), kRing));
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    try {
+      // 1. The ring's address refused: registered pages, which the driver copies from and to as it does its own.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      uint8_t* ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.pass_stage_bytes() == kRing && eng.own_pinned_buffers_for_test() == 1);
+      EXPECT(known_to_cuda(ring));
+      EXPECT(accounted.load() == int64_t(kRing) && eng.total_accounted_pinned_bytes() == kRing);
+      std::memcpy(ring, src.data(), kRing);
+      CK(cudaMemcpyAsync(dev, ring, kRing, cudaMemcpyHostToDevice, stream));
+      CK(cudaStreamSynchronize(stream));
+      CK(cudaMemcpy(back.data(), dev, kRing, cudaMemcpyDeviceToHost));
+      EXPECT(std::memcmp(src.data(), back.data(), kRing) == 0);
+      std::memset(ring, 0, kRing);
+      CK(cudaMemcpyAsync(ring, dev, kRing, cudaMemcpyDeviceToHost, stream));
+      CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), ring, kRing) == 0);
+      EXPECT(eng.allocate_pass_stage_ring(kRing) == ring);  // the ring kept: nothing asked of the driver
+      eng.release_pass_stage_ring();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0 && !known_to_cuda(ring));
+
+      // 2. The pages' address refused too: set aside, the ring registered at another.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorAlreadyMapped, 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 1 && known_to_cuda(ring));
+      eng.release_pass_stage_ring();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures == 0);
+
+      // 3. Neither to be had (no memory for the pages, or every address refused): the ring refused as host memory,
+      // saying both answers, nothing left behind.  Memory refused counts as a failed pinned allocation; addresses
+      // refused do not.
+      for (const cudaError_t registered : {cudaErrorMemoryAllocation, cudaErrorAlreadyMapped}) {
+        const uint64_t failures = eng.staging_stats().pin_alloc_failures;
+        HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+        HostTransferEngine::host_register_fault_for_test(registered, kEveryCall);
+        std::string why;
+        try {
+          (void)eng.allocate_pass_stage_ring(kRing);
+        } catch (const OutOfHostMemory& e) {
+          why = e.what();
+        }
+        HostTransferEngine::host_register_fault_for_test(0, 0);
+        const size_t said_allocated = why.find("allocated, ");
+        const size_t said_registered = why.find("; registered, ");
+        EXPECT(said_allocated != std::string::npos && said_registered != std::string::npos &&
+               why.find(already_mapped, said_allocated) < said_registered &&
+               why.find("(" + std::to_string(int(registered)) + ")", said_registered) != std::string::npos);
+        EXPECT(eng.pass_stage_buf() == nullptr && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+        const uint64_t counted = eng.staging_stats().pin_alloc_failures - failures;
+        EXPECT(counted == (registered == cudaErrorMemoryAllocation ? 1u : 0u));
+      }
+      // Every address was refused: under this limit no more are set aside, and the next ring whose allocation is
+      // refused as already mapped is refused at once, though the driver would register pages now.  Under a new limit
+      // the pages are tried again.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      std::string at_once;
+      try {
+        (void)eng.allocate_pass_stage_ring(kRing);
+      } catch (const OutOfHostMemory& e) {
+        at_once = e.what();
+      }
+      EXPECT(at_once.find(already_mapped) != std::string::npos && at_once.find("registered, ") == std::string::npos);
+      EXPECT(eng.pass_stage_buf() == nullptr && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      eng.set_transient_pin_limit(TransientPinBudget::kUnlimited);
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 1);
+      eng.release_pass_stage_ring();
+      // Another answer to the registration is an error as any other, not a refusal.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorInvalidValue, 1);
+      bool as_host_memory = false, as_error = false;
+      try {
+        (void)eng.allocate_pass_stage_ring(kRing);
+      } catch (const OutOfHostMemory&) {
+        as_host_memory = true;
+      } catch (const CudaError&) {
+        as_error = true;
+      }
+      EXPECT(as_error && !as_host_memory && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      // A ring the driver has no memory for is the host's shortage too (not the device's): no pages tried.
+      const uint64_t before_short = eng.staging_stats().pin_alloc_failures;
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorMemoryAllocation, 2);
+      EXPECT(throws_type<OutOfHostMemory>([&] { (void)eng.allocate_pass_stage_ring(kRing); }));
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures == before_short + 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 0 && known_to_cuda(ring));
+      eng.release_pass_stage_ring();
+
+      // 4. A transient buffer (the staging lease): registered pages the same way, and with neither to be had the
+      // copy goes without staging, exact.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      {
+        auto lease = eng.lease_staging(4 * kMiB);
+        EXPECT(lease && eng.own_pinned_buffers_for_test() == 1 && known_to_cuda(lease.data()));
+      }
+      eng.release_transient_bounces();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && eng.transient_pinned_bytes() == 0 && accounted.load() == 0);
+      eng.reset_staging_stats();
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, kEveryCall);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorMemoryAllocation, kEveryCall);
+      {
+        auto lease = eng.lease_staging(4 * kMiB);
+        EXPECT(!lease && lease.fallback_reason() == StagingFallback::pin_alloc_failed);
+      }
+      CK(cudaMemsetAsync(dev, 0, kRing, stream));
+      EXPECT(copy_h2d_host_aware(eng, dev, src.data(), HostTier::pageable, kRing, stream).source_released);
+      CK(cudaStreamSynchronize(stream));
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      HostTransferEngine::host_register_fault_for_test(0, 0);
+      CK(cudaMemcpy(back.data(), dev, kRing, cudaMemcpyDeviceToHost));
+      EXPECT(std::memcmp(src.data(), back.data(), kRing) == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures > 0 && eng.transient_pinned_bytes() == 0);
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+    } catch (...) {
+      (void)cudaStreamDestroy(stream);
+      (void)cudaFree(dev);
+      throw;
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(dev));
+  }
+  EXPECT(accounted.load() == 0);
+}
+
 // PR4: the staging lease never waits for itself and never waits without bound. A thread holding the lease that
 // copies again (a relocation cycle's copy) gets an empty lease at once and copies unstaged; release_transient_bounces
 // from the holder frees nothing it still uses; a copy while another thread holds the lease finishes unstaged after the
@@ -10800,10 +10959,7 @@ void test_settled_weights_fall_back_to_the_whole_publish() {
     evict.steps[0].release_offset = uint32_t(evict.pieces.size());
     evict.steps[0].release_count = 1;
     evict.pieces.push_back(hand_piece(SettledModel::kHead, m.g, 0, slot));
-    flyx_res_clobber c{};
-    c.object = SettledModel::kHead;
-    c.action = FLYX_RES_CLOBBER_EVICT;
-    evict.clobbers.push_back(c);
+    evict.clobbers.push_back(SettledModel::kHead);
     evict.header.stream_arena_offset = slot;
     evict.header.stream_arena_bytes = m.g;
     evict.rebind_pointers();
@@ -10981,7 +11137,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   const uint32_t mask = object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::head_weights) |
                         object_class_bit(ObjectClass::workspace);
 
-  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes) {
+  // `moved`: L3 and L1 sit in each other's slots of the layout core plans the pass against, as after a pass of the
+  // prompt that left them away from their decode slots, and the pass first writes the two slots at different steps.
+  // L3 goes to pinned memory, alone in its segment: it leaves from the bytes it holds, ahead of the first write there.
+  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes, bool moved = false) {
     PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
     const size_t ws_bytes = g;
 
@@ -11008,7 +11167,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       s.visit = l;
       s.physical_layer = l;
       s.rows = 8;
-      s.workspace_ops.push_back({"ws", ws_bytes, {}});
+      // `moved`: layer 2's workspace takes arena bytes the steps before it leave alone.
+      s.workspace_ops.push_back({"ws", moved && l == 2 ? 2 * w_bytes : ws_bytes, {}});
       s.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(s));
     }
@@ -11099,6 +11259,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     wp_pre.host_pageable[size_t(o_head)] = 0;
     wp_pre.host_tier.assign(m.objects.size(), int8_t(force_pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED));
     wp_pre.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
+    if (moved) {
+      wp_pre.host_pageable[size_t(o_l3)] = 0;
+      wp_pre.host_tier[size_t(o_l3)] = int8_t(FLYX_RES_HOST_PINNED);
+    }
     wp_pre.pull_ahead = 1;
     wp_pre.stage_ahead = force_pageable ? 1 : 0;
     const WalkResult wr_pre = walk(m, wp_pre);
@@ -11113,8 +11277,14 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     req_pre.phase = ManifestPhase::prefill;
     req_pre.rows = 8;
     req_pre.pass_rows = 8;
-    auto flat_pre =
-        flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &dlay, /*emit_promotions=*/false);
+    PoolLayout core_layout = dlay;
+    if (moved) {
+      for (PoolSlotLayout& s : core_layout.slots) {
+        if (s.object_id == o_l3 || s.object_id == o_l1) s.object_id = s.object_id == o_l3 ? o_l1 : o_l3;
+      }
+    }
+    auto flat_pre = flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &core_layout,
+                                          /*emit_promotions=*/false);
     EXPECT(!flat_pre.clobbers.empty());
 
     // Enter prefill: async eviction must arm without upfront sync!
@@ -11122,7 +11292,29 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     const auto& diag = rt.last_load_diag();
     EXPECT(diag.async_evict_count >= 1);
     EXPECT(diag.async_evict_segments >= 1);
-    if (force_pageable) {
+    if (moved) {
+      EXPECT(diag.async_evict_pinned_count == 1 && diag.async_evict_segments == 2);
+      // The first step of the pass that writes into the bytes a weight holds.
+      auto first_write = [&](int obj) {
+        const PoolSlotLayout* held = flyx::test::slot_of(dlay, obj);
+        auto meets = [&](size_t at, size_t bytes) {
+          return at != kNoArenaOffset && bytes > 0 && at < held->offset + held->bytes && held->offset < at + bytes;
+        };
+        const StepLists& lists = rt.lists();
+        for (const auto& p : lists.pull_before_first) {
+          if (meets(p.arena_offset, p.bytes)) return size_t(0);
+        }
+        for (size_t si = 0; si < lists.steps.size(); ++si) {
+          const auto& st = lists.steps[si];
+          bool written = meets(st.workspace_arena_offset, st.workspace_bytes);
+          for (const auto& p : st.allocate) written = written || meets(p.arena_offset, p.bytes);
+          for (const auto& p : st.pull_for_next) written = written || meets(p.arena_offset, p.bytes);
+          if (written) return si;
+        }
+        return lists.steps.size();
+      };
+      EXPECT(first_write(o_l3) < first_write(o_l1) && first_write(o_l1) < rt.lists().steps.size());
+    } else if (force_pageable) {
       EXPECT(diag.async_evict_pageable_count == diag.async_evict_count);
       EXPECT(rt.transfer_engine().d2h_ring_bytes() ==
              size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes);
@@ -11177,7 +11369,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       const int tid = tids[size_t(idx)];
       const auto& rec = rt.objects().get(tid);
       EXPECT(rec.has_host_backing() && rec.host_range_valid(0, w_bytes));
-      EXPECT(rec.host_tier == (force_pageable ? HostTier::pageable : HostTier::pinned));
+      const bool pageable = force_pageable && !(moved && idx == o_l3);
+      EXPECT(rec.host_tier == (pageable ? HostTier::pageable : HostTier::pinned));
       EXPECT(crc32_buf(rec.host_ptr(), w_bytes) == want_crc[size_t(idx)]);
     }
     for (int idx : survivor_objs) {
@@ -11198,6 +11391,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   // Part 3: abort_pass() drains single-copy evictions losslessly (both pinned and pageable!).
   run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/true, 2 * g);
   run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/true, 10 * g);
+  // Part 4: weights away from the slots core's layout gives them (issue 638).
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, 2 * g, /*moved=*/true);
 }
 
 // Cut 3d: final-pass in-place promotion (FLYX_RES_PIECE_PROMOTE).
@@ -12749,6 +12944,7 @@ int main() {
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
   run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
   run("test_host_transfer_low_pin_fallback", test_host_transfer_low_pin_fallback);
+  run("test_host_transfer_refused_address", test_host_transfer_refused_address);
   run("test_host_transfer_lease_reentrant_and_bounded", test_host_transfer_lease_reentrant_and_bounded);
   run("test_host_transfer_ring_reuse_across_streams", test_host_transfer_ring_reuse_across_streams);
   run("test_abort_pass_commits_bounced_write_back", test_abort_pass_commits_bounced_write_back);
