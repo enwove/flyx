@@ -4,7 +4,6 @@
 #include "core/exec/engine.h"
 
 #include <algorithm>
-#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -82,7 +81,7 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
   // The drafter layout entered and the other one both on the layers the published cache serves, so that what
   // weigh_draft_layout weighs between them is where the drafter's weights are, not two sets of cache layers.
   const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
-  const LayoutRoundPrices seeded = price_layout_rounds(decode_plan, manifest, prices_.at, cache_layers);
+  const plan::LayoutRoundPrices seeded = price_layout_rounds(decode_plan, manifest, prices_.at, cache_layers);
   install_round_prices(seeded);
   if (draft_layouts_apart_) {
     const int here = draft_share_ > 0.0 ? 1 : 0;
@@ -100,100 +99,55 @@ void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
   }
 }
 
-Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                                      const interfaces::ResourceManifest& manifest, int context,
-                                                      const std::vector<int>& cache_layers, int sessions) const {
-  // The target's share of a round: the decode placement's layers priced as the planner prices them
-  // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
-  // RoundCosts::observe() learns any context growth online.
-  const double hbm_bpms = std::max(hardware_speeds_.gpu_hbm_bytes_per_ms, 50.0e6);
-  const double launch_ms = std::max(hardware_speeds_.gpu_launch_overhead_ms, 0.002);
-  plan::DecodeRoundModel round_model;
-  round_model.manifest = decode_plan.manifest ? decode_plan.manifest.get() : &manifest;
-  if (decode_plan.ok && round_model.manifest == decode_plan.manifest.get()) {
-    round_model.walk = &decode_plan.walk_plan;
-    round_model.locations = &decode_plan.object_locations;
-  }
-  if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
-  round_model.heat = &expert_heat_;
-  round_model.speeds = &hardware_speeds_;
-  round_model.dense_cpu = &dense_cpu_fits_;
-  round_model.cache_layers = &cache_layers;
-  round_model.tree = model_->model_tree();
-  std::map<int, double> target_prices;  // by verified rows
-  const auto target = [&](int verify_rows) -> double {
-    const int r = std::max(1, verify_rows);
-    if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
-    double ms = 0.05;
-    const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, context);
-    if (near.ok) ms = std::max(0.05, near.ms);
-    return target_prices.emplace(r, ms).first->second;
-  };
-  // Every one of `sessions` sessions' rounds of `rows` rows once: where the layout's rounds share a launch, as many as
-  // a launch of FLYX_MAX_ROWS rows holds go out together, the weights read once for them; else one after another.
-  const int together = sessions;
-  const bool shared = together > 1 && plan::rounds_share_launch(decode_plan);
-  const auto target_all = [&](int rows) -> double {
-    const int r = std::max(1, rows);
-    if (!shared) return double(together) * target(r);
-    const int per_launch = std::max(1, FLYX_MAX_ROWS / r);
-    const int full = together / per_launch, rest = together % per_launch;
-    return double(full) * target(per_launch * r) + (rest > 0 ? target(rest * r) : 0.0);
-  };
+namespace {
 
-  // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
-  // context step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps
-  // the taps (context_read_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
-  // every part in each of its steps, and each step the routed experts of a drafter's own expert layer (an MTP's) it
-  // touches.
-  // A manifest with none (a drafter whose weights the target's description holds): its MoE MTP's from the
-  // description, from device memory.
-  plan::DrafterReadPrice drafter = plan::price_drafter_reads(round_model);
-  if (drafter.bytes <= 0.0) {
-    double bytes = 0.0;
-    const flyx_model_desc& d = model_->desc();
-    for (int i = 0; i < d.n_blocks; ++i) {
-      const auto& b = d.blocks[i];
-      if (b.kind != FLYX_BLOCK_MTP || b.mtp.mlp < 0 || b.mtp.mlp >= d.n_blocks) continue;
-      const auto& mb = d.blocks[b.mtp.mlp];
-      if (mb.kind != FLYX_BLOCK_MOE) continue;
-      for (int w : {mb.moe.gate_up, mb.moe.gate, mb.moe.up, mb.moe.down})
-        if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
-    }
-    drafter.draft_ms = drafter.draft_hbm_ms = bytes / hbm_bpms;
+// The bytes a draft step reads as the model's description states them: the expert weights of its MoE MTPs
+// (plan::LayoutRounds::described_drafter_bytes).
+double described_drafter_bytes(const flyx_model_desc& d) {
+  double bytes = 0.0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MTP || b.mtp.mlp < 0 || b.mtp.mlp >= d.n_blocks) continue;
+    const auto& mb = d.blocks[b.mtp.mlp];
+    if (mb.kind != FLYX_BLOCK_MOE) continue;
+    for (int w : {mb.moe.gate_up, mb.moe.gate, mb.moe.up, mb.moe.down})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
   }
-  auto predict_draft_ms = [&](int drafter_idx, int width) -> double {
-    if (drafter_idx < 0 || width <= 0) return 0.0;
-    const bool seq = model_->drafts_sequentially(drafter_idx);
-    // A step of a sequential MoE MTP reads its attention and ~top_k/E of its experts where they are among its parts;
-    // where they are an expert layer of their own, its parts whole and the experts it touches (experts_ms).  A block
-    // drafter's pass reads all of its weights once, and each row more of its block costs 4% of a pass from device
-    // memory.
-    const double share = seq && !drafter.own_experts ? 0.12 : 1.0;
-    const double least_ms = double(8ull << 20) / hbm_bpms;
-    const double step_ms = std::max(drafter.draft_ms * share, least_ms) + 12.0 * launch_ms;
-    if (seq) return double(width) * (step_ms + drafter.experts_ms);
-    return step_ms + 0.04 * double(width) * (std::max(drafter.draft_hbm_ms * share, least_ms) + 12.0 * launch_ms);
-  };
-
-  auto undrafted_context_ms = [&](int rows) {
-    if (context_read_rows_ <= 0) return drafter.context_ms;
-    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_read_rows_);
-  };
-  LayoutRoundPrices out;
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    const int w = plans_.widths[i];
-    const bool drafts = plans_.drafters[i] >= 0 && w > 0;
-    const double context_ms = drafts ? drafter.context_ms : undrafted_context_ms(w + 1);
-    out.ms.push_back(std::max(0.05, target_all(w + 1) +
-                                        double(together) * (context_ms + predict_draft_ms(plans_.drafters[i], w))));
-  }
-  for (const int k : plans_.given_widths)
-    out.lookup_ms.push_back(target_all(k + 1) + double(together) * undrafted_context_ms(k + 1));
-  return out;
+  return bytes;
 }
 
-void Engine::install_round_prices(const LayoutRoundPrices& p) {
+}  // namespace
+
+plan::LayoutRounds Engine::layout_rounds() const {
+  plan::LayoutRounds rounds;
+  rounds.plans.reserve(plans_.widths.size());
+  for (size_t i = 0; i < plans_.widths.size(); ++i) {
+    plan::LayoutRoundPlan p;
+    p.width = plans_.widths[i];
+    p.drafter = plans_.drafters[i];
+    p.sequential = p.drafter >= 0 && model_->drafts_sequentially(p.drafter);
+    p.draft_tree = plans_.drafter_trees[i];
+    p.tokens = SpecController::layout_tokens(prices_.tokens, p.drafter, p.width);
+    rounds.plans.push_back(p);
+  }
+  rounds.lookup_widths = plans_.given_widths;
+  rounds.context_read_rows = context_read_rows_;
+  rounds.described_drafter_bytes = described_drafter_bytes(model_->desc());
+  if (step_work_model_) rounds.estimate = step_work_model_->make_planner_callback();
+  rounds.heat = &expert_heat_;
+  rounds.speeds = &hardware_speeds_;
+  rounds.dense_cpu = &dense_cpu_fits_;
+  rounds.model_tree = model_->model_tree();
+  return rounds;
+}
+
+plan::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& decode_plan,
+                                                    const interfaces::ResourceManifest& manifest, int context,
+                                                    const std::vector<int>& cache_layers, int sessions) const {
+  return plan::price_layout_rounds(layout_rounds(), decode_plan, manifest, context, cache_layers, sessions);
+}
+
+void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
   prices_.ms = p.ms;
   prices_.timed.assign(p.ms.size(), true);
   prices_.lookup_ms = p.lookup_ms;
@@ -201,13 +155,8 @@ void Engine::install_round_prices(const LayoutRoundPrices& p) {
   round_prices_epoch_.fetch_add(1);
 }
 
-double Engine::layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions) const {
-  double chain = 0.0;
-  for (size_t i = 0; i < p.ms.size(); ++i) {
-    if (plans_.drafter_trees[i]) continue;
-    chain = std::max(chain, SpecController::layout_tokens(prices_.tokens, plans_.drafters[i], plans_.widths[i]) / p.ms[i]);
-  }
-  return plan::mixed_rate(mix, double(sessions) * chain, p.ms, p.lookup_ms, sessions);
+double Engine::layout_rate(const plan::LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions) const {
+  return plan::layout_rate(layout_rounds(), p, mix, sessions);
 }
 
 double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
@@ -217,7 +166,7 @@ double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
 
 void Engine::price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan,
                                 const interfaces::ResourceManifest& manifest, int context,
-                                const std::vector<int>& cache_layers, const LayoutRoundPrices* one) const {
+                                const std::vector<int>& cache_layers, const plan::LayoutRoundPrices* one) const {
   d.sessions = decode_sessions_.load();
   d.prices = one ? *one : price_layout_rounds(plan, manifest, context, cache_layers);
   d.together = d.sessions > 1 ? price_layout_rounds(plan, manifest, context, cache_layers, d.sessions) : d.prices;

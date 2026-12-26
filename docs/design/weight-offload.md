@@ -168,7 +168,7 @@ round reads its drafter's parts in place. Where the held layout keeps on the dev
 (`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
-(`Engine::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
+(`plan::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
 `plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
 round plan: what a round's drafts kept is in the tokens it gave), and the tokens no round gave (a reply's first) at its
 best round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`), as
@@ -460,7 +460,7 @@ prompts read the replies back, and four replies of 256 tokens follow it; `plan::
 width does. Plain decoding's token is the round the solve prices. A drafter's rounds run at the width the speculation
 chooser picks and give more than a token each, where the solve prices one round at the expected width (its verify rows
 and draft steps): a token is the layout's round plans priced as the chooser starts from them
-(`Engine::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens the acceptance a
+(`plan::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens the acceptance a
 session starts from expects of it, the round giving the most tokens a millisecond (`plan::decoded_token_price`). The
 width chosen so is then priced at the end of the served context, where the K/V has taken the bytes the layout leaves
 unused at the start, that outside the manifest too (the MTP layer's, `flyx_seq_size::demand_device`;
@@ -834,7 +834,7 @@ block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The 
 session from the load, a lone user's, and measures the sessions decoding together as the scheduler runs them
 (`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do). Where they differ,
 at a lone session's decode home it prices the current layout and the one solved for the measured count, both for
-that many sessions (`Engine::price_layout_rounds`), and moves once decoding in the current one has lost what the move
+that many sessions (`plan::price_layout_rounds`), and moves once decoding in the current one has lost what the move
 costs (`plan::LayoutRental`, as for the drafters' layouts), weighing the drafters' two layouts again for the new count.
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no

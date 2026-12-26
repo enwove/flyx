@@ -822,25 +822,21 @@ class Engine {
   // layers of the published layout's expert cache priced as plan::price_decode_round prices them (cache_layers);
   // RoundCosts::observe() refines every round's exact latency online during real generation.
   void seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest);
-  // A decode layout's round prices at a context of `context` tokens (seed_unified_round_costs'): plans_.rounds' in
-  // order, then each lookup width's.  `cache_layers`: the layers whose rounds bring the experts they miss to the device
-  // (plan::DecodeRoundModel::cache_layers).
-  struct LayoutRoundPrices {
-    std::vector<double> ms, lookup_ms;
-  };
-  // `sessions` decoding together: each price is then the wall time of a round of every one of them (each its own
-  // round of the plan's rows, those a launch holds together where the layout's rounds share one:
-  // plan::rounds_share_launch), so the tokens a millisecond of the layout are `sessions` times its rounds'.
-  LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                        const interfaces::ResourceManifest& manifest, int context,
-                                        const std::vector<int>& cache_layers, int sessions = 1) const;
+  // What every decode layout of this load is priced and rated with (plan::LayoutRounds): plans_' rounds, each with the
+  // tokens the sessions' acceptance expects of it (SpecController::layout_tokens), the lookup widths, the rows a read
+  // of the waiting context weights serves, the drafters' bytes by the model's description, the step work and the
+  // measured rates.
+  plan::LayoutRounds layout_rounds() const;
+  // A decode layout's round prices at a context of `context` tokens, for `sessions` decoding together
+  // (plan::price_layout_rounds of layout_rounds()): plans_.rounds' in order, then each lookup width's.
+  plan::LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
+                                              const interfaces::ResourceManifest& manifest, int context,
+                                              const std::vector<int>& cache_layers, int sessions = 1) const;
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
-  void install_round_prices(const LayoutRoundPrices& p);
-  // The tokens a millisecond a layout of round prices `p` decodes `mix` at (plan::mixed_rate): its rounds at their
-  // prices in `p`, or at the best of plans_' rounds where that is less (plain decoding's one token, a drafter's chain
-  // SpecController::layout_tokens; a tree is rated as none), as are the tokens no round gave.  `p` priced for
-  // `sessions` decoding together: the tokens of all of them.
-  double layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
+  void install_round_prices(const plan::LayoutRoundPrices& p);
+  // The tokens a millisecond a layout of round prices `p`, priced for `sessions` decoding together, decodes `mix` at
+  // (plan::layout_rate of layout_rounds()).
+  double layout_rate(const plan::LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
   // The same of a layout solved for a quote (plan::SetupQuote), by the acceptance a session starts from; 0: not solved.
   double quoted_rate(const plan::UnifiedPlan& layout, int context) const;
   void refresh_expert_cache_layers();
@@ -896,7 +892,7 @@ class Engine {
   // published, which prices it again beside that one and drops it (seed_unified_round_costs).  Each keeps what the
   // replies decoded in it took against its prices (`times`), from its solve on.
   struct DraftLayout {
-    LayoutRoundPrices prices, together;
+    plan::LayoutRoundPrices prices, together;
     int sessions = 1;
     double move_ms = 0.0;
     plan::UnifiedPlan plan;  // (the layout not entered's, until it is priced)
@@ -905,7 +901,7 @@ class Engine {
   // `d`'s prices of decode layout `plan` (DraftLayout): `one` where a session's round is priced already.
   void price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan, const interfaces::ResourceManifest& manifest,
                           int context, const std::vector<int>& cache_layers,
-                          const LayoutRoundPrices* one = nullptr) const;
+                          const plan::LayoutRoundPrices* one = nullptr) const;
   // The tokens a millisecond of all the sessions `d` was priced for, decoding `mix` in it.
   double draft_layout_rate(const DraftLayout& d, const plan::DecodedMix& mix) const;
   std::atomic<double> draft_share_{1.0};

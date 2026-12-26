@@ -32,6 +32,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
+#include "core/plan/layout_rental.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/prefill_passes.h"
@@ -481,6 +482,87 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 // keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
 // as `b` does (the cold experts split alike).  The rows each was solved for aside.  Both carry their manifests.
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
+
+// One of the rounds a load chooses from (Plans' widths and drafters).
+struct LayoutRoundPlan {
+  int width = 0;            // the drafts it verifies (0: plain decoding)
+  int drafter = -1;         // the drafter that drafts them (-1: none)
+  bool sequential = false;  // that drafter drafts a token a step (an MTP), not a block a pass
+  bool draft_tree = false;  // its drafts are a tree
+  // The tokens a chain of `width` drafts of `drafter` gives by the acceptance the load's sessions saw
+  // (SpecController::layout_tokens; 1 with no drafter).
+  double tokens = 1.0;
+};
+
+// What every decode layout of a load is priced and rated with (price_layout_rounds, layout_rate): the rounds the load
+// chooses from, and what it knows of the model and the machine (Engine::layout_rounds).
+struct LayoutRounds {
+  std::vector<LayoutRoundPlan> plans;
+  std::vector<int> lookup_widths;  // the drafts of the rounds that verify drafts looked up in the text
+  // The rows of kept taps one read of a drafter's waiting context weights serves (WorkBatch::context_read_rows); 0:
+  // every round reads them.
+  int context_read_rows = 0;
+  // The bytes a draft step reads as the model's description states them, for a manifest that states no drafter's
+  // weights (a MoE MTP's expert layer the target's description holds).
+  double described_drafter_bytes = 0.0;
+  // DecodeRoundModel's, the same for every layout of the load.  `speeds` is never null.
+  EstimateWorkForStepFn estimate;
+  const ExpertHeatTable* heat = nullptr;
+  const HardwareSpeeds* speeds = nullptr;
+  const std::vector<DenseCpuFit>* dense_cpu = nullptr;
+  const interfaces::ModuleNode* model_tree = nullptr;
+};
+
+// The priors a drafter's steps are priced by (price_layout_rounds).  The chooser's costs start from the prices they
+// give, and the clock then corrects each round's (RoundCosts); a layout's rate (layout_rate) and a decoded token's
+// price (decoded_token_price) read the prices as they are.
+//
+// Of a sequential drafter's weights, what one of its steps reads where its routed experts are among its parts: its
+// attention and about top_k of its experts.  A drafter whose experts are a layer of their own reads its parts whole,
+// the experts a step touches priced beside them (DrafterReadPrice::experts_ms).
+inline constexpr double kSequentialDraftStepShare = 0.12;
+// What a draft step reads at the least, so that a drafter the manifest states few or no weights for is not priced as
+// free.
+inline constexpr double kLeastDraftStepBytes = double(8ull << 20);
+// The kernel launches of a draft step, each at the device's launch overhead: what a step costs past its reads.
+inline constexpr double kDraftStepLaunches = 12.0;
+// What each draft adds to a block drafter's pass, as a share of the pass read from device memory: a block is one pass
+// over the drafter's weights however many drafts it gives, and a draft more is a row more through it.
+inline constexpr double kBlockDraftRowShare = 0.04;
+// The least a round is priced at, and the price of a round nothing prices (no manifest, step work or measured rates):
+// the rates divide by a round's price.
+inline constexpr double kLeastRoundMs = 0.05;
+// The device's memory rate and launch overhead at the least, where the probe measured less or none: a draft step's
+// price divides by the one and multiplies the other.
+inline constexpr double kLeastDeviceReadBytesPerMs = 50.0e6;
+inline constexpr double kLeastLaunchMs = 0.002;
+
+// A decode layout's round prices: `ms` one for each of LayoutRounds::plans, in order, `lookup_ms` one for each lookup
+// width.
+struct LayoutRoundPrices {
+  std::vector<double> ms, lookup_ms;
+};
+
+// Decode layout `decode_plan`'s round prices at a context of `context` tokens.  A round costs the target's share
+// (price_decode_round over the layout's placement, for the rows it verifies: its drafts and one more) and the
+// drafters' reads where the layout keeps their weights (price_drafter_reads): the parts their context step reads in
+// every round, those whose step may wait once in `context_read_rows` rows of a round no drafter drafts; in a drafted
+// round each step of a sequential drafter with the experts of its own it touches, or one pass of a block drafter and a
+// share of it for each draft.  `manifest`: priced where `decode_plan` carries none, every object then on the device.
+// `cache_layers`: the layers whose rounds bring the experts they miss to the device (DecodeRoundModel::cache_layers).
+// `sessions` decoding together: each price is then the wall time of a round of every one of them (each its own round
+// of the plan's rows, as many as a launch of FLYX_MAX_ROWS rows holds together where the layout's rounds share one:
+// rounds_share_launch), so the tokens a millisecond of the layout are `sessions` times its rounds'.
+LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedPlan& decode_plan,
+                                      const interfaces::ResourceManifest& manifest, int context,
+                                      const std::vector<int>& cache_layers, int sessions = 1);
+
+// The tokens a millisecond a layout of round prices `prices` (price_layout_rounds of `rounds`) decodes `mix` at
+// (mixed_rate): its rounds at their prices, or at the best of its rounds where that is less (plain decoding's one
+// token, a chain's LayoutRoundPlan::tokens; a tree is rated as none), as are the tokens no round gave.  `prices` priced
+// for `sessions` decoding together: the tokens of all of them.
+double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix,
+                   int sessions = 1);
 
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the

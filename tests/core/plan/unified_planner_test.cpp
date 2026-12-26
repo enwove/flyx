@@ -19,8 +19,14 @@
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
 //     turns the choice to the pass-major shape, which quotes lower;
 //   - the objective (reply_objective): whose weight holds, a request's or the load's, its kind's or one given; the
-//     queue's wait counted for every kind but batch; the kinds' names; what a reply costs under it.
+//     queue's wait counted for every kind but batch; the kinds' names; what a reply costs under it;
+//   - a decode layout's round prices and rates (price_layout_rounds, layout_rate) on a hand-made layout: a plain
+//     round, a block drafter's and a sequential drafter's, lookup rounds, the waiting context weights by the rows a
+//     read serves, the draft part in host memory, a drafter's own experts, the target's share by the expert heat,
+//     the CPU's MLP fits and the cache layers, the least prices, sessions together with and without a shared launch
+//     and in rounds wider than a launch, no rounds, and a mix of decoded rounds at a layout's prices.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -47,6 +53,7 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/bound_pass_stage.h"
+#include "core/plan/decode_round_cost.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/prompt_touch.h"
@@ -3413,6 +3420,314 @@ void test_bound_pass_room_keeps_full_context_sessions() {
         "full-context room: experts off the device, the committed session promised, two rooms off the budget");
 }
 
+// plan::price_layout_rounds and plan::layout_rate on a hand-made decode layout: a target of an embed, one dense layer
+// with its K/V and a head, and the drafters' weights in three parts, a context part whose step may wait (16 MiB), one
+// whose step may not (32 MiB) and a draft part (512 MiB), every object on the device.  The device reads 512 MiB a
+// millisecond and a launch costs 0.01 ms: the parts read in 1/32, 1/16 and 1 ms, a draft step's launches cost 0.12 ms
+// and the least a step reads (8 MiB) 1/64 ms.  A round costs the target's share for its rows (price_decode_round on
+// the same layout) and the sums written out below.
+void test_layout_round_prices() {
+  using interfaces::ObjectLocation;
+  using interfaces::OwnerKind;
+  using interfaces::ResourceObject;
+  using interfaces::ResourceStep;
+  using interfaces::StepKind;
+  using interfaces::StepUse;
+  constexpr int kContext = 64;
+  HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+  sp.gpu_hbm_bytes_per_ms = 512.0 * double(kMiB);
+  sp.gpu_launch_overhead_ms = 0.01;
+  const EstimateWorkForStepFn estimate = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
+    StepWorkEstimate w;
+    const bool layer = m.steps[size_t(s)].kind == StepKind::layer;
+    w.weight_read_bytes = (layer ? 256.0 : 64.0) * double(kMiB);
+    w.kv_read_bytes = layer ? double(ctx) * 4096.0 : 0.0;
+    w.compute_flops = double(std::max(rows, 1)) * 30.0e9;
+    w.launch_count = 4;
+    return w;
+  };
+  // Where a layout has two groups of 64 experts and 64 MiB: an expert layer of the drafter's own (layer 1) that its
+  // draft round reads, or the target's layer (layer 0), which its layer step reads.
+  enum class Experts { none, drafter_own, target };
+  // `mib`: the drafters' parts (waiting context, context, draft), 0 leaving one out.
+  const auto layout_of = [](std::array<uint64_t, 3> mib, Experts experts = Experts::none) {
+    auto m = std::make_shared<ResourceManifest>();
+    const auto add = [&](ObjectKind kind, OwnerKind owner, int index, uint64_t bytes_mib, int part = 0) {
+      ResourceObject o;
+      o.kind = kind;
+      o.owner = {owner, index};
+      o.bytes = bytes_mib * kMiB;
+      o.part = part;
+      return m->add_object(o);
+    };
+    const auto use = [&](int id) { return StepUse{id, 0, m->objects[size_t(id)].bytes}; };
+    const auto step = [&](StepKind kind, std::vector<StepUse> uses) {
+      ResourceStep st;
+      st.kind = kind;
+      st.rows = 1;
+      if (kind == StepKind::layer) st.visit = st.physical_layer = 0;
+      st.uses = std::move(uses);
+      m->steps.push_back(st);
+    };
+    const int embed = add(ObjectKind::embed_weights, OwnerKind::model, 0, 64);
+    const int dense = add(ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
+    const int kv = add(ObjectKind::kv_exact, OwnerKind::visit, 0, 128);
+    const int head = add(ObjectKind::head_weights, OwnerKind::model, 0, 64);
+    std::vector<StepUse> layer_uses{use(dense), use(kv)}, draft;
+    for (int part = 0; part < 3; ++part) {
+      if (mib[size_t(part)] == 0) continue;
+      const int id = add(ObjectKind::drafter_weights, OwnerKind::model, 0, mib[size_t(part)], part);
+      m->objects[size_t(id)].read_by_context = part < 2;
+      m->objects[size_t(id)].context_may_wait = part == 0;
+      draft.push_back(use(id));
+    }
+    for (int group = 0; experts != Experts::none && group < 2; ++group) {
+      const bool own = experts == Experts::drafter_own;
+      const int id = add(ObjectKind::expert_group, OwnerKind::layer, own ? 1 : 0, 64, group);
+      m->objects[size_t(id)].expert_first = 64 * group;
+      m->objects[size_t(id)].expert_count = 64;
+      (own ? draft : layer_uses).push_back(use(id));
+    }
+    step(StepKind::embed, {use(embed)});
+    step(StepKind::layer, std::move(layer_uses));
+    step(StepKind::head, {use(head)});
+    m->visits = 1;
+    if (!draft.empty()) step(StepKind::drafter_round, std::move(draft));
+    UnifiedPlan p;
+    p.ok = true;
+    p.walk_plan.keep.assign(m->objects.size(), Keep::resident);
+    p.manifest = std::move(m);
+    return p;
+  };
+  // The rounds: plain decoding, a block drafter's 8 drafts (4 tokens expected), a sequential drafter's 3 (2.5), and
+  // lookups of 3 and 15.
+  LayoutRounds rounds;
+  rounds.plans.resize(3);
+  rounds.plans[1].width = 8, rounds.plans[1].drafter = 0, rounds.plans[1].tokens = 4.0;
+  rounds.plans[2].width = 3, rounds.plans[2].drafter = 1, rounds.plans[2].sequential = true;
+  rounds.plans[2].tokens = 2.5;
+  rounds.lookup_widths = {3, 15};
+  rounds.estimate = estimate;
+  rounds.speeds = &sp;
+  // The target's share of a round of `rows` rows on `p`, by the rounds' heat and CPU MLP fits and the cache layers
+  // `cache`.
+  const auto target = [&](const UnifiedPlan& p, const LayoutRounds& r, int rows, const std::vector<int>& cache = {}) {
+    DecodeRoundModel model;
+    model.manifest = p.manifest.get();
+    model.walk = &p.walk_plan;
+    model.locations = &p.object_locations;
+    model.estimate = r.estimate;
+    model.heat = r.heat;
+    model.speeds = r.speeds;
+    model.dense_cpu = r.dense_cpu;
+    model.cache_layers = &cache;
+    return price_decode_round(model, rows, kContext).ms;
+  };
+  const auto close_to = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
+  const auto price = [&](const LayoutRounds& r, const UnifiedPlan& p, int sessions = 1) {
+    return price_layout_rounds(r, p, *p.manifest, kContext, /*cache_layers=*/{}, sessions);
+  };
+
+  // The context parts take 3/32 ms a round; a pass over every part 35/32 ms and its launches, 1.21375 ms; a
+  // sequential step 12% of the parts and its launches, 0.25125 ms.
+  constexpr double kContextMs = 0.09375, kPassMs = 1.21375, kStepMs = 0.25125;
+  const UnifiedPlan held = layout_of({16, 32, 512});
+  const auto T = [&](int rows) { return target(held, rounds, rows); };
+  const LayoutRoundPrices one = price(rounds, held);
+  check(one.ms.size() == 3 && one.lookup_ms.size() == 2 && T(1) > 0.05 && T(4) > T(1) && T(16) > T(9),
+        "round prices: one for each round plan and each lookup width, the target's share growing with the rows");
+  check(close_to(one.ms[0], T(1) + kContextMs), "round prices: a plain round, the target's row and the context parts");
+  check(close_to(one.ms[1], T(9) + kContextMs + kPassMs * 1.32),
+        "round prices: a block drafter's 8 drafts, one pass over its parts and 4% of one for each draft");
+  check(close_to(one.ms[2], T(4) + kContextMs + 3.0 * kStepMs),
+        "round prices: a sequential drafter's 3 drafts, three steps of 12% of its parts");
+  check(close_to(one.lookup_ms[0], T(4) + kContextMs) && close_to(one.lookup_ms[1], T(16) + kContextMs),
+        "round prices: lookup rounds, the target's rows and the context parts");
+
+  // The waiting part (1/32 ms) read once for 4 rows: a quarter of it in a plain round, once in a lookup of 3, four
+  // times in a lookup of 15, whole in a round that drafts.
+  rounds.context_read_rows = 4;
+  const LayoutRoundPrices by_rows = price(rounds, held);
+  check(close_to(by_rows.ms[0], T(1) + 0.0625 + 0.03125 / 4.0) &&
+            close_to(by_rows.lookup_ms[0], T(4) + 0.0625 + 0.03125) &&
+            close_to(by_rows.lookup_ms[1], T(16) + 0.0625 + 0.125),
+        "round prices: the waiting context weights by the rows a read serves, in the rounds no drafter drafts");
+  check(close_to(by_rows.ms[1], one.ms[1]) && close_to(by_rows.ms[2], one.ms[2]),
+        "round prices: a round that drafts reads the waiting context weights whole");
+  rounds.context_read_rows = 0;
+
+  // The draft part read in place from pinned host memory: the pass and the steps read it there, each draft more of a
+  // block is priced from device memory.
+  UnifiedPlan in_place = held;
+  in_place.walk_plan.keep.back() = Keep::host_read;
+  in_place.walk_plan.host_tier.assign(in_place.walk_plan.keep.size(), int8_t(FLYX_RES_HOST_PINNED));
+  const double in_place_ms = kContextMs + 512.0 * double(kMiB) / DenseRates::of(sp).mapped_bytes_per_ms;
+  const LayoutRoundPrices in_host = price(rounds, in_place);
+  check(in_place_ms > 1.09375 && close_to(in_host.ms[0], one.ms[0]) &&
+            close_to(in_host.ms[1], T(9) + kContextMs + in_place_ms + 0.12 + 0.32 * kPassMs) &&
+            close_to(in_host.ms[2], T(4) + kContextMs + 3.0 * (0.12 * in_place_ms + 0.12)),
+        "round prices: the draft part in host memory, read there by the rounds that draft alone");
+  UnifiedPlan unsolved = in_place;
+  unsolved.ok = false;
+  const LayoutRoundPrices bare = price_layout_rounds(rounds, UnifiedPlan{}, *in_place.manifest, kContext, {});
+  check(price(rounds, unsolved).ms == one.ms && bare.ms == one.ms && bare.lookup_ms == one.lookup_ms,
+        "round prices: a layout not solved, or a manifest alone, every object priced on the device");
+
+  // An expert layer of the drafter's own (top-4 of 128): its parts whole in each step, and what a step of one row
+  // touches of the experts, 2 MiB of each group, 1/128 ms.
+  interfaces::ModuleNode own_tree, own_moe;
+  own_moe.kind = interfaces::ModuleKind::moe;
+  own_moe.physical_layer = 1;
+  own_moe.dims.n_experts = 128;
+  own_moe.dims.top_k = 4;
+  own_tree.children.push_back(own_moe);
+  const UnifiedPlan own = layout_of({16, 32, 512}, Experts::drafter_own);
+  rounds.model_tree = &own_tree;
+  const LayoutRoundPrices routed = price(rounds, own);
+  check(close_to(routed.ms[2], target(own, rounds, 4) + kContextMs + 3.0 * (kPassMs + 0.0078125)) &&
+            close_to(routed.ms[1], target(own, rounds, 9) + kContextMs + kPassMs * 1.32),
+        "round prices: a sequential drafter's own experts, what each step touches beside its parts read whole");
+  rounds.model_tree = nullptr;
+
+  // The target's share as price_decode_round reads the expert heat, the CPU's MLP fits and the cache layers: a target
+  // layer of two groups of 64 experts read in place from pinned host memory beside a dense layer on the CPU, whose
+  // MLP (192 MiB of its 256) the CPU runs where the rounds carry its fit, read in place where they do not.  The heat
+  // routes the rows to the first group, fewer distinct experts read; a cache on the layer, with no heat, reads its
+  // experts from device memory.  Each changes the price of a lookup round's 16 rows.
+  UnifiedPlan on_host = layout_of({16, 32, 512}, Experts::target);
+  on_host.object_locations.assign(on_host.manifest->objects.size(), ObjectLocation::resident);
+  for (const ResourceObject& o : on_host.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::dense_weights) continue;
+    on_host.walk_plan.keep[size_t(o.id)] = Keep::host_read;
+    if (o.kind == ObjectKind::dense_weights) on_host.object_locations[size_t(o.id)] = ObjectLocation::host_compute;
+  }
+  std::vector<DenseCpuFit> fits(1);
+  fits[0].physical_layer = 0;
+  fits[0].mlp_bytes = 192 * kMiB;
+  fits[0].mlp_flops_per_row = double(192 * kMiB);
+  fits[0].hidden = 2048;
+  fits[0].executable = fits[0].bit_exact = true;
+  ExpertHeatTable heat;
+  std::vector<uint64_t> counts(128, 1);
+  for (int e = 0; e < 64; ++e) counts[size_t(e)] = 200;
+  heat.observe_decode(0, counts);
+  LayoutRounds on_cpu = rounds;
+  on_cpu.dense_cpu = &fits;
+  LayoutRounds hot = on_cpu;
+  hot.heat = &heat;
+  const std::vector<int> cached = {0};
+  // The lookup rounds, of 4 rows and of 16: the target's share and the context parts.
+  const auto lookups_read = [&](const LayoutRounds& r, const std::vector<int>& cache) {
+    const LayoutRoundPrices p = price_layout_rounds(r, on_host, *on_host.manifest, kContext, cache);
+    return close_to(p.lookup_ms[0], target(on_host, r, 4, cache) + kContextMs) &&
+           close_to(p.lookup_ms[1], target(on_host, r, 16, cache) + kContextMs);
+  };
+  const double read_in_place = target(on_host, rounds, 16), run_on_cpu = target(on_host, on_cpu, 16);
+  check(lookups_read(on_cpu, {}) && run_on_cpu != read_in_place,
+        "round prices: the CPU's MLP fits, the dense layer's MLP priced as the CPU runs it");
+  check(heat.has_signal(0) && lookups_read(hot, {}) && target(on_host, hot, 16) < run_on_cpu,
+        "round prices: the expert heat, fewer distinct experts read where the routes are skewed");
+  check(lookups_read(on_cpu, cached) && target(on_host, on_cpu, 16, cached) < run_on_cpu,
+        "round prices: the cache layers, a cached layer's experts read from device memory");
+
+  // The least a draft step reads (8 MiB, 1/64 ms) for a drafter of 1 MiB, and the bytes the model's description
+  // states (256 MiB, 0.5 ms) for a manifest with no drafter's weights.
+  const UnifiedPlan tiny = layout_of({0, 0, 1});
+  const LayoutRoundPrices least = price(rounds, tiny);
+  check(close_to(least.ms[1], target(tiny, rounds, 9) + 0.135625 * 1.32) &&
+            close_to(least.ms[2], target(tiny, rounds, 4) + 3.0 * 0.135625),
+        "round prices: a drafter of 1 MiB, each step at the least read");
+  const UnifiedPlan target_only = layout_of({0, 0, 0});
+  rounds.described_drafter_bytes = 256.0 * double(kMiB);
+  const LayoutRoundPrices described = price(rounds, target_only);
+  check(close_to(described.ms[0], target(target_only, rounds, 1)) &&
+            close_to(described.ms[1], target(target_only, rounds, 9) + 0.62 * 1.32) &&
+            close_to(described.ms[2], target(target_only, rounds, 4) + 3.0 * 0.18),
+        "round prices: no drafter's weights in the manifest, the bytes the description states from device memory");
+  check(price(rounds, held).ms == one.ms, "round prices: the description's bytes not read where the manifest has them");
+  // A device that reads less than 50 MB a millisecond and reports no launch overhead: 50 MB and 0.002 ms a launch.
+  HardwareSpeeds slow = sp;
+  slow.gpu_hbm_bytes_per_ms = 10.0e6;
+  slow.gpu_launch_overhead_ms = 0.0;
+  LayoutRounds on_slow = rounds;
+  on_slow.speeds = &slow;
+  check(close_to(price(on_slow, target_only).ms[1],
+             target(target_only, on_slow, 9) + (256.0 * double(kMiB) / 50.0e6 + 0.024) * 1.32),
+        "round prices: the least device rate and launch overhead a draft step is priced at");
+  // No step work: the target's rounds at the least price.
+  LayoutRounds unpriced = rounds;
+  unpriced.estimate = {};
+  unpriced.described_drafter_bytes = 0.0;
+  const LayoutRoundPrices nothing = price(unpriced, target_only);
+  check(nothing.ms[0] == 0.05 && nothing.lookup_ms[0] == 0.05 && nothing.lookup_ms[1] == 0.05 &&
+            close_to(nothing.ms[1], 0.05 + 0.135625 * 1.32),
+        "round prices: nothing to price the target by, each round at the least price and its draft steps");
+  // Step work of nothing: the target's share is its three steps' launches, 0.03 ms, under the least price.
+  LayoutRounds idle = unpriced;
+  idle.estimate = [](const ResourceManifest&, int, int, int64_t) { return StepWorkEstimate{}; };
+  const LayoutRoundPrices floored = price(idle, target_only);
+  check(close_to(target(target_only, idle, 1), 0.03) && floored.ms[0] == 0.05 && floored.lookup_ms[0] == 0.05 &&
+            floored.lookup_ms[1] == 0.05,
+        "round prices: a round the target's share prices under the least price, at the least price");
+  rounds.described_drafter_bytes = 0.0;
+
+  // Five sessions decoding together.  Rounds that share a launch go out as many as 16 rows hold: the five plain rows
+  // in one, each round of 9 rows in its own, the rounds of 4 rows four and one.  The drafters' reads are each
+  // session's own.
+  const LayoutRoundPrices five = price(rounds, held, 5);
+  check(close_to(five.ms[0], T(5) + 5.0 * kContextMs) &&
+            close_to(five.ms[1], 5.0 * T(9) + 5.0 * (kContextMs + kPassMs * 1.32)) &&
+            close_to(five.ms[2], T(16) + T(4) + 5.0 * (kContextMs + 3.0 * kStepMs)) &&
+            close_to(five.lookup_ms[0], T(16) + T(4) + 5.0 * kContextMs) &&
+            close_to(five.lookup_ms[1], 5.0 * T(16) + 5.0 * kContextMs),
+        "round prices: five sessions whose rounds share a launch, as many together as its rows hold");
+  // A lookup of 31 drafts, 32 rows, is wider than a launch: each session's round goes out on its own.
+  LayoutRounds wide = rounds;
+  wide.lookup_widths = {31};
+  check(close_to(price(wide, held, 5).lookup_ms[0], 5.0 * T(32) + 5.0 * kContextMs),
+        "round prices: five sessions' rounds wider than a launch, each in a launch of its own");
+  UnifiedPlan staged = held;
+  staged.walk_result.pageable_stage_bytes = kMiB;
+  const LayoutRoundPrices apart = price(rounds, staged, 5);
+  check(close_to(apart.ms[0], 5.0 * one.ms[0]) && close_to(apart.ms[1], 5.0 * one.ms[1]) &&
+            close_to(apart.ms[2], 5.0 * one.ms[2]) && close_to(apart.lookup_ms[0], 5.0 * one.lookup_ms[0]) &&
+            close_to(apart.lookup_ms[1], 5.0 * one.lookup_ms[1]),
+        "round prices: five sessions on a layout that stages pageable weights, one round after another");
+  check(five.ms[0] < apart.ms[0] && five.ms[2] < apart.ms[2] && close_to(five.ms[1], apart.ms[1]),
+        "round prices: a shared launch costs less than the rounds apart, a round that fills a launch the same");
+
+  // layout_rate.  Prices of 2, 4 and 5 ms for the three rounds: the block's 4 tokens in 4 ms is the best chain, a
+  // token a millisecond; a tree's 9 tokens in 0.5 ms are not rated.
+  LayoutRounds rated = rounds;
+  rated.plans.push_back({.width = 15, .drafter = 0, .draft_tree = true, .tokens = 9.0});
+  const LayoutRoundPrices given{{2.0, 4.0, 5.0, 0.5}, {3.0, 6.0}};
+  check(layout_rate(rated, given, {}) == 1.0 && layout_rate(rated, given, {}, 2) == 2.0,
+        "layout rate: nothing decoded, the best chain's tokens a millisecond for each session");
+  // 100 tokens: 30 from two lookups of 3 (6 ms), 60 from ten plain rounds and five of the block's (40 ms), and 10 no
+  // round gave, at the best chain's rate (10 ms).
+  DecodedMix decoded;
+  decoded.tokens = 100.0, decoded.lookup_tokens = 30.0, decoded.round_tokens = 60.0;
+  decoded.lookup_rounds = {2.0, 0.0};
+  decoded.rounds = {10.0, 5.0, 0.0, 0.0};
+  check(close_to(layout_rate(rated, given, decoded), 100.0 / 56.0) &&
+            close_to(layout_rate(rated, given, decoded, 2), 100.0 / 28.0),
+        "layout rate: the rounds decoded at the layout's prices of them, the other tokens at its best chain's rate");
+  // 30 tokens from twenty of the sequential drafter's rounds (100 ms): the best chain gives them in 30 ms.
+  DecodedMix dear;
+  dear.tokens = dear.round_tokens = 30.0;
+  dear.rounds = {0.0, 0.0, 20.0};
+  check(close_to(layout_rate(rated, given, dear), 1.0),
+        "layout rate: rounds dearer than the best chain would take for their tokens, rated at the best chain's");
+  check(close_to(layout_rate(rounds, one, {}), std::max({1.0 / one.ms[0], 4.0 / one.ms[1], 2.5 / one.ms[2]})),
+        "layout rate: of a layout's priced rounds, each chain's expected tokens over its price");
+  // No rounds: none priced, and no rate for what was decoded.
+  LayoutRounds no_rounds;
+  no_rounds.speeds = &sp;
+  const LayoutRoundPrices no_prices = price(no_rounds, held);
+  check(no_prices.ms.empty() && no_prices.lookup_ms.empty() && layout_rate(no_rounds, no_prices, decoded) == 0.0,
+        "round prices and layout rate: no rounds, no prices and no rate");
+}
+
 // The objective: a request's own weight, else its own kind's, else the load's weight, else the load's kind's, and
 // where neither names a kind each request as it is read (a stream as chat, a whole reply as agent).
 void test_reply_objective() {
@@ -3558,6 +3873,7 @@ int main(int argc, char** argv) {
   test_bound_pass_width_quotes();
   test_bound_pass_room_keeps_full_context_sessions();
   test_reply_objective();
+  test_layout_round_prices();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_pass_manifests_on_threads();
   test_long_prompt_layer_major();

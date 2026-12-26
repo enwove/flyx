@@ -1426,6 +1426,90 @@ bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
   return matched == in_a.size();
 }
 
+LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedPlan& decode_plan,
+                                      const ResourceManifest& manifest, int context,
+                                      const std::vector<int>& cache_layers, int sessions) {
+  const double hbm_bpms = std::max(rounds.speeds->gpu_hbm_bytes_per_ms, kLeastDeviceReadBytesPerMs);
+  const double launch_ms = std::max(rounds.speeds->gpu_launch_overhead_ms, kLeastLaunchMs);
+  // The target's share of a round: the layout's layers as price_decode_round prices them (heat-skewed distinct expert
+  // reads, the CPU/GPU split's overlap, native sparse K/V), at `context`: what a longer context adds, the clock learns
+  // (RoundCosts::observe).
+  DecodeRoundModel round_model;
+  round_model.manifest = decode_plan.manifest ? decode_plan.manifest.get() : &manifest;
+  if (decode_plan.ok && round_model.manifest == decode_plan.manifest.get()) {
+    round_model.walk = &decode_plan.walk_plan;
+    round_model.locations = &decode_plan.object_locations;
+  }
+  round_model.estimate = rounds.estimate;
+  round_model.heat = rounds.heat;
+  round_model.speeds = rounds.speeds;
+  round_model.dense_cpu = rounds.dense_cpu;
+  round_model.cache_layers = &cache_layers;
+  round_model.tree = rounds.model_tree;
+  std::map<int, double> target_prices;  // by verified rows
+  const auto target = [&](int verify_rows) -> double {
+    const int r = std::max(1, verify_rows);
+    if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
+    double ms = kLeastRoundMs;
+    const DecodeRoundPrice near = price_decode_round(round_model, r, context);
+    if (near.ok) ms = std::max(kLeastRoundMs, near.ms);
+    return target_prices.emplace(r, ms).first->second;
+  };
+  // Every one of `sessions` sessions' rounds of `rows` rows once: where the layout's rounds share a launch, as many as
+  // a launch of FLYX_MAX_ROWS rows holds go out together, the weights read once for them; else one after another.
+  const int together = sessions;
+  const bool shared = together > 1 && rounds_share_launch(decode_plan);
+  const auto target_all = [&](int rows) -> double {
+    const int r = std::max(1, rows);
+    if (!shared) return double(together) * target(r);
+    const int per_launch = std::max(1, FLYX_MAX_ROWS / r);
+    const int full = together / per_launch, rest = together % per_launch;
+    return double(full) * target(per_launch * r) + (rest > 0 ? target(rest * r) : 0.0);
+  };
+
+  // The drafters' weights where the placement keeps them (price_drafter_reads): every round reads those their context
+  // step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps the taps
+  // (context_read_rows): a round of no drafts reads them once in so many of its rows.  A drafted round reads every
+  // part in each of its steps, and each step the routed experts of a drafter's own expert layer (an MTP's) it touches.
+  // A manifest with none (a drafter whose weights the target's description holds): the bytes the description states,
+  // from device memory.
+  DrafterReadPrice drafter = price_drafter_reads(round_model);
+  if (drafter.bytes <= 0.0) drafter.draft_ms = drafter.draft_hbm_ms = rounds.described_drafter_bytes / hbm_bpms;
+  const auto draft_ms = [&](const LayoutRoundPlan& p) -> double {
+    if (p.drafter < 0 || p.width <= 0) return 0.0;
+    const double share = p.sequential && !drafter.own_experts ? kSequentialDraftStepShare : 1.0;
+    const double least_ms = kLeastDraftStepBytes / hbm_bpms;
+    const double step_ms = std::max(drafter.draft_ms * share, least_ms) + kDraftStepLaunches * launch_ms;
+    if (p.sequential) return double(p.width) * (step_ms + drafter.experts_ms);
+    return step_ms + kBlockDraftRowShare * double(p.width) *
+                         (std::max(drafter.draft_hbm_ms * share, least_ms) + kDraftStepLaunches * launch_ms);
+  };
+  const auto undrafted_context_ms = [&](int rows) {
+    if (rounds.context_read_rows <= 0) return drafter.context_ms;
+    return drafter.context_ms - drafter.waiting_ms +
+           drafter.waiting_ms * double(rows) / double(rounds.context_read_rows);
+  };
+  LayoutRoundPrices out;
+  for (const LayoutRoundPlan& p : rounds.plans) {
+    const bool drafts = p.drafter >= 0 && p.width > 0;
+    const double context_ms = drafts ? drafter.context_ms : undrafted_context_ms(p.width + 1);
+    out.ms.push_back(
+        std::max(kLeastRoundMs, target_all(p.width + 1) + double(together) * (context_ms + draft_ms(p))));
+  }
+  for (const int k : rounds.lookup_widths)
+    out.lookup_ms.push_back(target_all(k + 1) + double(together) * undrafted_context_ms(k + 1));
+  return out;
+}
+
+double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix, int sessions) {
+  double chain = 0.0;
+  for (size_t i = 0; i < prices.ms.size(); ++i) {
+    if (rounds.plans[i].draft_tree) continue;
+    chain = std::max(chain, rounds.plans[i].tokens / prices.ms[i]);
+  }
+  return mixed_rate(mix, double(sessions) * chain, prices.ms, prices.lookup_ms, sessions);
+}
+
 RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
                               const KeySet& pageable_keys, int64_t active_ctx,
                               const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms) {
