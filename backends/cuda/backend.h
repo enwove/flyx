@@ -174,7 +174,7 @@ inline void destroy_side(SideStream& s) {
 //   rows_attention_cfg=auto|default|8w1b2s|6w2b2s6r|8w2b2s|8w0b3s|6w2b2s8r|16w0b2s|16w1b2s|16w0b3s|16w1b3s
 //                         measurement: override k_attention_rows_mma launch bounds and copy stages for FP8 and NVFP4
 //                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
-//                         Same bits; non-table configurations require FLYX_TUNE_CANDIDATES=ON.
+//                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
 //                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
 //                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on

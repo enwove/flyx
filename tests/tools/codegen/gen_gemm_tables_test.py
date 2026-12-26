@@ -235,6 +235,7 @@ for before, after, error in [
     ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = 3", "warps_a_row takes 1 or 2"),
     ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = true", "warps_a_row takes 1 or 2"),
     ("min_blocks = 1", "min_blocks = 1\nhd = 512", "hd takes 32, 64, 128 or 256"),
+    ("min_blocks = 1", "min_blocks = 1\nhd = 0", "hd takes 32, 64, 128 or 256"),
     ("min_blocks = 1", "min_blocks = 1\n[[attention_rows]]\nrows = [2, 3]\nmax_warps = 8\nmin_blocks = 1\nhd = 128",
      "overlapping attention_rows range"),
 ]:

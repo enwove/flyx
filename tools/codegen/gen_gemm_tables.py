@@ -995,9 +995,12 @@ def attention_rows_rules(path, table, sid):
         warps_a_row = rule.get("warps_a_row", 1)
         if type(warps_a_row) is not int or warps_a_row not in (1, 2):
             raise SystemExit(f"{path}: attention_rows warps_a_row takes 1 or 2, not {warps_a_row!r}")
-        hd = rule.get("hd", 0)
-        if type(hd) is not int or (hd != 0 and hd not in (32, 64, 128, 256)):
-            raise SystemExit(f"{path}: attention_rows hd takes 32, 64, 128 or 256 (or omitted for any), not {hd!r}")
+        if "hd" in rule:
+            hd = rule["hd"]
+            if type(hd) is not int or hd not in (32, 64, 128, 256):
+                raise SystemExit(f"{path}: attention_rows hd takes 32, 64, 128 or 256 (or omitted for any), not {hd!r}")
+        else:
+            hd = 0
         max_warps = rule["max_warps"]
         default_rows = min(8, max_warps) if type(max_warps) is int else max_warps
         config = (max_warps, rule["min_blocks"], rule.get("stages", 2),

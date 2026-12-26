@@ -4407,7 +4407,7 @@ void test_attention_rows_configs() {
   // Muse Glimmer 1.5 global shape (nh=32, nkv=2, G=16, hd=128, NVFP4 & FP8): max_warps=16 (rows_per_block=8) vs
   // default max_warps=8 (rows_per_block=4) and float64 ops::attend_range (Gate 1 + Gate 4).
   rows_nvfp4_g16_wide_warps_case(1020, kRoundSplits, cc);  // crosses 1024 keys (8 vs 9 splits in one 8-row block)
-  rows_nvfp4_g16_wide_warps_case(300, 3, cc);              // tens of 16-key tiles per split (2- and 3-stage pipeline)
+  rows_nvfp4_g16_wide_warps_case(300, 3, cc);              // 8 tiles/split (2- and 3-stage pipeline)
   int counts = 0;
   for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
     const auto& r = tables::kRoundSplitsRules[i];

@@ -725,11 +725,12 @@ const std::vector<OptionSpec>& option_specs() {
            *err = "bad value \"" + val + "\" for " + key;
            return false;
          }
-         if (idx > 0 && !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::fp8, 128) &&
-             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::nvfp4, 128) &&
-             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::fp8, 256) &&
-             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::nvfp4, 256)) {
-           *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+         // Every applicable (kv, hd) in {fp8, nvfp4} x {32, 64, 128, 256} (skipping hd > 128 when max_warps > 8)
+         // must compile it: a release build compiles only configurations a GPU table reaches for that (kv, hd), so
+         // forcing a non-default override requires FLYX_TUNE_CANDIDATES=ON.
+         if (idx > 0 && !attention_rows_cfg_compiled(idx)) {
+           *err = key + "=" + val +
+                  " is not compiled for every format/head dim in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
            return false;
          }
          o->kernels.rows_mma_cfg = idx;

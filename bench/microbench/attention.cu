@@ -219,7 +219,7 @@ void bench_attn_host(int argc, char** argv) {
 // FP8 tensor cores where they sum in float32 (the backend option rows_attention_q=fp8); FLYX_BENCH_KV=nvfp4: an NVFP4
 // cache instead (its queries binary16); FLYX_BENCH_ATTN_CFG=NAME|sweep: force one rows_attention_cfg configuration or
 // sweep every compiled configuration against default and verify bit-identical hashes.
-void bench_attn_round(int argc, char** argv) {
+int bench_attn_round(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 24, nkv = argc > 3 ? std::atoi(argv[3]) : 4;
   const int ctx = argc > 4 ? std::atoi(argv[4]) : 260000;
@@ -262,6 +262,7 @@ void bench_attn_round(int argc, char** argv) {
       std::exit(2);
     }
   }
+  const int wr = attention_rows_warps_per_row(nh, nkv);
   bool sweep = false;
   if (const char* e = std::getenv("FLYX_BENCH_ATTN_CFG"); e && *e) {
     if (std::strcmp(e, "sweep") == 0) {
@@ -278,6 +279,12 @@ void bench_attn_round(int argc, char** argv) {
         std::fprintf(stderr,
                      "FLYX_BENCH_ATTN_CFG=%s is not compiled for %s hd=%d (configure with -DFLYX_TUNE_CANDIDATES=ON)\n",
                      e, kv_fmt == flyx::kv_storage::KvFormat::nvfp4 ? "nvfp4" : "fp8", hd);
+        std::exit(2);
+      }
+      if (idx > 0 && wr != 1 && wr != 2) {
+        std::fprintf(stderr,
+                     "FLYX_BENCH_ATTN_CFG=%s only applies to WR 1..2 (G <= 16; got nh=%d nkv=%d, wr=%d)\n",
+                     e, nh, nkv, wr);
         std::exit(2);
       }
       g_bench_opts.rows_mma_cfg = idx;
@@ -319,7 +326,6 @@ void bench_attn_round(int argc, char** argv) {
     return std::pair<double, uint64_t>{us[2], hash};
   };
   if (sweep) {
-    const int wr = attention_rows_warps_per_row(nh, nkv);
     std::vector<int> cfgs = {0};
     if (wr == 1 || wr == 2) {
       for (int i = 1; i <= kAttentionRowsConfigCount; ++i) {
@@ -331,6 +337,7 @@ void bench_attn_round(int argc, char** argv) {
       std::printf("  note: only default applies/compiled for %s hd=%d wr=%d (configure with -DFLYX_TUNE_CANDIDATES=ON "
                   "for WR 1..2)\n",
                   nv ? "NVFP4" : "FP8", hd, wr);
+    bool mismatch = false;
     for (int rows : row_list) {
       DevParams hp{};
       hp.position = ctx - rows;
@@ -346,6 +353,7 @@ void bench_attn_round(int argc, char** argv) {
           std::printf("  rows %2d | %-8s | %7.1f us %7.1f | 1.00x | %016llx\n", rows, attention_rows_cfg_name(cfg),
                       med_us, gb * 1e6 / med_us, static_cast<unsigned long long>(hash));
         } else {
+          if (hash != base_hash) mismatch = true;
           std::printf("  rows %2d | %-8s | %7.1f us %7.1f | %4.2fx | %016llx %s\n", rows, attention_rows_cfg_name(cfg),
                       med_us, gb * 1e6 / med_us, base_us / med_us, static_cast<unsigned long long>(hash),
                       hash == base_hash ? "ok" : "MISMATCH");
@@ -353,7 +361,7 @@ void bench_attn_round(int argc, char** argv) {
       }
     }
     g_bench_opts.rows_mma_cfg = -1;
-    return;
+    return mismatch ? 1 : 0;
   }
   for (int rows : row_list) {
     DevParams hp{};
@@ -363,6 +371,7 @@ void bench_attn_round(int argc, char** argv) {
     std::printf("  rows %2d | %7.1f us %7.1f | %016llx\n", rows, med_us, gb * 1e6 / med_us,
                 static_cast<unsigned long long>(hash));
   }
+  return 0;
 }
 
 // Prefill attention of one long prompt in passes of CHUNK rows, ms per pass and in all:
@@ -1127,7 +1136,7 @@ std::vector<Benchmark> attention_benchmarks() {
        [](int c, char** v) { return bench_attn_host(c, v), 0; }},
       {"attnround", "[NH NKV CTX [ROWS,... [HD]]]",
        "a round's attention over an FP8 (or NVFP4) cache by rows, and its bits", kScratch,
-       [](int c, char** v) { return bench_attn_round(c, v), 0; }},
+       [](int c, char** v) { return bench_attn_round(c, v); }},
       {"flash", "[NH NKV TOKENS CHUNK [HD [WINDOW [SUMS]]]]", "prefill attention of one long prompt, pass by pass",
        kScratch, [](int c, char** v) { return bench_flash(c, v, false), 0; }},
       {"flash_pack", "[NH NKV TOKENS CHUNK [HD [WINDOW]]]", "the same passes: a query head a block against two",

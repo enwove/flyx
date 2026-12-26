@@ -42,6 +42,53 @@ inline constexpr AttentionRowsConfig attention_rows_cfg_of(int cfg) {
   return cfg >= 1 && cfg <= kAttentionRowsConfigCount ? kAttentionRowsConfigs[cfg - 1] : kAttentionRowsDefault;
 }
 
+// Whether a configuration may run at head dim `hd`: max_warps > 8 (512 threads/block) is restricted to hd <= 128 so
+// the 128-register-per-thread cap fits without heavy spilling.
+inline constexpr bool attention_rows_cfg_takes_hd(AttentionRowsConfig c, int hd) {
+  return (hd == 32 || hd == 64 || hd == 128 || hd == 256) && (c.max_warps <= 8 || hd <= 128);
+}
+
+// Whether a build for compute capability `cc` compiles configuration `cfg` for cache format `fmt` and head dim `hd`:
+// every applicable candidate when `tune_candidates` is true (FLYX_TUNE_CANDIDATES=ON), else only configurations
+// named for `(fmt, hd)` by a GPU table that `cc` runs (matching table_runs_on in kernels/common/table_reach.cuh).
+inline constexpr bool attention_rows_cfg_compiled_for(int cfg, kv_storage::KvFormat fmt, int hd, int cc,
+                                                      bool tune_candidates) {
+  if (cfg == -1 || cfg == 0) return true;
+  if (cfg < 1 || cfg > kAttentionRowsConfigCount) return false;
+  if (fmt != kv_storage::KvFormat::fp8 && fmt != kv_storage::KvFormat::nvfp4) return false;
+  const AttentionRowsConfig want = attention_rows_cfg_of(cfg);
+  if (!attention_rows_cfg_takes_hd(want, hd)) return false;
+  if (tune_candidates) return true;
+  if (cc <= 0) return false;
+  for (int i = 0; i < tables::kAttentionRowsCount; ++i) {
+    const auto& r = tables::kAttentionRows[i];
+    if (r.kv != static_cast<int>(fmt) || (r.hd != 0 && r.hd != hd)) continue;
+    if (!(AttentionRowsConfig{r.max_warps, r.min_blocks, r.stages, r.rows_a_block} == want)) continue;
+    if (r.sku < 0 || r.sku >= tables::kSkuCount) continue;
+    const int sa = tables::kSkuArch[r.sku];
+    if (sa == 0 || sa == cc || (cc == 80 && tables::bucket_runs(tables::arch_bucket(80), sa))) return true;
+  }
+  return false;
+}
+
+// Whether `cfg` is compiled for every applicable (kv, hd) in {fp8, nvfp4} x {32, 64, 128, 256} (skipping hd > 128
+// when max_warps > 8): what backend option `rows_attention_cfg` checks so forcing a configuration never silently falls
+// back to default on another cache format or head dim.
+inline constexpr bool attention_rows_cfg_compiled_all(int cfg, int cc, bool tune_candidates) {
+  if (cfg == -1 || cfg == 0) return true;
+  if (cfg < 1 || cfg > kAttentionRowsConfigCount) return false;
+  const AttentionRowsConfig want = attention_rows_cfg_of(cfg);
+  constexpr kv_storage::KvFormat kFmts[] = {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4};
+  constexpr int kHds[] = {32, 64, 128, 256};
+  for (kv_storage::KvFormat fmt : kFmts) {
+    for (int hd : kHds) {
+      if (!attention_rows_cfg_takes_hd(want, hd)) continue;
+      if (!attention_rows_cfg_compiled_for(cfg, fmt, hd, cc, tune_candidates)) return false;
+    }
+  }
+  return true;
+}
+
 inline constexpr int attention_rows_warps_per_row(int nh, int nkv) {
   return nkv > 0 && nh >= nkv && nh % nkv == 0 ? (nh / nkv + 7) / 8 : 0;
 }

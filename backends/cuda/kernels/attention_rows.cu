@@ -805,25 +805,11 @@ int attention_rows_cfg_index(const char* name) {
 }
 
 bool attention_rows_cfg_compiled(int cfg, kv_storage::KvFormat fmt, int hd) {
-  if (cfg == -1 || cfg == 0) return true;
-  if (cfg < 1 || cfg > kAttentionRowsConfigCount) return false;
-  if (fmt == kv_storage::KvFormat::binary16 || !attention_head_dim(hd)) return false;
-  const AttentionRowsConfig want = kAttentionRowsConfigs[cfg - 1];
-  if (want.max_warps > 8 && hd > 128) return false;
-#if FLYX_TUNE_CANDIDATES
-  return true;
-#else
-  const int cc = compiled_arch();
-  if (cc <= 0) return false;
-  for (int i = 0; i < tables::kAttentionRowsCount; ++i) {
-    const auto& r = tables::kAttentionRows[i];
-    if (r.kv == static_cast<int>(fmt) && (r.hd == 0 || r.hd == hd) &&
-        AttentionRowsConfig{r.max_warps, r.min_blocks, r.stages, r.rows_a_block} == want &&
-        table_runs_on(r.sku, cc))
-      return true;
-  }
-  return false;
-#endif
+  return attention_rows_cfg_compiled_for(cfg, fmt, hd, compiled_arch(), FLYX_TUNE_CANDIDATES != 0);
+}
+
+bool attention_rows_cfg_compiled(int cfg) {
+  return attention_rows_cfg_compiled_all(cfg, compiled_arch(), FLYX_TUNE_CANDIDATES != 0);
 }
 
 }  // namespace flyx::cuda
