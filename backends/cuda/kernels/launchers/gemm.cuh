@@ -91,8 +91,18 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 bool gemm_tuning_pdl(int tuning);
 // The blocks a launch's weights are asked of L2 from at once on the GPU this table names (blocks_ahead; the table's
 // own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
-// table and where it says none.  A launch's GPU asks by own_table.
+// table and where it says none.  A launch's GPU asks by own_table.  A relative attention group's input projections.
 int gemm_tuning_ahead_blocks(int tuning);
+// The same for a gated delta net's output projection in GGML blocks, asked as its mixer starts: the table's own
+// gdn_ahead_blocks, timed on gated delta nets' rounds (ahead_blocks is a relative attention group's count).
+int gemm_tuning_gdn_ahead_blocks(int tuning);
+// The same for a gated delta net or attention block's input projection in GGML blocks, asked as the MoE block before
+// it ends: the table's own mixer_ahead_blocks, timed on rounds of a model whose MoE blocks precede its mixers.
+int gemm_tuning_mixer_ahead_blocks(int tuning);
+// Whether a round's side stream goes ahead of the stream it forks from on the GPU this table names (the table's own
+// side_ahead, which no table inherits: BackendOptions::side_ahead, the schedule its rounds were timed with); false
+// without a table and where it says none.  The backend asks by own_table (take_table_counts).
+bool gemm_tuning_side_ahead(int tuning);
 // The tile configuration gemm_w4a4 takes for a prompt pass of M rows on this table's GPU: 4 (the TMA pipeline) from
 // its w4a4_tma_rows where K % 256 == 0, else -1 (gemm_w4a4's own choice).  Every configuration gives the same bits.
 int gemm_w4a4_cfg(int tuning, int M, int K);
@@ -254,6 +264,45 @@ int gemm_tuning_rel_round_wide_least(int tuning);
 // sandwich_q8_takes in launchers/rows.cuh); 0 without a table or where it says none: a prompt pass's width.  It is
 // for the GPUs the table names (take_table_counts).
 int gemm_tuning_round_sandwich_q8(int tuning);
+// The rows from which a round's Hyper-Connection down projection takes its K in 8 slices over clusters of 8 blocks
+// (hc_down_silu_q8), and the rows up to which its up projection of 5 rows or more takes 4 rows a block of 32 columns
+// (hc_up_mix_q8), on the GPUs tuning table `tuning` names (the table's own hc_down_slices and hc_up_rows4, which no
+// table inherits: KernelOptions::hc_down_slices, hc_up_rows4); 0 without a table or where it says none: never, and 8
+// rows a block.  For the GPUs the table names (take_table_counts).
+int gemm_tuning_hc_down_slices(int tuning);
+int gemm_tuning_hc_up_rows4(int tuning);
+// Whether a DFlash2 session holds its selector walk's table of scores on the GPUs tuning table `tuning` names (the
+// table's own selector_pairs, which no table inherits: KernelOptions::selector_pairs, selector_walk's pairs); false
+// without a table or where it says none: the walk a step at a time.  It is for the GPUs the table names
+// (take_table_counts).
+bool gemm_tuning_selector_pairs(int tuning);
+// Whether draft_select_cands' partitioned selector reads a scanner's row over 4 threads, each with up to 16 loads in
+// flight, on the GPUs tuning table `tuning` names (the table's own select_loads16, which no table inherits:
+// KernelOptions::select_loads16); false without a table or where it says none: one thread of 2, as the one-block
+// selector.  The same pool either way.  It is for the GPUs the table names (take_table_counts), unless option
+// select_loads16 says.
+bool gemm_tuning_select_loads16(int tuning);
+// Whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (BackendOptions::
+// head_screen, head_planes.cuh), on the GPUs tuning table `tuning` names (the table's own head_screen, which no table
+// inherits); false without a table or where it says none: the head as the file lays it out.  It is for the GPUs the
+// table names (take_table_counts).
+bool gemm_tuning_head_screen(int tuning);
+// Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight
+// (KernelOptions::moe_gu_units2) on the GPUs tuning table `tuning` names (the table's own moe_gu_units2, which no
+// table inherits); false without a table or where it says none: one unit a lane.  It is for the GPUs the table names
+// (take_table_counts).
+bool gemm_tuning_moe_gu_units2(int tuning);
+// Whether a MoE round's Hyper-Connection scatter after the routed experts reads its inputs but their rows, and computes
+// the shared expert's gate, before it waits for their down projection (BackendOptions::scatter_ahead,
+// hc_moe_scatter_rmsnorm's inputs_ahead), on the GPUs tuning table `tuning` names (the table's own scatter_ahead, which
+// no table inherits: the schedule its rounds were timed with); false without a table or where it says none: after the
+// wait.  It is for the GPUs the table names (take_table_counts).
+bool gemm_tuning_scatter_ahead(int tuning);
+// Whether a DFlash2 drafter's round runs its context step on the rows kept on the side stream beside the drafter's
+// first layer (KernelOptions::context_beside, kept_context), on the GPUs tuning table `tuning` names (the table's own
+// context_beside, which no table inherits); false without a table or where it says none: ahead of the drafting.  It
+// is for the GPUs the table names (take_table_counts).
+bool gemm_tuning_context_beside(int tuning);
 // The W4A4 prefill GEMM on the float32 rows a fused producer left (Scratch::af32) into bf16 rows y16 [M][ldy], each
 // value the float32 product (accumulate: its sum with y16's value) rounded once (prefill rows vLLM and SGLang hold in
 // bf16): false where these weights do not take NVFP4 inputs here (the caller runs gemm_tc_staged into float32).

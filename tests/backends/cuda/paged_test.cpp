@@ -8554,6 +8554,93 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   rt.clear();
 }
 
+// A prefill pass's plan counts the rows it writes back to the host, not the pinned copy a resident weight keeps.  The
+// next pass's publish keeps the scratch the pass mapped for them: it would map it again in that pass.
+static void test_prefill_publish_keeps_pass_scratch_warm() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.host_pool().granule();
+  ResourceManifest m;
+  ResourceObject wo;
+  wo.name = "w";
+  wo.kind = ObjectKind::dense_weights;
+  wo.owner = {OwnerKind::layer, 0};
+  wo.bytes = 8 * g;
+  wo.key = default_object_key(ObjectKind::dense_weights, wo.owner, 0);
+  const int w = m.add_object(wo);
+  auto add_rows = [&](const char* name, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::row_result;
+    o.owner = {ok, idx};
+    o.bytes = 2 * g;
+    o.slices = 2;
+    o.persistent = false;
+    return m.add_object(std::move(o));
+  };
+  const int h0 = add_rows("embedding output", OwnerKind::model, 0);
+  const int h1 = add_rows("output of visit 0", OwnerKind::visit, 0);
+  // Layer by layer over two slices: each slice's rows wait on the host while the other slice runs.
+  auto mk = [&](StepKind k, int v, int sl, std::vector<StepUse> uses) {
+    ResourceStep st;
+    st.kind = k;
+    st.visit = v;
+    st.physical_layer = v;
+    st.slice = sl;
+    st.rows = 32;
+    st.uses = std::move(uses);
+    return st;
+  };
+  m.steps = {
+      mk(StepKind::embed, -1, 0, {{h0, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::embed, -1, 1, {{h0, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::layer, 0, 0,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 0, g, Access::read, 0, 0, 0, 0},
+          {h1, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::layer, 0, 1,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 1, g, Access::read, 0, 0, g, 0},
+          {h1, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::head, -1, 0, {{h1, 0, g, Access::read, 0, 0, 0, 0}}),
+      mk(StepKind::head, -1, 1, {{h1, 1, g, Access::read, 0, 0, g, 0}}),
+  };
+  m.visits = 1;
+
+  WalkPlan wp = floor_plan(m);
+  wp.keep[size_t(w)] = Keep::resident;
+  wp.host_pageable.assign(m.objects.size(), 0);
+  const WalkResult wr = walk(m, wp);
+  EXPECT(wr.valid && wr.d2h_total > 0);
+  EXPECT(wr.host_peak_bytes < 8 * g);  // the rows alone: the weight's host copy is not the pass's
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = req.pass_rows = 64;
+  req.sub_rows = 32;
+  const FlatResourcePlan flat = flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  publish_flat(rt, flat);
+
+  // The weight's pinned copy, as loading leaves it.
+  const int tid_w = rt.find_object_by_key(m.objects[size_t(w)].key);
+  EXPECT(tid_w >= 0);
+  rt.objects().ensure_host_backing_range(tid_w, 0, 8 * g, HostTier::pinned);
+  rt.objects().add_host_valid_range(tid_w, 0, 8 * g);
+  publish_flat(rt, flat);
+  // The pass's scratch for its rows on the host; then the next pass's publish.
+  rt.objects().prewarm_transient_pinned_scratch(g);
+  const size_t created = rt.host_pool().created_bytes();
+  EXPECT(created > 8 * g);
+  const VmmStats before = rt.load_vmm_stats();
+  publish_flat(rt, flat);
+  EXPECT(rt.load_vmm_stats().release_calls == before.release_calls);
+  EXPECT(rt.load_vmm_stats().unmap_granules == before.unmap_granules);
+  EXPECT(rt.host_pool().created_bytes() == created);
+  EXPECT(rt.objects().weight_pinned_host_bytes() == 8 * g);
+  rt.clear();
+}
+
 // Regression: single-copy decode weights sitting above phase=0's arena survive in VRAM high zone
 // (0 D2H retire, pessimistic stage ops stripped, 800 GB/s D2D pull in StepExecutor) and are safely D2H-saved
 // whenever a subsequent phase=1 evicts them to host_read or a wider phase=0 clobbers their high-zone slots.
@@ -9313,6 +9400,293 @@ static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
   rt.clear();
 }
 
+// A publish that moves a pool slot in place, gives back the pool's mapped tail under a tight device ceiling and pins a
+// new object on its own VA maps the pin with the granules the tail gave back: it creates none, and the pool lends no
+// more at its peak than the plan before it (`mapped`).  `refused`: the tail gives back less than the pin maps and the
+// pool may create nothing, so the publish is refused, before the relocation, with the decode plan whole.
+// The others have the driver refuse the pin's mapping, once the copies inside the pool have run and the pool holds its
+// tail for the pin; the decode plan's slots are bound again, and what its weights lost is settled:
+//   `refused_late`: the tail is still mapped, so its two slots stand over their own bytes, layer 2's only copy among
+//     them; the slot the move wrote over is read from host memory again.
+//   `refused_late_tail_unmapped`: the pool had taken the tail's granules, so its two slots come back on other pages
+//     and are read again too (layer 2 has a host copy here).
+//   `lost_with_the_tail`: the same while the pool holds layer 2's only copy.
+//   `lost_under_a_move`: the prefill keeps layer 3 too, the pool its only copy: it moves to the pool's bottom and
+//     layer 2 onto its slot, inside what the pool keeps mapped.
+//   `lost_after_promotion`: the prefill brings layer 0 into the pool from page-locked memory, which the copy then
+//     releases; the decode plan reads it from there.
+enum class LateHold {
+  mapped,
+  refused,
+  refused_late,
+  refused_late_tail_unmapped,
+  lost_with_the_tail,
+  lost_under_a_move,
+  lost_after_promotion,
+};
+
+static void check_new_fixed_hold_after_the_pool_tail(LateHold what) {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+  constexpr int kLayers = 5;
+  ResourceManifest m;
+  for (int i = 0; i < kLayers; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0xBD500ull + uint64_t(i);
+    o.name = "tail_to_fixed_" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = w_b;
+    m.objects.push_back(o);
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.visit = st.physical_layer = i;
+    st.rows = 16;
+    st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+  m.visits = kLayers;
+
+  ManifestRequest req_pf{}, req_dec{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  WalkPlan wp_load = floor_plan(m);
+  wp_load.keep.assign(kLayers, Keep::host_read);
+  FlatResourcePlan flat_load = flatten_resource_plan(m, walk(m, wp_load), req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 12 * g;
+  place_flat(rt, flat_load);
+
+  std::vector<int> tids(kLayers);
+  std::vector<std::vector<uint8_t>> want(kLayers);
+  for (int i = 0; i < kLayers; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m.objects[size_t(i)].key);
+    want[size_t(i)].resize(w_b);
+    for (size_t b = 0; b < w_b; ++b) want[size_t(i)][b] = uint8_t(b * 29 + (b >> 12) * 5 + size_t(i) * 61);
+    rt.objects().ensure_host_backing_range(tids[size_t(i)], 0, w_b, HostTier::pinned);
+    std::memcpy(rt.objects().get(tids[size_t(i)]).host_ptr(), want[size_t(i)].data(), w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+  }
+
+  // Decode: layers 1..4 in the pool's [0, 8g) (4 at 0, 3 at 2g, 2 at 4g, 1 at 6g); layer 0 read from host memory.
+  WalkPlan wp_dec = floor_plan(m);
+  wp_dec.keep.assign(kLayers, Keep::resident);
+  wp_dec.keep[0] = Keep::host_read;
+  PoolLayoutRequest dec_objects;
+  dec_objects.objects = {1, 2, 3, 4};
+  const PoolLayout dec_layout = build_pool_layout(m, dec_objects);
+  const PoolSlotLayout* dec_2 = flyx::test::slot_of(dec_layout, 2);
+  EXPECT(dec_2 && dec_2->offset == 4 * g);
+  publish_flat(rt, flatten_resource_plan(m, walk(m, wp_dec), req_dec, 0, nullptr, &wp_dec, nullptr, &dec_layout));
+  EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+  for (int i = 1; i < kLayers; ++i) {
+    CK(cudaMemcpy(rt.objects().current_device_ptr(tids[size_t(i)], 0, w_b), want[size_t(i)].data(), w_b,
+                  cudaMemcpyHostToDevice));
+    rt.mark_runtime_populated(tids[size_t(i)], w_b);
+  }
+  // A pageable copy may still be landing when the publish's own streams relocate into its range (layer 2 onto layer
+  // 4's [0, 2g)).
+  CK(cudaDeviceSynchronize());
+  const bool refused = what == LateHold::refused;
+  const bool refused_late = what != LateHold::mapped && !refused;
+  const bool tail_unmapped =
+      what == LateHold::refused_late_tail_unmapped || what == LateHold::lost_with_the_tail;
+  const bool lost = what == LateHold::lost_with_the_tail || what == LateHold::lost_under_a_move ||
+                    what == LateHold::lost_after_promotion;
+  // Layer 2's only copy is the pool's: moving its slot is a device-to-device relocation, made in place.  A weight held
+  // on the host too moves the same way while its slot is valid.
+  const bool single_copy = what != LateHold::refused_late_tail_unmapped;
+  std::vector<int> only_in_pool;
+  if (single_copy) only_in_pool.push_back(2);
+  if (what == LateHold::lost_under_a_move) only_in_pool.push_back(3);
+  for (int i : only_in_pool) rt.objects().release_host_backing(tids[size_t(i)]);
+  EXPECT(rt.objects().get(tids[2]).has_host_copy() == !single_copy);
+
+  // Prefill: layer 2 moves to the pool's bottom, layer 0 is pinned on its own VA, the others are read from host
+  // memory.  Under a 6g ceiling beside layer 0's 2g the pool keeps 4g mapped: 4g of its tail go back, 2g of which
+  // layer 0 maps.  `lost_under_a_move` keeps layer 3 below layer 2; `lost_after_promotion` has layer 0 in the pool,
+  // above layer 2, in place of the pin.
+  const bool promoted = what == LateHold::lost_after_promotion;
+  WalkPlan wp_pf = floor_plan(m);
+  wp_pf.keep.assign(kLayers, Keep::host_read);
+  wp_pf.ownership.assign(kLayers, OwnershipPolicy::keep_host_for_streaming);
+  wp_pf.host_tier.assign(kLayers, int8_t(FLYX_RES_HOST_PINNED));
+  PoolLayoutRequest pf_objects;
+  pf_objects.objects = {0, 2};
+  if (what == LateHold::lost_under_a_move) pf_objects.objects.push_back(3);
+  for (int i : pf_objects.objects) wp_pf.keep[size_t(i)] = Keep::resident;
+  if (promoted) only_in_pool.push_back(0);  // once the publish has copied it there
+  for (int i : only_in_pool) {
+    wp_pf.ownership[size_t(i)] = OwnershipPolicy::single_copy;
+    wp_pf.host_tier[size_t(i)] = int8_t(FLYX_RES_HOST_NONE);
+  }
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  pf_objects.fixed_va.assign(kLayers, 0);
+  pf_objects.fixed_va[0] = promoted ? 0 : 1;
+  const PoolLayout pf_layout = build_prefill_resident_slots(m, pf_objects, 0);
+  const PoolSlotLayout* pf_2 = flyx::test::slot_of(pf_layout, 2);
+  if (what == LateHold::lost_under_a_move) {
+    const PoolSlotLayout* pf_3 = flyx::test::slot_of(pf_layout, 3);
+    EXPECT(pf_3 && pf_3->offset == 0 && pf_2 && pf_2->offset == 2 * g);
+  } else {
+    EXPECT(pf_2 && pf_2->offset == 0);
+  }
+  if (promoted) {
+    const PoolSlotLayout* pf_0 = flyx::test::slot_of(pf_layout, 0);
+    EXPECT(pf_0 && pf_0->offset == 2 * g);
+  }
+  const FlatResourcePlan flat_pf =
+      flatten_resource_plan(m, wr_pf, req_pf, 0, nullptr, &wp_pf, nullptr, &pf_layout, &dec_layout);
+  std::vector<uint8_t> got(w_b);
+  const size_t dec_offset[kLayers] = {0, 6 * g, 4 * g, 2 * g, 0};
+  const auto slot_bytes = [&](int layer) -> const std::vector<uint8_t>& {
+    CK(cudaMemcpy(got.data(), rt.resident_device_ptr(tids[size_t(layer)]), w_b, cudaMemcpyDeviceToHost));
+    return got;
+  };
+  if (refused) {
+    // Under a 9g ceiling the pool keeps 7g mapped: its tail gives back 1g of the 2g layer 0 maps, and the pool, with
+    // nothing idle, may not create the other.
+    rt.device_pool().trim(0);
+    rt.device_pool().set_cap_bytes(rt.device_pool().created_bytes());
+    std::string refusal;
+    try {
+      publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/9 * g);
+    } catch (const OutOfDeviceMemory& e) {
+      refusal = e.what();
+    }
+    EXPECT(refusal.find("paged pool cap reached") != std::string::npos);
+    // The decode plan is whole: every slot where it was with its own bytes, and the host copies kept.
+    EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+    for (int i = 1; i < kLayers; ++i) {
+      const int tid = tids[size_t(i)];
+      EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
+      EXPECT(rt.is_pool_contents_valid(tid, w_b));
+      EXPECT(slot_bytes(i) == want[size_t(i)]);
+      EXPECT(rt.objects().get(tid).has_host_copy() == (i != 2));
+    }
+    rt.device_pool().set_cap_bytes(std::numeric_limits<size_t>::max());
+  }
+  if (refused_late) {
+    // The refusal comes once the copies inside the pool have settled and the pool holds its tail; the pool takes the
+    // tail's granules first where the case says so, as it does for a pin it then fails to map.
+    const std::string refusal = "the pin's mapping refused (test)";
+    rt.set_late_hold_fault_for_test([&rt, tail_unmapped, refusal] {
+      if (tail_unmapped) rt.device_pool().trim(0);
+      throw OutOfDeviceMemory(refusal);
+    });
+    std::string out_of_memory, state_lost;
+    try {
+      publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/6 * g);
+    } catch (const OutOfDeviceMemory& e) {
+      out_of_memory = e.what();
+    } catch (const DeviceStateLost& e) {
+      state_lost = e.what();
+    }
+    rt.set_late_hold_fault_for_test({});
+    if (lost) {
+      // A weight the decode plan reads has no copy left: the refusal is named, and nothing is served from here.
+      EXPECT(out_of_memory.empty());
+      EXPECT(state_lost.find(refusal) != std::string::npos);
+      rt.clear();
+      return;
+    }
+    EXPECT(out_of_memory == refusal);
+    // The decode plan's slots are bound where they were.  Layer 4's holds layer 2's bytes, and the tail's two are
+    // other pages where the pool took its granules: those are valid no longer and have their host copies.
+    EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+    for (int i = 1; i < kLayers; ++i) {
+      const int tid = tids[size_t(i)];
+      const bool stands = i == 3 || (i != 4 && !tail_unmapped);
+      EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
+      EXPECT(rt.is_pool_contents_valid(tid, w_b) == stands);
+      EXPECT(stands || rt.objects().get(tid).has_host_copy());
+      if (stands) EXPECT(slot_bytes(i) == want[size_t(i)]);
+    }
+    EXPECT(slot_bytes(4) == want[2]);
+    if (!tail_unmapped) {
+      // The decode plan's bind reads layer 4 from host memory again, over layer 2's bytes.
+      std::array<uint8_t*, kLayers> bound{};
+      std::vector<PagedDenseTestBinding> dense;
+      for (int i = 0; i < kLayers; ++i) {
+        PagedDenseTestBinding d;
+        d.tid = tids[size_t(i)];
+        d.kind = int(ObjectClass::dense_weights);
+        d.layer_index = i;
+        d.packed_bytes = w_b;
+        d.target_ptr = &bound[size_t(i)];
+        dense.push_back(d);
+      }
+      install_paged_weight_bindings_for_test(&bm, dense, {});
+      bind_paged_weights(&bm);
+      CK(cudaDeviceSynchronize());
+      for (int i = 1; i < kLayers; ++i) {
+        EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_b));
+        EXPECT(slot_bytes(i) == want[size_t(i)]);
+      }
+    }
+  }
+  const size_t peak_before = rt.device_pool().peak_lent_bytes();
+  rt.reset_load_vmm_stats();
+  publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/(refused ? 9 : 6) * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == (refused ? 7 : 4) * g);
+  EXPECT(rt.is_resident_object(tids[0]));
+  EXPECT(rt.objects().current_device_ptr(tids[0]) == rt.objects().get(tids[0]).fixed_device_ptr());
+  EXPECT(rt.resident_device_ptr(tids[2]) == rt.objects().stream_arena_ptr());
+  if (tail_unmapped) {
+    // Layer 2's slot was valid no longer: nothing is moved from it, and its new slot waits for the bind's copy.
+    EXPECT(rt.last_load_diag().reloc_count == 0);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_b));
+  } else {
+    EXPECT(rt.last_load_diag().reloc_count == 1);
+    EXPECT(rt.load_vmm_stats().create_calls == (refused ? 1u : 0u));
+    if (what == LateHold::mapped) EXPECT(rt.device_pool().peak_lent_bytes() == peak_before);
+    EXPECT(slot_bytes(2) == want[2]);
+  }
+  rt.clear();
+}
+
+static void test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::mapped);
+}
+
+static void test_refused_fixed_hold_after_the_pool_tail_moves_nothing() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused);
+}
+
+static void test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late);
+}
+
+static void test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late_tail_unmapped);
+}
+
+static void test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_with_the_tail);
+}
+
+static void test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_under_a_move);
+}
+
+static void test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_after_promotion);
+}
+
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
 // single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
 // codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
@@ -9458,6 +9832,63 @@ static void test_high_zone_decode_only_weight_survives_prefill_bind() {
   std::vector<uint8_t> readback(w_b);
   CK(cudaMemcpy(readback.data(), rt.resident_device_ptr(dec_only), w_b, cudaMemcpyDeviceToHost));
   EXPECT(std::all_of(readback.begin(), readback.end(), [](uint8_t b) { return b == 0xC0; }));
+  rt.clear();
+}
+
+// DFlash2's selector codebooks tell their block where they are (DFlashBlock::sel_host, bind_paged_weights): a decode
+// plan that reads them in place from host memory (host_read) binds the block to their host copy and its walks to the
+// step kernel (flyx_seq::walk_table: no table), whose reads are the planner's price of them (a pred row and the
+// candidates' succ rows a draft step); one that keeps them resident binds the device copy and gives the walks the
+// session's table; and back.
+static void test_dflash2_codebooks_bind_tells_their_place() {
+  if (!flyx::cuda::vmm_supported()) return;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const uint64_t key = 0xDF2C0ull;
+  auto decode_plan = [&](bool resident) {
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "drafter 0 DFlash2 selector codebooks", FLYX_RES_OBJ_DRAFTER_WEIGHTS, key, g,
+                    resident ? 1 : 0, /*persistent=*/0, /*max_bytes=*/0,
+                    resident ? FLYX_RES_KEEP_RESIDENT : FLYX_RES_KEEP_HOST_READ);
+    flat.objects.back().host_tier = uint8_t(FLYX_RES_HOST_PINNED);
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1u);
+    return flat;
+  };
+  const auto on_host = decode_plan(false), on_device = decode_plan(true);
+  publish_flat(rt, on_host);
+  const int tid = rt.find_object_by_key(key);
+  EXPECT(tid >= 0);
+  if (tid < 0) return;
+  rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+  std::memset(rt.objects().get(tid).host_ptr(), 0x5C, g);
+  rt.objects().add_host_valid_range(tid, 0, g);
+  bm.blocks.emplace_back(DFlashBlock{});
+  uint8_t* bound = nullptr;
+  PagedDenseTestBinding codebooks;
+  codebooks.tid = tid;
+  codebooks.kind = int(ObjectClass::drafter_weights);
+  codebooks.packed_bytes = g;
+  codebooks.target_ptr = &bound;
+  codebooks.dflash2_block = 0;
+  install_paged_weight_bindings_for_test(&bm, {codebooks}, {});
+  const DFlashBlock& b = std::get<DFlashBlock>(bm.blocks[0]);
+  flyx_seq seq;
+  float table = 0.f;
+  seq.walk_pairs = &table;
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && bound == rt.objects().get(tid).host_ptr());
+  EXPECT(b.sel_host && seq.walk_table(b) == nullptr);
+  publish_flat(rt, on_device);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_resident_object(tid) && bound != rt.objects().get(tid).host_ptr());
+  EXPECT(!b.sel_host && seq.walk_table(b) == &table);
+  publish_flat(rt, on_host);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && b.sel_host && seq.walk_table(b) == nullptr);
+  seq.walk_pairs = nullptr;
   rt.clear();
 }
 
@@ -9929,8 +10360,9 @@ void test_expert_cache_turn_beside_a_capture() {
 }
 
 // Rounds of latent blocks whose cache copies run beside their projections (expert_cache_beside, as moe_layer's): a
-// graph captured over n of them has 2n - 1 branches, within the kExpertCacheBesideForks a block that the round graphs'
-// room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
+// graph captured over n of them has 2n - 1 branches, and 3n - 1 where the copies come in two parts (the gate|up
+// GEMM waiting for the first, the down GEMM for the rest), within the kExpertCacheBesideForks a block that the round
+// graphs' room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
   uint8_t* scratch = nullptr;
@@ -9943,25 +10375,31 @@ void test_expert_cache_beside_forks() {
   t.bytes = size_t(1) << 20;
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
   cudaStream_t st = nullptr, side = nullptr;
-  cudaEvent_t fork = nullptr, join = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr, first_join = nullptr;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
   CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
-  cudaGraph_t graph = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_beside(t, ids, 2, st, side, fork, join);
-    CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
-    CK(cudaStreamWaitEvent(st, join, 0));
-    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its first expert GEMM)
+  CK(cudaEventCreateWithFlags(&first_join, cudaEventDisableTiming));
+  for (const size_t first : {size_t(0), t.bytes / 2}) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int b = 0; b < kBlocks; ++b) {
+      expert_cache_beside(t, ids, 2, st, side, fork, join, first, first ? first_join : nullptr);
+      CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
+      CK(cudaStreamWaitEvent(st, first ? first_join : join, 0));
+      CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
+      if (first) CK(cudaStreamWaitEvent(st, join, 0));
+      CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
+    }
+    CK(cudaStreamEndCapture(st, &graph));
+    const GraphSize size = graph_size(graph, graph_prices(120));
+    EXPECT(size.forks == (first ? 3 : 2) * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
+    (void)cudaGraphDestroy(graph);
   }
-  CK(cudaStreamEndCapture(st, &graph));
-  const GraphSize size = graph_size(graph, graph_prices(120));
-  EXPECT(size.forks == 2 * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
-  (void)cudaGraphDestroy(graph);
   (void)cudaEventDestroy(fork);
   (void)cudaEventDestroy(join);
+  (void)cudaEventDestroy(first_join);
   (void)cudaStreamDestroy(st);
   (void)cudaStreamDestroy(side);
   (void)cudaFree(scratch);
@@ -11319,6 +11757,74 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
   seq.ple_prefetch.end_prefill();
 
+  // Case W: a lookahead wider than `pass` + `next` (the unified loop's, a fixed window sliding over passes narrower
+  // than it) keeps `next` where it already holds the tail's first rows and the two hold more rows than the widest pass
+  // so far: nothing cancelled, no row read twice.  Once `next` is promoted, the rows past it are queued.
+  store->reset_stats();
+  const uint64_t cancelled_w = flyx::backends::PackedRows::cancelled_batches_for_test();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 8, nullptr, 0);
+  verify_materialize(0, 8, tokens.data(), nullptr, 0);
+  seq.ple_prefetch.finish_prefill_pass(8);
+  seq.ple_prefetch.prefetch_prompt(&m, 8, tokens.data() + 8, 32, tokens.data(), 8);
+  EXPECT(store->stats().batches == 2);  // `next` [32, 40)
+  seq.ple_prefetch.begin_prefill(&m, 8, tokens.data() + 8, 8, tokens.data(), 8);
+  verify_materialize(8, 8, tokens.data() + 8, tokens.data(), 8);
+  seq.ple_prefetch.finish_prefill_pass(16);
+  seq.ple_prefetch.prefetch_prompt(&m, 16, tokens.data() + 16, 32, tokens.data() + 8, 8);
+  EXPECT(store->stats().batches == 2);  // [16, 48): `next` [32, 40) kept, [40, 48) not yet queued
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.begin_prefill(&m, 16, tokens.data() + 16, 16, tokens.data() + 8, 8);
+  verify_materialize(16, 16, tokens.data() + 16, tokens.data() + 8, 8);
+  seq.ple_prefetch.finish_prefill_pass(32);  // promotes `next` [32, 40)
+  seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [40, 64) into `next`
+  seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 16, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [32, 48) across the promoted `pass` and the new `next`
+  verify_materialize(32, 16, tokens.data() + 32, tokens.data() + 24, 8);
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.end_prefill();
+
+  // Where the two hold no more rows than the widest pass, `next` takes the window's whole tail (its first rows read
+  // again): the pass that reaches past `pass` finds its rows read ahead, whether it ends where the narrow `next` ended
+  // ([24, 36)) or runs past it ([24, 38)), and `next` is promoted after it, so the pass after that finds its rows read
+  // ahead too.
+  for (const int32_t cross : {12, 14}) {
+    store->reset_stats();
+    seq.ple_prefetch.reset_stats();
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+    seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 4, nullptr, 0);
+    verify_materialize(0, 4, tokens.data(), nullptr, 0);
+    seq.ple_prefetch.finish_prefill_pass(4);
+    seq.ple_prefetch.prefetch_prompt(&m, 4, tokens.data() + 4, 32, tokens.data(), 4);
+    EXPECT(store->stats().batches == 2);  // `next` [32, 36)
+    seq.ple_prefetch.begin_prefill(&m, 4, tokens.data() + 4, 14, tokens.data(), 4);  // the widest pass: 14 rows
+    verify_materialize(4, 14, tokens.data() + 4, tokens.data(), 4);
+    seq.ple_prefetch.finish_prefill_pass(18);
+    seq.ple_prefetch.prefetch_prompt(&m, 18, tokens.data() + 18, 32, tokens.data() + 10, 8);
+    EXPECT(store->stats().batches == 2);  // 14 + 4 rows from 18, more than 14: `next` [32, 36) kept
+    seq.ple_prefetch.begin_prefill(&m, 18, tokens.data() + 18, 6, tokens.data() + 10, 8);
+    verify_materialize(18, 6, tokens.data() + 18, tokens.data() + 10, 8);
+    seq.ple_prefetch.finish_prefill_pass(24);
+    seq.ple_prefetch.prefetch_prompt(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
+    EXPECT(store->stats().batches == 3);  // 8 + 4 rows from 24, no more than 14: `next` [32, 56)
+    const Offer crossing = seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, cross, tokens.data() + 16, 8);
+    EXPECT(crossing.cover == PlePrefetcher::Cover::kFull && store->stats().batches == 3);
+    verify_materialize(24, cross, tokens.data() + 24, tokens.data() + 16, 8);
+    const int32_t after = 24 + cross;
+    seq.ple_prefetch.finish_prefill_pass(after);  // promotes `next` [32, 56)
+    EXPECT(seq.ple_prefetch.offer(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8).cover ==
+           PlePrefetcher::Cover::kFull);
+    seq.ple_prefetch.prefetch_prompt(&m, after, tokens.data() + after, 32, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);  // [56, after + 32) into `next`
+    seq.ple_prefetch.begin_prefill(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);
+    verify_materialize(after, 12, tokens.data() + after, tokens.data() + after - 8, 8);
+    EXPECT(seq.ple_prefetch.stats().early_full_hits == 5 && seq.ple_prefetch.stats().early_tail_issues == 0 &&
+           seq.ple_prefetch.stats().misses == 0);
+    seq.ple_prefetch.end_prefill();
+  }
+
   // Case P: the backend's entry (prefetch_inputs, ABI 131) with FLYX_PREFETCH_PLE beside EMBED and VISION (which have
   // nothing to read here) reads ahead the rows a pass then takes whole.  Tokens past the vocabulary and negative ones
   // (a prompt's image placeholders, whatever their ids) hash to rows of the table, as on the device.  A request for a
@@ -12268,16 +12774,32 @@ int main() {
   run("test_abi120_device_budget_and_live_host_tier_feedback",
       test_abi120_device_budget_and_live_host_tier_feedback);
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
+  run("test_prefill_publish_keeps_pass_scratch_warm", test_prefill_publish_keeps_pass_scratch_warm);
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);
   run("test_prompt_passes_keep_the_stage_ring", test_prompt_passes_keep_the_stage_ring);
   run("test_decode_dropping_the_stage_ring_counts_its_room_once",
       test_decode_dropping_the_stage_ring_counts_its_room_once);
+  run("test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back",
+      test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back);
+  run("test_refused_fixed_hold_after_the_pool_tail_moves_nothing",
+      test_refused_fixed_hold_after_the_pool_tail_moves_nothing);
+  run("test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again",
+      test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again);
+  run("test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again",
+      test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again);
+  run("test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal",
+      test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal);
+  run("test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal",
+      test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal);
+  run("test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal",
+      test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",
       test_high_zone_decode_only_weight_survives_prefill_bind);
+  run("test_dflash2_codebooks_bind_tells_their_place", test_dflash2_codebooks_bind_tells_their_place);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);

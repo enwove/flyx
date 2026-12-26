@@ -35,6 +35,9 @@ struct DevParams {
   int noop;          // the last launched round did nothing (already stopped)
   unsigned long long seq_no;
   int rope_delta;    // scalar MRoPE offset for decode / text turns after multimodal prefill
+  // The last round left its gated delta nets' fold to the next round's start (accept's fold_due): gdn_fold_due folds
+  // and clears it.
+  int fold_due;
   int oracle_len;
   int last_round;    // round index that started at last_slot (for replay slot indexing)
   // A block drafter whose rounds keep their taps (flyx_seq::KeptTaps): the position below which its context step ran
@@ -59,6 +62,9 @@ struct DevGen {
   int want_logprobs;     // 1 = compute logprobs_rows + gather_accepted_logprobs; 0 = off (ABI 145)
   int top_logprobs;      // 0..FLYX_MAX_TOP_LOGPROBS (read when want_logprobs != 0)
 };
+// Whether G's rows choose the largest logit with no mask: a drafted round's choice on a head held as planes is then
+// the screen's (head_screen_pick with HeadPick::G), else choose_rows' on the logits.
+__host__ __device__ inline bool screens(const DevGen* G) { return !(G->temperature > 0.f) && !G->mask; }
 
 // The reply so far as the penalties count it: how often each token was
 // chosen, and the tokens chosen at least once (so a pass touches those only).
@@ -76,8 +82,9 @@ static_assert(kRing > FLYX_MAX_IN_FLIGHT, "a round in flight writes an entry not
 enum SlotSel : int { kSlotCur = 0, kSlotLast = 1, kSlotAfterLast = 2, kSlotNext = 3 };
 // When a round-path kernel does nothing: never; when P->noop (commit after a
 // stopped round); when P->stopped (the pass of a round that will be a no-op:
-// it must not write a ring slot the rewind window still holds).
-enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2 };
+// it must not write a ring slot the rewind window still holds); unless
+// P->fold_due (the fold a round left to the next round's start).
+enum SkipWhen : int { kSkipNever = 0, kSkipIfNoop = 1, kSkipIfStopped = 2, kSkipUnlessFoldDue = 3 };
 // Where a kernel takes its base position from.
 // kPosKept: P->position + r as kPosPosition, the rows below P->context_end left as they are.
 enum PosSel : int { kPosPosition = 0, kPosStart = 1, kPosKept = 2 };
@@ -156,6 +163,8 @@ struct BlockMat {
                                     // (FLYX_ACT_MXFP8_Q8)
   const uint8_t* e8 = nullptr;      // mxfp8, mxfp8_q8: the blocks' E8M0 exponents, rows of mxfp4_e8_pitch(K) bytes
                                     // (blocks_e8m0), which the MXFP8 kernels read (moe_mxfp4_mxfp8.cu)
+  bool planes = false;              // a Q8_0 head's payloads as high and low planes (head_planes.cuh): its kernels
+                                    // alone read them
 };
 // A wide round's rows (17 to FLYX_MAX_WIDE_ROWS, Launch::round_rows) with inputs in 8 bits: blocks_stage stages them
 // as a round's, one row after the other, where the scratch holds them (Scratch::q8_round_cap), and

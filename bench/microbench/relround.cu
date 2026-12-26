@@ -47,14 +47,14 @@ __global__ void k_relround_e4m3(uint8_t* p, size_t n, uint32_t seed) {
   }
 }
 
-// A visit's state: its cache, K/V ShortConv window and replay rows, and the session's parameters.
+// A visit's state: its cache, and its K/V ShortConv window and replay rows.
 struct Visit {
   KvRef kv;
   float *win, *replay;
 };
 
 struct Bench {
-  MoeBenchBuffers mem;
+  Buffers mem;
   cudaStream_t st = nullptr;
   DevParams* P = nullptr;
   float *q_in, *kv_in, *r_in, *qcw, *rcw, *k_w, *v_w, *k_dyn, *v_dyn, *rel_bias, *sink, *gate, *qbuf, *rel_q, *part;
@@ -67,18 +67,18 @@ struct Bench {
     DevParams p{};
     p.position = ctx;
     CK(cudaMemcpy(P, &p, sizeof p, cudaMemcpyHostToDevice));
-    q_in = rand_f(mem, size_t(kMaxRows) * kQDim, 11, -1.f, 2.f);
-    kv_in = rand_f(mem, size_t(2) * kMaxRows * kKvDim, 12, -1.f, 2.f);
-    r_in = rand_f(mem, size_t(kMaxRows) * kNh * kDr, 13, -1.f, 2.f);
-    qcw = rand_f(mem, kQDim, 14, 0.5f, 1.f);
-    rcw = rand_f(mem, size_t(kNh) * kDr, 15, 0.5f, 1.f);
-    k_w = rand_f(mem, size_t(kKvDim) * kConv, 16, -0.3f, 0.6f);
-    v_w = rand_f(mem, size_t(kKvDim) * kConv, 17, -0.3f, 0.6f);
-    k_dyn = rand_f(mem, size_t(kMaxRows) * kNkv * kConv, 18, -0.2f, 0.4f);
-    v_dyn = rand_f(mem, size_t(kMaxRows) * kNkv * kConv, 19, -0.2f, 0.4f);
-    rel_bias = rand_f(mem, size_t(kExtent) * kDr, 20, -0.3f, 0.6f);
-    sink = rand_f(mem, size_t(kMaxRows) * kNh, 21, -0.5f, 1.f);
-    gate = rand_f(mem, size_t(kMaxRows) * kQDim, 22, -1.f, 2.f);
+    q_in = mem.floats(size_t(kMaxRows) * kQDim, 11, -1.f, 2.f);
+    kv_in = mem.floats(size_t(2) * kMaxRows * kKvDim, 12, -1.f, 2.f);
+    r_in = mem.floats(size_t(kMaxRows) * kNh * kDr, 13, -1.f, 2.f);
+    qcw = mem.floats(kQDim, 14, 0.5f, 1.f);
+    rcw = mem.floats(size_t(kNh) * kDr, 15, 0.5f, 1.f);
+    k_w = mem.floats(size_t(kKvDim) * kConv, 16, -0.3f, 0.6f);
+    v_w = mem.floats(size_t(kKvDim) * kConv, 17, -0.3f, 0.6f);
+    k_dyn = mem.floats(size_t(kMaxRows) * kNkv * kConv, 18, -0.2f, 0.4f);
+    v_dyn = mem.floats(size_t(kMaxRows) * kNkv * kConv, 19, -0.2f, 0.4f);
+    rel_bias = mem.floats(size_t(kExtent) * kDr, 20, -0.3f, 0.6f);
+    sink = mem.floats(size_t(kMaxRows) * kNh, 21, -0.5f, 1.f);
+    gate = mem.floats(size_t(kMaxRows) * kQDim, 22, -1.f, 2.f);
     qbuf = mem.zeroed<float>(size_t(kMaxRows) * kQDim);
     rel_q = mem.zeroed<float>(size_t(kMaxRows) * kNh * kDr);
     part = mem.zeroed<float>(2 * attention_partial_floats(kMaxRows, kNh, kHd, kRoundSplits));  // (and the far tiles')
@@ -96,15 +96,13 @@ struct Bench {
       k_relround_e4m3<<<1024, 256>>>(k, e, seed);
       k_relround_e4m3<<<1024, 256>>>(vv, e, seed + 1);
       v.kv.k = k, v.kv.v = vv;
-      v.kv.ks = rand_f(mem, size_t(slots) * kNkv, seed + 2, 0.001f, 0.002f);
-      v.kv.vs = rand_f(mem, size_t(slots) * kNkv, seed + 3, 0.001f, 0.002f);
+      v.kv.ks = mem.floats(size_t(slots) * kNkv, seed + 2, 0.001f, 0.002f);
+      v.kv.vs = mem.floats(size_t(slots) * kNkv, seed + 3, 0.001f, 0.002f);
     } else {
-      kv16 *k = mem.zeroed<kv16>(e), *vv = mem.zeroed<kv16>(e);
-      k_fill_kv<<<1024, 256>>>(k, e, seed, -0.5f, 1.f);
-      k_fill_kv<<<1024, 256>>>(vv, e, seed + 1, -0.5f, 1.f);
-      v.kv.k = k, v.kv.v = vv;
+      v.kv.k = mem.kv16s(e, seed, -0.5f, 1.f);
+      v.kv.v = mem.kv16s(e, seed + 1, -0.5f, 1.f);
     }
-    v.win = rand_f(mem, size_t(FLYX_ROUND_SLOTS) * kHist * kChannels, seed + 4, -0.5f, 1.f);
+    v.win = mem.floats(size_t(FLYX_ROUND_SLOTS) * kHist * kChannels, seed + 4, -0.5f, 1.f);
     v.replay = mem.zeroed<float>(size_t(kGdnReplaySlots) * kMaxRows * kChannels);
     return v;
   }

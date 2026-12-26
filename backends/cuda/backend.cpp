@@ -267,28 +267,30 @@ int fail_device_lost() {
   return FLYX_ERR_DEVICE;
 }
 
+// The device is lost to the process from here; `why` is the message of the first loss, kept for every later one.
+static int latch_device_lost(const std::string& why) {
+  {
+    std::lock_guard<std::mutex> lock(g_device_lost_mu);
+    if (g_device_lost_why.empty()) g_device_lost_why = why;
+  }
+  g_device_lost.store(true, std::memory_order_release);
+  return fail_device_lost();
+}
+
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
   if (context_failed(&device)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
   }
   if (dynamic_cast<const CudaContextFatal*>(&e)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
+  }
+  if (dynamic_cast<const DeviceStateLost*>(&e)) {
+    return latch_device_lost("the GPU no longer holds the loaded model (" + what + e.what() +
+                             "); every later call on the GPU is refused: restart flyx");
   }
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());
@@ -615,6 +617,14 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("fusion", &BackendOptions::fusion),
       flag_opt("sampled_last", &BackendOptions::sampled_last),
+      {"head_screen",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->head_screen_given = true;
+         return parse_flag_val(key, val, &o->head_screen, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.head_screen || o.head_screen_given) ? (o.head_screen ? "head_screen=1" : "head_screen=0") : "";
+       }},
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
@@ -647,6 +657,23 @@ const std::vector<OptionSpec>& option_specs() {
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
+      {"side_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->side_ahead_given = true;
+         return parse_flag_val(key, val, &o->side_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.side_ahead || o.side_ahead_given) ? (o.side_ahead ? "side_ahead=1" : "side_ahead=0") : "";
+       }},
+      {"scatter_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->scatter_ahead_given = true;
+         return parse_flag_val(key, val, &o->scatter_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.scatter_ahead || o.scatter_ahead_given) ? (o.scatter_ahead ? "scatter_ahead=1" : "scatter_ahead=0")
+                                                           : "";
+       }},
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),
       {"attention",
@@ -954,6 +981,26 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("mtp_ring", &KernelOptions::mtp_ring),
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
       kernel_flag_opt("kept_taps", &KernelOptions::kept_taps),
+      {"select_loads16",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->select_loads16_given = true;
+         return parse_flag_val(key, val, &o->kernels.select_loads16, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.select_loads16 && !o.select_loads16_given) return "";
+         return o.kernels.select_loads16 ? "select_loads16=1" : "select_loads16=0";
+       }},
+      kernel_flag_opt("fold_ahead", &KernelOptions::fold_ahead),
+      {"context_beside",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->context_beside_given = true;
+         return parse_flag_val(key, val, &o->kernels.context_beside, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.context_beside && !o.context_beside_given) return "";
+         return o.kernels.context_beside ? "context_beside=1" : "context_beside=0";
+       }},
+      kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
@@ -1028,6 +1075,10 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
       table_whole_opt("ahead_blocks", &KernelOptions::ahead_blocks, &BackendOptions::ahead_blocks_given, 0, 64),
+      table_whole_opt("gdn_ahead_blocks", &KernelOptions::gdn_ahead_blocks, &BackendOptions::gdn_ahead_blocks_given, 0,
+                      64),
+      table_whole_opt("mixer_ahead_blocks", &KernelOptions::mixer_ahead_blocks,
+                      &BackendOptions::mixer_ahead_blocks_given, 0, 64),
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
@@ -1370,8 +1421,19 @@ void take_table_counts(BackendOptions* r) {
   if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(own);
   r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(own);
   r->kernels.round_sandwich_q8 = gemm_tuning_round_sandwich_q8(own);
+  r->kernels.hc_down_slices = gemm_tuning_hc_down_slices(own);
+  r->kernels.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
+  r->kernels.moe_gu_units2 = gemm_tuning_moe_gu_units2(own);
+  r->kernels.selector_pairs = gemm_tuning_selector_pairs(own);
+  if (!r->select_loads16_given) r->kernels.select_loads16 = gemm_tuning_select_loads16(own);
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
+  if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
+  if (!r->scatter_ahead_given) r->scatter_ahead = gemm_tuning_scatter_ahead(own);
+  if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
+  if (!r->mixer_ahead_blocks_given) r->kernels.mixer_ahead_blocks = gemm_tuning_mixer_ahead_blocks(own);
+  if (!r->head_screen_given) r->head_screen = gemm_tuning_head_screen(own);
+  if (!r->context_beside_given) r->kernels.context_beside = gemm_tuning_context_beside(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a
@@ -1787,6 +1849,9 @@ void close_model(flyx_bmodel* m) {
   if (const uint64_t copied = m->late_copies.load(); m->verbose && copied)
     std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them\n",
                  static_cast<unsigned long long>(copied));
+  // (tests/e2e/expert_cache_test.cpp reads this line)
+  if (const long ahead = m->routed_ahead.load(); m->verbose && ahead)
+    std::fprintf(stderr, "flyx-cuda: %ld latent MoE blocks routed ahead of their mixers\n", ahead);
   // (tests/e2e/pass_gather_test.cpp reads this line: the prompt pass slices that copied their cold experts)
   if (m->verbose && (m->pass_gathers.load() || m->pass_gather_refusals.load() || m->pass_ring_bytes.load()))
     std::fprintf(stderr,
@@ -2265,9 +2330,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         m->paged->trim_host_pool_reclaiming(0);
       } else {
         const size_t cur_outside_pin = m->paged->transfer_engine().total_accounted_pinned_bytes();
-        const size_t plan_pin_cap = (plan->pinned_peak_bytes > 0) ? size_t(plan->pinned_peak_bytes)
-                                                                  : std::numeric_limits<size_t>::max();
-        const size_t tight_pin_cap = std::min(live_pinned_ceiling, plan_pin_cap);
+        const size_t tight_pin_cap =
+            std::min(live_pinned_ceiling, m->paged->warm_pinned_cap(plan->pinned_peak_bytes));
         const size_t tight_pool_cap =
             (tight_pin_cap < std::numeric_limits<size_t>::max())
                 ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)

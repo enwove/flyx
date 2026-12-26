@@ -193,10 +193,13 @@ struct L2Ranges {
 bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 // Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
 // launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
-// l2_warm's pieces from KernelOptions::ahead_blocks blocks at most, as many as the GPU's bus keeps up with; the
-// kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched: no
-// blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
-bool blocks_ahead(const L2Ranges& r, const Launch& L);
+// l2_warm's pieces from `blocks` blocks at most, as many as the GPU's bus keeps up with (the backend: the count of the
+// GPU's table or the options for the weights asked, KernelOptions::ahead_blocks a relative attention group's input
+// projections', gdn_ahead_blocks a gated delta net's output projection's, mixer_ahead_blocks a gated delta net or
+// attention block's input projection's); the kernel ends once its pieces are in, so the stream is one no other work
+// queues on.  False, nothing launched: no blocks to ask from (0), a GPU before sm_90,
+// no bytes.  Changes no result.
+bool blocks_ahead(const L2Ranges& r, const Launch& L, int blocks);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
 // normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (the MoE block's router_bias_on_logits,
@@ -594,10 +597,21 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
 
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
+// A prompt pass's grouping of its M routed pairs (eidx [M]; first >= 0: only those of experts [first, first + E), a
+// bank's) into sc's tasks of bm pairs (option moe_group_wide): one block of 1024 threads, or a cluster of such blocks
+// (passes take it where moe_group_cluster_takes(E)).  The same tasks either way; each expert's pairs fill its range in
+// an order of their own.  Explicit paths for tests; a cluster moe_group_cluster_takes refuses throws std::logic_error.
+void moe_group_pairs(const int* eidx, int M, int E, int bm, int first, const MoeScratch* sc, cudaStream_t st,
+                     bool cluster);
+// Whether the cluster groups E experts' pairs: sm_90 or later, a block's 3 E counts within the shared memory it may opt
+// in to, and a device that holds the cluster's eight blocks at once (a MIG slice may not).  Decided once for each E
+// (single-GPU backend).
+bool moe_group_cluster_takes(int E);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
-// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
-enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
+// nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the
+// 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;

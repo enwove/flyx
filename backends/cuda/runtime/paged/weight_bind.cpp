@@ -487,6 +487,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       obj.last_bound_base = target_base;
       any_ptr_changed = true;
     }
+    // DFlash2's selector codebooks: whether the block's drafts read them in host memory (DFlashBlock::sel_host),
+    // where its walk keeps the step kernel.
+    if (obj.dflash2_codebooks)
+      for (int blk : obj.blocks)
+        if (blk >= 0 && size_t(blk) < m->blocks.size())
+          if (auto* df = std::get_if<DFlashBlock>(&m->blocks[size_t(blk)])) df->sel_host = !resident && !streamed;
 
     const bool want_cpu_mlp = (rt.plan_phase() == 1u) && !resident && !streamed &&
                               rec.compute_target == FLYX_RES_COMPUTE_CPU && obj.kind == ObjectClass::dense_weights &&

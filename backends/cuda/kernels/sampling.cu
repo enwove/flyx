@@ -16,13 +16,16 @@ namespace flyx::cuda {
 namespace {
 
 // ---- head, drafter, bookkeeping -----------------------------------------------------------
+// choose_rows' kernels and k_accept wait (pdl_wait) before their first read, G's too: a launch may make each a
+// programmatic dependent of the kernel before it (`dependent`), which then starts while that one runs.
 constexpr int kArgChunk = 4096;
 
-// grid (rows, chunks); block 256.
+// grid (rows, chunks); block 256.  screened: a screen of the head chose where G screens (head_screen_pick).
 __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, int* pi, const DevGen* G,
-                                 const uint32_t* mask) {
+                                 const uint32_t* mask, int screened) {
   pdl_trigger();
-  if (G && G->temperature > 0.f) return;  // sampling: k_sample chooses
+  pdl_wait();
+  if (G && (G->temperature > 0.f || (screened && screens(G)))) return;  // sampling: k_sample chooses
   __shared__ float sv[256];
   __shared__ int si[256];
   const int r = blockIdx.x, b = blockIdx.y;
@@ -58,9 +61,10 @@ __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, 
   }
 }
 
-__global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* out, const DevGen* G) {
+__global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* out, const DevGen* G, int screened) {
   pdl_trigger();
-  if (G && G->temperature > 0.f) return;
+  pdl_wait();
+  if (G && (G->temperature > 0.f || (screened && screens(G)))) return;
   const int r = blockIdx.x;
   if (threadIdx.x != 0) return;
   float bv = -INFINITY;
@@ -454,6 +458,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_small(const float
                                                                      const uint32_t* mask, float* cz, int* ci, int* out,
                                                                      const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ unsigned long long sh_hist[256];
@@ -536,6 +541,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_small(const float
 __global__ void __launch_bounds__(kSamplePartThreads) k_sample_max(const float* logits, int ld, int V, int parts,
                                                                    const DevGen* G, float* cz) {
   pdl_trigger();
+  pdl_wait();
   if (!(G->temperature > 0.f)) return;
   const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
   const int span = (V + parts - 1) / parts;
@@ -552,6 +558,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_hist(const float*
                                                                     const uint32_t* mask, float* cz, int* ci,
                                                                     const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ int sh_cnt[kSampleBins];
@@ -613,6 +620,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_hist(const float*
 
 __global__ void __launch_bounds__(kSampleBins) k_sample_bins(int V, int parts, const DevGen* G, float* cz, int* ci) {
   pdl_trigger();
+  pdl_wait();
   if (!(G->temperature > 0.f)) return;
   __shared__ int sh_pref_cnt[kSampleBins];
   __shared__ uint64_t sh_pref_mass[kSampleBins];
@@ -728,6 +736,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_collect(const flo
                                                                        const DevGen* G, const uint32_t* mask, float* cz,
                                                                        int* ci, const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
@@ -791,6 +800,7 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_final(const float
                                                                      const uint32_t* mask, float* cz, int* ci, int* out,
                                                                      const TreeRows* tree, int tree_from) {
   pdl_trigger();
+  pdl_wait();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
   __shared__ uint32_t sh_k[kSamplePartThreads];
@@ -964,21 +974,23 @@ __global__ void __launch_bounds__(kSamplePartThreads) k_sample_final(const float
 
 void launch_sample(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                    const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
-                   int tree_from) {
+                   int tree_from, bool dependent) {
+  const dim3 threads(kSamplePartThreads);
   if (V < kSampleMultiMinV) {
-    k_sample_small<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree,
-                                                        tree_from);
+    launch_dependent_if(dependent, k_sample_small, dim3(rows), threads, 0, -1, st, logits, ld, V, P, base_add, G, mask,
+                        cz, ci, out, tree, tree_from);
     return;
   }
   const int parts = sample_parts_for(V);
-  k_sample_max<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, G, cz);
-  k_sample_hist<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
-                                                                  tree, tree_from);
-  k_sample_bins<<<rows, kSampleBins, 0, st>>>(V, parts, G, cz, ci);
-  k_sample_collect<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
-                                                                     tree, tree_from);
-  k_sample_final<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci, out, tree,
-                                                      tree_from);
+  const dim3 grid(parts, rows);
+  launch_dependent_if(dependent, k_sample_max, grid, threads, 0, -1, st, logits, ld, V, parts, G, cz);
+  launch_dependent_if(dependent, k_sample_hist, grid, threads, 0, -1, st, logits, ld, V, parts, P, base_add, G, mask,
+                      cz, ci, tree, tree_from);
+  launch_dependent_if(dependent, k_sample_bins, dim3(rows), dim3(kSampleBins), 0, -1, st, V, parts, G, cz, ci);
+  launch_dependent_if(dependent, k_sample_collect, grid, threads, 0, -1, st, logits, ld, V, parts, P, base_add, G,
+                      mask, cz, ci, tree, tree_from);
+  launch_dependent_if(dependent, k_sample_final, dim3(rows), threads, 0, -1, st, logits, ld, V, parts, P, base_add, G,
+                      mask, cz, ci, out, tree, tree_from);
 }
 
 // The best (value, index) of a block's candidates, one a thread (score_better's order), and the thread holding it.
@@ -1274,55 +1286,99 @@ __device__ flyx_round_result* new_entry(DevParams* P, flyx_round_result* ring) {
   return e;
 }
 
-// A sequence's accept of a chain round: k_accept's, and k_accept_seqs' for its sequence (the same code in both).
+// A sequence's accept of a chain round by one warp: k_accept's, and k_accept_seqs' for its sequence (the same code in
+// both).  ops::accepted_drafts' count from every draft's test at once (lane i drafts i and i + 32: a ballot, its first
+// miss), the entry new_entry's (zeroed, then its fields), and on lane 0 what goes in order: the reply's counts
+// (count_token), then the parameters (fold_due: P->fold_due, a round that accepts leaving its fold to the next round's
+// start).  The bytes of P, the ring and the reply are those one thread gives.  The reads that wait on nothing go out
+// together before the entry's first store (P's fields, the request's, the first kAcceptThreads choices (the round's
+// width + 1) and drafts a lane each, the drafts' confidences): the accept is a few round trips to memory, not one a
+// field.
+constexpr int kAcceptThreads = 32;
 __device__ __forceinline__ void accept_round(DevParams* P, const DevGen* G, const int* drafts, const int* choice,
                                              int width, flyx_round_result* ring, Reply reply,
-                                             const float* draft_prob, const float* draft_margin) {
-  flyx_round_result* e = new_entry(P, ring);
-  if (P->stopped) {
-    P->noop = 1;
-    e->stopped = 1;
-    e->position = P->position;
+                                             const float* draft_prob, const float* draft_margin, int fold_due) {
+  const int lane = int(threadIdx.x);
+  const unsigned long long seq = P->seq_no + 1;
+  const int stopped = P->stopped, position = P->position, round = P->round;
+  const int n_stop = G->n_stop, limit = G->limit, max_ctx = G->max_ctx;
+  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
+  static_assert(FLYX_MAX_ROWS <= kAcceptThreads, "a lane a draft's confidence");
+  const int c0 = lane <= width ? choice[lane] : 0, d0 = lane < width ? drafts[lane] : 0;
+  const float prob = draft_prob && lane < nc ? draft_prob[lane] : 0.f;
+  const float margin = draft_margin && lane < nc ? draft_margin[lane] : 0.f;
+  flyx_round_result* e = ring + (seq % kRing);
+  uint32_t* words = reinterpret_cast<uint32_t*>(e);
+  for (int i = lane; i < int(sizeof(flyx_round_result) / sizeof(uint32_t)); i += kAcceptThreads) words[i] = 0;
+  __syncwarp();  // the zeros before the fields, and every lane's reads of P before lane 0 writes it
+  if (stopped) {
+    if (lane == 0) {
+      P->seq_no = seq;
+      P->noop = 1;
+      e->seq_no = seq;
+      e->stopped = 1;
+      e->position = position;
+    }
     return;
   }
-  P->noop = 0;
-  const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
+  int n = width;
+  for (int base = 0; base < width; base += kAcceptThreads) {
+    const int i = base + lane;
+    bool miss = false;
+    if (i < width) {
+      const int c = base == 0 ? c0 : choice[i];
+      miss = (base == 0 ? d0 : drafts[i]) != c || ops::stop_token(G->stop, n_stop, c);
+    }
+    const unsigned misses = __ballot_sync(0xffffffffu, miss);
+    if (misses) {
+      n = base + __ffs(int(misses)) - 1;
+      break;
+    }
+  }
+  for (int i = lane; i <= n; i += kAcceptThreads) e->tokens[i] = i < kAcceptThreads ? c0 : choice[i];
+  for (int i = lane; i < width; i += kAcceptThreads)
+    e->drafts[i] = i < kAcceptThreads ? d0 : drafts[i], e->parents[i] = i - 1;
+  if (draft_prob && lane < nc) e->draft_prob[lane] = prob;
+  if (draft_margin && lane < nc) e->draft_margin[lane] = margin;
+  const int held = __shfl_sync(0xffffffffu, c0, n % kAcceptThreads);  // choice[n] where n < kAcceptThreads
+  if (lane != 0) return;
+  e->seq_no = seq;
   e->n_tokens = n + 1;
   e->n_accepted = n;
-  for (int i = 0; i <= n; ++i) {
-    e->tokens[i] = choice[i];
-    count_token(G, reply, choice[i]);
-  }
   e->n_drafts = width;
-  for (int i = 0; i < width; ++i) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
-  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
-  if (draft_prob)
-    for (int i = 0; i < nc; ++i) e->draft_prob[i] = draft_prob[i];
-  if (draft_margin)
-    for (int i = 0; i < nc; ++i) e->draft_margin[i] = draft_margin[i];
+  for (int i = 0; i <= n; ++i) count_token(G, reply, choice[i]);
+  const int last = n < kAcceptThreads ? held : choice[n], at = position + n + 1;
+  const int ends = ops::reply_ends(last, at, limit, max_ctx, G->stop, n_stop);
+  P->seq_no = seq;
+  P->noop = 0;
   P->last_n = n;
-  P->last_slot = flyx_round_slot(P->round);
-  P->last_round = P->round;
-  P->start = P->position;
-  P->position += n + 1;
-  P->anchor = choice[n];
-  P->round += 1;
-  P->stopped = ops::reply_ends(choice[n], P->position, G->limit, G->max_ctx, G->stop, G->n_stop);
-  e->stopped = P->stopped;
-  e->position = P->position;
+  P->last_slot = flyx_round_slot(round);
+  P->last_round = round;
+  P->start = position;
+  P->position = at;
+  P->anchor = last;
+  P->round = round + 1;
+  P->stopped = ends;
+  P->fold_due = fold_due;
+  e->stopped = ends;
+  e->position = at;
 }
 
+// block kAcceptThreads.
 __global__ void k_accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
-                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin) {
+                         flyx_round_result* ring, Reply reply, const float* draft_prob, const float* draft_margin,
+                         int fold_due) {
   pdl_trigger();
-  accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+  pdl_wait();
+  accept_round(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin, fold_due);
 }
 
-// grid: sequences; block 1.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta net).
+// grid: sequences; block kAcceptThreads.  Sequence blockIdx.x's accept (accept_seqs: sequences without a gated delta
+// net).
 __global__ void k_accept_seqs(const __grid_constant__ AcceptSeqs t) {
   pdl_trigger();
   const AcceptSeq& q = t.e[blockIdx.x];
-  accept_round(q.P, q.G, q.drafts, q.choice, q.width, q.ring, q.reply, q.draft_prob, q.draft_margin);
+  accept_round(q.P, q.G, q.drafts, q.choice, q.width, q.ring, q.reply, q.draft_prob, q.draft_margin, 0);
 }
 
 // grid: rows; block 1024.  A row's distribution for the relaxed acceptance rules (ops::relaxed_qualifies): with
@@ -1693,26 +1749,31 @@ __global__ void k_gather_accepted_logprobs(const DevParams* P, const DevGen* G, 
 void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* scratch, int* iscratch,
                  cudaStream_t st) {
   const int chunks = ceil_div(V, kArgChunk);
-  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, nullptr, nullptr);
-  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, nullptr);
+  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, nullptr, nullptr, 0);
+  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, nullptr, 0);
 }
 
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
-                 const TreeRows* tree, int tree_from) {
-  // Both paths are enqueued so a captured round serves greedy and sampled
-  // requests alike; each kernel reads G and returns early when not chosen.
-  const int chunks = ceil_div(V, kArgChunk);
-  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
-  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
-  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
+                 const TreeRows* tree, int tree_from, ChooseBy by, bool screened, bool dependent) {
+  // Each kernel reads G and returns early where it is not the way G chooses, the argmax also where the head's screen
+  // chose (screened).
+  if (by != ChooseBy::sampled) {
+    const int chunks = ceil_div(V, kArgChunk);
+    launch_dependent_if(dependent, k_argmax_partial, dim3(rows, chunks), dim3(256), 0, -1, st, logits, ld, V, scratch,
+                        iscratch, G, mask, int(screened));
+    launch_dependent_if(dependent, k_argmax_final, dim3(rows), dim3(32), 0, -1, st, scratch, iscratch, chunks, out, G,
+                        int(screened));
+  }
+  if (by != ChooseBy::greedy)
+    launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from, dependent);
 }
 
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
                  int tree_from) {
   if (rows <= 0 || !G || !P) return;
-  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
+  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from, false);
 }
 
 void penalize_rows(float* logits, int ld, int V, int rows, const DevGen* G, Reply reply, const int* drafts,
@@ -1746,8 +1807,9 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 
 void accept(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
             flyx_round_result* ring, Reply reply, cudaStream_t st, const float* draft_prob,
-            const float* draft_margin) {
-  k_accept<<<1, 1, 0, st>>>(P, G, drafts, choice, width, ring, reply, draft_prob, draft_margin);
+            const float* draft_margin, bool fold_due, bool dependent) {
+  launch_dependent_if(dependent, k_accept, dim3(1), dim3(kAcceptThreads), 0, -1, st, P, G, drafts, choice, width, ring,
+                      reply, draft_prob, draft_margin, int(fold_due));
 }
 
 void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
@@ -1756,7 +1818,7 @@ void accept_seqs(const AcceptSeq* seqs, int n, cudaStream_t st) {
     throw std::invalid_argument("accept_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
   AcceptSeqs t{};
   std::copy(seqs, seqs + n, t.e);
-  k_accept_seqs<<<n, 1, 0, st>>>(t);
+  k_accept_seqs<<<n, kAcceptThreads, 0, st>>>(t);
 }
 
 void accept_tree(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,

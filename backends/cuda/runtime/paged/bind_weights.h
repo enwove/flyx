@@ -204,6 +204,7 @@ struct PagedDenseTestBinding {
   uint8_t** target_ptr = nullptr;
   size_t fixup_offset = 0;
   bool gpu_accessible = true;
+  int dflash2_block = -1;        // >= 0: the selector codebooks of this DFlash2 block (DenseObject::dflash2_codebooks)
 };
 
 struct PagedExpertLayerTestBinding {

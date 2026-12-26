@@ -1636,7 +1636,8 @@ typedef struct {
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
  * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size).
  * FLYX_ERR_DEVICE (-3, ABI 62) signals that the device's context failed (CUDA's
- * "sticky" errors: an illegal address, a launch failure, an unknown error):
+ * "sticky" errors: an illegal address, a launch failure, an unknown error), or
+ * that a failed switch of plans left a weight with no copy to read:
  * the call that found it and every later one that touches the device return
  * it, memory() among them, so an engine can ask after any failure; only a new
  * process serves again.  A backend that never returns it is still conforming

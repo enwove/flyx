@@ -169,20 +169,39 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
   const Vec gv = down(dv, size_t(rows) * k);
   const Vec gp = down(dp, size_t(rows));
   const Vec gm = down(dm, size_t(rows));
-  {  // Partitioned select (with Scratch::q8) must match single-block k_draft_select (no q8) bit-for-bit.
+  {  // Partitioned select (with Scratch::q8) must match single-block k_draft_select (no q8) bit-for-bit: a scanner a
+     // thread of 2 loads in flight (TL's, the pick above), and 4 threads a scanner, each up to 16 (select_loads16),
+     // whose pool (the scratch's keys and indices between the two kernels) is the one-thread scanners' byte for byte.
+    const bool partitioned = V >= 16384 && TL.scratch->q8 && TL.scratch->q8_round_cap >= rows * kSelectPoolRowBytes;
+    const size_t pool_bytes = partitioned ? rows * kSelectPoolRowBytes : 0;
+    std::vector<uint8_t> pool(pool_bytes), pool16(pool_bytes);
+    if (partitioned) CK(cuda_copy(pool.data(), TL.scratch->q8, pool_bytes, cudaMemcpyDeviceToHost));
     Scratch no_q8 = *TL.scratch;
     no_q8.q8 = nullptr;
     no_q8.q8_round_cap = 0;
     Launch no_sc = TL;
     no_sc.scratch = &no_q8;
+    KernelOptions loads16 = *TL.opt;
+    loads16.select_loads16 = true;
+    Launch L16 = TL;
+    L16.opt = &loads16;
     int* di2 = dev<int>(size_t(rows) * k);
     float* dv2 = dev<float>(size_t(rows) * k);
     draft_pick(dx, K, h, dw, V, K, rows, k, di2, dv2, rough, no_sc, false);
     std::vector<int> gi2(size_t(rows) * k);
     CK(cuda_copy(gi2.data(), di2, gi2.size() * 4, cudaMemcpyDeviceToHost));
-    const bool sel_same = gi == gi2 && down(dv2, size_t(rows) * k) == gv;
+    const Vec gv2 = down(dv2, size_t(rows) * k);
+    const bool sel_same = gi == gi2 && gv2 == gv;
     std::printf("  %-4s %-48s\n", sel_same ? "ok" : "FAIL", "partitioned draft_select matches single-block bit-for-bit");
     g_fail += !sel_same;
+    draft_pick(dx, K, h, dw, V, K, rows, k, di2, dv2, rough, L16, false);
+    std::vector<int> gi16(size_t(rows) * k);
+    CK(cuda_copy(gi16.data(), di2, gi16.size() * 4, cudaMemcpyDeviceToHost));
+    if (partitioned) CK(cuda_copy(pool16.data(), TL.scratch->q8, pool_bytes, cudaMemcpyDeviceToHost));
+    const bool sel16_same = gi16 == gi2 && down(dv2, size_t(rows) * k) == gv2 && pool16 == pool;
+    std::printf("  %-4s %-48s\n", sel16_same ? "ok" : "FAIL",
+                partitioned ? "4 threads a scanner (select_loads16): the same pool" : "select_loads16: the same picks");
+    g_fail += !sel16_same;
     CK(cudaFree(di2));
     CK(cudaFree(dv2));
   }
@@ -675,6 +694,154 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
       CK(cudaFree(d_a));
       CK(cudaFree(d_b2));
     }
+    {  // a block drafter's round scratch (RowNeeds::select_q8: FLYX_MAX_ROWS pools): a round's rows at once on the
+       // partitioned selector, each row's candidates and count those of the one-block selector (a scratch without
+       // the room)
+      constexpr int Vs = 151936, Rs = FLYX_MAX_ROWS;
+      seed("draft_select_cands round rows");
+      Scratch room{}, none{};
+      room.q8 = dev<int8_t>(size_t(Rs) * kSelectPoolRowBytes);
+      room.q8_round_cap = size_t(Rs) * kSelectPoolRowBytes;
+      Launch Lr = TL, Ln = TL;
+      Lr.scratch = &room;
+      Ln.scratch = &none;
+      const std::vector<float> scores = as_f32(randv(size_t(Rs) * Vs, 3.0));
+      float *d_r = up_raw(scores), *d_n = up_raw(scores);
+      bool ok = draft_select_rows(Lr, Vs, Rs) == Rs;
+      draft_select_cands(d_r, Vs, Vs, Rs, Lr);
+      draft_select_cands(d_n, Vs, Vs, Rs, Ln);
+      const auto ra = down_raw(d_r, scores.size()), rn = down_raw(d_n, scores.size());
+      for (int r = 0; r < Rs; ++r) {
+        const int* ia = reinterpret_cast<const int*>(ra.data() + size_t(r) * Vs);
+        const int* ib = reinterpret_cast<const int*>(rn.data() + size_t(r) * Vs);
+        const int na = ia[2 * kDraftCandCap], nb = ib[2 * kDraftCandCap];
+        std::vector<int> ca(ia, ia + std::max(0, std::min(na, kDraftCandCap)));
+        std::vector<int> cb(ib, ib + std::max(0, std::min(nb, kDraftCandCap)));
+        std::sort(ca.begin(), ca.end());
+        std::sort(cb.begin(), cb.end());
+        ok = ok && na == nb && na >= kDraftCands && ca == cb;
+      }
+      std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "draft_select_cands: 16 rows partitioned == one block");
+      g_fail += !ok;
+      for (void* p : std::initializer_list<void*>{room.q8, d_r, d_n}) CK(cudaFree(p));
+    }
+    {  // the partitioned selector with a scanner's row over 4 threads, each with up to 16 loads in flight
+       // (KernelOptions::select_loads16), and on one of 2, at 1 to FLYX_MAX_ROWS rows: each row's pool (its keys and
+       // indices in the scratch) the same bytes, its candidates and count those of the one-block selector; rows of
+       // 248,320 scores (Qwen4-35B-A3B's head), and rows whose scan ends in single scores (151,935 of rows 151,936
+       // apart) or reads them one at a time (151,935 apart).  Then the same rows with equal scores that a scanner's
+       // threads hold at the top of its share (scores a thread's next read apart): six equal, the lowest four its
+       // best; a better one after four equal, then the lowest two; +0 and -0 in a share of -inf; two equal in a share
+       // of NaN, then none.  Each of those scanners' best are those of a reference: of equal scores the lower index,
+       // no NaN and no -inf.
+      seed("draft_select_cands loads in flight");
+      KernelOptions o2 = *TL.opt, o16 = *TL.opt;
+      o2.select_loads16 = false;
+      o16.select_loads16 = true;
+      const size_t pools = size_t(FLYX_MAX_ROWS) * kSelectPoolRowBytes;
+      Scratch room2{}, room16{}, none{};
+      room2.q8 = dev<int8_t>(pools);
+      room16.q8 = dev<int8_t>(pools);
+      room2.q8_round_cap = room16.q8_round_cap = pools;
+      Launch L2 = TL, L16 = TL, Ln = TL;
+      L2.opt = &o2;
+      L2.scratch = &room2;
+      L16.opt = &o16;
+      L16.scratch = &room16;
+      Ln.scratch = &none;
+      auto pool_bytes = [](const int8_t* p, int rows) {
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> v(size_t(rows) * kSelectPoolRowBytes);
+        CK(cuda_copy(v.data(), p, v.size(), cudaMemcpyDeviceToHost));
+        return v;
+      };
+      auto cands = [](const std::vector<float>& rows, int ld, int r) {  // a row's candidates in order, then the count
+        const int* c = reinterpret_cast<const int*>(rows.data() + size_t(r) * ld);
+        const int n = c[2 * kDraftCandCap];
+        std::vector<int> v(c, c + std::max(0, std::min(n, kDraftCandCap)));
+        std::sort(v.begin(), v.end());
+        v.push_back(n);
+        return v;
+      };
+      constexpr int kScanners = 1024, kBest = 4;  // the selector's scanners, the scores each keeps (draft_head.cu)
+      static_assert(kSelectPoolRowBytes == size_t(kScanners) * kBest * (sizeof(uint32_t) + sizeof(int)));
+      // A row's scanner of token t: of float4 t / 4 while the row is read in float4s, else of t itself (a scanner's
+      // threads take its reads in turn).  The planted scanners of row r are g .. g + 3.
+      auto scanner_of = [](int t, int V, int ld) {
+        const int V4 = ld % 4 == 0 ? V / 4 : 0;
+        return t < 4 * V4 ? (t / 4) % kScanners : (t - 4 * V4) % kScanners;
+      };
+      auto first_planted = [](int r) { return (37 + 101 * r) % (kScanners - 4); };
+      auto plant = [&](float* row, int V, int ld, int r) {
+        const int g = first_planted(r);
+        const bool in4 = ld % 4 == 0;
+        auto at = [&](int s, int k) {  // the scanner's k-th read of the planted ones, each on its next thread
+          return in4 ? 4 * (s + k * kScanners) + r % 4 : s + k * kScanners;
+        };
+        for (int t = 0; t < V; ++t) {
+          const int s = scanner_of(t, V, ld);
+          if (s == g + 2) row[t] = -INFINITY;
+          if (s == g + 3) row[t] = NAN;
+        }
+        const float equal6[6] = {64.f, 64.f, 64.f, 64.f, 64.f, 64.f}, later[6] = {70.f, 60.f, 60.f, 60.f, 60.f, 65.f};
+        const float zeros[5] = {-0.f, 0.f, -0.f, 0.f, 0.f};
+        for (int k = 0; k < 6; ++k) row[at(g, k)] = equal6[k], row[at(g + 1, k)] = later[k];
+        for (int k = 0; k < 5; ++k) row[at(g + 2, k)] = zeros[k];
+        row[at(g + 3, 1)] = row[at(g + 3, 3)] = 5.f;
+      };
+      auto reference_best = [&](const float* row, int V, int ld, int s) {  // indices, best first (none: INT_MAX)
+        std::vector<std::pair<float, int>> held;
+        for (int t = 0; t < V; ++t)
+          if (scanner_of(t, V, ld) == s && row[t] > -INFINITY) held.push_back({row[t], t});  // NaN: not > -inf
+        std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) {
+          return a.first > b.first || (a.first == b.first && a.second < b.second);
+        });
+        std::vector<int> best(kBest, INT_MAX);
+        for (int i = 0; i < kBest && i < int(held.size()); ++i) best[i] = held[i].second;
+        return best;
+      };
+      bool same_pools = true, same_cands = true, tied_best = true;
+      for (const auto& [V, ld] : {std::pair{248320, 248320}, std::pair{151935, 151936}, std::pair{151935, 151935}}) {
+        std::vector<float> scores = as_f32(randv(size_t(FLYX_MAX_ROWS) * ld, 3.0));
+        for (const bool tied : {false, true}) {
+          if (tied)
+            for (int r = 0; r < FLYX_MAX_ROWS; ++r) plant(scores.data() + size_t(r) * ld, V, ld, r);
+          for (int R = 1; R <= FLYX_MAX_ROWS; ++R) {
+            if (tied && R != 1 && R != FLYX_MAX_ROWS) continue;
+            const std::vector<float> rows(scores.begin(), scores.begin() + std::ptrdiff_t(R) * ld);
+            float *d2 = up_raw(rows), *d16 = up_raw(rows), *dn = up_raw(rows);
+            draft_select_cands(d2, ld, V, R, L2);
+            const auto pool2 = pool_bytes(room2.q8, R);
+            draft_select_cands(d16, ld, V, R, L16);
+            const auto pool16 = pool_bytes(room16.q8, R);
+            same_pools = same_pools && pool16 == pool2;
+            draft_select_cands(dn, ld, V, R, Ln);
+            const auto r2 = down_raw(d2, rows.size()), r16 = down_raw(d16, rows.size()), rn = down_raw(dn, rows.size());
+            for (int r = 0; r < R; ++r) {
+              const auto c2 = cands(r2, ld, r);
+              same_cands = same_cands && c2.back() >= kDraftCands && c2 == cands(r16, ld, r) && c2 == cands(rn, ld, r);
+              if (!tied) continue;
+              // the pools' indices: [R rows of keys][R rows of indices], a row's best i of scanner s at i 1024 + s
+              const int* idx = reinterpret_cast<const int*>(pool16.data()) + size_t(R + r) * kScanners * kBest;
+              for (int s = first_planted(r); s < first_planted(r) + 4; ++s) {
+                const std::vector<int> want = reference_best(rows.data() + size_t(r) * ld, V, ld, s);
+                for (int i = 0; i < kBest; ++i) tied_best = tied_best && idx[i * kScanners + s] == want[i];
+              }
+            }
+            for (void* p : std::initializer_list<void*>{d2, d16, dn}) CK(cudaFree(p));
+          }
+        }
+      }
+      std::printf("  %-4s %-48s\n", same_pools ? "ok" : "FAIL", "draft_select_cands: pools of 4 threads == of one");
+      std::printf("  %-4s %-48s\n", same_cands ? "ok" : "FAIL", "draft_select_cands: their candidates == one block");
+      std::printf("  %-4s %-48s\n", tied_best ? "ok" : "FAIL",
+                  "draft_select_cands: equal scores over a scanner's threads: the lower index first");
+      g_fail += !same_pools;
+      g_fail += !same_cands;
+      g_fail += !tied_best;
+      CK(cudaFree(room2.q8));
+      CK(cudaFree(room16.q8));
+    }
   }
 }
 
@@ -911,6 +1078,446 @@ void test_draft_pick_fp4() {
   }
   for (float* p : {drs, drows, dx, rough, dv, dxl, dy}) CK(cudaFree(p));
   for (void* p : std::initializer_list<void*>{dq, ds, dids, di, h.bits, h.scales}) CK(cudaFree(p));
+}
+
+// ---- a Q8_0 head held as planes (head_planes.cuh) -----------------------------------------------------------------
+namespace {
+
+// A Q8_0 head's file blocks on the device held as planes (BlockMat::planes), as the loader packs them.
+BlockMat up_planes(const std::vector<uint8_t>& file, int N, int K) {
+  const size_t n = size_t(N) * size_t(K / 32);
+  std::vector<uint8_t> payload(n * 32);
+  std::vector<uint16_t> scales(n);
+  blocks_pack(FLYX_DT_GGML_Q8_0, file.data(), n, payload.data(), scales.data());
+  head_planes_pack(payload.data(), size_t(N), K / 32);
+  BlockMat b{up_plane(payload), up_plane(scales), FLYX_DT_GGML_Q8_0, N};
+  b.q8 = b.planes = true;
+  return b;
+}
+
+// The rows the test scratch holds in 8 bits (blocks_stage: as a round's, round_q8_at, where round; else in K's order)
+// as float64 inputs, code times scale.
+Vec staged_inputs(int rows, int K, bool round) {
+  const int units = K / 32;
+  std::vector<int8_t> q(size_t(rows) * K);
+  std::vector<float> d(size_t(rows) * units);
+  CK(cudaDeviceSynchronize());
+  CK(cuda_copy(q.data(), TL.scratch->q8, q.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(d.data(), TL.scratch->q8_scale, d.size() * 4, cudaMemcpyDeviceToHost));
+  Vec x(size_t(rows) * K);
+  for (int r = 0; r < rows; ++r)
+    for (int u = 0; u < units; ++u) {
+      const int span = u >> 5, in_span = std::min(32, units - 32 * span);
+      for (int e = 0; e < 32; ++e) {
+        const size_t at = round ? size_t(span) * 1024 + size_t(e >> 4) * 16 * in_span + 16 * (u & 31) + (e & 15)
+                                : size_t(32 * u + e);
+        x[size_t(r) * K + 32 * u + e] = double(q[size_t(r) * K + at]) * d[size_t(r) * units + u];
+      }
+    }
+  return x;
+}
+
+// y = W x in float64 for the head's file blocks (34 bytes a group: binary16 d, then 32 codes).
+Vec head_ref(const std::vector<uint8_t>& file, int N, int K, const Vec& x, int rows) {
+  const int units = K / 32;
+  Vec y(size_t(rows) * N);
+  std::vector<double> w(K);
+  for (int n = 0; n < N; ++n) {
+    for (int u = 0; u < units; ++u) {
+      const uint8_t* b = file.data() + (size_t(n) * units + u) * 34;
+      uint16_t d16;
+      std::memcpy(&d16, b, 2);
+      for (int e = 0; e < 32; ++e) w[size_t(32 * u + e)] = from_f16(d16) * double(int8_t(b[2 + e]));
+    }
+    for (int r = 0; r < rows; ++r) {
+      double a = 0;
+      for (int k = 0; k < K; ++k) a += w[size_t(k)] * x[size_t(r) * K + k];
+      y[size_t(r) * N + n] = a;
+    }
+  }
+  return y;
+}
+
+bool same_bits(const float* a, const float* b, size_t n) {
+  std::vector<float> ha(n), hb(n);
+  CK(cudaDeviceSynchronize());
+  CK(cuda_copy(ha.data(), a, n * 4, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(hb.data(), b, n * 4, cudaMemcpyDeviceToHost));
+  return std::memcmp(ha.data(), hb.data(), n * 4) == 0;
+}
+
+// Token t's group u of a head's file blocks: binary16 d, the codes.
+void put_group(std::vector<uint8_t>& file, int K, int t, int u, uint16_t d16, const int8_t* codes) {
+  uint8_t* b = file.data() + (size_t(t) * (K / 32) + u) * 34;
+  std::memcpy(b, &d16, 2);
+  std::memcpy(b + 2, codes, 32);
+}
+
+// The launches of body (on stream st) as a captured graph's nodes.
+template <class Body>
+int graph_nodes(cudaStream_t st, Body&& body) {
+  cudaGraph_t g;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  body();
+  CK(cudaStreamEndCapture(st, &g));
+  size_t n = 0;
+  CK(cudaGraphGetNodes(g, nullptr, &n));
+  CK(cudaGraphDestroy(g));
+  return int(n);
+}
+
+// A request's parameters on the device (DevGen): a temperature (0: greedy) and whether row 0 has a mask.
+DevGen* request(float temperature, bool mask) {
+  DevGen g{};
+  g.temperature = temperature;
+  g.top_p = temperature > 0.f ? 0.9f : 1.f;
+  g.seed = 4242;
+  g.mask = mask;
+  DevGen* d = dev<DevGen>(1);
+  CK(cuda_copy(d, &g, sizeof(g), cudaMemcpyHostToDevice));
+  return d;
+}
+
+}  // namespace
+
+// A Q8_0 head held as planes: the planes as documented (head_planes_pack and back); its GEMM bit for bit the file
+// layout's for rounds of 1..16 rows (dp4a and the tensor cores), passes (k_gemm_blocks_q8's runs) and wide rounds of
+// 17..64 rows 16 rows a launch and kRoundWideRows (k_planes_split: a launch a part, as the file layout's split kernel
+// where it is compiled), written and onto y, and against float64; its embedding and candidates' dots bit for bit; and
+// head_screen_pick's tokens those of argmax_rows over the file layout's logits for every round of 1..kHeadScreenRows
+// rows (each row's token the same in every round), its upper bounds above every logit; with a request (HeadPick::G)
+// and choose_rows told the round was screened, the tokens of the request's choice over the file layout's logits:
+// greedy the screen's (the GEMM's kernel does nothing), sampled and greedy with a mask choose_rows' on the logits
+// (the screen's kernels do nothing), the logits the file layout's bits.  The heads: random codes with planted best
+// tokens a row (equal copies of the best below and above it: the lowest wins; a copy with one code one step up: it
+// wins), every code's top six bits zero (every token a candidate), rows of an input scale past the screen's range and
+// of an infinite one (no logit a number: token 0); widths of 3 groups, 8, 64 and 160 (a lane's groups one, two and
+// five).
+void test_head_screen() {
+  std::printf("head screen on a Q8_0 head held as planes\n");
+  expect_dependents_start_early();
+  seed("head_screen");
+  constexpr int kWideRows = FLYX_MAX_WIDE_ROWS;
+  // A scratch of its own whose rounds stage a wide round's rows, and a stream to capture launches on.
+  const int k_most = 5120;
+  ScratchRoom room;
+  room.round_q8 = size_t(kWideRows) * k_most;
+  room.wide_rows = kRoundWideRows;
+  const size_t wide_bytes = scratch_bytes(16, k_most, true, false, true, true, kPlanesStaged, room);
+  unsigned char* wide_mem = dev<unsigned char>(wide_bytes);
+  CK(cudaMemset(wide_mem, 0, wide_bytes));  // the tiles' counters start at zero
+  const Scratch wide_sc = scratch_carve(wide_mem, wide_bytes, 16, k_most, true, false, true, true, kPlanesStaged, room);
+  KernelOptions strips = *TL.opt, at_once = *TL.opt;
+  strips.round_wide = 16;
+  at_once.round_wide = kRoundWideRows;
+  Launch L16 = TL, LW = TL;  // a wide round's launches: 16 rows a launch, and the rows a launch takes
+  L16.scratch = LW.scratch = &wide_sc;
+  L16.round_rows = LW.round_rows = true;
+  L16.opt = &strips;
+  LW.opt = &at_once;
+  cudaStream_t cst;
+  CK(cudaStreamCreateWithFlags(&cst, cudaStreamNonBlocking));
+  {  // the planes: head_planes_pack's words as the layout says, and back
+    const int units = 5, rows = 3;
+    std::vector<uint8_t> codes(size_t(rows) * units * 32);
+    for (auto& c : codes) c = uint8_t(rng());
+    std::vector<uint8_t> planes = codes;
+    head_planes_pack(planes.data(), rows, units);
+    bool ok = true;
+    for (int n = 0; n < rows; ++n)
+      for (int u = 0; u < units; ++u)
+        for (int e = 0; e < 32; ++e) {
+          const uint8_t* row = planes.data() + size_t(n) * units * 32;
+          const int c = int8_t(codes[(size_t(n) * units + u) * 32 + e]);
+          const int q = e / 16, i = (e / 4) % 4, byte = e % 4;
+          auto high = [&](int a) {
+            return a < 4 ? row[16 * u + 4 * a + byte] : row[16 * units + 8 * u + 4 * (a - 4) + byte];
+          };
+          const int low = (row[24 * units + 8 * u + 4 * q + byte] >> (2 * i)) & 3;
+          const int top = i < 3 ? high(3 * q + i) >> 2
+                                : ((high(3 * q) & 3) | (high(3 * q + 1) & 3) << 2 | (high(3 * q + 2) & 3) << 4);
+          ok = ok && (int8_t(uint8_t(top << 2)) >> 2) == (c >> 2) && low == (c & 3);
+        }
+    head_planes_unpack(planes.data(), rows, units);
+    ok = ok && planes == codes;
+    std::printf("  %-4s %-60s\n", ok ? "ok" : "FAIL", "planes: every code's top six and low two bits, and back");
+    g_fail += !ok;
+    const bool fit = head_planes_fit(FLYX_DT_GGML_Q8_0, 32) && head_planes_fit(FLYX_DT_GGML_Q8_0, kHeadPlanesMostK) &&
+                     !head_planes_fit(FLYX_DT_GGML_Q8_0, kHeadPlanesMostK + 32) &&
+                     !head_planes_fit(FLYX_DT_GGML_Q8_0, 48) && !head_planes_fit(FLYX_DT_GGML_Q4_0, 2048);
+    std::printf("  %-4s %-60s\n", fit ? "ok" : "FAIL", "head_planes_fit: Q8_0, K a multiple of 32 up to the most");
+    g_fail += !fit;
+  }
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  struct Case {
+    int N, K;
+    bool low_only;  // every code's top six bits zero, one scale: the screen keeps every token
+  };
+  for (const Case cs : {Case{9000, 2048, false}, Case{1500, 96, false}, Case{700, 5120, false},
+                        Case{9000, 256, true}}) {
+    const int N = cs.N, K = cs.K, units = K / 32, most = FLYX_MAX_ROWS;
+    const std::string tag = std::to_string(N) + " x " + std::to_string(K) + (cs.low_only ? ", low bits alone" : "");
+    std::vector<uint8_t> file = random_blocks(bt, size_t(N) * units);
+    const Vec x = randv(size_t(kWideRows) * K);
+    if (cs.low_only) {
+      const uint16_t d16 = to_f16(1.0 / 16);
+      for (int n = 0; n < N; ++n)
+        for (int u = 0; u < units; ++u) {
+          int8_t c[32];
+          for (auto& v : c) v = int8_t(rng() & 3);
+          put_group(file, K, n, u, d16, c);
+        }
+    } else {  // row r's best token t: its codes x's own; t - 3 and t + 2 copies of it, t + 1 one code one step up
+      for (int r = 0; r < most; ++r) {
+        const int t = 11 + r * ((N - 40) / most);
+        const uint16_t d16 = to_f16(1.0 / 16);
+        for (int u = 0; u < units; ++u) {
+          double amax = 0;
+          for (int e = 0; e < 32; ++e) amax = std::max(amax, std::fabs(x[size_t(r) * K + 32 * u + e]));
+          int8_t c[32];
+          for (int e = 0; e < 32; ++e) {
+            const double v = std::nearbyint(126.0 * x[size_t(r) * K + 32 * u + e] / amax);
+            c[e] = int8_t(std::max(-126.0, std::min(126.0, v)));
+          }
+          put_group(file, K, t, u, d16, c);
+          if (r % 2 == 0) {
+            put_group(file, K, t - 3, u, d16, c);
+            put_group(file, K, t + 2, u, d16, c);
+          } else {
+            if (u == units / 2) {  // the group's largest input: its 8-bit code is +-127, the step adds to the logit
+              int e = 0;
+              for (int i = 1; i < 32; ++i)
+                if (std::fabs(x[size_t(r) * K + 32 * u + i]) > std::fabs(x[size_t(r) * K + 32 * u + e])) e = i;
+              c[e] = int8_t(c[e] + (c[e] > 0 ? 1 : -1));
+            }
+            put_group(file, K, t + 1, u, d16, c);
+          }
+        }
+      }
+    }
+    const BlockMat W = [&] {
+      BlockMat b = up_blocks(bt.dtype, file, N);
+      b.q8 = true;
+      return b;
+    }();
+    const BlockMat P = up_planes(file, N, K);
+    float* dx = up(x);
+    float *y0 = dev<float>(size_t(kWideRows) * N), *y1 = dev<float>(size_t(kWideRows) * N);
+    float* ystart = dev<float>(size_t(kWideRows) * N);
+    {
+      const Vec v = randv(size_t(kWideRows) * N);
+      const auto f = as_f32(v);
+      CK(cuda_copy(ystart, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+    }
+    // The GEMM: rounds of 1..16 rows, wide rounds, passes.
+    bool bits = true;
+    auto both = [&](int rows, const Launch& L, bool acc) {
+      blocks_stage(dx, K, K, rows, L, true);
+      for (float* y : {y0, y1}) CK(cuda_copy(y, ystart, size_t(rows) * N * 4, cudaMemcpyDeviceToDevice));
+      gemm_blocks_staged(W, K, y0, N, rows, acc, L);
+      gemm_blocks_staged(P, K, y1, N, rows, acc, L);
+      return same_bits(y0, y1, size_t(rows) * N);
+    };
+    for (int rows = 1; rows <= most; ++rows)
+      for (bool acc : {false, true}) bits = bits && both(rows, TL, acc);
+    std::printf("  %-4s %s: rounds of 1..16 rows, written and onto y: the file layout's bits\n", bits ? "ok" : "FAIL",
+                tag.c_str());
+    g_fail += !bits;
+    {  // wide rounds: their parts 16 rows a launch, and kRoundWideRows (k_planes_split where K / 32 is even)
+      bool wide_bits = true;
+      for (const Launch* L : {&L16, &LW})
+        for (int rows : {17, 24, 31, 32, 33, 40, 48, 63, 64})
+          for (bool acc : {false, true}) wide_bits = wide_bits && both(rows, *L, acc);
+      std::printf("  %-4s %s: wide rounds of 17..%d rows, 16 and %d rows a launch, written and onto y: the file "
+                  "layout's bits\n", wide_bits ? "ok" : "FAIL", tag.c_str(), kWideRows, kRoundWideRows);
+      g_fail += !wide_bits;
+      if (units % 2 == 0) {  // the head read once for a part of more than 16 rows, as the file layout's split kernel
+        // (which reads it once where it is compiled for this GPU's architecture: blocks_round_wide)
+        const bool file_once = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
+        std::string counts;
+        bool same = true;
+        for (int rows : {24, 32, 48, 64}) {
+          Launch on = LW;
+          on.st = cst;
+          const int file = graph_nodes(cst, [&] { gemm_blocks_staged(W, K, y0, N, rows, false, on); });
+          const int planes = graph_nodes(cst, [&] { gemm_blocks_staged(P, K, y1, N, rows, false, on); });
+          same = same && planes == (rows + kRoundWideRows - 1) / kRoundWideRows && (!file_once || planes == file);
+          counts += (counts.empty() ? "" : ", ") + std::to_string(planes) + "/" + std::to_string(file);
+        }
+        std::printf("  %-4s %s: wide rounds of 24, 32, 48, 64 rows: a launch a part of %d rows%s (launches on the "
+                    "planes / the file layout: %s)\n", same ? "ok" : "FAIL", tag.c_str(), kRoundWideRows,
+                    file_once ? ", as the file layout's" : "", counts.c_str());
+        g_fail += !same;
+      }
+    }
+    bool pass_bits = true;
+    for (int rows : {20, 32})
+      for (bool acc : {false, true}) pass_bits = pass_bits && both(rows, TL, acc);
+    const int runs = gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N, K);
+    std::printf("  %-4s %s: passes of 20 and 32 rows (%d run%s of K), written and onto y: the file layout's bits\n",
+                pass_bits ? "ok" : "FAIL", tag.c_str(), runs, runs == 1 ? "" : "s");
+    g_fail += !pass_bits;
+    if (!cs.low_only) {
+      for (const bool round : {true, false}) {
+        const int rows = round ? most : 20;
+        blocks_stage(dx, K, K, rows, TL, true);
+        const Vec want = head_ref(file, N, K, staged_inputs(rows, K, round), rows);
+        gemm_blocks_staged(P, K, y1, N, rows, false, TL);
+        expect(tag + (round ? ": a round of 16 rows" : ": a pass of 20 rows") + " against float64",
+               down(y1, size_t(rows) * N), want, 1e-5);
+      }
+    }
+    // The choice.
+    const int chunks = (N + kHeadPickChunk - 1) / kHeadPickChunk;
+    HeadPick pick;
+    pick.bounds = dev<float>(size_t(most) * head_screen_parts(N));
+    pick.part_v = dev<float>(size_t(most) * chunks);
+    pick.part_i = dev<int>(size_t(most) * chunks);
+    pick.choice = dev<int>(most);
+    float* av = dev<float>(size_t(most) * chunks);
+    int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
+    bool tokens = true, bounded = true, alone = true;
+    std::vector<int> all;
+    for (int rows = kHeadScreenRows; rows >= 1; --rows) {
+      blocks_stage(dx, K, K, rows, TL, true);
+      gemm_blocks_staged(W, K, y0, N, rows, false, TL);
+      argmax_rows(y0, N, N, want_choice, rows, av, ai, 0);
+      head_screen_pick(P, K, N, rows, y1, N, pick, TL);
+      const std::vector<int> got = down_i(pick.choice, rows), want = down_i(want_choice, rows);
+      tokens = tokens && got == want;
+      if (rows == kHeadScreenRows) all = got;
+      alone = alone && std::equal(got.begin(), got.end(), all.begin());
+      const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
+      for (size_t i = 0; i < lg.size(); ++i) bounded = bounded && hi[i] >= lg[i];
+      if (rows == kHeadScreenRows && !cs.low_only)
+        for (int r = 0; r < rows; ++r) {  // the planted best: the lowest of the equal copies, the step up
+          const int t = 11 + r * ((N - 40) / most);
+          tokens = tokens && got[size_t(r)] == (r % 2 == 0 ? t - 3 : t + 1);
+        }
+    }
+    std::printf("  %-4s %s: screen, rounds of 1..%d rows: argmax_rows' tokens, each row's in every round\n",
+                tokens && alone ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows);
+    g_fail += !(tokens && alone);
+    std::printf("  %-4s %s: screen, the upper bounds above every logit\n", bounded ? "ok" : "FAIL", tag.c_str());
+    g_fail += !bounded;
+    {  // a captured round's request: greedy, sampled, greedy with a mask on row 0 (every third token)
+      DevParams* dP = params(37);
+      DevGen *greedy = request(0.f, false), *sampled = request(0.8f, false), *masked = request(0.f, true);
+      std::vector<uint32_t> words(size_t(N + 31) / 32);
+      for (int v = 0; v < N; ++v)
+        if (v % 3 == 1) words[size_t(v) / 32] |= 1u << (v % 32);
+      uint32_t* mask = up_plane(words);
+      float *cz = dev<float>(size_t(kHeadScreenRows) * N), *cz2 = dev<float>(size_t(kHeadScreenRows) * N);
+      int *ci = dev<int>(size_t(kHeadScreenRows) * N), *ci2 = dev<int>(size_t(kHeadScreenRows) * N);
+      int *chosen = dev<int>(kHeadScreenRows), *want_rows = dev<int>(kHeadScreenRows);
+      // what the kernel before a dependent choose_rows writes late (write_late): the logits, the request, its mask and
+      // the round's parameters
+      float* y1_late = dev<float>(size_t(kHeadScreenRows) * N);
+      DevGen* G_late = dev<DevGen>(1);
+      uint32_t* mask_late = up_plane(words);
+      DevParams* P_late = params(37);
+      bool screened = true, sampled_same = true, masked_same = true;
+      for (int rows = 1; rows <= kHeadScreenRows; ++rows) {
+        blocks_stage(dx, K, K, rows, TL, true);
+        gemm_blocks_staged(W, K, y0, N, rows, false, TL);  // the file layout's logits
+        for (DevGen* G : {greedy, sampled, masked}) {
+          const std::vector<int> untouched(size_t(rows), -7);
+          CK(cuda_copy(chosen, untouched.data(), untouched.size() * 4, cudaMemcpyHostToDevice));
+          const HeadPick on{cz, av, ai, chosen, G};
+          head_screen_pick(P, K, N, rows, y1, N, on, TL);
+          const bool left = down_i(chosen, rows) == untouched;  // the screen's kernels did nothing
+          // rounds of even rows: choose_rows' kernels programmatic dependents of the one before, as a round's are, the
+          // first of a kernel that writes what they read late, poisoned until then
+          const bool dependent = rows % 2 == 0;
+          if (dependent) {
+            const size_t ny = size_t(rows) * N * sizeof(float);
+            CK(cuda_copy(y1_late, y1, ny, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(G_late, G, sizeof(DevGen), cudaMemcpyDeviceToDevice));
+            const LateSpan spans[] = {{y1, y1_late, ny},
+                                      {G, G_late, sizeof(DevGen)},
+                                      {mask, mask_late, words.size() * sizeof(uint32_t)},
+                                      {dP, P_late, sizeof(DevParams)}};
+            write_late(spans, 4, late_stream());
+          }
+          choose_rows(y1, N, N, rows, dP, 1, G, mask, cz, ci, av, ai, chosen, dependent ? late_stream() : nullptr,
+                      nullptr, 0, ChooseBy::either, true, dependent);
+          const std::vector<int> got = down_i(chosen, rows);
+          if (G == greedy) {
+            argmax_rows(y0, N, N, want_rows, rows, av, ai, 0);
+            const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
+            bool above = true;
+            for (size_t i = 0; i < lg.size(); ++i) above = above && hi[i] >= lg[i];
+            // (the bounds, not the logits: the GEMM's kernel did nothing)
+            screened = screened && !left && above && !same_bits(y0, y1, size_t(rows) * N) &&
+                       got == down_i(want_rows, rows);
+          } else {
+            choose_rows(y0, N, N, rows, dP, 1, G, mask, cz2, ci2, av, ai, want_rows, 0);
+            const bool ok = left && same_bits(y0, y1, size_t(rows) * N) && got == down_i(want_rows, rows);
+            (G == sampled ? sampled_same : masked_same) &= ok;
+          }
+        }
+      }
+      std::printf("  %-4s %s: a request's choice, rounds of 1..%d rows: greedy the screen's (no logits), sampled and "
+                  "greedy with a mask choose_rows' on the file layout's logits%s%s%s\n",
+                  screened && sampled_same && masked_same ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows,
+                  screened ? "" : " (greedy differs)", sampled_same ? "" : " (sampled differs)",
+                  masked_same ? "" : " (masked differs)");
+      g_fail += !(screened && sampled_same && masked_same);
+      for (void* p : std::initializer_list<void*>{dP, greedy, sampled, masked, mask, cz, cz2, ci, ci2, chosen,
+                                                  want_rows, y1_late, G_late, mask_late, P_late})
+        CK(cudaFree(p));
+    }
+    if (!cs.low_only && K == 2048) {  // rows of an input scale past the screen's range and of an infinite one
+      Vec xs(x.begin(), x.begin() + size_t(3) * K);
+      xs[size_t(1) * K + 70] = 1e20;
+      xs[size_t(2) * K + 7] = std::numeric_limits<double>::infinity();
+      float* dxs = up(xs);
+      blocks_stage(dxs, K, K, 3, TL, true);
+      gemm_blocks_staged(W, K, y0, N, 3, false, TL);
+      argmax_rows(y0, N, N, want_choice, 3, av, ai, 0);
+      head_screen_pick(P, K, N, 3, y1, N, pick, TL);
+      const std::vector<int> got = down_i(pick.choice, 3), want = down_i(want_choice, 3);
+      const bool ok = got == want && want[2] == 0;
+      std::printf("  %-4s %s: screen, a row's input scale past 2^56 and an infinite one: argmax_rows' tokens "
+                  "(%d %d %d; %d %d %d)\n", ok ? "ok" : "FAIL", tag.c_str(), got[0], got[1], got[2], want[0], want[1],
+                  want[2]);
+      g_fail += !ok;
+      CK(cudaFree(dxs));
+    }
+    {  // the embedding and the candidates' dots: the file layout's bits
+      const int rows = 3, cap = 24;
+      std::vector<int> ids(size_t(rows) * 8);
+      for (size_t i = 0; i < ids.size(); ++i) ids[i] = int(rng() % uint32_t(N));
+      int* dids = up_plane(ids);
+      float *e0 = dev<float>(ids.size() * K), *e1 = dev<float>(ids.size() * K);
+      embed_blocks(dids, W, K, e0, int(ids.size()), 0);
+      embed_blocks(dids, P, K, e1, int(ids.size()), 0);
+      bool same = same_bits(e0, e1, ids.size() * K);
+      const size_t ld = 3 * cap;
+      std::vector<int> buf(size_t(rows) * ld, 0);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cap; ++c) buf[size_t(r) * ld + c] = int(rng() % uint32_t(N));
+        buf[size_t(r) * ld + 2 * cap] = r == 1 ? 9 : cap;
+      }
+      int *b0 = up_plane(buf), *b1 = up_plane(buf);
+      dots_blocks(W, K, b0, b0 + 2 * cap, reinterpret_cast<float*>(b0 + cap), ld, cap, dx, K, rows, 0);
+      dots_blocks(P, K, b1, b1 + 2 * cap, reinterpret_cast<float*>(b1 + cap), ld, cap, dx, K, rows, 0);
+      same = same && down_i(b0, buf.size()) == down_i(b1, buf.size());
+      std::printf("  %-4s %s: embed_blocks and dots_blocks: the file layout's bits\n", same ? "ok" : "FAIL",
+                  tag.c_str());
+      g_fail += !same;
+      for (void* p : std::initializer_list<void*>{dids, e0, e1, b0, b1}) CK(cudaFree(p));
+    }
+    for (void* p : std::initializer_list<void*>{dx, y0, y1, ystart, pick.bounds, pick.part_v, pick.part_i,
+                                                pick.choice, av, ai, want_choice})
+      CK(cudaFree(p));
+    for (const BlockMat& b : {W, P}) {
+      CK(cudaFree(const_cast<uint8_t*>(b.data)));
+      CK(cudaFree(const_cast<uint16_t*>(b.scales)));
+    }
+  }
+  CK(cudaStreamDestroy(cst));
+  CK(cudaFree(wide_mem));
 }
 
 }  // namespace flyx::optest

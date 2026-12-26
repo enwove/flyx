@@ -83,7 +83,9 @@ class PlePrefetcher {
   // Early prefill prefetch (flyx_backend_api::prefetch_inputs, FLYX_PREFETCH_PLE): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
   // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  When an earlier prefetch already
   // covers a prefix of [pos0, pos0 + n), that prefix stays in flight and only the remaining tail is queued into a
-  // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries.
+  // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries; where that
+  // slot already holds the tail's first rows and the two slots hold more rows from pos0 than the prompt's widest pass
+  // so far, it stays too and the rest waits until it is promoted.
   // begin_prefill reuses matching batches with zero re-hash or re-read.  Best-effort: never throws.
   void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                        const int32_t* prev_tokens, int32_t n_prev) noexcept;
@@ -264,6 +266,7 @@ class PlePrefetcher {
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
   bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
   Stats stats_;
+  int32_t widest_pass_ = 0;   // the widest pass begin_prefill took since end_prefill (prefetch_prompt's rule)
   uint64_t generation_ = 0;   // the last read's Offer::generation
   std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
 };

@@ -837,6 +837,73 @@ void test_sparse_index_prefill_tc() {
                     (void*)dq, (void*)dg})
       if (p) cudaFree(p);
   }
+
+  // A pass's rows in one launch against launches of 512 rows and of 264 (the union kernel's blocks of 8 from the pass's
+  // first row, its last chunk of 512 on the per-row kernels where it is short), and against the pass as a hosted QSA
+  // layer attends it (its K/V in a QSA cache's cells, qsa_cells: kQsaCacheTile rows a launch, the pass's rows in
+  // total_rows): bit for bit, where the last chunk is short (1100 rows: 76) and where it is not (1300: 276), in each
+  // form of the union kernel (e4m3 from sm_90, binary16 on every GPU).
+  for (const int RW : {1100, 1300})
+    for (const int form : {kQsaUnionE4m3, kQsaUnionF16}) {
+      if (form == kQsaUnionE4m3 && !sm90_or_newer()) continue;
+      constexpr int nh = 16, nkv = 2, hd = 256, keep_u = 64;
+      seed("qsa prefill union launches", nh, nkv, hd, RW, form);
+      const int positions = base + RW, max_groups = positions / G + 2, ld = nh * hd;
+      const SparseIndex ixu{D, Q, G, keep_u, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones,
+                            1e-6f, 0.f};
+      std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+      Vec packed = randv(size_t(RW) * (Q + 1) * D);
+      for (double& x : packed) x = double(float(x));
+      const Vec q = randv(size_t(RW) * nh * hd), gate = randv(size_t(RW) * ld);
+      const TestKv tkv = make_test_kv(positions, nkv, hd, true);
+      KernelOptions ko = opts(TL);
+      ko.qsa_union = form;
+      Launch RL = TL;
+      RL.opt = &ko;
+      const std::string tag =
+          "qsa prefill R=" + std::to_string(RW) + " union=" + (form == kQsaUnionE4m3 ? "e4m3" : "f16");
+      float* scores = dev<float>(size_t(kIndexTile) * max_groups);
+      int* selected = dev<int>(size_t(RW) * keep_u);
+      float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
+      float *dq = up(q), *dg = up(gate);
+      DevParams* pb = params(base);
+      const int launches[] = {RW, 512, 264};
+      Vec got[3];
+      std::vector<int> sel;  // every row's selections: the one launch's
+      for (int l = 0; l < 3; ++l) {
+        IndexCache c = make_index_cache(max_groups, 2048, D, kIndexFp32);
+        upload_index_prefix(ixu, c, raw_keys, base);
+        float* out = dev<float>(size_t(RW) * nh * hd);
+        float* dp = up(packed);
+        indexed_attention(ixu, dp, c, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out, RW, pb,
+                          nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, launches[l],
+                          &RL);
+        got[l] = down(out, size_t(RW) * nh * hd);
+        if (l == 0) sel = down_i(selected, size_t(RW) * keep_u);
+        for (void* p : {(void*)out, (void*)dp}) cudaFree(p);
+      }
+      for (int l = 1; l < 3; ++l)
+        expect(tag + ": one launch against launches of " + std::to_string(launches[l]) + " rows", got[0], got[l], 0);
+      // Hosted (the exact store: the union kernel and the per-row kernels read the cells through group_to_slot).
+      const QsaCells cells = qsa_cells(tkv, nkv, hd, G, (keep_u + 1) * G, 2 * G, base, RW, sel);
+      int* dsel = up_plane(sel);
+      float* out_h = dev<float>(size_t(RW) * nh * hd);
+      for (int at = 0; at < RW; at += kQsaCacheTile)
+        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, dq, cells.kv, nh, nkv, hd, dg, ld, out_h, at,
+                               std::min(kQsaCacheTile, RW - at), pb, nullptr, 0, part, kQsaDecodeSplits, true,
+                               cells.map, cells.far, {}, 0, &RL, false, RW);
+      expect(tag + ": one launch against hosted ones of " + std::to_string(kQsaCacheTile) + " rows (" +
+                 std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
+                 std::to_string(cells.ringed) + " ring)",
+             down(out_h, size_t(RW) * nh * hd), got[0], 0);
+      if (!cells.slotted || !cells.spilled) {
+        std::printf("  FAIL %s hosted: no group in slots or in spill\n", tag.c_str());
+        ++g_fail;
+      }
+      for (void* p : {(void*)scores, (void*)selected, (void*)part, (void*)dq, (void*)dg, (void*)pb, (void*)dsel,
+                      (void*)out_h})
+        cudaFree(p);
+    }
 }
 
 void test_qsa_dynamic_tiling() {
@@ -860,6 +927,11 @@ void test_qsa_dynamic_tiling() {
     check("qsa_pass_tiling 32K under 815K cap restores tile=512",
           p32k.stride == 8064 && (p32k.stride & 1) == 0 && p32k.score_tile == kIndexTileMax &&
               p32k.attend_tile == kIndexTileMax && size_t(p32k.score_tile) * size_t(p32k.stride) * sizeof(float) <= sb815);
+    // A prompt pass's selections hold all its rows (its workspace's): its attention one launch.
+    const QsaPassTiling p32k_wide = qsa_pass_tiling(stride815, st815, sb815, 16384, 4, 32252, true);
+    check("qsa_pass_tiling 16384 rows to 32K under 815K cap: tile=512 scored, the pass's rows attended at once",
+          p32k_wide.stride == 8064 && p32k_wide.score_tile == kIndexTileMax && p32k_wide.attend_tile == 16384 &&
+              size_t(p32k_wide.score_tile) * size_t(p32k_wide.stride) * sizeof(float) <= sb815);
 
     const QsaPassTiling p512k = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 524288, true);
     check("qsa_pass_tiling 512K under 815K cap splits score_tile with full attend_tile",
@@ -1616,7 +1688,7 @@ void test_qsa_decode_tc() {
 }
 
 // Partial-group rollback/re-materialization across FP32, FP16, and FP8 group_keys + 2-stage chunked select (n > 16384
-// with cutoff ties) bit-identical to 1-stage select.
+// with cutoff ties) bit-identical to k_select_long.
 void test_sparse_index_rollback_and_prec() {
   std::printf("sparse index rollback, precision & 2-stage select\n");
   constexpr int D = 128, Q = 4, G = 4, keep = 6, rot = 64, total = 51, ckp = 34, nh = 8, nkv = 2, hd = 128;
@@ -1670,7 +1742,7 @@ void test_sparse_index_rollback_and_prec() {
            down(out_clean, size_t(total) * nh * hd), 0);
   }
 
-  // 2-stage chunked select (20000 groups > kQsaSelectSplitMin = 16384) vs 1-stage select with intentional cutoff ties.
+  // 2-stage chunked select (20000 groups > kQsaSelectSplitMin = 16384) vs k_select_long with intentional cutoff ties.
   {
     constexpr int ng = 20000, k2 = 64, R2 = 3;
     SparseIndex ix2{D, Q, G, k2, 0, 10000.0, {}, ones, ones, 1e-6f, 0.f};
@@ -1695,7 +1767,7 @@ void test_sparse_index_rollback_and_prec() {
     qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel1, params(ng * G), nullptr, 0, false, nullptr);
     qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel2, params(ng * G), nullptr, 0, false, scratch);
     const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
-    std::printf("  %-4s 2-stage chunked select == 1-stage (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
+    std::printf("  %-4s 2-stage chunked select == k_select_long (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
     if (!exact) ++g_fail;
   }
 }
@@ -1706,28 +1778,56 @@ void test_sparse_index_rollback_and_prec() {
 // radix passes), all zeros and zeros at the cut (bin 0 of equal keys), denormals beside the zeros at the cut (bin 0 of
 // unequal keys), a bin taken whole at the first pass and at the second.  Rows of 8192 groups keeping 2048 and 512
 // (Qwen4's 32K), short rows and rows that keep every group (n <= keep), 16384 (the most registers), 20000 without
-// scratch (the select reading its scores again a sweep) and with it (2-stage), 40000 keeping 1024 (2-stage, the
-// merge past its registers).  Every row's groups, bit for bit.
+// scratch (k_select_long: its bracket, or where that overflows the radix select reading its scores again a sweep) and
+// with it (2-stage), 65539 keeping 512 (k_select_long's sweeps of 16 steps at a time, the last partial), and 2-stage
+// rows whose merge holds its keys in registers, 40000, 20000 and 33000 keeping 1024 (every chunk full; every chunk
+// short of keep; the last chunk alone short), or sweeps past them, 66000 and 70000 keeping 2048 (the last chunk short;
+// every chunk full, read in place).  Every row's groups, bit for bit.
 void test_qsa_select() {
   std::printf("qsa select\n");
   struct Config {
     int n_max, keep, rows;
     bool scratch;
+    int stride = 0;  // 0: n_max + 1
   };
+  // Past a stride of 16385 a launch without scratch runs k_select_long whatever its rows' lengths: rows far shorter
+  // than the stride (600 keeping 300 with warps of no keys, 2100 and 3000 keeping 2048 sampled whole, 2100 with no
+  // lower bracket, 5000 and 16384 sampled in part), a bracket with no upper end (70000 keeping 16), and at 20000 and
+  // 262150 groups the keep largest off or on the sample (its bracket missing them either way).  The 2-stage rows
+  // again without scratch (k_select_long), and every launch again programmatic: the same groups.
   const Config configs[] = {
-      {8192, 2048, 4, false}, {8192, 512, 4, false}, {3000, 64, 3, false},  {66, 64, 4, false},
-      {16384, 512, 2, false}, {20000, 300, 2, false}, {20000, 300, 3, true}, {40000, 1024, 2, true},
+      {8192, 2048, 4, false},        {8192, 512, 4, false},         {3000, 64, 3, false},
+      {66, 64, 4, false},            {16384, 512, 2, false},        {20000, 300, 2, false},
+      {20000, 300, 3, true},         {40000, 1024, 2, true},        {65539, 512, 2, false},
+      {20000, 1024, 2, true},        {33000, 1024, 2, true},        {66000, 2048, 2, true},
+      {70000, 2048, 2, true},        {20000, 2048, 2, false},       {262150, 2048, 2, false},
+      {70000, 16, 2, false},         {600, 300, 2, false, 20001},   {2100, 2048, 2, false, 20001},
+      {3000, 2048, 2, false, 20001}, {5000, 2048, 2, false, 20001}, {16384, 2048, 2, false, 20001},
   };
-  enum Pattern { kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kPatterns };
-  const char* names[kPatterns] = {"distinct", "ties at the cut",       "all zeros",         "zeros at the cut",
-                                  "denormals at the cut", "bin whole at pass 0", "bin whole at pass 1"};
+  enum Pattern {
+    kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kOffSample, kOnSample, kPatterns
+  };
+  const char* names[kPatterns] = {"distinct",
+                                  "ties at the cut",
+                                  "all zeros",
+                                  "zeros at the cut",
+                                  "denormals at the cut",
+                                  "bin whole at pass 0",
+                                  "bin whole at pass 1",
+                                  "the keep largest off the sample",
+                                  "the keep largest on the sample"};
   auto key_of = [](float v) {
     uint32_t u;
     std::memcpy(&u, &v, 4);
     return v > 0.f ? u : 0u;
   };
+  KernelOptions ko_pdl = opts(TL);
+  ko_pdl.pdl = true;
+  Launch L_pdl = TL;
+  L_pdl.opt = &ko_pdl;
   for (const Config& c : configs) {
-    const int stride = c.n_max + 1, position = c.n_max - c.rows;  // groups of 1: row r sees position + r + 1
+    // groups of 1: row r sees position + r + 1
+    const int stride = c.stride ? c.stride : c.n_max + 1, position = c.n_max - c.rows;
     float* d_scores = dev<float>(size_t(c.rows) * stride);
     int* d_selected = dev<int>(size_t(c.rows) * c.keep);
     void* scratch = c.scratch ? dev<uint8_t>(qsa_select_scratch_bytes(c.rows, c.keep)) : nullptr;
@@ -1735,6 +1835,11 @@ void test_qsa_select() {
     ix.group = 1;
     ix.keep = c.keep;
     const DevParams* p = params(position);
+    auto run_select = [&](void* with_scratch, const Launch* L) {
+      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
+      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, with_scratch, L);
+      return down_i(d_selected, size_t(c.rows) * c.keep);
+    };
     for (int pattern = 0; pattern < kPatterns; ++pattern) {
       seed("qsa select", c.n_max, c.keep, pattern);
       std::uniform_real_distribution<float> u01(0.f, 1.f);
@@ -1782,12 +1887,20 @@ void test_qsa_select() {
               return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(float(k - c.keep + 4), -8);
             });
             break;
+          case kOffSample:  // the keep largest off the sample: the bracket below them, more than keep above it
+          case kOnSample: {  // the keep largest on it: the bracket among them, fewer than keep at or above it
+            const std::vector<char> sampled = select_long_sampled(n);
+            std::vector<int> ids;
+            for (int i = 0; i < n; ++i)
+              if ((sampled[i] != 0) == (pattern == kOnSample)) ids.push_back(i);
+            std::shuffle(ids.begin(), ids.end(), rng);
+            for (int i = 0; i < n; ++i) s[i] = u01(rng);
+            for (int k = 0; k < std::min(c.keep, int(ids.size())); ++k) s[ids[k]] = 10.f + float(k);
+            break;
+          }
         }
       }
       CK(cuda_copy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
-      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
-      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, scratch);
-      const auto got = down_i(d_selected, size_t(c.rows) * c.keep);
       std::vector<int> want(size_t(c.rows) * c.keep, -1);
       for (int r = 0; r < c.rows; ++r) {
         const int n = position + r + 1;
@@ -1804,9 +1917,12 @@ void test_qsa_select() {
         }
         std::copy(order.begin(), order.end(), want.begin() + size_t(r) * c.keep);
       }
-      const bool ok = got == want;
-      std::printf("  %-4s select %5d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep,
-                  c.scratch ? " (2-stage)" : "", names[pattern]);
+      bool ok = run_select(scratch, nullptr) == want && run_select(scratch, &L_pdl) == want;
+      if (c.scratch) ok = ok && run_select(nullptr, nullptr) == want && run_select(nullptr, &L_pdl) == want;
+      const std::string how = (c.stride ? " at stride " + std::to_string(stride) : std::string()) +
+                              (c.scratch ? " (2-stage, k_select_long)" : stride > 16385 ? " (k_select_long)" : "");
+      std::printf("  %-4s select %6d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep, how.c_str(),
+                  names[pattern]);
       if (!ok) ++g_fail;
     }
   }
@@ -2003,14 +2119,42 @@ static size_t count_bit_diffs(const std::vector<uint32_t>& got, const std::vecto
   return bad;
 }
 
+// Random materialized keys of ng groups of D dims as cache.prec holds them (FP8: no NaN code, scales 0.5 to 2).
+static void upload_score_keys(int prec, const IndexCache& cache, int ng, int D) {
+  const size_t nk = size_t(ng) * D;
+  if (prec == kIndexFp32) {
+    const std::vector<float> keys = as_f32(randv(nk));
+    CK(cuda_copy(cache.groups, keys.data(), nk * sizeof(float), cudaMemcpyHostToDevice));
+  } else if (prec == kIndexFp16) {
+    const Vec v = randv(nk);
+    std::vector<uint16_t> keys(nk);
+    for (size_t i = 0; i < nk; ++i) keys[i] = to_f16(v[i]);
+    CK(cuda_copy(cache.groups, keys.data(), nk * sizeof(uint16_t), cudaMemcpyHostToDevice));
+  } else {
+    std::uniform_int_distribution<int> byte(0, 253);
+    std::uniform_real_distribution<float> scale(0.5f, 2.f);
+    std::vector<uint8_t> keys(nk);
+    std::vector<float> scales(ng);
+    for (size_t i = 0; i < nk; ++i) {
+      const int b = byte(rng);
+      keys[i] = uint8_t(b == 0x7f ? 0xfe : b);  // no NaN code
+    }
+    for (float& s : scales) s = scale(rng);
+    CK(cuda_copy(cache.groups, keys.data(), nk, cudaMemcpyHostToDevice));
+    CK(cuda_copy(cache.group_scales, scales.data(), ng * sizeof(float), cudaMemcpyHostToDevice));
+  }
+}
+
 // qsa_score_groups on its vector path (rounds and narrow passes) bit for bit (0 ULP) against the scoring it replaced
 // (k_ref_score_vec above), and so a row's scores the same at any row count (Gate 4): FP32, binary16 and FP8 keys;
 // indexer widths of every E (dims 16, 32, 48, 64, 96, 128, 200 and 256: contiguous and not), 1 to 8 heads; 513, 1025,
 // 8192 and 8195 groups (runs of the block's 32 groups not whole), 1 to 20 rows (20 rows of 8 x 128 or 4 x 256: in
-// two launches),
-// rows that see no more groups than kept (none scored), a score stride far past the groups, and a chain's TreeRows
-// (n = 0) as no tree.  Then a draft tree's rows (16 rows of a random tree, the groups their paths complete not
-// materialized: each row's key from its own path) bit for bit as each path's rows run as a chain.
+// two launches), rows that see no more groups than kept (none scored), a score stride far past the groups, and a
+// chain's TreeRows (n = 0) as no tree (a chain at 128 dims runs k_score_groups_oct, with TreeRows k_score_groups_vec).
+// Then a chain at 128 dims and 1, 2, 4 and 8 heads over 70003 groups at every row count from 1 to 16 and at 20:
+// k_score_groups_oct's resident grid in several sweeps (FP8 keys: its warps loading the next run's as they score
+// theirs), the last run part whole.  Then a draft tree's rows (16 rows of a random tree, the groups their paths
+// complete not materialized: each row's key from its own path) bit for bit as each path's rows run as a chain.
 void test_qsa_score_vec() {
   std::printf("qsa score vec\n");
   struct Shape {
@@ -2031,28 +2175,7 @@ void test_qsa_score_vec() {
       ++which;
       seed("qsa score vec", prec, D, Q, ng);
       IndexCache cache = make_index_cache(ng + 2, 64, D, prec);
-      const size_t nk = size_t(ng) * D;
-      if (prec == kIndexFp32) {
-        const std::vector<float> keys = as_f32(randv(nk));
-        CK(cuda_copy(cache.groups, keys.data(), nk * sizeof(float), cudaMemcpyHostToDevice));
-      } else if (prec == kIndexFp16) {
-        const Vec v = randv(nk);
-        std::vector<uint16_t> keys(nk);
-        for (size_t i = 0; i < nk; ++i) keys[i] = to_f16(v[i]);
-        CK(cuda_copy(cache.groups, keys.data(), nk * sizeof(uint16_t), cudaMemcpyHostToDevice));
-      } else {
-        std::uniform_int_distribution<int> byte(0, 253);
-        std::uniform_real_distribution<float> scale(0.5f, 2.f);
-        std::vector<uint8_t> keys(nk);
-        std::vector<float> scales(ng);
-        for (size_t i = 0; i < nk; ++i) {
-          const int b = byte(rng);
-          keys[i] = uint8_t(b == 0x7f ? 0xfe : b);  // no NaN code
-        }
-        for (float& s : scales) s = scale(rng);
-        CK(cuda_copy(cache.groups, keys.data(), nk, cudaMemcpyHostToDevice));
-        CK(cuda_copy(cache.group_scales, scales.data(), ng * sizeof(float), cudaMemcpyHostToDevice));
-      }
+      upload_score_keys(prec, cache, ng, D);
       size_t bad = 0, checked = 0;
       std::string first_bad;
       for (const int R : row_counts) {
@@ -2090,6 +2213,54 @@ void test_qsa_score_vec() {
       std::printf("  %-4s score vec == before (%s %d x %d, %d groups, 1 to 20 rows%s%s, chain TreeRows)",
                   bad ? "FAIL" : "ok", pnames[prec], Q, D, ng, wide_stride ? ", stride 4x" : "",
                   skip_rows ? ", rows within keep" : "");
+      if (bad) std::printf(": %zu of %zu differ, first at %s", bad, checked, first_bad.c_str());
+      std::printf("\n");
+      if (bad) ++g_fail;
+      CK(cudaFree(cache.groups));
+      if (cache.group_scales) CK(cudaFree(cache.group_scales));
+      CK(cudaFree(cache.raw));
+    }
+
+  for (int prec = 0; prec < 3; ++prec)
+    for (const int Q : {1, 2, 4, 8}) {
+      const int D = 128, G = 4, ng = 70003;
+      seed("qsa score vec sweeps", prec, D, Q, ng);
+      IndexCache cache = make_index_cache(ng + 2, 64, D, prec);
+      upload_score_keys(prec, cache, ng, D);
+      size_t bad = 0, checked = 0;
+      std::string first_bad;
+      for (const int R : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20}) {
+        const int position = ng * G - R, stride = R & 1 ? ng + 65 : ng + 1;
+        SparseIndex ix{};
+        ix.dim = D;
+        ix.heads = Q;
+        ix.group = G;
+        ix.keep = R == 13 ? (position + R / 2) / G : 512;
+        float* proj = up(randv(size_t(R) * (Q + 1) * D));
+        const size_t cells = size_t(R) * stride;
+        float *got = dev<float>(cells), *want = dev<float>(cells);
+        fill_sentinel(got, cells);
+        fill_sentinel(want, cells);
+        DevParams* p = params(position);
+        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
+        const auto want_bits = down_bits(want, cells);
+        bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows");
+        checked += cells;
+        if (R == 3 || R == 8) {
+          fill_sentinel(got, cells);
+          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
+          checked += cells;
+        }
+        CK(cudaFree(proj));
+        CK(cudaFree(got));
+        CK(cudaFree(want));
+        CK(cudaFree(p));
+      }
+      std::printf("  %-4s score vec == before (%s %d x %d, %d groups: the grid in several sweeps, 1 to 16 and 20 rows, "
+                  "chain TreeRows)",
+                  bad ? "FAIL" : "ok", pnames[prec], Q, D, ng);
       if (bad) std::printf(": %zu of %zu differ, first at %s", bad, checked, first_bad.c_str());
       std::printf("\n");
       if (bad) ++g_fail;
@@ -2161,6 +2332,110 @@ void test_qsa_score_vec() {
       std::printf("\n");
       if (bad) ++g_fail;
     }
+}
+
+// The indexer's rotary factors read from rope_table (rope_register's: the engine registers every attention block's
+// configuration at load) against the kernels' own rope_inv pows, bit for bit, plain and YaRN over [11, 11, 10]
+// sections, 4 heads x 128 with 64 dims rotated: what qsa_write_index leaves (rotated queries, raw ring, FP32 group
+// keys) at 1 to 16 rows (one row: k_write_index's fused group; more: the pass kernels) at anchors across a group, and
+// a 16-row draft tree's (k_write_index), the scores of the groups its paths complete (k_score_groups_vec's tree keys)
+// and the groups compact_index materializes.
+void test_qsa_rope_table() {
+  std::printf("qsa rope table\n");
+  constexpr int D = 128, Q = 4, G = 4, rot = 64, keep = 8, ring = 512, prefix = 1001, wide = 16;
+  auto* ones = up(Vec(D, 1));
+  for (const bool yarn : {false, true}) {
+    // A theta no other test registers: the first runs take the pows.
+    const double theta = yarn ? 10007.0 : 10000019.0;
+    flyx_rope_yarn y{};
+    if (yarn) {
+      y.factor = 4.0f;
+      y.orig_ctx = 256;
+      y.truncate = 1;
+      y.beta_fast = 32.0f;
+      y.beta_slow = 1.0f;
+      y.ext_factor = 1.0f;
+    }
+    const SparseIndex ix{D, Q, G, keep, rot, theta, MRoPE{{11, 11, 10}, 1, nullptr, RopeYaRN::from(y)},
+                         ones, ones, 1e-6f, 0.f};
+    seed("qsa rope table", yarn);
+    const std::vector<float> raw_keys = as_f32(randv(size_t(prefix + wide) * D));
+    const Vec rows = randv(size_t(wide) * (Q + 1) * D);
+    TreeRows tree{};
+    tree.n = wide;
+    for (int r = 1; r < wide; ++r) {
+      std::uniform_int_distribution<int> parent_of(std::max(0, r - 3), r - 1);
+      const int parent = parent_of(rng);
+      tree.depth[r] = tree.depth[parent] + 1;
+      for (int d = 0; d <= tree.depth[parent]; ++d) tree.path[r][d] = tree.path[parent][d];
+      tree.path[r][tree.depth[r]] = (unsigned char)r;
+    }
+    tree.n_taken = tree.depth[wide - 1];
+    for (int d = 0; d <= tree.n_taken; ++d) tree.taken[d] = int(tree.path[wide - 1][d]);
+    TreeRows* dtree = upload_values(&tree, 1);
+    auto run = [&]() {
+      std::vector<uint32_t> bits;
+      auto keep_bits = [&](const float* p, size_t n) {
+        const auto b = down_bits(p, n);
+        bits.insert(bits.end(), b.begin(), b.end());
+      };
+      auto drop = [](IndexCache& c, float* proj) {
+        CK(cudaFree(proj));
+        CK(cudaFree(c.groups));
+        CK(cudaFree(c.raw));
+      };
+      for (int R = 1; R <= wide; ++R) {
+        const int base = prefix + R;
+        IndexCache c = make_index_cache(base / G + wide, ring, D, kIndexFp32);
+        upload_index_prefix(ix, c, raw_keys, base);
+        float* proj = up(Vec(rows.begin(), rows.begin() + ptrdiff_t(R) * (Q + 1) * D));
+        DevParams* p = params(base);
+        qsa_write_index(ix, proj, c, R, p, nullptr, 0);
+        keep_bits(proj, size_t(R) * (Q + 1) * D);
+        keep_bits(c.raw, size_t(ring) * (D + 3));
+        keep_bits(static_cast<const float*>(c.groups), size_t(c.max_groups) * D);
+        drop(c, proj);
+        CK(cudaFree(p));
+      }
+      const int base = prefix + 2, stride = base / G + wide + 1;
+      IndexCache c = make_index_cache(base / G + wide, ring, D, kIndexFp32);
+      upload_index_prefix(ix, c, raw_keys, base);
+      float* proj = up(rows);
+      DevParams hp{};
+      hp.position = base;
+      hp.start = base;
+      DevParams* p = upload_values(&hp, 1);
+      float* scores = dev<float>(size_t(wide) * stride);
+      fill_sentinel(scores, size_t(wide) * stride);
+      qsa_write_index(ix, proj, c, wide, p, dtree, 0);
+      qsa_score_groups(ix, proj, c, 0, wide, scores, stride, p, dtree, 0, false);
+      compact_index(ix, c, p, dtree, 0);
+      keep_bits(proj, size_t(wide) * (Q + 1) * D);
+      keep_bits(scores, size_t(wide) * stride);
+      keep_bits(c.raw, size_t(ring) * (D + 3));
+      keep_bits(static_cast<const float*>(c.groups), size_t(c.max_groups) * D);
+      drop(c, proj);
+      CK(cudaFree(p));
+      CK(cudaFree(scores));
+      return bits;
+    };
+    const bool fresh = rope_table(theta, rot, ix.rope.yarn) == nullptr;
+    const auto pow_bits = run();
+    rope_register(theta, rot, ix.rope.yarn);
+    const bool registered = rope_table(theta, rot, ix.rope.yarn) != nullptr;
+    const auto table_bits = run();
+    std::string first_bad;
+    const size_t bad = count_bit_diffs(table_bits, pow_bits, &first_bad, "");
+    const bool ok = fresh && registered && bad == 0;
+    std::printf("  %-4s qsa rope table == rope_inv's pows (%s: 1 to 16 rows, a 16-row tree; %zu values)", ok ? "ok" : "FAIL",
+                yarn ? "YaRN" : "plain", pow_bits.size());
+    if (!fresh) std::printf(": the table was registered before the pows ran");
+    if (!registered) std::printf(": rope_register kept no table");
+    if (bad) std::printf(": %zu differ, first at%s", bad, first_bad.c_str());
+    std::printf("\n");
+    if (!ok) ++g_fail;
+    CK(cudaFree(dtree));
+  }
 }
 
 // The wide pass's tensor-core scores as k_score_groups_tc must give them (0 ULP), from its arithmetic alone: a warp a
@@ -3511,12 +3786,15 @@ void test_hc() {
       return sums;
     };
 
-    auto run_hc_shape = [&](int r_rows, int streams, int hidden, int rank, bool check_f64_up, const std::string& tag) {
+    // ko: the launches' options (null: the defaults, the kernels' own rules).
+    auto run_hc_shape = [&](int r_rows, int streams, int hidden, int rank, bool check_f64_up, const std::string& tag,
+                            const KernelOptions* ko = nullptr) {
       const int wide = streams * hidden;
       const size_t sc_bytes = scratch_bytes(16, wide, true);
       auto* sc_mem = dev<uint8_t>(sc_bytes);
       const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, wide, true);
-      const Launch L{0, &sc};
+      Launch L{0, &sc};
+      L.opt = ko;
 
       if (rank > 0) {
         const int ld_di = rank + streams;
@@ -3946,11 +4224,18 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     };
 
+    // The GPU tables' launches of a round's HC projections (KernelOptions::hc_down_slices, hc_up_rows4): the down
+    // projection's K in 8 slices over clusters of 8 blocks from one row, the up projection 4 rows a block of 32
+    // columns from 5 rows to 16.
+    KernelOptions ko_tables{};
+    ko_tables.hc_down_slices = 1;
+    ko_tables.hc_up_rows4 = FLYX_MAX_ROWS;
+
     // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
     // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + real Qwen4-35B-A3B
     // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 12 and 15 (two y blocks,
-    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams
-    // (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
+    // the second partial) and 16, each against float64, the unfused path and, row by row, R=1; and so with the
+    // tables' launches) + multi-pass streams (C=8) + H > 2560 (H=5632: k_hc_scatter_rmsnorm's Cache=kNormCache).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
@@ -3962,7 +4247,133 @@ void test_hc() {
     run_hc_shape(11, 8, 64, 96, true, "hc streams8(R=11,C=8,H=64)");
     for (int r_rows : {1, 2, 4, 8, 12, 15, 16})
       run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4(R=" + std::to_string(r_rows) + ",H=2048,rk=256)");
+    for (int r_rows : {1, 2, 4, 6, 8, 12, 16})
+      run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4 tables(R=" + std::to_string(r_rows) + ",H=2048,rk=256)",
+                   &ko_tables);
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
+
+    // The tables' launches byte for byte the kernels' own rules, with programmatic dependent launch and without: every
+    // round's rows at Qwen4-35B-A3B's shape (C=4, H=2048, rank 256); five groups a lane (C=8, H=2560, rank 320: one
+    // inject cluster of 8 columns); fewer groups than a cluster's lanes take and a last cluster of 4 columns (C=4,
+    // H=1008, rank 100: the down projection alone).  The down projection with its inject stacked, apart (Q8_0, and
+    // BF16: the kernels' own launch whatever the options) and none; the up projection with the next input staged in
+    // 8 bits and the MoE's (its sums too), and with nothing staged.  Every output poisoned before each call.
+    {
+      KernelOptions ko_tables_pdl = ko_tables;
+      ko_tables_pdl.pdl = true;
+      const KernelOptions ko_rules{};
+      struct HcShape {
+        int streams, hidden, rank;
+        std::vector<int> rows;
+      };
+      std::vector<int> every_round;
+      for (int r = 1; r <= FLYX_MAX_ROWS; ++r) every_round.push_back(r);
+      const HcShape shapes[] = {{4, 2048, 256, every_round}, {8, 2560, 320, {1, 5, 16}}, {4, 1008, 100, {1, 3, 9}}};
+      for (const HcShape& sh : shapes) {
+        const int most = FLYX_MAX_ROWS, wide = sh.streams * sh.hidden, down_n = sh.rank + sh.streams;
+        const bool up_q8 = sh.rank % 32 == 0 && sh.hidden % 32 == 0;
+        const std::string tag = "hc tables(C=" + std::to_string(sh.streams) + ",H=" + std::to_string(sh.hidden) +
+                                ",rk=" + std::to_string(sh.rank) + ")";
+        seed("hc tables", sh.streams, sh.hidden, sh.rank);
+        const size_t sc_bytes = scratch_bytes(most, wide, true);
+        auto* sc_mem = dev<uint8_t>(sc_bytes);
+        const Scratch sc = scratch_in(sc_mem, sc_bytes, most, wide, true);
+        Vec di_w = randv(size_t(down_n) * wide, 0.15), up_w = randv(size_t(wide) * sh.rank, 0.25);
+        round_bf16(di_w);
+        round_bf16(up_w);
+        auto* d_di_bf16 = up_bf16(di_w);
+        auto* d_di_pay = dev<uint8_t>(size_t(down_n) * wide);
+        auto* d_di_sc = dev<uint16_t>(size_t(down_n) * (wide / 32));
+        quantize_q8_0(d_di_bf16, down_n, wide, d_di_pay, d_di_sc, 0);
+        const BlockMat stacked_q8{d_di_pay, d_di_sc, FLYX_DT_GGML_Q8_0, down_n, true};
+        const BlockMat down_only_q8{d_di_pay, d_di_sc, FLYX_DT_GGML_Q8_0, sh.rank, true};
+        const BlockMat inj_only_q8{d_di_pay + size_t(sh.rank) * wide, d_di_sc + size_t(sh.rank) * (wide / 32),
+                                   FLYX_DT_GGML_Q8_0, sh.streams, true};
+        const bf16* d_inj_bf16 = d_di_bf16 + size_t(sh.rank) * wide;
+        auto* d_upw = up_bf16(up_w);
+        auto* d_up_pay = dev<uint8_t>(size_t(wide) * sh.rank);
+        auto* d_up_sc = dev<uint16_t>(size_t(wide) * (sh.rank / 32 + 1));
+        if (up_q8) quantize_q8_0(d_upw, wide, sh.rank, d_up_pay, d_up_sc, 0);
+        const BlockMat up_q8m{d_up_pay, d_up_sc, FLYX_DT_GGML_Q8_0, wide, true};
+        auto* d_norm = up(randv(size_t(most) * wide));
+        auto* d_act_in = up(randv(size_t(most) * sh.rank));
+        auto* d_act = dev<float>(size_t(most) * sh.rank);
+        auto* d_inj = dev<float>(size_t(most) * sh.streams);
+        auto* d_x = dev<float>(size_t(most) * sh.hidden);
+        MoeScratch msc{};
+        msc.stage_elems = size_t(most) * sh.hidden;
+        msc.q8_a = dev<int8_t>(msc.stage_elems);
+        msc.q8_d = dev<float>(msc.stage_elems / 32);
+        msc.q8_s = dev<float>(msc.stage_elems / 16);
+        // Every byte the calls of R rows write.
+        auto outputs = [&](const KernelOptions& ko, int R) {
+          Launch L{0, &sc};
+          L.opt = &ko;
+          std::vector<uint8_t> out;
+          auto take = [&](const void* p, size_t bytes) {
+            CK(cudaDeviceSynchronize());
+            const size_t at = out.size();
+            out.resize(at + bytes);
+            CK(cuda_copy(out.data() + at, p, bytes, cudaMemcpyDeviceToHost));
+          };
+          auto poison = [&] {
+            CK(cudaMemset(d_act, 0xff, size_t(most) * sh.rank * sizeof(float)));
+            CK(cudaMemset(d_inj, 0xff, size_t(most) * sh.streams * sizeof(float)));
+            CK(cudaMemset(d_x, 0xff, size_t(most) * sh.hidden * sizeof(float)));
+          };
+          const size_t act_bytes = size_t(R) * sh.rank * sizeof(float), inj_bytes = size_t(R) * sh.streams * 4;
+          blocks_stage(d_norm, wide, wide, R, L, true);
+          poison();
+          hc_down_silu_q8(stacked_q8, nullptr, nullptr, nullptr, d_act, d_inj, R, sh.streams, sh.hidden, sh.rank, L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, &inj_only_q8, nullptr, nullptr, d_act, d_inj, R, sh.streams, sh.hidden,
+                          sh.rank, L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, nullptr, d_inj_bf16, d_norm, d_act, d_inj, R, sh.streams, sh.hidden, sh.rank,
+                          L);
+          take(d_act, act_bytes);
+          take(d_inj, inj_bytes);
+          poison();
+          hc_down_silu_q8(down_only_q8, nullptr, nullptr, nullptr, d_act, nullptr, R, sh.streams, sh.hidden, sh.rank,
+                          L);
+          take(d_act, act_bytes);
+          if (up_q8) {
+            const size_t x_bytes = size_t(R) * sh.hidden * sizeof(float), n = size_t(R) * sh.hidden;
+            poison();
+            poison_q8(sc, n);
+            poison_moe_q8(msc, 0x5a, msc.stage_elems);
+            hc_up_mix_q8(d_act_in, up_q8m, d_norm, d_x, R, sh.streams, sh.hidden, sh.rank, L, true, true, &msc, true);
+            take(d_x, x_bytes);
+            take(sc.q8, n);
+            take(sc.q8_scale, n / 32 * sizeof(float));
+            take(sc.q8_sums, n / 16 * sizeof(float));
+            take(msc.q8_a, n);
+            take(msc.q8_d, n / 32 * sizeof(float));
+            take(msc.q8_s, n / 16 * sizeof(float));
+            poison();
+            hc_up_mix_q8(d_act_in, up_q8m, d_norm, d_x, R, sh.streams, sh.hidden, sh.rank, L, false, false, nullptr,
+                         false);
+            take(d_x, x_bytes);
+          }
+          return out;
+        };
+        bool same = true, same_pdl = true;
+        for (const int R : sh.rows) {
+          const std::vector<uint8_t> want = outputs(ko_rules, R);
+          same = same && outputs(ko_tables, R) == want;
+          same_pdl = same_pdl && outputs(ko_tables_pdl, R) == want;
+        }
+        check_flag(same, tag + " the tables' launches == the kernels' rules, byte for byte");
+        check_flag(same_pdl, tag + " the tables' launches with PDL == the kernels' rules, byte for byte");
+        for (void* p : std::initializer_list<void*>{sc_mem, d_di_bf16, d_di_pay, d_di_sc, d_upw, d_up_pay, d_up_sc,
+                                                    d_norm, d_act_in, d_act, d_inj, d_x, msc.q8_a, msc.q8_d, msc.q8_s})
+          CK(cudaFree(p));
+      }
+    }
 
     // hc_scatter_rmsnorm R=16 (spread) vs R=17 (non-spread) boundary bit-identity.
     {
@@ -4396,6 +4807,99 @@ void test_hc() {
       CK(cudaFree(d_norm_r1));
     }
 
+    // hc_moe_scatter_rmsnorm in a round of each size 1..16 (hidden 2048, 4 streams, top 8), launched as a round's HC
+    // block launches it (inputs_ahead: its reads but the experts' rows, and the gate, before pdl_wait) and not, with
+    // PDL and without: byte for byte moe_sum_slots_shared + hc_scatter_rmsnorm's streams, hc_norm, 1 / rms and 8-bit
+    // rows, and each row's streams and hc_norm those of the 16-row launch (Gate 4).
+    {
+      const int H = 2048, C = 4, K = 8, Wd = C * H, RM = 16;
+      seed("hc_moe_scatter_rmsnorm_rounds", RM, H);
+      const Vec slots = randv(size_t(RM) * K * H), ew = randv(size_t(RM) * K, 0.25);
+      const Vec sx = randv(size_t(RM) * H), srot = randv(H, 0.25), sexp = randv(size_t(RM) * H);
+      const Vec wide0 = randv(size_t(RM) * Wd), inj = randv(size_t(RM) * C, 0.5), rmsw = randv(Wd, 0.5);
+      const std::vector<float> wide0_f = as_f32(wide0), sx_f = as_f32(sx);  // as up() leaves them
+      auto* d_sl = up(slots);
+      auto* d_ew = up(ew);
+      auto* d_in = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_inj = up(inj);
+      auto* d_rmsw = up(rmsw);
+      auto* d_x = dev<float>(size_t(RM) * H);
+      auto* d_wide = dev<float>(size_t(RM) * Wd);
+      auto* d_copy = dev<float>(size_t(RM) * Wd);
+      auto* d_norm = dev<float>(size_t(RM) * Wd);
+      auto* d_inv = dev<float>(size_t(RM) * C);
+      const size_t sc_b = scratch_bytes(RM, Wd, true);
+      auto* sc_mem = dev<unsigned char>(sc_b);
+      KernelOptions ko_pdl = opts(TL);
+      ko_pdl.pdl = true;
+      struct Got {
+        std::vector<float> wide, copy, norm, inv;
+        Q8Rows q8;
+      };
+      // way: 0 the pair unfused, 1 fused, 2 fused with its inputs ahead
+      auto run = [&](int R, int way, bool pdl) {
+        Scratch sc = scratch_in(sc_mem, sc_b, R, Wd, true);
+        Launch L = TL;
+        L.scratch = &sc;
+        if (pdl) L.opt = &ko_pdl;
+        CK(cuda_copy(d_wide, wide0_f.data(), size_t(R) * Wd * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_copy, 0, size_t(RM) * Wd * sizeof(float)));
+        CK(cudaMemset(d_norm, 0, size_t(RM) * Wd * sizeof(float)));
+        CK(cudaMemset(d_inv, 0, size_t(RM) * C * sizeof(float)));
+        CK(cudaMemset(sc_mem, 0x5a, sc_b));
+        CK(cudaDeviceSynchronize());  // the inputs whole before a launch that reads them ahead of pdl_wait
+        if (way == 0) {
+          CK(cuda_copy(d_x, sx_f.data(), size_t(R) * H * sizeof(float), cudaMemcpyHostToDevice));
+          moe_sum_slots_shared(d_sl, d_ew, R, K, H, d_x, d_x, d_srot, d_sexp, L);
+          hc_scatter_rmsnorm(d_x, d_inj, d_wide, d_copy, d_rmsw, 1.f, 1e-6f, d_norm, R, C, H, L, true, true, d_inv);
+        } else {
+          hc_moe_scatter_rmsnorm(d_sl, d_ew, K, d_in, d_srot, d_sexp, d_inj, d_wide, d_copy, d_rmsw, 1.f, 1e-6f,
+                                 d_norm, R, C, H, L, true, true, d_inv, way == 2);
+        }
+        CK(cudaGetLastError());
+        auto host = [](const float* p, size_t n) {
+          std::vector<float> h(n);
+          CK(cuda_copy(h.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+          return h;
+        };
+        Got g;
+        g.q8 = read_q8(sc, R, Wd);  // (synchronizes)
+        g.wide = host(d_wide, size_t(R) * Wd);
+        g.copy = host(d_copy, size_t(R) * Wd);
+        g.norm = host(d_norm, size_t(R) * Wd);
+        g.inv = host(d_inv, size_t(R) * C);
+        return g;
+      };
+      // a's first b.size() floats b's bytes
+      auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() >= b.size() && std::memcmp(a.data(), b.data(), b.size() * sizeof(float)) == 0;
+      };
+      const Got all16 = run(RM, 0, false);
+      bool fused_same = true, rows_same = true;
+      for (int R = 1; R <= RM; ++R) {
+        const Got ref = run(R, 0, false);
+        rows_same = rows_same && same(all16.wide, ref.wide) && same(all16.norm, ref.norm);
+        for (int way = 1; way <= 2; ++way)
+          for (const bool pdl : {false, true}) {
+            const Got got = run(R, way, pdl);
+            const bool ok = got.wide.size() == ref.wide.size() && same(got.wide, ref.wide) &&
+                            same(got.copy, ref.copy) && same(got.norm, ref.norm) && same(got.inv, ref.inv) &&
+                            got.q8 == ref.q8;
+            if (!ok)
+              std::printf("    hc_moe_scatter_rmsnorm R=%d %s%s differs from the unfused pair\n", R,
+                          way == 2 ? "inputs ahead" : "fused", pdl ? " (PDL)" : "");
+            fused_same = fused_same && ok;
+          }
+      }
+      check_flag(fused_same, "hc_moe_scatter_rmsnorm R=1..16 (ahead, PDL) == unfused bytes");
+      check_flag(rows_same, "hc_moe_scatter_rmsnorm Gate 4: R=1..16 rows == R=16's");
+      for (float* p : {d_sl, d_ew, d_in, d_srot, d_sexp, d_inj, d_rmsw, d_x, d_wide, d_copy, d_norm, d_inv})
+        CK(cudaFree(p));
+      CK(cudaFree(sc_mem));
+    }
+
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.
@@ -4615,6 +5119,130 @@ void test_hc() {
         for (void* p : std::initializer_list<void*>{dl, ds, di0, di1, dw0, dw1, dc0, dc1})
           if (p) CK(cudaFree(p));
       }
+      // Every round width, 1 to 16 rows, on random logits (a NaN and an infinity in one row from 3 rows on) and on
+      // tie-heavy ones (each logit one of five values, the first four experts the largest in every row, row 0
+      // repeated from 4 rows on): softmax, and sigmoid with a bias, moe_route_counted grouped where it groups and a
+      // launch a row where it does not, against moe_route + moe_place_ids bit for bit; the histogram saturating (the
+      // first four experts' counts from UINT_MAX - 20 to UINT_MAX); the tasks and pairs those experts make; and the
+      // experts and weights of every finite row against ops::moe_route.
+      {
+        std::vector<uint32_t> h_sat(rc_e, 7u);
+        h_sat[0] = UINT_MAX;
+        h_sat[1] = UINT_MAX - 1u;
+        h_sat[2] = UINT_MAX - 3u;
+        h_sat[3] = UINT_MAX - 20u;
+        std::uniform_int_distribution<int> five(0, 4), three(0, 2);
+        for (const int tie : {0, 1})
+          for (const int sig : {0, 1})
+            for (int R = 1; R <= 16; ++R) {
+              seed("moe_route_rows", R, tie, sig);
+              const int M = R * rc_k;
+              Vec lg = randv(size_t(R) * rc_e, 1.0), bvec = sig ? randv(rc_e, 0.25) : Vec{};
+              std::vector<char> finite(size_t(R), 1);
+              if (tie) {
+                for (double& v : lg) v = 0.5 * (five(rng) - 2);
+                for (int r = 0; r < R; ++r)
+                  for (int e = 0; e < 4; ++e) lg[size_t(r) * rc_e + e] = 1.0;
+                for (int r = 1; r < R && R >= 4; r += 2)
+                  std::copy(lg.begin(), lg.begin() + rc_e, lg.begin() + size_t(r) * rc_e);
+                for (double& v : bvec) v = 0.25 * (three(rng) - 1);
+                for (int e = 0; e < 4 && sig; ++e) bvec[size_t(e)] = 0.25;
+              } else if (R >= 3) {
+                lg[size_t(2) * rc_e + 5] = std::numeric_limits<double>::quiet_NaN();
+                lg[size_t(2) * rc_e + 9] = -std::numeric_limits<double>::infinity();
+                finite[2] = 0;
+              }
+              auto* dl = up(lg);
+              auto* db = sig ? up(bvec) : nullptr;
+              auto* di0 = dev<int>(M);
+              auto* dw0 = dev<float>(M);
+              auto* dc0 = dev<uint32_t>(rc_e);
+              CK(cuda_copy(dc0, h_sat.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+              moe_route(dl, db, R, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di0, dw0, TL);
+              moe_place_ids(di0, M, rc_e, nullptr, dc0, nullptr, 0);
+              std::vector<int> i0(M);
+              std::vector<float> w0(M);
+              std::vector<uint32_t> c0(rc_e);
+              CK(cuda_copy(i0.data(), di0, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+              CK(cuda_copy(w0.data(), dw0, size_t(M) * sizeof(float), cudaMemcpyDeviceToHost));
+              CK(cuda_copy(c0.data(), dc0, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+              // ops::moe_route on the float32 logits the kernels read
+              bool ref_ok = true;
+              const std::vector<float> lg32 = as_f32(lg), b32 = as_f32(bvec);
+              const Vec br(b32.begin(), b32.end());
+              for (int r = 0; r < R; ++r) {
+                if (!finite[size_t(r)]) continue;
+                const Vec lr(lg32.begin() + size_t(r) * rc_e, lg32.begin() + size_t(r + 1) * rc_e);
+                std::vector<int32_t> want_i(rc_k);
+                Vec want_w(rc_k);
+                ops::moe_route(lr.data(), sig ? br.data() : nullptr, rc_e, rc_k, sig != 0, true, 1e-6, 1.0,
+                               want_i.data(), want_w.data());
+                for (int k = 0; k < rc_k; ++k) {
+                  const size_t p = size_t(r) * rc_k + k;
+                  ref_ok &= i0[p] == want_i[size_t(k)] && std::fabs(w0[p] - want_w[size_t(k)]) <= 1e-5;
+                }
+              }
+              for (const int grp : {0, 1}) {
+                if (grp && R < 2) continue;
+                auto* di1 = dev<int>(M);
+                auto* dw1 = dev<float>(M);
+                auto* dc1 = dev<uint32_t>(rc_e);
+                CK(cuda_copy(dc1, h_sat.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+                MoeScratch gsc{};
+                gsc.pairs = dev<int>(M);
+                gsc.tasks = dev<MoeTask>(M);
+                gsc.n_tasks = dev<int>(1);
+                const bool grouped = moe_route_counted(dl, db, R, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di1, dw1, dc1,
+                                                       TL, grp ? &gsc : nullptr, grp ? 4 : 0);
+                std::vector<int> i1(M);
+                std::vector<uint32_t> c1(rc_e);
+                CK(cuda_copy(i1.data(), di1, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+                CK(cuda_copy(c1.data(), dc1, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                bool ok = ref_ok && grouped == (grp != 0) && i0 == i1 && same_f32_bits(dw0, dw1, size_t(M)) && c0 == c1;
+                // the histogram as the saturating sum of each expert's pairs
+                std::vector<int> per(rc_e, 0);
+                for (int id : i1)
+                  if (id >= 0 && id < rc_e) ++per[size_t(id)];
+                for (int e = 0; e < rc_e; ++e) {
+                  const uint64_t sum = uint64_t(h_sat[size_t(e)]) + uint64_t(per[size_t(e)]);
+                  ok &= c1[size_t(e)] == uint32_t(std::min<uint64_t>(sum, UINT_MAX));
+                }
+                if (grouped) {  // the tasks exactly as the experts' counts make them, each expert's pairs its own
+                  int nt = 0;
+                  CK(cuda_copy(&nt, gsc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+                  std::vector<MoeTask> want;
+                  int p = 0;
+                  for (int e = 0; e < rc_e; ++e) {
+                    for (int off = 0; off < per[size_t(e)]; off += 4)
+                      want.push_back(MoeTask{e, p + off, std::min(4, per[size_t(e)] - off)});
+                    p += per[size_t(e)];
+                  }
+                  ok &= nt == int(want.size());
+                  std::vector<MoeTask> tasks(want.size());
+                  std::vector<int> pairs(M);
+                  if (ok && nt > 0)
+                    CK(cuda_copy(tasks.data(), gsc.tasks, size_t(nt) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+                  CK(cuda_copy(pairs.data(), gsc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+                  for (size_t t = 0; ok && t < want.size(); ++t)
+                    ok &= tasks[t].expert == want[t].expert && tasks[t].p0 == want[t].p0 && tasks[t].nb == want[t].nb;
+                  std::vector<int> seen(M, 0);
+                  for (size_t t = 0; ok && t < want.size(); ++t)
+                    for (int j = 0; j < want[t].nb; ++j) {
+                      const int pid = pairs[size_t(want[t].p0 + j)];
+                      ok &= pid >= 0 && pid < M && i1[size_t(pid)] == want[t].expert && ++seen[size_t(pid)] == 1;
+                    }
+                }
+                char msg[128];
+                std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, %s, sig=%d, grp=%d) bit-exact, float64", R,
+                              tie ? "ties" : "random", sig, grp);
+                check_flag(ok, msg);
+                for (void* q : std::initializer_list<void*>{di1, dw1, dc1, gsc.pairs, gsc.tasks, gsc.n_tasks})
+                  CK(cudaFree(q));
+              }
+              for (void* q : std::initializer_list<void*>{dl, db, di0, dw0, dc0})
+                if (q) CK(cudaFree(q));
+            }
+      }
       for (void* p : std::initializer_list<void*>{d_lg, d_i0, d_i1, d_w0, d_w1, d_c0, d_c1}) CK(cudaFree(p));
     }
   }
@@ -4786,6 +5414,69 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   Vec Wdev = down(dW, 4 * w_stride);
   expect("fold: state", Vec(Sdev.begin() + 3 * s_stride, Sdev.begin() + 4 * s_stride), S, tol);
   expect("fold: conv window", Vec(Wdev.begin() + 3 * w_stride, Wdev.begin() + 4 * w_stride), win, 1e-6);
+  // A round's commit of every layer in two launches (gdn_fold_layers: slot P->last_slot to the next over P->last_n + 1
+  // rows of replay slot P->last_round) and the commit a round leaves to the next round's start (gdn_fold_due, both
+  // layers a launch, a layer a launch and gdn_fold_piece's layers): each layer's state and window the explicit fold's
+  // bits where P->fold_due, untouched where not, and P->fold_due cleared.
+  if (gdn_fold_layers_take(d)) {
+    const Vec S_fold(Sdev.begin() + 3 * s_stride, Sdev.begin() + 4 * s_stride),
+        W_fold(Wdev.begin() + 3 * w_stride, Wdev.begin() + 4 * w_stride);
+    DevParams hp{};
+    hp.round = 2;
+    hp.last_slot = 1;
+    hp.last_round = 1;
+    hp.last_n = rows - 1;
+    DevParams* Pc = dev<DevParams>(1);
+    GdnLayer* dl = dev<GdnLayer>(2);
+    auto flag = [](bool ok, const std::string& what) {
+      std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+      g_fail += !ok;
+    };
+    struct Case {
+      int due, piece;  // due -1: the round's own commit (kSkipIfNoop); piece: gdn_fold_due's (0: gdn_fold_piece's)
+    };
+    for (const Case c : {Case{-1, 0}, Case{1, 2}, Case{1, 1}, Case{1, 0}, Case{0, 1}}) {
+      const int due = c.due;
+      hp.fold_due = due > 0;
+      CK(cuda_copy(Pc, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      float *Sa = up(S4), *Wa = up(W4), *Sb = up(S4), *Wb = up(W4);
+      const Vec S_up = down(Sa, 4 * s_stride), W_up = down(Wa, 4 * w_stride);  // as stored (float)
+      const GdnLayer layers[2] = {{Sa, Wa, bf.base}, {Sb, Wb, bf.base}};
+      CK(cuda_copy(dl, layers, sizeof(layers), cudaMemcpyHostToDevice));
+      const bool took = due < 0 ? gdn_fold_layers(dl, 2, s_stride, w_stride, bf, kSlotLast, kSlotAfterLast, kSlotLast,
+                                                  Pc, &Pc->last_n, 0)
+                                : gdn_fold_due(dl, 2, s_stride, w_stride, bf, Pc, 0, c.piece);
+      const std::string tag = due < 0 ? "commit of two layers"
+                                      : std::string(due ? "fold left, due, " : "fold left, not due, ") +
+                                            (c.piece == 0   ? "gdn_fold_piece's layers a launch"
+                                             : c.piece == 1 ? "a layer a launch"
+                                                            : "both layers a launch");
+      flag(took, tag + ": the lanes kernels take it");
+      for (float* q : {Sa, Sb}) {
+        const Vec got = down(q, 4 * s_stride);
+        if (due)
+          expect(tag + ": the explicit fold's state bits", Vec(got.begin() + 2 * s_stride, got.begin() + 3 * s_stride),
+                 S_fold, 0);
+        else
+          expect(tag + ": the state untouched", got, S_up, 0);
+      }
+      for (float* q : {Wa, Wb}) {
+        const Vec got = down(q, 4 * w_stride);
+        if (due)
+          expect(tag + ": the explicit fold's window bits", Vec(got.begin() + 2 * w_stride, got.begin() + 3 * w_stride),
+                 W_fold, 0);
+        else
+          expect(tag + ": the window untouched", got, W_up, 0);
+      }
+      DevParams after{};
+      CK(cuda_copy(&after, Pc, sizeof(after), cudaMemcpyDeviceToHost));
+      flag(after.fold_due == 0 && after.last_n == hp.last_n && after.last_slot == hp.last_slot,
+           tag + ": P->fold_due clear after, the rest as it was");
+      for (void* q : std::initializer_list<void*>{Sa, Wa, Sb, Wb}) CK(cudaFree(q));
+    }
+    CK(cudaFree(Pc));
+    CK(cudaFree(dl));
+  }
   // prefill-style pass: in place on slot 1, must give the same state
   gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, P, rows, 0);
   gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
@@ -4817,6 +5508,82 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
          Vec(Sdev.begin() + s_stride, Sdev.begin() + 2 * s_stride), 0);
   expect("row by row: same window bits", Vec(W2.begin() + 2 * w_stride, W2.begin() + 3 * w_stride),
          Vec(Wdev.begin() + w_stride, Wdev.begin() + 2 * w_stride), 0);
+}
+
+// gdn_fold_due's layers a launch (gdn_fold_piece) against its rule: at least one, and more only while their lanes
+// blocks (nv * ceil(dv / 32) a layer) stay within the GPU's SMs, as many as do.  On 36, 84 and 170 SMs (RTX 5060 Ti,
+// 5080, 5090) and this GPU's, for the tiny model's dims, two of test_gdn's, Qwen4-35B-A3B's (32 value heads of 128:
+// 128 lanes blocks a layer) and Qwen3.8-27B's (48 of 128: 192): a layer of the last two alone has more blocks than
+// some of those GPUs have SMs.  Then gdn_fold_due's own launches on this GPU over 7 layers, captured and not run: a
+// lanes launch and a conv launch a piece, every layer in one of each, the lanes launches as the rule says, and the
+// kernel that clears P->fold_due.
+void test_gdn_fold_piece() {
+  std::printf("gated delta nets' fold left to the next round: layers a launch\n");
+  int sms_here = 0;
+  CK(cudaDeviceGetAttribute(&sms_here, cudaDevAttrMultiProcessorCount, 0));
+  const GdnDims shapes[] = {GdnDims{2, 4, 16, 16, 4}, GdnDims{2, 4, 64, 48, 4}, GdnDims{4, 8, 128, 128, 4},
+                            GdnDims{16, 32, 128, 128, 4}, GdnDims{16, 48, 128, 128, 4}};
+  const auto blocks_of = [](const GdnDims& d) { return d.nv * ((d.dv + 31) / 32); };
+  int wrong = 0, checked = 0;
+  for (const GdnDims& d : shapes)
+    for (const int sms : {36, 84, 170, sms_here}) {
+      const int blocks = blocks_of(d), piece = gdn_fold_piece(d, sms);
+      const bool ok = piece >= 1 && (piece == 1 || piece * blocks <= sms) && (piece + 1) * blocks > sms;
+      if (!ok)
+        std::printf("  FAIL %d value heads of %d (%d lanes blocks a layer) on %d SMs: %d layers a launch\n", d.nv,
+                    d.dv, blocks, sms, piece);
+      wrong += !ok;
+      ++checked;
+    }
+  std::printf("  %-4s gdn_fold_piece's rule on 36, 84, 170 and this GPU's %d SMs (%d of %d wrong)\n",
+              wrong ? "FAIL" : "ok", sms_here, wrong, checked);
+  g_fail += wrong != 0;
+  constexpr int n = 7;
+  cudaStream_t st;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DevParams* P = dev<DevParams>(1);
+  GdnLayer* layers = dev<GdnLayer>(n);
+  for (const GdnDims& d : shapes) {
+    if (!gdn_fold_layers_take(d)) continue;
+    GdnBufs bufs{};
+    bufs.d = d;
+    cudaGraph_t g;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    const bool took = gdn_fold_due(layers, n, 0, 0, bufs, P, st);
+    CK(cudaStreamEndCapture(st, &g));
+    size_t count = 0;
+    CK(cudaGraphGetNodes(g, nullptr, &count));
+    std::vector<cudaGraphNode_t> all(count);
+    CK(cudaGraphGetNodes(g, all.data(), &count));
+    const int blocks = blocks_of(d), piece = gdn_fold_piece(d, sms_here), launches = (n + piece - 1) / piece;
+    int lanes = 0, lanes_layers = 0, conv = 0, conv_layers = 0, done = 0;
+    bool rule = true;
+    for (cudaGraphNode_t node : all) {
+      cudaKernelNodeParams kp{};
+      CK(cudaGraphKernelNodeGetParams(node, &kp));
+      const int z = int(kp.gridDim.z);
+      if (kp.blockDim.x == 128) {  // k_gdn_recur_lanes: a layer's lanes blocks in x and y, its layers in z
+        ++lanes;
+        lanes_layers += z;
+        rule = rule && int(kp.gridDim.x * kp.gridDim.y) == blocks && z <= piece && (z == 1 || z * blocks <= sms_here);
+      } else if (kp.blockDim.x == 256) {  // k_gdn_conv_fold: its layers in y
+        ++conv;
+        conv_layers += int(kp.gridDim.y);
+      } else {
+        done += kp.blockDim.x == 1 && kp.gridDim.x * kp.gridDim.y * z == 1;  // k_fold_done
+      }
+    }
+    CK(cudaGraphDestroy(g));
+    const bool ok = took && rule && lanes == launches && lanes_layers == n && conv == launches && conv_layers == n &&
+                    done == 1 && int(count) == 2 * launches + 1;
+    std::printf("  %-4s gdn_fold_due, %d value heads of %d (%d lanes blocks a layer) on %d SMs: %d layers, at most "
+                "%d a launch (launches: %d)\n",
+                ok ? "ok" : "FAIL", d.nv, d.dv, blocks, sms_here, n, piece, lanes);
+    g_fail += !ok;
+  }
+  CK(cudaFree(P));
+  CK(cudaFree(layers));
+  CK(cudaStreamDestroy(st));
 }
 
 // gdn_conv_prep (a prefill pass's conv and prep in one kernel) against gdn_conv then gdn_prep: the same bits in

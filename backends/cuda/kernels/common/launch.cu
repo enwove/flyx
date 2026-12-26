@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
@@ -381,6 +382,18 @@ int device_sm_count() {
     return n > 0 ? n : 1;
   }();
   return sms;
+}
+
+bool tensor_cores_halve_f32() {
+  static const bool halve = [] {
+    int dev = 0;
+    cudaDeviceProp props;
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&props, dev) == cudaSuccess)
+      return std::strstr(props.name, "GeForce") != nullptr;
+    cudaGetLastError();
+    return false;
+  }();
+  return halve;
 }
 
 size_t device_l2_cache_bytes() {

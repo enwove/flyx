@@ -60,9 +60,10 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
 // as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
 // bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
-// round and batch_hc.cpp's attn_seqs alike.
+// round and batch_hc.cpp's attn_seqs alike.  index_beside (QSA): attn_layer launched the index's stages on L.side's
+// stream (its selection in s->index_selected), joined here before the attention.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
-                   float* out, float* part, const Launch& L, bool may_stage_q8);
+                   float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
@@ -75,8 +76,11 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
               int ld_pli = 0);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr);
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false);
+// pick (HeadBlock::screen, no adapter): each row's greedy token in place of the logits (head_screen_pick; with
+// pick->G, the logits where the request does not screen).
+void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr, const HeadPick* pick = nullptr);
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
+                 const HeadPick* pick = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
@@ -174,6 +178,11 @@ void flush_pending_moe_sum(const Pass& ps);
 // model and its fused program alone, so the same with and without a drafter.
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
+// A round's latent MoE routed from side rows (MoeBlock::from_side) whose expert cache copies beside (expert_overlap),
+// as soon as those rows are written, ahead of the mixer before it in its layer: its router, its routing and the cache's
+// plan, the copies forked onto the gather stream, so that they run beside the mixer too.  Whether it launched them,
+// which moe_layer then takes as they are (Pass::routed_ahead): the launches it makes itself, on the same rows.
+bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a
@@ -183,6 +192,11 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // runs after node i and reads what it leaves (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn), or
 // of none (kNoNode, regions/step_spans.h).
 void before_node(Pass& cur, size_t i, size_t next);
+// A gated delta net or attention block's input projection in GGML blocks asked of L2 on the ahead stream from `blocks`
+// blocks of threads (blocks_ahead), behind the kernels ps has launched so far: before_node's, as the MoE block before
+// it ends (KernelOptions::mixer_ahead_blocks).  false: nothing asked (another block, weights not in GGML blocks, no
+// ahead stream, a pass not on its sequence's own stream).
+bool warm_mixer_in(const Pass& ps, const Block& b, int blocks);
 // The node after node i of ps's plan, up to `end`, that runs next on ps's rows: a block's (FLYX_NODE_RUN) that the pass
 // does not skip; else kNoNode.
 size_t next_run(const Pass& ps, size_t i, size_t end);
@@ -423,8 +437,10 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only);  // logits and th
 void draft_context(const Pass& ps, const DFlashBlock& b, bool fused = false);  // DFlash2 context K/V from the target taps
 // draft_context's step on the rows the sequence's rounds kept the taps of (flyx_seq::KeptTaps): Pass::kept_chunks
 // chunks of FLYX_MAX_ROWS rows back from P->position - leave, those below P->context_end left; the pass's row buffers
-// its staging (a round's, before its own rows fill them).
-void kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave);
+// its staging (a round's, before its own rows fill them).  beside: on the pass's side stream (forked from its stream,
+// the join recorded at L.side->join) where the side has the staging and the drafter is not DSpine's; whether it ran
+// there.
+bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int leave, bool beside = false);
 void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
 // A tree round's tree (null: a chain round's pass).
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }

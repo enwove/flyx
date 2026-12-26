@@ -84,7 +84,7 @@ if text:
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
-    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0}}"],
+    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1, 0}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0, 0}}"],
           "the GPU's round rules, its type's exception first", own[:2])
     check(len(own) == 6 and not any(r.startswith("{1,") for r in rounds),
           "every rule of the GPU's own, none of another's")
@@ -121,46 +121,6 @@ for invalid in [child.replace('inherit = "b"', ''), child.replace("inherit = tru
     _, err = generate({"a": OWN, "b": INHERITS, "c": invalid})
     check(err is not None, "reject ambiguous or missing inherited round rules", invalid)
 
-FLASH = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 128
-keys = 1024
-hb = 2
-"""
-text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511, 0}"],
-      "a staged FP8 attention rule names one SKU and one shape", err)
-
-FLASH_RANGE = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [1, 176]
-keys = 32832
-hb = 2
-partial_history = true
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [177, 272]
-keys = 32832
-hb = 3
-"""
-text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == [
-          "{0, 24, 4, 256, 0, 32832, 2, 1, 176, 1}",
-          "{0, 24, 4, 256, 0, 32832, 3, 177, 272, 0}",
-      ],
-      "grouped attention rules support measured row-count crossover ranges and partial_history opt-in", err)
-
 GDN_RULE = """
 [gdn]
 round_max_rows = 3
@@ -176,13 +136,12 @@ for bad_gdn, says in (
     (GDN_RULE.replace("round_max_rows = 3", "round_max_rows = 9"), "within 1..8"),
     (GDN_RULE.replace("prep_group_step = 2", "prep_group_step = 3"), "prep_group_step"),
     (GDN_RULE.replace("gated_norm_group_step = 2", "gated_norm_group_step = 8"), "gated_norm_group_step"),
-    (FLASH + "partial_history = 1\n", "partial_history takes true or false"),
     ("[[gdn_round]]\nnv = 0\nround_max_rows = 8\n", "nv must be within 1..256"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 9\n", "within 1..8"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 8\n[[gdn_round]]\nnv = 32\nround_max_rows = 4\n", "duplicate gdn_round"),
 ):
     _, err = generate({"a": OWN + bad_gdn})
-    check(err is not None and says in err, f"refused invalid gdn/flash_gqa rule ({says})", err)
+    check(err is not None and says in err, f"refused invalid gdn rule ({says})", err)
 
 GDN_ROUND = """
 [[gdn_round]]
@@ -210,11 +169,18 @@ max_warps = 8
 min_blocks = 2
 """
 text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1}", "{0, 5, 6, 6, 2}", "{0, 9, 12, 8, 2}"]
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8}", "{0, 5, 6, 6, 2, 2, 6}",
+                                                   "{0, 9, 12, 8, 2, 2, 8}"]
       and "kAttentionRowsCount = 3;" in text,
-      "attention rows allow gaps and emit no rules for the inheriting SKU", err)
+      "attention rows allow gaps, take two stages and max_warps rows a block where they do not say, and emit no rules "
+      "for the inheriting SKU", err)
+with open(os.path.join(ROOT, "backends/cuda/variants/attention_rows.h"), encoding="utf-8") as f:
+    named = re.search(r"kAttentionRowsConfigs\[\] = \{(.*?)\};", f.read(), re.S)
+compiled = tuple(tuple(int(v) for v in c.split(",")) for c in re.findall(r"\{([\d, ]+)\}", named.group(1))) if named else ()
+check(compiled == gen.ATTENTION_ROWS_CONFIGS, "variants/attention_rows.h dispatches the configurations a table may name",
+      (compiled, gen.ATTENTION_ROWS_CONFIGS))
 text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
       "an empty attention table emits zero selectable rules", err)
 for before, after, error in [
     ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
@@ -222,9 +188,12 @@ for before, after, error in [
     ("[9, 12]", "[true, 12]", "row range within 1..16"),
     ("max_warps = 6", "max_warps = 4", "is not compiled"),
     ("min_blocks = 1", "min_blocks = true", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nstages = 5", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nrows_a_block = 7", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps = 8", "may take stages and rows_a_block"),
 ]:
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
-    check(err is not None and error in err, f"refused attention rows rule with {after}", err)
+    check(err is not None and error in err, f"refused attention rows rule with {after!r}", err)
 
 PREFILL_SHAPES = """
 [[rel_flash_heads]]
@@ -330,7 +299,6 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [17, 728]
-hb = 2
 splits = 7
 
 [[flash_gqa_split]]
@@ -339,14 +307,50 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [729, 1048576]
-hb = 2
 splits = 2
 """
 text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
 check(text and entries(text, "kFlashGqaSplit") == [
-          "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
-          "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
+          "{0, 24, 4, 256, 8192, 17, 728, 7}",
+          "{0, 24, 4, 256, 8192, 729, 1048576, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+ROUND_SPLITS = """
+[[round_splits]]
+nh = 24
+nkv = 4
+hd = 256
+splits = 85
+
+[[round_splits]]
+nh = 16
+nkv = 2
+hd = 256
+splits = 64
+"""
+text, err = generate({"a": OWN + ROUND_SPLITS, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 256, 64}"]
+      and "kRoundSplitsRuleCount = 2;" in text,
+      "a round's key splits name one SKU and one head shape (none for the table that inherits it)", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{-1, 0, 0, 0, 0}"] and "kRoundSplitsRuleCount = 0;" in text,
+      "no round_splits rule: none to select", err)
+text, err = generate({"a": OWN + ROUND_SPLITS.replace("hd = 256\nsplits = 64", "hd = 512\nsplits = 36", 1)})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 512, 36}"],
+      "fewer than 64 key splits at head dim 512, where no strata or EAGLE-4 partials go into a round's", err)
+for before, after, error in [
+    ("splits = 64", "splits = 64\n[[round_splits]]\nnh = 16\nnkv = 2\nhd = 256\nsplits = 96",
+     "duplicate round_splits rule"),
+    ("splits = 85", "splits = 129", "2 to 128 splits"),
+    ("splits = 85", "splits = 1", "2 to 128 splits"),
+    ("splits = 85", "splits = 63", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 128\nsplits = 48", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 96\nsplits = 85", "a head dim the rows kernel takes"),
+    ("nh = 24", "nh = 26", "whole groups of query heads"),
+    ("splits = 85", "splits = true", "integers nh, nkv, hd and splits"),
+    ("splits = 85", "splits = 85\nrows = [1, 16]", "integers nh, nkv, hd and splits"),
+]:
+    _, err = generate({"a": OWN + ROUND_SPLITS.replace(before, after, 1)})
+    check(err is not None and error in err, f"refused round_splits rule with {after!r}", err)
 REL_FLASH_BLOCK = """
 [[rel_flash_block]]
 nh = 24
@@ -401,7 +405,7 @@ check(text is not None, "a table naming a staged configuration generates", err)
 if text:
     compiled = re.search(r"X\((\d+), 2, 4, 0, 16, 1, 1\)", text)
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 2, 2,")]
-    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0}}")),
+    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0, 0}}")),
           "its rule runs that configuration", rule)
 
 # The tensor cores with the streams split among blocks: kernel 3, no dp4a configuration.
@@ -409,7 +413,7 @@ text, err = generate({"a": STAGED.replace('rows = [9, 16], tensor_cores = "rows"
 check(text is not None, "a table naming the split kernel generates", err)
 if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
-    check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
+    check(bool(rule and rule[0].endswith(", -1, 3, 0}")), "its rule runs kernel 3", rule)
 
 # How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout, a bf16 experts' pass's
 # k-tiles), each flag on its own: a table's own, else the one it inherits, else off.
@@ -506,6 +510,33 @@ if text:
     check(blocks == ["11", "0", "6", "0", "0"],
           "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
 
+# From how many blocks a gated delta net's output projection is asked of L2 ahead of it, by GPU: a table's own count,
+# apart from its relative attention groups' (ahead_blocks), else none (0): no table inherits one, and a table that
+# names ahead_blocks alone names none.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 8\ngdn_ahead_blocks = 8\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nahead_blocks = 8\n', "d": 'sku = "d"\ngdn_ahead_blocks = 4\n'})
+check(text is not None, "tables that say gdn_ahead_blocks generate", err)
+if text:
+    gdn = entries(text, "kGdnAheadBlocks")[0].split(", ")
+    attn = entries(text, "kAheadBlocks")[0].split(", ")
+    check(gdn == ["8", "0", "0", "4"] and attn == ["8", "0", "8", "0"],
+          "gdn_ahead_blocks: the table's own, none inherited, none beside ahead_blocks alone, a table's own alone",
+          (gdn, attn))
+
+# From how many blocks a gated delta net or attention block's input projection is asked of L2 ahead of it, by GPU: a
+# table's own count, apart from the other two (gdn_ahead_blocks, ahead_blocks), else none (0): no table inherits one,
+# and a table that names gdn_ahead_blocks alone names none.
+text, err = generate({"a": 'sku = "a"\ngdn_ahead_blocks = 8\nmixer_ahead_blocks = 8\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\ngdn_ahead_blocks = 8\n',
+                      "d": 'sku = "d"\nmixer_ahead_blocks = 4\n'})
+check(text is not None, "tables that say mixer_ahead_blocks generate", err)
+if text:
+    mixer = entries(text, "kMixerAheadBlocks")[0].split(", ")
+    gdn = entries(text, "kGdnAheadBlocks")[0].split(", ")
+    check(mixer == ["8", "0", "0", "4"] and gdn == ["8", "0", "8", "0"],
+          "mixer_ahead_blocks: the table's own, none inherited, none beside gdn_ahead_blocks alone, a table's own "
+          "alone", (mixer, gdn))
+
 # The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
 # launch): no table inherits them; the split kernel that takes them (bit 12 of a type's tensor-core kernels) is
 # compiled for a bucket of architectures where a table that the bucket's cubin runs says so (bucket_accepts).
@@ -566,6 +597,94 @@ if text:
     widest = entries(text, "kRoundSandwichQ8")[0].split(", ")
     check(widest == ["2816", "0", "4096"],
           "round_sandwich_q8: the table's own, none inherited, an inheriting table's own", widest)
+
+# The rows from which a round's Hyper-Connection down projection takes its K in slices, and up to which its up
+# projection takes 4 rows a block: a table's own, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nhc_down_slices = 2\nhc_up_rows4 = 8\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nhc_up_rows4 = 6\n'})
+check(text is not None, "tables that say hc_down_slices and hc_up_rows4 generate", err)
+if text:
+    slices = entries(text, "kHcDownSlices")[0].split(", ")
+    rows4 = entries(text, "kHcUpRows4")[0].split(", ")
+    check(slices == ["2", "0", "0"] and rows4 == ["8", "0", "6"],
+          "hc_down_slices and hc_up_rows4: the table's own, none inherited, an inheriting table's own", (slices, rows4))
+
+# Whether a round's side stream goes ahead of the stream it forks from, by GPU: a table's own switch, else off (0): no
+# table inherits it (a schedule timed on one GPU stays that GPU's).
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nside_ahead = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nside_ahead = true\n', "d": 'sku = "d"\nside_ahead = false\n',
+                      "e": 'sku = "e"\n'})
+check(text is not None, "tables that say side_ahead generate", err)
+if text:
+    ahead = entries(text, "kSideAhead")[0].split(", ")
+    check(ahead == ["1", "0", "1", "0", "0"],
+          "side_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", ahead)
+
+# Whether a DFlash2 session holds its selector walk's table of scores, by GPU: a table's own switch, else none (0:
+# the walk a step at a time): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nselector_pairs = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nselector_pairs = true\n',
+                      "d": 'sku = "d"\nselector_pairs = false\n'})
+check(text is not None, "tables that say selector_pairs generate", err)
+if text:
+    pairs = entries(text, "kSelectorPairs")[0].split(", ")
+    check(pairs == ["1", "0", "1", "0"],
+          "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
+
+# Whether the partitioned draft selector reads a scanner's row over 4 threads, each with up to 16 loads in flight, by
+# GPU: a table's own switch, else one thread of 2 (0): no table inherits it, not even one of the architecture the
+# table serves.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nselect_loads16 = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nselect_loads16 = true\n',
+                      "d": 'sku = "d"\nselect_loads16 = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say select_loads16 generate", err)
+if text:
+    loads = entries(text, "kSelectLoads16")[0].split(", ")
+    check(loads == ["1", "0", "1", "0", "0"],
+          "select_loads16: the table's own, none inherited, an inheriting table's own, a table's false, none", loads)
+
+# Whether a target's Q8_0 head is held as planes, by GPU: a table's own switch, else the file's layout (0): no table
+# inherits it, and a table's false is the file's layout too.
+text, err = generate({"a": 'sku = "a"\nhead_screen = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nhead_screen = false\n',
+                      "d": 'sku = "d"\ninherit = "b"\nhead_screen = true\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say head_screen generate", err)
+if text:
+    screen = entries(text, "kHeadScreen")[0].split(", ")
+    check(screen == ["1", "0", "0", "1", "0"],
+          "head_screen: the table's own, none inherited, an inheriting table's false, its own, none", screen)
+
+# Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight, by GPU: a table's own
+# switch, else one unit a lane (0): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nmoe_gu_units2 = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\nmoe_gu_units2 = false\n'})
+check(text is not None, "tables that say moe_gu_units2 generate", err)
+if text:
+    units2 = entries(text, "kMoeGuUnits2")[0].split(", ")
+    check(units2 == ["1", "0", "0"], "moe_gu_units2: the table's own, none inherited, a table's false", units2)
+
+# Whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for
+# their down projection, by GPU: a table's own switch, else after the wait (0): no table inherits it (a schedule timed
+# on one GPU stays that GPU's), and a table's false is after the wait too.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nscatter_ahead = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nscatter_ahead = true\n',
+                      "d": 'sku = "d"\nscatter_ahead = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say scatter_ahead generate", err)
+if text:
+    scatter = entries(text, "kScatterAhead")[0].split(", ")
+    check(scatter == ["1", "0", "1", "0", "0"],
+          "scatter_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", scatter)
+
+# Whether a drafted round's context step runs beside its drafting, by GPU: a table's own switch, else ahead of it (0):
+# no table inherits it.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\ncontext_beside = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\ncontext_beside = true\n',
+                      "d": 'sku = "d"\ncontext_beside = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say context_beside generate", err)
+if text:
+    beside = entries(text, "kContextBeside")[0].split(", ")
+    check(beside == ["1", "0", "1", "0", "0"],
+          "context_beside: the table's own, none inherited, an inheriting table's own, a table's false, none", beside)
 
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
@@ -1250,8 +1369,6 @@ refusals = {
     "a placement key it does not take": (PLACEMENT + "scan_halves = true\n", "strata_placement takes"),
     "round defaults before an exception": (f"[rules]\nblocks_round = [{{ defaults = true }}, {override}]\n", "must end"),
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
-    "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
-    "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
     "a relative attention block the option does not name": (
@@ -1301,6 +1418,12 @@ refusals = {
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
     "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "gdn_ahead_blocks that is no count": ('gdn_ahead_blocks = true\n', "gdn_ahead_blocks takes a count"),
+    "gdn_ahead_blocks past the blocks a launch asks from": ('gdn_ahead_blocks = 65\n',
+                                                            "gdn_ahead_blocks takes a count"),
+    "mixer_ahead_blocks that is no count": ('mixer_ahead_blocks = true\n', "mixer_ahead_blocks takes a count"),
+    "mixer_ahead_blocks past the blocks a launch asks from": ('mixer_ahead_blocks = 65\n',
+                                                              "mixer_ahead_blocks takes a count"),
     "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
     "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
     "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
@@ -1312,9 +1435,17 @@ refusals = {
     "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
+    "selector_pairs that is a count": ('selector_pairs = 1\n', "selector_pairs takes true or false"),
+    "select_loads16 that is a count": ('select_loads16 = 16\n', "select_loads16 takes true or false"),
+    "head_screen that is a count": ('head_screen = 1\n', "head_screen takes true or false"),
+    "scatter_ahead that is a count": ('scatter_ahead = 1\n', "scatter_ahead takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "round_sandwich_q8 that is no count": ('round_sandwich_q8 = true\n', "round_sandwich_q8 takes a count"),
     "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),
+    "hc_down_slices that is no count": ('hc_down_slices = true\n', "hc_down_slices takes a count"),
+    "hc_up_rows4 past a round's rows": ('hc_up_rows4 = 17\n', "hc_up_rows4 takes a count"),
+    "side_ahead that is a count": ('side_ahead = 1\n', "side_ahead takes true or false"),
+    "context_beside that is a count": ('context_beside = 1\n', "context_beside takes true or false"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),
@@ -1338,8 +1469,8 @@ refusals = {
                                              "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
-    "blocks_decode_once with unsupported MINS=1 type": (
-        '[[blocks_decode_once]]\ntypes = ["Q4_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
+    "blocks_decode_once with an unsupported type": (
+        '[[blocks_decode_once]]\ntypes = ["Q2_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
     "blocks_decode_once with min_rows below 17": (
         '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nmin_rows = 16\n', "min_rows must be an int"),
     "blocks_decode_once with k not divisible by 256": (
@@ -1430,9 +1561,16 @@ if text is not None:
           (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
-              f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
+              f"{{{sid}, 1, 4, 8, 1, 2, 8}}", f"{{{sid}, 5, 6, 6, 2, 2, 6}}", f"{{{sid}, 7, 8, 8, 2, 2, 8}}",
+              f"{{{sid}, 9, 12, 6, 2, 2, 6}}", f"{{{sid}, 13, 16, 8, 2, 2, 8}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+    s90 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
+    check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 1, 4, 8, 0, 3, 8}}", f"{{{s90}, 5, 8, 6, 2, 2, 8}}", f"{{{s90}, 9, 12, 6, 2, 2, 6}}",
+              f"{{{s90}, 13, 16, 6, 2, 2, 8}}",
+          ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 24, 4, 256, 85}}",
+          ], "RTX 5090 emits its measured FP8 round launches and Qwen3.8's 85 key splits")
     # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
     # lookups below are the header's, on the committed table's rows.
     def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):
@@ -1472,8 +1610,8 @@ if text is not None:
     check(route_pass_rows_a_block(sid, 128, 2048, True, 1024) == 0 and route_pass_rows_a_block(sid, 64, 2304, True, 1024) == 0,
           "RTX 5070 Ti: another router shape keeps the kernel's own cuts")
     check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
-              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2}}",
           ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 3, 28, 2, 12, 2}}",
@@ -1481,33 +1619,18 @@ if text is not None:
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 32, 8}}",
           ], "RTX 5070 Ti emits its measured nv=32 [[gdn_round]] override")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 1, 176, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 3, 177, 272, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 273, 1048576, 1}}",
-          ], "RTX 5070 Ti enables partial_history on its measured [[flash_gqa]] bands")
     sid_5090 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [gdn] override rules")
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
-    rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
-    check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
-          "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
-    sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] == [
-              f"{{{sid_5060}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
-    sid_5060ti = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060ti")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060ti},")] == [
-              f"{{{sid_5060ti}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060ti}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 88 and len(do_all) == 88,
-          "RTX 5070 Ti alone emits its 88 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 88, "RTX 5070 Ti emits its 88 measured decode-once shape rules", len(do_5070))
+    do_owners = sorted({int(r[1:r.index(",")]) for r in do_all})
+    do_measured = [i for i, match in enumerate(skus) if raw_tables[match.group(1)].get("blocks_decode_once")]
+    check(do_owners == do_measured, "decode-once rules come only from the GPUs whose own table measured some",
+          (do_owners, do_measured))
     check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
                   for r in do_5070),
           "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
@@ -1629,19 +1752,19 @@ if iq_t:
     cfg16_c1 = int(re.search(r"X\((\d+), 16, 1, 0, 16, 1, 1\)", iq_t).group(1))
     cfg12_c4 = int(re.search(r"X\((\d+), 12, 4, 0, 16, 1, 1\)", iq_t).group(1))
     expected_head = [
-        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7}",
-        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0}}",
+        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5, 0}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
     ]
     check(own_r[:len(expected_head)] == expected_head,
           "emitted kBlocksRound tuples match kernel IDs (5 warps, 7 warps8) and 12/16-row dp4a configs",
@@ -1685,6 +1808,48 @@ round_refusals = {
 for what, (rule, says) in round_refusals.items():
     _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
     check(err is not None and says in err, "refused: " + what, err)
+
+# A type's round rule a table marks as its GPU's own (own = true): emitted with own 1 (round_rule takes it only where
+# the table is the GPU's own), the rules after it serving the GPUs that take the list otherwise (a table that inherits
+# it, a GPU that runs it as its architecture's), so a release build compiles both configurations; a table that takes
+# the list with { inherit = true } leaves the parent's own rule out.
+cand_cfgs = [gen.round_key(c) for c in gen._load_toml(CANDIDATES)["blocks_round"]]
+two = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 2, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+unit = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+OWN_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 2, ahead = 0, warps = 16, staged = 1, '
+            'parts = 2, own = true }')
+NEXT_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 0, ahead = 0, warps = 16, staged = 1, '
+             'parts = 2 }')
+OWN_ROUNDS = (f'sku = "a"\ndevices = ["GPU A"]\n[rules]\n'
+              f'blocks_round = [{OWN_RULE}, {NEXT_RULE}, {{ defaults = true }}]\n')
+own_t, err = generate({"a": OWN_ROUNDS, "b": INHERITS})
+check(own_t is not None, "a table with a round rule of its GPU's own generates", err)
+if own_t:
+    rounds = entries(own_t, "kBlocksRound")
+    check(rounds[:2] == [f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {two}, 0, 1}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {unit}, 0, 0}}"] and
+          [r for r in rounds if r.endswith(", 1}")] == rounds[:1],
+          "the own rule is emitted with own 1, every other rule with 0", rounds[:2])
+    dp4a_q8 = reach_mat(own_t, "kReachRoundDp4a")[gen.ARCH_BUCKETS.index(120)][gen.GGML_TYPES.index("Q8_0")]
+    check(bool(dp4a_q8 & (1 << two)) and bool(dp4a_q8 & (1 << unit)),
+          "a release build compiles the own rule's configuration and the one after it", hex(dp4a_q8))
+own_child = 'sku = "c"\ninherit = "a"\n[rules]\nblocks_round = [' + override + ', { inherit = true }]\n'
+child_t, err = generate({"a": OWN_ROUNDS, "c": own_child})
+check(child_t is not None, "a table that takes a list with an own rule by { inherit = true } generates", err)
+if child_t:
+    rounds = entries(child_t, "kBlocksRound")
+    a_rules, c_rules = [r for r in rounds if r.startswith("{0,")], [r for r in rounds if r.startswith("{1,")]
+    check(c_rules[0].startswith("{1, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and
+          c_rules[1:] == [r.replace("{0,", "{1,", 1) for r in a_rules[1:]],
+          "it leaves the parent's own rule out and keeps every other in order", c_rules[:3])
+for what, rule in (("own on a rule for every type", '{ rows = [5, 8], columns = 2, ahead = 0, own = true }'),
+                   ("own that is not true or false", OWN_RULE.replace("own = true", 'own = "yes"'))):
+    _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
+    check(err is not None and "own takes true or false" in err, "refused: " + what, err)
+err = defaults_refused(lambda t: t.replace('{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows" }',
+                                          '{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows", '
+                                          'own = true }', 1))
+check(err is not None and "own takes true or false" in err, "refused: an own round rule in the defaults", err)
 
 # Exhaustive mirror of bench/microbench/tune.cu's kRoundClasses + round_candidates + print_round_rule: every rule
 # cuda_bench tune blocks_round can emit for any row class and candidate must be accepted by gen_gemm_tables.py.

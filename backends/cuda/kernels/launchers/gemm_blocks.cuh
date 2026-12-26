@@ -98,12 +98,16 @@ void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool 
 bool gemm_q8_0_pass_glu_takes(int tuning, const BlockMat& W, int K, int I, int rows);
 void gemm_q8_0_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act, const Launch& L,
                         int mbar = -1, int band = 0);
-// ... for a pass's gate|up GEMM (not a wide round's rows) that gemm_blocks_staged would run on those tiles.
+// ... for a pass's gate|up GEMM (not a wide round's rows) that gemm_blocks_staged would run on those tiles or on
+// decode-once's (gemm_blocks_decode_once_glu), and the GEMM on the one it would run.
 bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const Launch& L);
-// Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on MINS=0 GGML
-// block weights (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S; kSub=16: IQ2_S, IQ2_XS, Q3_K, IQ1_M): decodes the
-// packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8
-// tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
+void gemm_blocks_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                          const Launch& L);
+// Decode-once + exact block-scaled int8 GEMM (gemm_blocks_decode_once.cu) for large prefill passes on GGML block
+// weights of 256 values (kSub=32: IQ3_XXS, IQ3_S, IQ4_XS, IQ2_XXS, IQ1_S, Q4_K, Q5_K; kSub=16: IQ2_S, IQ2_XS, Q3_K,
+// Q6_K, IQ1_M): decodes the packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale (Q4_K's and Q5_K's minimums
+// after their scales; Q4_K's codes are read from its blocks, so its codes take no staging) and multiplies with
+// L2-swizzled 128x128 int8 tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
 bool gemm_blocks_decode_once_supported(int dtype, int K);
 int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K);
 bool gemm_blocks_decode_once_takes(int tuning, const BlockMat& W, int K, int rows, const Scratch* sc);
@@ -111,6 +115,12 @@ size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K);
 size_t gemm_blocks_decode_once_scales_bytes(int dtype, int N, int K);
 void gemm_blocks_decode_once(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                              int runs = 0, const float* bias = nullptr);
+// An MLP's gate|up pass on decode-once's tiles with its activation in the epilogue, as gemm_q8_0_pass_glu on its own:
+// W gate's I rows then up's, q8 and q8_d as there, gemm_blocks_decode_once then swiglu_split bit for bit.  Takes: a
+// type and K decode-once takes whose sums are one run of K (gemm_blocks_q8_runs), I a multiple of 64.
+bool gemm_blocks_decode_once_glu_takes(int tuning, const BlockMat& W, int K, int I);
+void gemm_blocks_decode_once_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                                 const Launch& L);
 int gemm_blocks_q8_default(int tuning, int dtype, int N, int rows);
 // The bit of a type's tensor-core round kernels (tables' kReachRoundTc) that says the split kernel of a wide round's
 // rows is compiled for an architecture (blocks_round_wide; bits 0 to 11 are the rounds' of 16 rows or fewer).
@@ -129,7 +139,8 @@ int round_parts(int rows, const Launch& L, RoundPart* parts);
 // gemm_blocks_round_warps_takes; others run kernel 3); the same bits (gemm_blocks_staged picks by the rules).  The dp4a kernel's compiled configurations (variants/candidates.toml,
 // blocks_round: the rows it holds, columns a warp takes at once, groups a lane loads ahead per column, 0 by the
 // type's unit, warps a block, the rows staged in shared memory or not) give the same bits too; _cfg runs one (rows: at most its own); _default_kernel names the kernel a round
-// of `rows` rows on a layer of type `dtype` and N columns runs by default on a GPU of tuning table `tuning`,
+// of `rows` rows on a layer of type `dtype` and N columns runs by default on a GPU of tuning table `tuning` whose own
+// table is `own` (options.cuh's own_table: the rules a table marks as its GPU's own hold where it is that table),
 // _default its dp4a configuration (-1 when the kernel is another).
 void gemm_blocks_round_q8_kernel(int kernel, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                                  const Launch& L);
@@ -150,8 +161,8 @@ bool gemm_blocks_round_glu_compiled(int dtype, int cfg);
 bool gemm_blocks_round_stack_compiled(const int* dtype, int n);
 bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, float* y, int ldy, int rows,
                                     bool accumulate, const Launch& L);
-int gemm_blocks_round_default(int tuning, int dtype, int N, int rows);
-int gemm_blocks_round_default_kernel(int tuning, int dtype, int N, int rows);
+int gemm_blocks_round_default(int tuning, int own, int dtype, int N, int rows);
+int gemm_blocks_round_default_kernel(int tuning, int own, int dtype, int N, int rows);
 // A round's GEMMs on several weights of one block type in one launch: run i's columns
 // y[r ldy + n] = sum_k a(x)[r, k] W[n, k] over the rows of one of the launch's `inputs` staged inputs, each run into
 // rows of its own.  The scratch holds the inputs as a round of inputs x rows rows, input g's row r the staged row

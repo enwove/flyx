@@ -36,6 +36,32 @@ inline int g_fail = 0;
 // Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
 bool windows_hosts_gpu();
 
+// The checks on what a kernel before a programmatic dependent writes late (op_test_inkling2.cu).
+// Device bytes such a kernel writes, and what it writes into them.
+struct LateSpan {
+  void* dst;
+  const void* src;
+  size_t bytes;
+};
+// The spans poisoned (0xff), then each source written into its span late on `st`, as the kernel before a round's
+// dependent writes what that one reads: on entry the kernel lets a programmatic dependent launched after it start, as
+// every kernel of a round does, spends `spins` FMAs one after the other (2 ns each on an RTX PRO 6000 Blackwell), then
+// copies.  A dependent launched next on st that reads the spans before it waits takes the poison where it starts
+// early: CUDA lets it and never promises it, and under WDDM it may not (expect_dependents_start_early).  Outside a
+// capture the device is synchronized first: st orders nothing with the tests' other streams.  6 spans at most.
+void write_late(const LateSpan* spans, int n, cudaStream_t st, int spins = 400000);
+// The stream of the checks on what is written late: one of its own, as a session's rounds have.
+cudaStream_t late_stream();
+// Whether the device's work is scheduled under WDDM: a Windows display device (not TCC), or a Windows host's GPU in a
+// Linux process (WSL2).
+bool wddm_device();
+// Whether a dependent launched after write_late starts before the spans are written, on a stream and in a captured
+// graph: so on sm_90 and later, where the checks on what is written late then tell a kernel that reads before it
+// waits; never before sm_90, where every launch is an ordinary one (ok, or FAIL).  Not asked under WDDM, where the
+// driver may run a dependent after: its skip line says those checks hold the bits alone, not that a kernel waits.
+// Each test with such checks asks it first.
+void expect_dependents_start_early();
+
 // Every test draws its inputs from a sequence of its own, seeded by its name and parameters (FNV-1a of them), so a
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).
@@ -344,6 +370,16 @@ inline DevParams* params(int position, int round = 0) {
   return d;
 }
 
+// Which of a row's n scores k_select_long's bracket samples: min(n, 4096) of them (its kLongSample), evenly spaced.
+// The select tests put a row's largest scores off them or on them, where the bracket misses.
+inline std::vector<char> select_long_sampled(int n) {
+  constexpr int kSample = 4096;
+  const int S = std::min(n, kSample);
+  std::vector<char> sampled(size_t(n), 0);
+  for (int j = 0; j < S; ++j) sampled[size_t(int64_t(j) * n / S)] = 1;
+  return sampled;
+}
+
 // `bytes` of device memory copied to page-locked host memory the device reads in place (a copy in host memory's home).
 template <class T>
 T* host_mapped(const T* src, size_t n) {
@@ -482,6 +518,7 @@ void test_blocks();
 void test_q8_0_pass();
 void test_blocks_decode_once();
 void test_blocks_decode_once_pdl();
+void test_blocks_decode_once_glu();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
@@ -494,6 +531,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
 void test_attention_staged(int nh, int nkv, int ctx);
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
 void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm = true);
+void test_flash_sums_range(int hd, bool nvfp4);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt);
@@ -517,10 +555,12 @@ void test_qsa_select();
 void test_qsa_score_tc_fp8();
 void test_qsa_score_tc_bits();
 void test_qsa_score_vec();
+void test_qsa_rope_table();
 void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow);
 void test_qsa_store_bits();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
+void test_gdn_fold_piece();
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows);
 void test_gemm_glu(int M, int I, int K);
@@ -529,6 +569,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick = true);
 void test_draft_pick_rough(int V, int K);
 void test_draft_pick_blocks();
 void test_draft_pick_fp4();
+void test_head_screen();
 void test_quantize_q8_0();
 void test_fused_producers();
 void test_lora();
@@ -545,8 +586,10 @@ void test_penalize();
 void test_wide_rows_choice();
 void test_sample();
 void test_select();
+void test_selector_walk_pairs();
 void test_stop_decide();
 void test_logprobs_rows();
+void test_accept();
 void test_dspine();
 void test_layernorm();
 void test_add_bias();

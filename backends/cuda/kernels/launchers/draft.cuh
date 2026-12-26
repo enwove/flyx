@@ -56,6 +56,10 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 // over the GPU (the partitioned selector, which takes the rows the launch's scratch holds): `rows` where one launch
 // takes them all, or where no launch is partitioned.  Any split selects the same candidates for a row.
 int draft_select_rows(const Launch& L, int V, int rows);
+// A row's pool of candidates (4096 keys and as many indices) as the partitioned selector keeps it in the scratch's
+// 8-bit staging (Scratch::q8, q8_round_cap bytes of it) between its two kernels: a session whose block drafter picks
+// a round's rows at once holds FLYX_MAX_ROWS of them (RowNeeds::select_q8).
+constexpr size_t kSelectPoolRowBytes = size_t(4096) * (sizeof(uint32_t) + sizeof(int));
 // draft_pick from rough scores already in `rough` (rows x ld, ld >= max(V, kDraftPickFloats)): the `want` best of
 // each row's V (and their ties, up to kDraftCandCap; want <= kDraftCands) scored exactly with the bf16 rows of W
 // [V, K] against x, then their top k (draft_pick_topk).  EAGLE-4's candidate head, its rough scores low-rank.
@@ -171,11 +175,20 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
 // margin_out is non-null, writes each step's post-selector truncated softmax probability and top-2 score margin
-// (for s < FLYX_MAX_ROWS).
+// (for s < FLYX_MAX_ROWS).  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
+// rank > 0, k <= kWalkPairMax and width <= FLYX_MAX_ROWS, the scores of every step's candidates after each of the step
+// before's, all steps at once, then the walk over them: the same drafts, probabilities and margins, bit for bit.
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out = nullptr,
-                   float* margin_out = nullptr);
+                   float* margin_out = nullptr, float* pairs = nullptr);
+// The walk's table (selector_walk's pairs): step 0's scores after the anchor, then each later step's after each of
+// the k candidates of the step before; none past kWalkPairMax candidates.
+constexpr int kWalkPairMax = 32;
+__host__ __device__ constexpr size_t walk_pair_rows(int width, int k) { return 1 + size_t(width - 1) * size_t(k); }
+constexpr size_t walk_pair_floats(int k) {
+  return k <= kWalkPairMax ? walk_pair_rows(FLYX_MAX_ROWS, k) * size_t(k) : 0;
+}
 // The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
 // (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
 // best_first_tree; sampling, the coupled scores), candidates at `depths` positions: drafts in chain-first order (the

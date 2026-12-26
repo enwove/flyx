@@ -962,12 +962,12 @@ void test_blocks() {
       CK(cudaDeviceGetAttribute(&l2_bytes_i, cudaDevAttrL2CacheSize, dev_id));
       const size_t l2_bytes = l2_bytes_i > 0 ? size_t(l2_bytes_i) : size_t(0);
 
-      // Try Qwen3.8's K=17408 first (breaks early at <= 4096 rows on Ada/Blackwell consumer GPUs with zero
-      // extra runtime, and probes up to 32768 rows on huge-L2 GPUs). On high-SM / moderate-L2 datacenter GPUs
-      // (e.g. A100 40 MiB / 108 SMs, H100 50 MiB / 132 SMs), gemm_blocks_q8_band_tiles() can return 0 at
-      // K=17408 because a resident wave's double-buffered output + weight working set exceeds L2 for every band
-      // size >= slots / n_tiles; falling back to narrower K (8192, 4096, 2048) shrinks activation + weight tiles
-      // inside L2 so bands > 1 + short_last_tile is still verified end to end on those GPUs.
+      // Try Qwen3.8's K=17408 first (breaks early at <= 4096 rows on Ada/Blackwell consumer GPUs, and probes up
+      // to 32768 rows on huge-L2 GPUs). Where gemm_blocks_q8_band_tiles() returns 0 (a resident wave's
+      // double-buffered output + weight working set exceeds L2 for every band size >= slots / n_tiles: small-L2
+      // GPUs such as the RTX 3090 at K=17408, and high-SM / moderate-L2 datacenter GPUs such as the A100 and
+      // H100), launch_q8 runs bands of kBandRowsUnfit rows, which the probes reach. Narrower K (8192, 4096,
+      // 2048) where no probe the free VRAM holds runs in bands at 17408.
       int chosen_K = 0, band_rows = 0, band_bm = 128;
       BlockMat W{};
       for (int K : {17408, 8192, 4096, 2048}) {
@@ -975,12 +975,12 @@ void test_blocks() {
         const auto file = random_blocks(*iq3, size_t(N) * (K / block_values));
         BlockMat W_try = up_blocks(iq3->dtype, file, N);
         W_try.q8 = true;
-        // Any non-zero cap from gemm_blocks_q8_band_tiles() satisfies cap * BM * row_bytes < l2_bytes.
-        // Bound probe_cap by that L2 activation ceiling (2x when runs > 1 in case side_by_side fires once at
-        // max_band_rows + 1) and free VRAM so we never OOM or waste high-row probes when max_band_tiles == 0.
+        // Any non-zero cap from gemm_blocks_q8_band_tiles() satisfies cap * BM * row_bytes < l2_bytes, and a 0
+        // gives bands of kBandRowsUnfit rows. Bound probe_cap by the larger of that L2 activation ceiling and
+        // kBandRowsUnfit (2x when runs > 1 in case side_by_side fires once at a band's rows + 1) and by free VRAM.
         const size_t row_bytes = size_t(K) + size_t(K / 32) * sizeof(float);
         const int runs = gemm_blocks_q8_runs(TL.opt ? TL.opt->tuning : -1, N, K);
-        int max_probe = 1024;
+        int max_probe = kBandRowsUnfit;
         const size_t l2_row_cap = l2_bytes / row_bytes;
         while (size_t(max_probe) * 2 <= l2_row_cap && max_probe < 32768) max_probe *= 2;
         if (runs > 1) max_probe = std::min(32768, max_probe * 2);
@@ -1023,7 +1023,7 @@ void test_blocks() {
         CK(cudaFree(const_cast<uint16_t*>(W_try.scales)));
       }
       if (band_rows == 0) {
-        std::printf("  skip IQ3_XXS banded+tail q8: L2 CTA banding inactive on this GPU (L2 = %.1f MiB)\n",
+        std::printf("  skip IQ3_XXS banded+tail q8: no probe the free VRAM holds ran in bands (L2 = %.1f MiB)\n",
                     double(l2_bytes) / (1024.0 * 1024.0));
       } else {
         const int K = chosen_K;
@@ -1675,11 +1675,7 @@ void test_blocks_round_group() {
       bool same_cfg = true, same_split = true, same_rules = true, same_defaults = true, rows_of_16 = true,
            asks = true;
       int ran_cfg = 0, ran_split = 0, one_launch = 0, lacked = 0, lacked_one = 0;
-      // blocks_ahead asks from the blocks its options name (a GPU's table's count in the backend): 8 here.
-      KernelOptions ahead_opts = opts(TL);
-      ahead_opts.ahead_blocks = 8;
-      Launch AL = TL;
-      AL.opt = &ahead_opts;
+      // blocks_ahead asks from the blocks its caller gives (a GPU's table's count in the backend): 8 here.
       // The defaults' rules (no GPU's table), which name the rows in the MMA's first operand for these columns from 7
       // rows on: a kernel a group does not have, so the group runs the split kernel there.
       KernelOptions defaults_opts = opts(TL);
@@ -1710,7 +1706,7 @@ void test_blocks_round_group() {
             r.add(runs[0].W.data + 4, 1000);
             r.add(runs[0].W.data, 16390);
             r.add(nullptr, 64);
-            asks = asks && blocks_ahead(r, AL) == sm90_or_newer();
+            asks = asks && blocks_ahead(r, TL, 8) == sm90_or_newer();
           };
           for (int cfg = 0; cfg < kBlocksRoundConfigCount; ++cfg) {
             fresh(rows);
@@ -1733,7 +1729,7 @@ void test_blocks_round_group() {
           same_rules = same_rules && bits() == want;
           fresh(rows);
           ask();
-          const int rule_kernel = gemm_blocks_round_default_kernel(-1, bt.dtype, columns, rows);
+          const int rule_kernel = gemm_blocks_round_default_kernel(-1, -1, bt.dtype, columns, rows);
           if (!asked && rule_kernel != 0 && rule_kernel != 3 && rule_kernel != 4 &&
               gemm_blocks_round_kernel_compiled(bt.dtype, 3, rows)) {
             ++lacked;
@@ -1760,14 +1756,10 @@ void test_blocks_round_group() {
       std::printf("  %-4s %sas the defaults' rules run it, asked ahead or not: the bits of a launch a run, and one "
                   "launch at each of the %d row counts whose rule names a tensor-core kernel a group does not have\n",
                   defaults_ok ? "ok" : "FAIL", what.c_str(), lacked);
-      {  // with no blocks to ask from (the options' default) or no bytes, nothing is launched
+      {  // with no blocks to ask from (the options' default count) or no bytes, nothing is launched
         L2Ranges some, none;
         some.add(runs[0].W, K);
-        KernelOptions no_opts = opts(TL);
-        no_opts.ahead_blocks = 0;
-        Launch NL = TL;
-        NL.opt = &no_opts;
-        asks = asks && !blocks_ahead(some, NL) && !blocks_ahead(none, AL);
+        asks = asks && !blocks_ahead(some, TL, 0) && !blocks_ahead(none, TL, 8);
         CK(cudaGetLastError());
       }
       std::printf("  %-4s %sblocks_ahead asks where it has blocks to ask from and bytes (sm_90 on), else launches "
@@ -2297,7 +2289,7 @@ void test_blocks_decode_once() {
   seed("blocks_decode_once");
   const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
                        FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
-                       FLYX_DT_GGML_IQ1_M};
+                       FLYX_DT_GGML_Q6_K,    FLYX_DT_GGML_IQ1_M, FLYX_DT_GGML_Q4_K,   FLYX_DT_GGML_Q5_K};
   // Non-multiple-of-128 M and odd N so both full tiles and edge predicates / scalar epilogue are exercised.
   const int N = 263, K = 1024, R = 149;
   const Vec x = randv(size_t(R) * K);
@@ -2308,7 +2300,7 @@ void test_blocks_decode_once() {
   float* dy_ref = dev<float>(size_t(R) * N);
   float* dbias = up(bias_v);
   int8_t* w_q8 = dev<int8_t>(size_t(N) * K);
-  float* w_sc = dev<float>(size_t(N) * (K / 16));
+  float* w_sc = dev<float>(size_t(N) * (K / 16));  // a scale for each 16, or a scale and a minimum for each 32
 
   Scratch sc = *TL.scratch;
   sc.w_stage_q8 = w_q8;
@@ -2322,10 +2314,14 @@ void test_blocks_decode_once() {
   CK(cudaGetLastError());
 
   const bool unsupported_ok =
-      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q4_K, K) &&
+      !gemm_blocks_decode_once_supported(FLYX_DT_GGML_Q2_K, K) &&
       !gemm_blocks_decode_once_supported(FLYX_DT_GGML_IQ3_XXS, 320) &&
-      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX;
-  std::printf("  %-4s unsupported MINS=1 / non-256 K / defaults rejected\n", unsupported_ok ? "ok" : "FAIL");
+      gemm_blocks_decode_once_min_rows(-1, FLYX_DT_GGML_IQ3_XXS, N, K) == INT_MAX &&
+      gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_Q4_K, N, K) == size_t(N) * (K / 16) * sizeof(float) &&
+      gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_Q4_K, N, K) == 0 &&
+      gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_Q5_K, N, K) == size_t(N) * K;
+  std::printf("  %-4s unsupported type / non-256 K / defaults rejected; Q4_K's minimums staged, its codes not\n",
+              unsupported_ok ? "ok" : "FAIL");
   g_fail += !unsupported_ok;
 
   for (int dt : types) {
@@ -2341,6 +2337,10 @@ void test_blocks_decode_once() {
     view.nbytes = file.size();
     BlockMat W = up_blocks(bt.dtype, file, N);
     W.q8 = true;
+    // No codes staging where a type stages none (Q4_K reads its codes from its blocks), as the runtime carves it.
+    const size_t codes = gemm_blocks_decode_once_codes_bytes(bt.dtype, N, K);
+    sc.w_stage_q8 = codes > 0 ? w_q8 : nullptr;
+    sc.w_stage_q8_cap = codes;
 
     Vec want(size_t(R) * N);
     ops::linear_a8(x.data(), R, K, &view, N, want.data());
@@ -2383,6 +2383,81 @@ void test_blocks_decode_once() {
   }
 
   for (void* p : std::initializer_list<void*>{dx, dy, dy_ref, dbias, w_q8, w_sc}) CK(cudaFree(p));
+}
+
+// An MLP's gate|up pass on decode-once's tiles with the activation in their epilogue (gemm_blocks_decode_once_glu), as
+// the fused MLP runs it (the norm's 8-bit rows outside the scratch, pass_rows_at), against gemm_blocks_decode_once then
+// swiglu_split: the activated rows in 8 bits and their scales, bit for bit, for every type it takes, SiLU and GELU
+// (tanh), three column tiles and a part tile of rows; and its rule (one run of K, I a multiple of 64).
+void test_blocks_decode_once_glu() {
+  std::printf("Decode-once gate|up with the activation in its epilogue (gemm_blocks_decode_once_glu)\n");
+  seed("blocks_decode_once_glu");
+  const int types[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_IQ2_XXS,
+                       FLYX_DT_GGML_IQ1_S,   FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_Q3_K,
+                       FLYX_DT_GGML_Q6_K,    FLYX_DT_GGML_IQ1_M, FLYX_DT_GGML_Q4_K,   FLYX_DT_GGML_Q5_K};
+  const int I = 192, H = 512, R = 149;
+  float* x = up(randv(size_t(R) * H));
+  float* gain = up(randv(size_t(H), 1.0));
+  float* proj = dev<float>(size_t(R) * 2 * I);
+  int8_t* w_q8 = dev<int8_t>(size_t(2 * I) * H);
+  float* w_sc = dev<float>(size_t(2 * I) * (H / 16));
+  void* normed_rows = dev<uint8_t>(pass_rows_bytes(R, H));
+  Scratch sc = *TL.scratch;
+  sc.w_stage_scale = w_sc;
+  sc.w_stage_scale_cap = size_t(2 * I) * (H / 16) * sizeof(float);
+  Launch L = TL;
+  L.scratch = &sc;
+  const size_t codes = size_t(R) * I, groups = codes / 32;
+  auto bytes = [](const void* p, size_t n) {
+    std::vector<uint8_t> v(n);
+    CK(cuda_copy(v.data(), p, n, cudaMemcpyDeviceToHost));
+    return v;
+  };
+
+  BlockMat meta{};
+  meta.dtype = FLYX_DT_GGML_Q4_K;
+  meta.q8 = true;
+  meta.rows = 2 * 2688;
+  const bool one_run = gemm_blocks_q8_runs(-1, 2 * 2688, 4096) == 1 && gemm_blocks_q8_runs(-1, 2 * I, H) > 1;
+  bool rule = one_run && gemm_blocks_decode_once_glu_takes(-1, meta, 4096, 2688) &&
+              !gemm_blocks_decode_once_glu_takes(-1, meta, 4096 + 32, 2688);
+  meta.rows = 2 * (2688 - 32);
+  rule = rule && !gemm_blocks_decode_once_glu_takes(-1, meta, 4096, 2688 - 32);
+  meta.rows = 2 * I;
+  const bool runs_rule = !gemm_blocks_decode_once_glu_takes(-1, meta, H, I);  // the defaults' runs of 2I x H: two
+  std::printf("  %-4s one run of K, I a multiple of 64, K decode-once takes\n", rule && runs_rule ? "ok" : "FAIL");
+  g_fail += !(rule && runs_rule);
+
+  for (int dt : types) {
+    const BlockType& bt = block_type(dt);
+    BlockMat gu = up_blocks(bt.dtype, random_blocks(bt, size_t(2 * I) * (H / 256)), 2 * I);
+    gu.q8 = true;
+    const size_t need = gemm_blocks_decode_once_codes_bytes(bt.dtype, 2 * I, H);
+    sc.w_stage_q8 = need > 0 ? w_q8 : nullptr;
+    sc.w_stage_q8_cap = need;
+    bool same = true;
+    for (const int act : {int(FLYX_MOE_SWIGLU), int(FLYX_MOE_GELU_TANH)}) {
+      rmsnorm_split(x, H, gain, 0.f, 1e-6f, R, H, L, true);
+      gemm_blocks_decode_once(gu, H, proj, 2 * I, R, false, L, 1);
+      swiglu_split(proj, 2 * I, I, R, L, true, nullptr, {}, act, false);
+      const auto want_q = bytes(sc.q8, codes), want_d = bytes(sc.q8_scale, groups * sizeof(float));
+      CK(cudaMemset(sc.q8, 0x55, codes));
+      CK(cudaMemset(sc.q8_scale, 0xFF, groups * sizeof(float)));
+      const Scratch normed = pass_rows_at(sc, normed_rows, R, H);
+      Launch in = L;
+      in.scratch = &normed;
+      rmsnorm_split(x, H, gain, 0.f, 1e-6f, R, H, in, true);
+      gemm_blocks_decode_once_glu(gu, H, I, sc.q8, sc.q8_scale, R, act, in);
+      CK(cudaGetLastError());
+      same = same && bytes(sc.q8, codes) == want_q && bytes(sc.q8_scale, groups * sizeof(float)) == want_d;
+    }
+    std::printf("  %-4s %-8s SiLU and GELU (tanh): decode-once then swiglu_split's rows in 8 bits\n",
+                same ? "ok" : "FAIL", bt.name);
+    g_fail += !same;
+    CK(cudaFree(const_cast<uint8_t*>(gu.data)));
+    CK(cudaFree(const_cast<uint16_t*>(gu.scales)));
+  }
+  for (void* p : std::initializer_list<void*>{x, gain, proj, w_q8, w_sc, normed_rows}) CK(cudaFree(p));
 }
 
 // Two decode-once matrices of different types one after the other on one stream with PDL on, sharing one Scratch's

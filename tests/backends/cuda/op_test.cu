@@ -18,6 +18,7 @@
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
 //   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
 //   cuda_op_test --filter pass_gather               a prompt pass's cold experts copied in waves beside its GEMMs
+//   cuda_op_test --filter head_screen               a Q8_0 head held as planes and its greedy screen
 //   cuda_op_test --bits FILE [--shard S | --filter F]
 //                                                   also every copy back from the device hashed into FILE
 //                                                   (tools/compare_bits.py compares two runs)
@@ -32,6 +33,7 @@
 namespace flyx::optest {
 void test_attention_swa();
 void test_attention_rows_packed();
+void test_attention_rows_configs();
 void test_attention_flash_packed();
 void test_attention_flash_tiles();
 }  // namespace flyx::optest
@@ -94,6 +96,7 @@ void test_qsa_all() {
   test_qsa_score_tc_fp8();
   test_qsa_score_tc_bits();
   test_qsa_score_vec();
+  test_qsa_rope_table();
   test_qsa_store_bits();
   for (bool overflow : {false, true}) {
     test_qsa_cache(KvFormat::binary16, overflow);
@@ -111,6 +114,13 @@ void test_attention_family() {
   test_attention(256, 256, 16, 4, 16, 200, false, 1e4); // drafter block
   test_attention(128, 128, 32, 8, 16, 300, false, 1e7, 100);  // drafter block, a sliding window (z-lab's drafters)
   test_attention(32, 8, 4, 2, 16, 9, false, 1e4, 8);    // a window shorter than the block (the tiny drafter's)
+  // DFlash2's block (16 query heads over 2 KV heads of 128, 8 rows) attending both ways: every row's keys on the
+  // per-head kernel (fewer than 512), rows on both sides of 512 (a window of 510), every row's on the tensor cores;
+  // then causal over a window of 2048, as the drafter attends, its rows' 506 to 513 keys on both sides of 512
+  test_attention(128, 128, 16, 2, 8, 100, false, 1e7, 2048);
+  test_attention(128, 128, 16, 2, 8, 600, false, 1e7, 510);
+  test_attention(128, 128, 16, 2, 8, 3000, false, 1e7, 2048);
+  test_attention(128, 128, 16, 2, 8, 505, true, 1e7, 2048);
   test_attention(32, 8, 4, 2, 5, 9, true, 1e7);         // tiny model
   test_attention(256, 64, 16, 4, 256, 3000, true, 1e7);  // prefill chunk deep in the context
   test_attention(128, 128, 8, 2, 100, 0, true, 1e4);     // first chunk, rows not a multiple of 64
@@ -165,12 +175,13 @@ void test_attention_family() {
   test_attention_fp8(256, 64, 24, 4, 17, 32, 1e7);  // 17 rows at 32: window [0, 16) ends in a 1-row tile
   test_attention_fp8(128, 64, 64, 8, 9, 300, 1e6);
   test_attention_fp8(128, 64, 32, 2, 100, 300, 1e6);  // G = 16 at head dim 128: grouped flash + rows_mma
-  test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128: the grouped kernel, 3 heads a block
+  test_attention_fp8(128, 64, 48, 8, 9, 700, 1e6);   // G = 6 at head dim 128
+  test_attention_fp8(128, 64, 40, 8, 37, 300, 1e6);  // G = 5: a warp's 16 queries over four rows
   test_attention_fp8(128, 0, 32, 2, 16, 300, 5e5);   // G = 16 at head dim 128 (Muse Glimmer 1.5 30B's global layers)
   test_attention_fp8(128, 0, 32, 2, 1, 1000, 5e5);
   test_attention_fp8(128, 0, 32, 2, 100, 200, 5e5);
-  test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B): a block a head
-  test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256: a block a head
+  test_attention_fp8(128, 64, 16, 8, 37, 300, 1e6);  // G = 2 at head dim 128 (Qwen3-0.6B, 1.7B)
+  test_attention_fp8(256, 64, 8, 4, 37, 300, 1e7);   // G = 2 at head dim 256
   test_attention_fp8(256, 64, 16, 2, 7, 2048, 1e7);  // Qwen4's heads, a few dense rows of a prompt pass
   test_attention_fp8(128, 128, 16, 2, 100, 50, 5e6, false);  // MiniCPM5-1B's layer, no q/k norms: a prefill chunk
   test_attention_fp8(128, 128, 16, 2, 1, 1000, 5e6, false);  // ... decode
@@ -185,6 +196,8 @@ void test_attention_family() {
   test_attention_nvfp4(128, 128, 16, 2, 100, 50, 5e6, false);  // no q/k norms prefill
   test_attention_nvfp4(256, 64, 24, 4, 16, 300, 1e7);       // Qwen3.5/3.8-27B G=6 verify
   test_attention_nvfp4(256, 64, 24, 4, 70, 400, 1e7);       // Qwen3.5/3.8-27B G=6 prefill
+  for (const bool nvfp4 : {false, true})
+    for (const int hd : {128, 256}) test_flash_sums_range(hd, nvfp4);
   test_attention_nvfp4(256, 64, 16, 2, 7, 500, 1e7);        // G=8 at head dim 256
   test_attention_nvfp4(256, 64, 8, 4, 37, 300, 1e7);        // G=2 at head dim 256
   // A tree round of more than 16 rows: MiniCPM5-1B's layer, then about rows_attention_from (some rows on tensor
@@ -194,6 +207,7 @@ void test_attention_family() {
   test_attention_tree(64, 16, 4, 1000);
   test_attention_swa();
   test_attention_rows_packed();
+  test_attention_rows_configs();
   test_attention_flash_packed();
   test_attention_flash_tiles();
   std::printf("strata attention\n");
@@ -208,6 +222,7 @@ void test_attention_family() {
   test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
   test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
   test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
+  test_strata(256, 16, 2, 2, 9000, 2, true);   // Qwen4-35B-A3B's MTP layer (G = 8, its copy's 2 bits): past 64 splits
   // NVFP4 K/V caches across VRAM-resident, hot-cache (k_strata_fill), pageable host gather, and Gate 4 (R=1 vs R=16):
   test_strata(128, 32, 2, 16, 500, 2, kv_storage::KvFormat::nvfp4);  // Muse Glimmer global (HD=128, G=16, DPL=4)
   test_strata(256, 24, 4, 16, 500, 3, kv_storage::KvFormat::nvfp4);  // Qwen3.8 27B (HD=256, G=6, DPL=8, compact3 too)
@@ -245,6 +260,7 @@ void test_blocks_family() {
   test_blocks();
   test_blocks_decode_once();
   test_blocks_decode_once_pdl();
+  test_blocks_decode_once_glu();
 }
 
 void test_sampling_family() {
@@ -253,6 +269,8 @@ void test_sampling_family() {
   test_wide_rows_choice();
   test_select();
   test_logprobs_rows();
+  test_selector_walk_pairs();
+  test_accept();
 }
 
 int report_result() {
@@ -287,6 +305,7 @@ void run_shard_gemm() {
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
+  test_head_screen();     // a Q8_0 head held as planes of its codes (HeadBlock::screen)
   test_quantize_q8_0();
   test_fp4();
   test_gemm_f32();
@@ -297,6 +316,7 @@ void run_shard_blocks() {
   test_q8_0_pass();
   test_blocks_decode_once();
   test_blocks_decode_once_pdl();
+  test_blocks_decode_once_glu();
   test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
@@ -317,12 +337,14 @@ void run_shard_blocks() {
   test_ple();
   test_grouped_conv();
   test_select();
+  test_selector_walk_pairs();
   test_stop_decide();
   test_dspine();
   test_sample();
   test_penalize();
   test_wide_rows_choice();
   test_logprobs_rows();
+  test_accept();
   test_layernorm();
   test_add_bias();
   test_vact();
@@ -351,6 +373,10 @@ void run_shard_attention() {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
+  // One-kernel round path at every row count (an instance each): Qwen4-35B-A3B's heads; Qwen3.8-27B's.
+  for (int rows = 1; rows <= 8; ++rows) test_gdn(GdnDims{16, 32, 128, 128, 4, 0, true}, rows, 1e-5);
+  test_gdn(GdnDims{16, 48, 128, 128, 4}, 8, 1e-5);
+  test_gdn_fold_piece();  // gdn_fold_due's layers a launch: its rule on several GPUs, its launches on this one
   for (const bool bf16_rows : {false, true}) {
     test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
     test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block
@@ -421,6 +447,7 @@ void run_shard_nemochonk() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line before it
   // --bits FILE (anywhere among the arguments): the hashes of every copy back from the device go to FILE.
   for (int i = 1; i + 1 < argc; ++i) {
     if (std::strcmp(argv[i], "--bits") != 0) continue;
@@ -437,6 +464,7 @@ int main(int argc, char** argv) {
   void (*shard_fn)() = nullptr;
   if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
+    if (std::strcmp(argv[2], "attention_rows_configs") == 0) filtered_test = test_attention_rows_configs;
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
@@ -466,6 +494,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
+    if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -483,7 +512,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache]\n");
+                 "expert_cache|head_screen]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -510,7 +539,7 @@ int main(int argc, char** argv) {
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
                        filtered_test != test_inkling2_rounds &&
-                       filtered_test != test_nemotron_h;
+                       filtered_test != test_nemotron_h && filtered_test != test_head_screen;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
     static Scratch sc = scratch_in(dev<unsigned char>(bytes), bytes, rows, width, !small, false, 0);

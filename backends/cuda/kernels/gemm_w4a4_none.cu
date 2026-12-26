@@ -88,6 +88,7 @@ void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::a
 void moe_quant_a4_bf16(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_quant_a4_4over6(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_quant_a4_4over6(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
+void moe_quant_a4_4over6_i8(const float*, int, int, int, uint8_t*, int8_t*, float*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, const MoeAct&, bool, float*, int,
               const MoeScratch*, int, const Launch&, bool, int) {
   std::abort();

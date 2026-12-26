@@ -115,6 +115,11 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
                       " (binary16 K/V: --kv 16, which the default --kv takes there)");
+    // The prompt kernels of FP8 and NVFP4 caches take sinks at head dims 32 and 64 alone (k_flash_prefill's): the
+    // grouped kernels of 128 and 256 take none.  A plain refusal, as above.
+    if (kv_spec.scaled() && a->sinks && a->index_state < 0 && a->hd > 64)
+      return no("an attention block with sinks reads FP8 or NVFP4 K/V at head dim 32 or 64 alone, and one has head "
+                "dim " + std::to_string(a->hd) + " (binary16 K/V: --kv 16, which the default --kv takes there)");
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (m->states.kv[size_t(r->kv)].nvfp4())
       return no("Inkling-2's relative attention reads FP8 or binary16 K/V");
@@ -1111,6 +1116,24 @@ void before_node(Pass& cur, size_t i, size_t next) {
   cur.next_moe = nb && !streamed ? std::get_if<MoeBlock>(nb) : nullptr;
   cur.next_attn = nb && !streamed ? std::get_if<RelAttnBlock>(nb) : nullptr;
   cur.next_fused_attn = fused && !streamed ? std::get_if<AttnBlock>(nb) : nullptr;
+  // As a MoE block ends (node i the first after it): the input projection in GGML blocks of the gated delta net or
+  // attention block after it asked of L2 (warm_mixer_in).  The kernels between the two (a hyper-connection's scatter
+  // and mix, a norm) read little, so the weights travel on an idle bus and the projection finds them in L2.  On the
+  // GPUs whose tuning table names the blocks to ask from (mixer_ahead_blocks: measured as its entry in
+  // variants/sm120/tables/rtx5090.toml says; option mixer_ahead_blocks); none for a block a decode plan streams in.
+  const int ahead = opts(cur.v.L).mixer_ahead_blocks;
+  if (ahead > 0 && cur.round && i > 0 && p->nodes[i - 1].kind == FLYX_NODE_RUN && p->block[i - 1] &&
+      std::holds_alternative<MoeBlock>(*p->block[i - 1]))
+    for (size_t j = i; j < p->nodes.size(); ++j) {
+      const Block* b = p->nodes[j].kind == FLYX_NODE_RUN ? p->block[j] : nullptr;
+      if (!b || !(std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
+                  std::holds_alternative<MoeBlock>(*b)))
+        continue;
+      if (!std::holds_alternative<MoeBlock>(*b) &&
+          (!paged::has_paged_weights(m) || paged::is_paged_block_dense_resident(m, p->nodes[j].block)))
+        warm_mixer_in(cur, *b, ahead);
+      break;
+    }
 }
 
 size_t next_run(const Pass& ps, size_t i, size_t end) {
@@ -1119,6 +1142,34 @@ size_t next_run(const Pass& ps, size_t i, size_t end) {
 }
 
 namespace {
+
+// A round's HC READ with side rows at node i: the MoE of its layer that routes from them (MoeBlock::from_side), the
+// first MoE after it before the next such READ and before `end` (the part of the round that runs), with its node's
+// implementation; none where its weights are streamed in at its own node (bind_weights.h decode_dense_*), and none in
+// an audited round (Pass::audit), whose bus bill charges a visit what it launches and fences each visit's edges: the
+// MoE's copies launched at the READ would be billed to the READ's class and overlap nothing.
+const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused) {
+  const flyx_plan* p = ps.p;
+  const flyx_bmodel* m = ps.s->m;
+  const auto run_block = [&](size_t k) { return p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr; };
+  const auto side_read = [](const Block* b) {
+    const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
+    return hc && hc->phase == FLYX_HC_READ && hc->has_side;
+  };
+  if (!ps.round || ps.audit || !side_read(run_block(i))) return nullptr;
+  for (size_t k = i + 1; k < end; ++k) {
+    const Block* b = run_block(k);
+    if (!b || side_read(b)) return nullptr;
+    const auto* f = std::get_if<MoeBlock>(b);
+    if (!f) continue;
+    if (!f->from_side ||
+        (paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, p->nodes[k].block)))
+      return nullptr;
+    *fused = p->impl[k] != &kGeneric;
+    return f;
+  }
+  return nullptr;
+}
 
 // carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
 // forward_target_head.  Null: a pass of its own.
@@ -1292,10 +1343,26 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
   const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
-  if (ps.round && begin == 0) kept_context(ps);  // ahead of the round's drafts (an adaptive round's: draft_step_range)
+  // A drafted round's start: the fold the round before it left, beside its drafting, joined ahead of its target's
+  // first node (an adaptive round's: in its graph's root, adaptive_graph.cpp).
+  const size_t target_at = target_start(ps.p);
+  bool fold_forked = ps.round && begin == 0 && ps.fold_ahead && target_at < end;
+  if (fold_forked) {
+    CK(cudaEventRecord(s->fold_side.fork, ps.v.L.st));
+    CK(cudaStreamWaitEvent(s->fold_side.st, s->fold_side.fork, 0));
+    fold_left(s, s->fold_side.st);
+    CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
+  }
+  // ahead of the round's drafts or beside them (an adaptive round's: draft_step_range)
+  if (ps.round && begin == 0) kept_context(ps, 0, opts(ps.v.L).context_beside);
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
+    if (fold_forked && i == target_at) {
+      CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+      fold_forked = false;
+    }
+    if (i == target_at) kept_context_join(ps);  // its staging is the row buffers the target fills
     if (ps.audit && next != visits.end()) {
       if (i == next->end) {
         ps.audit->charge(s, next->kind, next->represents);
@@ -1392,6 +1459,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     if (at.capture && residual16_pass(at)) run_node(at, nd, blk);
     else ps.p->impl[i]->fn(at, nd, blk);
     at.cur_block = -1;
+    if (blk && at.routed_ahead == std::get_if<MoeBlock>(blk)) at.routed_ahead = nullptr;
+    bool moe_fused = false;
+    if (const MoeBlock* moe = side_rows_moe(at, i, end, &moe_fused))
+      if (moe_route_ahead(at, *moe, moe_fused)) at.routed_ahead = moe;
     if (lasts) {
       s->position = pass_at.position;
       s->P = pass_at.P;
@@ -1408,6 +1479,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
+  if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+  kept_context_join(ps);
   flush_pending_hc_scatter(cur);
   flush_pending_moe_sum(cur);
   flush_pending_hc_write(cur);
@@ -1421,6 +1494,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     *carry = res_state;
     carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
     carry->ahead_work = false;   // (and the ahead stream where it asks)
+    carry->fold_work = false;
   }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
@@ -1745,18 +1819,27 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
   forward_nodes(ps, split, ps.p->nodes.size(), copy_prefix, &state, true);
 }
 
-void kept_context(const Pass& ps, int leave) {
+void kept_context(const Pass& ps, int leave, bool beside) {
+  ps.s->kept_beside = false;
   if (ps.kept_chunks <= 0) return;
   const flyx_bmodel* m = ps.s->m;
   const int b = m->drafters.dflash_block();
   const Block& blk = m->blocks[size_t(b)];
   // The implementation a round's context node of the block runs (lower: resolve), whose bits it gives.
   const bool fused = !generic_impl(resolve(m, flyx_node{FLYX_NODE_CONTEXT, b, 0, 0}, &blk, FLYX_MAX_ROWS));
-  kept_context_rows(ps, std::get<DFlashBlock>(blk), fused, leave);
+  // Beside: draft_block waits on it before its first attention, the first of the round's nodes that reads what the
+  // step writes (kept_context_join else).
+  ps.s->kept_beside = kept_context_rows(ps, std::get<DFlashBlock>(blk), fused, leave, beside);
+}
+
+void kept_context_join(const Pass& ps) {
+  if (!ps.s->kept_beside) return;
+  CK(cudaStreamWaitEvent(ps.v.L.st, ps.v.L.side->join, 0));
+  ps.s->kept_beside = false;
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {
-  if (start == 0) kept_context(ps);
+  if (start == 0) kept_context(ps, 0, opts(ps.v.L).context_beside);
   for (size_t i = 0; i < ps.p->nodes.size(); ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_DRAFT || !ps.p->block[i]) continue;
     const bool fused = ps.p->impl[i] != &kGeneric;
@@ -1771,8 +1854,9 @@ void draft_step_range(const Pass& ps, int start, int end) {
     } else if (const auto* ds = std::get_if<DSparkBlock>(ps.p->block[i])) {
       dspark_draft(ps.s, *ds, end, ps.v.L, fused, start, ps.p->width);
     }
-    return;
+    break;
   }
+  kept_context_join(ps);
 }
 
 void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
@@ -1916,7 +2000,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
                                    s->lp_ring_dev, s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);
         if (ps.p->tree) compact_path(ps);
       } else {
-        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm);
+        accept(s->P, s->G, s->drafts, rv.b.choice, w, s->ring_dev, s->reply, st, dp, dm, ps.fold_ahead,
+               opts(rv.L).pdl);
         if (ps.want_logprobs)
           gather_accepted_logprobs(s->P, s->G, s->ring_dev, nullptr, s->lp_row_dev, s->lp_ring_dev,
                                    s->lp_ring_host_dev, FLYX_MAX_WIDE_ROWS, false, st);

@@ -46,6 +46,27 @@ struct Model {
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
   bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
   bool latent = false;    // its MoE blocks run on latent rows (a cache's copies beside the block's projections)
+  // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
+  // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
+  // they did.
+  bool routes_ahead = false;
+};
+
+// The latent MoE blocks the backend reports it routed ahead of their mixers, counted as they launched or were captured
+// (its verbose report as the model closes; -1 where it does not say).
+long routed_ahead(const std::string& log) { return test::reported_before(log, " latent MoE blocks routed ahead"); }
+
+// The process's stderr from construction to check_ran: the verbose report of the engines closed by then.  `part`
+// names its file, one for each that may be open at once.
+struct AheadLog {
+  AheadLog(const Model& m, const char* part)
+      : log(std::filesystem::temp_directory_path() / ("expert_cache_test_ahead_" + m.name + "_" + part + ".log")) {}
+  void check_ran(const std::string& what) {
+    const long n = routed_ahead(log.finish());
+    check(n > 0, what + ": its rounds routed their latent experts ahead of the mixer (" + std::to_string(n) +
+                     " blocks)");
+  }
+  StderrCapture log;
 };
 
 EngineOptions options(const std::string& extra, int experts, const std::string& drafter = "none") {
@@ -393,9 +414,12 @@ void served(const Model& m, const std::string& what) {
 // rounds (mtp), with the cache live on the target's layers (the MTP layer's experts are part of the drafter's weights,
 // whose draft steps replace none).
 void graphed(const Model& m, const std::string& what, bool mtp = false) {
+  std::unique_ptr<AheadLog> ahead;
+  if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "graphed");
   EngineOptions o = options("expert_gather=0", m.experts, mtp ? "mtp" : "none");
   o.lookup = false;
   o.lookup_given = true;
+  o.verbose = m.routes_ahead ? 1 : o.verbose;
   if (mtp && !m.sidecar.empty()) o.drafter_files = {m.sidecar};
   auto engine = load(m, o, what);
   Engine& e = *engine;
@@ -409,14 +433,19 @@ void graphed(const Model& m, const std::string& what, bool mtp = false) {
                              " without (" + std::to_string(g.held) + " of " + std::to_string(g.room) + " bytes held)";
   std::printf("%s: a reply's rounds: %s\n", what.c_str(), rounds.c_str());
   check(g.from_graph > 0 && g.without_graph == 0, what + ": a reply's rounds from their graph: " + rounds);
-  if (!mtp) return;
-  flyx_expert_cache_layer layers[512];
-  uint32_t n = 0;
-  require(e.api()->expert_cache_layers && e.api()->expert_cache_layers(e.bmodel(), layers, 512, &n) == 0 && n <= 512,
-          what + ": expert_cache_layers");
-  const auto live = std::count_if(layers, layers + n, [](const flyx_expert_cache_layer& l) { return l.live != 0; });
-  check(live > 0, what + ": the reply's layout ran the cache on " + std::to_string(live) + " of " + std::to_string(n) +
-                      " layers");
+  if (mtp) {
+    flyx_expert_cache_layer layers[512];
+    uint32_t n = 0;
+    require(e.api()->expert_cache_layers && e.api()->expert_cache_layers(e.bmodel(), layers, 512, &n) == 0 &&
+                n <= 512,
+            what + ": expert_cache_layers");
+    const auto live = std::count_if(layers, layers + n, [](const flyx_expert_cache_layer& l) { return l.live != 0; });
+    check(live > 0, what + ": the reply's layout ran the cache on " + std::to_string(live) + " of " +
+                        std::to_string(n) + " layers");
+  }
+  s.reset();
+  engine.reset();
+  if (ahead) ahead->check_ran(what + ", a reply's rounds from their graph");
 }
 
 struct Case {
@@ -442,12 +471,13 @@ void model_cases(const Model& m, const char* only) {
                                    // The CPU computes the cold experts it has kernels for; the others are cached.
                                    {"expert_hybrid=1", Case::kEither}};
   if (only) cases = {{only, Case::kEither}};
+  else if (m.routes_ahead) cases.erase(cases.begin() + 5, cases.end());  // plain, graphs=0, fusion=0 and pdl
   auto whole = load(m, options("", -1), m.name);
   const auto want = conversations(*whole);
   const auto ws = stats_of(*whole);
   check(ws.enabled && ws.layers == 0 && ws.route_reads == 0,
         m.name + ": no cache, nor a wait for its order, where the device holds every expert (" + counted(ws) + ")");
-  if (!only) {
+  if (!only && !m.routes_ahead) {
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, rounds at once";
     const long together = batched(m, *whole, what);
     check(together > 0 || !m.shares_rounds,
@@ -460,7 +490,11 @@ void model_cases(const Model& m, const char* only) {
       continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
-    auto e = load(m, options(c.options, m.experts), what);
+    std::unique_ptr<AheadLog> ahead;
+    if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "case");
+    EngineOptions o = options(c.options, m.experts);
+    o.verbose = m.routes_ahead ? 1 : o.verbose;
+    auto e = load(m, o, what);
     const auto got = conversations(*e);
     const auto s = stats_of(*e);
     check(same_replies(got, want), what + ": the replies of every expert on the device");
@@ -478,8 +512,10 @@ void model_cases(const Model& m, const char* only) {
     std::unique_ptr<Engine> same;
     if (c.own) same = load(m, options(c.options, -1), what);
     turns(same ? *same : *whole, *e, 0, what);
+    e.reset();
+    if (ahead) ahead->check_ran(what);
   }
-  if (!only) {
+  if (!only && !m.routes_ahead) {
     // A load whose plan leaves two experts of each layer on the device without a host copy (single-copy residents):
     // no round may replace one, for it could not be read again, and a layer that takes the cache finds them in place.
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, single-copy residents";
@@ -501,11 +537,14 @@ void model_cases(const Model& m, const char* only) {
   }
   // Drafted rounds: lookup's and the MTP layer's (whose experts are a layer of their own).
   for (const bool mtp : {false, true}) {
-    if (only || (mtp && !m.mtp)) continue;
+    if (only || (mtp && !m.mtp) || (!mtp && m.routes_ahead)) continue;
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, " +
                              (mtp ? "the MTP layer's rounds" : "prompt lookup's rounds");
+    std::unique_ptr<AheadLog> ahead;
+    if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "drafted");
     EngineOptions o = options("", m.experts, mtp ? "mtp" : "none"), full = options("", -1, mtp ? "mtp" : "none");
     o.lookup = o.lookup_given = full.lookup = full.lookup_given = true;
+    o.verbose = m.routes_ahead ? 1 : o.verbose;
     if (mtp && !m.sidecar.empty()) o.drafter_files = full.drafter_files = {m.sidecar};
     auto e = load(m, o, what);
     check(same_replies(conversations(*e), want), what + ": plain decoding's replies");
@@ -518,6 +557,8 @@ void model_cases(const Model& m, const char* only) {
       auto all = load(m, full, what);
       turns(*all, *e, 3, what);
     }
+    e.reset();
+    if (ahead) ahead->check_ran(what);
   }
 }
 
@@ -542,6 +583,9 @@ int main(int argc, char** argv) {
          false, false, true, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
          false, false, true, true},
+        // A router of 512 experts, as the real models': its rounds route ahead of the mixer.
+        {nemo + "/nemochonk-wide-MXFP4.gguf", "nemochonk_wide", 6, true, nemo + "/mtp-nemochonk-wide-MXFP4.gguf",
+         false, false, true, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);

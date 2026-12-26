@@ -66,10 +66,9 @@ void launch_mma_chains(int blocks, int warps, int iters, float* sink, long long*
 
 void probe_mma(int sms) {
   constexpr int kMaxBlocksSm = 4, iters = 1 << 15;
-  float* sink;
-  long long* cycles;
-  CK(cudaMalloc(&sink, size_t(sms) * kMaxBlocksSm * 1024 * sizeof(float)));
-  CK(cudaMalloc(&cycles, size_t(sms) * kMaxBlocksSm * sizeof(long long)));
+  Buffers mem;
+  float* sink = mem.alloc<float>(size_t(sms) * kMaxBlocksSm * 1024);
+  long long* cycles = mem.alloc<long long>(size_t(sms) * kMaxBlocksSm);
   std::vector<long long> host(size_t(sms) * kMaxBlocksSm);
   std::printf("\nf16 m16n8k16, operands in registers, by the blocks an SM, a block's warps and the independent sums a "
               "warp has in flight:\nMMAs a cycle an SM (the median block's cycles from its first MMA to its warps' "
@@ -103,8 +102,6 @@ void probe_mma(int sms) {
     }
     std::printf("\n");
   }
-  CK(cudaFree(sink));
-  CK(cudaFree(cycles));
 }
 
 }  // namespace
@@ -126,37 +123,22 @@ void bench_relflash(int argc, char** argv) {
   const int total = ctx + rows, ring = window + rows;
   const size_t q_n = size_t(rows) * nh * hd, kv_n = size_t(total) * nkv * hd, ring_n = size_t(ring) * nkv * hd;
   const size_t state_n = size_t(rows) * nh * kFlashStateFloats(hd);
-  float *q, *r, *sink, *bias, *out, *state, *ks, *vs;
-  kv16 *K, *V, *Kr, *Vr;
-  uint8_t *K8, *V8;
-  CK(cudaMalloc(&q, q_n * sizeof(float)));
-  CK(cudaMalloc(&out, q_n * sizeof(float)));
-  CK(cudaMalloc(&r, size_t(rows) * nh * d_rel * sizeof(float)));
-  CK(cudaMalloc(&sink, size_t(rows) * nh * sizeof(float)));
-  CK(cudaMalloc(&bias, size_t(extent) * d_rel * sizeof(float)));
-  CK(cudaMalloc(&state, state_n * sizeof(float)));
-  CK(cudaMalloc(&K, kv_n * sizeof(kv16)));
-  CK(cudaMalloc(&V, kv_n * sizeof(kv16)));
-  CK(cudaMalloc(&Kr, ring_n * sizeof(kv16)));
-  CK(cudaMalloc(&Vr, ring_n * sizeof(kv16)));
-  CK(cudaMalloc(&K8, kv_n));
-  CK(cudaMalloc(&V8, kv_n));
-  CK(cudaMalloc(&ks, size_t(total) * nkv * sizeof(float)));
-  CK(cudaMalloc(&vs, size_t(total) * nkv * sizeof(float)));
-  k_fill_f<<<1024, 256>>>(q, q_n, 3u, -1.f, 2.f);
-  k_fill_f<<<256, 256>>>(r, size_t(rows) * nh * d_rel, 5u, -1.f, 2.f);
-  k_fill_f<<<64, 256>>>(sink, size_t(rows) * nh, 7u, -0.5f, 1.f);
-  k_fill_f<<<64, 256>>>(bias, size_t(extent) * d_rel, 9u, -0.3f, 0.6f);
-  k_fill_kv<<<1024, 256>>>(K, kv_n, 11u, -1.f, 2.f);
-  k_fill_kv<<<1024, 256>>>(V, kv_n, 13u, -1.f, 2.f);
-  k_fill_kv<<<1024, 256>>>(Kr, ring_n, 17u, -1.f, 2.f);
-  k_fill_kv<<<1024, 256>>>(Vr, ring_n, 19u, -1.f, 2.f);
-  k_fill<<<1024, 256>>>(K8, kv_n, 23u, 8, 104);  // finite e4m3
-  k_fill<<<1024, 256>>>(V8, kv_n, 29u, 8, 104);
-  k_fill_f<<<256, 256>>>(ks, size_t(total) * nkv, 31u, 0.002f, 0.004f);
-  k_fill_f<<<256, 256>>>(vs, size_t(total) * nkv, 37u, 0.002f, 0.004f);
-  DevParams* P;
-  CK(cudaMalloc(&P, sizeof(DevParams)));
+  Buffers mem;
+  float* q = mem.floats(q_n, 3u, -1.f, 2.f);
+  float* out = mem.alloc<float>(q_n);
+  float* r = mem.floats(size_t(rows) * nh * d_rel, 5u, -1.f, 2.f);
+  float* sink = mem.floats(size_t(rows) * nh, 7u, -0.5f, 1.f);
+  float* bias = mem.floats(size_t(extent) * d_rel, 9u, -0.3f, 0.6f);
+  float* state = mem.alloc<float>(state_n);
+  kv16* K = mem.kv16s(kv_n, 11u, -1.f, 2.f);
+  kv16* V = mem.kv16s(kv_n, 13u, -1.f, 2.f);
+  kv16* Kr = mem.kv16s(ring_n, 17u, -1.f, 2.f);
+  kv16* Vr = mem.kv16s(ring_n, 19u, -1.f, 2.f);
+  uint8_t* K8 = mem.bytes(kv_n, 23u, 8, 104);  // finite e4m3
+  uint8_t* V8 = mem.bytes(kv_n, 29u, 8, 104);
+  float* ks = mem.floats(size_t(total) * nkv, 31u, 0.002f, 0.004f);
+  float* vs = mem.floats(size_t(total) * nkv, 37u, 0.002f, 0.004f);
+  DevParams* P = mem.alloc<DevParams>(1);
   DevParams host{};
   host.position = ctx;
   CK(cudaMemcpy(P, &host, sizeof(host), cudaMemcpyHostToDevice));
@@ -213,9 +195,6 @@ void bench_relflash(int argc, char** argv) {
       std::printf("\n");
     }
   }
-  for (void* p : {(void*)q, (void*)out, (void*)r, (void*)sink, (void*)bias, (void*)state, (void*)K, (void*)V,
-                  (void*)Kr, (void*)Vr, (void*)K8, (void*)V8, (void*)ks, (void*)vs, (void*)P})
-    CK(cudaFree(p));
 }
 
 }  // namespace flyx::bench

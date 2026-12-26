@@ -14,7 +14,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <functional>
 #include <memory>
 #include <random>
@@ -38,53 +37,13 @@ constexpr int kVocab = 201024;
 constexpr int kSwCh = 2 * KVD + 2 * H;                     // a layer's ShortConv channels
 constexpr float kEps = 1e-6f;
 
-struct Mem {
-  std::vector<void*> dev, host;
-  template <class T>
-  T* alloc(size_t n) {
-    void* p = nullptr;
-    CK(cudaMalloc(&p, n * sizeof(T)));
-    CK(cudaMemset(p, 0, n * sizeof(T)));
-    dev.push_back(p);
-    return static_cast<T*>(p);
-  }
-  template <class T>
-  T* pinned(size_t n) {
-    void* p = nullptr;
-    CK(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocMapped));
-    host.push_back(p);
-    return static_cast<T*>(p);
-  }
-  float* floats(size_t n, uint32_t seed, float lo, float span) {
-    float* p = alloc<float>(n);
-    k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
-    return p;
-  }
-  bf16* bf16s(size_t n, uint32_t seed, float lo, float span) {
-    bf16* p = alloc<bf16>(n);
-    k_fill_bf16<<<256, 256>>>(p, n, seed, lo, span);
-    return p;
-  }
-  ~Mem() {
-    for (void* p : dev) cudaFree(p);
-    for (void* p : host) cudaFreeHost(p);
-  }
-};
-
 // Copies of a Q8_0 matrix [N][K] with 8-bit inputs, enough to leave L2 (48 at most).
-std::vector<BlockMat> q8_copies(Mem& mem, int N, int cols) {
-  const BlockLayout l = blocks_layout(FLYX_DT_GGML_Q8_0);
-  const size_t blocks = size_t(N) * cols / l.values, bytes = blocks * (l.stride + 2 * l.scales);
-  const int n = int(std::min<size_t>(48, (128ull << 20) / bytes + 2));
+std::vector<BlockMat> q8_copies(Buffers& mem, int N, int cols) {
+  const int n = int(std::min<size_t>(48, (128ull << 20) / block_bytes(FLYX_DT_GGML_Q8_0, N, cols) + 2));
   std::vector<BlockMat> w;
   for (int c = 0; c < n; ++c) {
-    uint8_t* data = mem.alloc<uint8_t>(blocks * l.stride);
-    uint16_t* scales = mem.alloc<uint16_t>(blocks * l.scales);
-    k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + c, 0, 0);
-    k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + c);
-    BlockMat m{data, scales, FLYX_DT_GGML_Q8_0, N};
-    m.q8 = true;
-    w.push_back(m);
+    w.push_back(block_matrix(mem, FLYX_DT_GGML_Q8_0, N, cols, uint32_t(c)));
+    w.back().q8 = true;
   }
   return w;
 }
@@ -127,7 +86,7 @@ struct Args {
 
 // Everything the ops share, sized for the widest sweep.
 struct Bench {
-  Mem mem;
+  Buffers mem;
   KernelOptions opt;
   Scratch scratch;
   cudaStream_t st = nullptr;
@@ -149,32 +108,6 @@ struct Op {
   int max_rows = 32768;
 };
 
-// Distinct experts a row, drawn with weights 1 / (rank + 1)^0.8 of a shuffled bank (cuda_bench moepf's routes).
-std::vector<int> zipf_routes(int rows) {
-  std::vector<int> routes(size_t(rows) * K), bank(E);
-  uint64_t seed = 0x9e3779b97f4a7c15ull;
-  auto next = [&] {
-    seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
-    return seed;
-  };
-  std::iota(bank.begin(), bank.end(), 0);
-  for (int i = E - 1; i > 0; --i) std::swap(bank[size_t(i)], bank[size_t(next() % uint64_t(i + 1))]);
-  std::vector<double> cdf(E);
-  double total = 0;
-  for (int i = 0; i < E; ++i) cdf[size_t(i)] = total += 1.0 / std::pow(double(i + 1), 0.8);
-  for (int r = 0; r < rows; ++r)
-    for (int k = 0; k < K; ++k) {
-      int e;
-      do {
-        const double u = double(next() >> 11) * (1.0 / 9007199254740992.0) * total;
-        e = bank[size_t(std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin())];
-      } while (std::find(routes.begin() + ptrdiff_t(r) * K, routes.begin() + ptrdiff_t(r) * K + k, e) !=
-               routes.begin() + ptrdiff_t(r) * K + k);
-      routes[size_t(r) * K + k] = e;
-    }
-  return routes;
-}
-
 // The experts' scratch of a pass of up to `most` rows, as state.cpp lays it out for a model with NVFP4 experts.
 struct Experts {
   MoeScratch sc{};
@@ -186,16 +119,16 @@ struct Experts {
 Experts expert_scratch(Bench& b) {
   Experts x;
   const size_t pairs = size_t(b.most) * K;
-  x.down_buf = b.mem.alloc<float>(pairs * std::max(2 * I, H));
-  x.act = b.mem.alloc<float>(pairs * I);
-  x.eidx = b.mem.alloc<int>(pairs);
-  const std::vector<int> routes = zipf_routes(b.most);
+  x.down_buf = b.mem.zeroed<float>(pairs * std::max(2 * I, H));
+  x.act = b.mem.zeroed<float>(pairs * I);
+  x.eidx = b.mem.zeroed<int>(pairs);
+  const std::vector<int> routes = zipf_routes(b.most, E, K);
   CK(cudaMemcpy(x.eidx, routes.data(), pairs * sizeof(int), cudaMemcpyHostToDevice));
   x.ew = b.mem.floats(pairs, 23u, 0.4f, 1.2f);
   MoeScratch& sc = x.sc;
-  sc.pairs = b.mem.alloc<int>(pairs);
-  sc.tasks = b.mem.alloc<MoeTask>(size_t(moe_task_room(b.opt.tuning, int(pairs), E, b.most)));
-  sc.n_tasks = b.mem.alloc<int>(kMoeTaskClasses);
+  sc.pairs = b.mem.zeroed<int>(pairs);
+  sc.tasks = b.mem.zeroed<MoeTask>(size_t(moe_task_room(b.opt.tuning, int(pairs), E, b.most)));
+  sc.n_tasks = b.mem.zeroed<int>(kMoeTaskClasses);
   sc.down_buf = x.down_buf;
   const size_t chunk = std::min(b.most, 256);
   sc.stage_elems = std::max(chunk * H, chunk * K * I);
@@ -205,7 +138,7 @@ Experts expert_scratch(Bench& b) {
   const size_t a4 = moe_w4a4_supported() ? std::max(moe_a4_bytes(b.most, H), moe_a4_bytes(b.most * K, I)) : 0;
   auto align = [](size_t n) { return (n + 255) / 256 * 256; };
   const size_t q8_a = align(q8), q8_d = align((q8 + 31) / 32 * 4), q8_s = align((q8 + 15) / 16 * 4);
-  uint8_t* stage = b.mem.alloc<uint8_t>(std::max({sc.stage_elems * 2, q8_a + q8_d + q8_s, a4}));
+  uint8_t* stage = b.mem.zeroed<uint8_t>(std::max({sc.stage_elems * 2, q8_a + q8_d + q8_s, a4}));
   sc.q8_a = reinterpret_cast<int8_t*>(stage);
   sc.q8_d = reinterpret_cast<float*>(stage + q8_a);
   sc.q8_s = reinterpret_cast<float*>(stage + q8_a + q8_d);
@@ -225,35 +158,22 @@ Experts expert_scratch(Bench& b) {
 // mapped host memory, read over the bus (the cold experts' path where the GPU reads them there).
 ExpertMat expert_matrix(Bench& b, bool nvfp4, bool down, bool ram) {
   const int N = down ? H : 2 * I, cols = down ? I : H;
-  ExpertMat W{};
-  W.n_experts = E;
-  W.N = N;
-  W.rs = b.mem.floats(E, 7u, 0.5f, 0.5f);
-  const size_t values = size_t(E) * N * cols;
-  auto place = [&](uint8_t* dev, size_t bytes) -> uint8_t* {
-    if (!ram) return dev;
+  ExpertMat W = flyx::bench::expert_matrix(b.mem, nvfp4 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_GGML_Q8_0, E, N, cols, down);
+  if (!ram) return W;
+  auto host_copy = [&](const void* dev, size_t bytes) {
     uint8_t* h = b.mem.pinned<uint8_t>(bytes);
     CK(cudaMemcpy(h, dev, bytes, cudaMemcpyDeviceToHost));
     return h;
   };
+  const size_t values = size_t(E) * N * cols;
   if (nvfp4) {
-    uint8_t* q = b.mem.alloc<uint8_t>(values / 2);
-    uint8_t* s = b.mem.alloc<uint8_t>(values / 16);
-    k_fill<<<1024, 256>>>(q, values / 2, 101u + down, 0, 0);
-    k_fill<<<1024, 256>>>(s, values / 16, 103u + down, 16, 32);
-    W.q = place(q, values / 2);
-    W.s = place(s, values / 16);
+    W.q = host_copy(W.q, values / 2);
+    W.s = host_copy(W.s, values / 16);
   } else {
     const BlockLayout l = blocks_layout(FLYX_DT_GGML_Q8_0);
     const size_t blocks = values / l.values;
-    uint8_t* data = b.mem.alloc<uint8_t>(blocks * l.stride);
-    uint16_t* scales = b.mem.alloc<uint16_t>(blocks * l.scales);
-    k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + down, 0, 0);
-    k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + down);
-    W.blk = BlockMat{place(data, blocks * l.stride),
-                     reinterpret_cast<uint16_t*>(place(reinterpret_cast<uint8_t*>(scales), blocks * l.scales * 2)),
-                     FLYX_DT_GGML_Q8_0, E * N};
-    W.blk.q8 = true;
+    W.blk.data = host_copy(W.blk.data, blocks * l.stride);
+    W.blk.scales = reinterpret_cast<const uint16_t*>(host_copy(W.blk.scales, blocks * l.scales * 2));
   }
   return W;
 }
@@ -266,18 +186,18 @@ std::vector<Op> ops() {
   add("embed", "k_embed_blocks Q8_0 201024x2304", [](Bench& b) {
     auto w = q8_copies(b.mem, kVocab, H);
     w.resize(1);
-    int* tok = b.mem.alloc<int>(b.most);
+    int* tok = b.mem.zeroed<int>(b.most);
     std::vector<int> ids(b.most);
     std::mt19937 rng(3);
     for (int& t : ids) t = int(rng() % 200058u);
     CK(cudaMemcpy(tok, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
-    float* x = b.mem.alloc<float>(size_t(b.most) * H);
+    float* x = b.mem.zeroed<float>(size_t(b.most) * H);
     return [=, &b](int R) { embed_blocks(tok, w[0], H, x, R, b.st); };
   });
   add("rmsnorm", "k_rmsnorm f32 x 2304", [](Bench& b) {
     float* x = b.mem.floats(size_t(b.most) * H, 31u, -1.f, 2.f);
     float* w = b.mem.floats(H, 5u, 0.5f, 1.f);
-    float* y = b.mem.alloc<float>(size_t(b.most) * H);
+    float* y = b.mem.zeroed<float>(size_t(b.most) * H);
     return [=, &b](int R) { rmsnorm(x, H, w, 0.f, kEps, y, H, R, H, b.st); };
   });
   for (const int nq : {1, 3, 4}) {
@@ -289,7 +209,7 @@ std::vector<Op> ops() {
           float* bank = b.mem.floats(size_t(depth) * b.most * H, 41u, -1.f, 2.f);
           float* cur = b.mem.floats(size_t(b.most) * H, 31u, -1.f, 2.f);
           float* q = b.mem.floats(size_t(nq) * H, 43u, -0.05f, 0.1f);
-          float* out = b.mem.alloc<float>(size_t(nq) * b.most * H);
+          float* out = b.mem.zeroed<float>(size_t(nq) * b.most * H);
           return [=, &b](int R) { attn_res_mix(bank, depth, cur, q, nq, R, H, out, b.st, nq == 4); };
         });
   }
@@ -306,9 +226,9 @@ std::vector<Op> ops() {
       down.push_back(b.mem.bf16s(size_t(kRank) * 2 * H, 51u + c, -0.05f, 0.1f));
       gf.push_back(b.mem.bf16s(size_t(2) * H * kRank, 281u + c, -0.05f, 0.1f));
     }
-    float* gate = b.mem.alloc<float>(size_t(b.most) * kRank);
-    float* out = b.mem.alloc<float>(size_t(b.most) * H);
-    float* rs = b.mem.alloc<float>(size_t(kLoopGates) * FLYX_MAX_ROWS * loop_row_floats(kRank));
+    float* gate = b.mem.zeroed<float>(size_t(b.most) * kRank);
+    float* out = b.mem.zeroed<float>(size_t(b.most) * H);
+    float* rs = b.mem.zeroed<float>(size_t(kLoopGates) * FLYX_MAX_ROWS * loop_row_floats(kRank));
     auto at = std::make_shared<size_t>(0);
     return [=, &b](int R) {
       const size_t c = (*at)++ % down.size();
@@ -333,7 +253,7 @@ std::vector<Op> ops() {
           std::vector<bf16*> w;
           for (int c = 0; c < 96; ++c) w.push_back(b.mem.bf16s(size_t(kRank) * 2 * H, 51u + c, -0.05f, 0.1f));
           float* gate = b.mem.floats(size_t(b.most) * kRank, 35u, -1.f, 2.f);
-          float* out = b.mem.alloc<float>(size_t(b.most) * H);
+          float* out = b.mem.zeroed<float>(size_t(b.most) * H);
           auto at = std::make_shared<size_t>(0);
           return [=, &b](int R) {
             const bf16* W = w[(*at)++ % w.size()];
@@ -346,7 +266,7 @@ std::vector<Op> ops() {
   add("loop_norm", "k_loop_ctrl_norm_rows x 2304", [](Bench& b) {
     float* v = b.mem.floats(size_t(b.most) * H, 31u, -1.f, 2.f);
     float* w = b.mem.floats(H, 5u, 0.5f, 1.f);
-    float* y = b.mem.alloc<float>(size_t(b.most) * H);
+    float* y = b.mem.zeroed<float>(size_t(b.most) * H);
     return [=, &b](int R) { loop_ctrl_norm_rows(v, w, 0.f, kEps, R, H, y, H, b.st); };
   });
   add("stage_q8", "k_stage_q8 x 2304", [](Bench& b) {
@@ -363,7 +283,7 @@ std::vector<Op> ops() {
         [p](Bench& b) {
           auto w = q8_copies(b.mem, p.N, p.cols);
           float* x = b.mem.floats(size_t(b.most) * p.cols, 31u, -1.f, 2.f);
-          float* y = b.mem.alloc<float>(size_t(b.most) * p.N);
+          float* y = b.mem.zeroed<float>(size_t(b.most) * p.N);
           auto at = std::make_shared<size_t>(0);
           auto staged = std::make_shared<int>(0);
           return [=, &b](int R) {
@@ -383,8 +303,8 @@ std::vector<Op> ops() {
           float* x = b.mem.floats(size_t(b.most) * C, 31u, -1.f, 2.f);
           float* w = b.mem.floats(size_t(C) * kConv, 5u, -0.2f, 0.4f);
           const size_t stride = size_t(kConv - 1) * kSwCh;
-          float* win = b.mem.alloc<float>(stride * FLYX_ROUND_SLOTS);
-          float* out = b.mem.alloc<float>(size_t(b.most) * C);
+          float* win = b.mem.zeroed<float>(stride * FLYX_ROUND_SLOTS);
+          float* out = b.mem.zeroed<float>(size_t(b.most) * C);
           return [=, &b](int R) {
             shortconv_pass(x, C, w, nullptr, win, stride, kSlotCur, kSlotCur, kSkipNever, nullptr, 0, kSlotCur, 0,
                            kSwCh, C, kConv, post ? 0 : NKV, b.P, R, out, C, b.st, post, nullptr, true);
@@ -401,17 +321,17 @@ std::vector<Op> ops() {
           float* kv_in = b.mem.floats(size_t(b.most) * 2 * KVD, 33u, -1.f, 2.f);
           float* qcw = b.mem.floats(size_t(NH) * HD, 35u, 0.5f, 1.f);
           float* rcw = b.mem.floats(size_t(NH) * DR, 37u, 0.5f, 1.f);
-          float* q_out = b.mem.alloc<float>(size_t(b.most) * QD);
-          float* r_out = b.mem.alloc<float>(size_t(b.most) * NH * DR);
-          KvRef kv{b.mem.alloc<uint8_t>(pos * KVD), b.mem.alloc<uint8_t>(pos * KVD), b.mem.alloc<float>(pos * NKV),
-                   b.mem.alloc<float>(pos * NKV)};
+          float* q_out = b.mem.zeroed<float>(size_t(b.most) * QD);
+          float* r_out = b.mem.zeroed<float>(size_t(b.most) * NH * DR);
+          KvRef kv{b.mem.zeroed<uint8_t>(pos * KVD), b.mem.zeroed<uint8_t>(pos * KVD), b.mem.zeroed<float>(pos * NKV),
+                   b.mem.zeroed<float>(pos * NKV)};
           if (strata) {
             kv.bits = 2;
             kv.words = HD * 2 / 32;
-            kv.kq = b.mem.alloc<uint32_t>(pos * NKV * kv.words);
-            kv.vq = b.mem.alloc<uint32_t>(pos * NKV * kv.words);
-            kv.kqs = b.mem.alloc<__half2>(pos * NKV);
-            kv.vqs = b.mem.alloc<__half2>(pos * NKV);
+            kv.kq = b.mem.zeroed<uint32_t>(pos * NKV * kv.words);
+            kv.vq = b.mem.zeroed<uint32_t>(pos * NKV * kv.words);
+            kv.kqs = b.mem.zeroed<__half2>(pos * NKV);
+            kv.vqs = b.mem.zeroed<__half2>(pos * NKV);
           }
           return [=, &b](int R) {
             rel_attn_prep(q_in, QGR, kv_in, KVD, kv_in + size_t(R) * KVD, KVD, q_in + 2 * QD, QGR, qcw, rcw, 22.627f,
@@ -431,13 +351,10 @@ std::vector<Op> ops() {
           float* rel_bias = b.mem.floats(size_t(1024) * DR, 35u, -0.2f, 0.4f);
           float* sink = b.mem.floats(size_t(b.most) * NH, 37u, -1.f, 2.f);
           float* gate = b.mem.floats(size_t(b.most) * QD, 39u, -1.f, 2.f);
-          uint8_t* kk = b.mem.alloc<uint8_t>(pos * KVD);
-          uint8_t* vv = b.mem.alloc<uint8_t>(pos * KVD);
-          k_fill<<<1024, 256>>>(kk, pos * KVD, 61u, 0, 96);
-          k_fill<<<1024, 256>>>(vv, pos * KVD, 63u, 0, 96);
-          KvRef kv{kk, vv, b.mem.floats(pos * NKV, 65u, 0.01f, 0.02f), b.mem.floats(pos * NKV, 67u, 0.01f, 0.02f)};
-          float* out = b.mem.alloc<float>(size_t(b.most) * QD);
-          float* part = b.mem.alloc<float>(attention_partial_floats(FLYX_MAX_ROWS, NH, HD, 64));
+          KvRef kv{b.mem.bytes(pos * KVD, 61u, 0, 96), b.mem.bytes(pos * KVD, 63u, 0, 96),
+                   b.mem.floats(pos * NKV, 65u, 0.01f, 0.02f), b.mem.floats(pos * NKV, 67u, 0.01f, 0.02f)};
+          float* out = b.mem.zeroed<float>(size_t(b.most) * QD);
+          float* part = b.mem.zeroed<float>(attention_partial_floats(FLYX_MAX_ROWS, NH, HD, 64));
           return [=, &b](int R) {
             const bool pass = R > FLYX_MAX_ROWS;
             rel_attention(q, r, kv, rel_bias, sink, NH, gate, QD, NH, NKV, HD, DR, 1024, full ? 0 : kWindow1024, R,
@@ -451,9 +368,9 @@ std::vector<Op> ops() {
     std::vector<bf16*> w;
     for (int c = 0; c < 128; ++c) w.push_back(b.mem.bf16s(size_t(E) * H, 12u + c, -0.1f, 0.2f));  // 75 MB
     float* bias = b.mem.floats(E, 13u, -0.05f, 0.1f);
-    float* logits = b.mem.alloc<float>(size_t(b.most) * E);
-    int* idx = b.mem.alloc<int>(size_t(b.most) * K);
-    float* ew = b.mem.alloc<float>(size_t(b.most) * K);
+    float* logits = b.mem.zeroed<float>(size_t(b.most) * E);
+    int* idx = b.mem.zeroed<int>(size_t(b.most) * K);
+    float* ew = b.mem.zeroed<float>(size_t(b.most) * K);
     auto at = std::make_shared<size_t>(0);
     return [=, &b](int R) {
       const RoundWeight rw{nullptr, w[(*at)++ % w.size()]};
@@ -464,15 +381,15 @@ std::vector<Op> ops() {
     };
   });
   add("place_ids", "k_moe_place_ids, 8 pairs a row, 128 experts", [](Bench& b) {
-    const std::vector<int> routes = zipf_routes(b.most);
-    int* src = b.mem.alloc<int>(size_t(b.most) * K);
+    const std::vector<int> routes = zipf_routes(b.most, E, K);
+    int* src = b.mem.zeroed<int>(size_t(b.most) * K);
     CK(cudaMemcpy(src, routes.data(), routes.size() * 4, cudaMemcpyHostToDevice));
-    int* slots = b.mem.alloc<int>(E);
+    int* slots = b.mem.zeroed<int>(E);
     std::vector<int> identity(E);
     std::iota(identity.begin(), identity.end(), 0);
     CK(cudaMemcpy(slots, identity.data(), E * 4, cudaMemcpyHostToDevice));
-    uint32_t* counts = b.mem.alloc<uint32_t>(2 * E);
-    int* invalid = b.mem.alloc<int>(1);
+    uint32_t* counts = b.mem.zeroed<uint32_t>(2 * E);
+    int* invalid = b.mem.zeroed<int>(1);
     return [=, &b](int R) { moe_place_ids(src, R * K, E, slots, counts, invalid, b.st); };
   });
   // The routed experts: gate|up (SiTU fused), then down with its pairs deferred, as a pass's banks run them; their
@@ -491,7 +408,7 @@ std::vector<Op> ops() {
               const ExpertMat W = expert_matrix(b, nvfp4, down, ram);
               float* in = b.mem.floats(size_t(b.most) * H, 31u, -1.f, 2.f);
               k_fill_f<<<256, 256>>>(x->act, size_t(b.most) * K * I, 37u, -1.f, 2.f);
-              float* y = b.mem.alloc<float>(size_t(b.most) * H);
+              float* y = b.mem.zeroed<float>(size_t(b.most) * H);
               return [=, &b](int R) {
                 MoeScratch sc = x->sc;
                 const Launch L = b.launch();
@@ -514,9 +431,9 @@ std::vector<Op> ops() {
         std::string("k_moe_weighted_sum_vec4 8 slots x 2304, ") + (half ? "binary16 pairs" : "float32 pairs"),
         [half](Bench& b) {
           const size_t n = size_t(b.most) * K * H;
-          float* pairs = b.mem.alloc<float>(half ? (n + 1) / 2 : n);
+          float* pairs = b.mem.zeroed<float>(half ? (n + 1) / 2 : n);
           float* ew = b.mem.floats(size_t(b.most) * K, 23u, 0.4f, 1.2f);
-          float* y = b.mem.alloc<float>(size_t(b.most) * H);
+          float* y = b.mem.zeroed<float>(size_t(b.most) * H);
           return [=, &b](int R) {
             moe_sum_slots(pairs, ew, R, K, H, y, false, b.st, true,
                           half ? reinterpret_cast<const __half*>(pairs) : nullptr);
@@ -534,20 +451,9 @@ std::vector<int> default_rows() {
           4097, 6144, 8191, 8192, 8193, 12288, 16383, 16384, 16385, 24576, 32767, 32768};
 }
 
-std::vector<std::string> split(const std::string& s) {
-  std::vector<std::string> out;
-  size_t i = 0;
-  while (i <= s.size()) {
-    const size_t j = std::min(s.find(',', i), s.size());
-    if (j > i) out.push_back(s.substr(i, j - i));
-    i = j + 1;
-  }
-  return out;
-}
-
 }  // namespace
 
-int bench_inkling(int argc, char** argv, const KernelOptions& base) {
+int flyx::bench::bench_inkling(int argc, char** argv) {
   Args a;
   const std::vector<Op> all = ops();
   for (int i = 2; i < argc; ++i) {
@@ -562,9 +468,8 @@ int bench_inkling(int argc, char** argv, const KernelOptions& base) {
       return 2;
     }
     ++i;
-    if (k == "--ops") a.ops = split(v);
-    else if (k == "--rows")
-      for (const auto& r : split(v)) a.rows.push_back(std::atoi(r.c_str()));
+    if (k == "--ops") a.ops = items(v);
+    else if (k == "--rows") a.rows = ints(v);
     else if (k == "--reps") a.reps = std::max(3, std::atoi(v));
     else if (k == "--ctx") a.ctx = std::atoi(v);
   }
@@ -580,7 +485,7 @@ int bench_inkling(int argc, char** argv, const KernelOptions& base) {
   for (const Op& op : all) {
     if (!a.ops.empty() && std::find(a.ops.begin(), a.ops.end(), op.name) == a.ops.end()) continue;
     Bench b;
-    b.opt = base;
+    b.opt = g_bench_opts;
     // what the engine resolves for this model on top of the table (its load log; backend.cpp resolve_nvfp4_decode)
     b.opt.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     b.opt.moe_situ = kSituExact;
@@ -591,8 +496,8 @@ int bench_inkling(int argc, char** argv, const KernelOptions& base) {
     if (!b.most) continue;
     CK(cudaStreamCreateWithFlags(&b.st, cudaStreamNonBlocking));
     const size_t bytes = scratch_bytes(std::max(b.most, FLYX_MAX_ROWS), 2 * H);
-    b.scratch = scratch_in(b.mem.alloc<uint8_t>(bytes), bytes, std::max(b.most, FLYX_MAX_ROWS), 2 * H);
-    b.P = b.mem.alloc<DevParams>(1);
+    b.scratch = scratch_in(b.mem.zeroed<uint8_t>(bytes), bytes, std::max(b.most, FLYX_MAX_ROWS), 2 * H);
+    b.P = b.mem.zeroed<DevParams>(1);
     DevParams hp{};
     hp.position = a.ctx;
     CK(cudaMemcpy(b.P, &hp, sizeof(hp), cudaMemcpyHostToDevice));

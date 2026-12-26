@@ -281,17 +281,20 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 
 }  // namespace
 
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips) {
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   const auto it = m->round_graphs.find(p);
-  if (it == m->round_graphs.end() || (it->second.counted && it->second.gather_flips >= flips)) return;
-  it->second.bytes = bytes;
-  it->second.gathered_at_count = count_gathered_moe(m, p);
-  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, it->second.mtp_steps);
-  it->second.cached_at_count = cached.blocks;
-  it->second.beside_at_count = cached.beside;
-  it->second.counted = true;
-  it->second.gather_flips = flips;
+  if (it == m->round_graphs.end()) return;
+  PlanGraph& g = it->second;
+  if (g.counted && g.gather_flips >= flips && (one_way || !g.one_way)) return;
+  g.bytes = bytes;
+  g.gathered_at_count = count_gathered_moe(m, p);
+  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
+  g.cached_at_count = cached.blocks;
+  g.beside_at_count = cached.beside;
+  g.counted = true;
+  g.one_way = one_way;
+  g.gather_flips = flips;
 }
 
 void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
@@ -306,9 +309,9 @@ void forget_graphs(flyx_bmodel* m, const flyx_plan* p) {
 
 namespace {
 
-// The round plans no session captured yet, sized: a greedy round of each captured on a session of its own (every
-// position on the GPU and read exactly), not instantiated, nothing run.  graph_mu held.  Only seq_size asks for it
-// (the load's rounds count every plan the engine runs; a plan lowered past them, or a load that ran none, comes
+// The round plans no session captured yet, sized: a round of each (round_graph_size's) captured on a session of its
+// own (every position on the GPU and read exactly), not instantiated, nothing run.  graph_mu held.  Only seq_size asks
+// for it (the load's rounds count every plan the engine runs; a plan lowered past them, or a load that ran none, comes
 // here); the session runs no batch, so it goes without seq_free's look at the batch graphs.  Its device arena is one
 // piece of physical memory under all its addresses (seq_new_capture): a capture reads no memory, and its nodes are
 // those of a session laid out the same, so the count needs no room the planner has not given yet.  A plan whose
@@ -317,7 +320,7 @@ void count_round_graphs(flyx_bmodel* m) {
   // Read ahead of the counting sequence's build and of the captures, which both read the gather flags (the build
   // sizes its gather rows by them): a publish that changes a flag beside either leaves these counts behind it.
   const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);
-  const auto current = [&](const PlanGraph& g) { return g.counted && g.gather_flips == flips; };
+  const auto current = [&](const PlanGraph& g) { return g.counted && !g.one_way && g.gather_flips == flips; };
   bool all = true;
   for (const auto& [plan, g] : m->round_graphs) all = all && current(g);
   if (all) return;
@@ -336,6 +339,7 @@ void count_round_graphs(flyx_bmodel* m) {
       g.cached_at_count = cached.blocks;
       g.beside_at_count = cached.beside;
       g.counted = true;
+      g.one_way = false;
       g.gather_flips = flips;
     }
 }
@@ -415,7 +419,28 @@ bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
   return true;
 }
 
+// Whether the session's rounds may stop on the device: an adaptive plan's graph is then its conditional graph
+// (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
+// the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
+bool may_stop_on_device(const flyx_seq& s) {
+  const flyx_bmodel* m = s.m;
+  return s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
+         !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode && !m->paged_any_cpu_dense_decode;
+}
+
 }  // namespace
+
+int subsuming_drafter(const flyx_seq& s, const flyx_plan* plan) {
+  if (!may_stop_on_device(s) || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty() ||
+      plan->nodes[0].kind != FLYX_NODE_DRAFT)
+    return -1;
+  const int dblk = plan->nodes[0].block;
+  for (const auto& [other, og] : s.m->round_graphs)
+    if (og.bytes && other && other->adaptive() && other->has_draft && !other->tree && !other->nodes.empty() &&
+        other->nodes[0].kind == FLYX_NODE_DRAFT && other->nodes[0].block == dblk && plan->width <= other->width)
+      return dblk;
+  return -1;
+}
 
 GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   auto* m = const_cast<flyx_bmodel*>(s.m);
@@ -464,29 +489,11 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   auto counted_bytes = [&](const flyx_plan* plan, const PlanGraph& g) -> size_t {
     return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
   };
-  // An adaptive plan's graph is its conditional graph, held only where the session's rounds may stop on the device
-  // (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
-  // the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
-  const bool may_stop_on_device = s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
-                                  !m->paged_any_pageable_decode && !m->paged_streamed_dense_decode &&
-                                  !m->paged_any_cpu_dense_decode;
-  // When a drafter has a counted on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans
-  // for the same drafter within that width are subsumed.  With page_spill_auto off, only the adaptive graph is kept
+  // An adaptive plan's graph is held only where the session's rounds may stop on the device.  Where a drafter's adaptive
+  // graph runs a flat plan's rounds (subsuming_drafter), with page_spill_auto off only the adaptive graph is kept
   // (make_room evicts it if stopping ever stops); with page_spill_auto on, pinned mode runs the adaptive graph and
   // pageable mode evicts it for the flat plans, so a session never holds both simultaneously.
-  auto subsuming_drafter = [&](const flyx_plan* plan) -> int {
-    if (!may_stop_on_device || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty() ||
-        plan->nodes[0].kind != FLYX_NODE_DRAFT)
-      return -1;
-    const int dblk = plan->nodes[0].block;
-    for (const auto& [other, og] : m->round_graphs) {
-      if (og.bytes && other && other->adaptive() && other->has_draft && !other->tree && !other->nodes.empty() &&
-          other->nodes[0].kind == FLYX_NODE_DRAFT && other->nodes[0].block == dblk && plan->width <= other->width) {
-        return dblk;
-      }
-    }
-    return -1;
-  };
+  const bool stops_on_device = may_stop_on_device(s);
   const bool batch_ok = model_supports_batch_graphs(m);
   const bool hybrid_down = m->hybrid_down();
   size_t room = 0, batch_most = 0;
@@ -495,8 +502,8 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     // Not counted yet (nor pending its pack), a capture that failed, or an adaptive plan that cannot stop on device.
     // A plan priced at its provisional estimate subsumes none: subsuming_drafter reads real counts (og.bytes) alone.
     const size_t bytes = counted_bytes(plan, g);
-    if (!bytes || (plan->adaptive() && !may_stop_on_device)) continue;
-    const int dblk_subsumed = subsuming_drafter(plan);
+    if (!bytes || (plan->adaptive() && !stops_on_device)) continue;
+    const int dblk_subsumed = subsuming_drafter(s, plan);
     const bool batch_plan = batch_ok && plan_batch_eligible(m, plan);
     if (dblk_subsumed >= 0 && !s.page_spill_auto && !batch_plan) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
@@ -511,15 +518,15 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t qsa_tiles = size_t((plan_rows + kQsaCacheTile - 1) / kQsaCacheTile);
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
-    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it).
+    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it, in
+    // two parts).
     const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
     const size_t uncached =
         g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
-    const size_t unforked = g.counted && cacheable.beside > g.beside_at_count
-                                ? (cacheable.beside - g.beside_at_count) * kExpertCacheBesideForks
-                                : 0;
-    const size_t plan_kernels =
-        kernels + ungathered * 10 + qsa_split_k + qsa_host_k + uncached * paged::kExpertCacheKernels;
+    const size_t unbeside = g.counted && cacheable.beside > g.beside_at_count ? cacheable.beside - g.beside_at_count : 0;
+    const size_t unforked = unbeside * kExpertCacheBesideForks;
+    const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
+                                uncached * paged::kExpertCacheKernels + unbeside * kExpertCacheBesideKernels;
     const size_t plan_forks = forks + ungathered * 3 + unforked;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;

@@ -103,9 +103,14 @@ __global__ void k_stop_decide_step(const float* __restrict__ prob, const float* 
 #endif
 }
 
+// One warp: lane k draft k's probability (d_stop_draft_prob) and lane b bucket b's value, at once; the survival's
+// product over the drafts, each bucket's sum of the survivals and the best bucket (the first of equal values) in
+// order, as one thread takes them: the same bits.
 __global__ void k_stop_decide_block(const float* __restrict__ prob, const float* __restrict__ margin,
                                     const flyx_stop_policy* __restrict__ pol, DevStopState* __restrict__ state,
                                     StopCondHandles h_ver) {
+  static_assert(FLYX_MAX_ROWS <= 32 && FLYX_MAX_STOP_BUCKETS <= 32, "a lane a draft and a lane a bucket");
+  const int lane = threadIdx.x;
   const flyx_stop_policy P = *pol;
   int n = P.n_buckets < 1 ? 1 : (P.n_buckets > FLYX_MAX_STOP_BUCKETS ? FLYX_MAX_STOP_BUCKETS : P.n_buckets);
   if (h_ver.h[0]) {
@@ -117,29 +122,35 @@ __global__ void k_stop_decide_block(const float* __restrict__ prob, const float*
     int w_max = P.widths[n - 1];
     if (w_max < 0) w_max = 0;
     if (w_max > FLYX_MAX_ROWS) w_max = FLYX_MAX_ROWS;
-    float S[FLYX_MAX_ROWS];
+    __shared__ float S[FLYX_MAX_ROWS];
+    const float q = lane < w_max ? d_stop_draft_prob(prob[lane], margin[lane], lane, P) : 1.f;
     float prod = 1.f;
     for (int k = 0; k < w_max; ++k) {
-      prod *= d_stop_draft_prob(prob[k], margin[k], k, P);
-      S[k] = prod;
+      prod *= __shfl_sync(0xffffffffu, q, k);
+      if (lane == 0) S[k] = prod;
     }
+    __syncwarp();
     last_s = prod;
-    best = 0;
-    float best_val = -1e30f;
-    const float c0 = P.costs[0];
-    for (int b = 0; b < n; ++b) {
-      int wb = P.widths[b];
+    float val = 0.f;
+    if (lane < n) {
+      int wb = P.widths[lane];
       if (wb < 0) wb = 0;
       if (wb > w_max) wb = w_max;
       float etok = 1.f;
       for (int k = 0; k < wb; ++k) etok += S[k];
-      const float val = etok - P.lambda * (P.costs[b] - c0);
-      if (val > best_val) {
-        best_val = val;
+      val = etok - P.lambda * (P.costs[lane] - P.costs[0]);
+    }
+    best = 0;
+    float best_val = -1e30f;
+    for (int b = 0; b < n; ++b) {
+      const float v = __shfl_sync(0xffffffffu, val, b);
+      if (v > best_val) {
+        best_val = v;
         best = b;
       }
     }
   }
+  if (lane != 0) return;
   state->survival = last_s;
   state->decision = best;
   state->verify_bucket = best;
@@ -160,7 +171,7 @@ void stop_decide_step(const float* prob, const float* margin, const flyx_stop_po
 
 void stop_decide_block(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
                        StopCondHandles h_ver, cudaStream_t st) {
-  k_stop_decide_block<<<1, 1, 0, st>>>(prob, margin, pol, state, h_ver);
+  k_stop_decide_block<<<1, 32, 0, st>>>(prob, margin, pol, state, h_ver);
 }
 
 }  // namespace flyx::cuda

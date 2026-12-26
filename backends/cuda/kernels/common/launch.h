@@ -31,6 +31,9 @@ Out split_out(const Launch& L, int rows, int K, bool q8 = false);
 Out split_out_slice(const Launch& L, int total_rows, int row_offset, int K, bool q8 = false);
 // Cached device hardware queries (single-GPU backend).
 int device_sm_count();
+// Whether the device's tensor cores sum binary16 products in float32 at half the rate they sum them in binary16: the
+// GeForce cards of every generation (their FP16 tensor rate is quoted for each sum), not the others.
+bool tensor_cores_halve_f32();
 size_t device_l2_cache_bytes();
 size_t device_max_smem_optin();
 // Pack float32 rows [rows][ldx] into contiguous bf16 rows [rows][K] (K even).

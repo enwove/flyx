@@ -18,6 +18,11 @@ bool gemm_i8_row_tma_supported();
 // Whether gemm_blocks (direct float32 -> per-row INT8 path) takes Q8_0 weight W on `rows` rows of width K under L's
 // tuning and target-only scratch bounds.  A query: no launch.
 bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Launch& L);
+// That path's GEMM on rows already in L.scratch's q8 and row_scale as its i8_row_quant_f32 leaves them there (a kernel
+// that read x for something else wrote them): the weights' repack and the GEMM, the same bits.  false (nothing
+// launched): gemm_blocks_i8_row_f32_takes would not take it.
+bool gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L);
 
 // ---- Q8_0 -> per-row INT8 (one pass over the codes) ----
 // A row's per-row scale d = max over its blocks of |block scale|, and each code q' = rn(q * (s_b * rn(1 / d))) (each

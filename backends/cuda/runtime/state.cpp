@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/variants/attention_rows.h"
 #include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
@@ -186,8 +187,8 @@ void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<in
 }
 
 // The fewest rows at which decode_once_stage_need names staging (RowNeeds::decode_once_from): a candidate's
-// min_rows is INT_MAX exactly where its codes or scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero
-// from the least min_rows on.
+// min_rows is INT_MAX exactly where its scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero from the
+// least min_rows on.
 int decode_once_first_width(const flyx_bmodel* m) {
   const int tuning = m->opt.kernels.tuning;
   int from = INT_MAX;
@@ -357,6 +358,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max({n.lora, a->lora.in_rank, a->lora.out_rank});
       lora_part(a->lora.in_rank, a->lora.out_rank, a->hidden, a->nh * a->hd);
       if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
+      if (a->w_in.packed()) n.mixer_in_blocks = true;
       ks({a->hidden, a->nh * a->hd, a->lora.max_rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
       n.proj = std::max(n.proj, g->n_in());
@@ -366,6 +368,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max({n.lora, g->lora.in_rank, g->lora.out_rank});  // qkv|z|b|a's; out's after
       lora_part(g->lora.in_rank, g->lora.out_rank, g->hidden, g->v_width());
       if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
+      if (g->w_out.packed()) n.gdn_out_blocks = true;
+      if (g->w_in.packed()) n.mixer_in_blocks = true;
       ks({g->hidden, g->v_width(), g->lora.max_rank});
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
       n.per_layer = std::max(n.per_layer, q->width());
@@ -418,6 +422,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
       if (e->shared_inter) {
+        if (m->opt.side_ahead) n.shared_proj = std::max(n.shared_proj, 2 * e->shared_inter);
         ks({e->shared_inter});
         n.q8 |= e->shared_gu.q8_inputs() || e->shared_down.q8_inputs();
       }
@@ -486,6 +491,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.cx = std::max(n.cx, d->hidden);
       n.ckv = std::max(n.ckv, d->ctx_width());
       if (d->fc.q8_inputs() || d->ctx.q8_inputs() || d->sel_hid.q8_inputs()) n.q8 = true;
+      n.select_q8 = std::max(n.select_q8, size_t(FLYX_MAX_ROWS) * kSelectPoolRowBytes);
       ks({d->hidden, d->inter, d->nh * d->hd, df_feats, d->dspine.code, d->dspine.rank});  // the bridge's GEMMs too
     } else if (const auto* dl = std::get_if<DFlashLayer>(&blk)) {
       if (dl->w_qkv.q8_inputs() || dl->w_o.q8_inputs() || dl->w_gu.q8_inputs() || dl->w_down.q8_inputs() ||
@@ -707,6 +713,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     room.round_q8 = std::max(n.round_q8 / FLYX_MAX_ROWS * size_t(R), size_t(R) * size_t(n.k_max));
     room.wide_rows = std::min(R, kRoundWideRows);
   }
+  room.round_q8 = std::max(room.round_q8, n.select_q8);  // a block drafter's candidate pools
   {
     const size_t bytes = scratch_bytes(scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
     b->scratch = scratch_carve(alloc(bytes), bytes, scratch_rows, n.k_max, n.q8, false, false, false, planes, room);
@@ -736,7 +743,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   for (const Block& blk : m->blocks) {
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       static_assert(kQsaDecodeSplits <= kRoundSplits, "a round's partials hold the QSA layers' splits");
-      const int splits = std::max(round_splits(a->hd, a->nkv), a->index_state >= 0 ? kQsaDecodeSplits : 1);
+      // up to head dim 256 strata's rounds and EAGLE-4's steps write kRoundSplits partials a row and head into these,
+      // whatever count the tables name for the round (gen_gemm_tables.py refuses fewer there)
+      static_assert(round_splits_rules_at_least(256, kRoundSplits),
+                    "a round's partials hold strata's and EAGLE-4's kRoundSplits slots");
+      const int splits =
+          std::max(round_splits(m->opt.kernels, a->nh, a->nkv, a->hd), a->index_state >= 0 ? kQsaDecodeSplits : 1);
       part = std::max(part, attention_partial_floats(R, a->nh, a->hd, splits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(R, r->nh, r->hd, kRoundSplits));
@@ -744,6 +756,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, attention_partial_floats(std::max(d->block, FLYX_MAX_ROWS), d->nh, d->hd, kRoundSplits));
     } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(ds->block, ds->nh, ds->hd, kRoundSplits));
+    } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {  // a draft step's row over its copy
+      const auto& a = block<AttnBlock>(m, t->attn);
+      part = std::max(part, attention_partial_floats(1, a.nh, a.hd, kMtpStrataSplits));
     }
   }
   if (n.feats) b->feats = carry_floats(n.feats);
@@ -825,6 +840,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->mx = f(size_t(R) * H);
     b->mhn = f(size_t(R) * H);
   }
+  if (n.shared_proj) b->shared_proj = f(size_t(std::min(R, FLYX_MAX_ROWS)) * n.shared_proj);
 }
 
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
@@ -1080,6 +1096,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.ple_heads = n.ple_heads;
   spec.hc_streams = m->hc_static ? 0 : n.hc_streams;  // hc_norm: READ and WRITE norm no stream
   spec.index_proj = n.index_proj;
+  spec.index_keep = n.index_keep;
   spec.max_bank = n.max_bank;
   spec.max_loop_rank = n.max_loop_rank;
   spec.rel_q = n.rel_q;
@@ -1161,7 +1178,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
       b->scratch.pass_reg_b_bytes = t_hi > t_reg_b_lo ? size_t(t_hi - t_reg_b_lo) : 0;
       b->scratch.pass_f32_tail_bytes = t_hi > t_f32_lo ? size_t(t_hi - t_f32_lo) : 0;
     }
-    if (!lay.w_stage_q8.empty() && !lay.w_stage_scale.empty()) {
+    if (!lay.w_stage_scale.empty()) {
       b->scratch.w_stage_q8 = lay.w_stage_q8.ptr<int8_t>(base);
       b->scratch.w_stage_scale = lay.w_stage_scale.ptr<float>(base);
       b->scratch.w_stage_q8_cap = lay.w_stage_q8.bytes;
@@ -1170,6 +1187,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   }
   if (lay.loop_msg.valid()) b->loop_msg = lay.loop_msg.ptr<float>(base);
   if (lay.index_proj.valid()) b->index_proj = lay.index_proj.ptr<float>(base);
+  if (lay.index_selected.valid()) b->index_selected = lay.index_selected.ptr<int>(base);
   if (lay.lora.valid()) b->lora = lay.lora.ptr<float>(base);
   if (lay.lora_part.valid()) b->lora_part = lay.lora_part.ptr<float>(base);
   if (lay.h.valid()) b->h = lay.h.ptr<float>(base);
@@ -2665,7 +2683,7 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
     }
   }
   st.qr = s->alloc<float>(size_t(rows) * nh * hd);
-  const size_t delta_floats = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8);
+  const size_t delta_floats = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8);
   // k_strata_select_part is the last reader of st.lse; k_strata_delta only writes st.delta afterward.
   if (st.lse && lse_bytes >= delta_floats * sizeof(float))
     st.delta = reinterpret_cast<float*>(st.lse);
@@ -2713,7 +2731,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
     }
   }
   const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
-  const size_t delta_bytes = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8) * sizeof(float);
+  const size_t delta_bytes = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8) * sizeof(float);
   const bool alias_delta = !st.how.recent_only() && lse_bytes >= delta_bytes;
   const size_t delta_off = alias_delta ? lse_off : reserve(delta_bytes);
   if (s->dry) return total;
@@ -3327,7 +3345,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->index_tile = qsa_static_score_tile(stride);
     s->index_scores_bytes =  // tile x stride floats (op_sizing.h)
         size_t(ws_sizing::index_score_floats(s->index_tile, s->cap, m->need.index_group)) * sizeof(float);
-    s->index_selected_cap = std::max(s->index_tile, std::min(kIndexTileMax, s->cap));
+    // A round's selections (a prompt pass's are in its workspace: RowBufs::index_selected).
+    s->index_selected_cap = m->wide_rows;
     s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
@@ -3756,6 +3775,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       st.how.least = 0;
       st.how.recent = b.window;
       st.how.most = b.window / 2;
+      st.slices = kMtpStrataSlices;
       strata_scratch(m, s, st, 1, a.nh, a.nkv, a.hd);
     } else if (mtp.on) {  // the draft step's gathered positions
       const size_t rows = size_add(b.sink, b.window);
@@ -4186,20 +4206,28 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->graphs = m->opt.graphs;
   if (!s->dry) {
     CK(create_stream_flags(&s->st, cudaStreamNonBlocking));
-    create_side(&s->side);
+    create_side(&s->side, m->opt.side_ahead);
     if (m->need.max_bank) prepare_sublayer_clusters(m->opt.kernels.sc_cluster);
     if (m->need.moe_experts && sm90_or_newer()) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
-    // A group's weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask from.
-    if (m->need.round_q8 && m->opt.kernels.ahead_blocks > 0 && sm90_or_newer()) create_side(&s->ahead_side);
+    // Weights asked of L2 ahead, where the GPU's table or the options name the blocks to ask them from: an attention
+    // group's input projections (ahead_blocks), a gated delta net's output projection in GGML blocks
+    // (gdn_ahead_blocks), a gated delta net or attention block's input projection in GGML blocks after a MoE block
+    // (mixer_ahead_blocks).
+    const KernelOptions& ko = m->opt.kernels;
+    if (((m->need.round_q8 && ko.ahead_blocks > 0) || (m->need.gdn_out_blocks && ko.gdn_ahead_blocks > 0) ||
+         (m->need.mixer_in_blocks && m->need.moe_experts > 0 && ko.mixer_ahead_blocks > 0)) &&
+        sm90_or_newer())
+      create_side(&s->ahead_side);
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
       s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
       CK(create_event_flags(&s->pass_counted, cudaEventDisableTiming));
     }
+    if (!m->states.gdn.empty() && m->opt.kernels.fold_ahead) create_side(&s->fold_side);
     for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
     CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
@@ -4427,6 +4455,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cand = s->alloc<int>(size_t(B) * d->sel_topk);
     s->unary = s->alloc<float>(size_t(B) * d->sel_topk);
     s->hid = s->alloc<float>(size_t(B) * d->sel_rank);
+    // The selector walk's table of scores (selector_walk's pairs), where the GPU's own table names it.
+    if (!d->dspine && d->selector() && m->opt.kernels.selector_pairs && walk_pair_floats(d->sel_topk) > 0)
+      s->walk_pairs = floats(walk_pair_floats(d->sel_topk));
     blk.dflash.alloc(*d, size_t(B), floats);
     s->ld_ckv = n.ckv;
     if (m->kept_tap_rows > 0)
@@ -4794,7 +4825,7 @@ void alloc_batch(flyx_bmodel* m) {
       }
   }
   CK(create_stream_flags(&B->st, cudaStreamNonBlocking));
-  create_side(&B->side);
+  create_side(&B->side, m->opt.side_ahead);
   CK(create_event_flags(&B->done, cudaEventDisableTiming));
   m->batch = std::move(B);
 }

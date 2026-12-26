@@ -46,7 +46,7 @@ set(FLYX_CUDA_COMPAT_SOURCES ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
     kernels/attention_strata.cu kernels/gdn.cu)
 set(FLYX_CUDA_TABLE_SOURCES
-    kernels/gemm.cu kernels/gemm_decode.cu kernels/attention_flash.cu
+    kernels/gemm.cu kernels/gemm_decode.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe.cu kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
@@ -55,13 +55,13 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu kernels/gemm_q8_0_pass.cu
-    kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/probe_gate.cu
-    kernels/rel_attn_prep.cu kernels/rel_attention.cu kernels/rel_attention_pass.cu kernels/shortconv.cu
-    kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
+    kernels/attention.cu kernels/attention_flash.cu kernels/attention_flash_scaled.cu kernels/attention_rows.cu
+    kernels/probe_gate.cu kernels/rel_attn_prep.cu kernels/rel_attention.cu kernels/rel_attention_pass.cu
+    kernels/shortconv.cu kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
-    kernels/dspark.cu kernels/dspine.cu kernels/expert_cache.cu)
+    kernels/dspark.cu kernels/dspine.cu kernels/expert_cache.cu kernels/head_planes.cu)
 
 # The device code's flags: line tables unless left out, the fatbinary's compression (top-level CMakeLists.txt).
 set(FLYX_CUDA_DEVICE_FLAGS "")

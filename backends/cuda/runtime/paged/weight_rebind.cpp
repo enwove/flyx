@@ -190,6 +190,10 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     obj.layer_index = d.layer_index;
     obj.packed_bytes = d.packed_bytes;
     obj.test_gpu_accessible = d.gpu_accessible;
+    if (d.dflash2_block >= 0) {
+      obj.dflash2_codebooks = true;
+      obj.blocks = {d.dflash2_block};
+    }
     if (d.target_ptr) {
       uint8_t** slot = d.target_ptr;
       obj.fixups.push_back({d.fixup_offset, [slot](uint8_t* p) { *slot = p; }});

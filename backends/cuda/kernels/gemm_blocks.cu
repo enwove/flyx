@@ -30,6 +30,7 @@
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/head_planes.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -552,13 +553,30 @@ static bool pass_on_tiles(const BlockMat& W, int K, int rows, bool bias, const L
           !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported()));
 }
 
+// Whether gemm_blocks_staged runs a pass on decode-once's tiles (after the pass tiles; a pass's rows alone).
+static bool pass_decode_once(const BlockMat& W, int K, int rows, const Launch& L) {
+  return rows > 16 && W.q8 && !L.round_rows && gemm_blocks_decode_once_takes(opts(L).tuning, W, K, rows, L.scratch);
+}
+
 bool gemm_blocks_pass_glu_takes(const BlockMat& W, int K, int I, int rows, const Launch& L) {
-  return !L.round_rows && !L.glu && pass_on_tiles(W, K, rows, false, L) &&
-         gemm_q8_0_pass_glu_takes(opts(L).tuning, W, K, I, rows);
+  if (L.round_rows || L.glu) return false;
+  if (pass_on_tiles(W, K, rows, false, L)) return gemm_q8_0_pass_glu_takes(opts(L).tuning, W, K, I, rows);
+  return pass_decode_once(W, K, rows, L) && gemm_blocks_decode_once_glu_takes(opts(L).tuning, W, K, I);
+}
+
+void gemm_blocks_pass_glu(const BlockMat& W, int K, int I, int8_t* q8, float* q8_d, int rows, int act,
+                          const Launch& L) {
+  if (pass_on_tiles(W, K, rows, false, L)) return gemm_q8_0_pass_glu(W, K, I, q8, q8_d, rows, act, L);
+  gemm_blocks_decode_once_glu(W, K, I, q8, q8_d, rows, act, L);
 }
 
 void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                         const float* bias) {
+  if (W.planes) {  // a head held as planes: the bits of every route below on its codes
+    head_planes_gemm(W, K, y, ldy, rows, accumulate, L);
+    if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
+    return;
+  }
   const BlockOps& ops = ops_of(W.dtype, "a GEMM");
   const int tuning = opts(L).tuning;
   if (L.glu && (rows > 16 || !W.q8 || bias)) {  // gemm_blocks_round_glu_takes said so
@@ -579,8 +597,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   if (pass_on_tiles(W, K, rows, bias != nullptr, L))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   // (a pass's rows alone: a wide round's keep the round kernel's sums, whatever a table's min_rows)
-  if (rows > 16 && W.q8 && !L.round_rows && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))
-    return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
+  if (pass_decode_once(W, K, rows, L)) return gemm_blocks_decode_once(W, K, y, ldy, rows, accumulate, L, 0, bias);
   if (rows > 16 && W.q8 && !L.round_rows)
     ops.q8(default_q8_config(tuning, W.dtype, W.rows, rows), W, K, y, ldy, rows, accumulate, L, -1, 0);
   else if (rows > 16 && !W.q8) ops.rows(W, K, y, ldy, rows, accumulate, L);
@@ -747,8 +764,9 @@ const int kBlocksConfigCount = FLYX_BLOCKS_SKINNY_COUNT;
 
 namespace {
 bool i8_row_f32_carve(const BlockMat& W, int K, int rows, const Launch& L, int8_t*& w_row, float*& w_rs) {
-  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || L.round_rows || !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) ||
-      !opts(L).q8_tma || opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
+  if (W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || W.planes || L.round_rows ||
+      !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) || !opts(L).q8_tma || opts(L).act_group > 32 ||
+      opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
     return false;
   if (K < 64 || (K & 63) != 0 || K > 131008 || W.rows < 1 || !W.data || !W.scales ||
       (reinterpret_cast<uintptr_t>(W.data) & 15u) != 0)
@@ -795,6 +813,16 @@ bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Laun
   return i8_row_f32_carve(W, K, rows, L, w_row, w_rs);
 }
 
+bool gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+                               const Launch& L) {
+  int8_t* w_row = nullptr;
+  float* w_rs = nullptr;
+  if (ldy < W.rows || !y || !i8_row_f32_carve(W, K, rows, L, w_row, w_rs)) return false;
+  const Scratch& sc = scratch(L);
+  return i8_row_repack_w_q8_0(W.data, W.scales, W.rows, K, w_row, w_rs, L.st) &&
+         gemm_i8_row_tma(sc.q8, sc.row_scale, w_row, w_rs, W.rows, K, y, ldy, rows, accumulate, L.st);
+}
+
 void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                  const Launch& L) {
   if (try_gemm_i8_row_tma_f32(x, ldx, W, K, y, ldy, rows, accumulate, L)) return;
@@ -803,11 +831,13 @@ void gemm_blocks(const float* x, int ldx, const BlockMat& W, int K, float* y, in
 }
 
 void embed_blocks(const int* tokens, const BlockMat& W, int H, float* x, int rows, cudaStream_t st) {
+  if (W.planes) return head_planes_embed(tokens, W, H, x, rows, st);
   ops_of(W.dtype, "an embedding").embed(tokens, W, H, x, rows, st);
 }
 
 void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
                  const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  if (W.planes) return head_planes_dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st, L);
   ops_of(W.dtype, "dots with rows of a table").dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st, L);
 }
 

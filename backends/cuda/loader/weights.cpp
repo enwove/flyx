@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -1955,6 +1956,8 @@ VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_o
 // buffers of a few megabytes, in the row order the kernels want; the device
 // then holds the bytes the file has, not the 16 bits a weight of bf16.
 BlockMat WeightLoader::pack(int w, const RowOrder& order) {
+  if (dense_.planes.count(w))
+    throw std::logic_error(std::string(t(w)->name) + ": a head held as planes, packed again by another reader");
   if (!order)
     if (auto it = dense_.packs.find(w); it != dense_.packs.end()) return it->second;
   const BlockMat b = pack_run({w}, {order});
@@ -1962,11 +1965,29 @@ BlockMat WeightLoader::pack(int w, const RowOrder& order) {
   return b;
 }
 
+BlockMat WeightLoader::pack_planes(int w, bool* finite) {
+  if (auto it = dense_.packs.find(w); it != dense_.packs.end()) {
+    const auto p = dense_.planes.find(w);
+    *finite = p != dense_.planes.end() && p->second;
+    return it->second;
+  }
+  bool ok = false;
+  const BlockMat b = pack_run({w}, {}, false, &ok);
+  dense_.packs[w] = b;
+  dense_.planes[w] = ok;
+  *finite = ok;
+  return b;
+}
+
 // Tensors of one block type and width, one after the other in one allocation: one matrix of all their rows
 // (host: in host memory, host_alloc).
-BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<RowOrder>& orders, bool host) {
+BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<RowOrder>& orders, bool host,
+                                bool* planes_finite) {
   blocks_init();  // the decoders' tables, before any round is captured
   const auto* first = t(ws[0]);
+  if (planes_finite && !head_planes_fit(first->dtype, int(first->shape[1])))
+    throw std::runtime_error(std::string(first->name) + ": planes of a weight that is no Q8_0 head of whole runs");
+  if (planes_finite) *planes_finite = true;
   const BlockLayout l = blocks_layout(first->dtype);
   const size_t per_row = size_t(first->shape[1]) / size_t(l.values);
   const size_t row_bytes = per_row * size_t(l.stride), row_scales = per_row * size_t(l.scales);
@@ -1989,10 +2010,12 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
   size_t r_first = 0;
   for (size_t i = 0; i < ws.size(); ++i) {
     pack_rows(ws[i], i < orders.size() ? orders[i] : RowOrder{}, data + r_first * row_bytes,
-              scales + r_first * row_scales, to_host);
+              scales + r_first * row_scales, to_host, planes_finite);
     r_first += size_t(t(ws[i])->shape[0]);
   }
-  return block_mat(data, scales, first->dtype, int(total), weights_[ws[0]].activations);
+  BlockMat b = block_mat(data, scales, first->dtype, int(total), weights_[ws[0]].activations);
+  b.planes = planes_finite != nullptr;
+  return b;
 }
 
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn) {
@@ -2094,7 +2117,8 @@ void LoadStaging::ensure_quant_staging(size_t min_bytes) {
 
 // One tensor's rows packed at data and scales: laid out by parallel_rows, into host memory directly (host) or into a
 // staging buffer whose copy to the device runs while the next buffer is laid out.
-void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host) {
+void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host,
+                             bool* planes_finite) {
   const auto* v = t(w);
   if (m_->slab_sink && m_->slab_sink->measure_only) return;
   const BlockLayout l = blocks_layout(v->dtype);
@@ -2104,14 +2128,20 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
   const size_t file_row = per_row * size_t(l.bytes);
   const int dtype = v->dtype;
   // Rows r0 .. r0 + n - 1 of the upload at hp, hs.  In file order they are read from `piece`, the file's rows from
-  // row `first` on (the core's read of them, or the mapping); in another order from the mapping.
+  // row `first` on (the core's read of them, or the mapping); in another order from the mapping.  Planes: the codes
+  // as head_planes_pack lays them out, each binary16 scale checked for an infinity or NaN.
+  std::atomic<bool> nonfinite{false};
   auto lay_out = [&](const uint8_t* piece, size_t first, size_t r0, size_t n, uint8_t* hp, uint16_t* hs) {
     if (!order) {
       blocks_pack(dtype, piece + (r0 - first) * file_row, n * per_row, hp, hs);
-      return;
+    } else {
+      for (size_t r = 0; r < n; ++r)
+        blocks_pack(dtype, file + order(r0 + r) * file_row, per_row, hp + r * row_bytes, hs + r * row_scales);
     }
-    for (size_t r = 0; r < n; ++r)
-      blocks_pack(dtype, file + order(r0 + r) * file_row, per_row, hp + r * row_bytes, hs + r * row_scales);
+    if (!planes_finite) return;
+    head_planes_pack(hp, n, int(per_row));
+    for (size_t i = 0; i < n * row_scales; ++i)
+      if ((hs[i] & 0x7C00u) == 0x7C00u) nonfinite = true;
   };
   auto rows_of = [&](size_t r0, size_t n) {
     return order ? FileReads::Range(nullptr, 0, file + r0 * file_row) : reads_.get(file + r0 * file_row, n * file_row);
@@ -2133,6 +2163,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
       });
     }
     times_.pack_s += load_clock() - t0;
+    if (planes_finite && nonfinite) *planes_finite = false;
     return;
   }
   if (!staging_) staging_ = std::make_unique<LoadStaging>();
@@ -2163,6 +2194,7 @@ void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16
     times_.read_s += t2 - t1;
     times_.pack_s += load_clock() - t2;
   }
+  if (planes_finite && nonfinite) *planes_finite = false;
 }
 
 }  // namespace flyx::cuda

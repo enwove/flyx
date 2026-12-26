@@ -313,10 +313,9 @@ __global__ void k_gdn_conv_tree(const float* mixed, int ld_mixed, const float* c
 // eliminates the local-memory shift buffer on the common CK == 4 path.
 template <int CK = 0>
 __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBufs bufs, int bufs_sel,
-                                const DevParams* P, int rows, const int* rows_dev, int skip_if_noop,
-                                const GdnLayer* layers) {
+                                const DevParams* P, int rows, const int* rows_dev, int skip, const GdnLayer* layers) {
   pdl_trigger();
-  if (skip_if_noop && P->noop) return;
+  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipUnlessFoldDue && !P->fold_due)) return;
   if (layers) {
     win = layers[blockIdx.y].win;
     bufs.base = layers[blockIdx.y].replay;
@@ -346,6 +345,12 @@ __global__ void k_gdn_conv_fold(float* win, size_t win_stride, int in_sel, int o
     }
     for (int j = 0; j < w; ++j) wo[size_t(j) * C + c] = hist[j];
   }
+}
+
+// After gdn_fold_due's kernels, which read P->fold_due: the fold done.
+__global__ void k_fold_done(DevParams* P) {
+  pdl_trigger();
+  P->fold_due = 0;
 }
 
 // grid (u nk + 1, ceil(rows / r_step)) at u = d.updates; block 128.  Block x < u nk normalises key head x % nk of
@@ -725,11 +730,41 @@ __global__ void __launch_bounds__(256) k_gdn_recur(float* S, size_t s_stride, in
 // arithmetic does not depend on how many rows run together: prefill,
 // verification, fold and decode give the same bits for the same inputs.
 constexpr int kGdnJB = 32, kGdnRT = 16;
-// The most rows k_gdn_round takes, and the fewer its smaller instance is sized for: registers and shared memory sized
-// for 8 rows cost a round of 1 row 7% (cuda_bench gdn 27b on the RTX 5090: 4.63 -> 4.97 us a layer), so rounds of
-// up to 4 rows take the 4-row kernel and 5 to 8 the 8-row one (8 rows 13.3 us a layer against the four kernels'
-// 15.4); from 9 rows the four kernels, the one kernel repeating its key head's q and k conv in every block.
-constexpr int kGdnRoundRows = 8, kGdnRoundFew = 4;
+// The most rows k_gdn_round takes; more go through the four kernels (cuda_bench gdn, RTX 5090: 16 rows 12.7 us a layer
+// there, 14.6 in one kernel).  It has an instance for each row count: the steps up to the recurrence take all of an
+// instance's rows side by side; a bigger one pays for rows a round lacks (1 row: 4.3 us in the 4-row one, 2.9 alone).
+constexpr int kGdnRoundRows = 8;
+
+// A round's inputs from the in-projection's rows, every row's loaded at once (k_gdn_round, k_gdn_round_nocluster):
+// the thread's conv channels of q, k and v, the gates' b and a of one row, and the gated norm's z of the warp's rows
+// warp, warp + 4, ... below RT (kWarpRows at most).  Rows past `rows` hold zeros.
+template <int RT>
+struct GdnRoundIn {
+  static constexpr int kWarpRows = (RT + 3) / 4;
+  float q[RT], k[RT], v[RT], z[kWarpRows], b = 0.f, a = 0.f;
+  // qk: the thread takes q and k channels cq and cx; vt: value channel cv; g: the row whose gates it takes (-1: none),
+  // b at column gc and a nv columns after it; zt: it takes z at column zc.
+  __device__ __forceinline__ void load(const float* proj, int ld, int rows, bool qk, int cq, int cx, bool vt, int cv,
+                                       int g, int gc, int nv, int warp, bool zt, int zc) {
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const float* pr = proj + size_t(r) * ld;
+      q[r] = r < rows && qk ? pr[cq] : 0.f;
+      k[r] = r < rows && qk ? pr[cx] : 0.f;
+      v[r] = r < rows && vt ? pr[cv] : 0.f;
+    }
+    if (g >= 0 && g < rows) {
+      const float* pg = proj + size_t(g) * ld + gc;
+      b = pg[0];
+      a = pg[nv];
+    }
+#pragma unroll
+    for (int i = 0; i < kWarpRows; ++i) {
+      const int r = warp + 4 * i;
+      z[i] = r < rows && zt ? proj[size_t(r) * ld + zc] : 0.f;
+    }
+  }
+};
 
 // k . q of one row (normalised, in shared memory), summed by one warp; every lane gets it.
 template <int DK>
@@ -876,7 +911,9 @@ __global__ void __launch_bounds__(128) k_gdn_recur_lanes(float* S, size_t s_stri
   constexpr int RT = gdn_stage_rows<TREE, U>(), NS = gdn_stages<TREE, U>();
   static_assert(!SSM || U == 1, "Mamba-2 takes one update a row");
   pdl_trigger();
-  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped)) return;
+  if ((skip == kSkipIfNoop && P->noop) || (skip == kSkipIfStopped && P->stopped) ||
+      (skip == kSkipUnlessFoldDue && !P->fold_due))
+    return;
   if (layers) {
     S = layers[blockIdx.z].S;
     bufs.base = layers[blockIdx.z].replay;
@@ -1084,11 +1121,13 @@ __global__ void k_gdn_gated_norm(const TO* o, const TZ* z, int ld_z, const float
 
 // Mamba-2's output: t = o silu(z), y = w rmsnorm(t), the norm over each of nk groups of glen = nv dv / nk channels.
 // grid (nk, ceil(rows / r_step)), one group a block; block glen rounded up to 32, at most 512: a thread holds every
-// blockDim-th channel (at most kSsmNormHold), a warp 32 consecutive ones (put_q8).
+// blockDim-th channel (at most kSsmNormHold), a warp 32 consecutive ones (put_q8).  The bound keeps a thread's
+// registers to what a block of 512 has (CUDA 13.5 gives the kernel 140 without it, and the launch then fails).
 constexpr int kSsmNormHold = 4, kSsmNormThreads = 512;
 template <class TZ>
-__global__ void k_ssm_gated_norm(const float* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int vd,
-                                 int glen, int rows, int r_step) {
+__global__ void __launch_bounds__(kSsmNormThreads)
+    k_ssm_gated_norm(const float* o, const TZ* z, int ld_z, const float* w, float eps, Out y, int vd, int glen,
+                     int rows, int r_step) {
   pdl_trigger();
   const int g0 = int(blockIdx.x) * glen, r0 = int(blockIdx.y) * r_step, r1 = min(rows, r0 + r_step);
   const int T = blockDim.x, tid = threadIdx.x;
@@ -1255,7 +1294,43 @@ __global__ void __launch_bounds__(512, 2)
   }
 }
 
-// A round of up to RT rows (kGdnRoundFew or kGdnRoundRows) of one layer: k_gdn_conv, k_gdn_prep,
+// A round's conv of one q or k channel (k_gdn_conv's steps) over all RT rows: out[r] its output, also to dst[r][col];
+// `end` the stream after row rows - 1 (its window the next slot's); row r < rows's input to replay[r C] (null: none).
+// take false (a thread past the key head's channels): outputs zero, nothing written.
+template <int RT, int CK, int W>
+__device__ __forceinline__ void gdn_round_conv(GdnConvStream<CK>& st, GdnConvStream<CK>& end, const float (&x)[RT],
+                                               float (&out)[RT], int ck, int rows, bool take, float (&dst)[RT][W],
+                                               int col, float* replay, int C) {
+#pragma unroll
+  for (int r = 0; r < RT; ++r) out[r] = 0.f;
+  if (!take) return;
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    out[r] = st.step(x[r], ck);
+    dst[r][col] = out[r];
+    if (r + 1 == rows) end = st;
+    if (replay && r < rows) replay[size_t(r) * C] = x[r];
+  }
+}
+
+// A round's q and k normalisation of one channel (k_gdn_prep's) over all RT rows: the conv outputs qo and ko scaled
+// by the inverse norms of the per-warp sums of squares ssq and ssk (added as block_sum adds them) into sq[r][col] and
+// sk[r][col]; row r < rows's normalised k to kn_out[r kn_ld] (null: none).
+template <int DK, int RT>
+__device__ __forceinline__ void gdn_round_norm(const float (&qo)[RT], const float (&ko)[RT], const float (&ssq)[RT][4],
+                                               const float (&ssk)[RT][4], float (&sq)[RT][DK], float (&sk)[RT][DK],
+                                               int col, int rows, float* kn_out, size_t kn_ld) {
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    const float iq = rsqrtf(block4_sum(ssq[r]) + 1e-6f), ik = rsqrtf(block4_sum(ssk[r]) + 1e-6f);
+    const float qn = qo[r] * iq * __frsqrt_rn(float(DK)), kn = ko[r] * ik;
+    sq[r][col] = qn;
+    sk[r][col] = kn;
+    if (kn_out && r < rows) kn_out[r * kn_ld] = kn;
+  }
+}
+
+// A round of up to RT rows (gdn_round launches the instance of RT = rows) of one layer: k_gdn_conv, k_gdn_prep,
 // k_gdn_recur_lanes and k_gdn_gated_norm in one kernel, every value from the
 // same operations in the same order as there (the same bits; cuda_op_test
 // checks).  grid (nv, ceil(dv / kGdnJB)) in clusters of gridDim.y blocks (one
@@ -1312,47 +1387,43 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   const float a_log = A_log[h], dt_b = dt_bias[h];
   pdl_wait();  // the projection rows come from the kernel before
   pdl_trigger();
-  // The gated norm's z for row `warp` (each warp's only row up to 4 rows), loaded now rather than after the
-  // recurrence.
-  const float gate_z = warp < rows && lane < jn ? proj[size_t(warp) * ld + C + h * d.dv + j0 + lane] : 0.f;
-  for (int r = 0; r < rows; ++r) {
-    const float* pr = proj + size_t(r) * ld;
-    const float xq = tid < DK ? pr[cq] : 0.f;
-    const float xk = tid < DK ? pr[cx] : 0.f;
-    const float xv = tid < jn ? pr[cv] : 0.f;
-    float qv = 0.f, kv = 0.f;
-    if (tid < DK) {
-      qv = iq.step(xq, ck);
-      kv = ik.step(xk, ck);
-      sq[r][tid] = qv;
-      sk[r][tid] = kv;
-      if (lead && save_replay) {
-        B[size_t(r) * C + cq] = xq;
-        B[size_t(r) * C + cx] = xk;
-      }
-    }
-    if (tid < jn) {
-      const float vv = iv.step(xv, ck);
+  // Every row's inputs at once (GdnRoundIn): loaded a row at a time between the stores below, each row would wait for
+  // L2 in turn.  The steps up to the recurrence take all RT rows (those past `rows` from zeros, never read or written
+  // out), so that the rows' sums go on side by side instead of each waiting for the one before.
+  GdnRoundIn<RT> in;
+  in.load(proj, ld, rows, tid < DK, cq, cx, tid < jn, cv, tid, C + vd + h, d.nv, warp, lane < jn,
+          C + h * d.dv + j0 + lane);
+  float qo[RT], ko[RT];
+  GdnConvStream<CK> wq, wk, wv;  // the windows after the round's last row
+  gdn_round_conv(iq, wq, in.q, qo, ck, rows, tid < DK, sq, tid, lead && save_replay ? B + cq : nullptr, C);
+  gdn_round_conv(ik, wk, in.k, ko, ck, rows, tid < DK, sk, tid, lead && save_replay ? B + cx : nullptr, C);
+  if (tid < jn) {
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const float vv = iv.step(in.v[r], ck);
       sv[r][tid] = vv;
-      if (save_replay) {
+      if (r + 1 == rows) wv = iv;
+      if (r < rows && save_replay) {
         B[bufs.o_v() + size_t(r) * vd + h * d.dv + j0 + tid] = vv;
-        B[size_t(r) * C + cv] = xv;
+        B[size_t(r) * C + cv] = in.v[r];
       }
     }
-    // q and k per-warp sums of squares computed directly from registers before storing (bit-identical to block_sum).
-    const float a = warp_sum(__fmul_rn(qv, qv)), b = warp_sum(__fmul_rn(kv, kv));
+  }
+#pragma unroll
+  for (int r = 0; r < RT; ++r) {
+    // q and k per-warp sums of squares computed directly from registers (bit-identical to block_sum).
+    const float a = warp_sum(__fmul_rn(qo[r], qo[r])), b = warp_sum(__fmul_rn(ko[r], ko[r]));
     if (lane == 0) ssq[r][warp] = a, ssk[r][warp] = b;
   }
   if (w_next) {
     if (tid < DK && lead) {
-      iq.store_window(w_next, C, ck, cq);
-      ik.store_window(w_next, C, ck, cx);
+      wq.store_window(w_next, C, ck, cq);
+      wk.store_window(w_next, C, ck, cx);
     }
-    if (tid < jn) iv.store_window(w_next, C, ck, cv);
+    if (tid < jn) wv.store_window(w_next, C, ck, cv);
   }
   if (tid < rows) {  // gates (k_gdn_prep)
-    const float* pr = proj + size_t(tid) * ld + C + vd;
-    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
+    gdn_gates(in.b, in.a, a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
     if (blockIdx.y == 0 && save_replay) {
       B[bufs.o_beta() + size_t(tid) * d.nv + h] = sbeta[tid];
       B[bufs.o_g() + size_t(tid) * d.nv + h] = sg[tid];
@@ -1360,15 +1431,13 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   }
   __syncthreads();
   if (tid < DK)
-    for (int r = 0; r < rows; ++r) {
-      const float iq = rsqrtf(block4_sum(ssq[r]) + 1e-6f), ik = rsqrtf(block4_sum(ssk[r]) + 1e-6f);
-      const float qn = sq[r][tid] * iq * __frsqrt_rn(float(DK)), kn = sk[r][tid] * ik;
-      sq[r][tid] = qn;
-      sk[r][tid] = kn;
-      if (lead && save_replay) B[bufs.o_kn() + (size_t(r) * d.nk + kh) * DK + tid] = kn;
-    }
+    gdn_round_norm(qo, ko, ssq, ssk, sq, sk, tid, rows,
+                   lead && save_replay ? B + bufs.o_kn() + size_t(kh) * DK + tid : nullptr, size_t(d.nk) * DK);
   __syncthreads();
-  for (int r = warp; r < rows; r += 4) {
+#pragma unroll
+  for (int i = 0; i < GdnRoundIn<RT>::kWarpRows; ++i) {
+    const int r = warp + 4 * i;
+    if (r >= RT) break;
     const float a = gdn_kq<DK>(sk[r], sq[r], lane);
     if (lane == 0) skq[r] = a;
   }
@@ -1383,26 +1452,32 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   }
   __syncthreads();
   // gated norm (k_gdn_gated_norm): this block's sum of squares per row, then the cluster's in block_sum's order
-  for (int r = warp; r < rows; r += 4) {
-    const float v = lane < jn ? so[r][lane] : 0.f;
-    const float a = warp_sum(__fmul_rn(v, v));
+  float o[GdnRoundIn<RT>::kWarpRows];
+#pragma unroll
+  for (int i = 0; i < GdnRoundIn<RT>::kWarpRows; ++i) {
+    const int r = warp + 4 * i;
+    if (r >= RT) break;
+    o[i] = r < rows && lane < jn ? so[r][lane] : 0.f;
+    const float a = warp_sum(__fmul_rn(o[i], o[i]));
     if (lane == 0) spart[r] = a;
   }
   cluster.sync();
   const int nb = int(cluster.num_blocks());
-  for (int r = warp; r < rows; r += 4) {
+#pragma unroll
+  for (int i = 0; i < GdnRoundIn<RT>::kWarpRows; ++i) {
+    const int r = warp + 4 * i;
+    if (r >= RT) break;
     const float t = lane < nb ? *cluster.map_shared_rank(&spart[r], lane) : 0.f;
     const float inv = rsqrtf(warp_sum(t) / d.dv + eps);
+    const float z = in.z[i];
+    const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
+    if (r >= rows) continue;
     if (y.q8) {  // 8-bit rows (dv % 32 == 0, so jn == 32): the warp's 32 values, one group
-      const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + j0 + lane];
-      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
-      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, so[r][lane] * inv * gate_w * sz);
+      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, o[i] * inv * gate_w * sz);
     } else if (lane < jn) {
       const int j = j0 + lane;
       const size_t at = size_t(r) * vd + size_t(h) * d.dv + j;
-      const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + j];
-      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
-      put<true>(y, at, at, so[r][lane] * inv * gate_w * sz);
+      put<true>(y, at, at, o[i] * inv * gate_w * sz);
     }
   }
   cluster.sync();  // the other blocks have read spart
@@ -1455,45 +1530,41 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
   const float a_log = A_log[h], dt_b = dt_bias[h];
   pdl_wait();  // the projection rows come from the kernel before
   pdl_trigger();
-  const float gate_z = warp < rows && lane < jn ? proj[size_t(warp) * ld + C + h * d.dv + j0 + lane] : 0.f;
-  for (int r = 0; r < rows; ++r) {
-    const float* pr = proj + size_t(r) * ld;
-    if (first) {
-      const float xq = tid < DK ? pr[cq] : 0.f;
-      const float xk = tid < DK ? pr[cx] : 0.f;
-      float qv = 0.f, kv = 0.f;
-      if (tid < DK) {
-        qv = iq.step(xq, ck);
-        kv = ik.step(xk, ck);
-        sq[r][tid] = qv;
-        sk[r][tid] = kv;
-        if (lead && save_replay) {
-          B[size_t(r) * C + cq] = xq;
-          B[size_t(r) * C + cx] = xk;
-        }
-      }
-      const float a = warp_sum(__fmul_rn(qv, qv)), b = warp_sum(__fmul_rn(kv, kv));
-      if (lane == 0) ssq[r][warp] = a, ssk[r][warp] = b;
-    }
-    if (tid < jn) {
-      const float vv = iv.step(pr[cv], ck);
+  GdnRoundIn<RT> in;  // every row's inputs at once, and all RT rows up to the recurrence, as k_gdn_round takes them
+  in.load(proj, ld, rows, qk, cq, cx, tid < jn, cv, first ? tid : -1, C + vd + h, d.nv, warp, lane < jn,
+          C + h * d.dv + j0 + lane);
+  float qo[RT], ko[RT];
+  GdnConvStream<CK> wq, wk, wv;  // the windows after the round's last row
+  gdn_round_conv(iq, wq, in.q, qo, ck, rows, qk, sq, tid, lead && save_replay ? B + cq : nullptr, C);
+  gdn_round_conv(ik, wk, in.k, ko, ck, rows, qk, sk, tid, lead && save_replay ? B + cx : nullptr, C);
+  if (tid < jn) {
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const float vv = iv.step(in.v[r], ck);
       sv[r][j0 + tid] = vv;
-      if (save_replay) {
+      if (r + 1 == rows) wv = iv;
+      if (r < rows && save_replay) {
         B[bufs.o_v() + size_t(r) * vd + h * d.dv + j0 + tid] = vv;
-        B[size_t(r) * C + cv] = pr[cv];
+        B[size_t(r) * C + cv] = in.v[r];
       }
+    }
+  }
+  if (first) {
+#pragma unroll
+    for (int r = 0; r < RT; ++r) {
+      const float a = warp_sum(__fmul_rn(qo[r], qo[r])), b = warp_sum(__fmul_rn(ko[r], ko[r]));
+      if (lane == 0) ssq[r][warp] = a, ssk[r][warp] = b;
     }
   }
   if (w_next) {
     if (qk && lead) {
-      iq.store_window(w_next, C, ck, cq);
-      ik.store_window(w_next, C, ck, cx);
+      wq.store_window(w_next, C, ck, cq);
+      wk.store_window(w_next, C, ck, cx);
     }
-    if (tid < jn) iv.store_window(w_next, C, ck, cv);
+    if (tid < jn) wv.store_window(w_next, C, ck, cv);
   }
   if (first && tid < rows) {  // gates (k_gdn_prep)
-    const float* pr = proj + size_t(tid) * ld + C + vd;
-    gdn_gates(pr[h], pr[d.nv + h], a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
+    gdn_gates(in.b, in.a, a_log, dt_b, d.g_min, &sbeta[tid], &sg[tid]);
     if (save_replay) {
       B[bufs.o_beta() + size_t(tid) * d.nv + h] = sbeta[tid];
       B[bufs.o_g() + size_t(tid) * d.nv + h] = sg[tid];
@@ -1501,13 +1572,8 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
   }
   __syncthreads();
   if (qk)
-    for (int r = 0; r < rows; ++r) {
-      const float iq = rsqrtf(block4_sum(ssq[r]) + 1e-6f), ik = rsqrtf(block4_sum(ssk[r]) + 1e-6f);
-      const float qn = sq[r][tid] * iq * __frsqrt_rn(float(DK)), kn = sk[r][tid] * ik;
-      sq[r][tid] = qn;
-      sk[r][tid] = kn;
-      if (lead && save_replay) B[bufs.o_kn() + (size_t(r) * d.nk + kh) * DK + tid] = kn;
-    }
+    gdn_round_norm(qo, ko, ssq, ssk, sq, sk, tid, rows,
+                   lead && save_replay ? B + bufs.o_kn() + size_t(kh) * DK + tid : nullptr, size_t(d.nk) * DK);
   __syncthreads();
   for (int r = int(threadIdx.x >> 5); r < rows; r += 4 * nparts) {
     const float a = gdn_kq<DK>(sk[r], sq[r], lane);
@@ -1522,25 +1588,31 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
     gdn_state_store<DK>(s, S + size_t(slot_of(P, next_sel)) * s_stride + (size_t(h) * d.dv + j) * DK, p);
   __syncthreads();
   // gated norm (k_gdn_gated_norm): each part's sum of squares per row, then the parts' in block_sum's order
-  for (int r = warp; r < rows; r += 4) {
-    const float v = lane < jn ? so[r][j0 + lane] : 0.f;
-    const float a = warp_sum(__fmul_rn(v, v));
+  float o[GdnRoundIn<RT>::kWarpRows];
+#pragma unroll
+  for (int i = 0; i < GdnRoundIn<RT>::kWarpRows; ++i) {
+    const int r = warp + 4 * i;
+    if (r >= RT) break;
+    o[i] = r < rows && lane < jn ? so[r][j0 + lane] : 0.f;
+    const float a = warp_sum(__fmul_rn(o[i], o[i]));
     if (lane == 0) spart[part][r] = a;
   }
   __syncthreads();
-  for (int r = warp; r < rows; r += 4) {
+#pragma unroll
+  for (int i = 0; i < GdnRoundIn<RT>::kWarpRows; ++i) {
+    const int r = warp + 4 * i;
+    if (r >= RT) break;
     const float t = lane < nparts ? spart[lane][r] : 0.f;
     const float inv = rsqrtf(warp_sum(t) / d.dv + eps);
+    const float z = in.z[i];
+    const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
+    if (r >= rows) continue;
     if (y.q8) {  // 8-bit rows (dv % 32 == 0, so jn == 32): the warp's 32 values, one group
-      const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + j0 + lane];
-      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
-      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, so[r][j0 + lane] * inv * gate_w * sz);
+      put_q8<false, true>(y, r, (h * d.dv + j0) >> 5, o[i] * inv * gate_w * sz);
     } else if (lane < jn) {
       const int jj = j0 + lane;
       const size_t at = size_t(r) * vd + size_t(h) * d.dv + jj;
-      const float z = r == warp ? gate_z : proj[size_t(r) * ld + C + h * d.dv + jj];
-      const float sz = d.sigmoid_output ? 1.f / (1.f + expf(-z)) : silu(z);
-      put<true>(y, at, at, so[r][jj] * inv * gate_w * sz);
+      put<true>(y, at, at, o[i] * inv * gate_w * sz);
     }
   }
 }
@@ -1555,7 +1627,7 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
 // RMSNorm across the cluster's CS heads (spart exchanged via DSMEM in k_ssm_gated_norm's exact warp_sum lane order
 // for 0-ULP parity when dv % 32 == 0 and CS * dv <= 512) and w_out Q8/split staging into 1 single kernel between
 // w_in and w_out.  Both tiers support rows 1..16 (FLYX_MAX_ROWS), TreeRows, batched slices, and P->stopped.
-constexpr int kSsmRoundRows = FLYX_MAX_ROWS, kSsmRoundFew = kGdnRoundFew;
+constexpr int kSsmRoundRows = FLYX_MAX_ROWS, kSsmRoundFew = 4;
 struct EmptyConv {};
 
 template <int CK, int RT>
@@ -2169,9 +2241,9 @@ namespace {
 bool gdn_round_clustered(const KernelOptions& opt) { return opt.gdn_round_cluster && sm90_or_newer(); }
 
 // The gated delta products k_gdp_round is compiled for: three updates a row, keys of 128, heads of 33 to 64 values, a
-// conv of 4 taps (NemoChonk's); the gate before or after the norm, a norm weight a head or one.  The others' rounds
-// take the separate kernels.
-constexpr int kGdpUpdates = 3, kGdpDK = 128, kGdpParts = 2, kGdpCK = 4;
+// conv of 4 taps (NemoChonk's); the gate before or after the norm, a norm weight a head or one; rounds of up to
+// kGdpRows rows (an instance for one row, one for the rest).  The others' rounds take the separate kernels.
+constexpr int kGdpUpdates = 3, kGdpDK = 128, kGdpParts = 2, kGdpCK = 4, kGdpRows = 4;
 bool gdp_round_takes(const GdnDims& d) {
   return d.updates == kGdpUpdates && d.dk == kGdpDK && ceil_div(d.dv, 32) == kGdpParts && d.ck == kGdpCK;
 }
@@ -2181,7 +2253,7 @@ bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, c
   const int max_rows = std::min(kGdnRoundRows, gdn_round_max_rows(opt.tuning, d.nv));
   const int max_dv = (gdn_round_clustered(opt) ? 8 : kGdnRoundParts) * kGdnJB;
   const bool on = opt.gdn_round && !d.ssm && aligned && rows >= 1 && d.nk > 0 && d.nv % d.nk == 0;
-  if (d.updates > 1) return on && rows <= kGdnRoundFew && gdp_round_takes(d);  // more: the separate kernels' warps
+  if (d.updates > 1) return on && rows <= kGdpRows && gdp_round_takes(d);  // more: the separate kernels' warps
   return on && rows <= max_rows &&
          (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= max_dv && d.ck >= 1 && d.ck <= 8 &&
          !d.gate_first && !d.norm_per_head;
@@ -2296,6 +2368,15 @@ void launch_gdp_round(const GdnDims& d, const Launch& L, Args... args) {
                    args...);
 }
 
+// The instance of RT = rows (1 <= rows <= kGdnRoundRows).
+template <int DK, int RT = 1, class... Args>
+void launch_gdn_round_rows(int rows, const GdnDims& d, const Launch& L, Args... args) {
+  if constexpr (RT < kGdnRoundRows) {
+    if (rows > RT) return launch_gdn_round_rows<DK, RT + 1>(rows, d, L, args...);
+  }
+  launch_gdn_round_ck<DK, RT>(d, L, args...);
+}
+
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8, bool tree) {
   if (d.ssm) return ssm_round_cluster_supported(opts(L), d, rows, S, s_stride);
   return !tree && gdn_round_supported(opts(L), d, rows, S, s_stride) && (!q8 || d.dv % 32 == 0);
@@ -2340,16 +2421,12 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
       return true;
     };
     if (rows == 1) return gdp(std::integral_constant<int, 1>{});
-    return gdp(std::integral_constant<int, kGdnRoundFew>{});
+    return gdp(std::integral_constant<int, kGdpRows>{});
   }
   auto launch = [&](auto dk) {
     constexpr int DK = decltype(dk)::value;
-    if (rows <= kGdnRoundFew)
-      launch_gdn_round_ck<DK, kGdnRoundFew>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel,
-                                            A_log, dt_bias, gw, eps, bufs, P, rows, out);
-    else
-      launch_gdn_round_ck<DK, kGdnRoundRows>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel,
-                                             A_log, dt_bias, gw, eps, bufs, P, rows, out);
+    launch_gdn_round_rows<DK>(rows, bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias,
+                              gw, eps, bufs, P, rows, out);
     return true;
   };
   switch (bufs.d.dk) {
@@ -2644,7 +2721,7 @@ void gdn_conv_fold(float* win, size_t win_stride, int in_sel, int out_sel, GdnBu
 }
 
 bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, int in_sel,
-                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st) {
+                     int out_sel, int bufs_sel, const DevParams* P, const int* rows_dev, cudaStream_t st, int skip) {
   const GdnDims& d = bufs.d;
   const dim3 lanes_grid(d.nv, ceil_div(d.dv, kGdnJB), n);
   // the kernels gdn_recur takes for these key dims (an aligned state: gdn_fold_layers' caller checks)
@@ -2653,16 +2730,37 @@ bool gdn_fold_layers(const GdnLayer* layers, int n, size_t s_stride, size_t w_st
         constexpr bool SSM = decltype(ssm)::value;
         lanes_carveout<DK, SSM, U>();
         k_gdn_recur_lanes<DK, false, true, SSM, U><<<lanes_grid, 128, 0, st>>>(
-            nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, kSkipIfNoop, layers, nullptr);
+            nullptr, s_stride, in_sel, out_sel, bufs, bufs_sel, P, nullptr, 0, rows_dev, skip, layers, nullptr);
       }))
     return false;
   const dim3 conv_grid(ceil_div(d.C(), 256), n);
   if (d.ck == 4)
-    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<4><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
   else
-    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev, 1,
-                                                  layers);
+    k_gdn_conv_fold<0><<<conv_grid, 256, 0, st>>>(nullptr, w_stride, in_sel, out_sel, bufs, bufs_sel, P, 0, rows_dev,
+                                                  skip, layers);
+  return true;
+}
+
+bool gdn_fold_layers_take(const GdnDims& d) {
+  return lanes_dk(d, [](auto, auto, auto) {});
+}
+
+// Beside a drafting, a kernel's blocks wait for room until every block of the kernels queued before them has had
+// some: one launch of every layer would hold the drafting's kernels back for most of the fold.
+int gdn_fold_piece(const GdnDims& d, int sms) {
+  return std::max(1, sms / (d.nv * ceil_div(d.dv, kGdnJB)));
+}
+
+bool gdn_fold_due(const GdnLayer* layers, int n, size_t s_stride, size_t w_stride, GdnBufs bufs, DevParams* P,
+                  cudaStream_t st, int piece) {
+  if (piece <= 0) piece = gdn_fold_piece(bufs.d, device_sm_count());
+  for (int l0 = 0; l0 < n; l0 += piece)
+    if (!gdn_fold_layers(layers + l0, std::min(piece, n - l0), s_stride, w_stride, bufs, kSlotLast, kSlotAfterLast,
+                         kSlotLast, P, &P->last_n, st, kSkipUnlessFoldDue))
+      return false;
+  k_fold_done<<<1, 1, 0, st>>>(P);
   return true;
 }
 

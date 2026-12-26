@@ -144,9 +144,11 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
                     as::max_rank(d, attn_l, attn_n), a.hidden, q_dim);
       if (dsa) {
         // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
-        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
+        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's, and a prompt pass's
+        // selections its own (index_keep positions a row).
         ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
         ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
+        ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
         ws.act = std::max(ws.act, a.hidden);
         ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
         add_decode_once(ws, d, {a.index_q}, a.hidden);

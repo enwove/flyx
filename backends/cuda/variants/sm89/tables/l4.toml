@@ -1,37 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Tuning table for NVIDIA L4, written by `cuda_bench tune Qwen3.8-27B-UD-IQ3_XXS.gguf`.
-# GB/s of weights streamed in brackets.
-# 2026-11-19, Modal L4 24 GB (23 GB visible), driver 610.57.04, power limit 72 W, max SM clock 2040 MHz;
-# flyx 1afc533 with the e4m3 query on binary16. The A/B against the RTX 4080 SUPER's table, which these cards
-# took as their architecture's
+# Tuning table for NVIDIA L4, written by `cuda_bench tune Qwen3.8-27B-UD-IQ3_XXS.gguf` (GB/s of weights streamed in
+# brackets).
+# 2026-11-19, L4 24 GB (23 GB visible), driver 610.57.04, power limit 72 W, max SM clock 2040 MHz.
 sku = "l4"
 devices = ["NVIDIA L4"]
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 9.8542 11.0035 10.4692 11.0582 10.9969 10.5492 median 10.7731
-# HB3 9.5670 9.8570 10.0377 9.7980 10.0946 9.8599 median 9.8585
-# HB6 8.1357 8.5291 8.5418 8.4572 8.7822 8.1895 median 8.4932
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 33.7760 32.8356 33.4492 33.4502 33.4477 33.5026 median 33.4497
-# HB3 30.7966 30.3948 30.6776 30.4507 30.3079 30.5971 median 30.5239
-# HB6 24.2002 23.9305 23.9094 24.3327 23.8567 23.8289 median 23.9199
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 6
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -402,7 +374,7 @@ blocks_q8 = [
 # Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 192 rows (the defaults: 256).  gpt-oss-20b-MXFP4's
 # attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass after a 512-token one (flyx
 # bench --activations q8 -n 1 --no-spec, the settings alternating, 4 runs), prefill ms with the pass from 256 rows
-# (Modal, driver 620.70.06): 192 tokens 70.24, 4.5% less with it from 192 rows (67.06); 224 73.48, 5.2% less from 192;
+# (driver 620.70.06): 192 tokens 70.24, 4.5% less with it from 192 rows (67.06); 224 73.48, 5.2% less from 192;
 # 256 75.02, 5.1% more without it; 1,024 180.28, 5.9% more without.  Below 192 rows no prompt length was measured
 # alone; GSM8K's prompts (38 to 200 tokens) in all 1,818.2 ms with the pass from 128 rows against 1,886.0 from 256.
 # With it from 256 / from 192 rows (3 runs): gpt-oss-20b 160 tokens 67.60 / 67.72, 192 69.13 / 66.23, 224 73.36 / 69.65,

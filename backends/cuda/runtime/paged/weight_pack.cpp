@@ -507,6 +507,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       obj.layer_index = pd.layer_index;
       obj.weight_layers = pd.wls;
       obj.blocks = pd.blocks;
+      obj.dflash2_codebooks = pd.dflash2_codebooks;
       const bool pd_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
 
       for (int bi : pd.blocks) {

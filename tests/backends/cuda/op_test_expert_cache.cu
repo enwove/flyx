@@ -228,7 +228,14 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
       CK(cudaGraphLaunch(exec, st));
     } else {
       expert_cache_plan(rig.t, ids, pairs, st);
-      expert_cache_fill(rig.t, st, at % 3 ? 0 : 7);
+      const int blocks = at % 3 ? 0 : 7;
+      const size_t part = rig.t.bytes / 32 * 16;  // the copies in two parts, as a latent block's go beside it
+      if (at % 4 == 1 && part) {
+        expert_cache_fill(rig.t, st, blocks, 0, part);
+        expert_cache_fill(rig.t, st, blocks, part);
+      } else {
+        expert_cache_fill(rig.t, st, blocks);
+      }
     }
     rig.model.plan(r);
     bad = rig.differs(at % 8 == 7 || at + 1 == plans);

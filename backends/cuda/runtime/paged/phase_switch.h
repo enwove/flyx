@@ -53,6 +53,12 @@ class PhaseSwitch {
   // previous plan reads its state on the device as before the switch; a range left unmapped keeps its host copy; a
   // draft copy gets a new epoch, and its sequences rebuild it.
   void restore_remapped_state(const std::vector<StepPiece>& ranges);
+  // The rollback's account of the pool: what the previous plan held past `intact_end` (below it the pool kept its
+  // pages through the switch) or under a range the switch's copies wrote (pool_written_) is there no longer.  Such
+  // contents stop being valid, so a weight with a host copy is read from it again at its next bind.  False where a
+  // weight has no copy left: one held only in the pool, or one the switch promoted whose host copy it had already
+  // released.
+  bool settle_overwritten_pool(size_t intact_end);
   void commit_bindings();
   void issue_post_commit_copies();
 
@@ -67,6 +73,10 @@ class PhaseSwitch {
   std::vector<PagedRuntime::PoolSlot> inplace_valid_pool_slots_;
   std::vector<int> dropped_d2d_tids_;
   std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges_;
+  // Every pool range a copy of this switch writes, noted as the copy is issued, and the weights its promotions read
+  // from host memory: what a rollback cannot take as the previous plan's (settle_overwritten_pool).
+  std::vector<std::pair<size_t, size_t>> pool_written_;
+  std::vector<int> promoted_tids_;
   std::unordered_set<int> retired_fixed_tids_;
   std::vector<EvictSegment> pending_async_evict_segments_;
 };

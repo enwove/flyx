@@ -26,16 +26,28 @@ from one place. A GPU's blocks_round list can end with `{ defaults = true }`
 to append the default round rules after its measured type-specific exceptions.
 Use `{ inherit = true }` instead to append the parent's round rules, including
 its measured exceptions, when that GPU would otherwise be the fallback.
+A blocks_round rule that names types may say ``own = true``: its GPU's own
+measurement, which a GPU takes only where the table that holds the rule is its
+own (kernels/gemm_blocks_round.cu: round_rule, by options.cuh's own_table).  A
+GPU whose table takes the list from one it inherits (with `{ inherit = true }`
+or without a list of its own) and a GPU that runs the table as its
+architecture's go on to the rules after it.
 A GPU's blocks_q8 list can be another table's with rules of its own for some
 block types: ``blocks_q8_of = "rtx5090"`` beside it takes that table's list (its
 own, else as it inherits it, else the defaults') with each list of types the GPU
 gives (consecutive rules naming the same types) in place of that table's list of
 those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
-A table's optional [[flash_gqa]] entries select heads per block
-for FP8 attention by the exact head shape, row count and staged key-window length.
 [[attention_rows]] entries select launch bounds by row range for FP8 attention
-with one warp per row and no split-window state. Only the named SKU uses them.
+with one warp per row and no split-window state, and may name the key tiles'
+copy stages (stages) and the rows a block (rows_a_block): the same bits as the
+default configuration's. Only the named SKU uses them.
+[[round_splits]] names for a head shape (nh, nkv, hd) the key splits of a
+round's attention (round_splits): other bits than the default count's, the same
+for every round of the shape whatever its rows; at head dims up to 256 no fewer
+than the default 64 (kRoundSplits), the partials strata's rounds and EAGLE-4's
+steps write into a round's. Only the named SKU's own GPU takes them; a GPU that
+runs the table as its architecture's keeps the default.
 [[rel_flash_heads]], [[route_pass]], [[prefill_tc]], [[q8_0_tiles]], [[q5_0_pass]], [[q4_0_pass]] and
 [[iq4_nl_pass]] name,
 for one shape and a band of a prompt pass's rows, which of two kernels or shapes
@@ -93,8 +105,13 @@ And how many guessed experts a round asks L2 for before a sparse MoE
 one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 = 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
 of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
-one after another, so the blocks set the rate the bytes are asked at),
-``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
+one after another, so the blocks set the rate the bytes are asked at), a
+relative attention group's input projections ``ahead_blocks = 8`` (as the
+block starts), a gated delta net's output projection in GGML blocks
+``gdn_ahead_blocks = 8`` (as its mixer starts: regions/layers.cpp: gdn_layer)
+and a gated delta net or attention block's input projection in GGML blocks
+``mixer_ahead_blocks = 8`` (as the MoE block before it ends: regions/plan.cpp:
+before_node): each the table's own alone (a count is one GPU's
 measurement: a table that inherits takes none, and no GPU that runs the table
 as its architecture's takes one), else 0 (the options' defaults of the experts;
 no blocks ahead).  And the rows of a
@@ -132,6 +149,56 @@ block's output into the residual and the next block's input in one launch
 ``round_sandwich_q8 = 2816``: a table's own count, which no table inherits and
 no GPU that runs the table as its architecture's takes, else 0 (the width a
 prompt pass has it at); it changes no bit.
+And a round's Hyper-Connection projections (kernels/hyper_connection.cu):
+``hc_down_slices = 2``, the rows from which the down projection takes its K in
+8 slices over clusters of 8 blocks (k_hc_down_silu_q8_sliced, sm_90 and later),
+and ``hc_up_rows4 = 8``, the rows up to which the up projection of 5 rows or
+more takes 4 rows a block of 32 columns (8 without); each a table's own count,
+which no table inherits and no GPU that runs the table as its architecture's
+takes, else 0 (never; 8 rows a block).  Neither changes a bit.
+And whether a round's side stream goes ahead of the stream it forks from,
+``side_ahead = true`` (BackendOptions::side_ahead: the side stream at the
+device's greatest priority, a round's graphs with their kernels' priorities,
+and a MoE round's shared expert on it from the layer's input read, beside the
+router; backend.h create_side, regions/layers.cpp MoeRun::shared_from_read): a
+table's own, which no table inherits and no GPU that runs the table as its
+architecture's takes, else off (the side stream at the default priority, and
+the shared expert after the routing); it changes no bit.
+And whether a DFlash2 session with a selector holds its walk's table of scores,
+so that a walk over codebooks on the device scores every step's candidates at
+once (selector_walk's pairs in kernels/draft.cu), ``selector_pairs = true``: a
+table's own switch, which no table inherits and no GPU that runs the table as
+its architecture's takes (a GPU without it walks a step at a time); it changes
+no bit.
+And whether draft_select_cands' partitioned selector reads a scanner's row
+over 4 threads, each with up to 16 loads in flight (k_draft_select_part in
+kernels/draft_head.cu), ``select_loads16 = true``: a table's own switch, which
+no table inherits and no GPU that runs the table as its architecture's takes (a
+GPU without it reads a scanner's row on one thread of 2); it changes no bit.
+And whether a target's Q8_0 head on 8-bit inputs is held as planes of its codes,
+which a drafted round's greedy choice screens (kernels/head_planes.cu:
+head_screen_pick), ``head_screen = true``: a table's own, which no table
+inherits and no GPU that runs the table as its architecture's takes (a GPU
+whose table says none keeps the head as the file lays it out); it changes no
+bit and no token.
+And whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a
+lane in flight, as at one row (kernels/moe_blocks_nvfp4.cu: nvfp4_q8_gu_q8out),
+``moe_gu_units2 = true``: a table's own switch, which no table inherits and no
+GPU that runs the table as its architecture's takes (a GPU without it keeps one
+unit a lane); it changes no bit.
+And whether a MoE round's Hyper-Connection scatter after the routed experts
+reads its inputs but their rows, and computes the shared expert's gate, before
+it waits for their down projection (kernels/hyper_connection.cu:
+hc_moe_scatter_rmsnorm's inputs_ahead; BackendOptions::scatter_ahead,
+regions/layers.cpp MoeRun::leave), ``scatter_ahead = true``: a table's own,
+which no table inherits and no GPU that runs the table as its architecture's
+takes (a GPU without it reads them after the wait); it changes no bit.
+And whether a DFlash2 drafter's round runs its context step on the rows kept
+on the side stream beside the drafter's first layer, joined at that layer's
+attention (regions/plan.cpp: kept_context), ``context_beside = true``: a
+table's own, which no table inherits and no GPU that runs the table as its
+architecture's takes (a GPU without it runs the step ahead of the drafting);
+it changes no bit.
 ``w4a4_tma_rows = 385``: the least rows of a prompt pass from which the dense
 W4A4 GEMM (gemm_w4a4.cu) takes its warp-specialized TMA pipeline (configuration
 4, where K % 256 == 0) instead of the 128 x 128 tiles, the named SKU's alone
@@ -276,25 +343,51 @@ FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": (
             "q8_0_pass": ("q8_0_pass",)}
 # A table's counts, each an array by sku: its key, the array it fills, the most it takes, what it counts.  A count is
 # its GPU's measurement: a table's own, 0 where it says none (no table takes an inherited table's).  The guessed
-# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it; the
-# rows of a wide round one launch of a packed GEMM in 8 bits takes (blocks_round_wide = true: ROUND_WIDE_ROWS; 0: 16
-# rows a launch); the least blocks a wide round's relative attention gives a row and KV head (0: the rule of a round of
-# 16 rows or fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which a block of
+# experts a round prefetches before a sparse MoE; the blocks a launch's weights are asked of L2 from ahead of it, a
+# relative attention group's input projections, a gated delta net's output projection and a gated delta net or
+# attention block's input projection; the rows of a wide round one launch of a packed GEMM in 8 bits takes
+# (blocks_round_wide = true: ROUND_WIDE_ROWS; 0: 16 rows a launch); the least blocks a wide round's relative
+# attention gives a row and KV head (0: the rule of a round of 16 rows or
+# fewer); the rows times controllers of a loop_control launch (up to 64 rows of three) from which a block of
 # its gate kernel takes two outputs, and four (0: the table names none); the far key tiles of relative attention from
 # which a round's row takes them on binary16 tensor cores (0: never; a count that changes bits) and the rows times far
-# keys from which a prompt pass takes them on a kernel of their own (0: never).
+# keys from which a prompt pass takes them on a kernel of their own (0: never); the rows from which a round's
+# Hyper-Connection down projection takes its K in slices over clusters of blocks (0: never) and the rows up to which
+# its up projection takes 4 rows a block from 5 (0: 8 rows a block); whether a round's side stream goes ahead of the
+# stream it forks from (side_ahead = true: 1; 0: no); whether a DFlash2 session holds its selector walk's table of
+# scores (selector_pairs = true: 1; 0: the walk a step at a time); whether the partitioned draft selector reads a
+# scanner's row over 4 threads, each with up to 16 loads in flight (select_loads16 = true: 1; 0: one thread of 2);
+# whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (head_screen = true: 1;
+# 0: the file's layout); whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight
+# (moe_gu_units2 = true: 1; 0: one); whether a MoE round's Hyper-Connection scatter reads its inputs but the routed
+# experts' rows before it waits for their down projection (scatter_ahead = true: 1; 0: after the wait); whether a
+# drafted round's context step runs beside its drafting (context_beside = true: 1; 0: ahead of it).
 SKU_COUNTS = (("guess_experts", "kGuessExperts", 256, "experts"),
               ("prefetch_experts", "kPrefetchExperts", 256, "experts"),
               ("ahead_blocks", "kAheadBlocks", 64, "blocks"),
+              ("gdn_ahead_blocks", "kGdnAheadBlocks", 64, "blocks"),
+              ("mixer_ahead_blocks", "kMixerAheadBlocks", 64, "blocks"),
               ("blocks_round_wide", "kBlocksRoundWide", 32, "rows"),
               ("rel_round_wide_least", "kRelRoundWideLeast", 64, "blocks"),
               ("loop_gate_two", "kLoopGateTwo", 192, "rows times controllers"),
               ("loop_gate_four", "kLoopGateFour", 192, "rows times controllers"),
               ("attn_round_far", "kAttnRoundFar", 1 << 20, "far key tiles"),
               ("attn_far_pairs", "kAttnFarPairs", 1 << 30, "rows times far keys"),
-              ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"))
+              ("round_sandwich_q8", "kRoundSandwichQ8", 8192, "values a row"),
+              ("hc_down_slices", "kHcDownSlices", 16, "rows"),
+              ("hc_up_rows4", "kHcUpRows4", 16, "rows"),
+              ("side_ahead", "kSideAhead", 1, "switch"),
+              ("selector_pairs", "kSelectorPairs", 1, "switch"),
+              ("select_loads16", "kSelectLoads16", 1, "switch"),
+              ("head_screen", "kHeadScreen", 1, "switch"),
+              ("moe_gu_units2", "kMoeGuUnits2", 1, "switch"),
+              ("scatter_ahead", "kScatterAhead", 1, "switch"),
+              ("context_beside", "kContextBeside", 1, "switch"))
 # The rows a launch of the split kernel holds, 16 a slice (launchers/types.cuh: kRoundWideRows): blocks_round_wide's.
 ROUND_WIDE_ROWS = 32
+# The counts a table gives as switches, true or false: the count a table's true stands for.
+SKU_SWITCHES = {"blocks_round_wide": ROUND_WIDE_ROWS, "side_ahead": 1, "selector_pairs": 1, "select_loads16": 1,
+                "head_screen": 1, "moe_gu_units2": 1, "scatter_ahead": 1, "context_beside": 1}
 # The bit of kReachRoundTc that compiles the split kernel of a wide round's rows (gemm_blocks.cuh: kRoundWideTcBit).
 ROUND_WIDE_TC_BIT = 12
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
@@ -312,11 +405,21 @@ MT_ROWS = (17, 64)
 # moe_q8_l1, the carveout of moe_q8_fast's kernel.
 LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64", "moe_q8_l1")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
+# The rows kernel's configurations a table may name for FP8 attention (kernels/attention_rows.cu compiles each where a
+# table's GPU runs the code): (max_warps, min_blocks, stages, rows_a_block) -- a block's warps, the blocks an SM its
+# launch bounds ask, the cp.async stages of key tiles in flight and the rows a block at most; a rule that does not say
+# takes two stages and max_warps rows.
+ATTENTION_ROWS_FIELDS = ("rows", "max_warps", "min_blocks", "stages", "rows_a_block")
+ATTENTION_ROWS_CONFIGS = ((8, 1, 2, 8), (6, 2, 2, 6), (8, 2, 2, 8), (8, 0, 3, 8), (6, 2, 2, 8))
+# A round's key splits at head dims up to 256 where no table names a count (the backend's kRoundSplits): the partials
+# strata's rounds and EAGLE-4's steps write into a round's, so a table names no fewer there.
+ROUND_SPLITS = 64
 BF16_PASS_KEYS = ("rows", "expert_rows_max", "tasks")
 BF16_PASS_TASKS = {32: 32, 64: 64, 128: 128, (32, 128): 0}  # a rule's tasks -> the generated code: 0 the two classes
 MIN_PASS_ROWS = 17  # a prompt pass's rows at least (16 or fewer: a round's kernels)
-# GGML block types supported by the decode-once + exact block-scaled int8 GEMM path (MINS=0, kValues=256).
-DECODE_ONCE_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_XXS", "IQ1_S", "IQ2_S", "IQ2_XS", "Q3_K", "IQ1_M"})
+# GGML block types supported by the decode-once + exact block-scaled int8 GEMM path (kValues=256).
+DECODE_ONCE_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_XXS", "IQ1_S", "IQ2_S", "IQ2_XS", "Q3_K", "Q6_K",
+                               "IQ1_M", "Q4_K", "Q5_K"})
 
 
 def key(d: dict, keys) -> tuple:
@@ -566,9 +669,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     streams split among blocks of threads, k_round_blocks_split; "split_columns", the same with the columns in the
     MMA's first operand, rounds of up to 8 rows; "warps", the columns there and the streams split among a block's
     warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES; "split1", the split kernel with one weight slot;
-    "warps8", the 8-warp split-among-warps kernel, for WARPS8_TYPES).
+    "warps8", the 8-warp split-among-warps kernel, for WARPS8_TYPES).  A GPU's rule that names types may be its own
+    (`own = true`: only a GPU whose own table holds it takes it); the defaults' are every GPU's.
     (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps,
-    6 split1, 7 warps8)."""
+    6 split1, 7 warps8, own: 1 the GPU's own, else 0)."""
     held = lambda rows: next(r for r in ROUND_ROWS if r >= rows)  # noqa: E731
     engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5, "split1": 6, "warps8": 7}
     out, generic = [], False
@@ -597,6 +701,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
                              f"and n_min < n_max, and either a dp4a configuration or tensor_cores = \"rows\", "
                              f"\"columns\", \"split\", \"split1\", \"split_columns\" (at most 8 rows), \"warps\" "
                              f"(types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
+        own = r.get("own", False)
+        if not isinstance(own, bool) or (own and (default_rounds is None or not types)):
+            raise SystemExit(f"{where}: own takes true or false, true in a GPU's table on a rule that names types (its "
+                             f"GPU's own measurement; the rules for every type and the defaults' serve every GPU): {r}")
         cfg = -1
         if engine is None:
             k = round_key({**r, "rows": kernel})
@@ -606,9 +714,9 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
         if types and generic:
             raise SystemExit(f"{where}: blocks_round rules that name types come before the others")
         generic = generic or not types
-        out.append((types, lo, hi, n_min, n_max, cfg, engines[engine]))
+        out.append((types, lo, hi, n_min, n_max, cfg, engines[engine], int(own)))
     # The rules for every type: each round's rows and every width reach one (the first that matches).
-    rest = [(lo, hi, n_min, n_max) for types, lo, hi, n_min, n_max, _, _ in out if not types]
+    rest = [(lo, hi, n_min, n_max) for types, lo, hi, n_min, n_max, *_ in out if not types]
     for rows in range(1, 17):
         # a gap between the rules' widths starts at 1 or just past some rule's n_max
         for n in sorted({1, INF} | {v for *_, n_min, n_max in rest for v in (n_min + 1, n_max, n_max + 1) if v <= INF}):
@@ -818,38 +926,6 @@ def shape_rules(path, t, sid, c: Compiled):
     return rules
 
 
-def flash_gqa_rules(path, table, sid):
-    rules = []
-    fields = ("nh", "nkv", "hd", "keys", "hb")
-    required = {"fp8", "rows", *fields}
-    allowed = required | {"partial_history"}
-    for rule in table.get("flash_gqa", []):
-        if not required.issubset(rule) or not set(rule).issubset(allowed) or rule["fp8"] is not True:
-            raise SystemExit(f"{path}: flash_gqa takes fp8 = true, rows, {', '.join(fields)}, and optional partial_history")
-        if any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in fields):
-            raise SystemExit(f"{path}: flash_gqa dimensions and hb must be positive integers")
-        partial_history = rule.get("partial_history", False)
-        if type(partial_history) is not bool:
-            raise SystemExit(f"{path}: flash_gqa partial_history takes true or false, not {partial_history!r}")
-        nh, nkv, hd, keys, hb = (rule[f] for f in fields)
-        raw_rows = rule["rows"]
-        if type(raw_rows) is int and 0 < raw_rows <= INF:
-            exact_rows = raw_rows
-            row_min, row_max = (1, 511) if raw_rows < 512 else (512, INF)
-        elif _int_pair(raw_rows, 1, INF):
-            row_min, row_max = raw_rows
-            exact_rows = row_min if row_min == row_max else 0
-        else:
-            raise SystemExit(f"{path}: flash_gqa rows must be a positive int or [lo, hi]")
-        if (nh, nkv, hd) != (24, 4, 256) or hb not in (2, 3, 6):
-            raise SystemExit(f"{path}: flash_gqa configuration is not compiled")
-        if any(r[0] == sid and r[1] == nh and r[2] == nkv and r[3] == hd and r[5] == keys
-               and r[7] <= row_max and row_min <= r[8] for r in rules):
-            raise SystemExit(f"{path}: duplicate flash_gqa rule for {(nh, nkv, hd, raw_rows, keys)}")
-        rules.append((sid, nh, nkv, hd, exact_rows, keys, hb, row_min, row_max, int(partial_history)))
-    return rules
-
-
 def gdn_rules(path, table, sid):
     entry = table.get("gdn")
     if entry is None:
@@ -896,14 +972,16 @@ def attention_rows_rules(path, table, sid):
         raise SystemExit(f"{path}: attention_rows takes an array of tables")
     rules = []
     for rule in entries:
-        if not isinstance(rule, dict) or set(rule) != {"rows", "max_warps", "min_blocks"}:
-            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks")
+        if not isinstance(rule, dict) or not {"rows", "max_warps", "min_blocks"} <= set(rule) <= set(ATTENTION_ROWS_FIELDS):
+            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks, and may take stages and "
+                             "rows_a_block")
         rows = rule["rows"]
         if not _int_pair(rows, 1, 16):
             raise SystemExit(f"{path}: attention_rows takes a row range within 1..16")
         lo, hi = rows
-        config = (rule["max_warps"], rule["min_blocks"])
-        if any(type(v) is not int for v in config) or config not in ((8, 1), (6, 2), (8, 2)):
+        config = (rule["max_warps"], rule["min_blocks"], rule.get("stages", 2),
+                  rule.get("rows_a_block", rule["max_warps"]))
+        if any(type(v) is not int for v in config) or config not in ATTENTION_ROWS_CONFIGS:
             raise SystemExit(f"{path}: attention_rows configuration {config} is not compiled")
         if any(r[1] <= hi and lo <= r[2] for r in rules):
             raise SystemExit(f"{path}: overlapping attention_rows range {rows}")
@@ -911,9 +989,31 @@ def attention_rows_rules(path, table, sid):
     return rules
 
 
+def round_splits_rules(path, table, sid):
+    entries = table.get("round_splits", [])
+    if not isinstance(entries, list):
+        raise SystemExit(f"{path}: round_splits takes an array of tables")
+    fields = ("nh", "nkv", "hd", "splits")
+    rules = []
+    for rule in entries:
+        if not isinstance(rule, dict) or set(rule) != set(fields) or any(type(rule[f]) is not int for f in fields):
+            raise SystemExit(f"{path}: round_splits takes integers nh, nkv, hd and splits")
+        nh, nkv, hd, splits = (rule[f] for f in fields)
+        if nkv < 1 or nh < nkv or nh % nkv or hd not in (32, 64, 128, 256, 512) or not 2 <= splits <= 128:
+            raise SystemExit(f"{path}: round_splits takes whole groups of query heads, a head dim the rows kernel "
+                             "takes and 2 to 128 splits")
+        if hd <= 256 and splits < ROUND_SPLITS:
+            raise SystemExit(f"{path}: round_splits takes {ROUND_SPLITS} splits or more at head dims up to 256 (the "
+                             "partials strata's rounds and EAGLE-4's steps write into a round's)")
+        if any(r[1:4] == (nh, nkv, hd) for r in rules):
+            raise SystemExit(f"{path}: duplicate round_splits rule for {(nh, nkv, hd)}")
+        rules.append((sid, nh, nkv, hd, splits))
+    return rules
+
+
 def flash_gqa_split_rules(path, table, sid):
     rules = []
-    int_fields = ("nh", "nkv", "hd", "prefix_min", "hb", "splits")
+    int_fields = ("nh", "nkv", "hd", "prefix_min", "splits")
     all_fields = set(int_fields) | {"rows"}
     for rule in table.get("flash_gqa_split", []):
         if set(rule) != all_fields or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in int_fields):
@@ -922,15 +1022,15 @@ def flash_gqa_split_rules(path, table, sid):
         if not _int_pair(rows, 17, INF):
             raise SystemExit(f"{path}: flash_gqa_split takes a row range within 17..{INF}")
         row_min, row_max = rows
-        nh, nkv, hd, prefix_min, hb, splits = (rule[f] for f in int_fields)
-        if hd != 256 or nh % nkv or hb not in (2, 3, 6) or not 2 <= splits <= 8:
+        nh, nkv, hd, prefix_min, splits = (rule[f] for f in int_fields)
+        if hd != 256 or nh % nkv or not 2 <= splits <= 8:
             raise SystemExit(f"{path}: flash_gqa_split configuration is not compiled")
         if prefix_min < 128 * splits:
             raise SystemExit(f"{path}: flash_gqa_split needs a long prefix")
         shape = sid, nh, nkv, hd
         if any(r[:len(shape)] == shape and r[5] <= row_max and row_min <= r[6] for r in rules):
             raise SystemExit(f"{path}: overlapping flash_gqa_split row range {rows} for {shape[1:]}")
-        rules.append((*shape, prefix_min, row_min, row_max, hb, splits))
+        rules.append((*shape, prefix_min, row_min, row_max, splits))
     return rules
 
 
@@ -1211,14 +1311,16 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                 break
         # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
         # in rounds of at most ROUND_STACK_ROWS rows)
-        for sid in bskus:
-            rr = resolve(sid, "blocks_round")
-            ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, _, _ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
+        # The GPU whose own table holds a list takes its first rule that matches; another GPU that takes the list (its
+        # table inherits it, or it runs the table as its architecture's) the first that is not the own GPU's (own).
+        lists = [resolve(sid, "blocks_round") for sid in bskus]
+        for rr in lists + [[r for r in rr if not r[7]] for rr in lists if any(r[7] for r in rr)]:
+            ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, *_ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
             for dt in GGML_TYPES:
                 di = dt_idx[dt]
                 for rows in range(1, 17):
                     for n in ns:
-                        for types, lo, hi, nmin, nmax, cfg, eng in rr:
+                        for types, lo, hi, nmin, nmax, cfg, eng, _ in rr:
                             if (not types or dt in types) and lo <= rows <= hi and nmin < n <= nmax:
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
@@ -1269,10 +1371,10 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
     }
 
 
-def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
+def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_archs=None,
          attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts,
          blocks_decode_once=(), prefill_shapes=None, gdn_round=(), built=None, w4a4_tma=(), i8_row=(),
-         split_floats=()) -> str:
+         split_floats=(), round_splits=()) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku); built: the
     compute capabilities the build compiles device code for (parse_built_archs; None: unknown)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1324,14 +1426,26 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("inline constexpr unsigned long long kNvfp4SplitFloats[] = {"
                + ", ".join(f"{v}ull" for v in floats) + "};")
     out.append("// The guessed experts a round asks L2 for before a sparse MoE, a one-row round and a round of more rows "
-               "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it (0: none are); "
+               "(0: the options' defaults); the blocks a launch's weights are asked of L2 from ahead of it, a relative "
+               "attention group's input projections, a gated delta net's output projection and a gated delta net or "
+               "attention block's input projection (0: none are); "
                "the rows of a wide round one launch of a packed GEMM in 8 bits takes (0: 16 rows a launch); the least "
                "blocks a wide round's relative attention gives a row and KV head (0: the rule of 16 rows); the rows "
                "times controllers of a loop_control launch from which a gate block takes two outputs, and four (0: the "
                "table names none); the far key tiles of relative attention from which a round's row takes them on "
                "binary16 tensor cores (0: never) and the rows times far keys from which a prompt pass takes them on a "
                "kernel of their own (0: never); the widest 8-bit row a one-row round's sandwich norm is one launch "
-               "of (0: a prompt pass's width).")
+               "of (0: a prompt pass's width); the rows from which a round's Hyper-Connection down projection takes "
+               "its K in slices (0: never) and the rows up to which its up projection takes 4 rows a block from 5 "
+               "(0: 8 rows a block); whether a round's side stream goes ahead of the stream it forks from (1; 0: no); "
+               "whether a DFlash2 session holds its selector walk's table of scores (0: the walk a step at a time); "
+               "whether the partitioned draft selector reads a scanner's row over 4 threads, each with up to 16 "
+               "loads in flight (0: one thread of 2); "
+               "whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (0: the "
+               "file's layout); whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in "
+               "flight (0: one); whether a MoE round's Hyper-Connection scatter reads its inputs but the routed "
+               "experts' rows before it waits for their down projection (0: after the wait); whether a drafted "
+               "round's context step runs beside its drafting (0: ahead of it).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
@@ -1388,16 +1502,18 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
     emit_table("Rule", "int sku, fmt, n, k, lo, hi, cfg, l1", "kRules", rules, qual="const",
                empty="-1, 0, 0, 0, 0, 0, 0, -1", count="kRuleCount")
-    emit_table("FlashGqaRule", "int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max, partial_history", "kFlashGqa",
-               flash_gqa, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0, 0", struct_comment="FP8 staged key windows")
     emit_table("GdnRule", "int sku, round_max_rows, prep_group_from, prep_group_step, gated_norm_group_from, gated_norm_group_step",
                "kGdnRules", gdn, empty="-1, 0, 0, 0, 0, 0", count="kGdnRuleCount")
     emit_table("GdnRoundRule", "int sku, nv, round_max_rows", "kGdnRoundRules", gdn_round,
                empty="-1, 0, 0", count="kGdnRoundRuleCount")
-    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks", "kAttentionRows", attention_rows,
-               empty="-1, 0, 0, 0, 0", count="kAttentionRowsCount")
-    emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits", "kFlashGqaSplit",
-               flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0")
+    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks, stages, rows_a_block", "kAttentionRows",
+               attention_rows, empty="-1, 0, 0, 0, 0, 0, 0", count="kAttentionRowsCount")
+    out.append("// A GPU's own key splits of a round's attention for one head shape (variants/attention_rows.h:")
+    out.append("// round_splits_rule).")
+    emit_table("RoundSplitsRule", "int sku, nh, nkv, hd, splits", "kRoundSplitsRules", round_splits,
+               empty="-1, 0, 0, 0, 0", count="kRoundSplitsRuleCount")
+    emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, splits", "kFlashGqaSplit",
+               flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0")
     emit_table("BlocksDecodeOnceRule", "int sku, dtype, n, k, min_rows", "kBlocksDecodeOnce",
                [(sku, f"FLYX_DT_GGML_{t}", n, k, mr) for sku, t, n, k, mr in blocks_decode_once],
                empty="-1, -1, 0, 0, 0", count="kBlocksDecodeOnceCount")
@@ -1438,8 +1554,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                struct_comment="layers of up to n_max columns and k_max of K")
     out.append("// block type (-1: every type), rounds of lo..hi rows, layers of more than n_min and at most n_max columns;")
     out.append("// the first rule that matches.  kernel: 0 dp4a in configuration cfg; else tensor cores (cfg -1):")
-    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.")
-    emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel", "kBlocksRound",
+    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.  own 1: the GPU's own")
+    out.append("// (own = true), which a GPU takes only where sku is its own table (own_table).")
+    emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel, own", "kBlocksRound",
                typed_rows("blocks_round"),
                array_comment="// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
     out.append("// MoE layers' packed expert dp4a GEMMs: the original tiles' configuration (FLYX_MOE_DP4A), every type's;")
@@ -1533,8 +1650,9 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
 
 def inherited_rounds(sku: str, by_sku: dict, where: str) -> list:
-    """Prepend measured exceptions to the parent GPU's ordered list, preserving every unmeasured shape."""
-    seen, result = set(), []
+    """Prepend measured exceptions to the parent GPU's ordered list, preserving every unmeasured shape.  The rules a
+    table it inherits marks as its own GPU's (own = true) stay that GPU's: the list goes on without them."""
+    seen, result, table_sku = set(), [], sku
     while sku:
         if sku in seen:
             raise SystemExit(f"{where}: blocks_round inheritance goes round at {sku!r}")
@@ -1544,12 +1662,13 @@ def inherited_rounds(sku: str, by_sku: dict, where: str) -> list:
         _, table = by_sku[sku]
         rules = table.get("rules", {}).get("blocks_round")
         if rules is not None:
+            taken = rules if sku == table_sku else [r for r in rules if r.get("own") is not True]
             if not any("inherit" in r for r in rules):
-                return result + rules
+                return result + taken
             if (set(rules[-1]) != {"inherit"} or rules[-1]["inherit"] is not True or
                     any("inherit" in r or not r.get("types") for r in rules[:-1])):
                 raise SystemExit(f"{where}: {{ inherit = true }} must end type-specific blocks_round rules")
-            result.extend(rules[:-1])
+            result.extend(taken[:-1])
         sku = table.get("inherit")
     raise SystemExit(f"{where}: blocks_round needs a parent with round rules, or use {{ defaults = true }}")
 
@@ -1596,8 +1715,9 @@ def main(argv=None) -> int:
     c = Compiled(cand, a.candidates)
     defaults = family_rules(cand["defaults"], f"{a.candidates} [defaults]", c, every=True)
 
-    skus, sku_archs, rules, families, archs, flash_gqa, strata_placement = [], [], [], [], [], [], []
+    skus, sku_archs, rules, families, archs, strata_placement = [], [], [], [], [], []
     attention_rows, flash_gqa_split, gdn, gdn_round, blocks_decode_once = [], [], [], [], []
+    round_splits = []
     sku_counts = {key: [] for key, *_ in SKU_COUNTS}
     w4a4_tma, i8_row = [], []
     prefill_shapes = {section: [] for section in PREFILL_SHAPE_SECTIONS}
@@ -1622,10 +1742,10 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: {flag} takes true or false, not {t[flag]!r}")
         for key, _, most, what in SKU_COUNTS:
             n = t.get(key)
-            if key == "blocks_round_wide":  # a switch: the split kernel's launch, else 16 rows a launch
+            if key in SKU_SWITCHES:  # a switch: what true counts, else none
                 if n is not None and not isinstance(n, bool):
-                    raise SystemExit(f"{path}: blocks_round_wide takes true or false, not {n!r}")
-                n = ROUND_WIDE_ROWS if n else None
+                    raise SystemExit(f"{path}: {key} takes true or false, not {n!r}")
+                n = SKU_SWITCHES[key] if n else None
             elif n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n <= most):
                 raise SystemExit(f"{path}: {key} takes a count of {what} from 0 to {most}, not {n!r}")
             sku_counts[key].append(n)
@@ -1658,10 +1778,10 @@ def main(argv=None) -> int:
                 raise SystemExit(f"{path}: another table already serves compute capability {arch}")
             archs.append((cc, sid))
         rules += shape_rules(path, t, sid, c)
-        flash_gqa += flash_gqa_rules(path, t, sid)
         gdn += gdn_rules(path, t, sid)
         gdn_round += gdn_round_rules(path, t, sid)
         attention_rows += attention_rows_rules(path, t, sid)
+        round_splits += round_splits_rules(path, t, sid)
         for section in PREFILL_SHAPE_SECTIONS:
             prefill_shapes[section] += prefill_shape_rules(path, t, sid, section)
         flash_gqa_split += flash_gqa_split_rules(path, t, sid)
@@ -1704,10 +1824,11 @@ def main(argv=None) -> int:
     families.append((-1, defaults))
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    text = emit(c, skus, rules, families, archs, flash_gqa, strata_placement, sku_archs,
+    text = emit(c, skus, rules, families, archs, strata_placement, sku_archs,
                 attention_rows, flash_gqa_split, gdn, sku_counts=sku_counts,
                 blocks_decode_once=blocks_decode_once, prefill_shapes=prefill_shapes, gdn_round=gdn_round,
-                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c))
+                built=built, w4a4_tma=w4a4_tma, i8_row=i8_row, split_floats=split_floats_by_sku(skus, rules, c),
+                round_splits=round_splits)
     existing = None
     if os.path.exists(a.out):
         with open(a.out, encoding="utf-8") as f:

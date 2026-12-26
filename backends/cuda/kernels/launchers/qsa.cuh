@@ -40,11 +40,13 @@ struct QsaPassTiling {
 };
 
 // Size score_stride, score_tile, and attend_tile for a pass within the session's already-allocated index_scores_bytes
-// and index_selected_cap. When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
+// and the rows its selections hold (selected_cap: a prompt pass's rows, its workspace's; a round's wide_rows, the
+// session's). When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
 // across replays), keeps full-capacity stride and static_tile. When dynamic_pos is true (direct prefill pass at known
 // host pos_end = position + rows), shrinks stride to the pass's actual group count (even-aligned when below cap_stride
-// for 8-byte stores) so large-context sessions keep wide tiles at short/medium positions, while attend_tile stays up to
-// selected_cap so qsa_selected_attention saturates SMs even when score_tile shrinks at very long contexts.
+// for 8-byte stores) so large-context sessions keep wide score tiles (kIndexTileMax rows at most) at short/medium
+// positions, while attend_tile stays selected_cap so qsa_selected_attention fills the SMs even when score_tile shrinks
+// at very long contexts.
 inline QsaPassTiling qsa_pass_tiling(int cap_stride, int static_tile, size_t scores_bytes, int selected_cap, int group,
                                      int pos_end, bool dynamic_pos) {
   const int cap_s = std::max(1, cap_stride);
@@ -55,7 +57,7 @@ inline QsaPassTiling qsa_pass_tiling(int cap_stride, int static_tile, size_t sco
   const int need = std::max(1, std::max(0, pos_end) / group + 1);
   const int stride = std::min(cap_s, (need + 1) & ~1);
   const size_t row_bytes = size_t(stride) * sizeof(float);
-  const int fit = int(std::min<size_t>(size_t(att), scores_bytes / row_bytes));
+  const int fit = int(std::min<size_t>(size_t(std::min(att, kIndexTileMax)), scores_bytes / row_bytes));
   return {stride, std::clamp(fit, 1, att), att};
 }
 
@@ -234,7 +236,9 @@ void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows,
 // Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
 // and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
 // (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
-// (qsa_select_groups, past kQsaSelectSplitMin groups in chunks where `select_scratch` takes them).
+// (qsa_select_groups: at a score_stride past kQsaSelectSplitMin, a launch of up to FLYX_MAX_ROWS rows in chunks where
+// `select_scratch` takes them; any other launch whose score_stride passes 16385 (rows that may hold more groups than
+// a block's registers, 16384) on k_select_long, its rows however short; the rest a block a row).
 void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                       int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                       bool prefill_tc = false, const Launch* L = nullptr);
@@ -265,11 +269,13 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
                             QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
                             bool stage_q8 = false, int total_rows = 0);
-// stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4): the rows
-// [first, first + n) of an enclosing pass of eff_rows = total_rows > 0 ? total_rows : first + n rows also in 8 bits
-// where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place
-// of `out`, which is then scratch; the others write `out` and stage it).  Tiled callers (e.g. hosted-QSA kQsaCacheTile
-// chunks or multi-tile qsa_stage) pass the enclosing pass's row count in total_rows so split_out selects pass layout.
+// total_rows: the rows of the pass that rows [first, first + n) belong to (eff_rows; 0: first + n), passed by callers
+// that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
+// rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
+// first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
+// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4):
+// the rows also in 8 bits where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion
+// kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).
@@ -297,11 +303,13 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
 //     rotary).  compact_index moves a tree's accepted keys in the ring and caches them.
 //   * qsa_score_groups: score(r, s) = sum_h fmaf(w[r][h] w_scale, max(0, q_h . key_s), acc), h in order, each dot
-//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed; the same kernel and bits on
-//     every pass (prefill_tc is ignored: no tensor-core scoring), so a row's scores do not depend on its pass.
+//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed, no tensor cores.  A prompt
+//     pass's chain (prefill_tc, no tree) at 128 dims, 1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16
+//     bytes runs on k_score_groups_oct's DSA instance, every other launch on k_score_groups_vec's: the same bits, so
+//     a row's scores do not depend on its pass.
 //   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
-//     with ratio 1); the 2-stage select past kQsaSelectSplitMin positions as QSA's.
+//     with ratio 1); QSA's select paths (the 2-stage, k_select_long, a block a row) by the same strides.
 //   * qsa_selected_attention, indexed_attention: QSA's kernels at group 1 (no trailing partial group).
 
 }  // namespace flyx::cuda

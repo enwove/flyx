@@ -330,15 +330,16 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                        l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}),
                   /*read_by_ctx=*/false);
       }
-      // Selector codebooks (sel_pred + sel_succ): accessed only in draft selector_walk/selector_tree (1 pred row +
-      // sel_topk succ rows per draft step), never in prefill context.  Splitting them into their own decode-only part
-      // with sparse_read_bytes_per_step lets the planner keep them GPU-resident when VRAM is ample and place them in
-      // pinned host_read when VRAM is tight.
+      // Selector codebooks (sel_pred + sel_succ): read only by a draft round's selector walk or tree, never in prefill
+      // context.  Splitting them into their own decode-only part with sparse_read_bytes_per_step lets the planner
+      // keep them GPU-resident when VRAM is ample and place them in pinned host_read when VRAM is tight.
       if (has_selector_codebooks) {
         DrafterWeightPart cb =
             make_header(b, "DFlash2 selector codebooks", sum({df.sel_pred, df.sel_succ}), /*read_by_ctx=*/false);
-        // k_selector_walk / k_selector_tree always store and read sel_pred and sel_succ as bf16 [vocab, sel_rank]:
-        // each draft step touches 1 pred row and sel_topk succ rows.
+        // sel_pred and sel_succ are bf16 [vocab, sel_rank].  Read in place from host memory, a draft step reads 1
+        // pred row and sel_topk succ rows of them, the price below; on the device a backend may read rows more than
+        // once (the CUDA backend's walk that scores every step's pairs at once, which takes codebooks on the device
+        // alone).
         const uint64_t row_bytes = uint64_t(df.sel_rank) * sizeof(uint16_t);
         const uint64_t pred_row = (df.sel_pred >= 0 && bytes(df.sel_pred) > 0) ? row_bytes : 0;
         const uint64_t succ_row = (df.sel_succ >= 0 && bytes(df.sel_succ) > 0) ? row_bytes : 0;

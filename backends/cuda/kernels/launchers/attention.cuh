@@ -37,8 +37,13 @@ struct StrataSel {
 // A sequence's scratch for strata attention: the scan's log-sum-exp per pair and query head ([rows][nh][lse_stride],
 // binary16) and the pairs the selection picked ([rows][nkv][sel_stride], their number [rows][nkv]).
 // The correction's slices: a row's selected positions split among this many blocks a KV head, their changes summed in
-// order after ([rows][nkv][kStrataSlices][G][2 hd + 1] floats in `delta`).
+// order after ([rows][nkv][slices][G][2 hd + 1] floats in `delta`).  A round's caches take kStrataSlices.  The MTP
+// layer's copy, read by one row a draft step over few KV heads, takes kMtpStrataSlices, and kMtpStrataSplits key
+// splits for its scan (regions/layers.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
+// slices and splits never change with the rows, so a row's result does not (rule 4).
 constexpr int kStrataSlices = 16;
+constexpr int kMtpStrataSlices = 128;
+constexpr int kMtpStrataSplits = 128;
 struct StrataScratch {
   __half* lse = nullptr;  // null for recent_only(): the selected pairs need no scores or candidate lists
   int* sel = nullptr;
@@ -53,6 +58,7 @@ struct StrataScratch {
   float* qr = nullptr;  // the rows' query vectors in the copy's basis ([rows][nh][hd])
   int lse_stride = 0, sel_stride = 0;
   StrataSel how;
+  int slices = kStrataSlices;  // the correction's (kStrataSlices above)
 };
 
 // The keys [ks, ke) that split `split` of `splits` gives a row attending to `total` keys: as many splits as its
@@ -74,14 +80,15 @@ __host__ __device__ inline void attn_split_range(int total, int split, int split
 // to kAttnCoresSplits (fewer at short contexts); a relative attention's round kernel its 48 and the 16 of its far
 // key tiles after them (kRelRoundPartSplits).
 constexpr int kRoundSplits = 64;
-// A round's key splits for an attention layer of head dim hd over nkv K/V heads: kRoundSplits, but at head dim 512
-// (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at 200K keys) one wave of the rows
-// kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most kRoundSplitsWide.  64 left blocks of
-// a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V heads 1263 -> 1502 GB/s with 47,
-// one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with 36).  Fixed per layer and device:
-// a row's splits are its own keys' (attn_split_range), whatever rows its round has.
+// A round's key splits for an attention layer of nh query heads over nkv K/V heads of head dim hd: the count the
+// GPU's own table names for the shape (round_splits_rule: the rows kernel's blocks in whole waves there), else
+// kRoundSplits, but at head dim 512 (Gemma 4's global layers: one to four K/V heads, up to a few GB of them a token at
+// 200K keys) one wave of the rows kernel's blocks (one an SM there): the device's SMs over the K/V heads, at most
+// kRoundSplitsWide.  64 left blocks of a nearly empty second wave (cuda_bench attn, RTX PRO 6000, 200K keys: four K/V
+// heads 1263 -> 1502 GB/s with 47, one 826 -> 1322 with 128; RTX 5060 Ti, one at 4K keys: 47 -> 29 us a layer with
+// 36).  Fixed per layer and device: a row's splits are its own keys' (attn_split_range), whatever rows its round has.
 constexpr int kRoundSplitsWide = 128;
-int round_splits(int hd, int nkv);
+int round_splits(const KernelOptions& o, int nh, int nkv, int hd);
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
 // The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);
@@ -181,8 +188,9 @@ bool attention_flash_takes(const KvRef& kv, int hd, int rows, int window, const 
 bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const Launch& L);
 size_t attention_partial_floats(int rows, int nh, int hd, int splits);
 // The inverse rotary frequencies of a (theta, rot_dim, yarn) tuple live in device memory, made once at load
-// with the kernels' own rope_inv. attn_prep and draft_ctx_kv can read the same bits without recomputing
-// them at launch. rope_table returns nullptr for an unregistered configuration.
+// with the kernels' own rope_inv. attn_prep, draft_ctx_kv and the QSA indexer's kernels (qsa_write_index,
+// compact_index, a tree's keys in qsa_score_groups) read the same bits without recomputing them at launch.
+// rope_table returns nullptr for an unregistered configuration.
 void rope_register(double theta, int rot_dim, RopeYaRN yarn = {});
 const double* rope_table(double theta, int rot_dim, RopeYaRN yarn = {});
 // The two implementations attention() chooses from: float32 split-K over the
@@ -226,18 +234,20 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
-// lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,
-// kFlashStateFloats(hd) floats) in `state` from one window to the next: first, the state
-// starts empty; last, the output is written, else the state.  The tiles are the ones a single pass takes, so the
-// windows give its bits.  The default: every key, one pass.
+// lanes' sums, k_flash_gqa_scaled's value-scale exponent bit-cast in slot 5 on FP8 and NVFP4 caches alike, and its
+// output, kFlashStateFloats(hd) floats) in `state` from one window to the next: first, the state starts empty; last,
+// the output is written, else the state.  The tiles are the ones a single pass takes, so the windows give its bits.
+// The default: every key, one pass.
 constexpr int kFlashWindowAlign = 64;
 __host__ __device__ constexpr int kFlashStateFloats(int hd) { return hd + 8; }
 struct FlashWindow {
   int k_lo = 0, k_hi = INT_MAX;
   float* state = nullptr;  // [rows][nh][kFlashStateFloats(hd)]
   bool first = true, last = true;
-  bool history = false;  // Every key in the window precedes the first query.
-  const float* sinks = nullptr;  // [nh]: attention()'s sinks, joining the last window's denominators
+  // [nh]: attention()'s sinks, joining the last window's denominators.  FP8 and NVFP4 caches take them at head dims 32
+  // and 64 alone (k_flash_prefill's EXT instance): the grouped kernels of 128 and 256 take none, and supported() keeps
+  // a block with sinks at those head dims off such caches.
+  const float* sinks = nullptr;
   // A sliding window (attention()'s window, binary16 caches): a query at p attends to keys (p - sliding, p], held in
   // a ring of `ring` slots (key p at p % ring; 0: at p; heads of 64: 64 slots or more).  Grouped binary16 prefill
   // (k_flash_gqa EXT) takes sliding windows and rings without sinks at head dims 128 and 256 when nh % (4 * nkv) == 0;
@@ -249,14 +259,11 @@ struct FlashWindow {
 bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale, const DevParams* P,
                      const float* gate, int ld_gate, float* out, int ld_out, const Launch& L, int pos_add = 0,
                      const FlashWindow& win = FlashWindow{}, FlashForms forms = {});
-// The FP8 24:4, HD 256 grouped kernel with 2, 3 or 6 query heads per block (tuner and bit tests).
-bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
-                             const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
-                             int pos_add = 0, const FlashWindow& win = FlashWindow{}, bool partial_history = false);
 // The per-head prefill kernel (k_flash_prefill) whatever grouped kernel attention_flash would take the shape to, with
 // `heads` query heads of a KV head a block: 1, or 2 (GQA packing: the tiles read once for both) where G >= 2 and the
 // device has the packed block's shared memory (bit tests and cuda_bench flash_pack).  False (nothing launched): a shape
-// or a packing it does not take (head dims 32 to 256, 64 on FP8 caches alone; no sliding window or ring on FP8 caches).
+// or a packing it does not take (binary16 caches at head dims 32, 128 and 256, scaled ones at 32 and 64 without a
+// sliding window or ring).
 bool attention_flash_prefill_cfg(int heads, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                                  const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
                                  const Launch& L, int pos_add = 0, const FlashWindow& win = FlashWindow{});

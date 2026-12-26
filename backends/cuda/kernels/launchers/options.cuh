@@ -40,7 +40,7 @@ struct KernelOptions {
   int tuning_arch = 0;        // the compute capability whose table `tuning` is where the GPU runs it as an
                               // architecture's (gemm_tuning_auto's arch_cc: a GPU no table names); 0: the GPU's own
                               // table, or the one the options name.  A table's rules that are its own GPU's
-                              // measurements ([[rel_flash_block]]: own_table) hold only then
+                              // measurements ([[rel_flash_block]], blocks_round's own = true: own_table) hold only then
   bool row_gemms = false;     // every GEMM on the CUDA-core row path (debugging)
   int attention = kAttnAuto;  // kAttnSplit: no tensor-core prefill; kAttnPerHead: no KV-head grouping (and no FP8 K/V)
   bool pdl = false;           // programmatic dependent launch (launch_dependent); the backend: the GPU table's
@@ -107,8 +107,26 @@ struct KernelOptions {
   bool mtp_ring = true;       // ... which a ring of slots holds (false: a slot a position, for tests)
   bool dflash_ring = true;    // a sliding-window DFlash2 context cache as a ring of slots (false: flat, for tests)
   bool kept_taps = true;      // a round keeps its taps for its block drafter's context step (false: runs it; tests)
+  bool selector_pairs = false; // a DFlash2 session with a selector holds its walk's table of scores
+                              // (flyx_seq::walk_pairs), so a walk over codebooks on the device scores every
+                              // step's pairs at once (selector_walk's pairs); the backend: the GPU's own table's
+                              // (gemm_tuning_selector_pairs).  Same bits
+  bool select_loads16 = false; // draft_select_cands' partitioned selector: a scanner's row over 4 threads, each
+                              // with up to 16 loads in flight (false: one thread of 2, as the one-block selector); the
+                              // backend: the GPU's own table's (gemm_tuning_select_loads16) unless option
+                              // select_loads16 says.  Same bits
+  bool fold_ahead = true;     // a drafted round leaves its gated delta nets' fold to the next round, which runs it
+                              // beside its drafting (false: the round folds them; tests)
+  bool context_beside = false; // a DFlash2 drafter's round's context step on the rows kept (kept_context) on the
+                              // launch's side stream beside the drafter's first layer, joined at that layer's
+                              // attention (a DSpine drafter's: ahead of its block); the backend: the GPU's own
+                              // table's (gemm_tuning_context_beside) unless option context_beside says.  Same bits
   int stage_window = 16384;   // FLYX_KV_STRATA / AUTO: a staging's positions, a multiple of kFlashWindowAlign; a
                               // prefill whose keys go past them reads them a window at a time
+  int flash_sums = 0;         // what a prompt pass's attention over an FP8 or NVFP4 cache at head dims 128 and 256
+                              // sums in: 16 binary16 (its sums into float32 every few), 32 float32; 0: binary16
+                              // where float32 sums halve the tensor cores' rate (tensor_cores_halve_f32).  Other
+                              // bits: every pass of a session takes the same
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
   bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
                               // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'
@@ -152,6 +170,9 @@ struct KernelOptions {
                               // inputs there: on at load for gateless experts alone (resolve_nvfp4_decode)
   int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
                               // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
+  bool moe_gu_units2 = false; // the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows (nvfp4_q8_gu_q8out): two units a
+                              // lane in flight, as at one row, not one.  The backend and cuda_bench: the GPU's own
+                              // table's (gemm_tuning_moe_gu_units2).  Same bits
   int warm = kWarmAll;        // rounds: L2 warming on the expert stream, a mask: the next MoE's router (1), loop
                               // controller (2), residual query and norm (4); the next attention's small weights
                               // (16).  0: none.  Same bits
@@ -188,6 +209,12 @@ struct KernelOptions {
                               // rows.cuh): the widest row one launch takes (norm_add_rmsnorm_split); 0: a prompt
                               // pass's width (kSandwichQ8).  The backend: the GPU's own table's
                               // (gemm_tuning_round_sandwich_q8).  Same bits
+  int hc_down_slices = 0;     // a round's Hyper-Connection down projection (hc_down_silu_q8) from this many rows: its
+                              // K in 8 slices over clusters of 8 blocks on sm_90 and later; 0: never.  The backend
+                              // and cuda_bench: the GPU's own table's (gemm_tuning_hc_down_slices).  Same bits
+  int hc_up_rows4 = 0;        // a round's Hyper-Connection up projection (hc_up_mix_q8) of 5 rows up to this many:
+                              // 4 rows a block of 32 columns, not 8; 0: 8 from 5 rows.  The backend and cuda_bench:
+                              // the GPU's own table's (gemm_tuning_hc_up_rows4).  Same bits
   bool attn_group = true;     // a round's relative attention block whose input projections are all packed with 8-bit
                               // inputs (q|gate|rel, sink, k, v, a global block's taps): each input's norm staged
                               // once and the projections in one launch (gemm_blocks_round_group).  Same bits
@@ -195,6 +222,12 @@ struct KernelOptions {
                               // the input projections' of a block that attn_group takes, as the block starts), 0:
                               // none are asked; the backend: the GPU's own table's (gemm_tuning_ahead_blocks) unless
                               // option ahead_blocks says.  Same bits
+  int gdn_ahead_blocks = 0;   // the same for a gated delta net's output projection in GGML blocks, as its mixer
+                              // starts (gdn_layer); the backend: the GPU's own table's (gemm_tuning_gdn_ahead_blocks)
+                              // unless option gdn_ahead_blocks says.  Same bits
+  int mixer_ahead_blocks = 0; // the same for a gated delta net or attention block's input projection in GGML blocks,
+                              // as the MoE block before it ends (before_node); the backend: the GPU's own table's
+                              // (gemm_tuning_mixer_ahead_blocks) unless option mixer_ahead_blocks says.  Same bits
   int index_prec = 2;         // materialized QSA group_keys precision: 0 = fp32, 1 = fp16, 2 = fp8 (IndexPrec)
   int qsa_union = kQsaUnionAuto;  // a prompt pass's QSA BlockUnion kernel and its tensor cores (kQsaUnion*)
   // Prompt-pass MoE options, each the same bits as without it (decode rounds untouched), on by default:

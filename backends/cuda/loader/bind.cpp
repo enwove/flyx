@@ -2984,6 +2984,16 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
 
 void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
 
+// Whether weight w is no other block's head and no token table: a head held as planes is read as nothing else.
+static bool head_weight_alone(const flyx_model_desc& d, int head, int w) {
+  for (int j = 0; j < d.n_blocks; ++j) {
+    const flyx_block& b = d.blocks[j];
+    if ((j != head && b.kind == FLYX_BLOCK_HEAD && b.head.w == w) || (b.kind == FLYX_BLOCK_EMBED && b.embed.table == w))
+      return false;
+  }
+  return true;
+}
+
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
                         const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
@@ -3037,8 +3047,18 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
         h.wn = L.lin(b.head.w);
         h.draft = h.wn;
       } else if (L.packable(b.head.w)) {
-        h.wb = L.pack(b.head.w);
+        // A target's Q8_0 head on 8-bit inputs whose logits are its sums (no scale, softcap or adapter), read as
+        // nothing else, is held as planes: a greedy round's choice screens its high plane (head_screen_pick), where
+        // every scale is finite.
+        const flyx_weight& hw = d.weights[b.head.w];
+        const bool planes = m->opt.head_screen && !is_draft && hw.activations == FLYX_ACT_Q8 &&
+                            head_planes_fit(hw.t->dtype, int(hw.t->shape[1])) && h.softcap <= 0.f &&
+                            h.logit_scale == 1.f && b.head.lora.rank == 0 &&
+                            head_weight_alone(d, block_index, b.head.w);
+        bool finite = false;
+        h.wb = planes ? L.pack_planes(b.head.w, &finite) : L.pack(b.head.w);
         h.wb.rows = h.vocab;
+        h.screen = planes && finite;
       } else {
         h.w = L.mat(b.head.w);
       }

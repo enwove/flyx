@@ -156,13 +156,18 @@ std::string fp4_inputs_here(const std::string& path, const std::string& backend,
   return e && e->device().fp4_inputs ? "" : "exact";
 }
 
-std::vector<int32_t> generate_tokens(Session& session, const std::vector<int32_t>& prompt, int n, bool sampling = false) {
+// The seeded sampler of the checks' sampled requests, with penalties; and the same without them (its drafted rounds
+// choose from the logits, in the graph greedy requests run too: head_screen).
+const SamplingParams kSeeded = {0.7f, 0.9f, 20, 123, 0.5f, 0.1f}, kSeededPlain = {0.7f, 0.9f, 20, 123};
+
+std::vector<int32_t> generate_tokens(Session& session, const std::vector<int32_t>& prompt, int n,
+                                     const SamplingParams& sampling) {
   GenerateRequest request;
   request.prompt = prompt;
   request.max_new_tokens = n;
   request.ignore_eos = true;
   request.checkpoints = {int32_t(prompt.size())};
-  if (sampling) request.sampling = {0.7f, 0.9f, 20, 123, 0.5f, 0.1f};
+  request.sampling = sampling;
   std::string error;
   GenerateResult result;
   std::vector<int32_t> tokens;
@@ -175,13 +180,34 @@ std::vector<int32_t> generate_tokens(Session& session, const std::vector<int32_t
     throw std::runtime_error(error);
   return tokens;
 }
+std::vector<int32_t> generate_tokens(Session& session, const std::vector<int32_t>& prompt, int n, bool sampling = false) {
+  return generate_tokens(session, prompt, n, sampling ? kSeeded : SamplingParams{});
+}
 
 // A fresh session of the engine on this prompt.
-std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, int n, bool sampling = false) {
+std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, int n, const SamplingParams& sampling) {
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
   return generate_tokens(s, prompt, n, sampling);
+}
+std::vector<int32_t> tokens_of(Engine& e, const std::vector<int32_t>& prompt, int n, bool sampling = false) {
+  return tokens_of(e, prompt, n, sampling ? kSeeded : SamplingParams{});
+}
+
+// The round graphs a fresh session captures in a request after it took its rounds' graphs ahead (seq_commit, which
+// captures them as a greedy request's), as a server's next session has them: 0 where it took every one.
+uint64_t captured_in_request(Engine& e, const std::vector<int32_t>& prompt, int n, const SamplingParams& sampling) {
+  Session s(&e);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  while (s.commit(0, 0)) {
+  }
+  flyx_graph_stats before{}, after{};
+  if (!e.api()->graph_stats || e.api()->graph_stats(s.seq(), &before) != 0) return 0;
+  generate_tokens(s, prompt, n, sampling);
+  if (e.api()->graph_stats(s.seq(), &after) != 0) return 0;
+  return after.captured - before.captured;
 }
 
 // Two sessions of one engine generating at once, their rounds launched together (launch_batch, as the scheduler
@@ -2509,6 +2535,22 @@ void dflash_file(const std::string& dir, const std::string& backend) {
       check(same_drafts, which + ": fused == generic (fusion=0) tokens and drafts");
       fused.reset();
       generic.reset();
+      // A round's context step on the rows kept beside its drafting (context_beside=1, kept_context_rows on the side
+      // stream) and ahead of it: the same tokens and drafts.
+      Load beside_load = drafted, ahead_load = drafted;
+      beside_load.options = "context_beside=1";
+      ahead_load.options = "context_beside=0";
+      auto beside = engine(dir + "/tiny_gguf.gguf", backend, beside_load);
+      auto ahead = engine(dir + "/tiny_gguf.gguf", backend, ahead_load);
+      std::vector<int32_t> tc, td;
+      const auto c = traced(*beside, p, 32, &tc), d = traced(*ahead, p, 32, &td);
+      bool same_beside = same_tokens(tc, want) && tc == td && c.size() == d.size();
+      for (size_t i = 1; same_beside && i < c.size(); ++i)
+        same_beside = c[i].n_drafts == d[i].n_drafts &&
+                      std::equal(c[i].drafts, c[i].drafts + c[i].n_drafts, d[i].drafts);
+      check(same_beside, which + ": the context step beside the drafting == ahead of it, tokens and drafts");
+      beside.reset();
+      ahead.reset();
       // Streaming GGML->NVFP4 conversion on Q8_0 and mixed Q4_0+Q8_0 stacks (where attn.v is shared across
       // layer w_qkv and context ctx): must never release shared WeightLoader::packs_ entries and must preserve output.
       Load fp4_load = drafted;
@@ -2546,8 +2588,10 @@ void dflash_file(const std::string& dir, const std::string& backend) {
     if (backend != "cpu_ref") dflash_ring(dir, backend, p);
     if (backend != "cpu_ref") mtp_ring(dir, backend, p);
   }
-  // The dense targets with a DFlash2 GGUF drafter made for them: Qwen3 (GGUF and .flyx) and Llama (plain and with
-  // its own adapters, a V-LoRA).
+  // The dense targets with a DFlash2 GGUF drafter made for them: Qwen3 (GGUF, its Q8_0 copy and .flyx) and Llama
+  // (plain and with its own adapters, a V-LoRA).  The Q8_0 copy's head is one the CUDA backend holds as planes
+  // (head_screen=1), whose rounds with drafts of up to 8 rows screen it where the request chooses greedily: with the
+  // head as the file lays it out, the same tokens, and one graph a round for greedy and sampled requests.
   {
     struct Dense {
       const char* model;
@@ -2555,6 +2599,7 @@ void dflash_file(const std::string& dir, const std::string& backend) {
     };
     const std::vector<int32_t> prompt = {12, 37, 81, 104};
     for (const Dense& t : {Dense{"tiny_qwen3_gguf.gguf", "tiny_qwen3_draft.gguf"},
+                           Dense{"tiny_qwen3_q8.gguf", "tiny_qwen3_draft.gguf"},
                            Dense{"tiny_qwen3.flyx", "tiny_qwen3_draft.gguf"},
                            Dense{"tiny_llama.flyx", "tiny_llama_draft.gguf"},
                            Dense{"tiny_llama_lora.flyx", "tiny_llama_draft.gguf"}}) {
@@ -2562,7 +2607,38 @@ void dflash_file(const std::string& dir, const std::string& backend) {
       auto plain_dense = engine(model, backend);
       const auto want_g = tokens_of(*plain_dense, prompt, 32, false);
       const auto want_s = tokens_of(*plain_dense, prompt, 24, true);
+      const bool planes = backend == "cuda" && std::string(t.model) == "tiny_qwen3_q8.gguf";
+      const auto want_u = planes ? tokens_of(*plain_dense, prompt, 24, kSeededPlain) : std::vector<int32_t>{};
       plain_dense.reset();
+      if (planes) {
+        auto file_layout = engine(model, backend, {.options = "head_screen=0"});
+        check(same_tokens(tokens_of(*file_layout, prompt, 32, false), want_g) &&
+                  tokens_of(*file_layout, prompt, 24, true) == want_s &&
+                  tokens_of(*file_layout, prompt, 24, kSeededPlain) == want_u,
+              std::string(t.model) + ", head_screen=0: the tokens of the engine's own, greedy and seeded");
+        auto drafted = engine(model, backend, {.speculative = true, .drafter = "dflash2",
+                                               .drafter_files = {dir + "/" + t.drafter}, .options = "head_screen=0"});
+        check(same_tokens(tokens_of(*drafted, prompt, 32, false), want_g),
+              std::string(t.model) + " + DFlash2 GGUF, head_screen=0: greedy matches plain");
+        drafted.reset();
+        // Rounds of 8 rows, which the screen takes (kHeadScreenRows); the reference's 16 below take the GEMM.
+        auto screened = engine(model, backend,
+                               {.speculative = true, .drafter = "dflash2", .drafter_files = {dir + "/" + t.drafter},
+                                .options = "head_screen=1", .width = 7});
+        check(same_tokens(tokens_of(*screened, prompt, 32, false), want_g) &&
+                  tokens_of(*screened, prompt, 24, true) == want_s &&
+                  tokens_of(*screened, prompt, 24, kSeededPlain) == want_u,
+              std::string(t.model) + " + DFlash2 GGUF, head_screen=1, --width 7 (rounds the screen takes): plain "
+                                     "decoding's tokens, greedy and seeded with penalties and without");
+        // Greedy and sampled requests run the same round graphs: a sampled one captures no more than a greedy one
+        // in a session that took its rounds' graphs ahead (which it takes as a greedy request's).
+        const uint64_t greedy_new = captured_in_request(*screened, prompt, 24, SamplingParams{});
+        const uint64_t sampled_new = captured_in_request(*screened, prompt, 24, kSeededPlain);
+        check(sampled_new <= greedy_new,
+              std::string(t.model) + " + DFlash2 GGUF, head_screen=1, --width 7: round graphs captured in a request "
+                                     "after seq_commit, greedy " + std::to_string(greedy_new) + ", sampled " +
+                  std::to_string(sampled_new));
+      }
       auto spec_dense = engine(model, backend,
                                {.speculative = true, .drafter = "dflash2", .drafter_files = {dir + "/" + t.drafter}});
       std::vector<int32_t> got_g;

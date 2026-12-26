@@ -1,14 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What cuda_bench's benchmarks and its tuner (tune.cu) share: timing (of calls and of graph replays), random weights,
-// a read that pushes what a benchmark times out of L2, the launches' scratch and options, the GGML block types and
-// layers they measure, the routes of their MoE layers, and device buffers freed together.
+// What cuda_bench's benchmarks and its tuner (tune.cu) share: buffers and their random contents, a read that pushes
+// what a benchmark times out of L2, the launches' scratch and options, timing (of calls and of graph replays), the hash
+// of a kernel's outputs, the GGML block types and layers they measure, the routes of their MoE layers, and the list of
+// the benchmarks with their arguments.
 #pragma once
 
 #include <algorithm>
-#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -91,6 +95,82 @@ static __global__ void k_flush_l2(const uint4* p, size_t n, uint32_t* out) {
   if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
 }
 
+// Reads n 16-byte words and keeps a value that depends on all of them (the read ceiling).
+static __global__ void k_read(const uint4* __restrict__ p, size_t n, unsigned* sink) {
+  unsigned a = 0;
+  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
+    const uint4 v = __ldcs(p + i);
+    a ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  if (a == 0x9e3779b9u) *sink = a;
+}
+
+// Buffers freed together, in device memory but for pinned ones.
+struct Buffers {
+  std::vector<void*> device, host;
+  Buffers() = default;
+  Buffers(const Buffers&) = delete;
+  Buffers& operator=(const Buffers&) = delete;
+  ~Buffers() {
+    for (void* p : device) CK(cudaFree(p));
+    for (void* p : host) CK(cudaFreeHost(p));
+  }
+  template <class T>
+  T* alloc(size_t n) {  // null for none (a staging plane a type does not have)
+    if (n == 0) return nullptr;
+    T* p;
+    CK(cudaMalloc(&p, n * sizeof(T)));
+    device.push_back(p);
+    return p;
+  }
+  // Every byte `byte`.
+  template <class T>
+  T* filled(size_t n, int byte) {
+    T* p = alloc<T>(n);
+    CK(cudaMemset(p, byte, n * sizeof(T)));
+    return p;
+  }
+  template <class T>
+  T* zeroed(size_t n) {
+    return filled<T>(n, 0);
+  }
+  template <class T>
+  T* copy(const std::vector<T>& v) {
+    T* p = alloc<T>(v.size());
+    CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return p;
+  }
+  // Host memory the device reads in place.
+  template <class T>
+  T* pinned(size_t n) {
+    T* p;
+    CK(cudaHostAlloc(&p, n * sizeof(T), cudaHostAllocMapped));
+    host.push_back(p);
+    return p;
+  }
+  // Random values in [lo, lo + span); of bytes, span 0: any.
+  float* floats(size_t n, uint32_t seed, float lo, float span) {
+    float* p = alloc<float>(n);
+    k_fill_f<<<1024, 256>>>(p, n, seed, lo, span);
+    return p;
+  }
+  bf16* bf16s(size_t n, uint32_t seed, float lo, float span) {
+    bf16* p = alloc<bf16>(n);
+    k_fill_bf16<<<1024, 256>>>(p, n, seed, lo, span);
+    return p;
+  }
+  kv16* kv16s(size_t n, uint32_t seed, float lo, float span) {
+    kv16* p = alloc<kv16>(n);
+    k_fill_kv<<<1024, 256>>>(p, n, seed, lo, span);
+    return p;
+  }
+  uint8_t* bytes(size_t n, uint32_t seed, uint8_t lo = 0, uint8_t span = 0) {
+    uint8_t* p = alloc<uint8_t>(n);
+    k_fill<<<1024, 256>>>(p, n, seed, lo, span);
+    return p;
+  }
+};
+
 // Launches of the benchmarks: a scratch laid out for kBenchScratchDefault (cuda_bench's main) or what a benchmark grew
 // it to (bench_scratch_reserve), the default options with this GPU's tuning table (cuda_bench's main), so what a
 // launch picks is what the engine picks here.
@@ -106,54 +186,78 @@ bool bench_scratch_reserve(int rows, int K, size_t fp4_parts = 0);
 // The most rows of a wide round the benchmarks take (one sequence's given drafts; the engine's most:
 // FLYX_MAX_WIDE_ROWS).
 constexpr int kWideBenchRows = 48;
-// A scratch of its own (in *mem, for cudaFree) whose rounds stage up to `values` values in 8 bits, K up to k_max,
-// and hold the partial sums of a wide round's launch (kRoundWideRows rows).
-inline Scratch round_scratch(size_t values, int k_max, void** mem) {
+// A scratch of its own in mem, for passes of `rows` rows of up to k_max values.
+inline Scratch pass_scratch(Buffers& mem, int rows, int k_max) {
+  const size_t bytes = scratch_bytes(rows, k_max);
+  return scratch_in(mem.alloc<uint8_t>(bytes), bytes, rows, k_max);
+}
+// One whose rounds stage up to `values` values in 8 bits, K up to k_max, and hold the partial sums of a wide round's
+// launch (kRoundWideRows rows).
+inline Scratch round_scratch(Buffers& mem, size_t values, int k_max) {
   ScratchRoom room;
   room.round_q8 = values;
   room.wide_rows = kRoundWideRows;
   const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
-  CK(cudaMalloc(mem, bytes));
-  CK(cudaMemset(*mem, 0, bytes));  // the tiles' counters start at zero
-  return scratch_carve(*mem, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+  // (zeroed: the tiles' counters start at zero)
+  return scratch_carve(mem.zeroed<uint8_t>(bytes), bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
 }
 
-// ms a call of f: three calls first, then the mean of `reps`.
+// ms a call of f, whose launches are on st: three calls first, then the mean of `reps`.
 template <class F>
-double time_ms(F&& f, int reps) {
+double time_ms(F&& f, int reps, cudaStream_t st = 0) {
   cudaEvent_t a, b;
   CK(cudaEventCreate(&a));
   CK(cudaEventCreate(&b));
   for (int i = 0; i < 3; ++i) f();
-  CK(cudaEventRecord(a));
+  CK(cudaEventRecord(a, st));
   for (int i = 0; i < reps; ++i) f();
-  CK(cudaEventRecord(b));
+  CK(cudaEventRecord(b, st));
   CK(cudaEventSynchronize(b));
   float ms = 0;
   CK(cudaEventElapsedTime(&ms, a, b));
-  cudaEventDestroy(a);
-  cudaEventDestroy(b);
+  CK(cudaEventDestroy(a));
+  CK(cudaEventDestroy(b));
   return ms / reps;
 }
 
-// us a replay of the graph `body` captures on st: three replays first, then the mean of `reps` in a row.
-template <class F>
-double graph_us(cudaStream_t st, F&& body, int reps) {
+// The launches `body` makes on st, captured as the engine captures a round's.
+struct Graph {
+  cudaStream_t st;
   cudaGraph_t graph;
   cudaGraphExec_t exec;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  body();
-  CK(cudaStreamEndCapture(st, &graph));
-  CK(cudaGraphInstantiate(&exec, graph, 0));
-  for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(exec, st));
-  CK(cudaStreamSynchronize(st));
-  const auto t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(exec, st));
-  CK(cudaStreamSynchronize(st));
-  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-  CK(cudaGraphExecDestroy(exec));
-  CK(cudaGraphDestroy(graph));
-  return us;
+  template <class F>
+  Graph(cudaStream_t st, F&& body) : st(st) {
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    body();
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+  }
+  Graph(const Graph&) = delete;
+  Graph& operator=(const Graph&) = delete;
+  ~Graph() {
+    CK(cudaGraphExecDestroy(exec));
+    CK(cudaGraphDestroy(graph));
+  }
+  void launch() const { CK(cudaGraphLaunch(exec, st)); }
+};
+// us a replay of the graph `body` captures on st (time_ms).
+template <class F>
+double graph_us(cudaStream_t st, F&& body, int reps) {
+  const Graph graph(st, body);
+  return 1e3 * time_ms([&] { graph.launch(); }, reps, st);
+}
+
+// The FNV-1a hash of n bytes, or of n values on the device: builds compare the bits their kernels give.
+inline uint64_t fnv1a(const void* p, size_t n, uint64_t h = 14695981039346656037ull) {
+  for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 1099511628211ull;
+  return h;
+}
+template <class T>
+uint64_t device_fnv1a(const T* d, size_t n, uint64_t h = 14695981039346656037ull) {
+  std::vector<T> v(n);
+  CK(cudaDeviceSynchronize());
+  CK(cudaMemcpy(v.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost));
+  return fnv1a(v.data(), n * sizeof(T), h);
 }
 
 inline void header() {
@@ -182,41 +286,81 @@ inline const char* block_type_name(int dtype) {
     if (t.dtype == dtype) return t.name;
   return nullptr;
 }
+// The type named so, or null.
+inline const BlockType* block_type(const std::string& name) {
+  for (const BlockType& t : kBlockTypes)
+    if (name == t.name) return &t;
+  return nullptr;
+}
 inline const Shape kBlockShapes[] = {{"mlp gate, up", 17408, 5120}, {"mlp down", 5120, 17408}, {"gdn out", 5120, 6144},
                                      {"attention q", 12288, 5120},  {"gdn qkv", 10240, 5120},  {"gdn z", 6144, 5120},
                                      {"attention k", 1024, 5120},   {"gdn a", 48, 5120},       {"head", 248320, 5120},
                                      {"4b gate, up", 9216, 2560},   {"4b down", 2560, 9216},   {"4b qkv", 8192, 2560},
                                      {"4b out", 2560, 4096},        {"4b gdn a", 32, 2560}};
 
-// Copies of a block matrix of `dtype` and N x K, more than L2 holds together (one of a head of more than 100000
-// columns), from random bytes: valid blocks of every type.
-inline std::vector<BlockMat> block_copies(int dtype, int N, int K) {
+// The bytes a block matrix of N x K takes, scales and all.
+inline size_t block_bytes(int dtype, int N, int K) {
   const BlockLayout l = blocks_layout(dtype);
-  const size_t blocks = size_t(N) * K / l.values, bytes = blocks * (l.stride + 2 * l.scales);
-  const size_t copies = N > 100000 ? 1 : (512ull << 20) / bytes + 1;
+  return size_t(N) * K / l.values * (l.stride + 2 * l.scales);
+}
+// A block matrix of random bytes, valid blocks of every type.
+inline BlockMat block_matrix(Buffers& mem, int dtype, int N, int K, uint32_t seed) {
+  const BlockLayout l = blocks_layout(dtype);
+  const size_t blocks = size_t(N) * K / l.values;
+  uint8_t* data = mem.bytes(blocks * l.stride, 101u + seed);
+  uint16_t* scales = nullptr;
+  if (l.scales) {
+    scales = mem.alloc<uint16_t>(blocks * l.scales);
+    k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + seed);
+  } else {
+    k_fill_block_heads<<<1024, 256>>>(data, blocks, l.stride, 7u + seed);
+  }
+  return {data, scales, dtype, N};
+}
+// Copies of one, more than L2 holds together (one of a head of more than 100000 columns).
+inline std::vector<BlockMat> block_copies(Buffers& mem, int dtype, int N, int K) {
+  const size_t copies = N > 100000 ? 1 : (512ull << 20) / block_bytes(dtype, N, K) + 1;
   std::vector<BlockMat> w;
-  for (size_t c = 0; c < copies; ++c) {
-    uint8_t* data;
-    uint16_t* scales = nullptr;
-    CK(cudaMalloc(&data, blocks * l.stride));
-    k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + uint32_t(c), 0, 0);
-    if (l.scales) {
-      CK(cudaMalloc(&scales, blocks * l.scales * 2));
-      k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c));
-    } else {
-      k_fill_block_heads<<<1024, 256>>>(data, blocks, l.stride, 7u + uint32_t(c));
-    }
-    w.push_back({data, scales, dtype, N});
+  for (size_t c = 0; c < copies; ++c) w.push_back(block_matrix(mem, dtype, N, K, uint32_t(c)));
+  return w;
+}
+inline std::vector<BlockMat> block_copies(Buffers& mem, const BlockType& t, const Shape& s) {
+  return block_copies(mem, t.dtype, s.N, s.K);
+}
+
+// Copies of an NVFP4 matrix N x K, every code pair `codes` and its scales and row factors finite: q[i]'s scales s[i]
+// lie after it.
+struct Fp4Copies {
+  std::vector<uint8_t*> q, s;
+  float* rs;
+  size_t bytes;  // a copy's codes and scales
+};
+inline Fp4Copies fp4_copies(Buffers& mem, int N, int K, size_t copies, int codes = 0x11) {
+  const size_t qb = size_t(N) * K / 2, sb = size_t(N) * K / 16;
+  Fp4Copies w{{}, {}, mem.zeroed<float>(N), qb + sb};
+  for (size_t i = 0; i < copies; ++i) {
+    w.q.push_back(mem.filled<uint8_t>(qb + sb, codes));
+    w.s.push_back(w.q.back() + qb);
+    CK(cudaMemset(w.s.back(), 0x38, sb));
   }
   return w;
 }
-inline std::vector<BlockMat> block_copies(const BlockType& t, const Shape& s) { return block_copies(t.dtype, s.N, s.K); }
-inline void free_copies(std::vector<BlockMat>& w) {
-  for (auto& m : w) {
-    cudaFree(const_cast<uint8_t*>(m.data));
-    cudaFree(const_cast<uint16_t*>(m.scales));
+
+// E experts N x K of random weights: NVFP4's planes, or a block type's with 8-bit inputs.
+inline ExpertMat expert_matrix(Buffers& mem, int dtype, int E, int N, int K, uint32_t seed = 0) {
+  ExpertMat W{};
+  W.n_experts = E;
+  W.N = N;
+  W.rs = mem.floats(E, 7u, 0.5f, 0.5f);
+  if (dtype == FLYX_DT_GGML_NVFP4) {
+    const size_t values = size_t(E) * N * K;
+    W.q = mem.bytes(values / 2, 101u + seed);
+    W.s = mem.bytes(values / 16, 103u + seed, 16, 32);
+  } else {
+    W.blk = block_matrix(mem, dtype, E * N, K, seed);
+    W.blk.q8 = true;
   }
-  w.clear();
+  return W;
 }
 
 // The experts kMoeRouteSets calls of `rows` rows take from a bank of E, top a row (top <= E): consecutive
@@ -243,31 +387,28 @@ inline int make_moe_routes(int* indices, int rows, int E, int top) {
   return distinct;
 }
 
-// Device buffers freed together.
-struct MoeBenchBuffers {
-  std::vector<void*> buffers;
-  template <class T>
-  T* alloc(size_t count) {
-    T* p;
-    CK(cudaMalloc(&p, count * sizeof(T)));
-    buffers.push_back(p);
-    return p;
+// The experts of `rows` rows, `top` distinct ones of E a row, drawn with weights 1 / (rank + 1)^0.8 of a shuffled bank.
+inline std::vector<int> zipf_routes(int rows, int E, int top) {
+  uint64_t seed = 0x9e3779b97f4a7c15ull;
+  auto next = [&] {
+    seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+    return seed;
+  };
+  std::vector<int> bank(E);
+  std::iota(bank.begin(), bank.end(), 0);
+  for (int i = E - 1; i > 0; --i) std::swap(bank[size_t(i)], bank[size_t(next() % uint64_t(i + 1))]);
+  std::vector<double> cdf(E);
+  double total = 0;
+  for (int i = 0; i < E; ++i) cdf[size_t(i)] = total += 1.0 / std::pow(double(i + 1), 0.8);
+  std::vector<int> routes(size_t(rows) * top);
+  for (int r = 0; r < rows; ++r) {
+    int* row = &routes[size_t(r) * top];
+    for (int k = 0; k < top; ++k) do {
+        const double u = double(next() >> 11) * (1.0 / 9007199254740992.0) * total;
+        row[k] = bank[size_t(std::lower_bound(cdf.begin(), cdf.end(), u) - cdf.begin())];
+      } while (std::find(row, row + k, row[k]) != row + k);
   }
-  template <class T>
-  T* zeroed(size_t count) {
-    T* p = alloc<T>(count);
-    CK(cudaMemset(p, 0, count * sizeof(T)));
-    return p;
-  }
-  ~MoeBenchBuffers() {
-    for (void* p : buffers) CK(cudaFree(p));
-  }
-};
-// n floats in [lo, lo + span), in mem.
-inline float* rand_f(MoeBenchBuffers& mem, size_t n, uint32_t seed, float lo, float span) {
-  float* p = mem.zeroed<float>(n);
-  k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
-  return p;
+  return routes;
 }
 
 // k_flush_l2's reads over a pool of 1 GiB in mem, two blocks an SM: `mb` megabytes a read (none where mb is 0 or
@@ -279,7 +420,7 @@ struct L2Flush {
   size_t words = 0, at = 0;
   unsigned blocks = 0;
 
-  L2Flush(MoeBenchBuffers& mem, int mb) {
+  L2Flush(Buffers& mem, int mb) {
     if (mb <= 0) return;
     pool = mem.zeroed<uint4>(kPoolWords);
     out = mem.zeroed<uint32_t>(1);
@@ -299,16 +440,80 @@ struct L2Flush {
   void restart() { at = 0; }
 };
 
-// cuda_bench tune [FAMILIES] [FILE...] (tune.cu): this GPU's tuning table.
-int tune(int argc, char** argv);
-void bench_graphs(int argc, char** argv);  // graphs.cu
-void bench_expert_cache();                 // expert_cache.cu
-int bench_paging(int argc, char** argv);   // paging.cu
-int bench_granules(int argc, char** argv);  // paging.cu
+// ---- the benchmarks --------------------------------------------------------------------------------
+enum Needs : unsigned {
+  kOwnMemory = 0,   // allocates what it needs itself
+  kScratch = 1,     // g_bench_scratch laid out for the fixed shapes; one whose shapes come from its arguments grows it
+  kCandidates = 2,  // every tuning candidate compiled (FLYX_TUNE_CANDIDATES)
+};
+struct Benchmark {
+  const char *name, *args, *what;
+  unsigned needs;
+  int (*run)(int argc, char** argv);  // the exit code
+};
+// false, and why on stderr, in a build without every tuning candidate.
+bool has_candidates(const char* name);
+inline const char* arg_or(int argc, char** argv, int i, const char* otherwise) { return argc > i ? argv[i] : otherwise; }
+// The items of a comma-separated list, and those of a list of numbers.
+inline std::vector<std::string> items(const std::string& list) {
+  std::vector<std::string> out;
+  std::stringstream in(list);
+  for (std::string item; std::getline(in, item, ',');)
+    if (!item.empty()) out.push_back(item);
+  return out;
+}
+inline std::vector<int> ints(const std::string& list) {
+  std::vector<int> out;
+  for (const std::string& item : items(list)) out.push_back(std::atoi(item.c_str()));
+  return out;
+}
+// The numbers given from argument i on, or `otherwise`.
+inline std::vector<int> ints_from(int argc, char** argv, int i, std::vector<int> otherwise) {
+  if (argc <= i) return otherwise;
+  std::vector<int> out;
+  for (; i < argc; ++i) out.push_back(std::atoi(argv[i]));
+  return out;
+}
+
+// The row counts of a list, each from lo to hi; a usage error otherwise.
+inline std::vector<int> parse_rows_csv(const std::string& s, int lo, int hi, const char* cmd) {
+  std::vector<int> rows;
+  for (const std::string& tok : items(s)) {
+    char* end = nullptr;
+    const long v = std::strtol(tok.c_str(), &end, 10);
+    if (!end || *end != '\0' || v < lo || v > hi) {
+      std::fprintf(stderr, "%s: invalid row count \"%s\" (expected %d..%d)\n", cmd, tok.c_str(), lo, hi);
+      std::exit(2);
+    }
+    rows.push_back(int(v));
+  }
+  if (rows.empty()) {
+    std::fprintf(stderr, "%s: empty row list\n", cmd);
+    std::exit(2);
+  }
+  return rows;
+}
+
+// A file's benchmarks, as `cuda_bench help` lists them.
+std::vector<Benchmark> gemm_benchmarks();      // gemm.cu
+std::vector<Benchmark> block_benchmarks();     // blocks.cu
+std::vector<Benchmark> moe_benchmarks();       // moe.cu
+std::vector<Benchmark> attention_benchmarks(); // attention.cu
+std::vector<Benchmark> head_benchmarks();      // heads.cu
+std::vector<Benchmark> hardware_benchmarks();  // hardware.cu
+// The benchmarks with a file of their own.
+int tune(int argc, char** argv);             // tune.cu; argv from its first argument on
+int cold_dot_bench(int argc, char** argv);   // cold_dot.cpp; likewise
+void bench_expert_cache();                   // expert_cache.cu
+void bench_graphs(int argc, char** argv);    // graphs.cu
+int bench_inkling(int argc, char** argv);    // inkling_prefill.cu
+void bench_loopctl(int argc, char** argv);   // loopctl.cu
+int bench_paging(int argc, char** argv);     // paging.cu
+int bench_granules(int argc, char** argv);   // paging.cu
+int bench_qwen4(int argc, char** argv);      // qwen4_bench.cu
 void bench_relflash(int argc, char** argv);  // relflash.cu
 void bench_relround(int argc, char** argv);  // relround.cu
 void bench_sublayer(int argc, char** argv);  // sublayer.cu
-void bench_loopctl(int argc, char** argv);  // loopctl.cu
 // The GPU's SM clock (MHz) and board power (W) now, from NVML's library, opened once (paging.cu): false where NVML
 // cannot say.
 bool gpu_clock_power(unsigned* sm_mhz, double* watts);

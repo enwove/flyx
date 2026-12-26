@@ -2952,11 +2952,17 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
 // tokens the same with the taps kept and without, over plain rounds that keep more rows than the taps hold, drafted
 // rounds after them, two rounds in flight, rounds of two sequences (launch_batch) on kept rows, a rewind into the last
 // round, a checkpoint restored and a prompt continued; and a prompt continued under a prefill plan that streams the
-// drafter's weights, which have no device pages outside its steps (its publish settles the rows kept).
+// drafter's weights, which have no device pages outside its steps (its publish settles the rows kept).  The same
+// script for the fold a drafted round leaves to the next (CUDA: Pass::fold_ahead, backend option fold_ahead=0 folds
+// in the round): every value those of each round folding its own.  And for the context step on the rows kept beside
+// the drafting (CUDA: backend option context_beside=1, a DFlash2 drafter's whose context projections take 8-bit inputs,
+// draft_weights=q8; a DSpine drafter's step runs ahead whatever the option): every value those of the step ahead of
+// the drafting (context_beside=0) on the same weights.
 void kept_taps_like_each_round(const std::string& model, const std::vector<int32_t>& prompt) {
   // Widths chosen every round (-1): the plain round's plan beside the drafted ones.
   auto kept = make(model, "cuda", true, g_block, KvFormat::binary16, "", false, 1024, -1);
   auto each = make(model, "cuda", true, g_block, KvFormat::binary16, "kept_taps=0", false, 1024, -1);
+  auto folded = make(model, "cuda", true, g_block, KvFormat::binary16, "fold_ahead=0", false, 1024, -1);
   auto kept_rows = [](Engine* e) {
     flyx_backend_abilities ab{};
     check(flyx_backend_query_abilities(e->api(), e->bmodel(), &ab) == 0, "kept taps: the backend's abilities");
@@ -3074,12 +3080,31 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
     if (!ok) out.push_back(-1);
     return out;
   };
-  int with_kept = 0, with_each = 0;
-  const std::vector<int64_t> a = script(kept.get(), &with_kept), b = script(each.get(), &with_each);
+  int with_kept = 0, with_each = 0, with_folded = 0;
+  const std::vector<int64_t> a = script(kept.get(), &with_kept), b = script(each.get(), &with_each),
+                             c = script(folded.get(), &with_folded);
   check(!a.empty() && a.back() != -1 && a == b && with_kept > 10,
         "kept taps: " + std::to_string(with_kept) + " drafted rounds, their drafts, confidences and tokens those of " +
             "every round's context step (" + std::to_string(a.size()) + " values against " +
             std::to_string(b.size()) + ")");
+  check(!a.empty() && a.back() != -1 && a == c,
+        "fold ahead: " + std::to_string(with_kept) + " drafted rounds, their drafts, confidences and tokens those of " +
+            "every round folding its own (" + std::to_string(a.size()) + " values against " +
+            std::to_string(c.size()) + ")");
+  {
+    auto beside = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=1", false,
+                       1024, -1);
+    auto ahead = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=0", false,
+                      1024, -1);
+    int with_beside = 0, with_ahead = 0;
+    const bool plans = beside->widths() == widths && ahead->widths() == widths;
+    const std::vector<int64_t> d = plans ? script(beside.get(), &with_beside) : std::vector<int64_t>{},
+                               e = plans ? script(ahead.get(), &with_ahead) : std::vector<int64_t>{};
+    check(plans && !d.empty() && d.back() != -1 && d == e && with_beside > 10,
+          "context beside: " + std::to_string(with_beside) + " drafted rounds on Q8_0 drafter weights, their drafts, " +
+              "confidences and tokens those of the step ahead of the drafting (" + std::to_string(d.size()) +
+              " values against " + std::to_string(e.size()) + (plans ? ")" : "; other round plans)"));
+  }
   const json streamed_drafter = json::array({{{"kind", "drafter_weights"}, {"keep", "streamed"}}});
   auto continued = [&](Engine* e) {
     Session s(e);

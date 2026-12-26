@@ -66,10 +66,13 @@ void test_non_target_gpu_isolation() {
     check(gdn_gated_norm_row_step(sku, 12) == 1 && gdn_gated_norm_row_step(sku, 63) == 1 &&
               gdn_gated_norm_row_step(sku, 64) == 4,
           "non-target GPU gdn_gated_norm step unchanged at 12/63/64");
-    // attention_rows defaults unchanged on non-target GPUs.
-    for (int r = 1; r <= 16; ++r) {
-      const auto ar = attention_rows_config(sku, r);
-      check(ar.max_warps == 8 && ar.min_blocks == 0, "non-target GPU retains default attention_rows launch bounds");
+    // The rows kernel's default launch and the generic key splits of a round where a table names none (the RTX
+    // 5090's own below).
+    if (sku != s_5090) {
+      for (int r = 1; r <= 16; ++r)
+        check(attention_rows_config(sku, r) == kAttentionRowsDefault,
+              "non-target GPU retains the default attention_rows launch");
+      check(round_splits_rule(sku, 24, 4, 256) == 0, "non-target GPU names no round splits");
     }
     // split-KV disabled on non-target GPUs.
     check(!flash_gqa_split_has_reachable(sku, 24, 4, 256, 4096, 32784), "non-target GPU has no split-KV rules");
@@ -77,18 +80,19 @@ void test_non_target_gpu_isolation() {
           "non-target GPU reserves 0 split-KV partials");
   }
 
-  // Non-target GPUs keep partial_history == 0 on all [[flash_gqa]] entries; RTX 5070 Ti enables it.
-  int saw_5070 = 0, saw_5090 = 0;
-  for (const auto& r : tables::kFlashGqa) {
-    if (r.sku == s_5070ti) {
-      ++saw_5070;
-      check(r.partial_history == 1, "RTX 5070 Ti [[flash_gqa]] enables partial_history");
-    } else if (r.sku >= 0) {
-      if (r.sku == s_5090) ++saw_5090;
-      check(r.partial_history == 0, "non-target GPU [[flash_gqa]] keeps partial_history == 0");
-    }
+  // The RTX 5090's own launches of the rows kernel by a round's rows, and its key splits for Qwen3.8's attention (24
+  // query heads over 4 K/V heads of 256 dims) alone.
+  for (int r = 1; r <= 16; ++r) {
+    const AttentionRowsConfig want = r <= 4    ? AttentionRowsConfig{8, 0, 3, 8}
+                                     : r <= 8  ? AttentionRowsConfig{6, 2, 2, 8}
+                                     : r <= 12 ? AttentionRowsConfig{6, 2, 2, 6}
+                                               : AttentionRowsConfig{6, 2, 2, 8};
+    check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
-  check(saw_5070 == 3 && saw_5090 >= 1, "verified [[flash_gqa]] entries on RTX 5070 Ti and RTX 5090");
+  check(round_splits_rule(s_5090, 24, 4, 256) == 85, "RTX 5090 splits Qwen3.8's attention rounds 85 ways");
+  check(round_splits_rule(s_5090, 16, 2, 256) == 0 && round_splits_rule(s_5090, 24, 4, 128) == 0 &&
+            round_splits_rule(s_5070ti, 24, 4, 256) == 0,
+        "round splits only for the shape and GPU a table names");
 }
 
 void test_split_kv_reachability_and_quote() {

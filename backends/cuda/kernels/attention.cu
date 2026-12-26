@@ -17,6 +17,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/strata_pack.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 #include <climits>
 
 namespace flyx::cuda {
@@ -229,7 +230,9 @@ __global__ void __launch_bounds__(32 * kPrepPassWarps)
 // verifying k rows gives each row the bits that decoding it alone gives.
 // window > 0: a row at position p sees only the keys j with |p - j| < window.
 // mma_from: a row of this many active keys or more is attention_rows_mma's (head dim 512 or sliding window): it
-// neither reads nor writes it.
+// neither reads nor writes it.  Launched as that kernel's dependent (attention_split): a block with none of the rows
+// leaves while it runs, but the first one, which waits for it first, so the combine after waits for both through this
+// kernel's end.
 // RT = 1 only for a tree round (its rows' round keys read from their ancestors' slots, tree_slot); RT = 4 has none of
 // that code.
 template <int HD, int RT>
@@ -264,7 +267,11 @@ __global__ void __launch_bounds__(128) k_attention(const float* q, const kv16* K
       hi = max(hi, ke[i]);
     }
   }
-  if (!mine) return;
+  if (!mine) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) pdl_wait();
+    return;
+  }
+  pdl_wait();  // q and the round's keys come from the kernels before
   const int orig_ks = ks[0], orig_ke = ke[0];
   if constexpr (RT == 1) {
     if (sw.state) {
@@ -1139,7 +1146,8 @@ int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
-int round_splits(int hd, int nkv) {
+int round_splits(const KernelOptions& o, int nh, int nkv, int hd) {
+  if (const int named = round_splits_rule(own_table(o), nh, nkv, hd)) return named;
   return hd <= 256 || nkv < 1 ? kRoundSplits : std::max(1, std::min(kRoundSplitsWide, device_sm_count() / nkv));
 }
 
@@ -1232,11 +1240,15 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     const int ring = window > 0 ? kv.ring : 0;
     if (ring > 0 && kv.sink > 0)
       throw std::logic_error("flyx-cuda: sliding-window ring attention expects sink == 0");
+    // After the tensor-core kernel, as its dependent (k_attention), where no gate is read: the combine reads the gate
+    // before it waits, so its writer is done before a plain launch here starts.
+    const bool dependent = from != INT_MAX && !gate && pdl_on(L);
     auto per_head = [&](auto kernel1, auto kernel4) {
       if (tree || sw.state) kernel1<<<grid, 128, 0, st>>>(q, Kc, Vc, nh, nkv, rows, causal, extra, scale, P, partial,
                                                           pos_add, window, splits, tree, sw, ring, from);
-      else kernel4<<<grid, 128, 0, st>>>(q, Kc, Vc, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, window,
-                                          splits, nullptr, SplitWindow{}, ring, from);
+      else launch_dependent_if(dependent, kernel4, grid, dim3(128), 0, -1, st, q, Kc, Vc, nh, nkv, rows, causal, extra,
+                               scale, P, partial, pos_add, window, splits, static_cast<const TreeRows*>(nullptr),
+                               SplitWindow{}, ring, from);
     };
     switch (hd) {
     case 32: per_head(k_attention<32, 1>, k_attention<32, 4>); break;

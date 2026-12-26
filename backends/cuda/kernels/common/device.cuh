@@ -225,16 +225,21 @@ __host__ __device__ inline uint8_t nvfp4_block_scale(float bmax, float gs) {
 // Four finite e4m3 bytes -> two packed binary16x2 words (exact for all 254 finite codes, including ±0 and subnormals;
 // callers only pass SATFINITE codes, never 0x7f/0xff NaN).  sm_89+ lowers to hardware cvt.rn.f16x2.e4m3x2; on Ampere
 // (sm_80/86) CUDA's software __nv_cvt_fp8x2_to_halfraw2 expands to ~25 bit-manipulation instructions and spills
-// registers inside k_flash_gqa.  Shifting each finite byte into a binary16 lane at exponent bias -8 and scaling by
+// registers inside a kernel of 255.  Shifting each finite byte into a binary16 lane at exponent bias -8 and scaling by
 // 2^8 (0x5c00 = 256.0h) produces identical binary16 bits in 4 branchless instructions.
-__device__ __forceinline__ void e4m3x4_to_f16bits_sw(uint32_t w, uint32_t out[2]) {
+// ... over 2^8, in the shifts alone.
+__device__ __forceinline__ void e4m3x4_to_f16bits_low(uint32_t w, uint32_t out[2]) {
   const uint32_t u0 = __byte_perm(w, 0u, 0x5140u);
   const uint32_t u1 = __byte_perm(w, 0u, 0x5342u);
-  const uint32_t r0 = ((u0 & 0x00800080u) << 8) | ((u0 & 0x007f007fu) << 7);
-  const uint32_t r1 = ((u1 & 0x00800080u) << 8) | ((u1 & 0x007f007fu) << 7);
+  out[0] = ((u0 & 0x00800080u) << 8) | ((u0 & 0x007f007fu) << 7);
+  out[1] = ((u1 & 0x00800080u) << 8) | ((u1 & 0x007f007fu) << 7);
+}
+__device__ __forceinline__ void e4m3x4_to_f16bits_sw(uint32_t w, uint32_t out[2]) {
+  uint32_t r[2];
+  e4m3x4_to_f16bits_low(w, r);
   const uint32_t s256 = 0x5c005c00u;
-  const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&r0), *reinterpret_cast<const __half2*>(&s256));
-  const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&r1), *reinterpret_cast<const __half2*>(&s256));
+  const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&r[0]), *reinterpret_cast<const __half2*>(&s256));
+  const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&r[1]), *reinterpret_cast<const __half2*>(&s256));
   out[0] = *reinterpret_cast<const uint32_t*>(&h0);
   out[1] = *reinterpret_cast<const uint32_t*>(&h1);
 }
@@ -326,6 +331,17 @@ __device__ __forceinline__ void e2m1x8_to_f16x8(uint32_t w, uint32_t out[4]) {
   out[3] = __byte_perm(0u, hb1, 0x7060u);
 }
 
+// The same values over 2^14 (exact), in shifts and masks: a code's exponent and mantissa bits are binary16's low exponent
+// bits and its first mantissa bit.  In the pairs (0, 4), (2, 6), (1, 5), (3, 7).
+__device__ __forceinline__ void e2m1x8_to_f16x8_low(uint32_t w, uint32_t out[4]) {
+  const uint32_t even = ((w << 4) & 0x80808080u) | ((w << 1) & 0x0E0E0E0Eu);  // byte b: value 2b's high byte
+  const uint32_t odd = (w & 0x80808080u) | ((w >> 3) & 0x0E0E0E0Eu);
+  out[0] = (even << 8) & 0xFF00FF00u;
+  out[1] = even & 0xFF00FF00u;
+  out[2] = (odd << 8) & 0xFF00FF00u;
+  out[3] = odd & 0xFF00FF00u;
+}
+
 // Eight E2M1 codes (nibble i = value i) -> eight floats (exact through binary16).
 __device__ __forceinline__ void e2m1x8_to_float(uint32_t w, float* f) {
   uint32_t h[4];
@@ -367,9 +383,9 @@ struct Out {
   float* f32 = nullptr;
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
   // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
-  // Written by put, put_q8 and put_q8_pairs where their ALSO is true: the producers handed it (rmsnorm_split,
-  // swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other kernel leaves the
-  // store out of its code.
+  // Written by put, put_q8, put_q8_groups and put_q8_pairs where their ALSO is true: the producers handed it
+  // (rmsnorm_split, swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other
+  // kernel leaves the store out of its code.
   float* also = nullptr;
 };
 
@@ -442,10 +458,16 @@ __device__ __forceinline__ uint32_t mxfp8_of(float v, int s) {
 // A warp's U groups of 32 values of the row side by side, so that one group's shuffles do not wait for the one
 // before it: group u at grp0 + grp_step u (in[u]: the row holds it), v[u] this lane's value of it (every lane of
 // the warp calls it).  put_q8 is its one-group case.
-template <bool CONTIGUOUS, int U>
+template <bool CONTIGUOUS, int U, bool ALSO = false>
 __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, int grp_step, const float (&v)[U],
                                               const bool (&in)[U]) {
   const int lane = threadIdx.x & 31;
+  if constexpr (ALSO)
+    if (o.also) {
+#pragma unroll
+      for (int u = 0; u < U; ++u)
+        if (in[u]) o.also[size_t(row) * o.q8_k + 32 * (grp0 + grp_step * u) + lane] = v[u];
+    }
   float m[U], dg[U];
   int p[U], s16[U];
 #pragma unroll
@@ -484,11 +506,9 @@ __device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, i
 // A warp's 32 values, lane l value 32 grp + l of the row (every lane of the warp calls it).
 template <bool CONTIGUOUS = false, bool ALSO = false>
 __device__ __forceinline__ void put_q8(const Out& o, int row, int grp, float v) {
-  if constexpr (ALSO)
-    if (o.also) o.also[size_t(row) * o.q8_k + 32 * grp + (threadIdx.x & 31)] = v;
   const float vs[1] = {v};
   const bool in[1] = {true};
-  put_q8_groups<CONTIGUOUS, 1>(o, row, grp, 0, vs, in);
+  put_q8_groups<CONTIGUOUS, 1, ALSO>(o, row, grp, 0, vs, in);
 }
 // A warp's 64 values in pairs, lane l values 2 l and 2 l + 1 from 64 pair_group of the row: lanes 0..15 the group
 // 2 pair_group, lanes 16..31 the next (every lane of the warp calls it).  Not named grp2: <windows.h> (dlgs.h), which
@@ -652,6 +672,21 @@ __device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint
       "{%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// D += A B on mma.m16n8k16 with binary16 accumulators, two to a register: GeForce tensor cores take half the time of
+// mma_f16's (tensor_cores_halve_f32).
+__device__ __forceinline__ void mma_f16_sum16(uint32_t* c, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+      : "+r"(c[0]), "+r"(c[1])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// mma_f16's accumulators += mma_f16_sum16's.
+__device__ __forceinline__ void add_f16x2(float* c, const uint32_t* c16) {
+  const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&c16[0]));
+  const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&c16[1]));
+  c[0] += x.x, c[1] += x.y, c[2] += y.x, c[3] += y.y;
 }
 
 // D (+)= A B on mma.m16n8k32: e4m3 inputs, fp32 accumulators (FP8 tensor cores: sm_89 and later; callers check
@@ -836,6 +871,27 @@ __device__ __forceinline__ void ldmatrix_x4_t(uint32_t* r, const void* smem) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(s));
+}
+
+// ldmatrix_x4 and ldmatrix_x4_t of a shared memory address.
+__device__ __forceinline__ void ldmatrix_x4_s(uint32_t* r, uint32_t s) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(s));
+}
+__device__ __forceinline__ void ldmatrix_x4_t_s(uint32_t* r, uint32_t s) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(s));
+}
+
+// 2^x on the SFU alone (results below 2^-126 flushed to zero: a probability that small adds nothing to a sum of at
+// least one, and binary16 P holds none below 2^-24).  exp2f gives the same bits for every result of 2^-126 or more
+// (its other instructions only make the smaller results subnormal).
+__device__ __forceinline__ float ex2_ftz(float x) {
+  float y;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
 }
 
 // An 8x8 matrix of 16-bit values transposed across the warp (an MMA's accumulator into a B operand).

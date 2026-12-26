@@ -486,7 +486,9 @@ warps = 16
 staged = 1
 # 8 rows on layers of few columns (the projections back to the hidden size):
 # two warps a column set, rows 0-3 and 4-7 (more warps in flight; the IQ types' best), and the rows through shared
-# memory a window of K at a time where all of them do not fit (the K types' best).  Every one gives the same bits.
+# memory a window of K at a time where all of them do not fit (the K types' best); two warps a column set of two
+# columns (twice the column sets of the type's unit: Q8_0's layers of up to 2048 columns).  Every one gives the same
+# bits.
 [[blocks_round]]
 rows = 8
 columns = 0
@@ -500,6 +502,13 @@ columns = 0
 ahead = 0
 warps = 16
 staged = 2
+[[blocks_round]]
+rows = 8
+columns = 2
+ahead = 0
+warps = 16
+staged = 1
+parts = 2
 
 # MoE layers' packed expert GEMMs with inputs in 8 bits on dp4a (k_moe_blocks_q8_dp4a: rounds, and passes of fewer
 # rows than its MMA kernel takes): the output columns a warp takes (gate/up pairs where the activation is fused) and
@@ -594,12 +603,9 @@ blocks_q8_runs = [
 # weighed by their layers, a type's own rule where it saves 25 us a round and 3%.  At one row a lane loads 2 groups
 # ahead or none, not 4: fewer groups in flight let more warps run; from 5 rows the K-quants' wide layers take the
 # tensor cores with the columns in the MMA (16 columns of a group an MMA, decoded once), the other types stay on dp4a,
-# whose decoding of a whole group a lane costs least.  The rules before these came from the 27B's two files alone and
-# gave every other type the tensor cores at 7 and 8 rows on layers wider than 6144: over every type, 36% more GEMM
-# time in 8-row rounds. IQ4_XS and Q6_K from 3 rows: the streams
-# split among a block's warps (RTX 5070 Ti, the 27B's layers from 1024 to 17408 columns, at 8
-# rows 0.55-0.74 of these rules' time for IQ4_XS, 0.72-0.94 for Q6_K, at 16 0.53-0.66 and 0.69-0.91; 1 and 2 rows
-# even). Q4_K and Q5_K on it were slower than these rules.
+# whose decoding of a whole group a lane costs least.  IQ4_XS and Q6_K from 3 rows: the streams split among a block's
+# warps (RTX 5070 Ti, the 27B's layers from 1024 to 17408 columns, at 8 rows 0.55-0.74 of the other rules' time for
+# IQ4_XS, 0.72-0.94 for Q6_K, at 16 0.53-0.66 and 0.69-0.91; 1 and 2 rows even; Q4_K and Q5_K are slower on it).
 blocks_round = [
   { types = ["IQ4_XS", "Q6_K"], rows = [3, 4], tensor_cores = "warps" },
   { types = ["IQ4_XS", "Q6_K"], rows = [5, 8], tensor_cores = "warps" },
@@ -716,7 +722,7 @@ mxfp4_bf16_pass = [
 # (gemm_q8_0_pass_takes, which also asks for weights of 1,024 columns or more and K a multiple of 64), fewer rows the
 # blocks_q8 rules' tiles: the same bits either way.  gpt-oss-20b-MXFP4's attention (Q8_0) with inputs in 8 bits,
 # lp.jsonl's prompt cut to N tokens in one pass (flyx bench --activations q8 -n 1 --no-spec, the settings alternating),
-# prefill ms with the pass from 256 rows / from 128 / without it, two RTX 5090s (RunPod; drivers 620.70.06 and
+# prefill ms with the pass from 256 rows / from 128 / without it, two RTX 5090s (drivers 620.70.06 and
 # 595.112.07; 4 runs): 128 tokens 10.87 / 11.71 / 10.81 and 10.69 / 11.64 / 10.71, 192 12.53 / 12.80 / 12.55 and 12.26
 # / 12.55 / 12.30, 256 14.30 / 14.26 / 14.32 and 14.00 / 14.01 / 13.96, 512 19.13 / 19.19 / 20.25 and 18.60 / 18.57 /
 # 19.57, 4,096 102.84 / 102.93 / 109.16 and 100.80 / 100.90 / 106.84; the second (6 runs) 13.34 at 224 tokens with the

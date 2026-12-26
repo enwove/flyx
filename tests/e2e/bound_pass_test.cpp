@@ -100,10 +100,11 @@ size_t count(const std::string& text, const std::string& key) {
   return n;
 }
 
-// One load: a session answers a prompt, then three more of its length, none sharing a token with another: the last
-// two (greedy, sampled) between the log's markers.  (The second one's rounds may capture graphs again: those the
-// first one's rounds ran were captured before its publishes.)  Fresh sessions answer the last two again, each first
-// prompt joining the bound decode layout.
+// One load: a session answers a prompt, then four more of its length, none sharing a prefix with another: the last
+// two (greedy, sampled) between the log's markers.  A round's graph is keyed by its head's way, so the two before
+// them are greedy and sampled too: both ways are captured before the markers.  (The second one's rounds may capture
+// graphs again: those the first one's rounds ran were captured before its publishes.)  Fresh sessions answer the last
+// two again, each first prompt joining the bound decode layout.
 struct Run {
   std::vector<int32_t> reused_greedy, reused_sampled, fresh_greedy, fresh_sampled;
   uint64_t session_bytes = 0, epoch_before = 0, epoch_after = 0;
@@ -144,12 +145,14 @@ Run run(const Model& m, int bound_rows, bool cache, const std::string& what, con
     }
     out.session_bytes = e->session_bytes();
     const auto first = test::seeded_prompt(30, 10, 7, 150), second = test::seeded_prompt(30, 30, 11, 150),
-               greedy = test::seeded_prompt(30, 90, 13, 150), sampled = test::seeded_prompt(30, 70, 17, 150);
+               third = test::seeded_prompt(30, 50, 19, 150), greedy = test::seeded_prompt(30, 90, 13, 150),
+               sampled = test::seeded_prompt(30, 70, 17, 150);
     Session s(e.get());
     require(s.init(&err), err);
     (void)reply(s, request(first, 16, false));
     const uint64_t misses = e->unified_planner().decode_layout_cache_misses();
     (void)reply(s, request(second, 16, false));
+    (void)reply(s, request(third, 16, true));
     std::fflush(stderr);
     out.epoch_before = e->plan_allocator().epoch();
     std::fputs(kBegin, stderr);
@@ -208,7 +211,7 @@ void model_cases(const Model& m) {
           what + ": bound_pass_rows=0: every prompt publishes its own layout (" + std::to_string(off.publishes) +
               " publishes)");
     check(on.session_bytes > off.session_bytes, what + ": a session's bytes count the workspace it keeps");
-    check(on.own_ws_passes >= (long long)on.bound_passes_all && on.bound_passes_all >= 3 && off.own_ws_passes < 0,
+    check(on.own_ws_passes >= (long long)on.bound_passes_all && on.bound_passes_all >= 4 && off.own_ws_passes < 0,
           what + ": those passes carved their workspace in the sequence's own memory (" +
               std::to_string(on.own_ws_passes) + " of " + std::to_string(on.bound_passes_all) +
               "), and bound_pass_rows=0 keeps none");
