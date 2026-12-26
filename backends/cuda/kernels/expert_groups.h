@@ -169,7 +169,7 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
                            int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
                            bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
                            const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
-                           int grouped_in = 0, bool act_ahead = false);
+                           int grouped_in = 0);
 
 // Fused gateless RELU2 prompt MMQ -> Q8 activation output (k_moe_q8_0_mmq_fast contiguous 128-col epilogue writing
 // int8 codes, per-32 scales, and optional half-group sums into MoeQ8Out inside rv.b.moe_act, 0-ULP bit-identical to

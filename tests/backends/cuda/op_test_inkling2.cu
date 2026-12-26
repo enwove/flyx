@@ -4565,25 +4565,15 @@ void test_moe_gu_units2() {
     }
 
     // Active PDL Rule 5 verification (write_late poisoning all producer-written buffers) for both U = 1 and U = 2:
-    //   A) DIRECT_R1 act_ahead=false: poisons q8_a, q8_d, eidx;
-    //   B1) DIRECT_R1 act_ahead=true: q8_a/q8_d pre-staged, poisons eidx;
-    //   B2) Full transitivity chain: write_late(logits, q8_a, q8_d) -> moe_route_counted(R=1) -> q8out(act_ahead=true);
-    //   C) !DIRECT_R1 R=16 grouped_in=4: poisons q8_a, q8_d, tasks, n_tasks, pairs on half-tied routes (BT=1/2/4).
+    //   A) DIRECT_R1: poisons q8_a, q8_d, eidx;
+    //   B) !DIRECT_R1 R=16 grouped_in=4: poisons q8_a, q8_d, tasks, n_tasks, pairs on half-tied routes (BT=1/2/4).
     if (H == 2048 || H == 256) {
       int8_t* d_q8a_src = dev<int8_t>(size_t(Rmax) * H);
       float* d_q8d_src = dev<float>(size_t(Rmax) * (H / 32));
       int* d_ids_src = dev<int>(Mmax);
-      int* d_ids_ref = dev<int>(Mmax);
       MoeTask* d_tasks_src = dev<MoeTask>(Mmax + E);
       int* d_ntasks_src = dev<int>(8);
       int* d_pairs_src = dev<int>(Mmax);
-      Vec logits_h(size_t(Rmax) * E);
-      for (auto& v : logits_h) v = 0.5 * double(int(rng() % 7) - 3);
-      float* d_logits_src = up(logits_h);
-      float* d_logits_live = dev<float>(size_t(Rmax) * E);
-      float* d_rw = dev<float>(Mmax);
-      uint32_t* d_rhist = dev<uint32_t>(E);
-      CK(cudaMemset(d_rhist, 0, size_t(E) * sizeof(uint32_t)));
       CK(cuda_copy(d_ids_src, ids_h[2].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
 
       moe_stage_q8(x, H, H, Rmax, sc, false, TL.st);
@@ -4591,7 +4581,7 @@ void test_moe_gu_units2() {
       CK(cuda_copy(d_q8a_src, sc.q8_a, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
       CK(cuda_copy(d_q8d_src, sc.q8_d, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
 
-      // Populate valid bm=4 grouped tasks for half-tied routes (ids_h[2]) so Test C can write them late.
+      // Populate valid bm=4 grouped tasks for half-tied routes (ids_h[2]) so Test B can write them late.
       ko.moe_situ = kSituFast;
       ko.moe_gu_units2 = false;
       const MoeQ8Out tmp_q = moe_q8_out_in(q8_one, Mmax, I, false);
@@ -4634,10 +4624,10 @@ void test_moe_gu_units2() {
           CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
           const MoeQ8Out ref1 = moe_q8_out_in(q8_one, top_k, I, sums);
           moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, ref1, &sc, L, true, BankRange{},
-                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0, false);
+                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
           CK(cudaDeviceSynchronize());
 
-          // Test A: DIRECT_R1 act_ahead=false with q8_a, q8_d, eidx all written late.
+          // Test A: DIRECT_R1 with q8_a, q8_d, eidx all written late.
           {
             CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
             const MoeQ8Out got = moe_q8_out_in(q8_two, top_k, I, sums);
@@ -4646,64 +4636,15 @@ void test_moe_gu_units2() {
                                     {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
             write_late(sp, 3, late_stream());
             moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got, &sc, L_late, true, BankRange{},
-                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0, false);
+                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
             CK(cudaStreamSynchronize(late_stream()));
             if (!check_q8(ref1, got, top_k, sums)) {
               pdl_ok = false;
-              if (pdl_bad.empty()) pdl_bad = std::string("A(R1 act_ahead=0) ") + c.act + " u2=" + std::to_string(int(u2));
+              if (pdl_bad.empty()) pdl_bad = std::string("A(R1 write_late) ") + c.act + " u2=" + std::to_string(int(u2));
             }
           }
 
-          // Test B1: DIRECT_R1 act_ahead=true with q8_a/q8_d ready and eidx written late.
-          {
-            CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(H), cudaMemcpyDeviceToDevice));
-            CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
-            CK(cudaDeviceSynchronize());
-            CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
-            const MoeQ8Out got = moe_q8_out_in(q8_two, top_k, I, sums);
-            const LateSpan sp{d_ids, d_ids_src, size_t(top_k) * sizeof(int)};
-            write_late(&sp, 1, late_stream());
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got, &sc, L_late, true, BankRange{},
-                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0, true);
-            CK(cudaStreamSynchronize(late_stream()));
-            if (!check_q8(ref1, got, top_k, sums)) {
-              pdl_ok = false;
-              if (pdl_bad.empty()) pdl_bad = std::string("B1(R1 act_ahead=1) ") + c.act + " u2=" + std::to_string(int(u2));
-            }
-          }
-
-          // Test B2: Full PDL Rule 5 transitivity chain:
-          //   write_late(logits, q8_a, q8_d) -> moe_route_counted(R=1) -> moe_bank_gate_up_q8out(R=1, act_ahead=true).
-          {
-            CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(H), cudaMemcpyDeviceToDevice));
-            CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
-            CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
-            const MoeQ8Out ref_rt = moe_q8_out_in(q8_one, top_k, I, sums);
-            moe_route_counted(d_logits_src, nullptr, 1, E, top_k, false, true, 1e-20f, 1.f, d_ids_ref, d_rw, d_rhist, L);
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_ref, 1, top_k, I, H, c.mact, ref_rt, &sc, L, true, BankRange{},
-                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0, false);
-            CK(cudaDeviceSynchronize());
-
-            CK(cudaMemsetAsync(d_ids, 0xff, size_t(top_k) * sizeof(int), late_stream()));
-            CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
-            const MoeQ8Out got = moe_q8_out_in(q8_two, top_k, I, sums);
-            const LateSpan sp[3] = {{d_logits_live, d_logits_src, size_t(E) * sizeof(float)},
-                                    {sc.q8_a, d_q8a_src, size_t(H)},
-                                    {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)}};
-            write_late(sp, 3, late_stream());
-            moe_route_counted(d_logits_live, nullptr, 1, E, top_k, false, true, 1e-20f, 1.f, d_ids, d_rw, d_rhist,
-                              L_late);
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got, &sc, L_late, true, BankRange{},
-                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0, true);
-            CK(cudaStreamSynchronize(late_stream()));
-            if (!check_q8(ref_rt, got, top_k, sums)) {
-              pdl_ok = false;
-              if (pdl_bad.empty())
-                pdl_bad = std::string("B2(R1 chain act_ahead=1) ") + c.act + " u2=" + std::to_string(int(u2));
-            }
-          }
-
-          // Test C: !DIRECT_R1 (R = 16, grouped_in = 4) with q8_a, q8_d, tasks, n_tasks, pairs all written late.
+          // Test B: !DIRECT_R1 (R = 16, grouped_in = 4) with q8_a, q8_d, tasks, n_tasks, pairs all written late.
           {
             CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
             CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -4713,7 +4654,7 @@ void test_moe_gu_units2() {
             CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
             const MoeQ8Out ref16 = moe_q8_out_in(q8_one, Mmax, I, sums);
             moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, ref16, &sc, L, true,
-                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4, false);
+                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
             CK(cudaDeviceSynchronize());
 
             CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
@@ -4725,21 +4666,21 @@ void test_moe_gu_units2() {
                                     {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
             write_late(sp, 5, late_stream());
             moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, got, &sc, L_late, true,
-                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4, false);
+                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
             CK(cudaStreamSynchronize(late_stream()));
             if (!check_q8(ref16, got, Mmax, sums)) {
               pdl_ok = false;
-              if (pdl_bad.empty()) pdl_bad = std::string("C(R16 write_late) ") + c.act + " u2=" + std::to_string(int(u2));
+              if (pdl_bad.empty()) pdl_bad = std::string("B(R16 write_late) ") + c.act + " u2=" + std::to_string(int(u2));
             }
           }
         }
       }
       std::printf("  %-4s %-56s %s\n", pdl_ok ? "ok" : "FAIL",
-                  (stag + " PDL write_late & R1 act_ahead transitivity").c_str(),
+                  (stag + " PDL write_late (R=1 & R=16)").c_str(),
                   pdl_ok ? "bit-identical" : ("BIT MISMATCH at " + pdl_bad).c_str());
       if (!pdl_ok) ++g_fail;
-      for (void* p : std::initializer_list<void*>{d_q8a_src, d_q8d_src, d_ids_src, d_ids_ref, d_tasks_src, d_ntasks_src,
-                                                  d_pairs_src, d_logits_src, d_logits_live, d_rw, d_rhist})
+      for (void* p : std::initializer_list<void*>{d_q8a_src, d_q8d_src, d_ids_src, d_tasks_src, d_ntasks_src,
+                                                  d_pairs_src})
         CK(cudaFree(p));
     }
 
