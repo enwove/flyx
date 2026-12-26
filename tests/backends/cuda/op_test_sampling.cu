@@ -1475,7 +1475,8 @@ void test_selector_walk_pairs() {
 // k in {1, 4, 8, 16, 17, 32}, depths in {1, 2, 4, 7, 15}, width in {1, 3, 7, 15}, ranks in {0, 37, 64, 256, 512, 2048}
 // (staged and un-staged, host-mapped codebooks), greedy and coupled sampling, both softcaps, calibrated and
 // uncalibrated, duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities, k=1 fallback
-// non-expansion, oracle chains, depths=0 fallback, and rank 0 leaving pairs untouched.
+// non-expansion, oracle chains, depths=0 fallback, rank 0 leaving pairs untouched, and CUDA graph capture/replay at
+// k=32 (take_smem > 48 KiB).
 void test_selector_tree_pairs() {
   std::printf("selector tree over its table of calibrated edges (selector_tree's pairs)\n");
   seed("selector tree pairs");
@@ -1789,12 +1790,120 @@ void test_selector_tree_pairs() {
     for (void* x : std::initializer_list<void*>{d_pred, d_succ, d_hid, d_hid_zero}) CK(cudaFree(x));
   }
 
+  // 3. CUDA graph capture & replay at k = 32, depths = 15, width = 15 (take_smem = 61312 B > 48 KiB):
+  //    verify 0-ULP bit-identical output against single-block k_selector_tree across greedy, coupled-sampled,
+  //    and oracle replays using the same captured graph.
+  bool graph_ok = true;
+  int graph_replays = 0;
+  {
+    constexpr int k = 32;
+    constexpr int depths = 15;
+    constexpr int width = 15;
+    constexpr int rank = 256;
+    const size_t n_cand = static_cast<size_t>(depths) * static_cast<size_t>(k);
+    const size_t n_hid = static_cast<size_t>(depths) * static_cast<size_t>(rank);
+    const size_t n_codebook = static_cast<size_t>(V) * static_cast<size_t>(rank);
+    const size_t out_int_bytes = static_cast<size_t>(max_rows) * sizeof(int);
+    const size_t out_flt_bytes = static_cast<size_t>(max_rows) * sizeof(float);
+
+    std::vector<int> cand(n_cand);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(n_cand, 2.0);
+    Vec hid = randv(n_hid, 0.5);
+    Vec pred = randv(n_codebook, 0.3);
+    Vec succ = randv(n_codebook, 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+
+    int* d_cand = up_plane(cand);
+    float* d_unary = up(unary);
+    float* d_hid = up(hid);
+    bf16* d_pred = up_bf16(pred);
+    bf16* d_succ = up_bf16(succ);
+    DevParams* d_Pg = dev<DevParams>(1);
+    DevGen* d_Gg = dev<DevGen>(1);
+
+    cudaStream_t st = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CK(cudaStreamCreate(&st));
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_two, t_two, st,
+                  3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_two, m_two, pairs);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&graph_exec, graph, 0));
+
+    struct ReplayCfg {
+      int position;
+      int anchor;
+      int oracle_len;
+      float temperature;
+      uint64_t seed;
+    };
+    const ReplayCfg replays[] = {
+        {41, 2711, 0, 0.f, 0ull},
+        {41, 2711, 0, 0.8f, 4242ull},
+        {57, 1337, 0, 0.7f, 99991ull},
+        {41, 2711, 50, 0.f, 0ull},
+    };
+    for (const ReplayCfg& rc : replays) {
+      DevParams cur_p{};
+      cur_p.position = rc.position;
+      cur_p.anchor = rc.anchor;
+      cur_p.oracle_len = rc.oracle_len;
+      DevGen cur_g{};
+      cur_g.temperature = rc.temperature;
+      cur_g.top_p = 1.f;
+      cur_g.top_k = 0;
+      cur_g.seed = rc.seed;
+
+      CK(cuda_copy(d_Pg, &cur_p, sizeof(cur_p), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_Gg, &cur_g, sizeof(cur_g), cudaMemcpyHostToDevice));
+      CK(cudaMemset(d_one, 0xff, out_int_bytes));
+      CK(cudaMemset(d_two, 0xff, out_int_bytes));
+      CK(cudaMemset(p_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(p_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(t_one, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(pairs, 0xff, pair_bytes));
+
+      selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_one, t_one, 0,
+                    3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_one, m_one);
+      CK(cudaDeviceSynchronize());
+
+      CK(cudaGraphLaunch(graph_exec, st));
+      CK(cudaStreamSynchronize(st));
+
+      const bool ok = bytes(d_one, out_int_bytes) == bytes(d_two, out_int_bytes) &&
+                      bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
+                      bytes(p_one, out_flt_bytes) == bytes(p_two, out_flt_bytes) &&
+                      bytes(m_one, out_flt_bytes) == bytes(m_two, out_flt_bytes);
+      if (!ok && diffs < 5) {
+        ++diffs;
+        std::printf("  diff [graph]: pos %d anchor %d oracle_len %d T %.2f\n", rc.position, rc.anchor, rc.oracle_len,
+                    double(rc.temperature));
+      }
+      graph_ok = graph_ok && ok;
+      ++graph_replays;
+    }
+
+    CK(cudaGraphExecDestroy(graph_exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ, d_Pg, d_Gg}) CK(cudaFree(x));
+  }
+
   std::printf("  %-4s selector_tree over pairs == single-block k_selector_tree, byte for byte (%d trees)\n",
               sweep_ok ? "ok" : "FAIL", sweep_runs);
   g_fail += !sweep_ok;
   std::printf("  %-4s selector_tree edge cases (duplicates, ties, -inf/NaN/q=1, oracle, depth 0) (%d trees)\n",
               edge_ok ? "ok" : "FAIL", edge_runs);
   g_fail += !edge_ok;
+  std::printf("  %-4s selector_tree CUDA graph capture/replay at k=32 (take_smem > 48 KiB, %d replays)\n",
+              graph_ok ? "ok" : "FAIL", graph_replays);
+  g_fail += !graph_ok;
   std::printf("  %-4s rank 0 / oracle / depth 0: pairs table untouched\n",
               (rank0_untouched && oracle_untouched && depth0_untouched) ? "ok" : "FAIL");
   g_fail += !(rank0_untouched && oracle_untouched && depth0_untouched);

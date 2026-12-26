@@ -823,10 +823,10 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
 // depth before (the anchor at d == 0, or cand[(d - 1) * k + p] for p in [0, k) at d >= 1), precomputes the k
 // calibrated edge values matching k_selector_tree bit for bit into pairs[(d ? 1 + (d - 1) * k + p : 0) * k + c].
 // rank > 0, k <= kWalkPairMax.  grid (eff_depths, kWalkPairGroups), block 32 * k (warp c scores candidate c).
-__global__ void k_selector_tree_pairs(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
-                                      int rank, const bf16* pred, const bf16* succ, float softcap, int softcap_mode,
-                                      const DevGen* G, const flyx_tree_calibration* calib, float* pairs, int per,
-                                      int stage) {
+__global__ void __launch_bounds__(32 * kWalkPairMax)
+    k_selector_tree_pairs(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
+                          const bf16* pred, const bf16* succ, float softcap, int softcap_mode, const DevGen* G,
+                          const flyx_tree_calibration* calib, float* pairs, int per, int stage) {
   pdl_trigger();
   if (P->oracle_len > 0) return;  // the oracle's chain: k_selector_tree_take's
   const int d = int(blockIdx.x);
@@ -895,9 +895,10 @@ __global__ void k_selector_tree_pairs(const DevParams* P, const int* cand, const
 // shared memory across 256 threads, then warp 0 runs k_selector_tree's exact best-first expansion (each expanded node
 // copying its k edges into its own val[n * k + c] row so duplicate-token siblings never alias), tie-breaking,
 // edge-probability inversion, and chain-first TreeRows write.
-__global__ void k_selector_tree_take(const DevParams* P, const int* cand, int k, const float* pairs, int width,
-                                     int eff_depths, const int* oracle, int* drafts, TreeRows* tree,
-                                     const flyx_tree_calibration* calib, float* prob_out, float* margin_out) {
+__global__ void __launch_bounds__(256)
+    k_selector_tree_take(const DevParams* P, const int* cand, int k, const float* pairs, int width, int eff_depths,
+                         const int* oracle, int* drafts, TreeRows* tree, const flyx_tree_calibration* calib,
+                         float* prob_out, float* margin_out) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
   __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], row_cand_p[kRows], order[kRows], at[kRows];
