@@ -284,8 +284,7 @@ void apply_environment(EngineOptions* o) {
   if (o->activations.empty()) o->activations = os::getenv_str(env::kActivations);
   const std::string env_opts = os::getenv_str(env::kBackendOptions);
   if (!env_opts.empty()) o->backend_options = o->backend_options.empty() ? env_opts : env_opts + "," + o->backend_options;
-  if (!o->chat_native_given)
-    if (const auto v = os::env_bool(env::kChatNative)) o->chat_native = *v;
+  if (const auto v = os::env_bool(env::kChatNative)) o->chat_native = *v;
   if (!o->lookup_given)
     if (const auto v = os::env_bool(env::kLookup)) o->lookup = *v;
   if (!o->draft_trees_given)
@@ -295,8 +294,7 @@ void apply_environment(EngineOptions* o) {
     }
   if (!o->adaptive_given)
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
-  if (!o->learn_costs_given)
-    if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
+  if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
   if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
