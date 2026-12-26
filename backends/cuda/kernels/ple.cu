@@ -1,9 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/hyper_connection.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -18,6 +20,8 @@ namespace {
 
 __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, const DevParams* p,
                           const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.y, head = blockIdx.x * blockDim.x + threadIdx.x, heads = (b.ngram - 1) * b.heads_per_order;
   if (head >= heads) return;
   const int depth = tree_depth(tree, r), width = b.streams * b.hidden, hist = (b.taps - 1) * b.dilation;
@@ -48,11 +52,11 @@ __device__ float unpack(const uint8_t* src, int dtype, int d, float scale) {
   const float delta = __half2float(*reinterpret_cast<const __half*>(src));
   if (q8) return delta * reinterpret_cast<const int8_t*>(src + 2)[lane];
   if (q5_1 || q4_1) {  // a step and a minimum (unsloth's Qwen4 UD-Q5_K_* tables are Q5_1): delta * q + min
-    const float min = __half2float(*reinterpret_cast<const __half*>(src + 2));
+    const float min_v = __half2float(*reinterpret_cast<const __half*>(src + 2));
     const uint8_t packed = src[(q5_1 ? 8 : 4) + lane % 16];
     const int low = lane < 16 ? packed & 15 : packed >> 4;
     const int high = q5_1 ? ((src[4 + lane / 8] >> (lane % 8)) & 1) << 4 : 0;
-    return delta * float(low + high) + min;
+    return delta * float(low + high) + min_v;
   }
   const uint8_t packed = src[(q5 ? 6 : 2) + lane % 16];
   const int low = lane < 16 ? packed & 15 : packed >> 4;
@@ -61,8 +65,85 @@ __device__ float unpack(const uint8_t* src, int dtype, int d, float scale) {
   return delta * (low + high - (q5 ? 16 : 8));
 }
 
-__global__ void decode_rows(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count,
-                            float* out, float scale) {
+// Warp-per-32-value-block coalesced decode (width % 32 == 0): lane 0 reads ids[slot] once, and for GGML block dtypes
+// lanes 0..(blk_bytes/2 - 1) issue a single coalesced uint16_t warp load covering the entire 18..34 byte block from
+// mapped host RAM or VRAM, broadcasting delta/min/qh/qs via __shfl_sync with 0 redundant PCIe metadata reads and
+// 0-ULP bit-identical float32 output to scalar unpack().
+__global__ void decode_rows_warp(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count,
+                                 float* out, float scale) {
+  pdl_wait();
+  pdl_trigger();
+  const int lane = threadIdx.x & 31;
+  const int nblks = width >> 5;
+  const size_t total_blks = size_t(count) * size_t(nblks);
+  const size_t warp_id = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+  const size_t warp_stride = (size_t(gridDim.x) * blockDim.x) >> 5;
+
+  for (size_t blk_idx = warp_id; blk_idx < total_blks; blk_idx += warp_stride) {
+    const int slot = int(blk_idx / size_t(nblks));
+    const int b = int(blk_idx - size_t(slot) * size_t(nblks));
+    const int row = ids ? __shfl_sync(0xffffffffu, lane == 0 ? ids[slot] : 0, 0) : slot;
+    const uint8_t* row_ptr = table + size_t(row) * stride;
+    float val;
+    if (dtype == FLYX_DT_F32) {
+      val = reinterpret_cast<const float*>(row_ptr)[b * 32 + lane];
+    } else if (dtype == FLYX_DT_F16) {
+      val = __half2float(reinterpret_cast<const __half*>(row_ptr)[b * 32 + lane]);
+    } else if (dtype == FLYX_DT_BF16) {
+      val = __bfloat162float(reinterpret_cast<const bf16*>(row_ptr)[b * 32 + lane]);
+    } else if (dtype == FLYX_DT_F8E4M3) {
+      val = e4m3_to_float(row_ptr[b * 32 + lane]) * scale;
+    } else {
+      const bool q8 = dtype == FLYX_DT_GGML_Q8_0, q5 = dtype == FLYX_DT_GGML_Q5_0;
+      const bool q5_1 = dtype == FLYX_DT_GGML_Q5_1, q4_1 = dtype == FLYX_DT_GGML_Q4_1;
+      const int blk_bytes = q8 ? 34 : q5 ? 22 : q5_1 ? 24 : q4_1 ? 20 : 18;
+      const int n_u16 = blk_bytes >> 1;
+      const uint16_t* blk16 = reinterpret_cast<const uint16_t*>(row_ptr + size_t(b) * size_t(blk_bytes));
+      const uint32_t word = lane < n_u16 ? uint32_t(blk16[lane]) : 0u;
+      const float delta = __half2float(__ushort_as_half(uint16_t(__shfl_sync(0xffffffffu, word, 0))));
+      if (q8) {
+        const uint32_t pair = __shfl_sync(0xffffffffu, word, 1 + (lane >> 1));
+        const int8_t q = static_cast<int8_t>(static_cast<uint8_t>((pair >> ((lane & 1) << 3)) & 0xffu));
+        val = delta * q;
+      } else if (q5_1 || q4_1) {
+        const float min_v = __half2float(__ushort_as_half(uint16_t(__shfl_sync(0xffffffffu, word, 1))));
+        const int qs_off = q5_1 ? 4 : 2;
+        const int qi = lane & 15;
+        const uint32_t pair = __shfl_sync(0xffffffffu, word, qs_off + (qi >> 1));
+        const uint32_t packed = (pair >> ((qi & 1) << 3)) & 0xffu;
+        const int low = lane < 16 ? int(packed & 15u) : int(packed >> 4);
+        int high = 0;
+        if (q5_1) {
+          const uint32_t qh = __shfl_sync(0xffffffffu, word, 2 + (lane >> 4));
+          high = int((qh >> (lane & 15)) & 1u) << 4;
+        }
+        val = delta * float(low + high) + min_v;
+      } else {
+        const int qs_off = q5 ? 3 : 1;
+        const int qi = lane & 15;
+        const uint32_t pair = __shfl_sync(0xffffffffu, word, qs_off + (qi >> 1));
+        const uint32_t packed = (pair >> ((qi & 1) << 3)) & 0xffu;
+        const int low = lane < 16 ? int(packed & 15u) : int(packed >> 4);
+        if (dtype == FLYX_DT_GGML_IQ4_NL) {
+          val = delta * ggml::kvalues_iq4nl[low];
+        } else {
+          int high = 0;
+          if (q5) {
+            const uint32_t qh = __shfl_sync(0xffffffffu, word, 1 + (lane >> 4));
+            high = int((qh >> (lane & 15)) & 1u) << 4;
+          }
+          val = delta * (low + high - (q5 ? 16 : 8));
+        }
+      }
+    }
+    out[blk_idx * 32 + lane] = val;
+  }
+}
+
+__global__ void decode_rows_scalar(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count,
+                                   float* out, float scale) {
+  pdl_wait();
+  pdl_trigger();
   for (size_t at = size_t(blockIdx.x) * blockDim.x + threadIdx.x; at < size_t(count) * width;
        at += size_t(gridDim.x) * blockDim.x) {
     const int slot = int(at / width);
@@ -71,6 +152,8 @@ __global__ void decode_rows(const uint8_t* table, size_t stride, int dtype, int 
 }
 
 __global__ void gates(const float* k, const float* q, const float* v, int h, int streams, float* y) {
+  pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.y, c = blockIdx.x;
   const size_t off = (size_t(r) * streams + c) * h;
   float total = 0;
@@ -91,6 +174,8 @@ __device__ __forceinline__ void wide_store(bf16* p, float v) { *p = __float2bflo
 template <class WideT>
 __global__ void convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, WideT* wide,
                          const int* tokens, const DevParams* p, const TreeRows* tree, bool round) {
+  pdl_wait();
+  pdl_trigger();
   const int d = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y, W = b.hidden * b.streams, S = W + 1;
   if (d > W) return;
   const int depth = tree_depth(tree, r), hist = (b.taps - 1) * b.dilation;
@@ -114,6 +199,8 @@ __global__ void convolve(flyx_ple_block b, PleWindow w, const float* weights, co
 // Each lane owns one channel. Ascending destinations preserve the input when prefill updates its slot in place.
 __global__ void save_window(PleWindow w, const float* u, int stride, int hist, int n, int sel, const DevParams* p,
                             bool round) {
+  pdl_wait();
+  pdl_trigger();
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= stride || (round && p->stopped)) return;
   float* dst = w.win + size_t(slot_of(p, sel)) * w.w_stride;
@@ -125,6 +212,8 @@ __global__ void save_window(PleWindow w, const float* u, int stride, int hist, i
 }
 
 __global__ void compact_replay(PleWindow w, int channels, const DevParams* p, const TreeRows* tree) {
+  pdl_wait();
+  pdl_trigger();
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
   if (d >= channels || !tree_on(tree) || p->noop) return;
   float* row = w.replay + size_t(replay_slot_of(p, kSlotLast)) * w.r_stride + d;
@@ -133,36 +222,69 @@ __global__ void compact_replay(PleWindow w, int channels, const DevParams* p, co
 }  // namespace
 
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st) {
+              const TreeRows* tree, cudaStream_t st, const Launch* L) {
   if (!tokens && rows != 1) throw std::logic_error("ple_hash: null tokens requires rows == 1");
-  hash_rows<<<dim3(((b.ngram - 1) * b.heads_per_order + 31) / 32, rows), 32, 0, st>>>(b, w, tokens, ids, p, tree);
+  const int heads = (b.ngram - 1) * b.heads_per_order;
+  if (rows <= 0 || heads <= 0) return;
+  launch_dependent_if(L && pdl_on(*L), hash_rows, dim3((heads + 31) / 32, rows), dim3(32), 0, -1, st, b, w, tokens,
+                      ids, p, tree);
 }
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
-                cudaStream_t st, float scale) {
-  const int grid = int(std::min<size_t>(65535, (size_t(count) * width + 255) / 256));
-  decode_rows<<<grid, 256, 0, st>>>(table, stride, dtype, width, ids, count, out, scale);
+                cudaStream_t st, float scale, const Launch* L) {
+  if (count <= 0 || width <= 0) return;
+  const bool dep = L && pdl_on(*L);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(table);
+  const bool aligned = dtype == FLYX_DT_F8E4M3 ? true
+                       : dtype == FLYX_DT_F32  ? ((addr & 3u) == 0 && (stride & 3u) == 0)
+                                               : ((addr & 1u) == 0 && (stride & 1u) == 0);
+  if ((width & 31) == 0 && aligned) {
+    const size_t total_blks = size_t(count) * size_t(width >> 5);
+    const int grid = int(std::min<size_t>(65535, (total_blks + 3) / 4));
+    launch_dependent_if(dep, decode_rows_warp, dim3(grid), dim3(128), 0, -1, st, table, stride, dtype, width, ids,
+                        count, out, scale);
+    return;
+  }
+  const int grid = int(std::min<size_t>(65535, (size_t(count) * size_t(width) + 255) / 256));
+  launch_dependent_if(dep, decode_rows_scalar, dim3(grid), dim3(256), 0, -1, st, table, stride, dtype, width, ids,
+                      count, out, scale);
 }
-void ple_gates(const float* k, const float* q, const float* v, int h, int streams, int rows, float* y,
-               cudaStream_t st) {
-  gates<<<dim3(streams, rows), 256, 0, st>>>(k, q, v, h, streams, y);
+void ple_gates(const float* k, const float* q, const float* v, int h, int streams, int rows, float* y, cudaStream_t st,
+               const Launch* L) {
+  if (rows <= 0 || streams <= 0) return;
+  launch_dependent_if(L && pdl_on(*L), gates, dim3(streams, rows), dim3(256), 0, -1, st, k, q, v, h, streams, y);
 }
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next, int snap,
-                  int snap_rows, cudaStream_t st) {
+                  int snap_rows, cudaStream_t st, const Launch* L) {
+  if (rows <= 0) return;
   const int stride = b.hidden * b.streams + 1, blocks = (stride + 255) / 256, hist = (b.taps - 1) * b.dilation;
-  convolve<float><<<dim3(blocks, rows), 256, 0, st>>>(b, w, weights, y, u, wide, tokens, p, tree, round);
-  if (snap >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, snap_rows, snap, p, false);
-  if (next >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, rows, next, p, round);
+  const bool dep = L && pdl_on(*L);
+  launch_dependent_if(dep, convolve<float>, dim3(blocks, rows), dim3(256), 0, -1, st, b, w, weights, y, u, wide,
+                      tokens, p, tree, round);
+  if (snap >= 0)
+    launch_dependent_if(dep, save_window, dim3(blocks), dim3(256), 0, -1, st, w, u, stride, hist, snap_rows, snap, p,
+                        false);
+  if (next >= 0)
+    launch_dependent_if(dep, save_window, dim3(blocks), dim3(256), 0, -1, st, w, u, stride, hist, rows, next, p, round);
 }
 void ple_convolve_bf16(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, bf16* wide16,
                        const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
-                       int snap, int snap_rows, cudaStream_t st) {
+                       int snap, int snap_rows, cudaStream_t st, const Launch* L) {
+  if (rows <= 0) return;
   const int stride = b.hidden * b.streams + 1, blocks = (stride + 255) / 256, hist = (b.taps - 1) * b.dilation;
-  convolve<bf16><<<dim3(blocks, rows), 256, 0, st>>>(b, w, weights, y, u, wide16, tokens, p, tree, round);
-  if (snap >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, snap_rows, snap, p, false);
-  if (next >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, rows, next, p, round);
+  const bool dep = L && pdl_on(*L);
+  launch_dependent_if(dep, convolve<bf16>, dim3(blocks, rows), dim3(256), 0, -1, st, b, w, weights, y, u, wide16,
+                      tokens, p, tree, round);
+  if (snap >= 0)
+    launch_dependent_if(dep, save_window, dim3(blocks), dim3(256), 0, -1, st, w, u, stride, hist, snap_rows, snap, p,
+                        false);
+  if (next >= 0)
+    launch_dependent_if(dep, save_window, dim3(blocks), dim3(256), 0, -1, st, w, u, stride, hist, rows, next, p, round);
 }
-void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
-  compact_replay<<<(channels + 255) / 256, 256, 0, st>>>(w, channels, p, tree);
+void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                 const Launch* L) {
+  if (channels <= 0) return;
+  launch_dependent_if(L && pdl_on(*L), compact_replay, dim3((channels + 255) / 256), dim3(256), 0, -1, st, w, channels,
+                      p, tree);
 }
 }  // namespace flyx::cuda

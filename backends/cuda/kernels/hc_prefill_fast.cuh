@@ -33,7 +33,7 @@ void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int 
 // ple_convolve on bf16 streams: wide16 = wide16 + (y + silu(conv)), the float32 sum rounded once.
 void ple_convolve_bf16(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, bf16* wide16,
                        const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
-                       int snap, int snap_rows, cudaStream_t st);
+                       int snap, int snap_rows, cudaStream_t st, const Launch* L = nullptr);
 
 // The one-CTA-a-row scatter + per-stream norm (k_hc_row): a pass's rows (more than FLYX_MAX_ROWS, no round), up to
 // kHcRowMaxStreams streams of a hidden width that is a multiple of 32 up to kHcRowMaxHidden.  A row's CTA reads its

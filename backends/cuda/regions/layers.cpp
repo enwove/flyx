@@ -4309,34 +4309,56 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   cudaStream_t st = rv.L.st;
   if (ps.batch && !b.table)  // (no model with such a block shares a round: batch_hc.cpp hc_model)
     throw std::logic_error("ple_layer: a shared round on a PLE table off the device");
-  if (b.table) {
-    // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
-    if (ps.batch) ple_hash_seqs(ps, b);
-    else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
-    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
-  } else if (ps.ple_preloaded) {
-    s->ple_prefetch.decode_preloaded(ps, b);
-  } else if (ps.round) {
-    s->ple_prefetch.materialize_round(ps, b);
+  // When b.table is directly addressable (mapped host RAM or VRAM) and fused + side_stream is on, fork ple_hash +
+  // ple_decode onto L.side so its PCIe/VRAM decode overlaps the deferred HC scatter + query RMSNorm on st.  Both
+  // branches touch strictly disjoint buffers (ple_ids/ple_embed vs hc_wide/hc_norm/wide_copy; neither touches
+  // L.scratch) and L.side joins before gemm(key)/gemm(value) consume ple_embed (fusion=0 stays sequential).
+  const bool ple_side = fused && b.table && rv.L.side && rv.L.side->st && opts(rv.L).side_stream;
+  auto run_query_norm = [&] {
+    if (do_scat && w16)
+      hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
+                              rv.L, false, false, nullptr, wide_copy);
+    else if (do_scat)
+      hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C,
+                         H, rv.L, false, false, nullptr);
+    else if (w16)
+      hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
+                              rv.L);
+    else
+      hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st, &rv.L);
+  };
+  if (ple_side) {
+    Launch on = rv.L;
+    on.st = rv.L.side->st;
+    on.side = nullptr;
+    CK(cudaEventRecord(rv.L.side->fork, st));
+    CK(cudaStreamWaitEvent(on.st, rv.L.side->fork, 0));
+    if (ps.batch) ple_hash_seqs(ps, b, &on);
+    else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
+    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
+    CK(cudaEventRecord(rv.L.side->join, on.st));
+    run_query_norm();
+    CK(cudaStreamWaitEvent(st, rv.L.side->join, 0));
   } else {
-    s->ple_prefetch.materialize(ps, b);
+    if (b.table) {
+      // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
+      if (ps.batch) ple_hash_seqs(ps, b, &rv.L);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st, &rv.L);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale, &rv.L);
+    } else if (ps.ple_preloaded) {
+      s->ple_prefetch.decode_preloaded(ps, b);
+    } else if (ps.round) {
+      s->ple_prefetch.materialize_round(ps, b);
+    } else {
+      s->ple_prefetch.materialize(ps, b);
+    }
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
-  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st);
-  if (do_scat && w16)
-    hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
-                            rv.L, false, false, nullptr, wide_copy);
-  else if (do_scat)
-    hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C,
-                       H, rv.L, false, false, nullptr);
-  else if (w16)
-    hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
-                            rv.L);
-  else
-    hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
-  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
-  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
+  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st, &rv.L);
+  if (!ple_side) run_query_norm();
+  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st, &rv.L);
+  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st, &rv.L);
   if (ps.batch) return ple_convolve_seqs(ps, b);  // (each sequence's rows through its own token window)
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   // As every state's: a plain round writes the next window in the pass, a round with drafts at commit (an adaptive
@@ -4344,10 +4366,10 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   const int next = !ps.round ? kSlotCur : ps.p->width == 0 ? kSlotNext : -1;
   if (w16)
     ple_convolve_bf16(b.dims, window, b.conv, buf.proj, buf.ple_input, wide16_of(buf), buf.tokens, R, s->P, tree,
-                      ps.round, next, snap, s->pass_snap - s->position, st);
+                      ps.round, next, snap, s->pass_snap - s->position, st, &rv.L);
   else
     ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round,
-                 next, snap, s->pass_snap - s->position, st);
+                 next, snap, s->pass_snap - s->position, st, &rv.L);
 }
 
 void flush_pending_hc_scatter(const Pass& ps) {
@@ -4591,6 +4613,25 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   if (fused) {
     const bool stage_down =
         pass_up ? stage_rows : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
+    const bool down_q8 = !fast_hc_down_i8 && stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 &&
+                         L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
+                         (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
+                         down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
+                         (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
+    const bool inj_q8 = down_q8 && hc.phase == FLYX_HC_MIX && !stacked_di && hc.inject.packed() &&
+                        hc.inject.blk.size() == 1 && hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
+                        hc.inject.blk[0].q8 && (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
+    const bool inject_staged_decode =
+        hc.phase == FLYX_HC_MIX && !stacked_di && stage_down && down_w.q8_inputs() == hc.inject.q8_inputs() &&
+        can_stage_lin(hc.inject, W, R, L);
+    // Decode skip_norm: when down (and inject, if any) reads only L.scratch and hc_up_mix_q8 is the sole reader of
+    // normalized streams, skip writing/reading [R][streams * H] float32 hc_norm; scatter+rmsnorm writes only [R][streams]
+    // inv_rms into b.hc_norm and hc_up_mix_q8 recomputes __fmul_rn(hc_wide * inv_rms, offset + norm_w) in registers
+    // (0-ULP bit-identical; hc_norm is node-local scratch, never read outside hc_layer).
+    const bool decode_skip_norm = !pass_up && use_up_mix && !up_bf16 && !w16 && !ps.capture && stage_down &&
+                                  b.hc_wide != nullptr && b.hc_norm != nullptr && hc.norm.w != nullptr &&
+                                  (hc.phase != FLYX_HC_MIX || stacked_di || inj_q8 || inject_staged_decode);
+    const bool norm_skip = skip_norm || decode_skip_norm;
     // Wave 13A-1 + 13A-2: on large bf16-stream HC_MIX passes with stacked Q8_0 down_inject (rank = 256, streams <= 4),
     // scatter+norm writes per-row INT8 straight into sc->q8 / sc->row_scale (0 q8_scale writes, 0 repack_a), then the
     // 10-warp single-read-A TMA kernel computes both act (optionally quantized directly to per-row INT8 inside b.act)
@@ -4613,31 +4654,23 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     } else if (pm) {
       hc_moe_scatter_rmsnorm(pm.down_buf, pm.ew, pm.top_k, pm.moe_input, pm.shared_router, pm.shared_expert,
                              b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset, hc.norm.eps,
-                             skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                             skip_norm ? b.hc_norm : nullptr, pm.inputs_ahead);
+                             norm_skip ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                             norm_skip ? b.hc_norm : nullptr, pm.inputs_ahead);
     } else if (w16) {
       hc_scatter_rmsnorm_bf16(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
                               hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
                               skip_norm ? b.hc_norm : nullptr, wide_copy);
     } else {
       hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
-                         hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                         skip_norm ? b.hc_norm : nullptr);
+                         hc.norm.eps, norm_skip ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                         norm_skip ? b.hc_norm : nullptr);
     }
-    const bool down_q8 = !fast_hc_down_i8 && stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 &&
-                         L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
-                         (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
-                         down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
-                         (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
     if (fast_hc_down_i8) {
       // down_inject + split (+ optional act_i8) already ran above
     } else if (down_q8) {
       if (stacked_di) {
         hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
       } else if (hc.phase == FLYX_HC_MIX) {
-        const bool inj_q8 = hc.inject.packed() && hc.inject.blk.size() == 1 &&
-                            hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc.inject.blk[0].q8 &&
-                            (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
         const bool inj_bf16 = !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
                               (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
                               (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
@@ -4647,7 +4680,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
           hc_down_silu_q8(down_w.blk[0], nullptr, hc.inject.w, b.hc_norm, b.act, b.hc_inject, R, C, H, hc.rank, L);
         } else {
           hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
-          if (down_w.q8_inputs() == hc.inject.q8_inputs() && can_stage_lin(hc.inject, W, R, L))
+          if (inject_staged_decode)
             gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
           else
             gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
@@ -4664,8 +4697,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       else gemm(b.hc_norm, W, down_w, hc.rank, W, b.act, hc.rank, R, false, L);
       hc_down_silu(b.act, int64_t(R) * hc.rank, C, st);
       if (hc.phase == FLYX_HC_MIX) {
-        if (inject_staged || (stage_down && down_w.q8_inputs() == hc.inject.q8_inputs() &&
-                              can_stage_lin(hc.inject, W, R, L)))
+        if (inject_staged || inject_staged_decode)
           gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
         else
           gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
@@ -4789,8 +4821,10 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         hc_up_mix(b.act, hc.up.w, b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin, stage_q8, stage_moe_sc,
                   stage_moe_mins);
       else
-        hc_up_mix_q8(b.act, hc.up.blk[0], b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin, stage_q8, stage_moe_sc,
-                     stage_moe_mins);
+        hc_up_mix_q8(b.act, hc.up.blk[0], decode_skip_norm ? nullptr : b.hc_norm, b.x, R, C, H, hc.rank, L, stage_lin,
+                     stage_q8, stage_moe_sc, stage_moe_mins, decode_skip_norm ? b.hc_wide : nullptr,
+                     decode_skip_norm ? hc.norm.w : nullptr, decode_skip_norm ? hc.norm.offset : 0.f,
+                     decode_skip_norm ? b.hc_norm : nullptr);
       if (ps.res) {
         ps.res->x_staged = stage_lin;
         ps.res->x_staged_q8 = stage_q8;
@@ -5229,16 +5263,16 @@ struct MoeRun {
   // a round's READ of the side rows launches ahead of the layer's mixer where routes_ahead (moe_route_ahead).
   void route_experts(const float* r_rows);
   // A round's latent experts routed from the side rows, whose copies run beside (cache_beside), on a router that reads
-  // those rows as they are (router_f32: the READ's 8-bit rows staged for the mixer stay in L.scratch) and a routing
-  // that leaves nothing in the MoE scratch (routes_grouped): nothing route_experts launches reads or writes what the
-  // mixer, its HC WRITE and the FFN READ between them do.
+  // those rows as they are (router_f32: the READ's 8-bit rows staged for the mixer stay in L.scratch).  Its routing
+  // skips grouping into the MoE scratch (routes_grouped checks !routes_ahead), so nothing route_experts launches reads
+  // or writes what the mixer, its HC WRITE and the FFN READ between them do, and PCIe-behind-mixer overlap stays on
+  // for E <= 256 in multi-row verify rounds too.
   bool routes_ahead() const {
-    return cache_beside && f.from_side && !f.router_in && !f.lora && gemm_router_takes(f.router, E, R, L) &&
-           !routes_grouped();
+    return cache_beside && f.from_side && !f.router_in && !f.lora && gemm_router_takes(f.router, E, R, L);
   }
   // Whether the routing groups the pairs in the MoE scratch too (moe_route_counted's group_sc, route_pregrouped).
   bool routes_grouped() const {
-    return routes_counted() && ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks &&
+    return !routes_ahead() && routes_counted() && ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks &&
            !f.paged_any_cpu_compute && !f.lora && !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
   }
   bool routes_counted() const {
