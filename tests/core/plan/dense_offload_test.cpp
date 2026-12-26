@@ -1394,8 +1394,47 @@ void test_graph_loss_and_pure_stream_sweep() {
           "pure host_read+streamed sweep beats CPU-poisoned sweep at wide drafted R=8");
   }
 
-  // End-to-end UnifiedPlanner: 30B dense model with 3 overflow layers at R=8 on PCIe 5.0 + cold-DRAM CPU picks
-  // graphed all-host_read over ungraphed CPU/streaming once graph_loss_ms is priced.
+  // (b2) Per-segment launch cost under segmented CUDA graphs: scales linearly with extra segments (1 per streamed
+  // visit, 2 per CPU-MLP visit) and charges 0 when every object stays host_read.
+  {
+    const HardwareSpeeds fast_dma = machine(26.0, 13.0, 60.0, 400.0, /*bit_exact=*/true);
+    DenseChoiceRequest base;
+    for (int i = 0; i < 4; ++i) base.objects.push_back(layer_object(i, i));
+    base.rows = 1;
+    base.base_serial_ms = 2.0;
+    base.streaming_allowed = true;
+    base.arena_held = true;
+    base.force_streamed = true;
+    base.segment_launch_ms = 0.0;
+    const DenseChoice s0 = choose_dense_paths(base, fast_dma);
+    base.segment_launch_ms = 0.05;
+    const DenseChoice s1 = choose_dense_paths(base, fast_dma);
+    check(count_path(s1, DensePath::streamed) == 4 && near(s1.round_ms - s0.round_ms, 4.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 streamed visits add 4 * segment_launch_ms");
+
+    DenseChoiceRequest cpu_req = base;
+    cpu_req.force_streamed = false;
+    cpu_req.force_cpu = true;
+    cpu_req.segment_launch_ms = 0.0;
+    const DenseChoice c0 = choose_dense_paths(cpu_req, fast_dma);
+    cpu_req.segment_launch_ms = 0.05;
+    const DenseChoice c1 = choose_dense_paths(cpu_req, fast_dma);
+    check(count_path(c1, DensePath::cpu) == 4 && near(c1.round_ms - c0.round_ms, 8.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 CPU-MLP visits add 2 * 4 * segment_launch_ms");
+
+    DenseChoiceRequest hr_req = base;
+    hr_req.force_streamed = false;
+    hr_req.streaming_allowed = false;
+    hr_req.allow_auto_cpu = false;
+    const DenseChoice h1 = choose_dense_paths(hr_req, fast_dma);
+    check(!h1.any_streamed && !h1.any_cpu && near(h1.round_ms, h1.host_read_round_ms, 1e-9),
+          "segment_launch_ms: all-host_read pays zero segment launch overhead");
+  }
+
+  // (c) End-to-end UnifiedPlanner with segmented CUDA graphs: 30B dense model with 3 overflow layers at R=8 on
+  // PCIe 5.0 (52 GB/s H2D vs 34.7 GB/s dense host_read) now selects segmented-graphed streaming (keeping
+  // FLYX_ROUND_GRAPHS_OWN and clearing FLYX_ROUND_GRAPHS_BATCH) because per-segment launch overhead replaces the
+  // flat ~850-launch ungraphed penalty; an equal link still keeps all-host_read; force_host_compute honors CPU MLP.
   {
     DenseModel muse = shape30b(uint64_t(255.0 * double(kMiB)));
     muse.mlp_num = 864;
@@ -1405,34 +1444,54 @@ void test_graph_loss_and_pure_stream_sweep() {
     HardwareSpeeds rtx = machine(52.0, 49.7, 60.4, 700.0, /*bit_exact=*/true);
     rtx.dense_host_read_bytes_per_ms = 34.7e6;
     DenseRig rig(muse, rtx);
-    // ~13.0 GiB device budget fits ~49/52 dense layers + head, leaving ~3 overflow layers.
+    // ~13.2 GiB device budget fits ~49/52 dense layers + head, leaving ~3 overflow layers.
     rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
-    rig.req.state.decode_streamed_weights = true;
-    rig.req.work.allow_host_compute = true;
+    rig.req.state.decode_streamed_weights = false;
     rig.req.work.round_width = 7;
     rig.req.work.speculation = true;
+    const UnifiedPlan p_hr = rig.solve();
+    check(p_hr.ok, "30B 3-overflow R=8 host_read solves: " + p_hr.error);
+
+    rig.req.state.decode_streamed_weights = true;
+    rig.req.work.allow_host_compute = true;
     for (int l = 0; l < muse.layers; ++l)
       rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
     const UnifiedPlan p = rig.solve();
     check(p.ok, "30B 3-overflow R=8 solves: " + p.error);
     const Census c = census(p);
-    std::printf("30B 3-overflow R=8: resident %d host_read %d streamed %d cpu %d, %.2f ms\n", c.resident, c.host_read,
-                c.streamed, c.cpu, p.exec_ms);
-    check(c.host_read > 0 && c.cpu == 0 && c.streamed == 0,
-          "30B 3-overflow R=8 keeps graphed all-host_read instead of ungraphed CPU/streaming");
+    std::printf("30B 3-overflow R=8: resident %d host_read %d streamed %d cpu %d, %.2f ms (host_read %.2f ms)\n",
+                c.resident, c.host_read, c.streamed, c.cpu, p.exec_ms, p_hr.exec_ms);
+    check(c.streamed > 0 && c.cpu == 0 && p.exec_ms < p_hr.exec_ms && round_graph_bits(p) == FLYX_ROUND_GRAPHS_OWN,
+          "30B 3-overflow R=8 picks segmented-graphed streaming with FLYX_ROUND_GRAPHS_OWN kept");
+
+    HardwareSpeeds even = rtx;
+    even.pcie_h2d_bytes_per_ms = 34.7e6;
+    DenseRig even_rig(muse, even);
+    even_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+    even_rig.req.state.decode_streamed_weights = true;
+    even_rig.req.work.allow_host_compute = true;
+    even_rig.req.work.round_width = 7;
+    even_rig.req.work.speculation = true;
+    even_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
+    const UnifiedPlan p_even = even_rig.solve();
+    const Census ce = census(p_even);
+    check(p_even.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
+              round_graph_bits(p_even) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
+          "30B 3-overflow R=8 on equal link keeps all-host_read with both OWN and BATCH graph bits");
+
     rig.req.work.force_host_compute = true;
     const UnifiedPlan p_forced = rig.solve();
     check(p_forced.ok, "30B 3-overflow R=8 force_host_compute solves: " + p_forced.error);
     const Census cf = census(p_forced);
-    check(cf.cpu > 0, "30B 3-overflow R=8 force_host_compute honors forced CPU MLP despite graph_loss_ms");
+    check(cf.cpu > 0 && round_graph_bits(p_forced) == FLYX_ROUND_GRAPHS_OWN,
+          "30B 3-overflow R=8 force_host_compute honors forced CPU MLP with FLYX_ROUND_GRAPHS_OWN kept");
   }
 }
 
-// The sessions' room for round graphs, lent to a decode layout whose rounds capture none: the 30B on an 8 GB budget
-// streams dense layers either way, and with 700 MiB of room keeps more of them on the device, its pool past the budget
-// by no more than the room, the plan naming what it took of it, and its rounds still capturing no graph.  What graphs
-// of a kind took of that kind's room is not lent, and takes nothing of the other kind's.  A budget that holds every
-// layer captures graphs and is lent nothing.
+// The sessions' room for round graphs, lent to a decode layout whose rounds capture none of a kind: the 30B on an 8 GB
+// budget streams dense layers with segmented CUDA graphs (round_graph_bits == FLYX_ROUND_GRAPHS_OWN, batch cleared),
+// so solve_staged() preserves room.own and lends ONLY room.batch (never room.own).  A budget that holds every layer
+// captures both OWN and BATCH graphs and lends nothing; pageable expert staging (pageable_stage_bytes > 0) clears both.
 void test_graph_room_lent() {
   const HardwareSpeeds hw = machine(25.0, 20.0, 60.0, 200.0);
   const auto solve = [&](uint64_t device, const RuntimeStateSnapshot::GraphRoom& room) {
@@ -1443,13 +1502,26 @@ void test_graph_room_lent() {
     return rig.solve();
   };
   const UnifiedPlan base = solve(7 * kGiB, {});
-  check(base.ok && round_graph_bits(base) == 0 && base.lent_graph_bytes == 0 && census(base).streamed > 0,
-        "8 GB: dense layers stream, the rounds capture no graph, nothing to lend");
+  check(base.ok && round_graph_bits(base) == FLYX_ROUND_GRAPHS_OWN && base.lent_graph_bytes == 0 &&
+            census(base).streamed > 0,
+        "8 GB: dense layers stream, keeping FLYX_ROUND_GRAPHS_OWN and clearing BATCH");
+
+  // With room.own alone (room.batch == 0), nothing is lent because FLYX_ROUND_GRAPHS_OWN is kept for segmented graphs.
+  {
+    RuntimeStateSnapshot::GraphRoom own_only;
+    own_only.own = 600 * kMiB;
+    own_only.batch = 0;
+    const UnifiedPlan kept = solve(7 * kGiB, own_only);
+    check(kept.ok && round_graph_bits(kept) == FLYX_ROUND_GRAPHS_OWN && kept.lent_graph_bytes == 0 &&
+              kept.held_peak_bytes <= 7 * kGiB,
+          "streamed dense keeps own graph room: zero lent when batch room is 0");
+  }
+
   RuntimeStateSnapshot::GraphRoom room;
   room.own = 600 * kMiB;
-  room.batch = 100 * kMiB;
+  room.batch = 400 * kMiB;
   const UnifiedPlan lent = solve(7 * kGiB, room);
-  std::printf("graph room lent: streamed %d -> %d, held %.0f -> %.0f MiB (budget %.0f MiB, lent %.0f MiB)\n",
+  std::printf("graph room lent (batch only): streamed %d -> %d, held %.0f -> %.0f MiB (budget %.0f MiB, lent %.0f MiB)\n",
               census(base).streamed, census(lent).streamed, double(base.held_peak_bytes) / double(kMiB),
               double(lent.held_peak_bytes) / double(kMiB), double(7 * kGiB) / double(kMiB),
               double(lent.lent_graph_bytes) / double(kMiB));
@@ -1457,31 +1529,45 @@ void test_graph_room_lent() {
     const uint64_t need = walk_device_need(p.walk_result);
     return need > 7 * kGiB ? need - 7 * kGiB : 0;
   };
-  check(lent.ok && round_graph_bits(lent) == 0 && lent.lent_graph_bytes > 0 && lent.lent_graph_bytes <= 700 * kMiB &&
-            lent.lent_graph_bytes == past_budget(lent),
-        "a layout whose rounds capture no graph takes of the room what its pool needs past the budget");
+  check(lent.ok && round_graph_bits(lent) == FLYX_ROUND_GRAPHS_OWN && lent.lent_graph_bytes > 0 &&
+            lent.lent_graph_bytes <= 400 * kMiB && lent.lent_graph_bytes == past_budget(lent),
+        "solve_staged lends ONLY room.batch (never room.own) for streamed dense decode");
   check(census(lent).streamed < census(base).streamed && lent.held_peak_bytes > 7 * kGiB &&
-            lent.held_peak_bytes <= 7 * kGiB + 700 * kMiB,
-        "it keeps more layers on the device, past the budget by no more than the room");
-  room.own_taken = 600 * kMiB;
-  room.batch_taken = 50 * kMiB;
+            lent.held_peak_bytes <= 7 * kGiB + 400 * kMiB,
+        "batch room keeps more layers on the device, past the budget by no more than room.batch");
+
+  // Taking part of batch room reduces what can be lent; taking all of batch room lends nothing even with free own room.
+  room.own_taken = 0;
+  room.batch_taken = 350 * kMiB;
   const UnifiedPlan taken = solve(7 * kGiB, room);
   check(taken.ok && taken.lent_graph_bytes <= 50 * kMiB && taken.lent_graph_bytes == past_budget(taken) &&
             walk_device_need(taken.walk_result) <= 7 * kGiB + 50 * kMiB,
-        "what graphs took of the room is not lent");
+        "what batch graphs took of batch room is not lent");
   room.own_taken = 600 * kMiB;
   room.batch_taken = 0;
   const UnifiedPlan own_taken = solve(7 * kGiB, room);
-  check(room.lent(0) == 100 * kMiB && room.lent(FLYX_ROUND_GRAPHS_BATCH) == 0 && own_taken.ok &&
+  check(room.lent(FLYX_ROUND_GRAPHS_OWN) == 400 * kMiB && room.lent(FLYX_ROUND_GRAPHS_BATCH) == 0 && own_taken.ok &&
             own_taken.lent_graph_bytes == past_budget(own_taken) &&
-            walk_device_need(own_taken.walk_result) <= 7 * kGiB + 100 * kMiB,
-        "the sessions' own graphs took their room alone: the batch graphs' is lent (" +
+            walk_device_need(own_taken.walk_result) <= 7 * kGiB + 400 * kMiB,
+        "taking own room does not reduce the batch room lent (" +
             std::to_string(own_taken.lent_graph_bytes / kMiB) + " MiB)");
+  room.own_taken = 0;
+  room.batch_taken = 400 * kMiB;
+  const UnifiedPlan batch_full = solve(7 * kGiB, room);
+  check(batch_full.ok && batch_full.lent_graph_bytes == 0 && walk_device_need(batch_full.walk_result) <= 7 * kGiB,
+        "when batch room is taken, zero bytes are lent even when own room is free");
+
   room.own_taken = room.batch_taken = 0;
   const UnifiedPlan whole = solve(20 * kGiB, room);
   check(whole.ok && round_graph_bits(whole) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH) &&
             whole.lent_graph_bytes == 0 && whole.held_peak_bytes <= 20 * kGiB,
-        "a budget that holds every layer: the rounds capture graphs, the budget its own");
+        "a budget that holds every layer: the rounds capture both OWN and BATCH graphs, lending nothing");
+
+  // Pageable cold-expert staging (pageable_stage_bytes > 0) still disables both OWN and BATCH graphs.
+  WalkResult staged_wr = base.walk_result;
+  staged_wr.pageable_stage_bytes = 4 * kMiB;
+  check(round_graph_bits(*base.manifest, base.walk_plan, staged_wr) == 0,
+        "pageable_stage_bytes > 0 clears both FLYX_ROUND_GRAPHS_OWN and FLYX_ROUND_GRAPHS_BATCH");
 }
 
 // What the decode dense ring carries of each object, and its two slots: a streamed dense object whole, a CPU-MLP

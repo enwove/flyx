@@ -1095,7 +1095,7 @@ bool node_is_hc_scatter(const flyx_plan* p, size_t i) {
 
 }  // namespace
 
-void before_node(Pass& cur, size_t i, size_t next) {
+void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end) {
   const flyx_plan* p = cur.p;
   const flyx_bmodel* m = cur.s->m;
   if (!node_takes_post_conv(p, i)) flush_pending_post_conv(cur, true);
@@ -1122,9 +1122,10 @@ void before_node(Pass& cur, size_t i, size_t next) {
   // GPUs whose tuning table names the blocks to ask from (mixer_ahead_blocks: measured as its entry in
   // variants/sm120/tables/rtx5090.toml says; option mixer_ahead_blocks); none for a block a decode plan streams in.
   const int ahead = opts(cur.v.L).mixer_ahead_blocks;
+  const size_t limit = mixer_end != kNoNode ? mixer_end : p->nodes.size();
   if (ahead > 0 && cur.round && i > 0 && p->nodes[i - 1].kind == FLYX_NODE_RUN && p->block[i - 1] &&
       std::holds_alternative<MoeBlock>(*p->block[i - 1]))
-    for (size_t j = i; j < p->nodes.size(); ++j) {
+    for (size_t j = i; j < limit; ++j) {
       const Block* b = p->nodes[j].kind == FLYX_NODE_RUN ? p->block[j] : nullptr;
       if (!b || !(std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
                   std::holds_alternative<MoeBlock>(*b)))
@@ -1172,12 +1173,13 @@ const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused)
 }
 
 // carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
-// forward_target_head.  Null: a pass of its own.
+// forward_target_head.  segmented: arbitrary-S decode-dense-ring segment (forward_segment), bounding lookahead to
+// `end`, disabling internal DecodeDenseRoundGuard, and saving flushed carry state into *carry.  Null: a pass of its own.
 void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry = nullptr,
-                   bool resume = false) {
+                   bool resume = false, bool segmented = false) {
   auto* s = ps.s;
-  const bool head = carry && !resume;
-  if (carry && (!ps.round || (head && end >= ps.p->nodes.size())))
+  const bool head = carry && !resume && !segmented;
+  if ((carry || segmented) && (!ps.round || !carry || (head && end >= ps.p->nodes.size())))
     throw std::logic_error("cuda: a split pass is a round's, split before one of its nodes");
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s->st, &cs);
@@ -1273,6 +1275,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   ResState res_state{};
   if (carry && resume) {
     res_state = *carry;
+    if (!res_state.x_cur) res_state.x_cur = ps.v.b.x;
   } else {
     res_state.x_cur = ps.v.b.x;
     res_state.ple_fetch = ps.round && !s->ple_prefetch.empty() && !carry && !ps.ple_preloaded;
@@ -1337,11 +1340,13 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     step_open = false;
   };
   // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
-  // fusions and warm-ups) is the whole round's.
-  const size_t look_end = carry ? ps.p->nodes.size() : end;
+  // fusions and warm-ups) is the whole round's; segmented rounds bound lookahead strictly to `end` so no kernel in
+  // segment k touches or prefetches segment k+1's weights or leaves an unjoined side stream across the cut.
+  const size_t look_end = (carry && !segmented) ? ps.p->nodes.size() : end;
   // A decode plan streaming dense weights or running dense MLPs on the CPU: each streamed layer, or a CPU layer's rest,
   // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
-  const bool dense_ring = ps.round && s->m->paged_streamed_dense_decode;
+  // Under segmented graph capture, the outer runner owns DecodeDenseRoundGuard and acquires strictly between segments.
+  const bool dense_ring = ps.round && !segmented && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
   // A drafted round's start: the fold the round before it left, beside its drafting, joined ahead of its target's
   // first node (an adaptive round's: in its graph's root, adaptive_graph.cpp).
@@ -1425,7 +1430,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     // a step that closes; the node after the last of a split round's part is the other part's: look_end)
     size_t ahead = closes_step && row_scope.rows_active() ? kNoNode : next_run(ps, i, look_end);
     if (ahead != kNoNode && on_last_rows(ahead) != lasts) ahead = kNoNode;
-    before_node(at, i, ahead);
+    before_node(at, i, ahead, segmented ? look_end : kNoNode);
     // The next node in this node's step with no step boundary (and no paged rows' rebinding) between: what this node
     // leaves in the step's workspace is still bound when it runs (moe_layer's sum left for the HC SCATTER).
     at.res->next_in_step = ahead != kNoNode && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
@@ -1488,13 +1493,20 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
   dense_ring_guard.finish();
-  if (head) {
+  if (head || segmented) {
     // The tail's own row scope binds its banks: a head holding paged rows' state would hand it a dead scope's.
     if (res_state.paged_rows) throw std::logic_error("cuda: a split round with paged row banks");
     *carry = res_state;
     carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
     carry->ahead_work = false;   // (and the ahead stream where it asks)
     carry->fold_work = false;
+    if (segmented) {
+      carry->x_staged = false;
+      carry->x_staged_q8 = false;
+      carry->x_staged_moe_q8 = false;
+      carry->x_staged_moe_mins = false;
+      carry->normed = nullptr;
+    }
   }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
@@ -1817,6 +1829,12 @@ void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState
 void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry) {
   ResState state = carry;
   forward_nodes(ps, split, ps.p->nodes.size(), copy_prefix, &state, true);
+}
+
+void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume) {
+  if (!carry) throw std::logic_error("cuda: a segmented round requires carry state");
+  if (begin >= end) return;
+  forward_nodes(ps, begin, end, copy_prefix, carry, resume, /*segmented=*/true);
 }
 
 void kept_context(const Pass& ps, int leave, bool beside) {

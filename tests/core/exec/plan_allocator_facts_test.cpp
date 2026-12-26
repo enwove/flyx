@@ -2078,26 +2078,48 @@ void test_decode_ring_held_rewalked() {
 
 // A decode plan publishes the round graphs its rounds may capture (plan::round_graph_bits) and tells the observer once
 // it is bound, with the graph room its weights took, which its device limit adds: the backend admits the pool the
-// planner lent it.
+// planner lent it.  Streamed dense decode keeps FLYX_ROUND_GRAPHS_OWN (segmented CUDA graphs) while clearing
+// FLYX_ROUND_GRAPHS_BATCH; pageable cold-expert staging clears both bits.
 void test_decode_round_graphs_published() {
   Fixture f;
   std::vector<std::pair<uint32_t, uint64_t>> bound;
   f.alloc.set_on_decode_bound([&](uint32_t bits, uint64_t lent) { bound.emplace_back(bits, lent); });
   const UnifiedPlan held = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD0B1);
   CHECK(f.alloc.prepare(f.req(&held)).ok && f.mock.round_graphs == round_graph_bits(held) &&
-        (f.mock.round_graphs & FLYX_ROUND_GRAPHS_OWN) != 0);
+        f.mock.round_graphs == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH));
   CHECK(bound.size() == 1 && bound[0].first == f.mock.round_graphs && bound[0].second == 0);
   UnifiedPlan streamed = make_plan(1, 1, {0, 1}, true, 0xD0B2, true, -1, /*dense_streamed=*/true);
   streamed.lent_graph_bytes = 4 * kMiB;
   AllocateRequest r = f.req(&streamed);
   r.device_budget_ceiling_bytes = need_device(streamed.walk_result);
-  CHECK(f.alloc.prepare(r).ok && f.mock.round_graphs == 0);
+  CHECK(f.alloc.prepare(r).ok && f.mock.round_graphs == FLYX_ROUND_GRAPHS_OWN);
   CHECK(f.mock.last_device_budget_bytes == r.device_budget_ceiling_bytes + 4 * kMiB);
-  CHECK(bound.size() == 2 && bound[1].first == 0 && bound[1].second == 4 * kMiB);
+  CHECK(bound.size() == 2 && bound[1].first == FLYX_ROUND_GRAPHS_OWN && bound[1].second == 4 * kMiB);
   const auto again = f.alloc.prepare(r);
   CHECK(again.ok && again.already_active && bound.size() == 2);
+  UnifiedPlan paged_stage = make_plan(1, 1, {0, 1}, true, 0xD0B4);
+  {
+    const Ids ids = tiny_ids();
+    const ResourceManifest m = *paged_stage.manifest;
+    const ManifestRequest mr = paged_stage.manifest_req;
+    paged_stage.walk_plan.host_pageable.assign(m.objects.size(), 0);
+    for (int e : {2, 3}) {
+      paged_stage.walk_plan.keep[size_t(ids.exp[e])] = Keep::host_read;
+      paged_stage.walk_plan.host_pageable[size_t(ids.exp[e])] = 1;
+    }
+    attach_solved(&paged_stage, m, mr);
+    paged_stage.pageable_stage_rounds = PageableStageRounds{1, {{0, 1}}};
+    paged_stage.walk_result.pageable_stage_bytes =
+        decode_pageable_stage_bytes(*paged_stage.manifest, paged_stage.walk_plan, paged_stage.pageable_stage_rounds);
+  }
+  CHECK(paged_stage.walk_result.pageable_stage_bytes > 0);
+  paged_stage.lent_graph_bytes = 6 * kMiB;
+  AllocateRequest rp = f.req(&paged_stage);
+  rp.device_budget_ceiling_bytes = need_device(paged_stage.walk_result) + paged_stage.walk_result.pageable_stage_bytes;
+  CHECK(f.alloc.prepare(rp).ok && f.mock.round_graphs == 0);
+  CHECK(bound.size() == 3 && bound[2].first == 0 && bound[2].second == 6 * kMiB);
   const UnifiedPlan pf = make_plan(0, 256, {0, 1}, true, 0xD0B3);
-  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.round_graphs == 0 && bound.size() == 2);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.mock.round_graphs == 0 && bound.size() == 3);
 }
 
 int main() {

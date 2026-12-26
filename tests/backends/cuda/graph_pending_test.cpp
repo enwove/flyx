@@ -23,6 +23,7 @@
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -369,6 +370,70 @@ void subsumed() {
   for (flyx_plan* p : {&adaptive, &narrow, &wide, &other}) forget_graphs(&m, p);
 }
 
+void dense_ring_headroom() {
+  BackendOptions options;
+  options.graphs = true;
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  m.batch = std::make_unique<BatchRounds>();
+  m.blocks.resize(6);
+  m.blocks[4].emplace<DFlashBlock>();
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+  const size_t count = size_t(1) << 20;
+
+  flyx_plan flat_plain{}, flat_wide{}, adaptive{};
+  make_round(flat_plain, &m, 4);
+  flat_plain.width = 0;
+  make_round(flat_wide, &m, 4);
+  flat_wide.width = 3;
+  adaptive.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, 7, 0});
+  adaptive.block.push_back(&m.blocks[4]);
+  adaptive.impl.push_back(nullptr);
+  make_round(adaptive, &m, 4);
+  adaptive.width = 7;
+  adaptive.has_draft = true;
+  adaptive.checkpoints = {1, 3, 7};
+
+  for (flyx_plan* p : {&flat_plain, &flat_wide, &adaptive}) {
+    plan_lowered(&m, p);
+    plan_counted(&m, p, count, m.gather_flips.load());
+  }
+
+  // Without paged_weights: zero segmented headroom.
+  const GraphRoom base = graph_keep_parts(s, false);
+  const size_t expected_base_own = 2 * (count + heads) + (count + 3 * heads);
+  require(base.own == expected_base_own && base.batch == count + heads,
+          "dense_ring_headroom: baseline without paged_weights adds zero extra bytes");
+
+  // With paged_weights holding embed_weights + head_weights + 5 dense_weights:
+  // only dense_weights objects add D * kGraphBytes per flat round plan to `own` (never to `batch` or adaptive plans).
+  m.paged_weights.reset(new paged::PagedWeightsState);
+  auto add_obj = [&](paged::ObjectClass kind, int layer) {
+    paged::DenseObject o;
+    o.kind = kind;
+    o.layer_index = layer;
+    m.paged_weights->dense_objs.push_back(std::move(o));
+  };
+  add_obj(paged::ObjectClass::embed_weights, -1);
+  add_obj(paged::ObjectClass::head_weights, -1);
+  for (int l = 0; l < 5; ++l) add_obj(paged::ObjectClass::dense_weights, l);
+
+  const GraphRoom paged_parts = graph_keep_parts(s, false);
+  const size_t per_flat_extra = size_t(5) * kGraphBytes;
+  require(paged_parts.own == expected_base_own + 2 * per_flat_extra,
+          "dense_ring_headroom: flat round plans add dense_objs_count * kGraphBytes each to own");
+  require(paged_parts.batch == base.batch,
+          "dense_ring_headroom: batch graph share is unaffected by segmented headroom");
+  const GraphRoom paged_room = graph_room(s, false);
+  require(paged_room.own == paged_parts.own + paged_parts.own / kGraphPoolPart &&
+              paged_room.batch == paged_parts.batch + paged_parts.batch / kGraphPoolPart,
+          "dense_ring_headroom: graph_room applies pool slack over segmented headroom");
+
+  for (flyx_plan* p : {&flat_plain, &flat_wide, &adaptive}) forget_graphs(&m, p);
+}
+
 void refusals() {
   flyx_bmodel m;
   m.hidden = m.vocab = m.need.k_max = 64;
@@ -394,6 +459,7 @@ int main() {
     ceiling_shapes();
     cached();
     subsumed();
+    dense_ring_headroom();
     refusals();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL: %s\n", e.what());

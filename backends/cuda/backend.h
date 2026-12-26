@@ -1863,16 +1863,45 @@ struct flyx_seq {
   bool graphs = true;
   bool residency_request_open = false;
   // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode, the
-  // head's choice).
+  // head's choice).  Whole-round graphs store a single `exec` with `segs` empty; segmented decode-dense-ring rounds
+  // store per-segment execs (and 1-node eager CPU-MLP cuts) in `segs` with `exec` null.
   struct RoundGraph {
-    cudaGraphExec_t exec;
-    int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
+    struct Segment {
+      cudaGraphExec_t exec = nullptr;  // null iff eager_cpu_mlp == true
+      size_t begin = 0, end = 0;
+      int acquire_block = -1;          // >= 0: call decode_dense_acquire(m, acquire_block, st) before this segment
+      bool eager_cpu_mlp = false;      // true: 1-node [begin, begin+1) MlpBlock executed eagerly via execute_dense_cpu_mlp
+      bool has_x_post = false;         // static x_cur selector for eager_cpu_mlp (false: v.b.x, true: v.b.post_out)
+    };
+    cudaGraphExec_t exec = nullptr;
+    std::vector<Segment> segs;
+    int copy_prefix = 0;          // positions transferred by fixed-size H2D nodes captured in this graph
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
     uint64_t expert_base_epoch = 0;
     uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
     uint64_t layout_gen = 0;      // the model's layout_gen when this graph was captured
+
+    cudaError_t destroy_checked() noexcept {
+      cudaError_t err = cudaSuccess;
+      if (exec) {
+        const cudaError_t e = cudaGraphExecDestroy(exec);
+        if (err == cudaSuccess && e != cudaSuccess) err = e;
+        exec = nullptr;
+      }
+      for (Segment& seg : segs) {
+        if (seg.exec) {
+          const cudaError_t e = cudaGraphExecDestroy(seg.exec);
+          if (err == cudaSuccess && e != cudaSuccess) err = e;
+          seg.exec = nullptr;
+        }
+      }
+      segs.clear();
+      return err;
+    }
+
+    void destroy() noexcept { (void)destroy_checked(); }
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // How its last round's head chose (greedy or sampled): the way the graphs prewarm_round_graph captures choose.
@@ -1920,8 +1949,7 @@ struct flyx_seq {
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
-    for (auto& g : graph)
-      if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
+    for (auto& g : graph) g.second.destroy();
     graph.clear();  // release split executions before freeing the buffers they reference
     for (auto& e : ev)
       if (e) cudaEventDestroy(e);
@@ -2766,6 +2794,10 @@ void forward_target(const Pass& ps, int copy_prefix = 0);
 // Head then tail queue the kernels forward_target queues, in its order.
 void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
 void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
+// One segment [begin, end) of a segmented decode round (runtime/runner.cpp): disables internal DecodeDenseRoundGuard,
+// bounds lookahead strictly to `end`, flushes all deferred ResState work and side streams before returning, and carries
+// only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
+void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks), but
 // the last `leave` positions, in the pass's row buffers before its own rows fill them; settle_kept: every such row

@@ -1264,13 +1264,8 @@ bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr) {
 }
 
 uint32_t round_graph_bits(const ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr) {
+  (void)manifest;
   if (wr.pageable_stage_bytes > 0) return 0;
-  for (const ResourceObject& o : manifest.objects) {
-    if (o.kind != ObjectKind::dense_weights) continue;
-    const size_t id = size_t(o.id);
-    if (id < wp.keep.size() && wp.keep[id] == Keep::streamed) return 0;
-    if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return 0;
-  }
   return FLYX_ROUND_GRAPHS_OWN | (rounds_share_launch(wp, wr) ? FLYX_ROUND_GRAPHS_BATCH : 0u);
 }
 

@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,10 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
 
 // Synchronize the binder's internal H2D copy stream (called before unmapping/rebinding resident weight pins).
 void drain_paged_weight_streams(flyx_bmodel* m);
+
+// Number of paged dense_weights objects on `m` (0 when weights are not paged or have no dense layers): used by
+// graphs.cpp to reserve per-segment CUDA graph headroom for flat round plans across any 1..L spill count.
+size_t paged_dense_object_count(const flyx_bmodel* m);
 
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
@@ -153,7 +158,35 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
 void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end, cudaStream_t st);
 bool decode_dense_will_switch(const flyx_bmodel* m, int block);
 void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st);
+bool decode_dense_in_fallback(const flyx_bmodel* m);
 void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st);
+
+// One segment of a segmented decode round (runtime/runner.cpp): partitioned at DecodeDenseRing object-entry boundaries
+// and eager CPU-MLP (MlpBlock::paged_cpu_mlp) cuts so resident prefixes, streamed layers, and tails each capture into
+// fixed-address CUDA graphs without mutating ring slots mid-capture.
+struct DecodeDenseSegment {
+  size_t begin = 0, end = 0;     // [begin, end) node indices in flyx_plan
+  int acquire_block = -1;        // >= 0: call decode_dense_acquire(m, acquire_block, st) ahead of this segment
+  size_t ring_slot_step = 0;     // ordinal c in DecodeDenseRing::order (capture binds slot c % 2)
+  bool eager_cpu_mlp = false;    // true: 1-node [begin, begin+1) MlpBlock with paged_cpu_mlp; executed eagerly
+  bool copy_ring_tail = false;   // true on the final graphed segment (appends copy_ring(s))
+};
+
+std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m, const flyx_plan* p, int rows);
+
+// RAII guard for dry segmented graph capture (zero DMA, zero PassMark mutations): binds each segment's ring object
+// directly to its deterministic slot address r.base + (step % 2) * slot_stride, and restores baselines on destruction.
+struct DecodeDenseCaptureBindGuard {
+  flyx_bmodel* m = nullptr;
+  bool active = false;
+
+  DecodeDenseCaptureBindGuard(flyx_bmodel* model, bool enable);
+  DecodeDenseCaptureBindGuard(const DecodeDenseCaptureBindGuard&) = delete;
+  DecodeDenseCaptureBindGuard& operator=(const DecodeDenseCaptureBindGuard&) = delete;
+
+  void bind_for_segment(int block, size_t ring_slot_step);
+  ~DecodeDenseCaptureBindGuard() noexcept;
+};
 
 // RAII scope guard pairing decode_dense_round_begin / decode_dense_round_end: finish() ends the round on the normal
 // path (propagating errors), while the destructor restores baselines and marks the round end on exception unwind.

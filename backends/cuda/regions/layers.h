@@ -191,7 +191,7 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 // staged for its body) unless node i is the one that takes it, and cur is told the block of node `next`, the one that
 // runs after node i and reads what it leaves (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn), or
 // of none (kNoNode, regions/step_spans.h).
-void before_node(Pass& cur, size_t i, size_t next);
+void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end = ~size_t(0));
 // A gated delta net or attention block's input projection in GGML blocks asked of L2 on the ahead stream from `blocks`
 // blocks of threads (blocks_ahead), behind the kernels ps has launched so far: before_node's, as the MoE block before
 // it ends (KernelOptions::mixer_ahead_blocks).  false: nothing asked (another block, weights not in GGML blocks, no

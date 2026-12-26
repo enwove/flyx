@@ -2604,27 +2604,37 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     const auto ring_device_need = [&](const WalkPlan& p, const WalkResult& r) -> uint64_t {
       return decode_ring_held_bytes(m, p, r, req.dense_cpu_fits, wopt.held_granule_bytes);
     };
+    const double launch_ms =
+        (!req.speeds || req.speeds->is_cpu_backend) ? 0.0 : std::max(req.speeds->gpu_launch_overhead_ms, 0.004);
+    // Under segmented CUDA graphs, each extra segment pays a graph launch + ring sync handoff.
+    const double segment_launch_ms = 2.0 * launch_ms;
     const double round_graph_loss_ms = [&]() -> double {
-      if (!req.speeds || req.speeds->is_cpu_backend) return 0.0;
-      // startup_measure_event_overhead measures the GPU event-timer floor (~0.002 ms), while ungraphed host-to-GPU
-      // kernel submission costs at least ~0.004 ms per kernel launch.
-      const double launch_ms = std::max(req.speeds->gpu_launch_overhead_ms, 0.004);
-      // Each step's launch_count counts primary GEMMs (~7/layer); actual CUDA round graphs execute ~2x as many
-      // kernels per step (norms, RoPE, KV write, SDPA split/combine, Q8 quant, SwiGLU) plus drafter/verify kernels
-      // on speculative rounds.
+      if (launch_ms <= 0.0) return 0.0;
+      // Full ungraphed per-round kernel launch penalty (used only when graphs are disabled altogether, e.g. pageable
+      // cold-expert staging active).
       int64_t est_launches = 0;
       for (size_t st = 0; st < m.steps.size(); ++st)
         est_launches += 2ll * std::max(data.step_work[st].launch_count, 1);
       if (dec_rows > 1) est_launches += int64_t(dec_rows) * 12ll;
       return double(est_launches) * launch_ms;
     }();
+    bool any_pageable_expert_host_read = false;
+    for (const ResourceObject& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == ObjectKind::expert_group && wp.keep[id] == Keep::host_read &&
+          wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) {
+        any_pageable_expert_host_read = true;
+        break;
+      }
+    }
     if (dense_offload && !unlimited_vram && req.speeds) {
       std::vector<int> ids;
       DenseChoiceRequest dc;
       dc.rows = dec_rows;
       dc.decode_sessions = std::max(1, req.state.decode_sessions);
       dc.streaming_allowed = req.state.decode_streamed_weights;
-      dc.graph_loss_ms = round_graph_loss_ms;
+      dc.graph_loss_ms = any_pageable_expert_host_read ? round_graph_loss_ms : 0.0;
+      dc.segment_launch_ms = any_pageable_expert_host_read ? 0.0 : segment_launch_ms;
       dc.allow_auto_cpu = req.work.allow_host_compute;
       dc.force_cpu = req.work.force_host_compute;
       dc.force_streamed = stream_all;
@@ -3216,10 +3226,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         step_serial_ms[s] = step_sum - step_before;
       }
       // A plan whose decode dense ring carries objects (streamed dense layers, the rests of those whose MLP the CPU
-      // runs) runs its rounds through the step executor with no captured graph: each copy lands before the first step of
-      // a run of its object's steps and shows where it outlasts what runs beside it (dense_offload.h
-      // dense_ring_round_ms), and every step pays an eager launch.  CPU dense MLPs wait on the host too.  A plan with
-      // neither is priced at its steps' serial sum.
+      // runs) captures segmented CUDA graphs around ring-acquire and eager CPU-MLP cuts (paying per-segment launch
+      // overhead unless pageable cold-expert staging disables graphs altogether): each copy lands before the first
+      // step of a run of its object's steps and shows where it outlasts what runs beside it (dense_offload.h
+      // dense_ring_round_ms).  A plan with neither is priced at its steps' serial sum.
       std::unordered_map<int, double> ring_copy_ms;
       for (const ResourceObject& o : m.objects) {
         const uint64_t b = ring_carried_bytes(wp, o);
@@ -3229,6 +3239,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                                       pg ? double(b) / dense_rates.stage_bytes_per_ms : 0.0);
       }
       if (!ring_copy_ms.empty() || !dense_cpu_objects.empty()) {
+        int extra_segments = 0;
         if (!ring_copy_ms.empty()) {
           std::vector<DenseRingPiece> pieces(m.steps.size());
           double serial = 0.0;
@@ -3240,14 +3251,30 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             for (const auto& u : m.steps[s].uses) {
               const auto it = ring_copy_ms.find(u.object);
               if (it == ring_copy_ms.end()) continue;
-              if (u.object != run) pieces[s].copy_ms = it->second;
+              if (u.object != run) {
+                pieces[s].copy_ms = it->second;
+                ++extra_segments;
+              }
               run = u.object;
               break;
             }
           }
           step_sum += std::max(0.0, dense_ring_round_ms(pieces) - serial);
         }
-        step_sum += round_graph_loss_ms;
+        int cpu_run = -1;
+        for (size_t s = 0; s < m.steps.size(); ++s) {
+          int cur_cpu = -1;
+          for (const auto& u : m.steps[s].uses) {
+            if (dense_cpu_objects.count(u.object) == 0) continue;
+            cur_cpu = u.object;
+            break;
+          }
+          if (cur_cpu >= 0 && cur_cpu != cpu_run) {
+            extra_segments += ring_copy_ms.count(cur_cpu) ? 1 : 2;
+          }
+          cpu_run = cur_cpu;
+        }
+        step_sum += (wr.pageable_stage_bytes > 0) ? round_graph_loss_ms : double(extra_segments) * segment_launch_ms;
       }
       // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
       // own quote (once for the whole model; the rows [ctx - R, ctx), the old chooser's clamp(length - sink, 0, R)).

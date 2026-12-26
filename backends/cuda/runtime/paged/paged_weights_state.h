@@ -223,9 +223,11 @@ struct PagedProfileRecorder {
 // staged through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's
 // last reader and of the last round's end.
 struct DecodeDenseRing {
+  static constexpr size_t kSlotAlign = 256;
   std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
   size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
+  size_t slot_stride() const { return (slot_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign; }
   uint8_t* base = nullptr;              // the plan's span (null: the bound plan has no ring)
   // The span was bound by this publish: its first copy follows what the publish issued on the copy lanes over it (a
   // promotion, an eviction's read, the switch's scratch copies).
@@ -288,6 +290,9 @@ struct PagedWeightsState {
   std::vector<uint8_t> last_decode_dense_cpu;
   std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
+  uint8_t* last_decode_ring_base = nullptr;
+  size_t last_decode_ring_stride = 0;
+  std::vector<std::pair<size_t, uint8_t>> last_decode_ring_objs;  // {dense_objs idx, cpu_split}
   bool paged_gather_measured = false;
   double r1_gather_overhead = 0.0;
   double r1_gather_save_per_cold = 0.0;

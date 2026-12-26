@@ -496,6 +496,7 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   const bool stops_on_device = may_stop_on_device(s);
   const bool batch_ok = model_supports_batch_graphs(m);
   const bool hybrid_down = m->hybrid_down();
+  const size_t dense_objs_count = paged::paged_dense_object_count(m);
   size_t room = 0, batch_most = 0;
   std::unordered_map<int, size_t> auto_adaptive_room, auto_subsumed_flat_room;
   for (const auto& [plan, g] : m->round_graphs) {
@@ -550,9 +551,12 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     }
     if (batch_plan) batch_most = std::max(batch_most, round);
     if (dblk_subsumed >= 0 && !s.page_spill_auto) continue;
+    // Reserve per-segment graph overhead for flat plans on models with paged dense_weights so a later decode publish
+    // spilling 1..L layers into the decode dense ring (or cpu_split) never causes make_graph_room() to reject it.
+    const size_t seg_headroom = !plan->adaptive() ? dense_objs_count * kGraphBytes : 0;
     // Keep room for both gate|up-only and whole-pair graphs (where the load can switch modes) beside each other
     // without evicting during mode switches.
-    const size_t solo = (1 + size_t(hybrid_down)) * round;
+    const size_t solo = (1 + size_t(hybrid_down)) * (round + seg_headroom);
     if (s.page_spill_auto && dblk_subsumed >= 0) {
       auto_subsumed_flat_room[dblk_subsumed] += solo;
     } else if (s.page_spill_auto && g.bytes && plan->adaptive() && plan->has_draft && !plan->tree &&
@@ -615,9 +619,10 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
         break;
       }
     if (stale != s->graph.end()) {
-      if (stale->second.exec) CK(cudaGraphExecDestroy(stale->second.exec));
-      s->graph_held -= stale->second.bytes;
+      flyx_seq::RoundGraph g = std::move(stale->second);
+      s->graph_held -= g.bytes;
       s->graph.erase(stale);
+      CK(g.destroy_checked());
       continue;
     }
     if (B) {
@@ -649,9 +654,10 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
     if (shared) {
       drop_batch_graph(*B, batch, &synced);
     } else if (own != s->graph.end()) {
-      if (own->second.exec) CK(cudaGraphExecDestroy(own->second.exec));
-      s->graph_held -= own->second.bytes;
+      flyx_seq::RoundGraph g = std::move(own->second);
+      s->graph_held -= g.bytes;
       s->graph.erase(own);
+      CK(g.destroy_checked());
     } else {
       return false;
     }
@@ -684,10 +690,10 @@ void drop_round_graphs(flyx_bmodel* m, uint32_t kinds) {
       // Each graph leaves the map before its destroy, as drop_batch_graph's: one that throws destroys none twice.
       while (!s->graph.empty()) {
         const auto it = s->graph.begin();
-        const cudaGraphExec_t exec = it->second.exec;
-        s->graph_held -= it->second.bytes;
+        flyx_seq::RoundGraph g = std::move(it->second);
+        s->graph_held -= g.bytes;
         s->graph.erase(it);
-        if (exec) CK(cudaGraphExecDestroy(exec));
+        CK(g.destroy_checked());
       }
     }
   }

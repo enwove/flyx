@@ -417,9 +417,9 @@ struct FlatResourcePlan {
 // or stages experts from pageable memory, each of which runs a session's round on its own, one after another (the
 // CUDA backend's launch_batch).
 bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr);
-// The round graphs (FLYX_ROUND_GRAPHS_*) a decode layout's rounds may capture: their own unless one of them streams a
-// dense weight through the decode dense ring, computes a dense MLP on the CPU or stages experts from pageable memory
-// (the CUDA backend runs each of those eagerly), a batch's too where they also share a launch.
+// The round graphs (FLYX_ROUND_GRAPHS_*) a decode layout's rounds may capture: their own unless a round stages cold
+// experts from pageable memory (wr.pageable_stage_bytes > 0, which runs eagerly; streamed dense layers and CPU dense
+// MLPs capture segmented CUDA graphs), a batch's too where they also share a launch (rounds_share_launch).
 uint32_t round_graph_bits(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr);
 
 // When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
