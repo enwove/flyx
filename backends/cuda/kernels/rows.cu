@@ -915,10 +915,10 @@ __global__ void __launch_bounds__(512 / VEC, VEC >= 2 ? 2 : 1)
         const float4 v = *reinterpret_cast<const float4*>(yr + i);
         const float4 wf = *reinterpret_cast<const float4*>(w + i);
         const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
-        const float a0 = __fadd_rn(x0.x, rms_value<true>(v.x, inv, offset, wf.x));
-        const float a1 = __fadd_rn(x0.y, rms_value<true>(v.y, inv, offset, wf.y));
-        const float a2 = __fadd_rn(x0.z, rms_value<true>(v.z, inv, offset, wf.z));
-        const float a3 = __fadd_rn(x0.w, rms_value<true>(v.w, inv, offset, wf.w));
+        const float a0 = __fadd_rn(x0.x, rms_value_gain(v.x, inv, __fadd_rn(offset, wf.x)));
+        const float a1 = __fadd_rn(x0.y, rms_value_gain(v.y, inv, __fadd_rn(offset, wf.y)));
+        const float a2 = __fadd_rn(x0.z, rms_value_gain(v.z, inv, __fadd_rn(offset, wf.z)));
+        const float a3 = __fadd_rn(x0.w, rms_value_gain(v.w, inv, __fadd_rn(offset, wf.w)));
         *reinterpret_cast<float4*>(xr + i) =
             has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
                       : make_float4(a0, a1, a2, a3);
@@ -1163,10 +1163,10 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
         const float4 yv = *reinterpret_cast<const float4*>(yr + i);
         const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
         const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
-        const float a0 = __fadd_rn(x0.x, rms_value<true>(yv.x, inv1, post_offset, pw.x));
-        const float a1 = __fadd_rn(x0.y, rms_value<true>(yv.y, inv1, post_offset, pw.y));
-        const float a2 = __fadd_rn(x0.z, rms_value<true>(yv.z, inv1, post_offset, pw.z));
-        const float a3 = __fadd_rn(x0.w, rms_value<true>(yv.w, inv1, post_offset, pw.w));
+        const float a0 = __fadd_rn(x0.x, rms_value_gain(yv.x, inv1, __fadd_rn(post_offset, pw.x)));
+        const float a1 = __fadd_rn(x0.y, rms_value_gain(yv.y, inv1, __fadd_rn(post_offset, pw.y)));
+        const float a2 = __fadd_rn(x0.z, rms_value_gain(yv.z, inv1, __fadd_rn(post_offset, pw.z)));
+        const float a3 = __fadd_rn(x0.w, rms_value_gain(yv.w, inv1, __fadd_rn(post_offset, pw.w)));
         const float4 xn =
             has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
                       : make_float4(a0, a1, a2, a3);
@@ -1202,10 +1202,10 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
       if (active) {
         const float4 xn = *reinterpret_cast<const float4*>(xr + i);
         const float4 nw = *reinterpret_cast<const float4*>(next_w + i);
-        a0 = rms_value<true>(xn.x, inv2, next_offset, nw.x);
-        a1 = rms_value<true>(xn.y, inv2, next_offset, nw.y);
-        a2 = rms_value<true>(xn.z, inv2, next_offset, nw.z);
-        a3 = rms_value<true>(xn.w, inv2, next_offset, nw.w);
+        a0 = rms_value_gain(xn.x, inv2, __fadd_rn(next_offset, nw.x));
+        a1 = rms_value_gain(xn.y, inv2, __fadd_rn(next_offset, nw.y));
+        a2 = rms_value_gain(xn.z, inv2, __fadd_rn(next_offset, nw.z));
+        a3 = rms_value_gain(xn.w, inv2, __fadd_rn(next_offset, nw.w));
       }
       store_norm_vec4<STAGE>(o, row, n, n, i, a0, a1, a2, a3, active);
     }

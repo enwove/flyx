@@ -24,7 +24,7 @@ namespace {
 
 // x = (x + rmsnorm(y) w) * s over spread (rows <= 16, n > 512) and single-CTA (rows > 16 or aliasing) paths,
 // with and without the scalar, across VEC=4 (with post-cache tail), VEC=2 (n % 4 == 2 or 8-byte aligned),
-// post-cache tail (8704), odd-width / unaligned scalar fallback, and aliasing safety (x == y / partial overlap).
+// post-cache tail (8704), odd-width / unaligned scalar fallback, and aliasing (x == y in-place / disjoint guard).
 void norm_add_case() {
   auto download_u32 = [](const float* p, size_t count) {
     CK(cudaDeviceSynchronize());
@@ -111,9 +111,10 @@ void norm_add_case() {
       CK(cudaFree(p));
   }
 
-  // Aliasing / overlap safety: in-place x == y must fall back to single-CTA k_norm_add without racing,
-  // adjacent disjoint slices in one buffer (both x < y and y < x) take spread cleanly, and partial overlap
-  // in either direction falls back safely to single-CTA.
+  // Aliasing contract (matching rmsnorm): exact in-place (x == y && ldx == ldy, ldx >= n) is safe for all n on
+  // single-CTA k_norm_add and must not take spread, adjacent disjoint slices in one buffer (both x < y and y < x)
+  // take spread cleanly, and the n = 1024 partial-overlap check below verifies that the disjoint guard rejects
+  // shifted overlap in either direction without taking spread (within the single-CTA cached prefix, n <= 4096).
   {
     bool alias_ok = true;
     for (const int n : {4100, 6656, 8192}) {
@@ -159,6 +160,7 @@ void norm_add_case() {
           CK(cudaFree(p));
       }
     }
+    // Verify the disjoint guard rejects shifted partial overlap in both directions (n = 1024 <= 4096 cached prefix).
     {
       const int n = 1024, shift = 256;
       seed("gemma4_norm_add_partial_overlap", n, shift);
