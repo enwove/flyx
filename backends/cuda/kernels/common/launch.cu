@@ -168,6 +168,7 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
 
   // Branch 2: >16-row bf16 / NVFP4 / non-Q8 block staging (mutually exclusive with Branch 1).
   s->abuf_cap = rows > 16 ? size_t(rows) * k_max : 0;
+  s->pass_rows = rows > 16 ? rows : 0;
   if (s->abuf_cap) {
     Carve cc{work};
     s->abuf = cc.take<bf16>(s->abuf_cap, 256);

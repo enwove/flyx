@@ -35,6 +35,10 @@ struct Scratch {
   bf16* plane(int i, int rows, int K, const char* what) const;
   bf16* abuf = nullptr;
   size_t abuf_cap = 0;
+  // The rows its prompt pass's areas are carved for (abuf_cap = pass_rows x k_max; more than 16, else 0): the per-row
+  // INT8 GEMM checks q8's room a row of them (gemm_blocks_i8_row_takes), so its choice is the shapes', never the
+  // pass's width.
+  int pass_rows = 0;
   // GEMMs on GGML block weights (gemm_blocks.cu): 1..16 rows as binary16 in pairs of rows (pairs_cap values),
   // and every row's scale; their prefill rows are binary16 in abuf, with the sums of each row's runs of 16
   // values [rows][K / 16].

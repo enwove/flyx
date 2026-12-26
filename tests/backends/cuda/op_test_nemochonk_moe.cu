@@ -670,8 +670,8 @@ void test_mlp_relu2() {
     fused(dx + size_t(r) * H, 1, x1, p1);
     expect_device_bits("mlp_relu2 fused" + tag, x1, xa + size_t(r) * H, size_t(H));
   }
-  // F in a pass of 520 rows with q8_tma on: sm_120 takes up's and down's float32 rows to per-row INT8 there (rows from
-  // 512 where a GPU's table names none, gemm_i8_row_takes), so fusion=0's GEMMs read them so and the fused MLP gives
+  // F in a pass of 520 rows with q8_tma on: sm_120 takes up's and down's float32 rows to per-row INT8 (layers of N and
+  // K from 2,048 at every width, gemm_i8_row_takes), so fusion=0's GEMMs read them so and the fused MLP gives
   // their bits.  Its scratch is carved for 2,048 rows, which leaves the repacked weights room in its float32 tail.
   constexpr int kWide = 520, kScratchRows = 2048;
   const size_t sc_bytes = scratch_bytes(kScratchRows, I);

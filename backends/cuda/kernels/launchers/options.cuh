@@ -290,6 +290,10 @@ struct KernelOptions {
                                    // 8-bit rows both GEMMs read, staged once
   bool q8_tma = true;              // Q8_0 weights' prefill GEMM on 8-bit inputs: TMA-fed warp-specialized tiles
                                    // (sm_120a; gemm_q8_0_tma), else the configured k_gemm_blocks_q8
+  int i8_row = 1;                  // with q8_tma, the Q8_0 layers whose prefill GEMMs run on a scale a row
+                                   // instead (sm_120a; by shape, at every width): 1, N and K from 2,048
+                                   // (gemm_i8_row_takes) and a hyper-connection's of rank 256 (hc_layer); 2, every
+                                   // layer the kernels take; 0, none
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);

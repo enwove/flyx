@@ -12,10 +12,11 @@
 //               the 1,024 columns gemm_q8_0_pass_takes asks for), q8_tma (gemm_q8_0_tma, called directly),
 //               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU),
 //               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks), and the per-row
-//               INT8 GEMM (other bits by design): i8_row (the staged rows and the weights repacked a pass,
-//               gemm_i8_row_tma), i8_row_q8w (the staged rows repacked, the weights' codes converted in the GEMM's
-//               registers, gemm_i8_row_tma_q8w), i8_row_f32 (the float32 rows quantized a row, the weights repacked),
-//               and each GEMM alone on operands repacked once (i8_row_gemm, i8_row_q8w_gemm).  Rows > 16.
+//               INT8 GEMM (other bits by design; dispatch's too on the layers option i8_row gives it): i8_row (the
+//               staged rows and the weights repacked a pass, gemm_i8_row_tma), i8_row_q8w (the staged rows repacked,
+//               the weights' codes converted in the GEMM's registers, gemm_i8_row_tma_q8w), i8_row_f32 (the float32
+//               rows quantized a row, the weights repacked), and each GEMM alone on operands repacked once
+//               (i8_row_gemm, i8_row_q8w_gemm).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_moe_scatter_rmsnorm (the same after a MoE: its 8 experts' rows
 //               weighted and the gated shared expert's added on the way), hc_down_silu_q8 (the stacked 260 x 8192

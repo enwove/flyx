@@ -26,7 +26,7 @@
 // * load-reads (CUDA): gpt-oss's experts copied from the core's reads of the file, at full residency and at 8 of 16
 //   experts on mapped pages: every expert byte from those reads, once, the mapping's tokens.
 // * q8-fusion (CUDA): one prompt pass of 700 rows on the tiny models' Q8_0 weights, which the per-row INT8 GEMM takes
-//   under tuning=defaults, gives fusion=0's last-row logits bit for bit.
+//   under i8_row=2, gives fusion=0's last-row logits bit for bit.
 // * Gemma 4 (tests/core/modelfile/tiny_gemma4.py): dense, its experts in
 //   Q8_0, float32 and GGML's NVFP4, E2B's and E4B's layers, its assistant from
 //   its directory and from its GGUF (and the models it is refused beside), and
@@ -1728,41 +1728,48 @@ std::vector<float> last_row_logits(Engine& en, const std::vector<int32_t>& promp
 // numerics.md K and F: a prompt's last row gets the same logits, bit for bit, whichever passes of more than 16 rows
 // prefilled it (prefill_align 1: starting anywhere), and with fusion=0: one pass of 700 rows, 300 then 400, 37 then 663
 // (the sliding window's key tiles off its pass's start), and one pass of the generic regions, with each of
-// `activations` (--activations; "": as the file has it).  A pass's rows go through the experts in one chunk (moe_pass:
-// MXFP4, GGML-block and bf16 experts), so an expert takes as many rows as the pass routes to it.
+// `activations` (--activations; "": as the file has it, and on CUDA also with every Q8_0 layer on the per-row INT8
+// kernels, i8_row=2: the files' are narrower than the default's rule).  A pass's rows go through the experts in one
+// chunk (moe_pass: MXFP4, GGML-block and bf16 experts), so an expert takes as many rows as the pass routes to it.
 void prefill_passes(const std::string& path, const std::string& name, const std::vector<std::string>& activations,
                     const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
-  for (const std::string& act : activations) {
-    std::string why;
-    auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .activations = act}, &why);
-    const std::string what = name + (act.empty() ? std::string() : ", activations " + act);
-    if (!e) {
-      std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
-      continue;
+  for (const std::string& act : activations)
+    for (const std::string i8 : {"", "i8_row=2"}) {
+      if (!i8.empty() && (!act.empty() || backend == "cpu_ref")) continue;
+      std::string why;
+      auto e = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = i8, .activations = act}, &why);
+      const std::string what =
+          name + (act.empty() ? std::string() : ", activations " + act) + (i8.empty() ? std::string() : ", " + i8);
+      if (!e) {
+        std::printf("  skip %s passes: %s\n", what.c_str(), why.c_str());
+        continue;
+      }
+      auto unfused = backend == "cpu_ref"
+                         ? nullptr
+                         : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
+                                                  .options = i8.empty() ? "fusion=0" : i8 + ",fusion=0",
+                                                  .activations = act});
+      auto last_logits = [&](Engine& en, size_t split) { return last_row_logits(en, prompt, split); };
+      const auto one = last_logits(*e, 0);
+      auto same = [&](const std::vector<float>& z) {
+        return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
+      };
+      for (size_t split : {size_t(300), size_t(37)})
+        check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
+                                                std::to_string(prompt.size() - split) +
+                                                " rows, the last row's logits are one pass's bits");
+      if (unfused)
+        check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
+                                                     "regions' bits");
     }
-    auto unfused = backend == "cpu_ref" ? nullptr
-                                        : engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024,
-                                                                 .options = "fusion=0", .activations = act});
-    auto last_logits = [&](Engine& en, size_t split) { return last_row_logits(en, prompt, split); };
-    const auto one = last_logits(*e, 0);
-    auto same = [&](const std::vector<float>& z) {
-      return !one.empty() && z.size() == one.size() && std::memcmp(z.data(), one.data(), one.size() * 4) == 0;
-    };
-    for (size_t split : {size_t(300), size_t(37)})
-      check(same(last_logits(*e, split)), what + ": prefill as passes of " + std::to_string(split) + " and " +
-                                              std::to_string(prompt.size() - split) +
-                                              " rows, the last row's logits are one pass's bits");
-    if (unfused)
-      check(same(last_logits(*unfused, 0)), what + ": prefill with fusion=0, the last row's logits are the fused "
-                                                   "regions' bits");
-  }
 }
 
 // Gate 2 on GGML blocks with 8-bit inputs (numerics.md F): one prompt pass of 700 rows on a file's Q8_0 weights gives
-// its last row's logits bit for bit with fusion=0.  From 512 rows the per-row INT8 GEMM takes a GEMM's float32 rows
-// under tuning=defaults, whatever rules the GPU's table names (try_gemm_i8_row_tma_f32), which fusion=0's GEMMs read:
+// its last row's logits bit for bit with fusion=0, the per-row INT8 GEMM on every Q8_0 layer (i8_row=2: the files'
+// are narrower than the default's rule), which takes a GEMM's float32 rows (gemm_blocks_i8_row_f32_takes) as fusion=0's
+// GEMMs read them:
 // the tiny Qwen3 (attention and a SwiGLU MLP, every matrix Q8_0), the tiny Qwen3.5 quantized (gated delta nets, gated
 // attention), Gemma 4 dense and with experts, gpt-oss (Q8_0 attention with biases; with float32 experts, which stay
 // resident, before it: their weighted sum's norm for its in-projection, MoeRun::resident_down's then_norm), Nemotron-H
@@ -1774,9 +1781,8 @@ void q8_fusion(const std::string& dir, const std::string& backend) {
                            "tiny_gpt_oss_f32_experts", "tiny_nemotron_h", "tiny_muse_glimmer"}) {
     const std::string path = dir + "/" + stem + ".gguf";
     std::string why;
-    auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "tuning=defaults"}, &why);
-    auto unfused =
-        engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "tuning=defaults,fusion=0"});
+    auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2"}, &why);
+    auto unfused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2,fusion=0"});
     check(fused && unfused, std::string(stem) + ": loads (" + why + ")");
     if (!fused || !unfused) continue;
     const auto want = last_row_logits(*unfused, prompt, 0), got = last_row_logits(*fused, prompt, 0);

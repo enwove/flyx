@@ -15,7 +15,6 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_ops.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
-#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -1153,54 +1152,6 @@ inline bool side_by_side(int64_t tiles, int runs, int slots) {
   return double(side) / runs < 0.9 * double(turn);
 }
 
-// Wave 12A: per-row INT8 TMA GEMM for large prefill Q8_0 passes (gemm_i8_row_takes, not a round), repacking A and W in one
-// pass into unused Scratch space (above live sc.q8 and above sc.q8_scale up to end of run_sums / glu, 0 extra VRAM,
-// never mutating sc.q8 or sc.q8_scale).  Returns false (nothing launched) if scratch or shapes don't fit.
-template <bool OUT_BF16>
-bool try_gemm_i8_row_tma(const Scratch& sc, const BlockMat& W, int K, float* y, bf16* y16, int ldy, int rows,
-                         bool accumulate, const Launch& L) {
-  if (L.round_rows || !gemm_i8_row_takes(opts(L).tuning, rows, W.rows, K) || !opts(L).q8_tma ||
-      opts(L).act_group > 32 || opts(L).act_fp4 != 0 || !gemm_i8_row_tma_supported())
-    return false;
-  if (K < 64 || (K & 63) != 0 || W.rows < 1 || !W.data || !W.scales || !sc.q8 || !sc.q8_scale || !sc.run_sums)
-    return false;
-  if (OUT_BF16 && (accumulate || !y16)) return false;
-  const size_t live_a = size_t(rows) * size_t(K);
-  const size_t cap = sc.dispatch_abuf_cap();
-  if (cap < live_a) return false;
-  auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
-  const size_t need_a = up256(live_a);
-  const size_t need_w = up256(size_t(W.rows) * size_t(K));
-  const size_t need_as = up256(size_t(rows) * sizeof(float));
-  const size_t need_ws = up256(size_t(W.rows) * sizeof(float));
-  const uintptr_t reg_a_lo = up256(reinterpret_cast<uintptr_t>(sc.q8) + live_a);
-  const uintptr_t reg_a_hi = reinterpret_cast<uintptr_t>(sc.q8) + cap;
-  const uintptr_t reg_b_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
-  uintptr_t reg_b_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
-  if (sc.glu) reg_b_hi = std::max(reg_b_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
-  const uintptr_t reg_b_cap_hi = reg_b_lo + sc.dispatch_reg_b_bytes(reg_b_lo, reg_b_hi);
-  int8_t* a_row = nullptr;
-  uintptr_t cur_b = reg_b_lo;
-  if (reg_a_hi > reg_a_lo && reg_a_hi - reg_a_lo >= need_a) {
-    a_row = reinterpret_cast<int8_t*>(reg_a_lo);
-  } else if (reg_b_cap_hi > cur_b && reg_b_cap_hi - cur_b >= need_a) {
-    a_row = reinterpret_cast<int8_t*>(cur_b);
-    cur_b += need_a;
-  } else {
-    return false;
-  }
-  if (reg_b_cap_hi <= cur_b || reg_b_cap_hi - cur_b < need_w + need_as + need_ws) return false;
-  auto* w_row = reinterpret_cast<int8_t*>(cur_b);
-  auto* a_rs = reinterpret_cast<float*>(cur_b + need_w);
-  auto* w_rs = reinterpret_cast<float*>(cur_b + need_w + need_as);
-  if (!i8_row_repack_a_q8_0(sc.q8, sc.q8_scale, rows, K, a_row, a_rs, L.st)) return false;
-  if (!i8_row_repack_w_q8_0(W.data, W.scales, W.rows, K, w_row, w_rs, L.st)) return false;
-  if constexpr (OUT_BF16)
-    return gemm_i8_row_tma_bf16(a_row, a_rs, w_row, w_rs, y16, ldy, rows, W.rows, K, L.st);
-  else
-    return gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, W.rows, K, y, ldy, rows, accumulate, L.st);
-}
-
 // spread: -1 the runs side by side when that saves waves (side_by_side); 0 never; 1 always (gemm_blocks_q8_cfg).  The
 // same bits every way.
 template <class F, int BN, int QK, int BM>
@@ -1220,7 +1171,6 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   const int runs =
       want_runs > 0 ? std::min(want_runs, (K + kWindow - 1) / kWindow) : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   if constexpr (std::is_same_v<F, FQ8_0>) {  // option q8_tma: the same bits from TMA-fed tiles where it runs
-    if (want_runs == 0 && try_gemm_i8_row_tma<false>(sc, W, K, y, nullptr, ldy, rows, accumulate, L)) return;
     if (opts(L).q8_tma && gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows, accumulate,
                                         runs, L.st))
       return;

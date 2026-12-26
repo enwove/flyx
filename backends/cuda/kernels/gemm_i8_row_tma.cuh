@@ -15,14 +15,26 @@ namespace flyx::cuda {
 // map encoder, the kernels' shared memory).  Per device, probed once.
 bool gemm_i8_row_tma_supported();
 
-// Whether gemm_blocks (direct float32 -> per-row INT8 path) takes Q8_0 weight W on `rows` rows of width K under L's
-// tuning and target-only scratch bounds.  A query: no launch.
+// Whether a prompt pass's GEMM on Q8_0 weights W (rows of K values; more than 16 rows, not a round's) runs on the
+// per-row INT8 kernels: by W's shape (gemm_i8_row_takes), the options and the GPU alone, never the pass's rows, so a
+// row's bits are its layer's whatever its pass's width (numerics.md, class K).  staged: on rows blocks_stage left in
+// q8, whose per-row form goes past them where q8 holds 2K + 4 bytes a row of the scratch's (Scratch::pass_rows).  A
+// query.
+bool gemm_blocks_i8_row_takes(const BlockMat& W, int K, bool staged, const Launch& L);
+// Whether gemm_blocks takes `rows` float32 rows of width K straight to per-row INT8 (i8_row_quant_f32) for W: the
+// weights gemm_blocks_i8_row_takes takes, past 16 rows, not a round's, where q8 holds K values a row of the scratch's
+// (Scratch::pass_rows) under the target-only scratch bounds.
 bool gemm_blocks_i8_row_f32_takes(const BlockMat& W, int K, int rows, const Launch& L);
 // That path's GEMM on rows already in L.scratch's q8 and row_scale as its i8_row_quant_f32 leaves them there (a kernel
-// that read x for something else wrote them): the weights' repack and the GEMM, the same bits.  false (nothing
-// launched): gemm_blocks_i8_row_f32_takes would not take it.
-bool gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
+// that read x for something else wrote them): the same bits.  Throws where gemm_blocks_i8_row_f32_takes does not take
+// it.
+void gemm_blocks_i8_row_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                                const Launch& L);
+// gemm_blocks_staged's: blocks_stage's rows in q8 and q8_scale to their per-row form (i8_row_repack_a_q8_0), then the
+// GEMM into y (= or +=) or, y16 given, rounded once to bf16 into y16.  false (nothing launched): no more than 16 rows,
+// a round's, or weights gemm_blocks_i8_row_takes(W, K, true, L) does not take.
+bool gemm_blocks_i8_row_q8(const BlockMat& W, int K, float* y, bf16* y16, int ldy, int rows, bool accumulate,
+                           const Launch& L);
 
 // ---- Q8_0 -> per-row INT8 (one pass over the codes) ----
 // A row's per-row scale d = max over its blocks of |block scale|, and each code q' = rn(q * (s_b * rn(1 / d))) (each

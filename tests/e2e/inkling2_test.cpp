@@ -2695,8 +2695,8 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 }
 
 // Gate 2 on Q8_0 attention projections in a prompt pass of 700 rows (inkling2_test cuda --q8-fusion; ctest's
-// inkling2_cuda_q8_fusion), from 512 of which the per-row INT8 GEMM takes a GEMM's float32 rows under tuning=defaults,
-// whatever rules the GPU's table names (try_gemm_i8_row_tma_f32): the last row's logits fusion=0's bits.  Gate rank
+// inkling2_cuda_q8_fusion), the per-row INT8 GEMM on every Q8_0 projection's float32 rows (i8_row=2: the file's are
+// narrower than the default's rule; gemm_blocks_i8_row_f32_takes): the last row's logits fusion=0's bits.  Gate rank
 // 16: a projection and its companion behind one norm (proj_norm_q8); 32: a looped block's controllers together, q's
 // applied rows the norm's (loop_up_fused); and gate rank 16 with q, gate, rel and the sink in Q2_0 (q2_q): a
 // sliding-window block's q rows staged in 8 bits while k's and v's GEMMs take float32 ones, which then project their
@@ -2718,7 +2718,7 @@ void test_q8_fusion(const std::filesystem::path& dir, const TinySpec& spec) {
                                {.max_ctx = 1024,
                                 .prefill_chunk = 1024,
                                 .kv = kv,
-                                .backend_opts = generic ? "tuning=defaults,fusion=0" : "tuning=defaults"});
+                                .backend_opts = generic ? "i8_row=2,fusion=0" : "i8_row=2"});
         Session s(eng.get());
         std::string err;
         if (!s.init(&err)) throw std::runtime_error("session init: " + err);
@@ -3190,9 +3190,9 @@ void test_scheduler_shared(const std::filesystem::path& dir, const std::string& 
 // starts before the bias extent, and the last), a head a block (attn_gqa_block=0), the group's blocks of 64 rows a
 // head, 12 warps (attn_gqa_block=1) and the block prep (attn_prep_warp=0) give the logits after 16 greedy tokens bit
 // for bit, those tokens, and the bytes of the checkpoint at the prompt's end (every position's K and V of every visit,
-// which a row's attention in the visits before it decides); and on the 8-bit inputs' groups of 32 (q8_tma=0), the
-// generic layers (fusion=0) the tokens and the two pass sizes each other's logits and tokens
-// (contract K).  Over binary16 and FP8 caches.
+// which a row's attention in the visits before it decides); and with the defaults and with every Q8_0 projection on
+// the per-row INT8 kernels (i8_row=2), the generic layers (fusion=0) the tokens and the two pass sizes each other's
+// logits and tokens (contract K).  Over binary16 and FP8 caches.
 void test_heads_prompt_passes(const std::string& model, const std::string& what) {
   std::vector<int32_t> prompt(2100);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
@@ -3226,7 +3226,7 @@ void test_heads_prompt_passes(const std::string& model, const std::string& what)
   };
   for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
     const std::string tag = what + (kv == FLYX_KV_FP8 ? ", FP8 K/V" : ", binary16 K/V");
-    Passes first;
+    Passes first[2];
     for (const int chunk : {1024, 1000}) {
       const std::string rows = std::to_string(chunk) + "-row passes";
       const Passes want = run(kv, chunk, "");
@@ -3238,17 +3238,18 @@ void test_heads_prompt_passes(const std::string& model, const std::string& what)
               tag + ", " + rows + ": " + opt + " == the options' defaults with " + pairs +
                   ", logits, tokens and the checkpoint's bytes");
       }
-      // Gate 2 and contract K on the 8-bit inputs' groups of 32 (q8_tma=0): option q8_tma's kernel of a scale a row,
-      // where it takes a pass's Q8_0 projection, quantizes float32 rows (the generic layers') and the groups a fused
-      // kernel wrote (the attention's for the out projection, attn_out_q8) to other bits, and takes a projection or
-      // not by the room its load's scratch leaves, which a load of another pass size leaves otherwise.
-      const Passes groups = run(kv, chunk, "q8_tma=0");
-      check(same_tokens(run(kv, chunk, "q8_tma=0,fusion=0").tokens, groups.tokens),
-            tag + ", " + rows + " Gate 2: fusion=0 == fusion=1");
-      if (chunk == 1024) first = groups;
-      else
-        check(same_logits(groups, first) && same_tokens(groups.tokens, first.tokens),
-              tag + " Class K: passes of 1,000 rows == passes of 1,024 rows, logits and tokens");
+      // Gate 2 and contract K, the per-row INT8 kernels on their layers by shape (the defaults: none of this file's)
+      // and on every Q8_0 projection (i8_row=2)
+      for (const int i8 : {0, 1}) {
+        const std::string o = i8 ? "i8_row=2" : "", how = i8 ? ", i8_row=2" : "";
+        const Passes got = i8 ? run(kv, chunk, o) : want;
+        check(same_tokens(run(kv, chunk, i8 ? o + ",fusion=0" : "fusion=0").tokens, got.tokens),
+              tag + ", " + rows + how + " Gate 2: fusion=0 == fusion=1");
+        if (chunk == 1024) first[i8] = got;
+        else
+          check(same_logits(got, first[i8]) && same_tokens(got.tokens, first[i8].tokens),
+                tag + how + " Class K: passes of 1,000 rows == passes of 1,024 rows, logits and tokens");
+      }
     }
   }
 }

@@ -106,10 +106,14 @@ bool gemm_tuning_side_ahead(int tuning);
 // The tile configuration gemm_w4a4 takes for a prompt pass of M rows on this table's GPU: 4 (the TMA pipeline) from
 // its w4a4_tma_rows where K % 256 == 0, else -1 (gemm_w4a4's own choice).  Every configuration gives the same bits.
 int gemm_w4a4_cfg(int tuning, int M, int K);
-// Whether a Q8_0 prompt pass of `rows` rows on N x K weights takes the per-row INT8 TMA GEMM on this table's GPU (its
-// [[i8_row_tma]] rules, any of them; without any from 512 rows): that path requantizes the weights per row on each call
-// and rounds the rows otherwise than the Q8_0 kernels.
-bool gemm_i8_row_takes(int tuning, int rows, int N, int K);
+// Whether the Q8_0 prompt passes (more than 16 rows, not a round's) on N x K weights take the per-row INT8 TMA GEMM
+// under option i8_row (`mode`): by the layer's shape alone, every pass's width and every GPU alike, as that path rounds
+// a row otherwise than the Q8_0 kernels (a row's bits never by its pass's rows: class K).  1 (the default): layers of
+// 2048 columns or more with K >= 2048: in Qwen4-35B-A3B's Q8_0 projections of that size (`cuda_bench qwen4 --ops
+// q8_prefill`, RTX 5090) the per-row GEMM took 0.6-0.9x the Q8_0 kernels' time from 1024 rows on and 0.8-1.2x below;
+// its shared expert's gate | up (1024 x 2048) 1.0-1.6x up to 1024 rows, whose tiles leave most of the SMs idle, as
+// Qwen3.5-0.8B's projections of 1024 columns or K do.  2: every shape (tiny models' tests); 0: none.
+bool gemm_i8_row_takes(int mode, int N, int K);
 // The bf16 MXFP4 expert passes' tasks on the GPU of this table (its mxfp4_bf16_pass rules, inherited as a family, else
 // the defaults'), for `pairs` (row, expert) pairs over n_experts in a pass of `rows` rows: 32, 64 or 128 rows a task
 // for every expert, 0 the two classes (moe_mxfp4_bf16_pass_plan); and whether a pass of `rows` rows or fewer may take

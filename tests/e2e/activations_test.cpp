@@ -9,8 +9,8 @@
 //   (e) Multi-chunk prefill (prefill_chunk=8) and prefix-cache reuse match fresh single-pass capture.
 //   (f) Muse Glimmer (FLYX_GATE_SEPARATE + FLYX_ROPE_INTERLEAVED + has_post_norm): HF split-half order on both
 //       sliding RoPE layer 0 and global NoPE layer 3, verified via gate_only / qk_sliding / qk_nope / full LoRA.
-//   (g) CUDA: capture on gives capture off's logits bit for bit in a prompt pass of 700 rows on Q8_0 weights under
-//       tuning=defaults, where the per-row INT8 GEMM takes the GEMMs' float32 rows (from 512 rows).
+//   (g) CUDA: capture on gives capture off's logits bit for bit in a prompt pass of 700 rows on Q8_0 weights, the
+//       per-row INT8 GEMM taking every Q8_0 GEMM's float32 rows (i8_row=2).
 //
 //   activations_e2e_test ASSETS BACKEND
 #include <algorithm>
@@ -587,8 +587,9 @@ void run_all(const std::string& dir, const std::string& backend) {
   }
 
   // (g) A captured block runs the generic producers, which read float32 rows; the fused ones beside it must give the
-  // same bits (Gate 2) where the per-row INT8 GEMM takes those rows: from 512 rows under tuning=defaults, whatever the
-  // GPU's table names.  The tiny Qwen3.5 quantized (gated delta nets, gated attention) and Muse Glimmer, in Q8_0.
+  // same bits (Gate 2) where the per-row INT8 GEMM takes those rows: every Q8_0 layer (i8_row=2: the files' are
+  // narrower than the default's rule).  The tiny Qwen3.5 quantized (gated delta nets, gated attention) and Muse
+  // Glimmer, in Q8_0.
   if (backend == "cuda") {
     std::vector<int32_t> wide(700);
     for (size_t i = 0; i < wide.size(); ++i) wide[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
@@ -597,7 +598,7 @@ void run_all(const std::string& dir, const std::string& backend) {
         {"tiny_muse_glimmer", {{0, "attn.q"}, {0, "attn.o"}, {0, "mlp.down"}, {3, "attn.v"}, {3, "mlp.gate"}}},
     };
     for (const auto& [stem, hooks] : files) {
-      auto eng = load_engine(dir + "/" + stem + ".gguf", backend, 1024, "", "", 1024, "tuning=defaults");
+      auto eng = load_engine(dir + "/" + stem + ".gguf", backend, 1024, "", "", 1024, "i8_row=2");
       ActivationCaptureSpec spec;
       for (const auto& [layer, proj] : hooks) spec.hooks.push_back({layer, proj, true, true, false});
       spec.positions = {0, 511, -1};

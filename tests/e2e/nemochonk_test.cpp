@@ -1091,10 +1091,10 @@ Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds, int pass 
 // Gate 2: the generic regions (fusion=0: hc_read and hc_write apart, the gated delta product's token set spread into
 // its pseudo-rows, relu2_body's and moe_layer's unfused launches) give the fused regions' bits, on the first case's
 // prompt and the long one's (past a pass and the indexer's top_k), and that one over and over past 1,024 tokens in one
-// pass (sm_120 takes a Q8_0 projection's rows in a pass of 512 or more to per-row INT8: the fused producers leave them
-// as fusion=0's GEMMs read them), and so their tokens; and the MTP's rounds, whose drafts' margins are the only
-// numbers of theirs a round gives, after those prompts too (past 1,024 tokens: the MTP's context, its norm for its
-// attention, in that one pass).
+// pass under i8_row=2 (sm_120 takes every Q8_0 projection's rows to per-row INT8, the files' being narrower than the
+// default's rule: the fused producers leave them as fusion=0's GEMMs read them), and so their tokens; and the MTP's
+// rounds, whose drafts' margins are the only numbers of theirs a round gives, after those prompts too (past 1,024
+// tokens: the MTP's context, its norm for its attention, in that one pass).
 void test_fusion(const FileSet& set) {
   const auto& cases = set.golden->at("cases");
   const auto long_prompt = ints(long_case(set).at("prompt"));
@@ -1114,8 +1114,12 @@ void test_fusion(const FileSet& set) {
   auto generic = load(set, options(set, "cuda", false, Mode::kPlain));
   for (const Json* c : {&cases.at(0), &long_case(set)})
     same_trail(fused.get(), generic.get(), ints(c->at("prompt")), 32);
+  auto in_one_pass = [](EngineOptions* o) {
+    o->prefill_chunk = o->max_ctx = 2048;
+    o->backend_options += std::string(o->backend_options.empty() ? "" : ",") + "i8_row=2";
+  };
   EngineOptions wf = options(set, "cuda", true, Mode::kPlain), wg = options(set, "cuda", false, Mode::kPlain);
-  for (EngineOptions* o : {&wf, &wg}) o->prefill_chunk = o->max_ctx = 2048;
+  for (EngineOptions* o : {&wf, &wg}) in_one_pass(o);
   fused = load(set, wf);
   generic = load(set, wg);
   same_trail(fused.get(), generic.get(), wide, int(wide.size()));
@@ -1134,7 +1138,7 @@ void test_fusion(const FileSet& set) {
   generic = load(set, options(set, "cuda", false, Mode::kMtp));
   for (const Json* c : {&cases.at(0), &long_case(set)}) same_rounds(fused.get(), generic.get(), ints(c->at("prompt")));
   EngineOptions mf = options(set, "cuda", true, Mode::kMtp), mg = options(set, "cuda", false, Mode::kMtp);
-  for (EngineOptions* o : {&mf, &mg}) o->prefill_chunk = o->max_ctx = 2048;
+  for (EngineOptions* o : {&mf, &mg}) in_one_pass(o);
   fused = load(set, mf);
   generic = load(set, mg);
   same_rounds(fused.get(), generic.get(), wide);

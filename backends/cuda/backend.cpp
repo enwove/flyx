@@ -1126,6 +1126,7 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.moe_pairs_f16 ? "moe_pairs_f16=1" : "moe_pairs_f16=0";
        }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
+      kernel_int_choice_opt("i8_row", &KernelOptions::i8_row, {"0", "1", "2"}),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;

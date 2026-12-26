@@ -1503,8 +1503,7 @@ if(TARGET flyx-cuda)
   flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide_rounds cuda
                      --wide-rounds)
   # inkling2_test's --q8-fusion: Q8_0 attention projections in a prompt pass of 700 rows, which the per-row INT8 GEMM
-  # takes under tuning=defaults, over binary16 and FP8 K/V caches, the last row's logits fusion=0's (Gate 2;
-  # test_q8_fusion)
+  # takes under i8_row=2, over binary16 and FP8 K/V caches, the last row's logits fusion=0's (Gate 2; test_q8_fusion)
   flyx_register_test(inkling2_cuda_q8_fusion inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_q8_fusion cuda
                      --q8-fusion)
 

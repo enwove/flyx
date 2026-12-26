@@ -8817,7 +8817,7 @@ void i8_staged_case(int rows, int N, int K, const Launch& base) {
   Scratch sc = scratch_in(sc_mem, sc_bytes, rows, K);
   KernelOptions ko = opts(base);
   ko.q8_tma = true;
-  ko.tuning = -1;  // gemm_i8_row_takes without a GPU's table: 512 rows and more
+  ko.i8_row = 2;  // the default leaves layers under 2,048 columns or K to the Q8_0 kernels
   Launch L = base;
   L.opt = &ko;
   L.scratch = &sc;
@@ -8850,17 +8850,78 @@ void i8_staged_case(int rows, int N, int K, const Launch& base) {
     CK(cudaMemset(sc.q8, 0x5a, xq.size()));
     CK(cudaMemset(sc.row_scale, 0x5a, xs.size() * sizeof(float)));
     moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
-    const bool staged = gemm_blocks_i8_row_staged(W, K, y, N, rows, acc, L);
+    gemm_blocks_i8_row_staged(W, K, y, N, rows, acc, L);
     const Vec got = down(y, y0f.size());
     Vec want = dots;
     if (acc)
       for (size_t i = 0; i < want.size(); ++i) want[i] += double(y0f[i]);
     const std::string how = (acc ? " added to y " : " ") + tag;
-    flag(staged, "gemm_blocks_i8_row_staged takes" + how);
     expect_bits("on moe_quant_a4_4over6_i8's rows == gemm_blocks" + how, got, down(y_ref, y0f.size()));
     expect("gemm_blocks_i8_row_staged vs float64" + how, got, want, 1e-5);
   }
   for (void* p : {(void*)dx, (void*)dw, (void*)dws, sc_mem, (void*)planes, (void*)y_ref, (void*)y}) cudaFree(p);
+}
+
+// gemm_blocks' per-row INT8 GEMM from 512 rows on W's per-row form whole, a slice of 512 or of 256 of W's rows at a
+// time (the last one short) and, where the room holds fewer, on W's codes converted in the GEMM's registers: the same
+// bits, onto y or not (the room capped as a target's bounds cap it, Scratch::pass_f32_tail_bytes).
+void i8_slice_case(int rows, int N, int K, const Launch& base) {
+  const std::string tag = "rows=" + std::to_string(rows) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+  seed("gemm_blocks_i8_row_slices", rows, N, K);
+  float* dx = up(randv(size_t(rows) * K, 1.0));
+  const std::vector<float> y0 = [&] {
+    const Vec v = randv(size_t(rows) * N, 1.0);
+    return std::vector<float>(v.begin(), v.end());
+  }();
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const BlockLayout bl = blocks_layout(bt.dtype);
+  const size_t nb = size_t(N) * (K / 32);
+  const std::vector<uint8_t> raw = random_blocks(bt, nb);
+  std::vector<uint8_t> codes(nb * bl.stride);
+  std::vector<uint16_t> scales(nb * bl.scales);
+  blocks_pack(bt.dtype, raw.data(), nb, codes.data(), scales.data());
+  uint8_t* dw = dev<uint8_t>(codes.size());
+  uint16_t* dws = dev<uint16_t>(scales.size());
+  CK(cuda_copy(dw, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dws, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+  BlockMat W{};
+  W.data = dw;
+  W.scales = dws;
+  W.rows = N;
+  W.dtype = FLYX_DT_GGML_Q8_0;
+  W.q8 = true;
+  const int k_room = 8 * K;  // a scratch laid out for 8 K: its room holds W's per-row form whole
+  const size_t sc_bytes = scratch_bytes(rows, k_room);
+  void* sc_mem = dev<uint8_t>(sc_bytes);
+  Scratch sc = scratch_in(sc_mem, sc_bytes, rows, k_room);
+  KernelOptions ko = opts(base);
+  ko.q8_tma = true;
+  ko.i8_row = 2;  // the default leaves layers under 2,048 columns or K to the Q8_0 kernels
+  Launch L = base;
+  L.opt = &ko;
+  L.scratch = &sc;
+  float* y = dev<float>(y0.size());
+  const auto room = [&](size_t n) { return (n * size_t(K) + 255) / 256 * 256 + (n * sizeof(float) + 255) / 256 * 256; };
+  for (bool acc : {false, true}) {
+    Vec whole;
+    for (const size_t cap : {room(size_t(N)), room(512), room(256), room(256) - 1}) {
+      sc.pass_f32_tail_bytes = cap;
+      const std::string how = (acc ? " added to y, room " : " room ") + std::to_string(cap) + " " + tag;
+      if (!gemm_blocks_i8_row_f32_takes(W, K, rows, L)) {
+        std::printf("  FAIL gemm_blocks does not take its per-row INT8 path%s\n", how.c_str());
+        ++g_fail;
+        continue;
+      }
+      CK(cuda_copy(y, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+      gemm_blocks(dx, K, W, K, y, N, rows, acc, L);
+      const Vec got = down(y, y0.size());
+      if (whole.empty())
+        whole = got;
+      else
+        expect_bits("gemm_blocks' per-row INT8 GEMM == on W's per-row form whole," + how, got, whole);
+    }
+  }
+  for (void* p : {(void*)dx, (void*)dw, (void*)dws, sc_mem, (void*)y}) cudaFree(p);
 }
 
 // moe_quant_a4_4over6_i8, both roundings of x from one read: its planes moe_quant_a4_4over6's and its per-row INT8 rows
@@ -9091,10 +9152,14 @@ void test_moe_prompt_fast() {
         for (int pad : {0, 4}) a4_i8_case(K, rows, pad, LF);
     std::printf("  moe_quant_a4_4over6_i8: moe_quant_a4_4over6's planes and i8_row_quant_f32's rows, K 64 to %d\n",
                 kMoeA4MaxK);
-    // a Qwen4-35B-A3B shared expert's gate and up at the fewest rows the path takes; tiles cut in rows, columns and K
+    // a Qwen4-35B-A3B shared expert's gate and up at the fewest rows the path takes (W's codes converted in the GEMM's
+    // registers) and at 512 (W repacked); tiles cut in rows, columns and K
     if (gemm_i8_row_tma_supported())
-      for (const auto& [rows, N, K] : {std::array{512, 1024, 2048}, std::array{777, 264, 320}})
+      for (const auto& [rows, N, K] :
+           {std::array{17, 1024, 2048}, std::array{512, 1024, 2048}, std::array{777, 1088, 1088}})
         i8_staged_case(rows, N, K, LF);
+    if (gemm_i8_row_tma_supported())
+      for (const int rows : {512, 777}) i8_slice_case(rows, 1088, 1088, LF);
     {  // outside their contract they throw: no other form takes such rows
       const int K = 512;
       float* d_x = dev<float>(size_t(2) * K);

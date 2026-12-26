@@ -8033,13 +8033,13 @@ void test_hc_prefill_tma_mix() {
         CK(cudaFree(p));
     }
 
-    // 5. Gate 4 regression: drafter-inflated Scratch (wider k_max / glu) bounded by target-only pass_* caps
-    //    must make identical gemm_blocks_i8_row_f32_takes / gemm_blocks / gemm_blocks_staged dispatch decisions
-    //    and bit-identical outputs vs the target-only Scratch.
+    // 5. Gate 4: a drafter-inflated Scratch (wider k_max, glu), with the target's pass_* caps or without, takes the
+    //    per-row INT8 GEMM where the target's Scratch does (by the layer's shape alone) and gives its bits, whatever
+    //    room each leaves for W's per-row form.
     {
       const int M = 1024, K = 1024, N = 2048;
-      // Target scratch: k_max = 1024, need_glu = false -> f32_tail = 1024*1024*1.25 = 1.25 MiB (< W = 2 MiB -> false).
-      // Drafter-inflated scratch: k_max = 4096, need_glu = true -> physical f32_tail = 12 MiB (>= 2 MiB -> true without cap).
+      // Target scratch: k_max 1024, no glu: its float32 tail (1.25 MiB) holds the per-row form of 1,024 of W's 2,048
+      // rows, so W is repacked in two slices; the inflated one (k_max 4096, glu) 12 MiB, all of W without the caps.
       const int target_k = 1024, inflated_k = 4096;
       const size_t t_bytes = scratch_bytes(M, target_k, true, false, false, false, kPlanesStaged);
       const size_t i_bytes = scratch_bytes(M, inflated_k, true, false, true, false, kPlanesStaged);
@@ -8083,28 +8083,27 @@ void test_hc_prefill_tma_mix() {
       W.q8 = true;
       KernelOptions ko = opts(TL);
       ko.q8_tma = true;
-      ko.tuning = gemm_tuning_named("rtx5070ti");
+      ko.i8_row = 2;  // the default leaves layers under 2,048 columns or K to the Q8_0 kernels
       Launch Lt = TL, Li_uncap = TL, Li_cap = TL;
       Lt.opt = Li_uncap.opt = Li_cap.opt = &ko;
       Lt.scratch = &t_sc;
       Li_uncap.scratch = &i_sc_uncapped;
       Li_cap.scratch = &i_sc_capped;
-      if (ko.tuning >= 0 && gemm_i8_row_takes(ko.tuning, M, N, K)) {
-        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Lt),
-                   "target scratch refuses oversized i8_row_f32 weight");
-        check_flag(gemm_blocks_i8_row_f32_takes(W, K, M, Li_uncap),
-                   "uncapped inflated scratch would flip i8_row_f32 dispatch");
-        check_flag(!gemm_blocks_i8_row_f32_takes(W, K, M, Li_cap),
-                   "capped inflated scratch matches target i8_row_f32 dispatch");
+      if (gemm_i8_row_tma_supported())
+        check_flag(gemm_blocks_i8_row_f32_takes(W, K, M, Lt) && gemm_blocks_i8_row_f32_takes(W, K, M, Li_uncap) &&
+                       gemm_blocks_i8_row_f32_takes(W, K, M, Li_cap),
+                   "every scratch takes the per-row INT8 GEMM for N 2048, K 1024");
+      for (const Launch* L : {&Li_cap, &Li_uncap}) {
+        gemm_blocks(d_xf, K, W, K, d_yt, N, M, false, Lt);
+        gemm_blocks(d_xf, K, W, K, d_yi, N, M, false, *L);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> yt(size_t(M) * N), yi(size_t(M) * N);
+        CK(cuda_copy(yt.data(), d_yt, yt.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cuda_copy(yi.data(), d_yi, yi.size() * 4, cudaMemcpyDeviceToHost));
+        check_flag(std::memcmp(yt.data(), yi.data(), yt.size() * 4) == 0,
+                   std::string("gemm_blocks on the inflated scratch ") + (L == &Li_cap ? "with" : "without") +
+                       " the caps == on the target's (bit-identical)");
       }
-      gemm_blocks(d_xf, K, W, K, d_yt, N, M, false, Lt);
-      gemm_blocks(d_xf, K, W, K, d_yi, N, M, false, Li_cap);
-      CK(cudaDeviceSynchronize());
-      std::vector<float> yt(size_t(M) * N), yi(size_t(M) * N);
-      CK(cuda_copy(yt.data(), d_yt, yt.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cuda_copy(yi.data(), d_yi, yi.size() * 4, cudaMemcpyDeviceToHost));
-      check_flag(std::memcmp(yt.data(), yi.data(), yt.size() * 4) == 0,
-                 "gemm_blocks capped inflated scratch == target scratch (bit-identical)");
       for (void* p : {static_cast<void*>(t_mem), static_cast<void*>(i_mem), static_cast<void*>(d_xf),
                       static_cast<void*>(d_yt), static_cast<void*>(d_yi), static_cast<void*>(d_wpay),
                       static_cast<void*>(d_wsc)})
@@ -8112,7 +8111,7 @@ void test_hc_prefill_tma_mix() {
     }
 
     // 6. Gate 2: gemm_blocks_staged_q8_0_bf16 gives gemm_blocks_staged's sums (the shape's runs, gemm_blocks_q8_runs)
-    //    rounded to bf16 at 512 rows, on a shape of more than one run (N 512).
+    //    rounded to bf16 at 512 rows, on a shape of more than one run the per-row INT8 GEMM does not take (N 512).
     {
       const int M = 512, N = 512, K = 512;
       const Vec xf = randv(size_t(M) * K);
@@ -8165,8 +8164,6 @@ void test_hc_prefill_tma_mix() {
     }
   }
 }
-
-}  // namespace flyx::optest
 
 // gemm_i8_row_tma_q8w (W's Q8_0 codes converted in the GEMM's registers) gives i8_row_repack_w_q8_0 then
 // gemm_i8_row_tma's bits, float32 (= and +=) and bf16, on every K split (one run, the launcher's choice, 2, 3, 7),

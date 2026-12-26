@@ -3773,15 +3773,15 @@ std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_pro
 // Gate 2 on a hyper-connection's Q8_0 GEMMs (numerics.md F): one prompt pass of 700 rows on the tiny Qwen4 of HC rank
 // 256 with every matrix as Q8_0 blocks (qwen4_hc256_q8: hc_layer's prefill kernels, pass_up) gives its last row's
 // logits bit for bit with fusion=0, on float32 streams (hc_wide16=0: the bf16 streams are a fused pass's alone).  Under
-// tuning=defaults the per-row INT8 GEMM takes a GEMM's float32 rows from 512 rows, whatever rules the GPU's table
-// names, which fusion=0's GEMMs read.
+// i8_row=2 the per-row INT8 GEMM takes every Q8_0 GEMM's float32 rows (the file's are narrower than the default's
+// rule), which fusion=0's GEMMs read.
 void test_hc_q8_fusion(const std::string& dir) {
   const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
   auto last_logits = [&](bool fused) {
     EngineOptions opt = base_opts("cuda", fused);
     opt.max_ctx = 1024;
     opt.prefill_chunk = 1024;
-    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "tuning=defaults,hc_wide16=0";
+    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "i8_row=2,hc_wide16=0";
     Engine e;
     load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, std::string("qwen4_hc256_q8") + (fused ? "" : ", fusion=0"));
     require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");

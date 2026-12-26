@@ -200,7 +200,8 @@ void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratc
   CK(cudaFree(y));
 }
 
-// Wide Q8_0 projections: the table's pass tiles against the TMA kernel, with the same table's runs of K.
+// Wide Q8_0 projections: the table's pass tiles against the TMA kernel, with the same table's runs of K (the Q8_0
+// kernels: option i8_row 0, else the per-row INT8 GEMM takes these shapes).
 void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch) {
   const std::pair<int, int> shapes[] = {{6528, 2304}, {2304, 3072}};
   for (const auto& [N, K] : shapes) {
@@ -215,6 +216,7 @@ void test_q8_tiles(int tuned, const KernelOptions& base, const Scratch& scratch)
       for (const bool accumulate : {false, true}) {
         KernelOptions o = base;
         o.tuning = tuned;
+        o.i8_row = 0;
         Launch L;
         L.scratch = &scratch;
         L.opt = &o;
@@ -288,7 +290,8 @@ void test_packed_pass(int tuned, int dtype, const char* label, std::initializer_
 // outside the scratch, pass_rows_at, in the gate|up rows' memory), against the tiles then swiglu_split: the activated
 // rows in 8 bits, their scales and the down projection of them, bit for bit, for SiLU and GELU (tanh), either
 // hand-over of the stages and the tiles in each order.  The gate|up sums are one run of K under `tuned` (more runs
-// keep the GEMM and swiglu_split); ruled: its table takes the pass so.
+// keep the GEMM and swiglu_split); ruled: its table takes the pass so.  The Q8_0 kernels: option i8_row 0 (a gate|up
+// the per-row INT8 GEMM takes keeps the GEMM and swiglu_split).
 struct PassGluShape {
   int inter, hidden, rows;
 };
@@ -307,6 +310,7 @@ void test_pass_glu(int tuned, int dtype, const char* label, bool ruled, std::ini
     float* y = dev<float>(size_t(rows) * H);
     KernelOptions o = base;
     o.tuning = tuned;
+    o.i8_row = 0;
     Launch L;
     L.scratch = &scratch;
     L.opt = &o;
