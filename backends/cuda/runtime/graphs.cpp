@@ -279,15 +279,8 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
   return n;
 }
 
-}  // namespace
-
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way,
-                  size_t extra_segs, size_t extra_fork_segs, size_t forks) {
-  std::lock_guard<std::mutex> lock(m->graph_mu);
-  const auto it = m->round_graphs.find(p);
-  if (it == m->round_graphs.end()) return;
-  PlanGraph& g = it->second;
-  if (g.counted && g.gather_flips >= flips && (one_way || !g.one_way)) return;
+void record_plan_count(const flyx_bmodel* m, const flyx_plan* p, PlanGraph& g, size_t bytes, uint64_t flips,
+                       bool one_way, size_t extra_segs, size_t extra_fork_segs, size_t forks) {
   g.bytes = bytes;
   g.gathered_at_count = count_gathered_moe(m, p);
   const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
@@ -299,6 +292,18 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
   g.counted = true;
   g.one_way = one_way;
   g.gather_flips = flips;
+}
+
+}  // namespace
+
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way,
+                  size_t extra_segs, size_t extra_fork_segs, size_t forks) {
+  std::lock_guard<std::mutex> lock(m->graph_mu);
+  const auto it = m->round_graphs.find(p);
+  if (it == m->round_graphs.end()) return;
+  PlanGraph& g = it->second;
+  if (g.counted && g.gather_flips >= flips && (one_way || !g.one_way)) return;
+  record_plan_count(m, p, g, bytes, flips, one_way, extra_segs, extra_fork_segs, forks);
 }
 
 void plan_ran(flyx_bmodel* m, const flyx_plan* p) {
@@ -338,17 +343,7 @@ void count_round_graphs(flyx_bmodel* m) {
   for (auto& [plan, g] : m->round_graphs)
     if (!current(g)) {
       const GraphSize sz = round_graph_size(const_cast<flyx_plan*>(plan), s);
-      g.bytes = sz.bytes;
-      g.gathered_at_count = count_gathered_moe(m, plan);
-      const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
-      g.cached_at_count = cached.blocks;
-      g.beside_at_count = cached.beside;
-      g.extra_segs_at_count = sz.extra_graph_segs;
-      g.extra_fork_segs_at_count = sz.extra_fork_segs;
-      g.forks_at_count = std::max(sz.forks, sz.extra_fork_segs > 0 ? sz.extra_fork_segs + 1 : size_t(0));
-      g.counted = true;
-      g.one_way = false;
-      g.gather_flips = flips;
+      record_plan_count(m, plan, g, sz.bytes, flips, false, sz.extra_graph_segs, sz.extra_fork_segs, sz.forks);
     }
 }
 
@@ -394,37 +389,10 @@ bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
   // launch_batch() runs tree and adaptive rounds alone, and batches n >= 2 sequences (each >= 1 row) within
   // FLYX_MAX_ROWS total rows, so any plan of FLYX_MAX_ROWS or more rows can never join a batch graph. A stack's
   // shared round takes the plans whose target it runs (SharedStack::target, as shares_round asks); without a stack,
-  // structural target-node checks mirror batch_takes() in regions/batch.cpp without dynamic residency flags.
+  // batch_takes(..., check_residency=false) checks structural target-node eligibility without dynamic residency flags.
   if (!p || p->adaptive() || p->tree || p->width + 1 >= FLYX_MAX_ROWS) return false;
   if (const SharedStack* stack = m->batch->stack) return stack->target(p);
-  size_t start = 0;
-  while (start < p->nodes.size() &&
-         (p->nodes[start].kind == FLYX_NODE_DRAFT || p->nodes[start].kind == FLYX_NODE_GIVEN))
-    ++start;
-  for (size_t k = start; k < p->nodes.size(); ++k) {
-    const flyx_node& n = p->nodes[k];
-    if (n.kind == FLYX_NODE_TAP) {
-      if (n.arg1 == FLYX_TAP_HC_MEAN) return false;
-      continue;
-    }
-    if (n.kind == FLYX_NODE_CONTEXT || n.kind == FLYX_NODE_ACCEPT || n.kind == FLYX_NODE_COMMIT) continue;
-    if (n.kind != FLYX_NODE_RUN) return false;
-    const Block* b = k < p->block.size() ? p->block[k] : nullptr;
-    if (!b) continue;  // synthetic unit-test plans leave block pointers null
-    if (const auto* a = std::get_if<AttnBlock>(b)) {
-      if (a->body_only || a->index_state >= 0) return false;
-    } else if (const auto* g = std::get_if<GdnBlock>(b)) {
-      if (g->body_only) return false;
-    } else if (const auto* f = std::get_if<MlpBlock>(b)) {
-      if (f->body_only) return false;
-    } else if (const auto* e = std::get_if<MoeBlock>(b)) {
-      if (e->body_only || e->post_conv || e->sconv >= 0 || e->res_query || e->loop_rank > 0) return false;
-    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
-               !std::holds_alternative<HeadBlock>(*b)) {
-      return false;
-    }
-  }
-  return true;
+  return batch_takes(p, /*check_residency=*/false);
 }
 
 // Whether the session's rounds may stop on the device: an adaptive plan's graph is then its conditional graph

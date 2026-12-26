@@ -51,6 +51,9 @@ inline Scratch slice_scratch(const Scratch& sc, int row_offset, int K, bool q8) 
   return out;
 }
 bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
+// Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
+// gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
+inline bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused);
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
