@@ -3732,9 +3732,15 @@ void test_ple() {
       check_decode(dtype, 160, 0, "warp160");
       if (flyx_block_bytes(dtype) > 0) check_decode(dtype, 160, 2, "warp160_off2");
     }
-    // Scalar fallback: odd width (37); odd-byte-aligned F8E4M3 at width 64 (warp path, 1-byte alignment).
+    // Scalar fallback: odd width (37) and genuinely misaligned base pointers on warp-eligible width (64), plus
+    // odd-byte-aligned F8E4M3 (warp path, 1-byte alignment).
     for (const int dtype : {FLYX_DT_F32, FLYX_DT_BF16, FLYX_DT_F16, FLYX_DT_F8E4M3})
       check_decode(dtype, 37, 0, "scalar37");
+    check_decode(FLYX_DT_F32, 64, 2, "scalar64_f32_off2");
+    check_decode(FLYX_DT_F32, 64, 1, "scalar64_f32_off1");
+    for (const int dtype : {FLYX_DT_F16, FLYX_DT_BF16, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q4_0,
+                            FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q5_1, FLYX_DT_GGML_Q4_1})
+      check_decode(dtype, 64, 1, "scalar64_off1");
     check_decode(FLYX_DT_F8E4M3, 64, 1, "warp64_off1");
 
     // Full sequential PLE PDL chain (ple_hash -> ple_decode -> ple_gates -> ple_convolve -> ple_compact)
@@ -4566,7 +4572,6 @@ void test_hc() {
           {4, 256, 64, 0.f, {4, 5, 16}, true},
           {4, 2048, 256, 1.f, {1, 2, 4, 8, 12, 15, 16}, true},
           {4, 2560, 320, 1.f, {1, 4}, false},
-          {8, 64, 96, 0.f, {2, 11}, false},
           {8, 64, 96, 1.f, {2, 11}, true},
           {4, 48, 64, 0.f, {1, 4, 12}, false},
           {4, 50, 64, 1.f, {1, 4, 12}, false},

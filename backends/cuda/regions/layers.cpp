@@ -4337,6 +4337,12 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
     else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
     CK(cudaEventRecord(rv.L.side->join, on.st));
+    // Release the side stream's capture tail once join holds it (matching MoeRun::start_shared_side) so the next
+    // L.side branch starts cleanly from its own fork without a redundant edge out of ple_decode.
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(on.st, &capturing));
+    if (capturing == cudaStreamCaptureStatusActive)
+      CK(cudaStreamUpdateCaptureDependencies(on.st, nullptr, nullptr, 0, cudaStreamSetCaptureDependencies));
     run_query_norm();
     CK(cudaStreamWaitEvent(st, rv.L.side->join, 0));
   } else {

@@ -40,19 +40,32 @@ __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int*
   ids[size_t(r) * heads + head] = int(b.offsets[head] + hash % b.moduli[head]);
 }
 
+__device__ __forceinline__ uint16_t load_u16_unaligned(const uint8_t* p) {
+  return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8));
+}
+
+__device__ __forceinline__ uint32_t load_u32_unaligned(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+// Byte-safe scalar unpack for decode_rows_scalar fallback (arbitrary width or byte alignment, 0-ULP identical to
+// decode_rows_warp).
 __device__ float unpack(const uint8_t* src, int dtype, int d, float scale) {
-  if (dtype == FLYX_DT_F32) return reinterpret_cast<const float*>(src)[d];
-  if (dtype == FLYX_DT_F16) return __half2float(reinterpret_cast<const __half*>(src)[d]);
-  if (dtype == FLYX_DT_BF16) return __bfloat162float(reinterpret_cast<const bf16*>(src)[d]);
+  if (dtype == FLYX_DT_F32) return __uint_as_float(load_u32_unaligned(src + size_t(d) * 4));
+  if (dtype == FLYX_DT_F16) return __half2float(__ushort_as_half(load_u16_unaligned(src + size_t(d) * 2)));
+  if (dtype == FLYX_DT_BF16) {
+    const uint16_t raw = load_u16_unaligned(src + size_t(d) * 2);
+    return __bfloat162float(*reinterpret_cast<const bf16*>(&raw));
+  }
   if (dtype == FLYX_DT_F8E4M3) return e4m3_to_float(src[d]) * scale;
   const int lane = d % 32;
   const bool q8 = dtype == FLYX_DT_GGML_Q8_0, q5 = dtype == FLYX_DT_GGML_Q5_0;
   const bool q5_1 = dtype == FLYX_DT_GGML_Q5_1, q4_1 = dtype == FLYX_DT_GGML_Q4_1;
   src += size_t(d / 32) * (q8 ? 34 : q5 ? 22 : q5_1 ? 24 : q4_1 ? 20 : 18);
-  const float delta = __half2float(*reinterpret_cast<const __half*>(src));
-  if (q8) return delta * reinterpret_cast<const int8_t*>(src + 2)[lane];
+  const float delta = __half2float(__ushort_as_half(load_u16_unaligned(src)));
+  if (q8) return delta * static_cast<int8_t>(src[2 + lane]);
   if (q5_1 || q4_1) {  // a step and a minimum (unsloth's Qwen4 UD-Q5_K_* tables are Q5_1): delta * q + min
-    const float min_v = __half2float(*reinterpret_cast<const __half*>(src + 2));
+    const float min_v = __half2float(__ushort_as_half(load_u16_unaligned(src + 2)));
     const uint8_t packed = src[(q5_1 ? 8 : 4) + lane % 16];
     const int low = lane < 16 ? packed & 15 : packed >> 4;
     const int high = q5_1 ? ((src[4 + lane / 8] >> (lane % 8)) & 1) << 4 : 0;
