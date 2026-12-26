@@ -646,14 +646,44 @@ __device__ __forceinline__ void swiglu_row(const float* gu, int ld, int I, const
   }
 }
 
-// grid (rows, pairs / 256); block 256: plain SwiGLU / GeGLU / RELU2.
-__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, int act = FLYX_MOE_SWIGLU,
-                         bool exact = false, float limit = 0.f) {
-  pdl_trigger();
+// grid (rows, pairs / 256); block 256: plain SwiGLU / GeGLU / RELU2 fallback (unaligned or I % 4 != 0).
+// Launched as a programmatic dependent where pdl_on(L): pdl_wait() precedes all reads of gu (non-__restrict__) and
+// writes of o; pdl_trigger() fires right after so the dependent down GEMM can begin launching and preloading weights.
+__global__ void k_swiglu(const float* gu, int ld, int I, Out o, int ld_out, int rows, int act, bool exact,
+                         float limit) {
   const int i = 2 * (int(blockIdx.y) * int(blockDim.x) + int(threadIdx.x));
   const int row = int(blockIdx.x);
+  pdl_wait();
+  pdl_trigger();
   if (i >= I || row >= rows) return;
   swiglu_row(gu, ld, I, o, ld_out, row, i, act, exact, limit);
+}
+
+// grid (rows, ceil(I / 1024)); block 256: vectorized float4 SwiGLU / GeGLU (act != FLYX_MOE_RELU2; RELU2 uses
+// k_relu2_4).  256 threads x 4 outputs = 1024 outputs/CTA via store_norm_vec4<STAGE> (coalesced uint32_t Q8 stores
+// via put_q8_quad_norm, uint2 BF16 / float4 F32 / Plain stores).  Requires (I & 3) == 0, (ld & 3) == 0, 16-byte
+// aligned gu, and norm_out_aligned_vec4(o, STAGE, ld_out, I) (which also enforces I % 32 == 0 for Q8 so all 8 threads
+// of every Q8 group share one `active` flag and all 32 warp lanes execute shuffles unconditionally).  Bit-identical
+// (0 ULP) to k_swiglu across all activations and Out stages.
+template <NormStage STAGE>
+__global__ void __launch_bounds__(256)
+    k_swiglu_vec4(const float* gu, int ld, int I, Out o, int ld_out, int act, bool exact) {
+  const int row = int(blockIdx.x);
+  const int i = 4 * (int(blockIdx.y) * 256 + int(threadIdx.x));
+  const bool active = i < I;
+  pdl_wait();
+  pdl_trigger();
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  if (active) {
+    const float* r = gu + size_t(row) * ld;
+    const float4 gv = *reinterpret_cast<const float4*>(r + i);
+    const float4 uv = *reinterpret_cast<const float4*>(r + size_t(I) + i);
+    a0 = eval_glu_act(act, exact, gv.x, uv.x);
+    a1 = eval_glu_act(act, exact, gv.y, uv.y);
+    a2 = eval_glu_act(act, exact, gv.z, uv.z);
+    a3 = eval_glu_act(act, exact, gv.w, uv.w);
+  }
+  store_norm_vec4<STAGE>(o, row, ld_out, I, i, a0, a1, a2, a3, active);
 }
 
 // Fused SwiGLU / GeGLU + LoRA up-projection across RT rows a block (grid (ceil(rows / RT), ceil(I / 256)); block
@@ -1532,22 +1562,35 @@ bool relu2_rows4(const float* u, int ld, int I, float limit, const Out& o, int l
   });
   return true;
 }
+
+void launch_swiglu_plain(const float* gu, int ld, int I, const Out& o, int ld_out, int rows, int act, bool exact,
+                         float limit, bool dependent, cudaStream_t st) {
+  if (rows <= 0 || I <= 0) return;
+  if (act == FLYX_MOE_RELU2) {
+    if (relu2_rows4(gu, ld, I, limit, o, ld_out, rows, dependent, st)) return;
+  } else {
+    const NormStage stage = norm_stage_of(o);
+    if ((I & 3) == 0 && (ld & 3) == 0 && norm_aligned(gu, 16) && norm_out_aligned_vec4(o, stage, ld_out, I)) {
+      norm_stage_visit(stage, [&](auto s) {
+        launch_dependent_if(dependent, k_swiglu_vec4<decltype(s)::value>, dim3(rows, ceil_div(I, 1024)), dim3(256), 0,
+                            -1, st, gu, ld, I, o, ld_out, act, exact);
+      });
+      return;
+    }
+  }
+  launch_dependent_if(dependent, k_swiglu, dim3(rows, ceil_div(I, 512)), dim3(256), 0, -1, st, gu, ld, I, o, ld_out,
+                      rows, act, exact, limit);
+}
 }  // namespace
 
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st, int act, bool exact,
             float limit) {
-  if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, false, st))
-    return;
-  k_swiglu<<<dim3(rows, ceil_div(I, 512)), 256, 0, st>>>(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows, act,
-                                                         exact, limit);
+  launch_swiglu_plain(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows, act, exact, limit, false, st);
 }
 
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, const Launch& L, int act, bool exact,
             float limit) {
-  if (act == FLYX_MOE_RELU2 &&
-      relu2_rows4(gu, ld, I, limit, Out{out, nullptr, nullptr}, ld_out, rows, opts(L).pdl, L.st))
-    return;
-  swiglu(gu, ld, I, out, ld_out, rows, L.st, act, exact, limit);
+  launch_swiglu_plain(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows, act, exact, limit, pdl_on(L), L.st);
 }
 
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
@@ -1666,8 +1709,7 @@ void swiglu_split(const float* gu, int ld, int I, int rows, const Launch& L, boo
   Out o = split_out(L, rows, I, q8);
   o.also = also;
   if (!lora.active()) {
-    if (act == FLYX_MOE_RELU2 && relu2_rows4(gu, ld, I, limit, o, I, rows, opts(L).pdl, L.st)) return;
-    k_swiglu<<<dim3(rows, ceil_div(I, 512)), 256, 0, L.st>>>(gu, ld, I, o, I, rows, act, exact, limit);
+    launch_swiglu_plain(gu, ld, I, o, I, rows, act, exact, limit, pdl_on(L), L.st);
     return;
   }
   if (act == FLYX_MOE_RELU2)

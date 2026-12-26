@@ -740,12 +740,13 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
   }
   // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (one binary16 part of q and p
   // by default at every head dim; at head dim 512 from min(rows_mma_from, 16384 / nh) keys; sliding-window layers at
-  // head dim <= 256 from min(rows_mma_from, 512) active keys per row), the others float32 sums over the keys
-  const int swa_from = std::min(opts(TL).rows_mma_from, 512);
+  // head dim <= 256 from min(attention_rows_mma_from(...), 512) active keys per row), the others float32 sums over the
+  // keys
+  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  const int swa_from = std::min(base_from, 512);
   const int max_active = window > 0 ? std::min(ctx + rows, causal ? window : 2 * window - 1) : ctx + rows;
   const bool tc_rows =
-      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= attention_rows_mma_from(opts(TL), nh, nkv, hd))
-                 : ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= base_from) : ctx + rows >= base_from;
   expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
@@ -3479,10 +3480,10 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "");
   const int max_active = std::min(pos + R_round, window);
-  // attention_split's switch to the tensor-core rows kernel: a window's at head dim 256 or less, else (head dim 512)
-  // attention_rows_mma_from's
-  const int mma_from =
-      hd <= 256 ? std::min(opts(TL).rows_mma_from, 512) : attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  // attention_split's switch to the tensor-core rows kernel: min(attention_rows_mma_from(...), 512) for sliding
+  // windows at head dim <= 256 (0 for G > 8 shapes such as G = 16, hd = 128), else attention_rows_mma_from's
+  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
   const bool any_mma = max_active >= mma_from;
   const double round_tol = rows_tolerance(any_mma, 0, hd, max_active);
 
@@ -3691,7 +3692,9 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "") + (force_mma ? " mma" : "");
   const int max_active = std::min(pos + max_depth + 1, window);
-  const bool any_mma = hd <= 256 && max_active >= std::min(o.rows_mma_from, 512);
+  const int base_from = attention_rows_mma_from(o, nh, nkv, hd);
+  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
+  const bool any_mma = max_active >= mma_from;
   expect("swa tree 32 rows vs f64 " + tag, all, want, rows_tolerance(any_mma, 0, hd, max_active));
 
   bool same = true;
@@ -3718,17 +3721,265 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
     if (p) CK(cudaFree(p));
 }
 
+// Muse Glimmer 1.5 sliding-window target shape (G = 16, nh = 32, nkv = 2, hd = 128, binary16 KV, gate != nullptr):
+// attention_rows_mma_from == 0 -> from == 0 skips k_attention completely at every context (short < 512 and wrapped >
+// window) and launches k_attention_combine directly as k_attention_rows_mma's programmatic dependent.
+// Verifies Gate 1 vs float64 ops::attend_range * sigmoid(gate), ring == flat (0 ULP), Gate 4 R in {4, 16} == R = 1
+// (0 ULP), and end-to-end PDL (write_late -> plain attn_prep -> launch_dependent rows_mma -> launch_dependent combine
+// reading gate before pdl_wait) == non-PDL (0 ULP).
+void swa_gated_g16_case(int window, int pos, bool check_pdl) {
+  constexpr int nh = 32, nkv = 2, hd = 128, G = nh / nkv, R_round = 16;
+  const int ring = window + 128;
+  const int T = pos + R_round;
+  const int qw = nh * hd;
+  const size_t kv_row = size_t(nkv) * hd;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa_gated_g16", window, pos);
+
+  Vec q = randv(size_t(R_round) * qw, 1.0);
+  Vec gate = randv(size_t(R_round) * qw, 1.0);
+  Vec K = randv(size_t(T) * kv_row, 1.0), V = randv(size_t(T) * kv_row, 1.0);
+  for (double& x : q) x = double(float(x));
+  for (double& x : gate) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  Vec want(size_t(R_round) * qw);
+  for (int r = 0; r < R_round; ++r) {
+    const int qpos = pos + r;
+    const int from = std::max(0, qpos + 1 - window);
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  }
+
+  kv16 *dK_flat = up_f16(K), *dV_flat = up_f16(V);
+  kv16 *dK_ring = up_f16(Kring), *dV_ring = up_f16(Vring);
+  float *dq = up(q), *dgate = up(gate);
+  float *dout_r1 = dev<float>(size_t(R_round) * qw);
+  float *dout_flat = dev<float>(size_t(R_round) * qw), *dout_ring = dev<float>(size_t(R_round) * qw);
+  float *dpart = dev<float>(attention_partial_floats(R_round, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  const KvRef kv_flat{dK_flat, dV_flat, nullptr, nullptr};
+  KvRef kv_ring{dK_ring, dV_ring, nullptr, nullptr};
+  kv_ring.ring = ring;
+
+  const std::string tag = "G=16 hd=128 gated win=" + std::to_string(window) + " pos=" + std::to_string(pos);
+  const int max_active = std::min(pos + R_round, window);
+  const double tol = rows_tolerance(true, 0, hd, max_active);
+
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_flat, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window);
+  }
+  const Vec r1_flat = down(dout_r1, size_t(R_round) * qw);
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_ring, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window);
+  }
+  const Vec r1_ring = down(dout_r1, size_t(R_round) * qw);
+  expect("swa gated R=1 flat vs f64 " + tag, r1_flat, want, tol);
+  expect("swa gated R=1 ring == flat " + tag, r1_ring, r1_flat, 0.0);
+
+  for (int R : {4, 16}) {
+    const size_t n = size_t(R) * qw;
+    const Vec r1_slice(r1_flat.begin(), r1_flat.begin() + ptrdiff_t(n));
+    attention_split(dq, kv_flat, nh, nkv, hd, R, true, 0, float(scale), P, dgate, qw, dout_flat, qw, dpart,
+                    kRoundSplits, TL, 0, window);
+    attention_split(dq, kv_ring, nh, nkv, hd, R, true, 0, float(scale), P, dgate, qw, dout_ring, qw, dpart,
+                    kRoundSplits, TL, 0, window);
+    expect("swa gated R=" + std::to_string(R) + " flat == R=1 " + tag, down(dout_flat, n), r1_slice, 0.0);
+    expect("swa gated R=" + std::to_string(R) + " ring == R=1 " + tag, down(dout_ring, n), r1_slice, 0.0);
+  }
+
+  // PDL chain: write_late (simulating w_in) -> plain attn_prep -> dependent k_attention_rows_mma (from == 0) ->
+  // dependent k_attention_combine (reading gate before pdl_wait) == non-PDL bit-for-bit.
+  if (check_pdl) {
+    const int ld = 2 * qw + 2 * int(kv_row);  // [q | gate | k | v]
+    Vec qkv = randv(size_t(R_round) * ld, 1.0);
+    for (double& x : qkv) x = double(float(x));
+    Vec Kpre(size_t(ring) * kv_row, 0.0), Vpre(size_t(ring) * kv_row, 0.0);
+    for (int p = std::max(0, T - ring); p < pos; ++p) {
+      const int cell = p % ring;
+      std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kpre[size_t(cell) * kv_row]);
+      std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vpre[size_t(cell) * kv_row]);
+    }
+    float *dqkv_src = up(qkv), *dqkv_live = dev<float>(qkv.size());
+    float *dq_a = dev<float>(size_t(R_round) * qw), *dq_b = dev<float>(size_t(R_round) * qw);
+    kv16 *dKa = up_f16(Kpre), *dVa = up_f16(Vpre), *dKb = up_f16(Kpre), *dVb = up_f16(Vpre);
+    KvRef kva{dKa, dVa, nullptr, nullptr}, kvb{dKb, dVb, nullptr, nullptr};
+    kva.ring = ring;
+    kvb.ring = ring;
+
+    KernelOptions o_plain = opts(TL), o_pdl = opts(TL);
+    o_plain.pdl = false;
+    o_pdl.pdl = true;
+    Launch L_plain = TL, L_pdl = TL;
+    L_plain.opt = &o_plain;
+    L_pdl.opt = &o_pdl;
+    L_pdl.st = late_stream();
+
+    attn_prep(dqkv_src, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
+              R_round, P, kPosPosition, false, dq_a, kva, L_plain.st);
+    attention_split(dq_a, kva, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_src + qw, ld, dout_flat, qw, dpart,
+                    kRoundSplits, L_plain, 0, window);
+    const Vec plain_out = down(dout_flat, size_t(R_round) * qw);
+
+    const LateSpan span{dqkv_live, dqkv_src, qkv.size() * sizeof(float)};
+    write_late(&span, 1, L_pdl.st);
+    attn_prep(dqkv_live, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
+              R_round, P, kPosPosition, false, dq_b, kvb, L_pdl.st);
+    attention_split(dq_b, kvb, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_live + qw, ld, dout_ring, qw, dpart,
+                    kRoundSplits, L_pdl, 0, window);
+    expect("swa gated PDL (from=0) == non-PDL " + tag, down(dout_ring, size_t(R_round) * qw), plain_out, 0.0);
+
+    for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dq_a, dq_b, dKa, dVa, dKb, dVb}) CK(cudaFree(p));
+  }
+
+  for (void* p : std::initializer_list<void*>{dK_flat, dV_flat, dK_ring, dV_ring, dq, dgate, dout_r1, dout_flat,
+                                              dout_ring, dpart, P})
+    CK(cudaFree(p));
+}
+
+// Gated G = 16, hd = 128 TreeRows verification with binary16 KV + sliding window + ring wrap-around at short and
+// wrapped contexts: Gate 1 vs float64, Gate 4 (tree == path alone R = 1), and PDL == non-PDL.
+void swa_gated_g16_tree_case(int window, int pos) {
+  constexpr int nh = 32, nkv = 2, hd = 128, G = nh / nkv, rows = 32;
+  const int ring = window + 128;
+  const int T = pos + rows;
+  const int qw = nh * hd;
+  const size_t kv_row = size_t(nkv) * hd;
+  const size_t slot_bytes = kv_row * sizeof(kv16);
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa_gated_g16_tree", window, pos);
+
+  TreeRows t{};
+  t.n = rows;
+  int max_depth = 0;
+  for (int r = 1; r < rows; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    max_depth = std::max(max_depth, int(t.depth[r]));
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+
+  Vec q = randv(size_t(rows) * qw, 1.0);
+  Vec gate = randv(size_t(rows) * qw, 1.0);
+  Vec K = randv(size_t(T) * kv_row, 1.0), V = randv(size_t(T) * kv_row, 1.0);
+  for (double& x : q) x = double(float(x));
+  for (double& x : gate) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r) {
+    const int qpos = pos + t.depth[r];
+    const int from = std::max(0, qpos + 1 - window);
+    const int len = qpos + 1 - from;
+    Vec Kr(size_t(len) * kv_row), Vr(size_t(len) * kv_row);
+    for (int j = 0; j < len; ++j) {
+      const int kpos = from + j;
+      const int src = kpos < pos ? kpos : pos + int(t.path[r][kpos - pos]);
+      std::copy_n(&K[size_t(src) * kv_row], kv_row, &Kr[size_t(j) * kv_row]);
+      std::copy_n(&V[size_t(src) * kv_row], kv_row, &Vr[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  }
+
+  kv16 *dK = up_f16(Kring), *dV = up_f16(Vring), *dKr = up_f16(Kring), *dVr = up_f16(Vring);
+  float *dq = up(q), *dgate = up(gate);
+  float *dout = dev<float>(size_t(rows) * qw), *dout_pdl = dev<float>(size_t(rows) * qw), *d1 = dev<float>(qw);
+  float *part = dev<float>(attention_partial_floats(rows, nh, hd, kRoundSplits));
+  float *part1 = dev<float>(attention_partial_floats(1, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  KvRef kv{dK, dV, nullptr, nullptr}, kvr{dKr, dVr, nullptr, nullptr};
+  kv.ring = ring;
+  kvr.ring = ring;
+
+  KernelOptions o = opts(TL), o_pdl = opts(TL);
+  o.pdl = false;
+  o_pdl.pdl = true;
+  Launch LR = TL, LR_pdl = TL;
+  LR.opt = &o;
+  LR.round_rows = true;
+  LR_pdl.opt = &o_pdl;
+  LR_pdl.round_rows = true;
+
+  attention(dq, kv, nh, nkv, hd, rows, true, 0, float(scale), P, dgate, qw, dout, qw, part, kRoundSplits, LR, 0,
+            window, dtree, nullptr);
+  const Vec all = down(dout, size_t(rows) * qw);
+  const std::string tag = "G=16 hd=128 gated win=" + std::to_string(window) + " pos=" + std::to_string(pos);
+  const int max_active = std::min(pos + max_depth + 1, window);
+  expect("swa gated tree 32 rows vs f64 " + tag, all, want, rows_tolerance(true, 0, hd, max_active));
+
+  attention(dq, kv, nh, nkv, hd, rows, true, 0, float(scale), P, dgate, qw, dout_pdl, qw, part, kRoundSplits, LR_pdl, 0,
+            window, dtree, nullptr);
+  expect("swa gated tree 32 rows PDL == non-PDL " + tag, down(dout_pdl, size_t(rows) * qw), all, 0.0);
+
+  bool same = true;
+  for (int r = 0; r < rows; ++r) {
+    CK(cuda_copy(dKr, dK, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVr, dV, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    for (int d = 0; d <= t.depth[r]; ++d) {
+      const int dst_slot = (pos + d) % ring;
+      const int src_slot = (pos + int(t.path[r][d])) % ring;
+      CK(cuda_copy(reinterpret_cast<char*>(dKr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dK) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(reinterpret_cast<char*>(dVr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dV) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+    }
+    attention(dq + size_t(r) * qw, kvr, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw, d1, qw,
+              part1, kRoundSplits, LR, t.depth[r], window, nullptr, nullptr);
+    const Vec one = down(d1, qw);
+    same &= std::equal(one.begin(), one.end(), all.begin() + ptrdiff_t(size_t(r) * qw));
+  }
+  std::printf("  %-4s swa gated tree 32 rows == path alone R=1 %s\n", same ? "ok" : "FAIL", tag.c_str());
+  g_fail += !same;
+
+  for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, dq, dgate, dout, dout_pdl, d1, part, part1, P, dtree})
+    CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_attention_swa() {
   std::printf("sliding-window attention (grouped MMA + flash GQA EXT + flash 512)\n");
   // Muse Glimmer 1.5 SWA: hd=128, G=16 (32/2), window=128 and window=2048 across pos=0, window-10, ring+77,
-  // plus pos=504 (len=505..520 for R=16) straddling the 512-key k_attention / k_attention_rows_mma crossover.
+  // plus pos=504 (len=505..520 for R=16); base_from == 0 runs k_attention_rows_mma directly at every active key count.
   for (int window : {128, 2048}) {
     const int ring = window + 128;
     for (int pos : {0, window - 10, ring + 77}) swa_case(32, 2, 128, window, pos, false);
   }
   swa_case(32, 2, 128, 2048, 504, false);
+  // Explicit Gate 1 + Gate 4 + PDL coverage for Muse Glimmer 1.5 SWA (binary16 KV, window=512, ring=640, G=16, hd=128,
+  // gate != nullptr) across short (< 512) and wrapped (> window) contexts, R in {1, 4, 16}, and 32-row TreeRows.
+  expect_dependents_start_early();
+  for (int pos : {0, 1, 15, 17, 64, 200, 511, 600, 1100})
+    swa_gated_g16_case(512, pos, pos == 17 || pos == 600);
+  for (int pos : {17, 200, 600, 1100}) swa_gated_g16_tree_case(512, pos);
   // Gemma 4 SWA: hd=256, G=4 (16/4) and G=8 (16/2), window=128 and window=2048 (including pos=504 crossover).
   for (int nkv : {4, 2}) {
     for (int pos : {0, 128 - 10, 128 + 128 + 77}) swa_case(16, nkv, 256, 128, pos, false);
