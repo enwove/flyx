@@ -100,10 +100,11 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
 
 // A drafter cache's K and V plane objects (FLYX_RES_OWNER_DRAFTER, owner index its drafter ordinal `drafter`, parts
 // core/interfaces/drafter_kv.h drafter_kv_part), bound in an OWNER session's own layout: `slots` its layers' positions
-// all together (layers x positions, layer l's from slot l x positions), binary16, no scale plane.  Unbound where the
-// manifest declares none; throws where their VA cannot hold the cache (kv_plane_fit.h fit_kv_planes_own).
-PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row,
-                                      uint64_t session_id);
+// all together (layers x positions, layer l's data from slot l x positions, and when `scaled` layer l's scales from
+// slots x plane_row + l x positions x scale_row).  Unbound where the manifest declares none; throws where their VA
+// cannot hold the cache (kv_plane_fit.h fit_kv_planes_own).
+PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row, bool scaled,
+                                      size_t scale_row, uint64_t session_id);
 
 struct PagedKvDraft {
   int id = -1;

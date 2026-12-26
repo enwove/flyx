@@ -108,6 +108,7 @@ void test_qsa_all() {
 void test_attention_family() {
   std::printf("attention\n");
   test_kv16_saturation();
+  test_draft_ctx_kv_quantized();
   test_attention(256, 64, 16, 4, 16, 300, true, 1e7);   // target layer shape, verify rows
   test_attention(256, 64, 16, 4, 1, 1000, true, 1e7);   // plain decode
   test_attention(256, 64, 16, 4, 37, 50, true, 1e7);    // prefill chunk
@@ -389,6 +390,7 @@ void run_shard_attention() {
 
 void run_shard_models() {
   test_gather_f32_rows();
+  test_swiglu_vec4();
   test_inkling2_softcap();
   test_inkling2_attn_res();
   test_inkling2_loop_ctrl();
@@ -495,6 +497,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
     if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
+    if (std::strcmp(argv[2], "swiglu_vec4") == 0) filtered_test = test_swiglu_vec4;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -512,7 +515,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache|head_screen]\n");
+                 "expert_cache|head_screen|swiglu_vec4]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
