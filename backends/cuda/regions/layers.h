@@ -475,5 +475,10 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
 // attn_layer and the hyper-connection stack's attn_seq (regions/batch_hc.cpp) both ask it: a sequence's rows take
 // one kernel in a round of its own and in a round of several sequences.
 int qsa_decode_tc(const Launch& L);
+// regions/plan.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
+// from `rv` into `paged_dst` (if non-null, with leading dimension `m->hidden` and slot 0) or `rv.b.feats +
+// feats_offset` (with leading dimension `rv.ld_feats` and slot `n.arg0`), starting at row `skip` for `count` rows.
+void run_tap(const flyx_bmodel* m, const RowView& rv, const flyx_node& n, const Block* b, int skip, int count,
+             float* paged_dst = nullptr, bool hc_wide16 = false, bool res16 = false);
 
 }  // namespace flyx::cuda

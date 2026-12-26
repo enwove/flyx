@@ -786,33 +786,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     res_state.x_staged_moe_q8 = false;
     res_state.normed = nullptr;
     if (n.kind == FLYX_NODE_TAP) {  // row by row too
-      int head_idx = -1, feats_off = 0;
-      if (const auto* df = std::get_if<DFlashBlock>(b)) {
-        head_idx = df->head;
-        feats_off = df->feats_offset;
-      } else if (const auto* e = std::get_if<Eagle4Block>(b)) {
-        feats_off = e->feats_offset;  // residual rows only
-      } else {
-        const auto& ds = std::get<DSparkBlock>(*b);
-        head_idx = ds.head;
-        feats_off = ds.feats_offset;
-      }
-      const flyx_bmodel* m = bp.seq[0].s->m;
-      if (n.arg1 == FLYX_TAP_HC_MEAN) {
-        tap_copy(bp.v.b.hc_wide, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st,
-                 m->need.hc_streams);
-      } else if (n.arg1 == FLYX_TAP_NORMED) {
-        const auto& hb = block<HeadBlock>(m, head_idx);
-        if (hb.norm.w) {
-          rmsnorm(bp.v.b.x, m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, bp.v.b.h, m->hidden, bp.rows, m->hidden,
-                  bp.v.L.st);
-          tap_copy(bp.v.b.h, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-        } else {
-          tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-        }
-      } else {
-        tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-      }
+      run_tap(bp.seq[0].s->m, bp.v, n, b, 0, bp.rows);
       continue;
     }
     if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
