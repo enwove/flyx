@@ -892,7 +892,7 @@ void test_unread_drafter_weights_give_the_ring_room() {
   rig.req.work.speculation = true;
   rig.req.work.draft_share = 0.0;
   rig.req.work.draft_steps = 1;
-  rig.req.work.context_kept_rows = 64;
+  rig.req.work.context_read_rows = 64;
   for (int l = 0; l < muse.layers; ++l)
     rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
 

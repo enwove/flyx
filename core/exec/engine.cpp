@@ -247,7 +247,7 @@ void Engine::close_model() {
   }
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
-  context_kept_rows_ = 0;
+  context_read_rows_ = 0;
   draft_share_ = 1.0;
   draft_layouts_apart_ = false;
   draft_layouts_[0] = draft_layouts_[1] = {};
@@ -746,7 +746,7 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
 
   // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
   // context step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps
-  // the taps (context_kept_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
+  // the taps (context_read_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
   // every part in each of its steps, and each step the routed experts of a drafter's own expert layer (an MTP's) it
   // touches.
   // A manifest with none (a drafter whose weights the target's description holds): its MoE MTP's from the
@@ -780,8 +780,8 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   };
 
   auto undrafted_context_ms = [&](int rows) {
-    if (context_kept_rows_ <= 0) return drafter.context_ms;
-    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_kept_rows_);
+    if (context_read_rows_ <= 0) return drafter.context_ms;
+    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_read_rows_);
   };
   LayoutRoundPrices out;
   for (size_t i = 0; i < plans_.widths.size(); ++i) {
@@ -2302,7 +2302,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
   if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
-    context_kept_rows_ = ab.context_kept_rows;
+    context_read_rows_ = ab.context_read_rows;
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -3988,7 +3988,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
-  wb.context_kept_rows = context_kept_rows_;
+  wb.context_read_rows = context_read_rows_;
   // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
   for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
     if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.round_width);

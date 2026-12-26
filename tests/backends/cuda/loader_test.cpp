@@ -3437,6 +3437,11 @@ void backend_abilities_report() {
   model.prefill_launch_rows = 4096;
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 && abilities.prefill_launch_rows == 4096,
           "a model whose kernels launch fewer rows: theirs");
+  require(abilities.context_kept_rows == 0 && abilities.context_read_rows == 0, "no kept taps: none kept or read");
+  model.kept_tap_rows = 4 * FLYX_MAX_WIDE_ROWS;
+  require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
+              abilities.context_kept_rows == 4 * FLYX_MAX_WIDE_ROWS && abilities.context_read_rows == FLYX_MAX_ROWS,
+          "kept taps: their rows, a read of the drafter's context weights a FLYX_MAX_ROWS of them (settle_kept)");
 }
 
 // Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's

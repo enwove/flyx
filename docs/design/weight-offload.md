@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 147. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 149. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -105,8 +105,9 @@ the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`
 drafts from the block runs the step on every kept row before it drafts. A round whose rows would overrun the rows
 kept, a prompt pass, a checkpoint and a round of several sequences run it on the kept rows first, then their own step
 on their rows. The drafter's K and V rows are the bits the step writes a round at a time (`kept_taps_like_each_round`).
-Its context part is then read by the rounds that draft and once in `context_kept_rows` rows of the others
-(`WorkBatch::context_kept_rows`): a plain or a lookup round reads none of the drafter's weights.
+Its context part is then read by the rounds that draft and once in `context_read_rows` rows of the others
+(`WorkBatch::context_read_rows`; CUDA: 16, the step run on the kept rows 16 at a time): a plain round reads a
+sixteenth of it, a lookup round of 15 drafts all of it, and neither reads the drafter's other parts.
 
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
 differ: with the draft parts held (share 1), solved for the drafters' rounds, the model's layers or experts give up the
