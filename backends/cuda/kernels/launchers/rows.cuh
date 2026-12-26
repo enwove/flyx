@@ -37,8 +37,8 @@ void build_rows(const DevParams* P, const int* drafts, int fill, int* tokens, in
 // block (a gateless shared expert's, or a squared-ReLU MLP's), limit > 0 its act_limit (device.cuh relu2).
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cudaStream_t st,
             int act = FLYX_MOE_SWIGLU, bool exact = false, float limit = 0.f);
-// The same rows on L.st, RELU2's aligned in fours (k_relu2_4) a programmatic dependent of the kernel before where the
-// options say so (opts(L).pdl, as swiglu_split launches them): the same bits.
+// The same rows on L.st, launched as a programmatic dependent of the kernel before where opts(L).pdl is set (as
+// swiglu_split launches them; float4 k_swiglu_vec4 / k_relu2_4 when aligned in fours, else k_swiglu): the same bits.
 void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, const Launch& L, int act,
             bool exact = false, float limit = 0.f);
 // x = (x + rmsnorm(y) (offset + w)) * scale (scale null: 1; on the device), n values of each of `rows` rows: a norm

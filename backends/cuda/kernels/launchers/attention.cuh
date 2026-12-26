@@ -98,11 +98,11 @@ bool attention_head_dim(int hd);
 // attention_rows_mma from attention_rows_mma_from's keys and on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
-// turn it on; sliding-window layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row), by the
-// row's own active key count: rows_mma_from on the shapes the float32 grouped kernel takes with G <= 8; at head dim
-// 512, which none takes, min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross:
+// turn it on; sliding-window layers at head dim <= 256 switch at min(attention_rows_mma_from(...), 512) active keys per
+// row), by the row's own active key count: rows_mma_from on the shapes the float32 grouped kernel takes with G <= 8; at
+// head dim 512, which none takes, min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross:
 // attention.cu); 0 (every row) on the others (including G = 16 at head dim 128, keeping k_attention_gqa<128, 16, 1>
-// for rows_attention=cores).
+// for rows_attention=cores and eliminating wasted k_attention launches on G > 8 sliding-window layers).
 int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
