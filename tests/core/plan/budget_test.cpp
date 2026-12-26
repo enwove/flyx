@@ -232,11 +232,26 @@ int main() {
       const uint64_t keep = plan::host_keep(warm, p_warm);
       check(plan::host_pinnable_available(warm, p_warm) == 24 * kGiB,
             "warm driver pool: host_pinnable_available exposes reusable pool headroom (24 GiB)");
+      os::HostMemory warm_fallback = warm;
+      warm_fallback.cgroup_pinnable_available = UINT64_MAX;
+      check(plan::host_pinnable_available(warm_fallback, p_warm) == 24 * kGiB,
+            "warm driver pool: host_pinnable_available fallback subtracts cgroup_kernel_reclaimable via cgroup_non_file");
       check(plan::ple_host_room(warm, 0, -1, p_warm) == 6 * kGiB - keep,
             "warm driver pool: pageable PLE host room stays capped by pageable headroom");
       check(plan::ple_host_room(warm, kGiB, 0, p_warm) == 5 * kGiB,
             "an explicit zero reserve still leaves previously reserved bytes untouched");
       check(plan::ple_host_room({}, 0, -1) == 0, "unknown host memory cannot admit a PLE table");
+
+      // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup_kernel flat while reducing cgroup_kernel_reclaimable
+      // by 6 GiB (live kernel grows by 6 GiB); observe_first_session still detects cgroup_kernel_accounted with 0 extra.
+      os::HostMemory after_reuse = warm;
+      after_reuse.cgroup_kernel_reclaimable -= 6 * kGiB;
+      after_reuse.cgroup_pinnable_available -= 6 * kGiB;
+      after_reuse.host_available -= 6 * kGiB;
+      plan::HostKeepProfile cold_detect;
+      check(plan::observe_first_session(&cold_detect, warm, after_reuse, 6 * kGiB, 6 * kGiB) &&
+                cold_detect.cgroup_kernel_accounted && cold_detect.measured_extra == 0,
+            "warm driver pool: observe_first_session detects cgroup_kernel_accounted with 0 extra when cuMemCreate reuses pool in place");
 
       const auto budget = plan::kv_host_budget(warm, -1, 0, -1, p_warm);
       const auto cpu = plan::kv_host_budget(warm, 0, 0, -1, p_warm);
