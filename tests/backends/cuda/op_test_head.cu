@@ -763,7 +763,7 @@ void test_draft_pick(int V, int K, bool plant, bool pick) {
         v.push_back(n);
         return v;
       };
-      constexpr int kScanners = 1024, kBest = 4;  // the selector's scanners, the scores each keeps (draft_head.cu)
+      static constexpr int kScanners = 1024, kBest = 4;  // draft_head.cu's scanners, the scores each keeps
       static_assert(kSelectPoolRowBytes == size_t(kScanners) * kBest * (sizeof(uint32_t) + sizeof(int)));
       // A row's scanner of token t: of float4 t / 4 while the row is read in float4s, else of t itself (a scanner's
       // threads take its reads in turn).  The planted scanners of row r are g .. g + 3.
