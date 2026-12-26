@@ -125,8 +125,8 @@ bool stage_pass_block(const MoeBlock& f) {
 }
 
 // Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
-// staging could be asked for: the one place that lists them, so the workspace of a width and the widths the
-// quote must bound (decode_once_critical_widths) are of the same matrices.
+// staging could be asked for: the one place that lists them, so the workspace of a width and the first crossover width
+// (decode_once_first_width) are of the same matrices.
 template <class Fn>
 void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
   auto consider_mat = [&](const BlockMat& w, int K) {
@@ -171,18 +171,6 @@ void decode_once_stage_need(const flyx_bmodel* m, int rows, size_t* codes_bytes,
     if (rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
     *codes_bytes = std::max(*codes_bytes, gemm_blocks_decode_once_codes_bytes(w.dtype, w.rows, K));
     *scales_bytes = std::max(*scales_bytes, gemm_blocks_decode_once_scales_bytes(w.dtype, w.rows, K));
-  });
-}
-
-// The widths where decode-once's staging steps in (a matrix's min_rows, the width before it), up to w_max: the
-// workspace is a step there, which a line through 256 and 1,024 rows (or any two widths) does not follow.
-void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<int>& out) {
-  const int tuning = m->opt.kernels.tuning;
-  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
-    const int at = gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K);
-    if (at <= FLYX_MAX_ROWS || at > w_max) return;
-    out.push_back(at - 1);
-    out.push_back(at);
   });
 }
 
@@ -1824,51 +1812,6 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
 
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   return size_add(workspace_bytes(m, rows, 0), m->qsa_stage_cap_bytes);
-}
-
-void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row) {
-  const bool flash = m->opt.kernels.attention != kAttnSplit;
-  const int w_max = m->max_ctx > 0 ? std::min(kMaxPrefillRows, std::max(4096, m->max_ctx)) : kMaxPrefillRows;
-  std::vector<int> widths;
-  if (flash) {
-    for (const Block& blk : m->blocks) {
-      if (const auto* a = std::get_if<AttnBlock>(&blk);
-          a && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
-          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8()) {
-        flash_gqa_split_append_critical_widths(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, w_max, m->max_ctx,
-                                               widths);
-      }
-    }
-  }
-  decode_once_critical_widths(m, w_max, widths);
-  // Granule rounding of the steep per-row buffers steps at arbitrary widths; between sparse samples the aligned
-  // curve can bulge above the chord (measured short at 416 and at 4095 rows after the class-1 workspace carve),
-  // and a step can land between any two sampled widths. w_max is capped by kMaxPrefillRows, so sample every width:
-  // the envelope then bounds each width by construction. (Dry sizing only; this runs once at load.)
-  for (int w = 1; w <= w_max; ++w) widths.push_back(w);
-  if (widths.empty()) {
-    const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
-    *out_row = wide > narrow ? (wide - narrow) / 768 : 0;
-    *out_fixed = narrow - std::min<uint64_t>(narrow, 256 * *out_row);
-    return;
-  }
-  for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
-  const size_t gran = vmm_granularity();
-  // Prefill buffers span two independently VMM-granule-rounded slabs: persistent carried buffers
-  // (`prefill_vmm`) and on-demand paged transient workspace (`PagedRuntime`), so rounding adds up to 2 granules.
-  prefill_linear_upper_envelope(
-      std::move(widths), w_max, uint64_t(gran) * 2u,
-      [&](int w) -> uint64_t {
-        const LayerMajor lm = prefill_layout(m, w, 0, m->layer_major);
-        const size_t raw_set =
-            size_add(prefill_carried_bytes(m, w, lm, nullptr), prefill_max_workspace_bytes(m, w, 0));
-        // The inputs end the carried slab. Its granule rounding absorbs the last allocation's
-        // padding, so the smooth curve uses the exact input size, as it did for standalone inputs.
-        const size_t tail = has_vision_stem(m) ? pass_input_bytes(m, w) : 0;
-        const size_t pad = (256 - tail % 256) % 256;
-        return uint64_t(raw_set - pad + m->qsa_stage_cap_bytes);
-      },
-      [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
 
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a

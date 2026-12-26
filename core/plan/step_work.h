@@ -51,7 +51,6 @@ struct LayerStepGeometry {
   int moe_n_experts = 0;
   int moe_top_k = 0;
   double moe_total_weight_bytes = 0.0;
-  double moe_one_expert_bytes = 0.0;
   double moe_flops_per_route = 0.0;  // 2 * matrices (3; latent experts' 2) * width (hidden; latent) * moe_inter
   double moe_router_and_shared_bytes = 0.0;
   double moe_router_and_shared_flops_per_row = 0.0;

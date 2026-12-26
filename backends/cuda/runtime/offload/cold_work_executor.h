@@ -24,17 +24,15 @@
 // dispatch today.
 #pragma once
 
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace flyx::cuda {
 
-// Where a layer's cold experts compute (names.md: ColdExpertPath): the GPU reads their host pages over the link, the
-// GPU and the CPU split them (part of a round's host gate|up on CPU workers through the mailbox), or the CPU computes
-// whole experts with its own arithmetic.
-enum class ColdExpertPath { gpu_reads_ram, gpu_and_cpu, cpu };
+// Where a layer's cold experts compute (names.md: ColdExpertPath): the GPU reads their host pages over the link, or
+// the GPU and the CPU split them (part of a round's host gate|up on CPU workers through the mailbox).
+enum class ColdExpertPath { gpu_reads_ram, gpu_and_cpu };
 
 // What a unit of CPU work through the mailbox computes: cold experts today; part of attention later, which reuses the
 // same in-graph mailbox and worker pool with its own kind tag. No attention kernels exist yet.
@@ -43,9 +41,7 @@ enum class CpuWorkKind { cold_expert, attention };
 // Concrete cold-expert execution mechanics bound for a layer at model load.
 struct ColdLayerMechanics {
   bool has_mapped_pages = false;
-  bool has_cpu_path = false;
   bool has_hybrid_pool = false;
-  int mapped_prefill_min_rows = INT_MAX;
 };
 
 // One layer's cold-execution policy: its path and the CPU's share of its cold pairs (of 255). The share is per layer
@@ -69,13 +65,11 @@ struct ColdWorkItem {
 // The unified cold-path execution decision for one layer visit. Each path sets whether the visit can use each
 // mechanic the placement allows; attention or incompatible policies set supported=false with an explicit refusal.
 struct ColdWorkPlan {
-  bool read_mapped_pages = false;     // the GPU reads host pages (gpu_reads_ram, and the GPU's part of gpu_and_cpu)
-  bool run_cpu_path = false;          // the CPU computes whole experts (cpu)
-  bool hand_to_hybrid = false;        // the mailbox hands part of the visit to CPU workers (gpu_and_cpu)
-  uint8_t cpu_share_of_255 = 0;       // 0..255 share handed to CPU workers (255 when unset)
-  bool stage_mapped_prefill = false;  // prompt prefill stages mapped host pages into GPU prompt slots
-  bool supported = true;              // false when the requested kind/policy/mechanic is unsupported
-  const char* refusal = nullptr;      // explicit refusal reason when supported == false
+  bool read_mapped_pages = false;  // the GPU reads host pages (gpu_reads_ram, and the GPU's part of gpu_and_cpu)
+  bool hand_to_hybrid = false;     // the mailbox hands part of the visit to CPU workers (gpu_and_cpu)
+  uint8_t cpu_share_of_255 = 0;    // 0..255 share handed to CPU workers (255 when unset)
+  bool supported = true;           // false when the requested kind/policy/mechanic is unsupported
+  const char* refusal = nullptr;   // explicit refusal reason when supported == false
 };
 
 // The unified cold-path interface. The runner/offload runtime calls plan_work for each layer visit; the mechanics

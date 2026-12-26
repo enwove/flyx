@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -384,9 +385,6 @@ struct BackendOptions {
   const volatile int32_t* cpu_cap = nullptr;
   std::string cpu_brand;
   int cpu_quota_milli = 0;
-  // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
-  // the core's reserves; 0: not given).
-  uint64_t host_room = 0;
   // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 76; 1: plain decoding,
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
@@ -415,13 +413,12 @@ struct BackendOptions {
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads less the lead's, at most HybridPool::kMaxThreads), a RowPool's (RowPool::default_threads, within the
-// ledger's under a quota), and the dense MLPs' ColdPool's (all of the ledger's: the round waits for the MLP, and the
-// pool's caller is one of its threads).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kMaxThreads), and the dense MLPs' ColdPool's (all of the
+// ledger's: the round waits for the MLP, and the pool's caller is one of its threads).
+// runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
 int effective_hybrid_threads(const BackendOptions& o);
 int dense_cpu_mlp_threads(const BackendOptions& o);
-size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
 // The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
@@ -507,10 +504,6 @@ std::string describe(const BackendOptions& o);
 
 // ---- weights ---------------------------------------------------------------------------------
 uint16_t float_to_bf16(float f);
-// A GGML NVFP4 tensor ([N, K], K % 64 == 0) as the NVFP4 planes: q [N][K / 2] (two e2m1 codes a byte, low nibble
-// first), s [N][K / 16] (an e4m3 scale per 16); its row scale is 1. order (optional): the stored row of row r.
-void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
-                       uint8_t* s);
 // y (+)= x W^T (+ bias: N values, or null) for a weight in either format; gemm_presplit: x is in the launch's scratch
 // already.  The bias is add_bias's add onto y after the GEMM (where a kernel adds it in its epilogue, the same add).
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
@@ -585,7 +578,7 @@ struct RowBufs {
   float *hc_wide = nullptr, *hc_norm = nullptr, *hc_inject = nullptr;
   float *res_bank = nullptr, *prelude_cur = nullptr, *prelude_blocks = nullptr;
   float *loop_bank = nullptr, *loop_bank_out = nullptr, *loop_msg = nullptr;
-  float *inp_saved = nullptr, *attn_in = nullptr;
+  float* attn_in = nullptr;
   float *ctrl_cat = nullptr, *ctrl_gate = nullptr, *ctrl_gf = nullptr;
   float* ctrl_scratch = nullptr;  // loop_control's (rounds, and passes of FLYX_MAX_ROWS rows or fewer)
   float *rel_q = nullptr, *rel_btab = nullptr, *sink = nullptr, *kv_conv = nullptr, *kv_dyn = nullptr;
@@ -2600,11 +2593,6 @@ struct CaptureRun {
     for (size_t idx : it->second)
       if (hooks[idx].proj == proj) fn(hooks[idx]);
   }
-  bool wants_in(int32_t blk, int32_t proj) const {
-    bool yes = false;
-    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.in_dev != nullptr; });
-    return yes;
-  }
   bool wants_out(int32_t blk, int32_t proj) const {
     bool yes = false;
     for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.out_dev != nullptr; });
@@ -2903,8 +2891,6 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
-// Linear upper-envelope quote `(fixed, per_row)` for prefill workspace across all supported pass widths.
-void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
 // architecture's (gemm_tuning_auto; kernels.tuning_arch says which).  open_model takes it, and with it a session's

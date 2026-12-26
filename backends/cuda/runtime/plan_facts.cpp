@@ -180,7 +180,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->cpu_cold_flops[kNvfp4RoundsQ8] = r.exact_q8_gflops * 1e9;
     // Calibrate Q4_K 16-row panel CUDA-exact throughput (panel_cu32) when target MoE blocks use Q4_K so the planner
     // sees the true ~45-51 GB/s panel streaming rate and multi-row GFLOP/s instead of the NVFP4 probe or zero.
-    if (has_q4k_moe && !expert_path_rates_overridden() && out->rounds >= 0 && out->rounds < 3 &&
+    if (has_q4k_moe && out->rounds >= 0 && out->rounds < 3 &&
         (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
       const Q4KPanelRates qr = cached_q4k_panel_rates(m->opt);
       if (qr.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = qr.bw_gbs * 1e9;

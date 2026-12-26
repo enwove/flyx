@@ -584,7 +584,6 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
         if (rd.valid(w) && rd.bytes(w) % u(L.n_experts) != 0)
           return done(rd.fail(at + ": " + rd.name(w) + " bytes do not split evenly over its experts"));
         rd.claim(w, &L.expert_weights, &L.expert_bytes, at + " routed experts");
-        L.expert_dtypes.push_back(rd.dtype(w));
       }
       if (f.expert_prior) L.expert_prior.assign(f.expert_prior, f.expert_prior + std::max(f.n_experts, 0));
     } else {

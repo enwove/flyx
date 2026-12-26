@@ -338,7 +338,6 @@ class HostTransferEngine {
   // The driver refused a ring slot: do not retry on every copy (a refused cudaHostAlloc is slow on WDDM) until the
   // ring is released or the limit changes.
   std::atomic<bool> wc_alloc_refused_{false};
-  size_t wc_ring_alloc_bytes_ = 0;
 
   // Cached staging buffer behind StagingLease (the gate guards the pointer and every write of the size).
   LeaseGate staging_gate_;

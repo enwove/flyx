@@ -655,17 +655,17 @@ void prefill_budgets_and_reserve_fit() {
   home_in.pending_prefill_carried_device_bytes = 2 * kMiB;
   home_in.pinned_cap_bytes = 15000ull * kMiB;
   home_in.pinned_usage_bytes = 100 * kMiB;
-  home_in.reclaimable_pinned_bytes = 40 * kMiB;
+  home_in.live_paged_pinned_bytes = 40 * kMiB;
   home_in.pending_session_pinned_host_bytes = 60 * kMiB;
   home_in.ram_available_bytes = 16 * kGiB;
-  home_in.legacy_freed_host_bytes = 12 * kGiB;
+  home_in.live_paged_host_bytes = 12 * kGiB;
   const plan::PrefillBudgets b = plan::compute_prefill_budgets(home_in);
   const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull - (2 * kMiB);
   check(b.device_bytes == expected_dev, "compute_prefill_budgets leaves exact carried workspace above DXGI budget");
   check(b.pinned_bytes == (15000ull * kMiB) - (60 * kMiB + 60 * kMiB),
-        "compute_prefill_budgets credits reclaimable pinned weights and deducts non-weight + pending session pinned");
+        "compute_prefill_budgets credits live paged pinned weights and deducts non-weight + pending session pinned");
   check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
-        "compute_prefill_budgets credits legacy freed host bytes and deducts pending session pinned");
+        "compute_prefill_budgets credits live paged host bytes and deducts pending session pinned");
 
   // What the host keeps free (--ram-reserve, else host_keep) is no weight's: it comes off the RAM budget with the
   // pending sessions' pinned bytes, and off nothing else; a keep past the pool leaves the known no-room value.
@@ -770,9 +770,8 @@ void prefill_budgets_and_reserve_fit() {
         "wrapped small need");
   pin_in.pending_session_pinned_host_bytes = 0;
   pin_in.live_paged_pinned_bytes = kMax;
-  pin_in.reclaimable_pinned_bytes = 2;
   check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 4096,
-        "pinned budget: reclaimable credit saturates so all 100 B of usage is reusable, leaving the whole cap");
+        "pinned budget: live paged credit clamps to usage so all 100 B of usage is reusable, leaving the whole cap");
   pin_in = plan::PrefillBudgetInputs{};
   pin_in.pinned_cap_bytes = 1002;
   pin_in.pinned_usage_bytes = 100;
@@ -791,7 +790,6 @@ void prefill_budgets_and_reserve_fit() {
 
   plan::PrefillBudgetInputs ram_in;
   ram_in.ram_available_bytes = kMax;
-  ram_in.legacy_freed_host_bytes = kMax;
   ram_in.live_paged_host_bytes = kMax;
   check(plan::compute_prefill_budgets(ram_in).ram_bytes == kMax,
         "RAM budget: pool saturates at UINT64_MAX instead of wrapping");
@@ -810,7 +808,7 @@ void prefill_budgets_and_reserve_fit() {
   ram_in.pending_session_pinned_host_bytes = 1001;
   check(plan::compute_prefill_budgets(ram_in).ram_bytes == 1, "RAM budget: available below pending is 1");
   ram_in.ram_available_bytes = 0;
-  ram_in.legacy_freed_host_bytes = kMax;
+  ram_in.live_paged_host_bytes = kMax;
   ram_in.pending_session_pinned_host_bytes = 0;
   check(plan::compute_prefill_budgets(ram_in).ram_bytes == 0,
         "RAM budget: available 0 stays unknown (0) whatever the credits hold");

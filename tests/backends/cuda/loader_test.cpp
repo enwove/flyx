@@ -2691,14 +2691,12 @@ void batched_attention() {
     paged_moe.paged_all_resident = false;
     blk = paged_moe;
     const void* key = &std::get<MoeBlock>(blk);
-    // No policy/mechanics registered -> default plan_work has run_cpu_path=true -> refused.
+    // No policy/mechanics registered -> default plan_work has hand_to_hybrid=true -> refused.
     require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
     m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
     require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
     m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
     require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::cpu, 255});
-    require(!batch_takes(&p), "a paged CPU MoeBlock (cpu) is not batched");
     p.m = nullptr;
   }
 
@@ -4614,11 +4612,10 @@ void layer_major_carried_enclosing_rows() {
   }
 }
 
-// prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
-// staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
-// 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
-// model is described on the host: no device memory is made, no kernel launched.  A short context reaches none of the
-// rules' bands (4,096 positions < prefix_min 6,144: the bytes of a GPU with no rule), 6,200 only the first 56 rows.
+// Dry sizing (prefill_rows_bytes) on an FP8 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a
+// GPU whose table has split-KV rules.  The model is described on the host: no device memory is made, no kernel
+// launched.  A short context reaches none of the rules' bands (4,096 positions < prefix_min 6,144: the bytes of a GPU
+// with no rule), 6,200 only the first 56 rows.
 void prefill_quote_dry_sizing() {
   int target = -1, other = -1;
   for (int i = 0; i < tables::kSkuCount; ++i) {
@@ -4657,27 +4654,11 @@ void prefill_quote_dry_sizing() {
     flyx_bmodel m(with_rules_opt), nontarget(without_rules_opt);
     describe(m, max_ctx);
     describe(nontarget, max_ctx);
-    uint64_t fixed = 0, per_row = 0;
-    prefill_rows_quote(&m, &fixed, &per_row);
     const int w_max = std::min(kMaxPrefillRows, std::max(4096, max_ctx));
-    // Where split-KV is unreachable (4,096 positions) the quote is the two-point chord every GPU's workspace gets, which
-    // the rules did not touch; where a band is reachable the quote is the upper envelope over the band's boundaries.
     const bool reachable = flash_gqa_split_partial_floats(target, nh, nkv, hd, w_max, max_ctx) > 0;
     require(reachable == (max_ctx > 4096), "split-KV is reachable from the first band's prefix (6,144) up");
-    int under_at = 0;
-    uint64_t under_by = 0;
-    for (int w = 1; reachable && w <= w_max && !under_at; ++w) {
-      const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
-      if (quoted < real) under_at = w, under_by = real - quoted;
-    }
-    if (under_at)
-      std::fprintf(stderr, "max_ctx %d: the quote %llu + w x %llu is %llu bytes short at %d rows\n", max_ctx,
-                   static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
-                   static_cast<unsigned long long>(under_by), under_at);
-    require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
     for (const int w : {1, 8, 16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
       if (w > w_max) continue;
-      if (reachable) require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
       // What the target's rules add to a GPU without them: nothing where no pass reaches a band, else at most the
       // widest reachable pass's partials.
       const size_t with_rules = prefill_rows_bytes(&m, w), without = prefill_rows_bytes(&nontarget, w);
@@ -4713,10 +4694,9 @@ void describe_decode_once_mlp(flyx_bmodel& m, int lora_rank = 0) {
   m.need.q8 = true;
 }
 
-// prefill_rows_quote against the real dry sizing at every width of a model whose weights take decode-once at the
-// 5070 Ti's crossovers (385 rows for gate|up, 513 for down): the staging (191 MiB) is a step the line through 256 and
-// 1,024 rows does not follow, and the quote must bound the bytes at each width, short contexts included (4,096
-// positions reach none of split-KV's bands).  The model is described on the host: no device memory, no kernel.
+// Dry sizing (prefill_rows_bytes) of a model whose weights take decode-once at the 5070 Ti's crossovers (385 rows for
+// gate|up, 513 for down): the staging (191 MiB) steps in at gate|up's crossover, once.  The model is described on the
+// host: no device memory, no kernel.
 void decode_once_quote_dry_sizing() {
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
@@ -4731,32 +4711,7 @@ void decode_once_quote_dry_sizing() {
   describe_decode_once_mlp(defaults);
   const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
                           gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-  uint64_t fixed = 0, per_row = 0;
-  prefill_rows_quote(&m, &fixed, &per_row);
-  const int w_max = std::min(kMaxPrefillRows, std::max(4096, m.max_ctx));
-  int under_at = 0;
-  uint64_t under_by = 0;
-  for (int w = 1; w <= w_max && !under_at; ++w) {
-    const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
-    if (quoted < real) under_at = w, under_by = real - quoted;
-  }
-  if (under_at)
-    std::fprintf(stderr, "the quote %llu + w x %llu is %llu bytes short at %d rows\n",
-                 static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
-                 static_cast<unsigned long long>(under_by), under_at);
-  require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
-  {  // The dense every-width sweep may raise fixed only by the granule bulge it finds over the sparse envelope,
-     // never by absorbing a plateau-faked slope (that inflated fixed by ~2.9 GB at 16384 rows).
-    uint64_t sparse_fixed = 0, sparse_row = 0;
-    prefill_linear_upper_envelope({256, 512, 1024, 2048, 4096}, w_max, vmm_granularity(),
-                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); },
-                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); }, &sparse_fixed,
-                                  &sparse_row);
-    require(fixed <= sparse_fixed + 16 * vmm_granularity(),
-            "dense quote fixed stays within the granule bulge of the sparse envelope");
-  }
   for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
-    require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
     const size_t extra = prefill_rows_bytes(&m, w) - prefill_rows_bytes(&defaults, w);
     require((w < min_gu) == (extra == 0) && (w < min_gu || extra + vmm_granularity() > stage_gu),
             "the staging of gate|up is in the real bytes from its crossover on and only there");

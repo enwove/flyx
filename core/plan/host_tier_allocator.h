@@ -47,8 +47,6 @@ struct PrefillTierResult {
   uint64_t estimated_ring_bytes = 0;
   uint64_t pinned_assigned_bytes = 0;
   uint64_t pageable_assigned_bytes = 0;
-  uint64_t startup_pageable_bytes = 0;
-  uint64_t pageable_access_bytes = 0;
   double total_pinned_benefit_ms = 0.0;
   std::vector<int> priority_order;   // pageable-eligible candidate ids ordered highest->lowest pinned priority
   std::vector<uint8_t> is_pageable;  // size == num_objects (1 = pageable, 0 = pinned)

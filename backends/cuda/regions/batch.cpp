@@ -633,7 +633,7 @@ bool batch_takes(const flyx_plan* p) {
       if (!e->paged_groups.empty() && !e->paged_all_resident && p->m) {
         if (const auto* cpu = p->m->cpu_dispatch()) {
           const ColdWorkPlan plan = cpu->plan_work(ColdWorkItem{CpuWorkKind::cold_expert, e, 1, false});
-          if (!plan.supported || plan.run_cpu_path || plan.hand_to_hybrid) return false;
+          if (!plan.supported || plan.hand_to_hybrid) return false;
         }
       }
     } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&

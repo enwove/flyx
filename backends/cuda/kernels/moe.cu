@@ -12,7 +12,6 @@
 //   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks (rounds;
 //     prefill passes on bf16 tensor cores, moe_bf16_pass: a row the same in any pass).
 #include <algorithm>
-#include <cuda/atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -3928,32 +3927,22 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
 // keep the direct increments, without the block's clearing and barriers.  The counts are the same either way.
 constexpr int kPlaceThreads = 256, kPlacePairs = 2048, kPlaceSharedExperts = 4096, kPlaceSharedPerExpert = 4;
 __global__ void __launch_bounds__(kPlaceThreads)
-    k_moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid,
-                    ResidentRoutes resident, bool local) {
+    k_moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, bool local) {
   extern __shared__ uint32_t s_counts[];
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (local) {
     for (int e = threadIdx.x; e < experts; e += blockDim.x) s_counts[e] = 0;
     __syncthreads();
   }
-  // All producers of a ticketed packet belong to one CTA.
-  for (size_t j = size_t(i); j < size_t(resident.width); j += size_t(blockDim.x) * gridDim.x)
-    resident.host_input[j] = resident.input[j];
-  for (size_t slot = i; slot < size_t(pairs); slot += size_t(blockDim.x)*gridDim.x) {
+  for (size_t slot = i; slot < size_t(pairs); slot += size_t(blockDim.x) * gridDim.x) {
     const int id = ids[slot];
     if (unsigned(id) >= unsigned(experts)) {
-      // A streamed pass still writes this pair via slot zero. Decode checks the sentinel during its handoff.
       if (invalid) atomicExch(invalid, 1);
       ids[slot] = invalid ? 0 : -1;
-      if (resident.ids) resident.ids[slot] = 0;
-      if (resident.host_ids) resident.host_ids[slot] = -1;
     } else {
       if (local) atomicAdd(s_counts + id, 1u);
       else if (counts) saturating_add(counts + id, 1u);
-      const int physical = slots ? slots[id] : id;
-      ids[slot] = physical;
-      if (resident.host_ids) resident.host_ids[slot] = physical;
-      if (resident.ids) resident.ids[slot] = unsigned(physical) < unsigned(resident.experts) ? physical : 0;
+      ids[slot] = slots ? slots[id] : id;
     }
   }
   if (local) {
@@ -3961,21 +3950,14 @@ __global__ void __launch_bounds__(kPlaceThreads)
     for (int e = threadIdx.x; e < experts; e += blockDim.x)
       if (const uint32_t n = s_counts[e]) saturating_add(counts + e, n);
   }
-  // Each producer participates before the one system-scope release. One CTA owns a ticketed packet.
-  if (resident.ticket) {
-    __syncthreads();
-    if (threadIdx.x == 0)
-      ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system>(*resident.ticket)
-          .store(resident.generation, ::cuda::memory_order_release);
-  }
 }
 
-void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
-                   ResidentRoutes resident) {
-  const int blocks = resident.ticket ? 1 : std::max(1, ceil_div(pairs, kPlacePairs));
+void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid,
+                   cudaStream_t st) {
+  const int blocks = std::max(1, ceil_div(pairs, kPlacePairs));
   const bool local = counts && experts <= kPlaceSharedExperts && pairs > kPlaceSharedPerExpert * experts;
   const size_t smem = local ? size_t(experts) * sizeof(uint32_t) : 0;
-  k_moe_place_ids<<<blocks, kPlaceThreads, smem, st>>>(ids, pairs, experts, slots, counts, invalid, resident, local);
+  k_moe_place_ids<<<blocks, kPlaceThreads, smem, st>>>(ids, pairs, experts, slots, counts, invalid, local);
 }
 
 bool moe_group_cluster_takes(int E) {

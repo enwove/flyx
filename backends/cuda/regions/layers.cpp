@@ -3549,14 +3549,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       return;
     const MoeBlock& f = *ps.next_moe;
     const bf16* rb = f.router.round.b16 ? f.router.round.b16 : (f.router.round.f32 ? nullptr : f.router.w);
-    // The requests name an expert's planes by its index: a MoE whose experts lie by slot (route_slots) is not
-    // guessed, nor one with separately stored gate and up.  One whose experts lie in paged groups (paged_groups: its
-    // gate_up and down are the first group's, past which an index names no expert's planes) is guessed where it has
-    // its groups' table, and asked through it (ask_experts: moe_prefetch_grouped), an expert that is not resident
-    // left out.
+    // The requests name an expert's planes by its index: a MoE with separately stored gate and up is not guessed.
+    // One whose experts lie in paged groups (paged_groups: its gate_up and down are the first group's, past which an
+    // index names no expert's planes) is guessed where it has its groups' table, and asked through it
+    // (ask_experts: moe_prefetch_grouped), an expert that is not resident left out.
     if ((!rb && !f.router.round.f32) || f.n_experts < 1 || f.n_experts > 256 ||
         f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK) || f.separate_gate_up ||
-        f.route_slots || !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() ||
+        !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() ||
         f.down.packed() || (!f.paged_groups.empty() && (!f.paged_group_bases_dev || f.paged_group_experts <= 0)) ||
         (mix && !f.res_query))
       return;
@@ -5210,7 +5209,7 @@ struct MoeRun {
   // latent_up adding the routed value to it.
   float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
   const bool mlp_into_x = latent && mlp_y && f.body_only && block<MlpBlock>(s->m, f.mlp).body_only;
-  ColdWorkPlan cold_plan{true, true, true, 255, false, true, nullptr};
+  ColdWorkPlan cold_plan{true, true, 255, true, nullptr};
   const bool zero_copy_body = f.body_only && !f.post_conv;
   const float* moe_in = rv.b.h;
   float* residual = nullptr;
@@ -5246,7 +5245,7 @@ struct MoeRun {
            !f.paged_any_cpu_compute && !f.lora && !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
   }
   bool routes_counted() const {
-    return fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b &&
+    return fused && R <= FLYX_MAX_ROWS && f.route_histogram && !f.router_logit_b &&
            !f.router_bias_on_logits && E <= 512;
   }
   bool route_pass256 = false;
@@ -5619,7 +5618,7 @@ void MoeRun::route_experts(const float* r_rows) {
   if (f.lora)
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram && !histogram_done)
-    moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
+    moe_place_ids(rv.b.moe_idx, R * K, E, nullptr, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   if (cache_beside)
     expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
                         s->gather_side.join, cache_first, s->gather_gate);
@@ -5851,11 +5850,7 @@ void MoeRun::paged_experts() {
     throw std::logic_error("moe_layer: a shared round on expert groups off the device");
   // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
   // Hybrid cold-expert execution (cold_plan.hand_to_hybrid) dispatches directly to paged pinned HostSlabs via
-  // HybridPool; a plan that has the CPU compute whole experts (a layer with no policy bound) is refused.
-  if (!f.paged_all_resident && cold_plan.run_cpu_path) {
-    throw std::runtime_error(
-        "paged expert_group: no cold-expert plan that reads the MoE layer's host pages");
-  }
+  // HybridPool.
   if (f.paged_any_pageable_cold && !f.paged_all_resident) {
     // The decode layout's group tables hold a placeholder for a group kept in pageable memory: a round, and a prompt
     // pass on that layout (seq_limits' bound_rows), stage the groups their rows route to and point the table at them
