@@ -84,6 +84,54 @@ void test_non_target_gpu_isolation() {
                                                : AttentionRowsConfig{6, 2, 2, 8};
     check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
+  // Existing FP8 WR=1 rules on RTX 5070 Ti / RTX 5090 must stay isolated from NVFP4 and WR=2 (G=16) shapes.
+  check(attention_rows_warps_per_row(24, 4) == 1 && attention_rows_warps_per_row(16, 2) == 1 &&
+            attention_rows_warps_per_row(32, 2) == 2 && attention_rows_warps_per_row(32, 0) == 0,
+        "attention_rows_warps_per_row computes WR = ceil(G / 8)");
+  for (int sku : {s_5070ti, s_5090}) {
+    for (int r = 1; r <= 16; ++r) {
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
+    }
+  }
+  check(attention_rows_cfg_of(0) == kAttentionRowsDefault &&
+            attention_rows_cfg_of(6) == AttentionRowsConfig{16, 0, 2, 8},
+        "attention_rows_cfg_of maps index 0 to default and 6 to {16, 0, 2, 8}");
+  // Compile-validation contract for rows_attention_cfg: release builds (tune_candidates=false) reject any non-default
+  // override that is not compiled across every applicable (kv, hd) pair (including FP8-table configs like 8w0b3s that
+  // lack NVFP4 rules), while FLYX_TUNE_CANDIDATES=ON accepts every named config (skipping hd > 128 for max_warps > 8).
+  for (int i = 1; i <= kAttentionRowsConfigCount; ++i) {
+    const AttentionRowsConfig c = attention_rows_cfg_of(i);
+    for (int hd : {32, 64, 128})
+      check(attention_rows_cfg_takes_hd(c, hd), "every attention_rows config accepts hd <= 128");
+    check(attention_rows_cfg_takes_hd(c, 256) == (c.max_warps <= 8),
+          "only max_warps <= 8 attention_rows configs accept hd == 256");
+    check(!attention_rows_cfg_takes_hd(c, 512) && !attention_rows_cfg_takes_hd(c, 0),
+          "attention_rows_cfg_takes_hd rejects non-supported head dims");
+    check(!attention_rows_cfg_compiled_all(i, 120, false),
+          "release build rejects non-default rows_attention_cfg when NVFP4 is not compiled");
+    check(attention_rows_cfg_compiled_all(i, 120, true),
+          "FLYX_TUNE_CANDIDATES=ON accepts every named rows_attention_cfg across applicable (kv, hd)");
+  }
+  check(attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 32, 120, false) &&
+            !attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
+        "rtx5090 8w0b3s compiles on sm_120 for FP8 (wildcard hd) but not NVFP4");
+  check(attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 256, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
+        "16w0b2s requires FLYX_TUNE_CANDIDATES=ON and hd <= 128");
+  for (int cfg : {-1, 0}) {
+    check(attention_rows_cfg_compiled_all(cfg, 120, false) && attention_rows_cfg_compiled_all(cfg, 120, true),
+          "auto and default rows_attention_cfg are always compiled");
+  }
+  check(!attention_rows_cfg_compiled_all(-2, 120, true) &&
+            !attention_rows_cfg_compiled_all(kAttentionRowsConfigCount + 1, 120, true),
+        "out-of-range rows_attention_cfg indices are rejected");
   check(round_splits_rule(s_5090, 24, 4, 256) == 85, "RTX 5090 splits Qwen3.8's attention rounds 85 ways");
   check(round_splits_rule(s_5090, 16, 2, 256) == 0 && round_splits_rule(s_5090, 24, 4, 128) == 0 &&
             round_splits_rule(s_5070ti, 24, 4, 256) == 0,
