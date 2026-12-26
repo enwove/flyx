@@ -769,7 +769,10 @@ __global__ void __launch_bounds__(256)
                          bool exact) {
   pdl_trigger();
   // Row-first [RT][8][64] keeps all 8 warps' partials for each row contiguous in a 2 KB slice and avoids a CUDA 13
-  // cicc use-before-def codegen bug on warp-major [8][8][2][32] reassociation (warp * 2048 vs warp * 256).
+  // cicc use-before-def codegen bug on warp-major [8][8][2][32] reassociation (warp * 2048 vs warp * 256).  The
+  // reduction reads its row through opaque(warp): CUDA 13.5's NVVM based the reads' &sm[warp][0][lane] on the stores'
+  // &sm[0][warp][lane] (warp * 1792 added to it) ahead of computing that, an undefined register in the address of
+  // every read at RT = 8 (an illegal shared read).
   __shared__ float sm[RT][8][64];
   const int blk = int(blockIdx.y);
   const int warp = int(threadIdx.x >> 5);
@@ -781,7 +784,7 @@ __global__ void __launch_bounds__(256)
   pdl_wait();
   if (r0 >= rows) return;  // CTA-uniform early exit
   const int nr = (RT == 1) ? 1 : min(RT, rows - r0);
-  const int r_slot = (RT == 1) ? 0 : warp;
+  const int r_slot = (RT == 1) ? 0 : opaque(warp);
   const bool has_gate = lg.gate_rank4 > 0 || lg.gate_rank8 > 0;
   const bool has_up = lg.up_rank4 > 0 || lg.up_rank8 > 0;
 

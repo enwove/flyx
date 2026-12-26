@@ -274,8 +274,9 @@ not missing and a test it ran must still have every copy.
 function computes it. CUDA 13.4's NVVM (its straight-line strength reduction) based `k_moe_mxfp4_mxfp8_mma`'s staging
 destination `&S.rows[r]` on `&sm.rids[r]` and issued the sum before computing `&sm.rids[r]`, so its `cp.async` wrote
 outside the tiles; the MoE and flash kernels' staging loops index their destinations through `opaque()`
-([device.cuh](../backends/cuda/kernels/common/device.cuh)) against it. A finding is a read of a register the function
-writes somewhere:
+([device.cuh](../backends/cuda/kernels/common/device.cuh)) against it. CUDA 13.5's based `k_swiglu_lora_packed`'s
+reads `&sm[warp][0][lane]` on its stores' `&sm[0][warp][lane]` the same way (illegal shared reads at 8 rows a block),
+and its reduction reads its row through `opaque()`. A finding is a read of a register the function writes somewhere:
 
 - where no path from the function's entry has written it: 13.4's sum, ahead of the staging loop;
 - where only a loop's earlier iteration has written it, in an address (the register in a memory operand, or read by an
