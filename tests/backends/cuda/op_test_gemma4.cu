@@ -73,7 +73,7 @@ void norm_add_case() {
     double worst_err = 0.0;
     for (const float off : {0.0f, 1.0f}) {
       for (const bool scaled : {false, true}) {
-        Vec want(x0.size()), normed(size_t(n));
+        Vec want(x0.size()), normed(static_cast<size_t>(n));
         for (int r = 0; r < RMax; ++r) {
           ops::rmsnorm(&y[size_t(r) * n], w.data(), n, 1e-6, double(off), normed.data());
           for (int c = 0; c < n; ++c)
@@ -123,7 +123,7 @@ void norm_add_case() {
         Vec y = randv(size_t(R) * n, 12.0), w = randv(size_t(n), 0.5);
         for (double& v : y) v = float(v);
         for (double& v : w) v = float(v);
-        Vec want(y.size()), normed(size_t(n));
+        Vec want(y.size()), normed(static_cast<size_t>(n));
         for (int r = 0; r < R; ++r) {
           ops::rmsnorm(&y[size_t(r) * n], w.data(), n, 1e-6, 1.0, normed.data());
           for (int c = 0; c < n; ++c)
@@ -731,7 +731,7 @@ void norm_add_rmsnorm_split_case() {
       for (const bool scaled : {false, true}) {
         const float* sc_ptr = scaled ? ds_val : nullptr;
         const double sc_d = scaled ? scale_d[2] : 1.0;
-        Vec want_x(cnt), want_n(cnt), tmp(size_t(H));
+        Vec want_x(cnt), want_n(cnt), tmp(static_cast<size_t>(H));
         for (int r = 0; r < R; ++r) {
           ops::rmsnorm(&y[size_t(r) * H], pw.data(), H, 1e-6, 1.0, tmp.data());
           for (int c = 0; c < H; ++c) want_x[size_t(r) * H + c] = (x0[size_t(r) * H + c] + tmp[size_t(c)]) * sc_d;
