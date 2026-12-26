@@ -182,10 +182,11 @@ class UnifiedExecutionLoop {
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass, const plan::PrefillPassSplit& split);
   // While the pass before it runs, compiles what prepare_prefill_pass of the same arguments would compile
-  // (PlanAllocator::compile_ahead); join_ahead() before anything else here.
-  void compile_prefill_pass_ahead(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
-                                  const plan::PrefillPass& pass, const plan::PrefillPassSplit& split);
-  void join_ahead();
+  // (PlanAllocator::compile_ahead); nothing else here is called before the CompilingAhead it returns goes.
+  PlanAllocator::CompilingAhead compile_prefill_pass_ahead(const plan::WorkBatch& work,
+                                                           const plan::UnifiedPlan& solved,
+                                                           const plan::PrefillPass& pass,
+                                                           const plan::PrefillPassSplit& split);
 
   // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);

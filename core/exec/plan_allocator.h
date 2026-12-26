@@ -161,13 +161,32 @@ class PlanAllocator {
     if (refused_share_ && refused_share_->session_id == session_id) refused_share_.reset();
   }
 
+  // compile_ahead's thread, joined as this goes, however its scope is left (a throw too), so the thread never outlives
+  // what it reads: the request's plan and what that points at, and this allocator while the caller keeps prepares
+  // serialized.  An empty one started none.  The allocator outlives it.
+  class [[nodiscard]] CompilingAhead {
+   public:
+    CompilingAhead() = default;
+    CompilingAhead(CompilingAhead&& o) noexcept : allocator_(o.allocator_) { o.allocator_ = nullptr; }
+    CompilingAhead(const CompilingAhead&) = delete;
+    CompilingAhead& operator=(const CompilingAhead&) = delete;
+    ~CompilingAhead() {
+      if (allocator_) allocator_->join_ahead();
+    }
+
+   private:
+    friend class PlanAllocator;
+    explicit CompilingAhead(PlanAllocator* allocator) : allocator_(allocator) {}
+    PlanAllocator* allocator_ = nullptr;
+  };
   // Starts compiling, on a thread of its own, the binds prepare(req) would compile now (a prefill pass's, while the
-  // pass before it runs: file comment), and returns.  Until join_ahead() the caller changes nothing that thread reads:
-  // it calls nothing else here, and keeps what serializes prepares.  Nothing is compiled for a request that is not a
-  // prefill pass with a resource plan and build_manifest_ahead, or that the fast path or the cache serves.
-  void compile_ahead(const AllocateRequest& req);
-  // Waits for compile_ahead's thread, as prepare and clear do.  What it compiled serves only the next prepare.
-  void join_ahead();
+  // pass before it runs: file comment), and returns that thread's CompilingAhead.  While it lives the caller changes
+  // nothing that thread reads: it calls nothing else here, and keeps what serializes prepares.  Nothing is compiled
+  // for a request that is not a prefill pass with a resource plan and build_manifest_ahead, or that the fast path or
+  // the cache serves, nor where no thread starts: the pass's prepare compiles its bind then.
+  CompilingAhead compile_ahead(const AllocateRequest& req);
+  // No compile_ahead thread is left to join: none was started, or its CompilingAhead, a prepare or clear joined it.
+  bool ahead_joined() const noexcept { return !ahead_thread_.joinable(); }
 
   // Zero-publish, allocation-free check for an already-active phase=1 decode plan (matches_active). Returns true and
   // fills *out (ok=true, already_active=true) when the bound state already matches `req`; returns false with no side
@@ -436,6 +455,9 @@ class PlanAllocator {
     std::string error;
   };
   void run_ahead(const AheadWork& work);
+  // Waits for compile_ahead's thread: CompilingAhead's end, prepare, clear, the next compile_ahead and the destructor
+  // do.  What it compiled serves only the next prepare.
+  void join_ahead();
   // The compile compile_ahead made for this one (taken once); nullopt: none.
   std::optional<Compile> take_ahead(const CompileKey& key, uint64_t limit, CompiledEntry& compiled,
                                     PreparedExecution& out);

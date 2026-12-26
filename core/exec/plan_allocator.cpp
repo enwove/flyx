@@ -1401,12 +1401,12 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   return Compile::entry;
 }
 
-void PlanAllocator::compile_ahead(const AllocateRequest& req) {
+PlanAllocator::CompilingAhead PlanAllocator::compile_ahead(const AllocateRequest& req) {
   join_ahead();
   ahead_.clear();
   if (!req.plan || !req.plan->ok || req.plan->phase != 0 || !req.api || !req.bmodel ||
       !flyx_backend_has_resource_plan(req.api) || !req.build_manifest || !req.build_manifest_ahead)
-    return;
+    return {};
   const plan::UnifiedPlan& p = *req.plan;
   // The budgets, key and limit prepare_on derives for this request now; its prepare derives its own again.
   std::optional<plan::PrefillBudgets> budgets;
@@ -1427,18 +1427,19 @@ void PlanAllocator::compile_ahead(const AllocateRequest& req) {
   // prepare()'s order: the prompt's shared bind where it is tried, and the pass's own should that be refused.
   if (const std::optional<interfaces::ManifestRequest> shared = shared_request(req, p)) {
     const CompileKey key = make_key(req, p, *shared, work->carried_bytes);
-    if (served(key)) return;
+    if (served(key)) return {};
     work->jobs.push_back({*shared, key, /*shared=*/true});
   }
   const interfaces::ManifestRequest mr = manifest_request(req, p);
   const CompileKey key = make_key(req, p, mr, work->carried_bytes);
   if (!served(key)) work->jobs.push_back({mr, key, /*shared=*/false});
-  if (work->jobs.empty()) return;
+  if (work->jobs.empty()) return {};
   try {
     ahead_thread_ = std::thread([this, work = std::move(work)] { run_ahead(*work); });
   } catch (...) {
-    // No thread to start: the pass's prepare compiles its bind itself.
+    return {};  // no thread to start: the pass's prepare compiles its bind itself
   }
+  return CompilingAhead(this);
 }
 
 void PlanAllocator::join_ahead() {

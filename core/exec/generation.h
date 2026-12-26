@@ -477,9 +477,9 @@ class Generation {
   // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
   // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
-  // The schedule's next pass's bind, compiled while the pass before it runs (PlanAllocator::compile_ahead); joined
-  // before resource_plan_mu is let go.
-  void compile_next_pass_ahead();
+  // The schedule's next pass's bind, compiled while the pass before it runs (PlanAllocator::compile_ahead); the pass
+  // holds the CompilingAhead inside resource_plan_mu, so the compile is joined before that lock is let go.
+  exec::PlanAllocator::CompilingAhead compile_next_pass_ahead();
   // What decides where the remaining prompt's passes end, besides their planned shape.
   plan::PrefillPassInputs prefill_pass_inputs() const;
   plan::PrefillPassLimitsReader pass_limits_reader();

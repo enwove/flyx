@@ -669,20 +669,17 @@ bool UnifiedExecutionLoop::pass_matches(const plan::WorkBatch& work, const plan:
          pass.pos == work.pos_begin && split.inputs().begin <= pass.pos && pass.end() <= split.inputs().end;
 }
 
-void UnifiedExecutionLoop::compile_prefill_pass_ahead(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
-                                                      const plan::PrefillPass& pass,
-                                                      const plan::PrefillPassSplit& split) {
-  if (!pass_matches(work, solved, pass, split)) return;
+PlanAllocator::CompilingAhead UnifiedExecutionLoop::compile_prefill_pass_ahead(const plan::WorkBatch& work,
+                                                                               const plan::UnifiedPlan& solved,
+                                                                               const plan::PrefillPass& pass,
+                                                                               const plan::PrefillPassSplit& split) {
+  if (!pass_matches(work, solved, pass, split)) return {};
   // The binding prepare_prefill_pass syncs to `work`, synced here on a copy: the pass now running keeps its own.
   interfaces::BoundModelTree bound = bound_model_;
   sync_session(work, &bound.session);
   AllocateRequest req = prefill_pass_request(work, solved, pass, split, bound);
   req.build_manifest_ahead = manifest_builder_ahead(ctx_, bound.session.kv_geometry);
-  ctx_.allocator->compile_ahead(req);
-}
-
-void UnifiedExecutionLoop::join_ahead() {
-  if (ctx_.allocator) ctx_.allocator->join_ahead();
+  return ctx_.allocator->compile_ahead(req);
 }
 
 AllocateRequest UnifiedExecutionLoop::prefill_pass_request(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,

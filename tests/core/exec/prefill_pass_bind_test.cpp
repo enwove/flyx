@@ -4,12 +4,13 @@
 // split; seq_limits are read once, before the solve, and the solve and the bind share them; another publish makes the
 // schedule recompute the whole remaining prompt; a prompt whose K/V stays on the device binds the passes of its split's
 // width on the last of them, sharing a bind that holds what every one reads, unless that K/V does not fit beside the
-// pool a decode left; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare
-// (pure CPU, mock backend, no CUDA).
+// pool a decode left; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare,
+// and that compile is joined by the time a throw leaves the pass before it (pure CPU, mock backend, no CUDA).
 #include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -646,11 +647,14 @@ struct BindsAfterDecode {
   std::vector<std::string> plans;  // every prefill publish's plan and budget
   uint64_t compiles = 0;        // the allocator's compile cache misses
   uint64_t ahead_hits = 0;
+  int thrown = 0;      // Ahead::thrown: the passes that threw while the next pass's bind compiled ahead
+  bool joined = true;  // and each of those compiles was joined by the time its throw left the pass
 };
 
 // How each pass after the first is prepared: alone, or compiled ahead while the pass before it would run, under the
-// budgets its prepare sees or (other_budget) under a device budget a MiB larger.
-enum class Ahead { none, same_budget, other_budget };
+// budgets its prepare sees, (other_budget) under a device budget a MiB larger, or (thrown) under its prepare's budgets
+// while the pass before it throws.
+enum class Ahead { none, same_budget, other_budget, thrown };
 
 BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true, Ahead ahead = Ahead::none) {
   Fixture f(KvSpans::global);
@@ -699,15 +703,22 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
                       out.first.end == pass_reads(p, KvSpans::global).end;
   for (PrefillPassSchedule all = sched; all.next(&p);)
     if (p.rows == prep.passes->width()) out.width_end = p.end();
-  // As the generation does: the next pass's compile starts before this one runs and ends before the next prepare.
+  // As the generation does: the next pass's compile starts before this one runs and is joined as the pass ends, before
+  // the next prepare; with Ahead::thrown the pass ends by a throw while that compile is not yet joined.
   const auto compile_next = [&] {
     PrefillPassSchedule peek = sched;
     PrefillPass next;
     if (ahead == Ahead::none || !peek.next(&next)) return;
-    *compiling_ahead = true;
-    f.loop.compile_prefill_pass_ahead(f.prompt(next.pos, next.end()), prep.plan, next, *prep.passes);
-    *compiling_ahead = false;
-    f.loop.join_ahead();
+    try {
+      *compiling_ahead = true;
+      const PlanAllocator::CompilingAhead compiling =
+          f.loop.compile_prefill_pass_ahead(f.prompt(next.pos, next.end()), prep.plan, next, *prep.passes);
+      *compiling_ahead = false;
+      if (ahead == Ahead::thrown && !f.alloc.ahead_joined()) throw std::runtime_error("the pass threw");
+    } catch (const std::runtime_error&) {
+      ++out.thrown;
+      out.joined = out.joined && f.alloc.ahead_joined();
+    }
   };
   const uint64_t misses0 = f.alloc.compile_cache_misses();
   compile_next();
@@ -744,18 +755,21 @@ void test_shared_bind_fits_beside_pool() {
 
 // A pass compiled ahead binds exactly what its prepare compiles alone: every publish the same plan, the same compiles.
 // Each compile is taken from the one made ahead where the budgets it was made under are the prepare's, and none where
-// they are not (a device budget a MiB larger).
+// they are not (a device budget a MiB larger).  Where the pass before it throws, the compile made ahead is joined by
+// the time the throw leaves that pass, and the pass after it still takes it.
 void test_compile_ahead_binds_the_same() {
   for (const uint64_t device_mib : {40ull, 64ull}) {
     const BindsAfterDecode alone = binds_after_decode(device_mib);
     const BindsAfterDecode ahead = binds_after_decode(device_mib, true, Ahead::same_budget);
     const BindsAfterDecode other = binds_after_decode(device_mib, true, Ahead::other_budget);
+    const BindsAfterDecode thrown = binds_after_decode(device_mib, true, Ahead::thrown);
     CHECK(alone.bound >= 1 && alone.compiles >= uint64_t(alone.bound) && alone.ahead_hits == 0);
-    for (const BindsAfterDecode* run : {&ahead, &other}) {
+    for (const BindsAfterDecode* run : {&ahead, &other, &thrown}) {
       CHECK(run->plans == alone.plans && run->bound == alone.bound && run->compiles == alone.compiles);
       CHECK(run->own_manifests == alone.own_manifests);
     }
     CHECK(ahead.ahead_hits == ahead.compiles && other.ahead_hits == 0);
+    CHECK(thrown.thrown >= 1 && thrown.joined && thrown.ahead_hits == thrown.compiles);
   }
 }
 
