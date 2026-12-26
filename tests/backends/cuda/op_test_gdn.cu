@@ -8111,8 +8111,8 @@ void test_hc_prefill_tma_mix() {
         CK(cudaFree(p));
     }
 
-    // 6. Gate 2 regression: gemm_blocks_staged_q8_0_bf16 uses the same tma_runs=1 at rows>=512 as gemm_blocks_staged
-    //    even when blocks_q8_runs returns runs>1 (N<=1024).
+    // 6. Gate 2: gemm_blocks_staged_q8_0_bf16 gives gemm_blocks_staged's sums (the shape's runs, gemm_blocks_q8_runs)
+    //    rounded to bf16 at 512 rows, on a shape of more than one run (N 512).
     {
       const int M = 512, N = 512, K = 512;
       const Vec xf = randv(size_t(M) * K);

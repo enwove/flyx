@@ -4662,9 +4662,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       // 512-byte aligned: its scales stay 16-byte aligned), so no CTA writes what another reads.
       const BlockMat& u = hc.up.blk[0];
       const int runs = gemm_blocks_q8_runs(opts(L).tuning, u.rows, hc.rank);
-      const int tma_runs = (R >= 512 && !L.round_rows) ? 1 : runs;
       const size_t a_at = (size_t(R) * size_t(H) + 511) / 512 * 512;
-      const bool stage_x = w16 && skip_norm && hc.phase == FLYX_HC_MIX && (hc.rank == 256 || tma_runs == 1) &&
+      const bool stage_x = w16 && skip_norm && hc.phase == FLYX_HC_MIX && (hc.rank == 256 || runs == 1) &&
                            a_at + size_t(R) * size_t(hc.rank) <= sc->dispatch_abuf_cap() &&
                            next_reads_pass_q8(ps, H, R, L);
       const bool skip_x = stage_x && next_skips_pass_x(ps);
@@ -4710,11 +4709,11 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
             (w16 && skip_norm
                  ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
                                                hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank,
-                                               tma_runs, st, stage_x ? sc->q8 : nullptr,
+                                               runs, st, stage_x ? sc->q8 : nullptr,
                                                stage_x ? sc->q8_scale : nullptr)
                  : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w,
                                         hc.norm.offset, skip_norm ? b.hc_norm : nullptr,
-                                        skip_norm ? nullptr : b.hc_norm, b.x, R, C, H, hc.rank, tma_runs, st))) {
+                                        skip_norm ? nullptr : b.hc_norm, b.x, R, C, H, hc.rank, runs, st))) {
           if (stage_x && ps.res) {  // x_staged_pass_q8 for the next block (plan.cpp's before_node clears it otherwise)
             ps.res->x_staged = true;
             ps.res->x_staged_q8 = true;

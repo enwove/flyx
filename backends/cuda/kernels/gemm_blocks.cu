@@ -622,9 +622,8 @@ bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y,
   if (!y16 || !gemm_blocks_q8_0_bf16_takes(W, K, rows, L)) return false;
   const Scratch& sc = scratch(L);
   if (try_gemm_i8_row_tma<true>(sc, W, K, nullptr, y16, ld_y, rows, false, L)) return true;
-  const int runs = gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
-  const int tma_runs = (rows >= 512 && !L.round_rows) ? 1 : runs;
-  return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K, tma_runs, L.st);
+  return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K,
+                            gemm_blocks_q8_runs(opts(L).tuning, W.rows, K), L.st);
 }
 
 // A launch a run.  A round's narrow ones go beside its wide ones, on the side stream: alone after a wide launch the
