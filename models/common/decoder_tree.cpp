@@ -322,12 +322,6 @@ uint64_t norm_vector_bytes(const flyx_tensor_view* t) {
   return align256(std::max<uint64_t>(t ? t->nbytes : 0, numel(t) * sizeof(float)));
 }
 
-int max_lora_rank(std::span<const flyx_lora> loras) {
-  int r = 0;
-  for (const auto& l : loras) r = std::max(r, l.rank + (l.rank8 > 0 ? l.rank8 : 0));
-  return r;
-}
-
 uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {
   if (wi < 0 || wi >= d.n_weights) return 0;
   const flyx_weight& w = d.weights[wi];
