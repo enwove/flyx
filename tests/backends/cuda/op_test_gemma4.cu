@@ -261,6 +261,195 @@ void norm_add_case() {
                     static_cast<void*>(dx_e), static_cast<void*>(dy_e), static_cast<void*>(dw_e)})
       CK(cudaFree(p));
   }
+
+  // Active PDL Rule 5 verification (write_late -> norm_add(Launch) and chained norm_add -> rmsnorm_split(q8=true)):
+  // fails immediately if x, y, or scale is read ahead of pdl_wait() or if norm_add / k_rmsnorm_q8 races on x.
+  expect_dependents_start_early();
+  {
+    KernelOptions ko_plain = opts(TL), ko_pdl = opts(TL);
+    ko_plain.pdl = false;
+    ko_pdl.pdl = true;
+    cudaStream_t lst = late_stream();
+    auto clear_q8 = [](const Scratch& sc, int R, int H) {
+      const size_t cnt = size_t(R) * size_t(H);
+      CK(cudaMemset(sc.q8, 0xA5, cnt));
+      CK(cudaMemset(sc.q8_scale, 0xA5, (cnt / 32) * sizeof(float)));
+      if (R <= 16) CK(cudaMemset(sc.q8_sums, 0xA5, (cnt / 16) * sizeof(float)));
+    };
+
+    // (a) Muse Glimmer 1.5 exact width H = 6656 at R in {1, 8, 17}:
+    //     - write_late(x, y, scale) -> norm_add(L_pdl) (k_norm_add_spread<4> for R=1,8; k_norm_add<4,8> for R=17)
+    //     - chained write_late(x, y, scale) -> norm_add(L_pdl) -> rmsnorm_split(q8=true, L_pdl) (no sync between)
+    //     - direct write_late(x) -> rmsnorm_split(q8=true, L_pdl) (k_rmsnorm_q8<None,4> / k_rmsnorm<float,Q8,4>)
+    constexpr int H = 6656, kMaxR = 17;
+    seed("gemma4_norm_add_pdl", H, kMaxR);
+    Vec x0 = randv(size_t(kMaxR) * H, 4.0), y = randv(size_t(kMaxR) * H, 25.0);
+    Vec pw = randv(static_cast<size_t>(H), 0.5), nw = randv(static_cast<size_t>(H), 0.4);
+    for (double& v : x0) v = float(v);
+    for (double& v : y) v = float(v);
+    for (double& v : pw) v = float(v);
+    for (double& v : nw) v = float(v);
+
+    float *dx0 = up(x0), *dy = up(y), *dpw = up(pw), *dnw = up(nw);
+    float *dx_ref = dev<float>(x0.size()), *dx_plain = dev<float>(x0.size());
+    float *dx_live = dev<float>(x0.size()), *dy_live = dev<float>(y.size()), *ds_live = dev<float>(1);
+    const size_t sc_bytes = scratch_bytes(kMaxR, H, false, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, kMaxR, H, false, false);
+    Launch L_plain = TL, L_late = TL;
+    L_plain.scratch = &sc;
+    L_plain.opt = &ko_plain;
+    L_late.st = lst;
+    L_late.scratch = &sc;
+    L_late.opt = &ko_pdl;
+
+    bool ok_pdl = true;
+    for (const int R : {1, 8, 17}) {
+      const size_t cnt = size_t(R) * H;
+      const size_t bytes = cnt * sizeof(float);
+      for (const bool scaled : {false, true}) {
+        const float* sc_ref = scaled ? ds : nullptr;
+        // Non-PDL stream + Launch reference
+        CK(cuda_copy(dx_ref, dx0, bytes, cudaMemcpyDeviceToDevice));
+        clear_q8(sc, R, H);
+        norm_add(dx_ref, H, dy, H, dpw, 1.f, 1e-6f, sc_ref, R, H, 0);
+        const auto ref_x = download_u32(dx_ref, cnt);
+        rmsnorm_split(dx_ref, H, dnw, 0.f, 1e-6f, R, H, L_plain, true);
+        const Q8Rows ref_q8 = q8_rows_of(sc, 0, R, H, R <= 16);
+
+        // Non-PDL Launch overload matches stream overload at 0 ULP
+        CK(cuda_copy(dx_plain, dx0, bytes, cudaMemcpyDeviceToDevice));
+        norm_add(dx_plain, H, dy, H, dpw, 1.f, 1e-6f, sc_ref, R, H, L_plain);
+        if (download_u32(dx_plain, cnt) != ref_x) {
+          ok_pdl = false;
+          std::printf("  FAIL norm_add Launch(pdl=0) != stream (H=%d R=%d scaled=%d)\n", H, R, int(scaled));
+        }
+
+        // write_late(x, y[, scale]) -> norm_add(L_late) -> rmsnorm_split(q8=true, L_late)
+        clear_q8(sc, R, H);
+        const LateSpan spans[3] = {{dx_live, dx0, bytes}, {dy_live, dy, bytes}, {ds_live, ds, sizeof(float)}};
+        write_late(spans, scaled ? 3 : 2, lst);
+        norm_add(dx_live, H, dy_live, H, dpw, 1.f, 1e-6f, scaled ? ds_live : nullptr, R, H, L_late);
+        rmsnorm_split(dx_live, H, dnw, 0.f, 1e-6f, R, H, L_late, true);
+        const auto got_x = download_u32(dx_live, cnt);
+        const Q8Rows got_q8 = q8_rows_of(sc, 0, R, H, R <= 16);
+        if (got_x != ref_x || !(got_q8 == ref_q8)) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> norm_add -> rmsnorm_split(q8) (H=%d R=%d scaled=%d)\n", H, R, int(scaled));
+        }
+      }
+
+      // Direct write_late(x) -> rmsnorm_split(q8=true, L_late)
+      clear_q8(sc, R, H);
+      rmsnorm_split(dx0, H, dnw, 1.f, 1e-6f, R, H, L_plain, true);
+      const Q8Rows want_q8 = q8_rows_of(sc, 0, R, H, R <= 16);
+      clear_q8(sc, R, H);
+      const LateSpan x_span{dx_live, dx0, bytes};
+      write_late(&x_span, 1, lst);
+      rmsnorm_split(dx_live, H, dnw, 1.f, 1e-6f, R, H, L_late, true);
+      if (!(q8_rows_of(sc, 0, R, H, R <= 16) == want_q8)) {
+        ok_pdl = false;
+        std::printf("  FAIL write_late -> rmsnorm_split(q8) (H=%d R=%d)\n", H, R);
+      }
+    }
+
+    // (b) Fallback PDL paths: unaligned k_norm_add_spread<1> (R=8) & k_norm_add<1> (R=17),
+    //     VEC=2 k_norm_add<2> (H=6658, R=17), single-CTA H=512 (R=8), and in-place x==y (H=6656, R=8).
+    {
+      // Unaligned +1 float offset (H=6656, ldx=H+3, ldy=H+5)
+      const int ldx_u = H + 3, ldy_u = H + 5;
+      Vec xu(size_t(kMaxR) * ldx_u + 1, 0.0), yu(size_t(kMaxR) * ldy_u + 1, 0.0), wu(static_cast<size_t>(H) + 1, 0.0);
+      for (int r = 0; r < kMaxR; ++r) {
+        std::copy_n(&x0[size_t(r) * H], H, &xu[1 + size_t(r) * ldx_u]);
+        std::copy_n(&y[size_t(r) * H], H, &yu[1 + size_t(r) * ldy_u]);
+      }
+      std::copy_n(pw.data(), H, &wu[1]);
+      float *dxu_src = up(xu), *dyu_src = up(yu), *dwu = up(wu);
+      float *dxu_ref = dev<float>(xu.size()), *dxu_live = dev<float>(xu.size()), *dyu_live = dev<float>(yu.size());
+      for (const int R : {8, 17}) {
+        const size_t x_cnt = size_t(R) * ldx_u, y_cnt = size_t(R) * ldy_u;
+        CK(cuda_copy(dxu_ref + 1, dxu_src + 1, x_cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+        norm_add(dxu_ref + 1, ldx_u, dyu_src + 1, ldy_u, dwu + 1, 1.f, 1e-6f, ds, R, H, 0);
+        const auto ref_u = download_u32(dxu_ref + 1, x_cnt);
+        const LateSpan spans[3] = {{dxu_live + 1, dxu_src + 1, x_cnt * sizeof(float)},
+                                   {dyu_live + 1, dyu_src + 1, y_cnt * sizeof(float)},
+                                   {ds_live, ds, sizeof(float)}};
+        write_late(spans, 3, lst);
+        norm_add(dxu_live + 1, ldx_u, dyu_live + 1, ldy_u, dwu + 1, 1.f, 1e-6f, ds_live, R, H, L_late);
+        if (download_u32(dxu_live + 1, x_cnt) != ref_u) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> norm_add unaligned VEC=1 (R=%d)\n", R);
+        }
+      }
+      for (void* p : {static_cast<void*>(dxu_src), static_cast<void*>(dyu_src), static_cast<void*>(dwu),
+                      static_cast<void*>(dxu_ref), static_cast<void*>(dxu_live), static_cast<void*>(dyu_live)})
+        CK(cudaFree(p));
+
+      // Single-CTA H=512 (R=8, VEC=4) and in-place x==y (H=6656, R=8, VEC=4)
+      {
+        const int n512 = 512, r8 = 8;
+        const size_t c512 = size_t(r8) * n512;
+        CK(cuda_copy(dx_ref, dx0, c512 * sizeof(float), cudaMemcpyDeviceToDevice));
+        norm_add(dx_ref, n512, dy, n512, dpw, 0.f, 1e-6f, ds, r8, n512, 0);
+        const auto ref_512 = download_u32(dx_ref, c512);
+        const LateSpan sp512[3] = {{dx_live, dx0, c512 * sizeof(float)},
+                                   {dy_live, dy, c512 * sizeof(float)},
+                                   {ds_live, ds, sizeof(float)}};
+        write_late(sp512, 3, lst);
+        norm_add(dx_live, n512, dy_live, n512, dpw, 0.f, 1e-6f, ds_live, r8, n512, L_late);
+        if (download_u32(dx_live, c512) != ref_512) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> norm_add single-CTA (n=512 R=8)\n");
+        }
+
+        const size_t c_in = size_t(r8) * H;
+        CK(cuda_copy(dx_ref, dx0, c_in * sizeof(float), cudaMemcpyDeviceToDevice));
+        norm_add(dx_ref, H, dx_ref, H, dpw, 1.f, 1e-6f, ds, r8, H, 0);
+        const auto ref_in = download_u32(dx_ref, c_in);
+        const LateSpan sp_in[2] = {{dx_live, dx0, c_in * sizeof(float)}, {ds_live, ds, sizeof(float)}};
+        write_late(sp_in, 2, lst);
+        norm_add(dx_live, H, dx_live, H, dpw, 1.f, 1e-6f, ds_live, r8, H, L_late);
+        if (download_u32(dx_live, c_in) != ref_in) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> norm_add in-place x==y (H=6656 R=8)\n");
+        }
+      }
+
+      // Single-CTA VEC=2 (H=6658, R=17)
+      {
+        const int h2 = 6658, r17 = 17;
+        seed("gemma4_norm_add_pdl_vec2", h2, r17);
+        Vec x2 = randv(size_t(r17) * h2, 3.0), y2 = randv(size_t(r17) * h2, 20.0), w2 = randv(static_cast<size_t>(h2), 0.5);
+        for (double& v : x2) v = float(v);
+        for (double& v : y2) v = float(v);
+        for (double& v : w2) v = float(v);
+        float *dx2_s = up(x2), *dy2_s = up(y2), *dw2 = up(w2);
+        float *dx2_r = up(x2), *dx2_l = dev<float>(x2.size()), *dy2_l = dev<float>(y2.size());
+        norm_add(dx2_r, h2, dy2_s, h2, dw2, 1.f, 1e-6f, ds, r17, h2, 0);
+        const auto ref_2 = download_u32(dx2_r, x2.size());
+        const LateSpan sp2[3] = {{dx2_l, dx2_s, x2.size() * sizeof(float)},
+                                 {dy2_l, dy2_s, y2.size() * sizeof(float)},
+                                 {ds_live, ds, sizeof(float)}};
+        write_late(sp2, 3, lst);
+        norm_add(dx2_l, h2, dy2_l, h2, dw2, 1.f, 1e-6f, ds_live, r17, h2, L_late);
+        if (download_u32(dx2_l, x2.size()) != ref_2) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> norm_add VEC=2 (H=%d R=%d)\n", h2, r17);
+        }
+        for (void* p : {static_cast<void*>(dx2_s), static_cast<void*>(dy2_s), static_cast<void*>(dw2),
+                        static_cast<void*>(dx2_r), static_cast<void*>(dx2_l), static_cast<void*>(dy2_l)})
+          CK(cudaFree(p));
+      }
+    }
+
+    std::printf("  %-4s %-48s\n", ok_pdl ? "ok" : "FAIL",
+                "norm_add + rmsnorm_split(q8) PDL write_late 0-ULP (H=6656)");
+    g_fail += !ok_pdl;
+    for (void* p : {static_cast<void*>(dx0), static_cast<void*>(dy), static_cast<void*>(dpw), static_cast<void*>(dnw),
+                    static_cast<void*>(dx_ref), static_cast<void*>(dx_plain), static_cast<void*>(dx_live),
+                    static_cast<void*>(dy_live), static_cast<void*>(ds_live), static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  }
   CK(cudaFree(ds));
 }
 

@@ -45,6 +45,11 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, co
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st);
+// The same rows on L.st, launched as a programmatic dependent of the kernel before where opts(L).pdl is set
+// (preloading static w ahead of pdl_wait() and firing pdl_trigger() after; x, y, and scale read strictly after): the
+// same bits.
+void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
+              const float* scale, int rows, int n, const Launch& L);
 // x = (x + rmsnorm(y) (post_offset + post_w)) * scale (scale null: 1; on the device), then stages
 // rmsnorm(x) (next_offset + next_w) for the next GEMM (as rmsnorm_split does; also non-null: float32 normed rows
 // beside the staged ones; hi_only: for 1..16-row NVFP4 GEMMs that read plane 0 alone, omit planes 1 and 2).
@@ -125,6 +130,8 @@ void ring_publish(const flyx_round_result* ring, flyx_round_result* host, const 
 // skinny GEMMs' scratch (stride = the output width), so the next GEMM skips
 // its split kernel; gemm_presplit / gemm_fp4_presplit then read it.  Same
 // bits as the unfused pair.  attention() with out == nullptr does the same.
+// Launched as programmatic dependents where opts(L).pdl is set (preloading static w ahead of pdl_wait() and firing
+// pdl_trigger() after; producer-written x is read strictly after).
 // q8: for GGML block weights whose inputs are 8 bits, the output in 8 bits
 // where the block kernels read it (blocks_stage's work, the same bits; the
 // width a multiple of 32, of 64 for SwiGLU); gemm_presplit then stages nothing.  A wide round's rows

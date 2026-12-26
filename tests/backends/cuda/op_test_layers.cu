@@ -307,6 +307,160 @@ void test_rmsnorm() {
         CK(cudaFree(p));
     }
   }
+
+  // Active PDL Rule 5 verification (write_late -> rmsnorm_split / rmsnorm_q8_split) at Muse Glimmer 1.5 H = 6656:
+  // fails immediately if x is read ahead of pdl_wait() across k_rmsnorm_q8<None/Split, 4/1>, k_rmsnorm_spread<4/1>,
+  // and k_rmsnorm<float/bf16, Q8, 4>.
+  expect_dependents_start_early();
+  {
+    constexpr int H = 6656, kMaxR = 17;
+    seed("rmsnorm_split_pdl", H, kMaxR);
+    Vec vx = randv(size_t(kMaxR) * H), vw = randv(static_cast<size_t>(H), 0.3);
+    for (double& v : vx) v = float(v);
+    for (double& v : vw) v = float(v);
+    Vec vxb = vx;
+    round_bf16(vxb);
+
+    float *dx_src = up(vx), *dx_live = dev<float>(vx.size()), *dw = up(vw);
+    bf16 *dxb_src = up_bf16(vxb), *dxb_live = dev<bf16>(vxb.size());
+    const size_t sb = scratch_bytes(kMaxR, H, false, false);
+    auto* sm = dev<uint8_t>(sb);
+    const Scratch sc = scratch_in(sm, sb, kMaxR, H, false, false);
+
+    KernelOptions ko_plain = opts(TL), ko_pdl = opts(TL);
+    ko_plain.pdl = false;
+    ko_pdl.pdl = true;
+    cudaStream_t lst = late_stream();
+    Launch L_plain = TL, L_late = TL;
+    L_plain.scratch = &sc;
+    L_plain.opt = &ko_plain;
+    L_late.st = lst;
+    L_late.scratch = &sc;
+    L_late.opt = &ko_pdl;
+
+    auto clear_q8 = [&](int R) {
+      const size_t cnt = size_t(R) * H;
+      CK(cudaMemset(sc.q8, 0x5A, cnt));
+      CK(cudaMemset(sc.q8_scale, 0x5A, (cnt / 32) * sizeof(float)));
+      if (R <= 16) CK(cudaMemset(sc.q8_sums, 0x5A, (cnt / 16) * sizeof(float)));
+    };
+    auto copy_planes = [&](int R) {
+      CK(cudaDeviceSynchronize());
+      const size_t cnt = size_t(R) * H;
+      std::vector<uint16_t> out(3 * cnt);
+      for (int p = 0; p < 3; ++p)
+        CK(cuda_copy(out.data() + p * cnt, sc.plane(p, R, H, "pdl"), cnt * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+      return out;
+    };
+    auto clear_planes = [&](int R) {
+      const size_t cnt = size_t(R) * H;
+      for (int p = 0; p < 3; ++p) CK(cudaMemset(sc.plane(p, R, H, "clr"), 0x5A, cnt * sizeof(uint16_t)));
+    };
+
+    bool ok_pdl = true;
+    for (const int R : {1, 8, 17}) {
+      const size_t cnt = size_t(R) * H;
+      const LateSpan span{dx_live, dx_src, cnt * sizeof(float)};
+
+      // 1) rmsnorm_split(..., q8=true): k_rmsnorm_q8<None, 4> (R=1,8) and k_rmsnorm<float, Q8, 4> (R=17)
+      clear_q8(R);
+      rmsnorm_split(dx_src, H, dw, 1.f, 1e-6f, R, H, L_plain, true);
+      const Q8Rows want_q8 = q8_rows_of(sc, 0, R, H, R <= 16);
+      clear_q8(R);
+      write_late(&span, 1, lst);
+      rmsnorm_split(dx_live, H, dw, 1.f, 1e-6f, R, H, L_late, true);
+      if (!(q8_rows_of(sc, 0, R, H, R <= 16) == want_q8)) {
+        ok_pdl = false;
+        std::printf("  FAIL write_late -> rmsnorm_split(q8=true) (H=%d R=%d)\n", H, R);
+      }
+
+      if (R <= 16) {
+        // 2) rmsnorm_split(..., q8=false, Split3 & hi_only): k_rmsnorm_spread<4>
+        for (const bool hi_only : {false, true}) {
+          clear_planes(R);
+          rmsnorm_split(dx_src, H, dw, 0.f, 1e-6f, R, H, L_plain, false, nullptr, hi_only);
+          const auto want_p = copy_planes(R);
+          clear_planes(R);
+          write_late(&span, 1, lst);
+          rmsnorm_split(dx_live, H, dw, 0.f, 1e-6f, R, H, L_late, false, nullptr, hi_only);
+          if (copy_planes(R) != want_p) {
+            ok_pdl = false;
+            std::printf("  FAIL write_late -> rmsnorm_split(q8=false, hi_only=%d) (H=%d R=%d)\n", int(hi_only), H, R);
+          }
+        }
+
+        // 3) rmsnorm_q8_split: k_rmsnorm_q8<Split, 4>
+        clear_q8(R);
+        clear_planes(R);
+        rmsnorm_q8_split(dx_src, H, dw, 1.f, 1e-6f, R, H, L_plain);
+        const Q8Rows want_dq8 = q8_rows_of(sc, 0, R, H, true);
+        const auto want_dp = copy_planes(R);
+        clear_q8(R);
+        clear_planes(R);
+        write_late(&span, 1, lst);
+        rmsnorm_q8_split(dx_live, H, dw, 1.f, 1e-6f, R, H, L_late);
+        if (!(q8_rows_of(sc, 0, R, H, true) == want_dq8) || copy_planes(R) != want_dp) {
+          ok_pdl = false;
+          std::printf("  FAIL write_late -> rmsnorm_q8_split (H=%d R=%d)\n", H, R);
+        }
+      }
+    }
+
+    // 4) Unaligned scalar fallbacks at H=6656, R=8 (k_rmsnorm_q8<None, 1> and k_rmsnorm_spread<1>)
+    {
+      constexpr int R = 8;
+      const int ldx_u = H + 3;
+      Vec xu(size_t(R) * ldx_u + 1, 0.0), wu(static_cast<size_t>(H) + 1, 0.0);
+      for (int r = 0; r < R; ++r) std::copy_n(&vx[size_t(r) * H], H, &xu[1 + size_t(r) * ldx_u]);
+      std::copy_n(vw.data(), H, &wu[1]);
+      float *dxu_s = up(xu), *dxu_l = dev<float>(xu.size()), *dwu = up(wu);
+      const LateSpan spu{dxu_l + 1, dxu_s + 1, size_t(R) * ldx_u * sizeof(float)};
+
+      clear_q8(R);
+      rmsnorm_split(dxu_s + 1, ldx_u, dwu + 1, 1.f, 1e-6f, R, H, L_plain, true);
+      const Q8Rows want_uq8 = q8_rows_of(sc, 0, R, H, true);
+      clear_q8(R);
+      write_late(&spu, 1, lst);
+      rmsnorm_split(dxu_l + 1, ldx_u, dwu + 1, 1.f, 1e-6f, R, H, L_late, true);
+      if (!(q8_rows_of(sc, 0, R, H, true) == want_uq8)) {
+        ok_pdl = false;
+        std::printf("  FAIL write_late -> rmsnorm_split(q8=true) unaligned VEC=1 (H=%d R=%d)\n", H, R);
+      }
+
+      clear_planes(R);
+      rmsnorm_split(dxu_s + 1, ldx_u, dwu + 1, 1.f, 1e-6f, R, H, L_plain, false);
+      const auto want_up = copy_planes(R);
+      clear_planes(R);
+      write_late(&spu, 1, lst);
+      rmsnorm_split(dxu_l + 1, ldx_u, dwu + 1, 1.f, 1e-6f, R, H, L_late, false);
+      if (copy_planes(R) != want_up) {
+        ok_pdl = false;
+        std::printf("  FAIL write_late -> rmsnorm_split(q8=false) unaligned VEC=1 (H=%d R=%d)\n", H, R);
+      }
+      for (void* p : {static_cast<void*>(dxu_s), static_cast<void*>(dxu_l), static_cast<void*>(dwu)}) CK(cudaFree(p));
+    }
+
+    // 5) bf16 prefill rmsnorm_split(..., q8=true) at H=6656, R=17 (k_rmsnorm<bf16, Q8, 4>)
+    {
+      clear_q8(kMaxR);
+      rmsnorm_split(dxb_src, H, dw, 1.f, 1e-6f, kMaxR, H, L_plain, true);
+      const Q8Rows want_bq8 = q8_rows_of(sc, 0, kMaxR, H, false);
+      clear_q8(kMaxR);
+      const LateSpan spb{dxb_live, dxb_src, vxb.size() * sizeof(bf16)};
+      write_late(&spb, 1, lst);
+      rmsnorm_split(dxb_live, H, dw, 1.f, 1e-6f, kMaxR, H, L_late, true);
+      if (!(q8_rows_of(sc, 0, kMaxR, H, false) == want_bq8)) {
+        ok_pdl = false;
+        std::printf("  FAIL write_late -> rmsnorm_split(bf16, q8=true) (H=%d R=%d)\n", H, kMaxR);
+      }
+    }
+
+    std::printf("  %-4s rmsnorm_split / rmsnorm_q8_split PDL write_late 0-ULP (H=%d)\n", ok_pdl ? "ok" : "FAIL", H);
+    g_fail += !ok_pdl;
+    for (void* p : {static_cast<void*>(dx_src), static_cast<void*>(dx_live), static_cast<void*>(dw),
+                    static_cast<void*>(dxb_src), static_cast<void*>(dxb_live), static_cast<void*>(sm)})
+      CK(cudaFree(p));
+  }
 }
 
 // rmsnorm_q8_inputs: every input's rows in 8 bits, one input after the other in the scratch, are the integers,
@@ -449,6 +603,56 @@ void test_rmsnorm_q8_inputs() {
       }
     }
     for (int g = 0; g < kInputs; ++g) CK(cudaFree(dxw[g]));
+    CK(cudaFree(mem));
+  }
+  // Active PDL Rule 5 verification (write_late -> rmsnorm_q8_inputs) on both VEC=4 (aligned) and VEC=1 (unaligned).
+  expect_dependents_start_early();
+  {
+    seed("rmsnorm_q8_inputs_pdl");
+    constexpr int rows = 8;
+    KernelOptions ko_plain = opts(TL), ko_pdl = opts(TL);
+    ko_plain.pdl = false;
+    ko_pdl.pdl = true;
+    cudaStream_t lst = late_stream();
+    ScratchRoom room;
+    room.round_q8 = size_t(kInputs) * rows * n;
+    const size_t bytes = scratch_bytes(16, n, false, false, true, true, kPlanesStaged, room);
+    unsigned char* mem = dev<unsigned char>(bytes);
+    const Scratch sc_pdl = scratch_carve(mem, bytes, 16, n, false, false, true, true, kPlanesStaged, room);
+    Launch L_plain = TL, L_late = TL;
+    L_plain.scratch = &sc_pdl;
+    L_plain.opt = &ko_plain;
+    L_late.st = lst;
+    L_late.scratch = &sc_pdl;
+    L_late.opt = &ko_pdl;
+
+    bool ok_pdl = true;
+    for (const bool aligned : {true, false}) {
+      const int ld_case[kInputs] = {aligned ? n : ldx[0], aligned ? n : ldx[1], aligned ? n : ldx[2]};
+      float* d_live[kInputs];
+      LateSpan spans[kInputs];
+      NormRows in_ref[kInputs], in_live[kInputs];
+      for (int g = 0; g < kInputs; ++g) {
+        const size_t cnt = size_t(rows) * ld_case[g];
+        d_live[g] = dev<float>(cnt);
+        spans[g] = {d_live[g], dx[g], cnt * sizeof(float)};
+        in_ref[g] = NormRows{dx[g], ld_case[g], dw[g], offset[g], eps[g]};
+        in_live[g] = NormRows{d_live[g], ld_case[g], dw[g], offset[g], eps[g]};
+      }
+      poison_q8(sc_pdl, room.round_q8);
+      rmsnorm_q8_inputs(in_ref, kInputs, rows, n, L_plain);
+      Q8Rows want[kInputs];
+      for (int g = 0; g < kInputs; ++g) want[g] = q8_rows_of(sc_pdl, size_t(g) * rows, rows, n, true);
+
+      poison_q8(sc_pdl, room.round_q8);
+      write_late(spans, kInputs, lst);
+      rmsnorm_q8_inputs(in_live, kInputs, rows, n, L_late);
+      for (int g = 0; g < kInputs; ++g)
+        ok_pdl = ok_pdl && (q8_rows_of(sc_pdl, size_t(g) * rows, rows, n, true) == want[g]);
+      for (int g = 0; g < kInputs; ++g) CK(cudaFree(d_live[g]));
+    }
+    std::printf("  %-4s rmsnorm_q8_inputs PDL write_late 0-ULP (VEC=4 and VEC=1)\n", ok_pdl ? "ok" : "FAIL");
+    g_fail += !ok_pdl;
     CK(cudaFree(mem));
   }
   for (int g = 0; g < kInputs; ++g) {

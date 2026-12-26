@@ -336,13 +336,13 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
                                next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr,
                                next_hi_only);
       else
-        norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L.st);
+        norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L);
     }
     if (f.per_layer < 0) return;
     // Gemma 4's E2B / E4B: down's normed output added, then its layer's input gated by the residual (into proj, free
     // past the down GEMM), projected into h, normed and added, the layer times its scalar
     const int P = f.per_layer_dim;
-    norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, L.st);
+    norm_add(x, H, h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, L);
     gemm(x, H, f.w_pl_gate, P, H, proj, ld_proj, R, false, L);
     per_layer_gate(proj, ld_proj, pli + size_t(f.per_layer) * P, ld_pli, P, f.act, R, L.st);
     gemm(proj, ld_proj, f.w_pl_proj, H, P, h, H, R, false, L);
@@ -350,7 +350,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
       norm_add_rmsnorm_split(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, next_norm->w,
                              next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr, next_hi_only);
     else
-      norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
+      norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L);
   };
   // moe_situ=exact on 8-bit inputs: the rows of a round, however many (Launch::round_rows: a wide round's rows are
   // the 1..16-row rounds'), and of a prefill pass of FLYX_MAX_ROWS rows or fewer, as the experts' (moe_situ_exact).
@@ -1288,7 +1288,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
                                f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs(), nullptr,
                                lin_hi_only(f.w_gu));
       else
-        norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
+        norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, L);
       const AttnBlock* next_a =
           (j + 1 < b.layers) ? &block<AttnBlock>(m, b.first_layer + 2 * (j + 1)) : nullptr;
       const bool fuse_next_a = fused && L.scratch && next_a && f.post_norm.w && f.per_layer < 0 && !next_a->body_only &&
@@ -2411,7 +2411,7 @@ void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, boo
     if (split) gemm_presplit(a.w_out, H, w, rv.b.h, H, R, false, base, a.o_b);
     else gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, base, a.o_b);
     if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L, rv.b.h);
-    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, L.st);
+    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, L);
   } else if (split) {  // the bias onto the residual after the GEMM's sums (in a Q8_0 pass, in its epilogue)
     gemm_presplit(a.w_out, H, w, rv.b.x, H, R, !a.body_only, base, a.o_b);
     if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L);
@@ -2855,7 +2855,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, base, a.o_b);
       if (a.lora.out_rank > 0) lora_out_end(rv, a.lora, a.out_lora_index(), rv.b.act, w, w, H, R, ldu, L, rv.b.h);
       if (want_out) capture_gather(ps, FLYX_PROJ_ATTN_O, true, rv.b.h, H, 0, H);
-      norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, st);
+      norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, L);
     } else if (residual16_pass(ps)) {
       if (a.lora.out_rank > 0) lora_begin(rv, a.lora.down_out(), a.lora.out_rank, rv.b.act, w, w, R, ldu, L);
       gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, base);
@@ -3004,15 +3004,15 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L, rv.b.h);
       if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
       if (f.per_layer < 0) {
-        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
+        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L);
       } else {
         const int P = f.per_layer_dim;
         const int ld_pli = ps.s->m->need.per_layer;
-        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
+        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, L);
         gemm(rv.b.x, H, f.w_pl_gate, P, H, rv.b.proj, rv.ld_proj, R, false, L);
         per_layer_gate(rv.b.proj, rv.ld_proj, rv.b.pli + size_t(f.per_layer) * P, ld_pli, P, f.act, R, st);
         gemm(rv.b.proj, rv.ld_proj, f.w_pl_proj, H, P, rv.b.h, H, R, false, L);
-        norm_add(rv.b.x, H, rv.b.h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, st);
+        norm_add(rv.b.x, H, rv.b.h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L);
       }
     } else if (add16) {
       gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
@@ -3133,7 +3133,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, rv.b.act, I, I, R, ldu, L);
     gemm_presplit(f.w_down, H, I, down_y, H, R, !post, lora_base_launch(down_L, f.lora.out_rank, R));
     if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, I, I, H, R, ldu, L, down_y);
-    if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
+    if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L);
     return;
   }
   const int gu[2] = {I, I};
@@ -3201,7 +3201,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   if (fused_down) gemm_presplit(f.w_down, H, I, down_y, H, R, !post, down_base);
   else gemm(rv.b.act, rv.ld_act, f.w_down, H, I, down_y, H, R, !post, down_base);
   if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, act, lda, I, H, R, ldu, L, down_y);
-  if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
+  if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, L);
 }
 
 namespace {
@@ -6468,7 +6468,7 @@ void MoeRun::leave() {
   } else if (mlp_y) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar
-    norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
+    norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, L);
     if (const AttnBlock* na = next_sandwich_attn(ps, H, R, L, fused);
         na && !f.shared_inter && residual == rv.b.x && f.out_norm.w) {
       norm_add_rmsnorm_split(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale,
@@ -6476,7 +6476,7 @@ void MoeRun::leave() {
                              lin_hi_only(na->w_in));
       ps.res->normed = na;
     } else {
-      norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
+      norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, L);
     }
   }
   if (f.shared_inter && !shared_pass) {
