@@ -19,6 +19,7 @@
 #include <termios.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #endif
 
@@ -36,11 +37,22 @@
 #include <string_view>
 #include <thread>
 
+#if !defined(__APPLE__)
 extern char** environ;
+#endif
 
 namespace flyx::os {
 
 namespace {
+
+char** process_environ() {
+#if defined(__APPLE__)
+  char*** ep = _NSGetEnviron();
+  return ep ? *ep : nullptr;
+#else
+  return environ;
+#endif
+}
 
 void set_err(std::string* err, const std::string& msg) {
   if (err) *err = msg;
@@ -651,7 +663,7 @@ bool spawn_detached(const std::vector<std::string>& args) {
   posix_spawn_file_actions_init(&fa);
   for (int fd = 0; fd < 3; ++fd) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
   pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), process_environ());
   posix_spawn_file_actions_destroy(&fa);
   if (rc != 0) return false;
   std::thread([pid] {
@@ -677,7 +689,7 @@ int run_for_output(const std::vector<std::string>& args, std::string* out) {
   posix_spawn_file_actions_addclose(&fa, p[0]);
   posix_spawn_file_actions_addclose(&fa, p[1]);
   pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), process_environ());
   posix_spawn_file_actions_destroy(&fa);
   close(p[1]);
   if (rc != 0) {
@@ -794,19 +806,20 @@ bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::stri
   for (const auto& a : args) full_args.push_back(a);
   std::vector<char*> argv;
   argv.reserve(full_args.size() + 1);
-  for (const auto& a : full_args) argv.push_back(const_cast<char*>(a.c_str()));
+  for (auto& a : full_args) argv.push_back(a.data());
   argv.push_back(nullptr);
 
+  auto valid_key = [](std::string_view k) { return !k.empty() && k.find('=') == std::string_view::npos; };
   auto should_skip = [&](std::string_view key) {
     for (const auto& u : env_unset)
-      if (key == u) return true;
+      if (valid_key(u) && key == u) return true;
     for (const auto& kv : env_overrides)
-      if (key == kv.first) return true;
+      if (valid_key(kv.first) && key == kv.first) return true;
     return false;
   };
   std::vector<std::string> env_storage;
-  if (environ) {
-    for (char** p = environ; *p; ++p) {
+  if (char** ep = process_environ()) {
+    for (char** p = ep; *p; ++p) {
       const std::string_view entry(*p);
       const size_t eq = entry.find('=');
       const std::string_view key = eq == std::string_view::npos ? entry : entry.substr(0, eq);
@@ -815,7 +828,7 @@ bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::stri
   }
   for (size_t i = 0; i < env_overrides.size(); ++i) {
     const auto& [k, v] = env_overrides[i];
-    if (k.empty() || k.find('=') != std::string::npos) continue;
+    if (!valid_key(k)) continue;
     bool overridden_later = false;
     for (size_t j = i + 1; j < env_overrides.size(); ++j) {
       if (env_overrides[j].first == k) {
@@ -827,20 +840,41 @@ bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::stri
   }
   std::vector<char*> envp;
   envp.reserve(env_storage.size() + 1);
-  for (const auto& e : env_storage) envp.push_back(const_cast<char*>(e.c_str()));
+  for (auto& e : env_storage) envp.push_back(e.data());
   envp.push_back(nullptr);
 
   posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  for (int fd = 0; fd < 3; ++fd)
-    posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+  int rc = posix_spawn_file_actions_init(&fa);
+  if (rc != 0) {
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+  for (int fd = 0; fd < 3; ++fd) {
+    rc = posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+    if (rc != 0) {
+      posix_spawn_file_actions_destroy(&fa);
+      set_err(err, exe_path + ": " + strerror(rc));
+      return false;
+    }
+  }
   posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
-  posix_spawnattr_setpgroup(&attr, 0);
+  rc = posix_spawnattr_init(&attr);
+  if (rc != 0) {
+    posix_spawn_file_actions_destroy(&fa);
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+  rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+  if (rc == 0) rc = posix_spawnattr_setpgroup(&attr, 0);
+  if (rc != 0) {
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
 
   pid_t pid = 0;
-  const int rc = posix_spawn(&pid, exe_path.c_str(), &fa, &attr, argv.data(), envp.data());
+  rc = posix_spawn(&pid, exe_path.c_str(), &fa, &attr, argv.data(), envp.data());
   posix_spawnattr_destroy(&attr);
   posix_spawn_file_actions_destroy(&fa);
   if (rc != 0) {

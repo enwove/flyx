@@ -18,6 +18,7 @@
 #include <io.h>
 #include <shellapi.h>
 #pragma comment(lib, "shell32.lib")  // CommandLineToArgvW, ShellExecuteW, SHCreateItemFromParsingName
+#pragma comment(lib, "user32.lib")   // GetProcessWindowStation, GetUserObjectInformationW, CreateWindowExW
 #include <shobjidl.h>
 #pragma comment(lib, "ole32.lib")  // CoInitializeEx, CoCreateInstance, CoTaskMemFree
 #pragma comment(lib, "uuid.lib")   // CLSID_FileOpenDialog
@@ -112,9 +113,10 @@ bool check_desktop_session(const char* action, std::string* err) {
     set_err(err, std::string("no desktop to ") + action + " on: this is a session over SSH");
     return false;
   }
+  HWINSTA winsta = GetProcessWindowStation();
   USEROBJECTFLAGS station{};
   DWORD needed = 0;
-  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof station, &needed) &&
+  if (!winsta || !GetUserObjectInformationW(winsta, UOI_FLAGS, &station, sizeof station, &needed) ||
       !(station.dwFlags & WSF_VISIBLE)) {
     set_err(err, std::string("no desktop to ") + action + " on: flyx runs as a service");
     return false;
@@ -803,7 +805,9 @@ std::string executable_dir() {
   }
   std::string s = narrow(buf);
   const auto k = s.find_last_of("\\/");
-  return k == std::string::npos ? "." : s.substr(0, k);
+  if (k == std::string::npos) return ".";
+  if (k == 2 && s[1] == ':') return s.substr(0, 3);
+  return s.substr(0, k);
 }
 
 std::string getenv_str(const char* name, const std::string& fallback) {
@@ -1065,17 +1069,31 @@ std::string base64(const unsigned char* p, size_t n) {
 }
 
 // Formats a sorted UTF-16 environment block (NAME=VALUE\0...\0\0) for CreateProcessW(CREATE_UNICODE_ENVIRONMENT),
-// starting from `base_block`, removing `unset` and overriding with `set` (case-insensitive on variable names).
+// starting from `base_block`, removing `unset` and overriding with `set` (locale-independent ordinal case folding).
 std::wstring format_env_block(const wchar_t* base_block,
                               const std::vector<std::pair<std::string, std::string>>& set,
                               const std::vector<std::string>& unset) {
   std::vector<std::wstring> vars;
   auto name_of = [](const std::wstring& v) { return v.substr(0, v.find(L'=', 1)); };  // "=C:=C:\x" names "=C:"
-  auto same = [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; };
+  auto cmp_ordinal = [](const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE);
+  };
+  auto same = [&](const std::wstring& a, const std::wstring& b) { return cmp_ordinal(a, b) == CSTR_EQUAL; };
+  auto valid_key = [](const std::wstring& k) { return !k.empty() && k.find(L'=') == std::wstring::npos; };
+  std::vector<std::pair<std::wstring, std::wstring>> valid_set;
+  valid_set.reserve(set.size());
+  for (const auto& [name, value] : set) {
+    std::wstring key = wide(name);
+    if (!valid_key(key)) continue;
+    valid_set.emplace_back(std::move(key), wide(value));
+  }
   std::vector<std::wstring> skip;
-  skip.reserve(set.size() + unset.size());
-  for (const auto& kv : set) skip.push_back(wide(kv.first));
-  for (const auto& k : unset) skip.push_back(wide(k));
+  skip.reserve(valid_set.size() + unset.size());
+  for (const auto& kv : valid_set) skip.push_back(kv.first);
+  for (const auto& k : unset) {
+    std::wstring key = wide(k);
+    if (valid_key(key)) skip.push_back(std::move(key));
+  }
   if (base_block) {
     for (const wchar_t* v = base_block; *v; v += wcslen(v) + 1) {
       std::wstring var(v);
@@ -1084,20 +1102,18 @@ std::wstring format_env_block(const wchar_t* base_block,
         vars.push_back(std::move(var));
     }
   }
-  for (size_t i = 0; i < set.size(); ++i) {
-    const std::wstring key = wide(set[i].first);
-    if (key.empty() || key.find(L'=') != std::wstring::npos) continue;
+  for (size_t i = 0; i < valid_set.size(); ++i) {
     bool overridden_later = false;
-    for (size_t j = i + 1; j < set.size(); ++j) {
-      if (same(key, wide(set[j].first))) {
+    for (size_t j = i + 1; j < valid_set.size(); ++j) {
+      if (same(valid_set[i].first, valid_set[j].first)) {
         overridden_later = true;
         break;
       }
     }
-    if (!overridden_later) vars.push_back(key + L"=" + wide(set[i].second));
+    if (!overridden_later) vars.push_back(valid_set[i].first + L"=" + valid_set[i].second);
   }
   std::sort(vars.begin(), vars.end(), [&](const std::wstring& a, const std::wstring& b) {
-    return _wcsicmp(name_of(a).c_str(), name_of(b).c_str()) < 0;
+    return cmp_ordinal(name_of(a), name_of(b)) == CSTR_LESS_THAN;
   });
   std::wstring out;
   for (const auto& v : vars) {
