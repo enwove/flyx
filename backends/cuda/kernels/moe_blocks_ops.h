@@ -83,9 +83,6 @@ constexpr bool is_moe_dp4a_half_type(int dtype) {
 // (0: any the build compiles).  Default C = 2 on is_moe_dp4a_half_default_type stays compiled everywhere; with
 // FLYX_TUNE_CANDIDATES=1 every C in {1, 2, 4} for is_moe_dp4a_half_type stays compiled for both row bands; else a
 // release build compiles only half-warp configs reached by tables on `cc` (tables::kReachMoeDownHalf).
-#ifdef __CUDACC__
-__host__ __device__
-#endif
 constexpr bool moe_dp4a_half_cfg_compiled(int dtype, int c, int rows = 2, int cc = 0) {
   if (c != 1 && c != 2 && c != 4) return false;
   if (!is_moe_dp4a_half_type(dtype)) return false;
