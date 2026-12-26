@@ -227,7 +227,6 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
   if (obs_out) {
     obs_out->extra = extra;
     obs_out->pin_overhead_ppm = 0;
-    obs_out->pin_overhead_measured = false;
   }
 
   // 3. Measure proportional pinning overhead (page tables + driver tracking beyond 1:1) when a session pins >= 256 MiB.
@@ -235,10 +234,7 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
     const uint64_t avail_drop = sat_sub(before_alloc.host_available, after_peak.host_available);
     const uint64_t ppm = std::min(std::max(measure_pin_ppm(avail_drop, accounted_delta, planned_host_bytes), floor_ppm),
                                   kMaxPinOverheadPpm);
-    if (obs_out) {
-      obs_out->pin_overhead_ppm = ppm;
-      obs_out->pin_overhead_measured = true;
-    }
+    if (obs_out) obs_out->pin_overhead_ppm = ppm;
     if (ppm > profile->pin_overhead_ppm) {
       if (ppm - profile->pin_overhead_ppm >= kReportPpmDelta) changed = true;
       profile->pin_overhead_ppm = ppm;
