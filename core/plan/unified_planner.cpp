@@ -5843,7 +5843,12 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
   const double layout_ms =
       speeds.dense_cpu_repack_bytes_per_ms > 0.0 ? double(laid_out) / speeds.dense_cpu_repack_bytes_per_ms : 0.0;
-  return speeds.price_transition_ms(tr) + layout_ms + kLayoutGraphRecaptureMs;
+  // The bind queues every copy, bounces the pageable ones through the CPU, then lays the MLPs out while the copy
+  // engines run: the layout follows the bounce on the host and runs beside the copies on the link.
+  const TransitionTiming t = speeds.price_transition_components(tr);
+  const double copies_and_layout_ms =
+      std::max({t.decode_copy_back_ms + t.kv_reload_ms, t.d2h_ms, t.cpu_bounce_ms + layout_ms});
+  return copies_and_layout_ms + t.vmm_ms + t.stage_ring_alloc_ms + kLayoutGraphRecaptureMs;
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {

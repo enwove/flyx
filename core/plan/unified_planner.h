@@ -421,7 +421,8 @@ inline constexpr double kLayoutGraphRecaptureMs = 25.0;
 // holds on the device that `from` does not, copied from where `from` keeps them in host memory (each weight either
 // leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, the MLPs
 // `to` runs on the CPU that `from` does not, laid out for the CPU's kernel (their bytes from `fits`, at
-// HardwareSpeeds::dense_cpu_repack_bytes_per_ms), and the graphs' recapture.  Both carry their manifests.
+// HardwareSpeeds::dense_cpu_repack_bytes_per_ms) after the CPU's bounce of the pageable copies and beside the copies'
+// transfer, and the graphs' recapture.  Both carry their manifests.
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
                       const std::vector<DenseCpuFit>& fits);
 

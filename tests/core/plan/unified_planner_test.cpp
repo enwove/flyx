@@ -1487,7 +1487,8 @@ void test_holds_all_of() {
 
 // plan::layout_move_ms: a move that puts a layer's MLP on the CPU pays for laying its weights out for the CPU's kernel
 // (the layer's MLP bytes at HardwareSpeeds::dense_cpu_repack_bytes_per_ms); one that keeps it there or takes it off
-// does not, nor one whose CPU kernel reads the weights in place.
+// does not, nor one whose CPU kernel reads the weights in place.  The layout runs beside the move's copies to the
+// device, after the CPU's bounce of the pageable ones: a move that does both costs the longer of the two.
 void test_layout_move_lays_out_cpu_mlps() {
   auto m = std::make_shared<ResourceManifest>();
   for (int layer = 0; layer < 2; ++layer) {
@@ -1521,6 +1522,37 @@ void test_layout_move_lays_out_cpu_mlps() {
         "an MLP kept on the CPU, or taken off it: nothing laid out");
   sp.dense_cpu_repack_bytes_per_ms = 0.0;
   check(layout_move_ms(one, both, sp, fits) == still, "a kernel that reads the weights in place: nothing laid out");
+
+  // A third layer the move copies to the device: 64 MiB at 2e6 bytes a ms beside 48 MiB laid out at 1e6 or 4e6.
+  interfaces::ResourceObject w;
+  w.kind = ObjectKind::dense_weights;
+  w.owner = {interfaces::OwnerKind::layer, 2};
+  w.bytes = 64 * kMiB;
+  m->add_object(w);
+  const auto plan_of3 = [&](bool cpu1, bool held2, int8_t tier) {
+    UnifiedPlan p = plan_with(cpu1);
+    p.walk_plan.keep.push_back(held2 ? Keep::resident : Keep::host_read);
+    p.walk_plan.compute_target.push_back(uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ));
+    p.walk_plan.host_tier.push_back(tier);
+    return p;
+  };
+  sp.pcie_h2d_bytes_per_ms = 2.0e6;
+  sp.decode_copy_bytes_per_ms = 2.0e6;
+  const double copy_ms = double(64 * kMiB) / 2.0e6;
+  for (const double repack : {1.0e6, 4.0e6}) {
+    sp.dense_cpu_repack_bytes_per_ms = repack;
+    const double layout_ms = double(48 * kMiB) / repack;
+    const int8_t pinned = int8_t(FLYX_RES_HOST_PINNED), pageable = int8_t(FLYX_RES_HOST_PAGEABLE);
+    const double copies = layout_move_ms(plan_of3(false, false, pinned), plan_of3(false, true, pinned), sp, fits);
+    const double lays = layout_move_ms(plan_of3(false, false, pinned), plan_of3(true, false, pinned), sp, fits);
+    const double both_ms = layout_move_ms(plan_of3(false, false, pinned), plan_of3(true, true, pinned), sp, fits);
+    check(std::fabs(copies - still - copy_ms) < 1e-9 && std::fabs(lays - still - layout_ms) < 1e-9,
+          "a move that only copies, or only lays out: that alone");
+    check(std::fabs(both_ms - std::max(copies, lays)) < 1e-9, "a pinned copy beside a layout: the longer of the two");
+    const double bounced = layout_move_ms(plan_of3(false, false, pageable), plan_of3(true, true, pageable), sp, fits);
+    check(std::fabs(bounced - still - (copy_ms + layout_ms)) < 1e-9,
+          "a pageable copy: the CPU bounces it before it lays the MLP out");
+  }
 }
 
 // A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part

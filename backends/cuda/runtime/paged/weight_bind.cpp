@@ -458,6 +458,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   //    arena addresses at each prefill step by rebind_step_weight_pointers().
   bool any_cpu_dense_decode = false;
   int cpu_dense_layers = 0;
+  std::vector<std::pair<int, const MlpBlock*>> cpu_mlp_layers;  // laid out for the CPU once every copy is queued
   const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
@@ -507,7 +508,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         if (!st.dense_cpu_mlp) st.dense_cpu_mlp = std::make_unique<DenseCpuMlpRuntime>();
         st.dense_cpu_mlp->ensure_ready(dense_cpu_mlp_threads(m->opt), m->opt.expert_cpu_spin_us,
                                        m->opt.expert_simd, FLYX_MAX_ROWS, mlp->hidden, mlp->inter);
-        st.dense_cpu_mlp->sync_layer(obj.layer_index, *mlp);
+        cpu_mlp_layers.emplace_back(obj.layer_index, mlp);
         mlp->paged_cpu_mlp = true;
         mlp->paged_cpu_mlp_layer = obj.layer_index;
         bound_cpu_mlp = true;
@@ -532,13 +533,6 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   m->paged_any_cpu_dense_decode = (rt.plan_phase() == 1u) && any_cpu_dense_decode;
   if (rt.plan_phase() == 1u && !any_cpu_dense_decode && st.dense_cpu_mlp) {
     st.dense_cpu_mlp->release_all();
-  }
-  if (m->verbose && any_cpu_dense_decode && st.dense_cpu_mlp) {
-    char weights[48] = "weights read in place";
-    if (const size_t repacked = st.dense_cpu_mlp->repacked_bytes())
-      std::snprintf(weights, sizeof(weights), "%.1f MiB repacked panels", double(repacked) / double(1 << 20));
-    std::fprintf(stderr, "flyx-cuda: dense CPU Q4_K MLP active: %d layers, %d workers (%s), %s\n", cpu_dense_layers,
-                 st.dense_cpu_mlp->worker_threads(), q4k_panel_isa_name(st.dense_cpu_mlp->isa()), weights);
   }
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
@@ -838,6 +832,21 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   }
   for (const auto& pc : pending_pageable_copies) {
     (void)lanes.h2d([&](cudaStream_t s) { copy_resident_object(rt, pc.tid, pc.host_ptr, pc.bytes, false, s); });
+  }
+  // The CPU's MLPs are laid out for its kernel (a repack: ~17 ms a layer) once every copy above is queued, so the copy
+  // engines run beside the repacks rather than after them.  The queued copies go to the device first: WDDM holds
+  // queued work until something flushes it.
+  if (!cpu_mlp_layers.empty()) {
+    const cudaError_t q = cudaStreamQuery(lanes.stream(FenceStream::kH2DCritical));
+    if (q != cudaSuccess && q != cudaErrorNotReady) CK(q);
+    for (const auto& [layer, mlp] : cpu_mlp_layers) st.dense_cpu_mlp->sync_layer(layer, *mlp);
+  }
+  if (m->verbose && any_cpu_dense_decode && st.dense_cpu_mlp) {
+    char weights[48] = "weights read in place";
+    if (const size_t repacked = st.dense_cpu_mlp->repacked_bytes())
+      std::snprintf(weights, sizeof(weights), "%.1f MiB repacked panels", double(repacked) / double(1 << 20));
+    std::fprintf(stderr, "flyx-cuda: dense CPU Q4_K MLP active: %d layers, %d workers (%s), %s\n", cpu_dense_layers,
+                 st.dense_cpu_mlp->worker_threads(), q4k_panel_isa_name(st.dense_cpu_mlp->isa()), weights);
   }
   if (any_copy) {
     lanes.sync(FenceStream::kH2DCritical);
