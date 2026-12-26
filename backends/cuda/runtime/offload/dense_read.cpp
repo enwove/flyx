@@ -65,14 +65,47 @@ struct DeviceBuffer {
   }
 };
 
+struct EventGuard {
+  cudaEvent_t ev = nullptr;
+  EventGuard() = default;
+  EventGuard(const EventGuard&) = delete;
+  EventGuard& operator=(const EventGuard&) = delete;
+  ~EventGuard() {
+    if (ev) cudaEventDestroy(ev);
+  }
+};
+
+bool vmm_device_ready(int* device) {
+  int vmm_ok = 0;
+  CK(cudaGetDevice(device));
+  return vmm::driver().attribute(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CUdevice(*device)) ==
+             CUDA_SUCCESS &&
+         vmm_ok != 0;
+}
+
+template <class Fn>
+double time_best_read_gbs(double bytes, Fn&& pass) {
+  EventGuard t0, t1;
+  CK(cudaEventCreate(&t0.ev));
+  CK(cudaEventCreate(&t1.ev));
+  double best = 0;
+  pass();  // warm: tables, clocks
+  for (int i = 0; i < 3; ++i) {
+    CK(cudaEventRecord(t0.ev));
+    pass();
+    CK(cudaEventRecord(t1.ev));
+    CK(cudaEventSynchronize(t1.ev));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, t0.ev, t1.ev));
+    if (ms > 0) best = std::max(best, bytes / (double(ms) * 1e-3) / 1e9);
+  }
+  return best;
+}
+
 // The round GEMV on `copies` copies of the weight in host pages, one after another, best of three: GB/s of weights.
 double measure(const Shape& s, const BackendOptions& o) {
-  int device = 0, vmm_ok = 0;
-  CK(cudaGetDevice(&device));
-  if (vmm::driver().attribute(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CUdevice(device)) !=
-          CUDA_SUCCESS ||
-      !vmm_ok)
-    return 0;
+  int device = 0;
+  if (!vmm_device_ready(&device)) return 0;
   const BlockLayout l = blocks_layout(s.dtype);
   const size_t blocks = size_t(s.n) * size_t(s.k) / size_t(l.values);
   const size_t payload = (blocks * size_t(l.stride) + 255) / 256 * 256, scales = blocks * size_t(l.scales) * 2;
@@ -90,7 +123,7 @@ double measure(const Shape& s, const BackendOptions& o) {
   const Scratch sc = scratch_in(scratch_mem.p, sb, 1, s.k);
   const Launch L{nullptr, &sc, &o.kernels};
   blocks_stage(static_cast<const float*>(x.p), s.k, s.k, 1, L, true);
-  auto pass = [&] {
+  return time_best_read_gbs(double(one) * copies, [&] {
     for (int c = 0; c < copies; ++c) {
       BlockMat w{};
       w.data = pages.at(size_t(c) * one);
@@ -100,30 +133,7 @@ double measure(const Shape& s, const BackendOptions& o) {
       w.q8 = true;
       gemm_blocks_staged(w, s.k, static_cast<float*>(y.p), s.n, 1, false, L);
     }
-  };
-  cudaEvent_t t0 = nullptr, t1 = nullptr;
-  CK(cudaEventCreate(&t0));
-  CK(cudaEventCreate(&t1));
-  double best = 0;
-  try {
-    pass();  // warm: tables, clocks
-    for (int i = 0; i < 3; ++i) {
-      CK(cudaEventRecord(t0));
-      pass();
-      CK(cudaEventRecord(t1));
-      CK(cudaEventSynchronize(t1));
-      float ms = 0;
-      CK(cudaEventElapsedTime(&ms, t0, t1));
-      if (ms > 0) best = std::max(best, double(one) * copies / (double(ms) * 1e-3) / 1e9);
-    }
-  } catch (...) {
-    cudaEventDestroy(t0);
-    cudaEventDestroy(t1);
-    throw;
-  }
-  cudaEventDestroy(t0);
-  cudaEventDestroy(t1);
-  return best;
+  });
 }
 
 // A short prompt's pass: more rows than a round's, so the prompt MMQ kernel, and few enough that the experts it
@@ -151,12 +161,8 @@ PassShape pass_probe_shape(const flyx_bmodel* m) {
 // The pass's down GEMM (moe_down, kPassReadRows rows) over as many experts as kProbeBytes holds in host pages, its
 // pairs spread over them evenly, best of three after a warm pass: GB/s of the experts' weights it reads.
 double measure_pass(const flyx_bmodel* m, const PassShape& s) {
-  int device = 0, vmm_ok = 0;
-  CK(cudaGetDevice(&device));
-  if (vmm::driver().attribute(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CUdevice(device)) !=
-          CUDA_SUCCESS ||
-      !vmm_ok)
-    return 0;
+  int device = 0;
+  if (!vmm_device_ready(&device)) return 0;
   const BlockLayout l = blocks_layout(s.dtype);
   const size_t blocks = size_t(s.n) * size_t(s.k) / size_t(l.values);  // an expert's
   const size_t data = blocks * size_t(l.stride), scales = blocks * size_t(l.scales) * 2;
@@ -199,33 +205,10 @@ double measure_pass(const flyx_bmodel* m, const PassShape& s) {
   sc.max_experts = std::max(sc.max_experts, experts);
   sc.max_top_k = std::max(sc.max_top_k, K);
   const Launch L{nullptr, nullptr, &m->opt.kernels};
-  auto pass = [&] {
+  return time_best_read_gbs(double(data + scales) * experts, [&] {
     moe_down(static_cast<const float*>(act.p), s.k, w, static_cast<const int*>(eidx.p),
              static_cast<const float*>(ew.p), R, K, s.n, s.k, static_cast<float*>(out.p), s.n, false, &sc, L);
-  };
-  cudaEvent_t t0 = nullptr, t1 = nullptr;
-  CK(cudaEventCreate(&t0));
-  CK(cudaEventCreate(&t1));
-  double best = 0;
-  try {
-    pass();  // warm: tables, clocks
-    for (int i = 0; i < 3; ++i) {
-      CK(cudaEventRecord(t0));
-      pass();
-      CK(cudaEventRecord(t1));
-      CK(cudaEventSynchronize(t1));
-      float ms = 0;
-      CK(cudaEventElapsedTime(&ms, t0, t1));
-      if (ms > 0) best = std::max(best, double(data + scales) * experts / (double(ms) * 1e-3) / 1e9);
-    }
-  } catch (...) {
-    cudaEventDestroy(t0);
-    cudaEventDestroy(t1);
-    throw;
-  }
-  cudaEventDestroy(t0);
-  cudaEventDestroy(t1);
-  return best;
+  });
 }
 
 // A rate kept for this process and in the cache's file beside the expert path rates (<what>-v1-<key>.txt, the key

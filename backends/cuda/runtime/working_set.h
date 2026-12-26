@@ -49,8 +49,6 @@ ProcessMemorySample linux_memory_sample(const LinuxMemoryFiles& files);
 struct WorkingSetFloorResult {
   bool ok = false;
   bool hard_min = false;
-  size_t applied_min_bytes = 0;
-  uint32_t os_error = 0;
 };
 WorkingSetFloorResult set_working_set_floor(size_t min_bytes);
 

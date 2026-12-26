@@ -1559,6 +1559,22 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
 // `rows` where wider, so a request's plan resizes it in place.
 constexpr int kSlabRows = 4096;
 
+void clear_prefill_rows(flyx_bmodel* m) noexcept {
+  if (m->prefill_vmm) m->prefill_vmm->release();
+  m->prefill_vmm_ptr = nullptr;
+  m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
+  for (void* q : m->prefill_allocs) cudaFree(q);
+  m->prefill_allocs.clear();
+  m->prefill_bytes = 0;
+  m->prefill_bufs = {};
+  m->prefill_rows = 0;
+  m->prefill_zero_ptr = nullptr;
+  m->prefill_zero_bytes = 0;
+  m->prefill_dirty = false;
+  m->layer_major.sub_rows = m->layer_major.slots = 0;
+  m->layer_major.params = nullptr;
+}
+
 // The shared prefill buffers for `rows` rows.  Over VMM they are backed by a PoolVmmBuf borrowing granules from
 // PagedRuntime's DevicePool: shrinking returns excess granules to DevicePool immediately; growing reuses idle pool
 // granules before asking the driver for more, and reserves VA for kSlabRows so request plans resize in place.
@@ -1628,34 +1644,13 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
           kept = false;
         }
       }
-      if (!kept) {
-        if (m->prefill_vmm) m->prefill_vmm->release();
-        m->prefill_vmm_ptr = nullptr;
-        m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
-        m->prefill_bytes = 0;
-        m->prefill_bufs = {};
-        m->prefill_rows = 0;
-        m->prefill_zero_ptr = nullptr;
-        m->prefill_zero_bytes = 0;
-        m->prefill_dirty = false;
-        m->layer_major.sub_rows = m->layer_major.slots = 0;
-        m->layer_major.params = nullptr;
-      }
+      if (!kept) clear_prefill_rows(m);
       throw;
     }
   }
   try {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
-    m->prefill_rows = 0;
-    m->prefill_bufs = {};
-    m->layer_major.sub_rows = m->layer_major.slots = 0;
-    m->layer_major.params = nullptr;
-    if (m->prefill_vmm) m->prefill_vmm->release();
-    m->prefill_vmm_ptr = nullptr;
-    m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
-    for (void* q : m->prefill_allocs) cudaFree(q);
-    m->prefill_allocs.clear();
-    m->prefill_bytes = 0;
+    clear_prefill_rows(m);
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
     void* base = device_malloc(total);
@@ -1666,16 +1661,7 @@ void make_prefill_rows(flyx_bmodel* m, int rows) {
     m->prefill_dirty = false;
     CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
   } catch (...) {
-    for (void* q : m->prefill_allocs) cudaFree(q);
-    m->prefill_allocs.clear();
-    m->prefill_bytes = 0;
-    m->prefill_bufs = {};
-    m->prefill_rows = 0;
-    m->prefill_zero_ptr = nullptr;
-    m->prefill_zero_bytes = 0;
-    m->prefill_dirty = false;
-    m->layer_major.sub_rows = m->layer_major.slots = 0;
-    m->layer_major.params = nullptr;
+    clear_prefill_rows(m);
     throw;
   }
   m->prefill_rows = rows;

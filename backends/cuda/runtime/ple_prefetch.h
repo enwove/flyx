@@ -151,9 +151,6 @@ class PlePrefetcher {
     uint64_t misses = 0;              // lane passes that read their rows anew (range, tokens or history changed)
     uint64_t dropped_failed = 0;      // batches dropped after a failed read
     uint64_t consumer_waits = 0;      // slice waits by the PLE block (each slice is waited for once)
-    uint64_t consumer_wait_ns = 0;
-    uint64_t offered_rows = 0;        // lane rows passes took from read-ahead offers (begin_prefill)
-    uint64_t offered_lease_bytes = 0; // the host bytes those offers' reads held when taken
   };
   const Stats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = {}; }
@@ -234,6 +231,11 @@ class PlePrefetcher {
   // `rows`; one slice where none), and their read issued into `dst`.
   static void issue_into(Lane& lane, PassRows& dst, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows,
                          const int* ends, int n_ends);
+  // Hashes [pos0, pos0 + n) on the host, issues the read into `dst`, stamps `generation`, and (when `early`) keeps
+  // the hashed tokens/history and digest for read-ahead matching.
+  void issue_hashed(Lane& lane, PassRows& dst, const PleBlock& b, int32_t pos0, const int32_t* tokens, int32_t n,
+                    const int32_t* prev_tokens, int32_t given, int32_t history, const int* ends, int n_ends,
+                    bool early);
   static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                             const int32_t* prev_tokens, int32_t given) noexcept;
   // One lane's offer for [pos0, pos0 + n) (history: the n-gram history its rows need, given: what the caller gave):
