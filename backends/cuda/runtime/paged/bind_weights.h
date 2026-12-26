@@ -61,6 +61,7 @@ void drain_paged_weight_streams(flyx_bmodel* m);
 // on `m` across any 1..L dense-ring spill / cpu_split assignment (0 when weights are not paged or `p` is adaptive):
 // used by graphs.cpp to reserve per-segment graph and first-fork headroom without double-counting counted segments.
 size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p);
+bool paged_has_dense_weights(const flyx_bmodel* m);
 
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);

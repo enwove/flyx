@@ -339,6 +339,13 @@ bool decode_dense_in_fallback(const flyx_bmodel* m) {
   return m->paged_weights->dense_ring.fallback;
 }
 
+bool paged_has_dense_weights(const flyx_bmodel* m) {
+  if (!m || !m->paged_weights) return false;
+  for (const DenseObject& obj : m->paged_weights->dense_objs)
+    if (obj.kind == ObjectClass::dense_weights) return true;
+  return false;
+}
+
 size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) {
   if (!m || !m->paged_weights || !p || p->adaptive()) return 0;
   const PagedWeightsState& wst = *m->paged_weights;

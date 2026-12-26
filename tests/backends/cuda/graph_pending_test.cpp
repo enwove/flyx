@@ -22,6 +22,7 @@
 //             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -462,7 +463,34 @@ void dense_ring_headroom() {
   require(full_parts.own == expected_base_own + size_t(8) * kPerSeg + size_t(5) * kPerSeg,
           "dense_ring_headroom: fully segmented count adds zero redundant headroom");
 
-  for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive}) forget_graphs(&m, p);
+  // 4) Adaptive drafter + subsumed flat plans on paged dense_weights (page_spill_auto == false):
+  //    load-time seq_size() (paged_streamed_dense_decode == false) reserves max(adaptive, sum(subsumed flat + headroom))
+  //    so a later phase-1 dense spill flipping may_stop_on_device to false never grows live graph_keep() past seq_size().
+  flyx_plan sub1{}, sub3{};
+  auto init_sub = [&](flyx_plan& p, int width) {
+    p.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, width, 0});
+    p.block.push_back(&m.blocks[4]);
+    p.impl.push_back(nullptr);
+    make_round(p, &m, 4);
+    p.width = width;
+    p.has_draft = true;
+    plan_lowered(&m, &p);
+    plan_counted(&m, &p, count, m.gather_flips.load());
+  };
+  init_sub(sub1, 1);
+  init_sub(sub3, 3);
+  const size_t sub_sum = 2 * (count + heads + size_t(8) * kPerSeg);
+  const size_t ad_room = count + 3 * heads;
+  const GraphRoom env_load = graph_keep_parts(s, false);
+  require(env_load.own == (full_parts.own - ad_room) + std::max(ad_room, sub_sum),
+          "dense_ring_headroom: adaptive drafter on paged dense_weights reserves max(adaptive, subsumed flats)");
+  m.paged_streamed_dense_decode = true;
+  const GraphRoom env_spilled = graph_keep_parts(s, false);
+  require(env_spilled.own == (full_parts.own - ad_room) + sub_sum && env_spilled.own <= env_load.own,
+          "dense_ring_headroom: spilling dense layers unsubsumes flat plans within load-time envelope");
+  m.paged_streamed_dense_decode = false;
+
+  for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive, &sub1, &sub3}) forget_graphs(&m, p);
 }
 
 void refusals() {

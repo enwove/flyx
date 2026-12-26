@@ -496,10 +496,12 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
   };
   // An adaptive plan's graph is held only where the session's rounds may stop on the device.  Where a drafter's adaptive
-  // graph runs a flat plan's rounds (subsuming_drafter), with page_spill_auto off only the adaptive graph is kept
-  // (make_room evicts it if stopping ever stops); with page_spill_auto on, pinned mode runs the adaptive graph and
-  // pageable mode evicts it for the flat plans, so a session never holds both simultaneously.
+  // graph runs a flat plan's rounds (subsuming_drafter), without page_spill_auto or paged dense_weights only the
+  // adaptive graph is kept (make_room evicts it if stopping ever stops); with page_spill_auto or paged dense_weights,
+  // a later spill can disable on-device stopping and run the subsumed flat plans instead, so reserve the max of the
+  // adaptive graph and its subsumed flat plans (never both simultaneously).
   const bool stops_on_device = may_stop_on_device(s);
+  const bool envelope_subsumed = s.page_spill_auto || paged::paged_has_dense_weights(m);
   const bool batch_ok = model_supports_batch_graphs(m);
   const bool hybrid_down = m->hybrid_down();
   constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
@@ -512,7 +514,7 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     if (!bytes || (plan->adaptive() && !stops_on_device)) continue;
     const int dblk_subsumed = subsuming_drafter(s, plan);
     const bool batch_plan = batch_ok && plan_batch_eligible(m, plan);
-    if (dblk_subsumed >= 0 && !s.page_spill_auto && !batch_plan) continue;
+    if (dblk_subsumed >= 0 && !envelope_subsumed && !batch_plan) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
     // Reserve headroom for any paged MoE blocks that were not gathering when this plan's graph was counted so
     // mid-session heat shifts flipping more layers onto gather never under-reserve (even before g.bytes recounts).
@@ -556,7 +558,7 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
               branches * (others * kGraphOtherBytes + plan_fork_bytes);
     }
     if (batch_plan) batch_most = std::max(batch_most, round);
-    if (dblk_subsumed >= 0 && !s.page_spill_auto) continue;
+    if (dblk_subsumed >= 0 && !envelope_subsumed) continue;
     // Reserve per-segment graph and first-fork headroom for flat plans on models with paged dense_weights so a later
     // decode publish spilling 1..L layers into the decode dense ring (or cpu_split, which can split post-MLP nodes /
     // tail) never causes make_graph_room() to reject it, without double-counting segments already inside g.bytes.
@@ -569,9 +571,9 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     // Keep room for both gate|up-only and whole-pair graphs (where the load can switch modes) beside each other
     // without evicting during mode switches.
     const size_t solo = (1 + size_t(hybrid_down)) * (round + seg_headroom);
-    if (s.page_spill_auto && dblk_subsumed >= 0) {
+    if (envelope_subsumed && dblk_subsumed >= 0) {
       auto_subsumed_flat_room[dblk_subsumed] += solo;
-    } else if (s.page_spill_auto && g.bytes && plan->adaptive() && plan->has_draft && !plan->tree &&
+    } else if (envelope_subsumed && g.bytes && plan->adaptive() && plan->has_draft && !plan->tree &&
                !plan->nodes.empty() && plan->nodes[0].kind == FLYX_NODE_DRAFT) {
       auto_adaptive_room[plan->nodes[0].block] += solo;
     } else {

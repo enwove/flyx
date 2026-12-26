@@ -285,12 +285,14 @@ void dense_layers_where_they_run() {
 
   // Per-segment launch overhead under segmented CUDA graphs scales with offloaded segments (1 per streamed visit,
   // 2 per CPU-MLP visit) at 2 * gpu_launch_overhead_ms per segment, rather than every step in the model.
-  // Use fast link rates so ring copies stay hidden behind compute (isolating floor_ms + segmented launch_ms cleanly).
+  // Use fast link rates and keep 3 * gpu_launch_overhead_ms <= 0.045 (so host_handoff_ms stays at its 0.045 ms floor
+  // while step floor_ms >= 0.005 > 1e-4) to isolate step floors + segmented launch_ms cleanly.
   {
     HardwareSpeeds fast = sp;
     fast.pcie_h2d_bytes_per_ms = 1e12;
     fast.decode_copy_bytes_per_ms = 1e12;
-    const double delta = 0.05;
+    fast.gpu_launch_overhead_ms = 0.005;
+    const double delta = 0.005;
     auto price_fast = [&](const WalkPlan& p, const std::vector<ObjectLocation>& l, double extra_launch) {
       HardwareSpeeds s = fast;
       s.gpu_launch_overhead_ms += extra_launch;
