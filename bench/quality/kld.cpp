@@ -51,6 +51,7 @@
 // default context, 2048 up to 1024 --tokens, one of more than 888 tokens is shrunk.  A comparison with an engine that
 // took it whole would then compare two images.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <cmath>
@@ -60,6 +61,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "bench/quality/llama_kld_base.h"
@@ -394,7 +396,13 @@ int main(int argc, char** argv) {
     else if (k == "--backend-options") backend_options = v;
     else if (k == "--kv") kv = v;
     else if (k == "--kv-method") kv_method = v;
-    else if (k == "--kv-gpu") kv_gpu = std::atoi(v.c_str());
+    else if (k == "--kv-gpu") {
+      const auto parsed = std::from_chars(v.data(), v.data() + v.size(), kv_gpu);
+      if (parsed.ec != std::errc{} || parsed.ptr != v.data() + v.size() || kv_gpu < 0) {
+        std::fprintf(stderr, "kld: --kv-gpu takes a count of K/V positions, 0 or more (got %s)\n", v.c_str());
+        return 2;
+      }
+    }
     else if (k == "--kv-ram") kv_ram = std::atof(v.c_str());
     else {
       std::fprintf(stderr, "kld: unknown flag %s\n", k.c_str());
