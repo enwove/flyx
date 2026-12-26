@@ -1979,6 +1979,7 @@ size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
 static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
                                  std::vector<flyx_res_object>* probed_objects,
                                  std::vector<flyx_res_piece>* probed_resident_spans,
+                                 std::vector<flyx_res_slot>* probed_resident_slots,
                                  flyx_res_layout* effective) {
   *effective = layout;
   if (!layout.objects || layout.n_objects == 0) return false;
@@ -1990,6 +1991,16 @@ static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
     if ((*probed_objects)[i].bytes < layout.objects[i].bytes) {
       shrunk_bytes.emplace((*probed_objects)[i].id, (*probed_objects)[i].bytes);
     }
+  }
+  // Clip core-assigned resident slots alongside resident_spans so first-pack pool slots and fixed-VA checks match
+  // the shrunken logical_bytes (shrinking a slot preserves alignment and cannot introduce slot overlaps).
+  if (!shrunk_bytes.empty() && layout.resident && layout.n_resident > 0) {
+    probed_resident_slots->assign(layout.resident, layout.resident + layout.n_resident);
+    for (flyx_res_slot& slot : *probed_resident_slots) {
+      const auto it = shrunk_bytes.find(slot.object);
+      if (it != shrunk_bytes.end() && slot.bytes > it->second) slot.bytes = it->second;
+    }
+    effective->resident = probed_resident_slots->data();
   }
   if (!shrunk_bytes.empty() && layout.resident_spans && layout.n_resident_spans > 0) {
     probed_resident_spans->assign(layout.resident_spans, layout.resident_spans + layout.n_resident_spans);
@@ -2036,8 +2047,9 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
     std::vector<flyx_res_piece> probed_resident_spans;
+    std::vector<flyx_res_slot> probed_resident_slots;
     flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
     m->paged->reserve(effective);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
@@ -2087,8 +2099,9 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
     std::vector<flyx_res_piece> probed_resident_spans;
+    std::vector<flyx_res_slot> probed_resident_slots;
     flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
     m->paged->place(effective);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {

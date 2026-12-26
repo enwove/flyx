@@ -573,6 +573,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
       }
       obj.packed_bytes = sink.cursor;
+      obj.slab_bytes = pd.slab_bytes;
       if (dst && pd.kind == ObjectClass::dense_weights) note_cpu_mlp(m, obj, dst);
       dense_bytes_total += sink.cursor;
       if (pd.is_device) {
@@ -955,21 +956,28 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
   };
   if (m->paged_weights && m->paged_weights->migrated) {
     const PagedWeightsState& st = *m->paged_weights;
+    // Report slab_bytes (falling back to packed_bytes for synthetic fixtures) rather than packed_bytes:
+    // WeightLoader::round_weight over-bounds measure_only to float32 while materialization may pack bf16
+    // (packed_bytes < slab_bytes), and a drafter part with a skipped SignHead also has packed_bytes < slab_bytes;
+    // keeping slab_bytes preserves pre/post-migration byte identity for settle_weights and pool slots.
+    auto dense_slab_bytes = [](const DenseObject& obj) -> uint64_t {
+      return obj.slab_bytes ? obj.slab_bytes : obj.packed_bytes;
+    };
     for (flyx_res_object& fo : *objects) {
       const auto kind = static_cast<ObjectClass>(fo.kind);
       if (kind == ObjectClass::embed_weights && st.embed_obj_idx >= 0) {
-        raise_bytes(fo, st.dense_objs[size_t(st.embed_obj_idx)].packed_bytes);
+        set_exact_bytes(fo, dense_slab_bytes(st.dense_objs[size_t(st.embed_obj_idx)]));
       } else if (kind == ObjectClass::head_weights && st.head_obj_idx >= 0) {
-        raise_bytes(fo, st.dense_objs[size_t(st.head_obj_idx)].packed_bytes);
+        set_exact_bytes(fo, dense_slab_bytes(st.dense_objs[size_t(st.head_obj_idx)]));
       } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1) {
         if (auto it = st.phys_to_dense.find(fo.owner_index); it != st.phys_to_dense.end()) {
-          raise_bytes(fo, st.dense_objs[it->second].packed_bytes);
+          set_exact_bytes(fo, dense_slab_bytes(st.dense_objs[it->second]));
         }
       } else if (kind == ObjectClass::drafter_weights) {
         for (int idx : st.drafter_obj_idx) {
           const DenseObject& obj = st.dense_objs[size_t(idx)];
           if (m->paged->objects().get(obj.tid).part == fo.part) {
-            set_exact_bytes(fo, obj.packed_bytes);
+            set_exact_bytes(fo, dense_slab_bytes(obj));
             break;
           }
         }
@@ -1042,18 +1050,21 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     std::vector<DrafterPartSpec> drafter_parts;
     int sh_part = -1;
     PagedSignHeadPlan sh_plan;
+    // measure_blocks reports exact paged slab bytes excluding AdapterCarve (carved in m->arena) and natively packed
+    // layouts; set_exact_bytes leaves fo.bytes untouched if measure_blocks returns 0 (e.g. a tied normless head with
+    // only an adapter).
     for (flyx_res_object& fo : *objects) {
       const auto kind = static_cast<ObjectClass>(fo.kind);
       if (kind == ObjectClass::embed_weights && sk.embed_wl >= 0) {
-        raise_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.embed_wl)].blocks, false));
+        set_exact_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.embed_wl)].blocks, false));
       } else if (kind == ObjectClass::head_weights && sk.head_wl >= 0) {
-        raise_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.head_wl)].blocks, true));
+        set_exact_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.head_wl)].blocks, true));
       } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                  size_t(fo.owner_index) < sk.phys_wls.size()) {
         std::vector<int> blks;
         for (int wl : sk.phys_wls[size_t(fo.owner_index)])
           for (int bi : m->weight_layers[size_t(wl)].blocks) blks.push_back(bi);
-        raise_bytes(fo, measure_blocks(blks, false));
+        set_exact_bytes(fo, measure_blocks(blks, false));
       } else if (kind == ObjectClass::drafter_weights) {
         if (drafter_parts.empty()) {
           drafter_parts = drafter_part_blocks(m);

@@ -41,6 +41,7 @@ struct DenseObject {
   std::vector<int> blocks;
   std::vector<PagedFixup> fixups;
   size_t packed_bytes = 0;
+  size_t slab_bytes = 0;
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
   // A layer whose MLP the CPU can compute (dense_mlp_cpu_fit): bytes [cpu_lo, cpu_hi) of the packed object hold that

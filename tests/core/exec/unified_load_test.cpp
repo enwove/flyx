@@ -1619,5 +1619,163 @@ int main(int argc, char** argv) {
           "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
     probe = saved;
   }
+
+  // Backend-shrunk out_object_bytes (embed_weights, head_weights, dense_weights): when reserve_resources reports
+  // smaller exact slab sizes (e.g., LoRA adapters carved outside paged slabs), Engine must propagate those shrunken
+  // sizes through place_weights and enter_decode (both plan->objects and resident slots) and reproduce baseline
+  // greedy generation bit-for-bit.
+  {
+    const flyx_backend_api saved = probe;
+    const int saved_reject = reject_phase;
+    reject_phase = -2;
+
+    auto run_greedy = [&](Engine& eng, std::vector<int32_t>* out, std::string* gerr) {
+      out->clear();
+      Session s(&eng);
+      if (!s.init(gerr)) return false;
+      GenerateRequest rq;
+      rq.prompt = {1, 2, 3, 4};
+      rq.max_new_tokens = 8;
+      rq.ignore_eos = true;
+      rq.sampling.temperature = 0.f;
+      GenerateResult res{};
+      const TextSink sink = [out](std::string_view, const int32_t* t, int n) {
+        out->insert(out->end(), t, t + n);
+        return true;
+      };
+      return generate(s, rq, sink, &res, gerr) == 0 && int(out->size()) == rq.max_new_tokens;
+    };
+
+    // 1. Baseline load + greedy generation without shrinking.
+    std::vector<int32_t> baseline_tokens;
+    {
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], o, &err);
+      check(ok, "shrunk-bytes baseline load: " + err);
+      if (ok) check(run_greedy(*e, &baseline_tokens, &err), "shrunk-bytes baseline greedy generation: " + err);
+    }
+
+    // 2. Load where reserve_resources shrinks embed_weights, head_weights, and dense_weights.
+    static std::unordered_map<uint64_t, uint64_t> s_shrunk;
+    static int s_embed_shrunk = 0, s_head_shrunk = 0, s_dense_shrunk = 0;
+    static bool s_saw_place = false, s_saw_decode = false;
+    static bool s_place_objs_ok = true, s_place_slots_ok = true;
+    static bool s_decode_objs_ok = true, s_decode_slots_ok = true;
+    static size_t s_place_checked = 0, s_decode_objs_checked = 0, s_decode_slots_checked = 0;
+    s_shrunk.clear();
+    s_embed_shrunk = s_head_shrunk = s_dense_shrunk = 0;
+    s_saw_place = s_saw_decode = false;
+    s_place_objs_ok = s_place_slots_ok = s_decode_objs_ok = s_decode_slots_ok = true;
+    s_place_checked = s_decode_objs_checked = s_decode_slots_checked = 0;
+
+    probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->reserve_resources(m, layout);
+      if (rc == 0 && layout && layout->objects && layout->out_object_bytes) {
+        for (uint32_t i = 0; i < layout->n_objects; ++i) {
+          const flyx_res_object& fo = layout->objects[i];
+          if (fo.bytes <= 1) continue;
+          const bool target_kind = fo.kind == FLYX_RES_OBJ_EMBED_WEIGHTS || fo.kind == FLYX_RES_OBJ_HEAD_WEIGHTS ||
+                                   fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS;
+          if (!target_kind) continue;
+          if (const auto it = s_shrunk.find(fo.key); it != s_shrunk.end()) {
+            layout->out_object_bytes[i] = it->second;
+            continue;
+          }
+          const uint64_t half = (fo.bytes / 2u) & ~uint64_t(255u);
+          const uint64_t shrunk = (half > 0 && half < fo.bytes) ? half : (fo.bytes / 2u);
+          layout->out_object_bytes[i] = shrunk;
+          s_shrunk[fo.key] = shrunk;
+          if (fo.kind == FLYX_RES_OBJ_EMBED_WEIGHTS) ++s_embed_shrunk;
+          else if (fo.kind == FLYX_RES_OBJ_HEAD_WEIGHTS) ++s_head_shrunk;
+          else if (fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS) ++s_dense_shrunk;
+        }
+      }
+      return rc;
+    };
+    probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      const int rc = host->place_weights(m, layout);
+      if (rc == 0 && layout && layout->objects) {
+        s_saw_place = true;
+        std::unordered_map<int32_t, uint64_t> id_to_key;
+        size_t matched = 0;
+        for (uint32_t i = 0; i < layout->n_objects; ++i) {
+          const flyx_res_object& fo = layout->objects[i];
+          id_to_key[fo.id] = fo.key;
+          const auto it = s_shrunk.find(fo.key);
+          if (it == s_shrunk.end()) continue;
+          ++matched;
+          if (fo.bytes != it->second) s_place_objs_ok = false;
+          if (layout->out_object_bytes) layout->out_object_bytes[i] = it->second;
+        }
+        if (matched != s_shrunk.size()) s_place_objs_ok = false;
+        s_place_checked = matched;
+        if (layout->resident) {
+          for (uint32_t i = 0; i < layout->n_resident; ++i) {
+            const flyx_res_slot& sl = layout->resident[i];
+            const auto kid = id_to_key.find(sl.object);
+            if (kid == id_to_key.end()) continue;
+            const auto sit = s_shrunk.find(kid->second);
+            if (sit != s_shrunk.end() && sl.bytes != sit->second) s_place_slots_ok = false;
+          }
+        }
+      }
+      return rc;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      if (plan && plan->objects) {
+        s_saw_decode = true;
+        std::unordered_map<int32_t, uint64_t> id_to_key;
+        size_t matched_objs = 0;
+        for (uint32_t i = 0; i < plan->n_objects; ++i) {
+          const flyx_res_object& fo = plan->objects[i];
+          id_to_key[fo.id] = fo.key;
+          const auto it = s_shrunk.find(fo.key);
+          if (it == s_shrunk.end()) continue;
+          ++matched_objs;
+          if (fo.bytes != it->second) s_decode_objs_ok = false;
+        }
+        if (matched_objs != s_shrunk.size()) s_decode_objs_ok = false;
+        s_decode_objs_checked = matched_objs;
+        if (plan->resident) {
+          for (uint32_t i = 0; i < plan->n_resident; ++i) {
+            const flyx_res_slot& sl = plan->resident[i];
+            const auto kid = id_to_key.find(sl.object);
+            if (kid == id_to_key.end()) continue;
+            const auto sit = s_shrunk.find(kid->second);
+            if (sit == s_shrunk.end()) continue;
+            ++s_decode_slots_checked;
+            if (sl.bytes != sit->second) s_decode_slots_ok = false;
+          }
+        }
+      }
+      return host->enter_decode(m, plan);
+    };
+
+    {
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], o, &err);
+      check(ok, "shrunk-bytes load succeeded: " + err);
+      check(s_embed_shrunk > 0 && s_head_shrunk > 0 && s_dense_shrunk > 0,
+            "reserve_resources shrank embed_weights, head_weights, and dense_weights (" +
+                std::to_string(s_embed_shrunk) + "/" + std::to_string(s_head_shrunk) + "/" +
+                std::to_string(s_dense_shrunk) + ")");
+      check(s_saw_place && s_place_objs_ok && s_place_slots_ok && s_place_checked == s_shrunk.size(),
+            "place_weights received exact shrunken bytes for embed, head, and dense weights");
+      check(s_saw_decode && s_decode_objs_ok && s_decode_slots_ok &&
+                s_decode_objs_checked == s_shrunk.size() && s_decode_slots_checked > 0,
+            "enter_decode received exact shrunken object bytes and matching resident_slots bytes");
+      if (ok) {
+        std::vector<int32_t> shrunk_tokens;
+        check(run_greedy(*e, &shrunk_tokens, &err), "shrunk-bytes greedy generation: " + err);
+        check(shrunk_tokens == baseline_tokens && !baseline_tokens.empty(),
+              "shrunk-bytes greedy generation matches baseline token-for-token");
+      }
+    }
+
+    probe = saved;
+    reject_phase = saved_reject;
+  }
   return test::finish("unified_load");
 }

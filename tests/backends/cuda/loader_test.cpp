@@ -5621,10 +5621,21 @@ void resource_oom_and_retry() {
     const auto wr = flyx::plan::walk(man, wp);
     ManifestRequest req{};
     req.phase = ManifestPhase::decode, req.rows = 1, req.pass_rows = 1, req.round_rows = 1;
-    auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    auto flat3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    std::vector<uint64_t> probed(man.objects.size(), 0);
+    flyx_res_layout res_lay = flat3.make_layout();
+    res_lay.out_object_bytes = probed.data();
+    require(api->reserve_resources(m, &res_lay) == 0, "reserve tiny model for resource_oom_and_retry");
+    for (size_t i = 0; i < man.objects.size(); ++i)
+      if (probed[i] > 0) man.objects[i].bytes = probed[i];
+    for (auto& st : man.steps)
+      for (auto& u : st.uses)
+        if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+          u.bytes = probed[size_t(u.object)];
+    const auto wr2 = flyx::plan::walk(man, wp);
+    auto flat = flyx::plan::flatten_resource_plan(man, wr2, req, 0, nullptr, &wp, nullptr);
     const flyx_res_layout lay = flat.make_layout();
-    require(api->reserve_resources(m, &lay) == 0 && api->place_weights(m, &lay) == 0 &&
-                api->enter_decode(m, flat.c_pass()) == 0,
+    require(api->place_weights(m, &lay) == 0 && api->enter_decode(m, flat.c_pass()) == 0,
             "materialize tiny model for resource_oom_and_retry");
   }
 
@@ -5854,16 +5865,54 @@ void host_arena_hosted(const char* path) {
       mreq.expert_group = 1;
       mreq.speculation = false;
       const auto gm = model->generate_tree_manifest(mreq);
-      const auto& man = gm.manifest;
+      auto man = gm.manifest;
       require(!man.objects.empty(), (label + ": non-empty manifest").c_str());
       auto wp = flyx::plan::floor_plan(man);
       wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
       const auto wr = flyx::plan::walk(man, wp);
       const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
-      prefill_plan = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
+      std::vector<uint64_t> probed(man.objects.size(), 0);
+      {
+        auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
+        flyx_res_layout res_layout = flat3.make_layout();
+        res_layout.out_object_bytes = probed.data();
+        require(api->reserve_resources(m, &res_layout) == 0,
+                (label + ": reserve_resources: " + api->last_error()).c_str());
+      }
+      auto is_weight_kind = [](ObjectKind k) {
+        return k == ObjectKind::embed_weights || k == ObjectKind::dense_weights || k == ObjectKind::head_weights ||
+               k == ObjectKind::expert_group || k == ObjectKind::drafter_weights;
+      };
+      std::map<uint64_t, uint64_t> probed_by_key;
+      for (size_t i = 0; i < man.objects.size(); ++i) {
+        if (!is_weight_kind(man.objects[i].kind) || probed[i] == 0) continue;
+        const uint64_t k = man.objects[i].key
+                               ? man.objects[i].key
+                               : default_object_key(man.objects[i].kind, man.objects[i].owner, man.objects[i].part);
+        probed_by_key[k] = probed[i];
+      }
+      auto apply_probed = [&](ResourceManifest& rm) {
+        for (auto& o : rm.objects) {
+          if (!is_weight_kind(o.kind)) continue;
+          const uint64_t k = o.key ? o.key : default_object_key(o.kind, o.owner, o.part);
+          if (auto it = probed_by_key.find(k); it != probed_by_key.end()) o.bytes = it->second;
+        }
+        for (auto& st : rm.steps) {
+          for (auto& u : st.uses) {
+            if (u.object >= 0 && size_t(u.object) < rm.objects.size() && u.offset == 0 &&
+                is_weight_kind(rm.objects[size_t(u.object)].kind)) {
+              const auto& o = rm.objects[size_t(u.object)];
+              const uint64_t k = o.key ? o.key : default_object_key(o.kind, o.owner, o.part);
+              if (auto it = probed_by_key.find(k); it != probed_by_key.end()) u.bytes = it->second;
+            }
+          }
+        }
+      };
+      apply_probed(man);
+      const auto wr2 = flyx::plan::walk(man, wp);
+      const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
+      prefill_plan = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
       const flyx_res_layout pf_layout = prefill_plan.make_layout();
-      require(api->reserve_resources(m, &pf_layout) == 0,
-              (label + ": reserve_resources: " + api->last_error()).c_str());
       require(api->place_weights(m, &pf_layout) == 0,
               (label + ": place_weights: " + api->last_error()).c_str());
       require(api->enter_prefill(m, prefill_plan.c_pass()) == 0,
@@ -5871,7 +5920,8 @@ void host_arena_hosted(const char* path) {
       ManifestRequest dreq = mreq;
       dreq.phase = ManifestPhase::decode;
       dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
-      const auto dgm = model->generate_tree_manifest(dreq);
+      auto dgm = model->generate_tree_manifest(dreq);
+      apply_probed(dgm.manifest);
       auto dwp = flyx::plan::floor_plan(dgm.manifest);
       dwp.keep.assign(dgm.manifest.objects.size(), flyx::plan::Keep::resident);
       const auto dwr = flyx::plan::walk(dgm.manifest, dwp);
