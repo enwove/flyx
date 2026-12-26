@@ -149,12 +149,12 @@ bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* er
   if (const auto kind = body.find("workload"); kind != body.end() && !kind->is_null()) {
     plan::WorkloadKind parsed;
     if (!kind->is_string() || !plan::parse_workload_kind(kind->get<std::string>(), &parsed))
-      return *err = "workload must be auto, chat, agent or batch", false;
+      return *err = plan::kWorkloadKindRefusal, false;
     read.kind = parsed;
   }
   if (const auto weight = body.find("first_output_weight"); weight != body.end() && !weight->is_null()) {
     if (!weight->is_number() || !plan::valid_first_output_weight(weight->get<double>()))
-      return *err = "first_output_weight must be a number from 0 to 1e6", false;
+      return *err = plan::kFirstOutputWeightRefusal, false;
     read.first_output_weight = weight->get<double>();
   }
   *out = read;

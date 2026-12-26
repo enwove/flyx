@@ -127,8 +127,8 @@ struct EngineOptions {
   // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
   int bound_pass_rows = -1;
   // Who reads the replies, and what the time until a reply's first output weighs beside its whole time (--workload,
-  // --first-output-weight): the load's choice of what a reply's time is worth (plan::reply_objective), which a
-  // request's own overrides.
+  // --first-output-weight; POST /v1/load's and flyx_load_options' fields of the same names): the load's choice of what
+  // a reply's time is worth (plan::reply_objective), which a request's own overrides.
   plan::WorkloadChoice workload;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
   // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head), FLYX_KV_16

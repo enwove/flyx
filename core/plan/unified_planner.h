@@ -66,6 +66,8 @@ enum class WorkloadKind : uint8_t { automatic, chat, agent, batch };
 inline constexpr double kChatFirstOutputWeight = 10.0;
 bool parse_workload_kind(std::string_view text, WorkloadKind* out);
 const char* workload_kind_name(WorkloadKind kind);
+// What a "workload" parse_workload_kind does not read is told, by the server and the C API alike.
+inline constexpr const char* kWorkloadKindRefusal = "workload must be auto, chat, agent or batch";
 
 // A choice of objective, the load's (EngineOptions::workload) or a request's (GenerateRequest::workload): its kind, and
 // a weight in place of the kind's (valid_first_output_weight).
@@ -81,11 +83,21 @@ inline WorkloadKind workload_in_force(const WorkloadChoice& load, const Workload
 // read by `streams`: whether the reply is streamed to its reader).  The queue counts unless the kind in force
 // (workload_in_force) is batch.
 ReplyObjective reply_objective(const WorkloadChoice& load, const WorkloadChoice& request, bool streams);
+// The load's objective as a report gives it (`flyx bench --json`, the telemetry's model): the kind in force for a
+// request with no choice of its own, and what that request's first output weighs when its reply is streamed.
+struct ReportedObjective {
+  WorkloadKind kind = WorkloadKind::automatic;
+  double first_output_weight = 0.0;
+  bool operator==(const ReportedObjective&) const = default;
+};
+ReportedObjective reported_objective(const WorkloadChoice& load);
 // The most a weight may be: there a millisecond before the first output already outweighs a quarter hour of reply, and
 // a cost stays far inside a double's exact range.
 inline constexpr double kMaxFirstOutputWeight = 1e6;
 // A weight a request or a flag may give: a number from 0 to kMaxFirstOutputWeight.
 inline bool valid_first_output_weight(double w) { return w >= 0.0 && w <= kMaxFirstOutputWeight; }
+// What a "first_output_weight" that valid_first_output_weight refuses is told, by the server and the C API alike.
+inline constexpr const char* kFirstOutputWeightRefusal = "first_output_weight must be a number from 0 to 1e6";
 
 // One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis),
 // including exact logical expert IDs when per-expert residency/hotness ranking is active.

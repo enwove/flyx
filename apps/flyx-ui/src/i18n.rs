@@ -743,6 +743,26 @@ mod tests {
     }
 
     #[test]
+    fn workload_and_first_output_weight_strings_in_every_language() {
+        // What the Model page's two fields show (pages/model/settings.rs, render_general).
+        for key in [
+            "Workload",
+            "First output weight",
+            "Who reads the replies. Auto: by whether they stream.",
+            "How much the wait for the first output counts beside the whole reply.",
+            "the workload's",
+        ] {
+            assert!(lookup_table(DICT_KEYS, DICT_VALS, 0, key).is_some(), "missing dict key {key:?}");
+        }
+        // The kinds as --workload spells them.
+        for &lang in Lang::ALL {
+            for kind in ["chat", "agent", "batch"] {
+                assert_eq!(t(lang, kind), kind);
+            }
+        }
+    }
+
+    #[test]
     fn lang_metadata_and_parsing() {
         assert_eq!(Lang::ALL.len(), 7);
         assert_eq!(Lang::default(), Lang::En);

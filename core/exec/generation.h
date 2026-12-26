@@ -130,10 +130,11 @@ struct GenerateRequest {
   // rounds one at a time (Generation::in_flight_limit).
   std::function<bool()> shown;
   // What the request says of its reply's worth to whoever reads it: its own choice of objective (the server's, from
-  // "workload" and "first_output_weight"; none: the load's holds), and whether the reply is streamed to its reader.  A
-  // reply the command line or the C API generates is, its tokens handed on as they come (the server's as the request
-  // asks); a score or an activation capture, whose result is returned whole, is not (prepare_request, for every entry
-  // point).  Engine::reply_objective resolves the two against the load's choice.
+  // "workload" and "first_output_weight"; the C API's, from flyx_request's; none: the load's holds), and whether the
+  // reply is streamed to its reader.  A reply the command line generates is, its tokens handed on as they come; the
+  // server's as the request asks, and the C API's unless flyx_request::whole_reply says the caller takes it whole (the
+  // binding's when a call passes no callback); a score or an activation capture, whose result is returned whole, is
+  // not (prepare_request, for every entry point).  Engine::reply_objective resolves the two against the load's choice.
   plan::WorkloadChoice workload;
   bool streams = true;
   // Optional multimodal prefill payload (empty for text-only requests).

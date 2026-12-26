@@ -3802,6 +3802,12 @@ void test_reply_objective() {
           }
   check(kind_ok, "the objective: the kind in force the request's, else the load's, else auto, whatever the weights");
   check(queue_ok, "the objective: the queue's wait counted unless the kind in force is batch, whatever the weights");
+  // A load as the bench record and the telemetry report it: a request of no choice of its own, its reply streamed.
+  check(reported_objective(none) == ReportedObjective{Kind::automatic, 10.0} &&
+            reported_objective(choice(Kind::agent)) == ReportedObjective{Kind::agent, 0.0} &&
+            reported_objective(choice(Kind::batch, 3.0)) == ReportedObjective{Kind::batch, 3.0} &&
+            reported_objective(choice(std::nullopt, 0.0)) == ReportedObjective{Kind::automatic, 0.0},
+        "the objective: a load reported as its kind in force and what a streamed reply's first output weighs");
 
   const std::pair<Kind, const char*> names[] = {
       {Kind::automatic, "auto"}, {Kind::chat, "chat"}, {Kind::agent, "agent"}, {Kind::batch, "batch"}};

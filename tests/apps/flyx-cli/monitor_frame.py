@@ -2,7 +2,8 @@
 """flyx monitor --once against a stand-in server: the panel's tiles say what its telemetry says (the machine's CPU, RAM,
 disks, the GPU's link, the GPU and VRAM as the web page's System strip has them; the GPU's three only with a device),
 six of the machine's tiles to a row where they fit with the model's three each over two of them, and no line wider
-than COLUMNS.
+than COLUMNS; a loaded model's line says the load's workload and first output weight as the telemetry reports them
+where it has room for them whole, and its uptime whole where it has not.
 
     monitor_frame.py FLYX_EXE
 """
@@ -18,7 +19,7 @@ import threading
 
 GiB = 1 << 30
 exe = Path(sys.argv[1]).resolve()
-state = {"n": 0, "gpu": True, "paths": []}
+state = {"n": 0, "gpu": True, "loaded": False, "paths": []}
 lock = threading.Lock()
 
 
@@ -27,14 +28,18 @@ def telemetry():
     its 8 cores, all of them flyx's; disks reading 30 MB/s and writing 10 MB/s)."""
     with lock:
         state["n"] += 1
-        n, gpu = state["n"], state["gpu"]
+        n, gpu, loaded = state["n"], state["gpu"], state["loaded"]
     device = {"name": "NVIDIA GeForce RTX 5090", "util": 61, "temp_c": 72, "power_w": 120.0, "power_limit_w": 450.0,
               "mem_used": 12 * GiB, "mem_total": 32 * GiB, "sm_clock_mhz": 2500, "pcie_gen": 5, "pcie_width": 16,
               "fan": 35, "clock_limits": "power cap", "pcie_to_gpu_bytes_s": 6e9, "pcie_from_gpu_bytes_s": 2e9}
+    model = {"loaded": True, "id": "tiny-chat", "device": "NVIDIA GeForce RTX 5090", "backend": "cuda",
+             "drafter": "mtp", "draft_weights": "nvfp4", "max_width": 7, "chat_format": "qwen35", "context": 262144,
+             "workload": "batch", "first_output_weight": 2.5}
     return {
         "schema_version": 1, "sampled_at": 1_000_000.0 + n,
         "server": {"uptime_s": 60 + n, "started_at": 999_000.0, "version": "0.0.0"},
-        "model": {"loaded": False}, "load": {"state": "none"}, "state": {"phase": "idle"}, "rates": {},
+        "model": model if loaded else {"loaded": False}, "load": {"state": "ready" if loaded else "none"},
+        "state": {"phase": "idle"}, "rates": {},
         "recent": [], "totals": {},
         "memory": {"ledger_used": 8 * GiB, "runtime": 1 * GiB, "sessions": []},
         "process": {"cpu_s": 2.0 * n, "rss": GiB, "ram": 2 * GiB},
@@ -123,6 +128,15 @@ try:
         for title in ("CPU", "RAM", "Disk"):
             tile(lines, title)
         assert not re.search(r"┌─ (PCIe|GPU|VRAM)", out), out
+
+    # A model loaded: its line names the load's objective where the line has room for it whole, and keeps its uptime
+    # whole where it has not (COLUMNS 120, --once's default).
+    state["loaded"] = True
+    out, lines = frame(url, 170)
+    assert "context 262,144 · workload batch, first output weight 2.5 · up " in lines[1], out
+    out, lines = frame(url, 120)
+    assert re.fullmatch(r"NVIDIA GeForce RTX 5090 · cuda · mtp \(nvfp4\) up to 7 drafts · qwen35 chat · context 262,144"
+                        r" · up (\d+\.\d s|\d+m\d+s) *", lines[1]), out
 finally:
     server.shutdown()
 print("monitor_frame: ok")

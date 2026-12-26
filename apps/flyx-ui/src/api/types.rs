@@ -159,6 +159,10 @@ pub struct TelemetryModelInfo {
     #[serde(default)]
     pub max_width: Option<u32>,
     #[serde(default)]
+    pub workload: Option<String>,
+    #[serde(default)]
+    pub first_output_weight: Option<f64>,
+    #[serde(default)]
     pub chat_format: Option<String>,
     #[serde(default)]
     pub vision: bool,
@@ -845,6 +849,12 @@ pub struct LoadWant {
     /// `--auto`'s level for this load, `default` or `aggressive`; absent or null keeps the server's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<String>,
+    /// `--workload` for this load: `auto`, `chat`, `agent` or `batch`; absent or null keeps the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
+    /// `--first-output-weight` for this load; `auto`: none, the workload's own; absent or null keeps the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output_weight: Option<AutoOrF64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1890,6 +1900,8 @@ mod tests {
             "kv_ram": "auto",
             "kv_gpu": 32768,
             "vram_reserve": 1.5,
+            "workload": null,
+            "first_output_weight": "auto",
             "speculative": true
         }"#;
         let want: LoadWant = serde_json::from_str(want_json).unwrap();
@@ -1898,10 +1910,26 @@ mod tests {
         assert_eq!(want.kv_ram, Some(AutoOrF64::Auto));
         assert_eq!(want.kv_gpu, Some(AutoOrU32::Value(32768)));
         assert_eq!(want.vram_reserve, Some(AutoOrF64::Value(1.5)));
+        assert_eq!(want.workload, None);
+        assert_eq!(want.first_output_weight, Some(AutoOrF64::Auto));
 
         let re_ser = serde_json::to_string(&want).unwrap();
         let re_de: LoadWant = serde_json::from_str(&re_ser).unwrap();
         assert_eq!(re_de, want);
+
+        let given: LoadWant = serde_json::from_str(
+            r#"{"model": "m", "workload": "chat", "first_output_weight": 2.5}"#,
+        )
+        .unwrap();
+        assert_eq!(given.workload.as_deref(), Some("chat"));
+        assert_eq!(given.first_output_weight, Some(AutoOrF64::Value(2.5)));
+
+        let model: TelemetryModelInfo = serde_json::from_str(
+            r#"{"id": "m", "loaded": true, "workload": "auto", "first_output_weight": 10.0}"#,
+        )
+        .unwrap();
+        assert_eq!(model.workload.as_deref(), Some("auto"));
+        assert_eq!(model.first_output_weight, Some(10.0));
 
         let snap_json = r#"{
             "schema_version": 1,

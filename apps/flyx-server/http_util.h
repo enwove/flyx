@@ -205,7 +205,8 @@ bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* ou
 bool read_ignore_eos(const ojson& body, Request* in, std::string* err);
 // "workload" ("auto", "chat", "agent" or "batch") and "first_output_weight" (a number from 0 to 1e6): the request's own
 // choice of what its reply's time is worth (GenerateRequest::workload), which the engine holds against the load's
-// (Engine::reply_objective).  Missing or null leaves each unset; a body that is refused leaves `out` as it was.
+// (Engine::reply_objective); POST /v1/load's pair, the load's choice (want_from_json, whose weight may also be "auto").
+// Missing or null leaves each unset; a body that is refused leaves `out` as it was.
 bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err);
 // "stop": a string or a list of strings.
 bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);

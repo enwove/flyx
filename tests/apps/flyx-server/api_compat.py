@@ -448,8 +448,13 @@ def check_workload(url):
     model, and on count_tokens, which reads a payload as /v1/messages does.  A kind that is none of the four, or a
     weight that is no number from 0 to 1e6, is refused with the field named, before the model is asked for anything;
     the four kinds, a weight, both, and null are taken by the endpoints that generate, by a streamed request too, and
-    by count_tokens."""
+    by count_tokens.  The load's, the server's --workload batch and --first-output-weight 3, is GET /v1/load's and the
+    telemetry's."""
     cl = Client(url, None)
+    st, s = cl.get("/v1/load")
+    assert st == 200 and (s["loaded"]["workload"], s["loaded"]["first_output_weight"]) == ("batch", 3), s
+    st, tm = cl.get("/v1/telemetry")
+    assert st == 200 and (tm["model"]["workload"], tm["model"]["first_output_weight"]) == ("batch", 3), tm
     chat = {"model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
     endpoints = (("/v1/chat/completions", chat),
                  ("/v1/completions", {"model": MODEL_NAME, "prompt": "hi", "max_tokens": 1}),

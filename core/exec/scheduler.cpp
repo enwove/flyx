@@ -371,7 +371,10 @@ void Scheduler::publish_model() {
   m.backend = engine_->backend_name();
   m.drafter = engine_->drafter();
   m.draft_weights = engine_->draft_weights();
-  m.workload = engine_->workload_text();
+  m.workload_text = engine_->workload_text();
+  const plan::ReportedObjective objective = plan::reported_objective(engine_->options().workload);
+  m.workload = plan::workload_kind_name(objective.kind);
+  m.first_output_weight = objective.first_output_weight;
   m.chat_format = chat_.format();
   m.chat_ok = chat_.ok();
   m.chat_native = chat_.native();

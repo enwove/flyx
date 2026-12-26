@@ -1823,7 +1823,8 @@ exec::FusedBatchLaunch run_fused(size_t n, FusedLaunchLog* log, int refuse = -1,
 // (EngineOptions::workload, as the scheduler loads it) and the two facts the request carries
 // (GenerateRequest::workload, streams): the request's weight, else its workload's, else the load's weight, else the
 // load's workload's, where the workload is auto a streamed reply read as chat and a whole one as agent; the queue's
-// wait counted unless the workload in force is batch.  A weight of 0 that is given holds as any other does.
+// wait counted unless the workload in force is batch.  A weight of 0 that is given holds as any other does.  The
+// telemetry's model reports each load's objective as `flyx bench --json` records it.
 void check_reply_objective(const char* model, EngineOptions eo, const SchedulerOptions& so) {
   using Kind = plan::WorkloadKind;
   using Choice = plan::WorkloadChoice;
@@ -1833,11 +1834,21 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
     plan::ReplyObjective worth;
     const char* what;
   };
-  const auto resolves = [&](const Choice& load, const std::string& load_name, const std::vector<Asked>& asked) {
+  // A load's requests, and the load's objective as the telemetry's model reports it: the workload in force for a
+  // request with no choice of its own, and what that request's first output weighs when it is streamed.
+  const auto resolves = [&](const Choice& load, const std::string& load_name, const std::string& reported_workload,
+                            double reported_weight, const std::vector<Asked>& asked) {
     eo.workload = load;
     Scheduler sched(model, eo, so);
     std::string err;
     if (!sched.ok(&err)) return check(false, "the objective, " + load_name + ": " + err);
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
+    check(t.loaded && t.model.workload == reported_workload && t.model.first_output_weight == reported_weight,
+          "the objective, " + load_name + ": the telemetry's model reports workload " + t.model.workload +
+              ", first output weight " + std::to_string(t.model.first_output_weight));
     for (const Asked& a : asked) {
       GenerateRequest request;
       request.workload = a.request;
@@ -1853,7 +1864,7 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
   const GenerateRequest silent;
   check(silent.streams && !silent.workload.kind && !silent.workload.first_output_weight,
         "the objective: a request that says nothing has no choice of its own and is read as a stream");
-  resolves(none, "a load with no choice",
+  resolves(none, "a load with no choice", "auto", 10,
            {{none, true, {10.0, true}, "no choice, a stream read as chat"},
             {none, false, {0.0, true}, "no choice, a whole reply read as agent"},
             {{Kind::automatic}, true, {10.0, true}, "a request's auto"},
@@ -1865,7 +1876,7 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
             {{Kind::batch, 4.0}, true, {4.0, false}, "a request's weight over its batch's, whose queue rule holds"},
             {{Kind::chat, 0.0}, true, {0.0, true}, "a request's weight of 0 over its chat's 10"},
             {{std::nullopt, 0.0}, true, {0.0, true}, "a request's weight of 0 over a stream's 10"}});
-  resolves({Kind::batch, 3.0}, "a load of batch and weight 3",
+  resolves({Kind::batch, 3.0}, "a load of batch and weight 3", "batch", 3,
            {{none, true, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
             {none, false, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
             {{Kind::agent}, true, {0.0, true}, "a request's agent over all the load says"},
@@ -1875,16 +1886,16 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
             {{Kind::automatic}, false, {0.0, true}, "a request's auto, read by its stream"},
             {{std::nullopt, 2.0}, false, {2.0, false}, "a request's weight, the load's batch still in force"},
             {{std::nullopt, 0.0}, true, {0.0, false}, "a request's weight of 0 over the load's 3"}});
-  resolves({Kind::chat}, "a chat load",
+  resolves({Kind::chat}, "a chat load", "chat", 10,
            {{none, true, {10.0, true}, "the load's chat"},
             {none, false, {10.0, true}, "the load's chat"},
             {{Kind::agent}, true, {0.0, true}, "a request's agent"},
             {{std::nullopt, 0.0}, false, {0.0, true}, "a request's weight of 0 over the load's chat"}});
-  resolves({std::nullopt, 0.0}, "a load of weight 0 and no workload",
+  resolves({std::nullopt, 0.0}, "a load of weight 0 and no workload", "auto", 0,
            {{none, true, {0.0, true}, "the load's weight of 0, not auto's 10"},
             {none, false, {0.0, true}, "the load's weight of 0"},
             {{Kind::chat}, true, {10.0, true}, "a request's chat over the load's weight"}});
-  resolves({Kind::chat, 0.0}, "a load of chat and weight 0",
+  resolves({Kind::chat, 0.0}, "a load of chat and weight 0", "chat", 0,
            {{none, true, {0.0, true}, "the load's weight of 0 over its chat's 10"}});
 }
 

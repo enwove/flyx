@@ -297,6 +297,10 @@ ReplyObjective reply_objective(const WorkloadChoice& load, const WorkloadChoice&
   return out;
 }
 
+ReportedObjective reported_objective(const WorkloadChoice& load) {
+  return {workload_in_force(load, {}), reply_objective(load, {}, /*streams=*/true).first_output_weight};
+}
+
 uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPlan& wp, const HandPlanShape& shape,
                                   int phase, uint32_t active_classes_mask, bool kv_indexed) {
   const int eff_pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;

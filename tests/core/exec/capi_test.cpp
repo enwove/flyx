@@ -2,16 +2,26 @@
 // The C API (include/flyx/flyx.h) on the tiny model: a chat request is
 // rendered with the model file's template, or with the one the load options
 // give (chat_template), and the two give different prompts; a tool call
-// required together with a JSON answer is refused, the reader's words for it.
+// required together with a JSON answer is refused, the reader's words for it;
+// the objective's workload and first_output_weight are refused in the
+// server's words by a load and by each call that takes a request, and a
+// reply taken whole decodes a streamed one's tokens.  Behind the header
+// (capi_internal.h), a choice taken reaches the engine: a load's is its
+// options' and resolves a request that gives none; a request's, and
+// whole_reply as whether its reply streams, resolve the request the C API
+// builds.
 //
 //   capi_test TINY.flyx BACKEND
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "core/exec/capi_internal.h"
 #include "flyx/flyx.h"
 #include "tests/common/check.h"
 
@@ -150,6 +160,157 @@ void check_call_or_json(const char* model, const char* backend) {
   flyx_unload(engine);
 }
 
+// The objective's two arguments (docs/server.md, "The reply's objective"): a load takes each kind and a weight from 0
+// to 1e6, as the engine's own choice, and refuses any other value in the words the server answers a request's with; so
+// does each call that takes a request, on an engine loaded without a choice.  A request's choice and whole_reply are
+// what the engine resolves its objective from, and a reply the caller takes whole, under a choice of its own, decodes
+// the tokens of a streamed one.
+void check_workload(const char* model, const char* backend) {
+  using Kind = flyx::plan::WorkloadKind;
+  using Objective = flyx::plan::ReplyObjective;
+  const std::string bad_kind = "workload must be auto, chat, agent or batch";
+  const std::string bad_weight = "first_output_weight must be a number from 0 to 1e6";
+  const auto number = [](double weight) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%g", weight);
+    return std::string(b);
+  };
+  auto load = [&](const char* workload, const double* weight, flyx_error* e) {
+    flyx_load_options o{};
+    o.max_ctx = 256;
+    o.backend = backend;
+    o.speculative = 0;
+    o.workload = workload;
+    o.first_output_weight = weight;
+    return flyx_load(model, &o, e);
+  };
+  struct Choice {
+    const char* workload;
+    Kind kind;                     // what the engine holds it as
+    std::optional<double> weight;  // none: not given
+    Objective worth;               // a streamed request's that gives no choice of its own
+  };
+  for (const Choice& c : {Choice{"auto", Kind::automatic, {}, {10.0, true}},
+                          Choice{"chat", Kind::chat, 0.0, {0.0, true}}, Choice{"agent", Kind::agent, 1e6, {1e6, true}},
+                          Choice{"batch", Kind::batch, 2.5, {2.5, false}}}) {
+    flyx_error e{};
+    flyx_engine* engine = load(c.workload, c.weight ? &*c.weight : nullptr, &e);
+    const std::string what = std::string("a load with workload ") + c.workload + " and first_output_weight " +
+                             (c.weight ? number(*c.weight) : "none");
+    check(engine != nullptr, what + ": taken " + e.message);
+    if (!engine) continue;
+    const flyx::plan::WorkloadChoice& taken = engine->e->options().workload;
+    const Objective worth = engine->e->reply_objective(flyx::GenerateRequest{});
+    check(taken.kind == c.kind && taken.first_output_weight == c.weight && worth == c.worth,
+          what + ": the engine's choice, a request with none weighing " + number(worth.first_output_weight) +
+              (worth.queue_counts ? ", the queue's wait counted" : ", the queue's wait not counted"));
+    flyx_unload(engine);
+  }
+  for (const char* kind : {"fast", "", "Chat"}) {
+    flyx_error e{};
+    flyx_engine* engine = load(kind, nullptr, &e);
+    check(!engine && bad_kind == e.message, std::string("a load with workload \"") + kind + "\": refused (" +
+                                                e.message + ")");
+    flyx_unload(engine);
+  }
+  for (const double weight : {-1.0, 1000001.0, std::numeric_limits<double>::quiet_NaN(),
+                              std::numeric_limits<double>::infinity()}) {
+    flyx_error e{};
+    flyx_engine* engine = load(nullptr, &weight, &e);
+    check(!engine && bad_weight == e.message,
+          "a load with first_output_weight " + number(weight) + ": refused (" + e.message + ")");
+    flyx_unload(engine);
+  }
+
+  flyx_error e{};
+  flyx_engine* engine = load(nullptr, nullptr, &e);
+  if (!engine) return check(false, std::string("load for the objective's requests: ") + e.message);
+  flyx_session* s = flyx_session_new(engine);
+  const char* prompt = "The quick brown fox jumps";
+  const double minus_one = -1;
+  struct Refused {
+    const char* workload;
+    const double* weight;
+    const std::string* words;
+    const char* what;
+  };
+  for (const Refused& r : {Refused{"fast", nullptr, &bad_kind, "workload \"fast\""},
+                           Refused{nullptr, &minus_one, &bad_weight, "first_output_weight -1"}}) {
+    flyx_request rq{};
+    rq.text = prompt;
+    rq.max_new_tokens = 2;
+    rq.workload = r.workload;
+    rq.first_output_weight = r.weight;
+    flyx_error ge{}, se{}, ce{};
+    const int generated = flyx_generate(s, &rq, nullptr, nullptr, nullptr, &ge);
+    check(generated == -1 && *r.words == ge.message,
+          std::string("flyx_generate with ") + r.what + ": refused (" + ge.message + ")");
+    flyx_score_req sreq{};
+    sreq.continuation = " over the lazy dog";
+    flyx_score_result* scored = nullptr;
+    const int score_rc = flyx_score(s, &rq, &sreq, &scored, nullptr, &se);
+    check(score_rc == -1 && !scored && *r.words == se.message,
+          std::string("flyx_score with ") + r.what + ": refused (" + se.message + ")");
+    flyx_score_result_free(scored);
+    const flyx_capture_hook hook{0, "mlp.down_proj", 0, 1};
+    const int32_t last = -1;
+    const flyx_capture_req cap{&hook, 1, &last, 1, 0};
+    flyx_capture_result* captured = nullptr;
+    const int capture_rc = flyx_capture_activations(s, &rq, &cap, &captured, nullptr, &ce);
+    check(capture_rc == -1 && !captured && *r.words == ce.message,
+          std::string("flyx_capture_activations with ") + r.what + ": refused (" + ce.message + ")");
+    flyx_capture_result_free(captured);
+  }
+
+  auto tokens_of = [&](const flyx_request& rq, std::string* why) {
+    std::vector<int32_t> out;
+    auto on_event = [](const flyx_event* ev, void* user) -> int {
+      auto* tokens = static_cast<std::vector<int32_t>*>(user);
+      if (ev->kind == FLYX_EVENT_TEXT) tokens->insert(tokens->end(), ev->tokens, ev->tokens + ev->n_tokens);
+      return 0;
+    };
+    flyx_error ge{};
+    if (flyx_generate(s, &rq, on_event, &out, nullptr, &ge) != 0) *why += ge.message;
+    return out;
+  };
+  flyx_request streamed{};
+  streamed.text = prompt;
+  streamed.max_new_tokens = 8;
+  streamed.ignore_eos = 1;
+  flyx_request whole = streamed;
+  const double weight = 2.5;
+  whole.workload = "agent";
+  whole.first_output_weight = &weight;
+  whole.whole_reply = 1;
+  std::string why;
+  const std::vector<int32_t> plain = tokens_of(streamed, &why);
+  const std::vector<int32_t> taken_whole = tokens_of(whole, &why);
+  check(plain.size() == 8 && taken_whole == plain,
+        "a reply taken whole, an agent's at first_output_weight 2.5, decodes a streamed one's 8 tokens " + why);
+
+  // The request the C API builds for flyx_generate (and flyx_score and flyx_capture_activations), and what the engine
+  // resolves its reply's worth to on this load of no choice (auto).
+  const auto resolved = [&](const flyx_request& rq, flyx::Request* built, Objective* worth) {
+    std::string msg;
+    if (!flyx::build_capi_request(s, &rq, built, &msg)) return false;
+    *worth = engine->e->reply_objective(built->gen);
+    return true;
+  };
+  flyx::Request built;
+  Objective worth;
+  check(resolved(streamed, &built, &worth) && built.gen.streams && worth == Objective{10.0, true},
+        "a request with whole_reply 0 on an auto load: streamed, its first output weighing a chat's 10");
+  flyx_request read_whole = streamed;
+  read_whole.whole_reply = 1;
+  check(resolved(read_whole, &built, &worth) && !built.gen.streams && worth == Objective{0.0, true},
+        "a request with whole_reply 1 on an auto load: taken whole, its first output weighing an agent's 0");
+  check(resolved(whole, &built, &worth) && built.gen.workload.kind == Kind::agent &&
+            built.gen.workload.first_output_weight == 2.5 && worth == Objective{2.5, true},
+        "a request with workload agent and first_output_weight 2.5: its own choice, weighing 2.5");
+  flyx_session_free(s);
+  flyx_unload(engine);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -158,8 +319,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "usage: capi_test TINY.flyx BACKEND\n");
     return 2;
   }
-  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 9u,
-        "the library answers the header's API version (9)");
+  check(flyx_api_version() == FLYX_API_VERSION && FLYX_API_VERSION == 10u,
+        "the library answers the header's API version (10)");
   {
     flyx_load_options o{};
     o.max_ctx = 64;
@@ -213,6 +374,7 @@ int main(int argc, char** argv) {
   }
   check_handle_lifetime(argv[1], argv[2]);
   check_call_or_json(argv[1], argv[2]);
+  check_workload(argv[1], argv[2]);
   std::string err;
   const Prompt own = prompt_of(argv[1], argv[2], nullptr, &err);
   check(own.tokens > 0, "a chat request with the file's template: " + std::to_string(own.tokens) + " prompt tokens " +

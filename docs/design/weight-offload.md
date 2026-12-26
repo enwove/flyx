@@ -98,6 +98,9 @@ Two arguments choose the objective, each given for the load and for one request:
 | Who reads the replies | `--workload` | `"workload"` |
 | The weight itself | `--first-output-weight` | `"first_output_weight"` |
 
+The same two are `POST /v1/load`'s `"workload"` and `"first_output_weight"`, fields of `flyx_load_options` and
+`flyx_request`, and keywords of `flyx.Engine` and the `flyx.Session` methods.
+
 | Workload | The first output weighs | The queue's wait |
 |---|---|---|
 | `chat`: a person reading the stream | 10 (`plan::kChatFirstOutputWeight`) | counts |
@@ -113,14 +116,17 @@ else the load's, is `batch`: a weight given beside a workload replaces the workl
 The chat weight is finite so that no choice gives up a reply's whole time without bound for its first output: a stream
 slowed below its reader's pace makes them wait again.
 
-A request carries two facts to the engine: its own choice, which the server reads from the two fields, and whether
-its reply is streamed to its reader (`GenerateRequest::workload`, `streams`). `Engine::reply_objective` holds them
-against the load's `EngineOptions::workload` with `plan::reply_objective`: a request's objective is worked out there
-and nowhere else. A request of the command line or the C API carries no choice. One that generates is read as a
-stream: `flyx run`, `chat` and `flyx_generate` hand each token on as it comes, and `flyx bench` measures such a
-reply. A score or an activation capture, whose result is returned whole, is read whole by every entry point
-(`prepare_request`). The load says its choice in its log (`flyx-server: workload ...`, and `-v` on the command line),
-and `flyx bench --json` records it as `workload` and `first_output_weight`.
+A request carries two facts to the engine: its own choice, which the server reads from the two fields and the C API
+from `flyx_request`'s, and whether its reply is streamed to its reader (`GenerateRequest::workload`, `streams`).
+`Engine::reply_objective` holds them against the load's `EngineOptions::workload` with `plan::reply_objective`: a
+request's objective is worked out there and nowhere else. A request of the command line carries no choice and is
+read as a stream: `flyx run` and `chat` hand each token on as it comes, and `flyx bench` measures such a reply. One
+of `flyx_generate` is read as a stream unless its `whole_reply` says the caller takes it whole, as the Python binding
+says for a call with neither `on_text` nor `on_event`. A score or an activation capture, whose result is returned
+whole, is read whole by every entry point (`prepare_request`). The load says its choice in its log
+(`flyx-server: workload ...`, and `-v` on the command line), `flyx bench --json` records it as `workload` and
+`first_output_weight` (`plan::reported_objective`), `GET /v1/telemetry` reports it so in `model`, and `flyx monitor`
+shows it where its line has room.
 
 ## Output-head memory
 

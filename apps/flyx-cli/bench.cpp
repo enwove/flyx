@@ -90,14 +90,15 @@ nlohmann::json reply_record(const GenerateResult& res) {
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
+  const plan::ReportedObjective objective = plan::reported_objective(e.options().workload);
   nlohmann::json record = {{"model", a.model},
                            {"backend", e.backend_name()},
                            {"device", std::string(e.device().name)},
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
                            {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
-                           {"workload", plan::workload_kind_name(plan::workload_in_force(e.options().workload, {}))},
-                           {"first_output_weight", e.reply_objective(GenerateRequest{}).first_output_weight},
+                           {"workload", plan::workload_kind_name(objective.kind)},
+                           {"first_output_weight", objective.first_output_weight},
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},

@@ -264,9 +264,17 @@ fn render_general(ui: &mut Ui<'_>, lang: Lang, form: &mut LoadFormState, local: 
         );
     });
 
-    let set = [&form.kv_ram, &form.kv_gpu, &form.vram_reserve, &form.ram_reserve, &form.name]
-        .iter()
-        .any(|v| !v.trim().is_empty());
+    let set = [
+        &form.kv_ram,
+        &form.kv_gpu,
+        &form.vram_reserve,
+        &form.ram_reserve,
+        &form.workload,
+        &form.first_output_weight,
+        &form.name,
+    ]
+    .iter()
+    .any(|v| !v.trim().is_empty());
     let open = local.advanced_open.get_or_insert(set);
     kit::more(ui, &t(lang, "Advanced"), open, |ui| {
             fields(ui, |ui| {
@@ -282,6 +290,22 @@ fn render_general(ui: &mut Ui<'_>, lang: Lang, form: &mut LoadFormState, local: 
                 text_field(ui, lang, &mut form.name, "API model id", "the file's name", "");
                 text_field(ui, lang, &mut form.vram_reserve, "VRAM reserve", "auto", "GB left free on the GPU.");
                 text_field(ui, lang, &mut form.ram_reserve, "RAM reserve", "auto", "GB kept free in host RAM.");
+                select_field(
+                    ui,
+                    lang,
+                    &mut form.workload,
+                    "Workload",
+                    &[("", "auto"), ("chat", "chat"), ("agent", "agent"), ("batch", "batch")],
+                    "Who reads the replies. Auto: by whether they stream.",
+                );
+                text_field(
+                    ui,
+                    lang,
+                    &mut form.first_output_weight,
+                    "First output weight",
+                    "the workload's",
+                    "How much the wait for the first output counts beside the whole reply.",
+                );
             });
     });
 }

@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -144,6 +145,57 @@ void test_saved_load_settings() {
   const flyx::EngineOptions open = restored({{"model", "m"}}, {});
   check(open.lookup && !open.lookup_given && !open.draft_trees_given,
         "lookup and draft_trees, not chosen, are not taken for a choice (FLYX_LOOKUP and FLYX_DRAFT_TREES still count)");
+}
+
+// POST /v1/load's workload and first_output_weight over a server started with --workload chat --first-output-weight
+// 3: each one given replaces the server's, absent or null keeps it, a weight "auto" drops the server's, and a value a
+// request could not give is refused in the words a request's is (read_workload).
+void test_load_workload() {
+  using ojson = nlohmann::ordered_json;
+  using Kind = flyx::plan::WorkloadKind;
+  flyx::EngineOptions cli;
+  cli.workload.kind = Kind::chat;
+  cli.workload.first_output_weight = 3.0;
+  std::string err;
+  auto takes = [&](const ojson& j, Kind kind, std::optional<double> weight) {
+    ModelHost::Want w;
+    return want_from_json(j, cli, &w, &err) && w.eo.workload.kind == kind &&
+           w.eo.workload.first_output_weight == weight;
+  };
+  check(takes({{"model", "m"}}, Kind::chat, 3) &&
+            takes({{"model", "m"}, {"workload", nullptr}, {"first_output_weight", nullptr}}, Kind::chat, 3),
+        "workload and first_output_weight absent or null: the server's --workload and --first-output-weight");
+  check(takes({{"model", "m"}, {"workload", "agent"}}, Kind::agent, 3) &&
+            takes({{"model", "m"}, {"workload", "auto"}}, Kind::automatic, 3),
+        "a workload alone replaces the server's, the server's weight kept");
+  check(takes({{"model", "m"}, {"first_output_weight", 0}}, Kind::chat, 0),
+        "a first_output_weight of 0 alone replaces the server's, the server's workload kept");
+  check(takes({{"model", "m"}, {"workload", "batch"}, {"first_output_weight", 2.5}}, Kind::batch, 2.5),
+        "a workload and a first_output_weight: both the load's");
+  check(takes({{"model", "m"}, {"first_output_weight", "auto"}}, Kind::chat, std::nullopt) &&
+            takes({{"model", "m"}, {"workload", "agent"}, {"first_output_weight", "auto"}}, Kind::agent, std::nullopt),
+        "a first_output_weight \"auto\": no weight, the server's dropped (the workload's own holds)");
+  for (const ojson& bad : {ojson("fast"), ojson(""), ojson(1)}) {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"workload", bad}}, cli, &w, &err) &&
+              err == "workload must be auto, chat, agent or batch",
+          "workload " + bad.dump() + " refused in a request's words: " + err);
+  }
+  {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"workload", "fast"}, {"first_output_weight", "auto"}}, cli, &w, &err) &&
+              err == "workload must be auto, chat, agent or batch",
+          "workload \"fast\" beside a first_output_weight \"auto\" refused in a request's words: " + err);
+  }
+  for (const ojson& bad : {ojson(-1), ojson("2"), ojson("Auto"), ojson(1000001)}) {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"first_output_weight", bad}}, cli, &w, &err) &&
+              err == "first_output_weight must be a number from 0 to 1e6",
+          "first_output_weight " + bad.dump() + " refused in a request's words: " + err);
+  }
 }
 
 void test_chat_kwargs() {
@@ -1137,6 +1189,7 @@ int main() {
   test_load_auto();
   test_load_prefer();
   test_saved_load_settings();
+  test_load_workload();
   test_chat_kwargs();
   test_dns_rebinding_and_lan_hosts();
   test_forwarded_and_management_policy();
