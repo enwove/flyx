@@ -28,6 +28,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
   // A run starts at the chain a drafter was trained to draft; a drafter of no known chain starts none.
   run_widths_.assign(size_t(n_drafters), INT_MAX);
+  runs_.assign(size_t(n_drafters), RunState{});
   for (size_t d = 0; trained_chains && d < trained_chains->size() && d < run_widths_.size(); ++d)
     if ((*trained_chains)[d] > 0) run_widths_[d] = (*trained_chains)[d];
   priced_.engine = costs;
@@ -108,8 +109,7 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   for (auto& st : stoppers_) st.begin();
   run_drafter_ = -1;
   run_width_ = 0;
-  run_skips_ = 0;
-  wide_run_tok_ = wide_run_ms_ = alt_run_tok_ = alt_run_ms_ = 0;  // each reply judges its own text
+  for (RunState& rs : runs_) rs = RunState{};  // each reply judges its own text
   full_runs_ = wide_rounds_ = 0;
   wide_need_ = kWideNeed;
   wide_tokens_ = wide_ms_ = 0;
@@ -193,14 +193,38 @@ double RoundChooser::Priced::cost(size_t round, int context) const {
 
 bool RoundChooser::Priced::learned(size_t round) const {
   if (!engine || engine->learned(round)) return true;
-  if (owner && owner->adaptive_on_ && drafters && owner->widths_ && round < drafters->size() &&
-      round < owner->widths_->size()) {
+  if (owner && drafters && owner->widths_ && round < drafters->size() && round < owner->widths_->size()) {
     const int d = (*drafters)[round];
     const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
-    if (chain && owner->adaptive_for(d) && (*owner->widths_)[round] <= owner->stoppers_[size_t(d)].max_width())
+    if (!chain) return false;
+    const int w = (*owner->widths_)[round];
+    if (owner->adaptive_on_ && owner->adaptive_for(d) && w <= owner->stoppers_[size_t(d)].max_width())
+      return true;
+    // A wider chain past the drafter's trained chain that run-widening has already measured as losing is
+    // re-probed on run-widening's exponential backoff schedule rather than via separate wider_probe rounds.
+    if (w > owner->run_width(d) && !owner->runs_pay(d))
       return true;
   }
   return false;
+}
+
+void RoundChooser::release_run_probe(const RoundChoice& round) {
+  if (!is_wide_chain(round)) return;
+  RunState& rs = runs_[size_t(round.drafter)];
+  if (rs.probe_in_flight > 0) --rs.probe_in_flight;
+  if (rs.probe_in_flight == 0 && rs.probe_gap > 0) {
+    rs.skips = std::min(kRunProbeMax, std::max(rs.skips, rs.probe_gap));
+    rs.probe_gap = 0;
+  }
+}
+
+void RoundChooser::clear_run_in_flight() {
+  for (RunState& rs : runs_) {
+    if (rs.probe_in_flight > 0 && rs.probe_gap > 0)
+      rs.skips = std::min(kRunProbeMax, std::max(rs.skips, rs.probe_gap));
+    rs.probe_in_flight = 0;
+    rs.probe_gap = 0;
+  }
 }
 
 bool RoundChooser::looks_up(size_t context) const {
@@ -229,7 +253,10 @@ bool RoundChooser::runs_alone(size_t i) const {
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
   out->clear();
   context_ = static_cast<int>(tokens.size());
-  if (in_flight == 0) spec_.clear_in_flight();
+  if (in_flight == 0) {
+    spec_.clear_in_flight();
+    clear_run_in_flight();
+  }
   int max_lookup = -1;  // lookup rounds: up to the widest the proposal fills
   if (in_flight == 0 && looks_up(tokens.size())) {
     lookup_.sync(tokens);
@@ -266,7 +293,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
   size_t pref = static_cast<size_t>(spec_.preview(context_, FLYX_MAX_ROWS - 1, true, &forced, &untried));
   bool widened = false;
   if (!forced && run_drafter_ >= 0 && (*drafters_)[pref] == run_drafter_ &&
-      (runs_pay() || run_skips_ >= kRunProbe)) {  // a run: one width wider than its round (or hold max widened width)
+      can_widen_run(run_drafter_)) {  // a run: one width wider than its round (or hold max widened width)
     size_t wider = pref;
     for (size_t i = 0; i < widths_->size(); ++i)
       if ((*drafters_)[i] == run_drafter_ && !spec_.is_tree(i) && (*widths_)[i] > run_width_ &&
@@ -291,7 +318,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
   // An intra-round stopping plan (adaptive) for a model drafter's chains (never a tree's).  A run widened past what the
   // drafter's adaptive round reaches (e.g., a stretched DFlash2 width past its trained block) keeps its fixed width while the run holds.
   const bool in_wide_run =
-      widened || (!forced && run_drafter_ >= 0 && run_drafter_ == pref_drafter &&
+      widened || (!forced && run_drafter_ >= 0 && run_drafter_ == pref_drafter && can_widen_run(run_drafter_) &&
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
@@ -365,6 +392,16 @@ void RoundChooser::commit(const RoundChoice& choice, int in_flight, int room) {
   if (!cycle_.empty()) {
     ++cycled_;
     return;
+  }
+  if (is_wide_chain(choice)) {
+    RunState& rs = runs_[size_t(choice.drafter)];
+    if (!rs.pays()) {
+      ++rs.probe_in_flight;
+      if (rs.skips > 0) {
+        rs.probe_gap = std::max(rs.probe_gap, rs.skips);
+        rs.skips = 0;
+      }
+    }
   }
   spec_.commit(choice.index, context_);
 }
@@ -480,27 +517,52 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
     const int run_w = run_width(round.drafter);
-    if (chains && !round.adaptive && round.width > run_w) {  // a wider round against the narrow one
-      double alt_cost = 0;
-      for (size_t i = 0; i < widths_->size(); ++i)
-        if ((*drafters_)[i] == round.drafter && !spec_.is_tree(i) && (*widths_)[i] <= run_w)
-          alt_cost = spec_.cost(i, at);  // the widest of the drafter's up to its run width (widths ascend)
-      if (alt_cost > 0) {
-        wide_run_tok_ = kRunDecay * wide_run_tok_ + accepted + 1;
-        wide_run_ms_ = kRunDecay * wide_run_ms_ + spec_.cost(round.index, at);
-        alt_run_tok_ = kRunDecay * alt_run_tok_ + std::min(accepted, run_w) + 1;
-        alt_run_ms_ = kRunDecay * alt_run_ms_ + alt_cost;
+    if (learn) {
+      if (is_wide_chain(round)) {  // a wider round against the narrow one
+        RunState& rs = runs_[size_t(round.drafter)];
+        if (rs.probe_in_flight > 0) --rs.probe_in_flight;
+        const int gap = std::max(rs.probe_gap, rs.skips);
+        const bool was_backoff_probe = !rs.pays() && gap >= rs.probe;
+        double alt_cost = 0;
+        for (size_t i = 0; i < widths_->size(); ++i)
+          if ((*drafters_)[i] == round.drafter && !spec_.is_tree(i) && (*widths_)[i] <= run_w)
+            alt_cost = spec_.cost(i, at);  // the widest of the drafter's up to its run width (widths ascend)
+        if (alt_cost > 0) {
+          const double wide_cost = spec_.cost(round.index, at);
+          const double decay = std::pow(kRunDecay, static_cast<double>(gap + 1));
+          const double wide_tok = static_cast<double>(accepted + 1);
+          const double alt_tok = static_cast<double>(std::min(accepted, run_w) + 1);
+          rs.wide_tok = decay * rs.wide_tok + wide_tok;
+          rs.wide_ms = decay * rs.wide_ms + wide_cost;
+          rs.alt_tok = decay * rs.alt_tok + alt_tok;
+          rs.alt_ms = decay * rs.alt_ms + alt_cost;
+          const bool round_paid = wide_tok * alt_cost >= alt_tok * wide_cost;
+          if (rs.pays() || round_paid)
+            rs.probe = kRunProbe;
+          else if (was_backoff_probe)
+            rs.probe = std::min(kRunProbeMax, rs.probe * 2);
+        }
+        rs.skips = 0;
+        rs.probe_gap = 0;
       }
-      run_skips_ = 0;
+      const bool run = chains && eff_w >= run_w && accepted >= eff_w - 1;
+      if (run && eff_w == run_w && size_t(round.drafter) < runs_.size()) {
+        RunState& rs = runs_[size_t(round.drafter)];
+        if (!rs.pays() && rs.probe_in_flight == 0) rs.skips = std::min(rs.skips + 1, kRunProbeMax);
+      }
+      run_drafter_ = run ? round.drafter : -1;
+      run_width_ = run ? eff_w : 0;
+    } else {
+      release_run_probe(round);
     }
-    const bool run = chains && eff_w >= run_w && accepted >= eff_w - 1;
-    if (run && eff_w == run_w && !runs_pay()) ++run_skips_;  // a run not widened (it did not pay)
-    run_drafter_ = run ? round.drafter : -1;
-    run_width_ = run ? eff_w : 0;
   } else if (!round.lookup) {
     spec_.release(round.index);
+    release_run_probe(round);
   }
-  if (in_flight == 0) spec_.clear_in_flight();
+  if (in_flight == 0) {
+    spec_.clear_in_flight();
+    clear_run_in_flight();
+  }
   // Text that also appears earlier, where a lookup round pays: launch nothing more until the round ahead is read,
   // then draft by lookup from where it ends.  Not where the session's rounds go out among other sessions' and those
   // leave a lookup round no rows.

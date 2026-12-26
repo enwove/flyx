@@ -223,6 +223,58 @@ void the_controller_probes_a_wider_chain() {
   check(again == 0, "  read at 40 ms and accepting nothing: not tried again (" + std::to_string(again) + ")");
 }
 
+// An unlearned wider chain that stays unlearned across repeated wider_probe rounds (e.g. untimed/batched) backs off
+// exponentially (kWiderProbe -> 2x -> 4x -> kWiderProbeMax), and resets once it becomes learned.
+void wider_probe_backs_off_while_unlearned() {
+  const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, -1, 1};
+  const std::vector<double> load = {10.0, 11.0, 40.0};
+  RoundCosts costs;
+  costs.reset(load, nullptr, 64, &narrower);
+  SpecController spec;
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  std::vector<int> gaps;
+  int between = 0;
+  bool seen_first = false;
+  for (int k = 0; k < 420 && gaps.size() < 4; ++k) {
+    const int r = spec.preview(100);
+    spec.commit(static_cast<size_t>(r), 100);
+    if (r == 2) {
+      if (seen_first) gaps.push_back(between);
+      seen_first = true;
+      between = 0;
+      spec.observe(2, 0);  // never observe costs for r == 2: stays unlearned
+    } else {
+      if (seen_first) ++between;
+      if (r >= 0 && widths[static_cast<size_t>(r)] > 0) {
+        spec.observe(static_cast<size_t>(r), widths[static_cast<size_t>(r)]);
+        costs.observe(static_cast<size_t>(r), 100, 11.0);
+      }
+    }
+  }
+  const std::vector<int> want = {2 * SpecController::kWiderProbe, 4 * SpecController::kWiderProbe,
+                                 SpecController::kWiderProbeMax, SpecController::kWiderProbeMax};
+  check(seen_first && gaps == want, "unlearned wider_probe backs off exponentially (32 -> 64 -> 128 -> 128)");
+  // Once learned and later invalidated by layout_changed(), backoff resets to kWiderProbe.
+  for (int k = 0; k < 20; ++k) costs.observe(2, 100, 12.0);
+  spec.commit(2, 100);  // learned(2) == true -> resets wider_probe_gap_[2] to kWiderProbe
+  costs.layout_changed();
+  int after_reset = 0;
+  bool reprobed = false;
+  for (int k = 0; k < 30; ++k) {
+    const int r = spec.preview(64);
+    spec.commit(static_cast<size_t>(r), 64);
+    if (r == 2) {
+      reprobed = true;
+      break;
+    }
+    ++after_reset;
+    if (r >= 0 && widths[static_cast<size_t>(r)] > 0)
+      spec.observe(static_cast<size_t>(r), widths[static_cast<size_t>(r)]);
+  }
+  check(reprobed && after_reset == SpecController::kWiderProbe,
+        "wider_probe backoff resets to kWiderProbe once learned (" + std::to_string(after_reset) + ")");
+}
+
 // A layout change (an expert rebalance) forgets what the rounds read: the controller reads them again (learned() false)
 // and a short context's cost is the load's again; at the long context they were read, each keeps the cost per token
 // they measured, a prior that locks nothing out (faster rounds after the change are learned in a few readings).
@@ -339,6 +391,7 @@ int main() {
   heat_convergence_tracks_faster_wider_round();
   an_unread_wider_round_scales_down();
   the_controller_probes_a_wider_chain();
+  wider_probe_backs_off_while_unlearned();
   a_layout_change_keeps_the_context_growth();
   a_tree_costs_no_less_than_its_chain();
   a_slow_tree_gives_way();

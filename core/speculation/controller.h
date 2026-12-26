@@ -171,7 +171,8 @@ class RoundCostModel {
 // chain of 1 chosen for 148 rounds of 151 at 32K tokens).  So where the chosen chain's deepest draft is accepted at
 // least kWiderAccept of the time (by the moving average, after kWiderSeen rounds' worth of counts there: low
 // acceptance, prose, never probes), the drafter's next wider chain drafts once in its place (a forced round: a fixed
-// width), at most once every kWiderProbe rounds while its cost stays untaught.  A width never changes the output.
+// width), backing off exponentially from kWiderProbe up to kWiderProbeMax while its cost stays untaught (resetting
+// once learned or preferred).  A width never changes the output.
 //
 // A drafter's tree (FLYX_DRAFT_TREE) is its chain of a trunk's drafts and
 // branches: a trunk of trunks[i] drafts every round (EAGLE-4's), or as many as
@@ -226,7 +227,7 @@ class SpecController {
   // each plain round contributes that share of its measured cost).  Initial drafting before the first fallback to
   // plain sits outside this retry budget: about 2.5% of a 256-token request at 0% acceptance.
   static constexpr double kRetryShare = 0.05;
-  static constexpr int kWiderProbe = 16;
+  static constexpr int kWiderProbe = 16, kWiderProbeMax = 128;
   static constexpr double kWiderAccept = 0.5, kWiderSeen = 4.0;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
@@ -315,6 +316,7 @@ class SpecController {
   SharedTokens* shared_ = nullptr;             // the engine's sessions' trees' branches
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
   std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
+  std::vector<int> wider_probe_gap_;         // per round: rounds before next wider_probe (kWiderProbe..kWiderProbeMax)
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                   // per drafter: rounds chosen since it last drafted

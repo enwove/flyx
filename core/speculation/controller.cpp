@@ -33,6 +33,7 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   reach_sum_.assign(rounds, {});
   reach_n_.assign(rounds, {});
   since_.assign(rounds, kWiderProbe);
+  wider_probe_gap_.assign(rounds, kWiderProbe);
   if (!shared) {
     own_ = std::make_unique<SharedTokens>();
     own_->resize(rounds);
@@ -233,7 +234,7 @@ int SpecController::wider_probe(size_t best, int max_width) const {
     if ((*drafters_)[i] == d && !tree(i) && (*widths_)[i] > w && (*widths_)[i] <= max_width &&
         (wider < 0 || (*widths_)[i] < (*widths_)[size_t(wider)]))
       wider = static_cast<int>(i);
-  if (wider < 0 || costs_->learned(size_t(wider)) || since_[size_t(wider)] < kWiderProbe) return -1;
+  if (wider < 0 || costs_->learned(size_t(wider)) || since_[size_t(wider)] < wider_probe_gap_[size_t(wider)]) return -1;
   const int deepest = std::min(w, kPositions) - 1;
   if (rounds_[size_t(d)][size_t(deepest)] < kWiderSeen || accept_[size_t(d)][size_t(deepest)] < kWiderAccept)
     return -1;
@@ -326,9 +327,19 @@ void SpecController::commit(size_t round, int context) {
     if (it != untried_.end()) untried_.erase(it);
     if (size_t(drafter) < in_flight_.size()) ++in_flight_[size_t(drafter)];
   }
+  if (costs_ && drafter >= 0 && !tree(round)) {
+    if (costs_->learned(round)) {
+      wider_probe_gap_[round] = kWiderProbe;
+    } else if (since_[round] >= wider_probe_gap_[round]) {
+      const int best = best_round(drafter, false, false, context, kAnyWidth, false);
+      wider_probe_gap_[round] = best >= 0 && (*widths_)[size_t(best)] < (*widths_)[round]
+                                    ? std::min(kWiderProbeMax, wider_probe_gap_[round] * 2)
+                                    : kWiderProbe;
+    }
+  }
   for (size_t i = 0; i < widths_->size(); ++i) {
     if (tree(i) && (*drafters_)[i] == drafter) shared_->tree_launched(i, i == round);
-    since_[i] = i == round ? 0 : std::min(since_[i] + 1, kWiderProbe);
+    since_[i] = i == round ? 0 : std::min(since_[i] + 1, kWiderProbeMax);
   }
   for (int d = 0; d < static_cast<int>(idle_.size()); ++d) {
     if (d == drafter) {

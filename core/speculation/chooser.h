@@ -100,6 +100,8 @@ class RoundChooser {
   // Rounds in a row that put no draft of a drafter's to the test at a position, after which the scheduler's
   // candidates rate that draft by the drafter estimate (shared_tokens).
   static constexpr int kUnreadRounds = 2;
+  // Base and maximum re-probe intervals (in skipped runs) when a drafter's wider runs do not pay (16 -> 32 -> 64 -> 128).
+  static constexpr int kRunProbe = 16, kRunProbeMax = 128;
 
   // The rounds to choose from (plan::Plans): round i verifies widths[i] drafts
   // of drafter drafters[i] (-1: none, plain decoding) at its measured cost.
@@ -201,11 +203,13 @@ class RoundChooser {
   void cut(size_t n) {
     lookup_.cut(n);
     spec_.clear_in_flight();
+    clear_run_in_flight();
   }
   // The sequence is gone (after an error).
   void forget() {
     lookup_.reset();
     spec_.clear_in_flight();
+    clear_run_in_flight();
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
@@ -316,21 +320,42 @@ class RoundChooser {
   // round (its own estimate, which an adaptive round reaching no further than the run went would replace).
   // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
   // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
-  // over the last ten or so such rounds of the reply; wider rounds that give fewer tokens a millisecond stop it (prose
-  // and lists on the 27B, where a near-whole chain of 7 says little of the drafts past it), with a try every kRunProbe
-  // runs.
-  static constexpr int kRunProbe = 16;
+  // over the last ten or so such rounds of the reply (aged across skipped runs so regime flips recover on a single
+  // winning probe); wider rounds that give fewer tokens a millisecond stop it (prose and lists on the 27B, where a
+  // near-whole chain of 7 says little of the drafts past it), backing off exponentially from kRunProbe up to
+  // kRunProbeMax (one probe in flight at a time) on consecutive losing probes and resetting immediately if a probe pays
+  // or a new reply begins.
   static constexpr double kRunDecay = 0.9;
+  struct RunState {
+    double wide_tok = 0, wide_ms = 0, alt_tok = 0, alt_ms = 0;
+    int skips = 0;            // skipped runs at run_w since the last wider round or probe launch
+    int probe = kRunProbe;    // current re-probe interval while !pays() (kRunProbe..kRunProbeMax)
+    int probe_gap = 0;        // skipped runs accumulated before the in-flight backoff probe
+    int probe_in_flight = 0;  // wider-chain probes committed while !pays() and not yet read
+    bool pays() const { return wide_ms <= 0 || wide_tok * alt_ms >= alt_tok * wide_ms; }
+    bool probe_due() const { return probe_in_flight == 0 && skips >= probe; }
+    bool can_widen() const { return pays() || probe_due(); }
+  };
   // Per drafter, the drafts a round must reach to start a run: configure()'s trained chains (Model::block_drafts),
   // INT_MAX for a drafter the chooser was not told of (no runs: nothing says where its training ends).
   std::vector<int> run_widths_;
+  std::vector<RunState> runs_;  // per drafter
   int run_width(int drafter) const {
     return drafter >= 0 && size_t(drafter) < run_widths_.size() ? run_widths_[size_t(drafter)] : INT_MAX;
   }
   int run_drafter_ = -1, run_width_ = 0;  // the last round's drafter and width when it was such a run, else -1
-  double wide_run_tok_ = 0, wide_run_ms_ = 0, alt_run_tok_ = 0, alt_run_ms_ = 0;
-  int run_skips_ = 0;
-  bool runs_pay() const { return wide_run_ms_ <= 0 || wide_run_tok_ * alt_run_ms_ >= alt_run_tok_ * wide_run_ms_; }
+  bool runs_pay(int drafter) const {
+    return drafter < 0 || size_t(drafter) >= runs_.size() || runs_[size_t(drafter)].pays();
+  }
+  bool can_widen_run(int drafter) const {
+    return drafter >= 0 && size_t(drafter) < runs_.size() && runs_[size_t(drafter)].can_widen();
+  }
+  bool is_wide_chain(const RoundChoice& r) const {
+    return !r.lookup && !r.adaptive && r.drafter >= 0 && size_t(r.drafter) < runs_.size() && !spec_.is_tree(r.index) &&
+           r.width > run_width(r.drafter);
+  }
+  void release_run_probe(const RoundChoice& round);
+  void clear_run_in_flight();
   // What a drafter's adaptive rounds cost against what the controller prices them at.  A drafter that drafts in
   // parallel teaches no round's cost from its adaptive rounds that stop early (they pay for the whole draft block, PR
   // #83: RoundChoice::measures_fixed_cost), so the controller prices them at the load's timings, taken at 64 tokens,
