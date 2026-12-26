@@ -271,6 +271,7 @@ void test_sampling_family() {
   test_select();
   test_logprobs_rows();
   test_selector_walk_pairs();
+  test_selector_tree_pairs();
   test_accept();
 }
 
@@ -339,6 +340,7 @@ void run_shard_blocks() {
   test_grouped_conv();
   test_select();
   test_selector_walk_pairs();
+  test_selector_tree_pairs();
   test_stop_decide();
   test_dspine();
   test_sample();
