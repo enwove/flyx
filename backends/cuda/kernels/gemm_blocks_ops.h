@@ -30,9 +30,12 @@ const BlockOps* block_ops_iq_high(int dtype);  // IQ3_XXS IQ3_S IQ4_NL IQ4_XS
 // The most rows of the dp4a configurations compiled with the GLU (Launch::glu): each, one part of the rows and not in
 // windows, has another kernel beside its own, in gemm_blocks_round_glu.cu.  round_glu: a round's launch in
 // configuration cfg that writes the GLU too; false, nothing run, for the gate run's own launch where gate and up
-// are runs of their own (the plain kernel's).
-constexpr int kRoundGluRows = 4;
+// are runs of their own (the plain kernel's).  round_glu_fits: whether dtype in cfg is compiled for GLU, covers a
+// 64-column group in one pass when require_one_pass is set (rows > 1), and fits opt-in dynamic shared memory when
+// K > 0 and rows are staged.
+constexpr int kRoundGluRows = 8;
 bool round_glu(int cfg, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
+bool round_glu_fits(int dtype, int cfg, int K, bool require_one_pass);
 using RoundFn = void (*)(int kernel, int cfg, const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate,
                          const Launch& L);
 RoundFn round_ops_legacy(int dtype);

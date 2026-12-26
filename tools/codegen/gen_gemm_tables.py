@@ -328,6 +328,11 @@ ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round
 # +0.7% decode with the stack, 4 and 8 rows none (the side stream takes the narrow runs as well); the stacks of
 # rounds of 3 to 16 rows were 55 of the 70 MB (uncompressed, sm_80/89/120) of the stack kernels' code.
 ROUND_STACK_ROWS = 2
+# The most rows of a round whose dp4a gate|up GEMM may fuse its GLU (gemm_blocks_ops.h kRoundGluRows); multi-row
+# rounds (2..ROUND_GLU_ROWS) take only one-pass 64-column configurations (warps * eff_columns >= 64), where block
+# types with Unit > 32 bytes resolve columns = 0 to 2 (gemm_blocks_round_impl.cuh kRoundColumns<F, 0>).
+ROUND_GLU_ROWS = 8
+ROUND_UNIT_OVER_32 = frozenset({"Q2_K", "Q3_K", "Q5_K", "Q6_K"})
 
 
 def round_key(d: dict) -> tuple:
@@ -1337,8 +1342,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                             if (not types or dt in types) and lo <= rows <= hi and n <= nmax:
                                 blocks_q8[bi][di] |= 1 << cfg
                                 break
-        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
-        # in rounds of at most ROUND_STACK_ROWS rows)
+        # blocks_round (exact first-match, plus GLU at rows == 1 or one-pass rows <= ROUND_GLU_ROWS & N >= 128, and
+        # stack at 2048 < N <= 65536 with S != 2 in rounds of at most ROUND_STACK_ROWS rows)
         # The GPU whose own table holds a list takes its first rule that matches; another GPU that takes the list (its
         # table inherits it, or it runs the table as its architecture's) the first that is not the own GPU's (own).
         lists = [resolve(sid, "blocks_round") for sid in bskus]
@@ -1352,11 +1357,13 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                             if (not types or dt in types) and lo <= rows <= hi and nmin < n <= nmax:
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
-                                    r_cfg, _, _, _, s_cfg, p_cfg = c.rounds[cfg]
+                                    r_cfg, c_cfg, _, nw_cfg, s_cfg, p_cfg = c.rounds[cfg]
                                     if 2048 < n <= 65536 and s_cfg != 2 and rows <= ROUND_STACK_ROWS:
                                         round_stack[bi][di] |= 1 << cfg
-                                    if rows == 1 and n >= 128 and s_cfg != 2 and p_cfg == 1 and r_cfg <= 4:
-                                        round_glu[bi][di] |= 1 << cfg
+                                    eff_c = c_cfg if c_cfg else (2 if dt in ROUND_UNIT_OVER_32 else 4)
+                                    if s_cfg != 2 and p_cfg == 1 and r_cfg <= ROUND_GLU_ROWS and n >= 128:
+                                        if rows == 1 or (rows <= ROUND_GLU_ROWS and nw_cfg * eff_c >= 64):
+                                            round_glu[bi][di] |= 1 << cfg
                                 elif eng == 1:
                                     round_tc[bi][di] |= 1 << (0 if rows <= 8 else 1)
                                 elif eng == 2:

@@ -306,23 +306,33 @@ void gemm_blocks_round_q8_stack(const BlockMat* W, int n, int K, float* y, int l
   }
 }
 
-bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L) {
-  // One row (decoding): a group a block lost to the GEMM and k_swiglu apart at 3 and 4 rows for most block types and
-  // at 2 for some (Q6_K 2 rows 106.7 against 95.9 us), and drafted rounds of 2 to 4 rows lost 1-2.5% on the 27B;
-  // the kernel takes up to kRoundGluRows.
-  if (!opts(L).round_glu || !L.scratch || n < 1 || rows != 1 || I % 64 || size_t(I) > L.scratch->q8_glu_cap)
+bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L, int K) {
+  // Single-row decode takes any dp4a GLU configuration (one part, not windowed). Multi-row rounds (2..kRoundGluRows)
+  // fuse stacked gate|up (n == 1) only when a block covers all 64 group columns in one pass (NW * effC >= 64, e.g.
+  // r2x4x0s16 / r8x0x0s16) and staged rows fit opt-in SMEM, preventing multi-pass (R=2..4, NW=8) regressions and
+  // unstaged fallbacks while eliminating k_swiglu_vec4 + dead FP32 gate|up writes.
+  if (!opts(L).round_glu || !L.scratch || n < 1 || n > 2 || rows < 1 || rows > kRoundGluRows || I % 64 ||
+      size_t(rows) * size_t(I) > L.scratch->q8_glu_cap)
     return false;
+  if (rows > 1 && n != 1) return false;
   // Fused RoundGlu launches one CTA per 32-output group (I / 32 CTAs total).  When that leaves SMs idle, unfused
   // gemm_presplit + swiglu_split launches more CTAs while preserving bit-identical K reduction order and 8-bit rows.
   if (I / 32 < device_sm_count()) return false;
   int columns = 0;
   for (int i = 0; i < n; ++i) {
     // a run after the first that could share a launch with the one before (gemm_blocks_staged_runs): none
-    if (!W[i].q8 || (i > 0 && W[i].rows <= kStackNextColumns)) return false;
+    if (!W[i].q8 || (i > 0 && W[i].rows <= kStackNextColumns) || (n == 2 && W[i].rows != I)) return false;
     const tables::BlocksRoundRule& r = launch_round_rule(L, W[i].dtype, W[i].rows, rows);
     if (r.kernel != 0 || kRoundWindows[r.cfg] || kRoundParts[r.cfg] != 1 || kRoundRows[r.cfg] > kRoundGluRows ||
         rows > kRoundRows[r.cfg])
       return false;
+    const bool glu_run = (n == 1) || (i == n - 1);
+    if (glu_run) {
+      if (!gemm_blocks_round_glu_compiled(W[i].dtype, r.cfg) || !round_glu_fits(W[i].dtype, r.cfg, K, rows > 1))
+        return false;
+    } else if (!gemm_blocks_round_cfg_compiled(W[i].dtype, r.cfg)) {
+      return false;
+    }
     columns += W[i].rows;
   }
   return columns == 2 * I;

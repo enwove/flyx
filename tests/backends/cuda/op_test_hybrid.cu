@@ -2492,7 +2492,7 @@ void test_dense_cpu_mlp_exact() {
 
         // 1. GPU fused path (RoundGlu when eligible, else swiglu_split, exact=true).
         rmsnorm_split(d_x_fused, H, d_norm_w, 0.f, 1e-6f, R, H, L, true);
-        if (gemm_blocks_round_glu_takes(&w_gu_stacked, 1, R, I, L)) {
+        if (gemm_blocks_round_glu_takes(&w_gu_stacked, 1, R, I, L, H)) {
           saw_round_glu = true;
           const RoundGlu glu{d_proj, 2 * I, I, FLYX_MOE_SWIGLU, true};
           Launch gu = L;

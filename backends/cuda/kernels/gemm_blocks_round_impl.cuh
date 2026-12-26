@@ -163,14 +163,15 @@ struct RoundColumns {
       for (int c = 0; c < C; ++c) acc[r][c] = 0.f;
   }
   // The columns' sums with the round's rows (a: their 8-bit values [rows][K], da: the scales [rows][K / 32], sa: the
-  // sums [rows][K / 16]), into y [rows][ldy] at columns n0 .. (those below N).
+  // sums [rows][K / 16]), into y [rows][ldy] at columns n0 .. (those below N) when write_y is true.
   // sm: the columns' sums also to sm[r 64 + sj + c] (a GLU's group, round_glu).
   __device__ __forceinline__ void finish(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                          const float* da, const float* sa, int K, int units, int rows, int n0, int N,
-                                         float* y, int ldy, int accumulate, float* sm = nullptr, int sj = 0) {
+                                         float* y, int ldy, int accumulate, float* sm = nullptr, int sj = 0,
+                                         bool write_y = true) {
     zero();
     sums(T, local, a, size_t(K), da, sa, units, 0, units, rows, 0, units, units);
-    write(rows, n0, N, y, ldy, accumulate, sm, sj);
+    write(rows, n0, N, y, ldy, accumulate, sm, sj, write_y);
   }
   // Groups ub .. ue - 1 into the sums; the rows' values of group u at a + r a_stride + round_q8_at(u) - 32 ubase, its
   // scale at da[r d_stride + u - ubase] (sums: sa, two a group), so a window of K from group ubase on reads as all of
@@ -233,9 +234,9 @@ struct RoundColumns {
       }
     }
   }
-  // Every row's sums by the tree, into y.
+  // Every row's sums by the tree, into y (when write_y is true) and optionally into sm.
   __device__ __forceinline__ void write(int rows, int n0, int N, float* y, int ldy, int accumulate,
-                                        float* sm = nullptr, int sj = 0) {
+                                        float* sm = nullptr, int sj = 0, bool write_y = true) {
     const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
@@ -246,8 +247,10 @@ struct RoundColumns {
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);  // every lane: the same sum
         if (lane == (r * C + c) % 32 && n0 + c < N) {
-          float* dst = y + size_t(r) * ldy + n0 + c;
-          *dst = accumulate ? *dst + v : v;
+          if (write_y) {
+            float* dst = y + size_t(r) * ldy + n0 + c;
+            *dst = accumulate ? *dst + v : v;
+          }
           if (sm) sm[r * 64 + sj + c] = v;
         }
       }
@@ -258,13 +261,14 @@ struct RoundColumns {
 // A round's GLU in its gate|up GEMM (Launch::glu): the launch's y is column col0 of the gate|up rows gu [rows][ld]
 // (gate 0..I-1, up I..2I-1), all of them (N = 2 I) or the up run's alone (col0 = I; the gate's launch before has
 // written the gate's).  act(gate) * up goes to o in 8 bits as swiglu_split leaves it: put_q8 gives put_q8_pairs's
-// bits (the same largest magnitude, integers and sums).
+// bits (the same largest magnitude, integers and sums).  When write_y is false, dead float32 stores to y are skipped.
 struct RoundGluArgs {
   const float* gu = nullptr;  // null: no GLU
   int ld = 0, I = 0, col0 = 0;
   Out o{nullptr, nullptr, nullptr, nullptr};
   int act = FLYX_MOE_SWIGLU;  // the gate's activation (RoundGlu::act)
   bool exact = false;         // RoundGlu::exact (situ_exact::situ for SwiGLU)
+  bool write_y = false;       // RoundGlu::write_y (false: skip dead FP32 writes to y)
 };
 
 // The launch's column of a GLU's group g whose j-th column (0..63: 32 of gate, then 32 of up; the up run alone:
@@ -453,17 +457,19 @@ __device__ __forceinline__ void round_windows(const Tables& T, const typename Q8
 
 // The columns of a round's gate|up GEMM that also writes its GLU (k_round_blocks_q8, GLU): block b takes the groups of
 // 32 outputs b, b + gridDim.x, ..., a group's 64 columns (32 of gate, then 32 of up; the up run alone: its 32) NW C a
-// pass, each warp C of them as ever (the same sums, into y), and their sums also in shared memory; once the block's
-// warps are done with a group (a barrier), one warp (the group's turn) writes act(gate) * up (RoundGluArgs::act) in
-// 8 bits, the gate's from shared memory or, the up run alone, from y.  No warp waits on another block: a group's
-// columns are one block's.
+// pass, each warp C of them as ever (the same sums; written to y only when glu.write_y), and their sums in shared
+// memory (double-buffered group_sums[2][R][64]).  Once the block's warps finish a group (barrier k), warps w < rows
+// run the epilogue in parallel (for r = w; r < rows; r += NW), writing eval_glu_act(gate, up) in 8 bits (the gate's
+// from shared memory or, the up run alone, from y via __ldcg) while warps w >= rows advance to group k + 1 in the
+// other buffer; barrier k + 1 completes before any warp enters group k + 2 and reuses buffer k & 1 (zero RAW/WAR race).
+// No warp waits on another block: a group's columns are one block's.
 template <class F, int R, int C, int U, int NW>
 __device__ __forceinline__ void round_glu(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* a,
                                           const float* da, const float* sa, int K, int units, int rows,
                                           const uint8_t* W, const uint16_t* D, int N, float* y, int ldy,
                                           const RoundGluArgs& glu, RoundColumns<F, R, C, U>& cols, bool early) {
   static_assert(64 % (NW * C) == 0, "a block's pass within a group (the up run alone: 32 columns, some warps idle)");
-  __shared__ float group_sums[2][R][64];  // a group's in turn: the warp that writes one reads it while the next fills
+  __shared__ float group_sums[2][R][64];  // double-buffered: barrier k + 1 separates epilogue k reads from GEMM k + 2
   const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, groups = glu.I / 32;
   const bool both = N == 2 * glu.I;
   const int passes = ((both ? 64 : 32) + NW * C - 1) / (NW * C);
@@ -478,17 +484,14 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename Q8Loca
       if (g + int(gridDim.x) >= groups && q + 1 == passes) pdl_trigger();
       if (n0 >= N) continue;  // none of the group's for this warp
       if (!early || k || q) cols.start(W, D, N, units, n0);
-      cols.finish(T, local, a, da, sa, K, units, rows, n0, N, y, ldy, 0, s, both ? j : 32 + j);
+      cols.finish(T, local, a, da, sa, K, units, rows, n0, N, y, ldy, 0, s, both ? j : 32 + j, glu.write_y);
     }
-    __syncthreads();  // the group's sums are in
-    if (w == k % NW) {
-      for (int r = 0; r < rows; ++r) {
-        const float gate = both ? s[r * 64 + lane] : __ldcg(glu.gu + size_t(r) * glu.ld + 32 * g + lane);
-        const float up_v = s[r * 64 + 32 + lane];
-        const float act_v = (glu.exact && glu.act == FLYX_MOE_SWIGLU) ? situ_exact::situ(gate, up_v, 0.f, 0.f)
-                                                                      : glu_act(glu.act, gate) * up_v;
-        put_q8<false, true>(glu.o, r, g, act_v);
-      }
+    __syncthreads();  // group k's sums are visible (RAW); for k >= 1, also completes epilogue k - 1 before k + 1 (WAR)
+    for (int r = w; r < rows; r += NW) {
+      const float gate = both ? s[r * 64 + lane] : __ldcg(glu.gu + size_t(r) * glu.ld + 32 * g + lane);
+      const float up_v = s[r * 64 + 32 + lane];
+      const float act_v = eval_glu_act(glu.act, glu.exact, gate, up_v);
+      put_q8<false, true>(glu.o, r, g, act_v);
     }
   }
 }
@@ -2113,6 +2116,7 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   g.col0 = int(col0);
   g.act = u.act;
   g.exact = u.exact;
+  g.write_y = u.write_y;
   g.o.q8 = sc.q8_glu;
   g.o.q8_d = sc.q8_glu_scale;
   g.o.q8_sums = sc.q8_glu_sums;
@@ -2121,13 +2125,20 @@ inline RoundGluArgs round_glu_args(const Launch& L, const BlockMat& W, const flo
   return g;
 }
 
+// Cached opt-in dynamic shared memory limit (after static group_sums + Q8Local) for staged RoundGlu kernel.
+template <class F, int R, int C, int U, int NW>
+int round_glu_staged_limit() {
+  static const int limit = optin_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 1, 1, void, void, true>);
+  return limit;
+}
+
 // A launch of the dp4a kernel that writes a GLU too: as launch_round's, a block a group of 32 outputs at a time.
 template <class F, int R, int C, int U, int NW, int S>
 void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, const Launch& L, const RoundGluArgs& glu) {
   const Scratch& sc = scratch(L);
   const int groups = glu.I / 32;
   if constexpr (S != 0) {
-    static const int limit = optin_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 1, 1, void, void, true>);
+    const int limit = round_glu_staged_limit<F, R, C, U, NW>();
     const size_t smem = round_rows_bytes<F, R>(K);
     if (smem <= size_t(limit)) {
       static ResidentCache cache;

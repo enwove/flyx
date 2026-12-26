@@ -1949,4 +1949,60 @@ all_tune_t, all_tune_err = generate({"a": 'sku = "a"\n[rules]\nblocks_round = [\
 check(all_tune_t is not None,
       f"all {len(emitted_rules) - 1} candidate rules emitted by tune.cu pass gen_gemm_tables.py cleanly", all_tune_err)
 
+# Multi-row RoundGlu reachability (kReachRoundGlu): rows == 1 keeps every P == 1, S != 2, R <= 8 config;
+# rows in 2..8 keeps only one-pass 64-column configs (warps * eff_columns >= 64, where C == 0 resolves to 2 for
+# ROUND_UNIT_OVER_32 and 4 for all other block types), excluding NW = 8 multi-pass configs, P = 2, and S = 2.
+ROUND_GLU_MULTI = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+blocks_round = [
+  { types = ["IQ3_XXS", "Q4_K", "Q2_K"], rows = [2, 2], n_min = 4095, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["IQ3_XXS", "Q4_K"], rows = [3, 4], n_min = 4095, columns = 4, ahead = 0, staged = 1 },
+  { types = ["IQ3_XXS", "Q4_K", "Q2_K", "Q5_K"], rows = [5, 8], n_min = 4095, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [5, 8], n_min = 4095, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q4_0"], rows = [5, 8], n_min = 4095, columns = 0, ahead = 0, warps = 16, staged = 2 },
+  { defaults = true },
+]
+"""
+glu_t, glu_err = generate({"a": ROUND_GLU_MULTI})
+check(glu_t is not None, "multi-row RoundGlu reachability table generates", glu_err)
+if glu_t:
+    cfg_r2_s16 = cand_rounds.index(gen.round_key({"rows": 2, "columns": 4, "ahead": 0, "warps": 16, "staged": 1}))
+    cfg_r4_s8 = cand_rounds.index(gen.round_key({"rows": 4, "columns": 4, "ahead": 0, "staged": 1}))
+    cfg_r8_s16 = cand_rounds.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 1}))
+    cfg_r8_p2 = cand_rounds.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+    cfg_r8_w2 = cand_rounds.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 2}))
+    glu_mat = reach_mat(glu_t, "kReachRoundGlu")
+    b120 = gen.ARCH_BUCKETS.index(120)
+    bany = gen.ARCH_BUCKETS.index(0)
+    for dt in ("IQ3_XXS", "Q4_K"):
+        di = gen.GGML_TYPES.index(dt)
+        check((glu_mat[b120][di] & (1 << cfg_r2_s16)) != 0 and (glu_mat[b120][di] & (1 << cfg_r8_s16)) != 0 and
+              (glu_mat[bany][di] & (1 << cfg_r8_s16)) != 0,
+              f"{dt}: kReachRoundGlu includes one-pass r2x4x0s16 and r8x0x0s16 on sm_120 and any",
+              hex(glu_mat[b120][di]))
+        check((glu_mat[b120][di] & (1 << cfg_r4_s8)) == 0,
+              f"{dt}: kReachRoundGlu excludes multi-pass NW=8 r4x4x0s8", hex(glu_mat[b120][di]))
+    # Large-Unit types (Unit > 32B): C=4 explicit (r2x4x0s16 -> NW*C=64) is included, C=0 (r8x0x0s16 -> effC=2, NW*C=32) is excluded.
+    di_q2k, di_q5k = gen.GGML_TYPES.index("Q2_K"), gen.GGML_TYPES.index("Q5_K")
+    check((glu_mat[b120][di_q2k] & (1 << cfg_r2_s16)) != 0 and (glu_mat[b120][di_q2k] & (1 << cfg_r8_s16)) == 0 and
+          (glu_mat[b120][di_q5k] & (1 << cfg_r8_s16)) == 0,
+          "Q2_K/Q5_K: explicit C=4 r2x4x0s16 included, C=0 (effC=2 -> NW*C=32) r8x0x0s16 excluded",
+          (hex(glu_mat[b120][di_q2k]), hex(glu_mat[b120][di_q5k])))
+    check((glu_mat[b120][gen.GGML_TYPES.index("Q8_0")] & (1 << cfg_r8_p2)) == 0 and
+          (glu_mat[b120][gen.GGML_TYPES.index("Q4_0")] & (1 << cfg_r8_w2)) == 0,
+          "kReachRoundGlu excludes parts=2 and windowed staged=2 configs")
+    # Real RTX 5070 Ti table reaches r8x0x0s16 for Muse Glimmer dense types on sm_120.
+    rtx5070ti_toml = open(os.path.join(ROOT, "backends/cuda/variants/sm120/tables/rtx5070ti.toml"),
+                          encoding="utf-8").read()
+    t5070, err5070 = generate({"rtx5070ti": rtx5070ti_toml})
+    check(t5070 is not None, "real rtx5070ti.toml generates for RoundGlu reachability check", err5070)
+    if t5070:
+        gm5070 = reach_mat(t5070, "kReachRoundGlu")
+        for dt in ("IQ2_S", "IQ3_XXS", "IQ3_S", "Q4_K"):
+            di = gen.GGML_TYPES.index(dt)
+            check((gm5070[b120][di] & (1 << cfg_r8_s16)) != 0 and (gm5070[b120][di] & (1 << cfg_r2_s16)) != 0,
+                  f"rtx5070ti sm_120 kReachRoundGlu reaches r2x4x0s16 & r8x0x0s16 for {dt}", hex(gm5070[b120][di]))
+
 sys.exit(finish("gen_gemm_tables_test"))

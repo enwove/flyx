@@ -48,11 +48,13 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
 // either way.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                              const Launch& L, const float* bias = nullptr);
-// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its GLU as well
-// (Launch::glu): one row (decoding), 8-bit inputs, every run in a launch of its own whose rules run it on the dp4a
-// kernel in a configuration compiled with the GLU (one part of the rows, at most kRoundGluRows of them, not in
-// windows), where a block takes a group of 32 outputs' columns at a time.  KernelOptions::round_glu.
-bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L);
+// Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns, input width K when non-zero)
+// writes its GLU as well (Launch::glu): 1..kRoundGluRows rows, 8-bit inputs, every run in a launch of its own whose
+// rules run it on the dp4a kernel in a configuration compiled with the GLU (one part of the rows, at most
+// kRoundGluRows of them, not in windows), where a block takes a group of 32 outputs' columns at a time.  Multi-row
+// rounds (2..kRoundGluRows) fuse stacked gate|up (n == 1) only when a block covers all 64 group columns in one pass
+// (NW * effC >= 64) and, when K > 0, staged rows fit opt-in shared memory.  KernelOptions::round_glu.
+bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L, int K = 0);
 // Benchmarks and tests: one of the compiled 1..16-row configurations
 // (backends/cuda/variants/candidates.toml), on staged rows.  All give the same bits.
 // False, and nothing run: the configuration has no room for this many rows on this device.

@@ -388,7 +388,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     // A round on block weights with 8-bit inputs on both sides: the gate|up GEMM writes the activated rows too, beside
     // its own input (the bits of swiglu_split), which the down GEMM takes.
     if (R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
-        gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L)) {
+        gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L, H)) {
       const RoundGlu glu{proj, ld_proj, I, f.act, exact_glu};
       Launch gu = L;
       gu.glu = &glu;
@@ -3067,7 +3067,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     if (f.body_only && fused) {
       const int H = f.hidden, I = f.inter, R = ps.rows;
       if (staged && R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
-          gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, rv.L)) {
+          gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, rv.L, H)) {
         const RoundGlu glu{rv.b.proj, rv.ld_proj, I};
         Launch gu = rv.L;
         gu.glu = &glu;
@@ -3118,7 +3118,7 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   float* const down_y = post ? rv.b.h : rv.b.x;
   float* const act_also = f.lora.out_rank > 0 ? rv.b.act : nullptr;
   if (f.lora.in_rank == 0 && fused_gu && fused_down && R <= 16 && f.w_gu.packed() && f.w_down.q8_inputs() &&
-      f.act != FLYX_MOE_RELU2 && gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L)) {
+      f.act != FLYX_MOE_RELU2 && gemm_blocks_round_glu_takes(f.w_gu.blk.data(), int(f.w_gu.blk.size()), R, I, L, H)) {
     rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, f.w_gu.q8_inputs(), nullptr, lin_hi_only(f.w_gu));
     const RoundGlu glu{rv.b.proj, rv.ld_proj, I, f.act, exact_glu, act_also};
     Launch gu_L = L;
@@ -5735,7 +5735,7 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh)) ||
                            (shexp_pass_q8 && L_sh.scratch == L.scratch && f.shared_gu.q8_inputs());
     if (!gateless && sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
-        gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
+        gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh, H)) {
       const RoundGlu glu{gu_rows, 2 * I_shared, I_shared};
       Launch gu = L_sh;
       gu.glu = &glu;

@@ -97,12 +97,15 @@ constexpr int kDraftGroupSeqs = kDraftGroupRows / 2;
 // A round's gate|up rows gu [rows][ld] (gate columns 0..I-1, up I..2I-1): the GEMM that writes them also leaves
 // act(gate) * up in 8 bits in its scratch (Scratch::q8_glu), the bits swiglu_split(..., q8) gives with that act.
 // also non-null: also writes the activated float32 rows [rows][I] (a down-only adapter's input beside q8_glu).
+// write_y false (default): skips dead float32 gate|up writes to y inside the fused GLU launch (for separate gate and
+// up runs, the plain gate launch still writes gate columns to gu so the up launch reads them via __ldcg).
 struct RoundGlu {
   const float* gu;
   int ld, I;
   int act = FLYX_MOE_SWIGLU;  // the gate's activation, as swiglu's
   bool exact = false;         // moe_situ=exact: binary32 situ_exact::situ(g, u, 0, 0) matching CPU dense Q4_K MLP (0 ULP)
   float* also = nullptr;
+  bool write_y = false;       // write float32 gate|up sums to y beside q8_glu (false: skip dead FP32 stores)
 };
 // A second stream a launch may fork work onto and join back from (a round's narrow GEMMs of a stack beside its wide
 // one, gemm_blocks_staged_runs; a captured round's graph runs them as parallel branches), with its two events.

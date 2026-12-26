@@ -814,20 +814,24 @@ void bench_glu(int argc, char** argv) {
   const RoundGlu glu{y, 2 * I, I};
   Launch fused = L;
   fused.glu = &glu;
-  {  // the engine takes it at one row (gemm_blocks_round_glu_takes); the kernel, wherever the rules give a
+  {  // the engine takes it where gemm_blocks_round_glu_takes says; the kernel, wherever the rules give a
      // configuration compiled with it
     const std::vector<BlockMat> W = runs();
-    for (const BlockMat& b : W) {
+    for (int r = 0; r < n; ++r) {
+      const BlockMat& b = W[size_t(r)];
       const int tuning = g_bench_opts.tuning, own = own_table(g_bench_opts);
-      const BlocksRoundConfig& c =
-          kBlocksRoundConfigs[std::max(0, gemm_blocks_round_default(tuning, own, b.dtype, b.rows, rows))];
-      if (gemm_blocks_round_default_kernel(tuning, own, b.dtype, b.rows, rows) != 0 || c.rows > 4 || c.parts != 1 ||
-          c.staged == 2 || (n == 2 && I <= 2048)) {
+      const int cfg = gemm_blocks_round_default(tuning, own, b.dtype, b.rows, rows);
+      const BlocksRoundConfig& c = kBlocksRoundConfigs[std::max(0, cfg)];
+      const bool compiled = (n == 1 || r == n - 1) ? gemm_blocks_round_glu_compiled(b.dtype, cfg)
+                                                   : gemm_blocks_round_cfg_compiled(b.dtype, cfg);
+      if (gemm_blocks_round_default_kernel(tuning, own, b.dtype, b.rows, rows) != 0 || c.rows > 8 || c.parts != 1 ||
+          c.staged == 2 || (n == 2 && I <= 2048) || !compiled) {
         std::printf("the rules do not run this GEMM in a dp4a configuration compiled with a SwiGLU\n");
         std::exit(1);
       }
     }
-    if (!gemm_blocks_round_glu_takes(W.data(), n, rows, I, L)) std::printf("(the engine takes it at one row only)\n");
+    if (!gemm_blocks_round_glu_takes(W.data(), n, rows, I, L, K))
+      std::printf("(the engine does not take RoundGlu for this shape/rows)\n");
   }
   auto gemm = [&](const Launch& on) {
     blocks_stage(x, K, K, rows, L, true);
