@@ -418,6 +418,7 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
       return false;
     }
     gen.prefill_only = true;
+    gen.streams = false;  // the activations are returned whole, by every entry point
     return true;
   }
   if (rq.score) {
@@ -436,6 +437,7 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     }
     gen.score = std::move(spec);
     gen.prefill_only = true;
+    gen.streams = false;  // the scores are returned whole, by every entry point
     return true;
   }
   if (gen.top_logprobs < 0 || gen.top_logprobs > FLYX_MAX_TOP_LOGPROBS) {

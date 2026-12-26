@@ -371,6 +371,7 @@ void Scheduler::publish_model() {
   m.backend = engine_->backend_name();
   m.drafter = engine_->drafter();
   m.draft_weights = engine_->draft_weights();
+  m.workload = engine_->workload_text();
   m.chat_format = chat_.format();
   m.chat_ok = chat_.ok();
   m.chat_native = chat_.native();

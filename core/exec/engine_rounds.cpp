@@ -240,6 +240,30 @@ double Engine::tokens_per_generation() const {
   return generations_decoded_ > 0 ? generation_tokens_ / double(generations_decoded_) : 0.0;
 }
 
+plan::ReplyObjective Engine::reply_objective(const GenerateRequest& req) const {
+  return plan::reply_objective(opt_.workload, req.workload, req.streams);
+}
+
+std::string Engine::workload_text() const {
+  // What the load's choice gives a request with none of its own, streamed and whole: the text says the planner's rules
+  // and states none itself.
+  const plan::ReplyObjective streamed = plan::reply_objective(opt_.workload, {}, /*streams=*/true);
+  const plan::ReplyObjective whole = plan::reply_objective(opt_.workload, {}, /*streams=*/false);
+  const auto weight = [](const plan::ReplyObjective& objective) {
+    char text[32];
+    // 15 significant digits: a weight given in as many reads back as it was given, not as one rounded off.
+    std::snprintf(text, sizeof text, "%.15g", objective.first_output_weight);
+    return std::string(text);
+  };
+  std::string text = std::string(plan::workload_kind_name(plan::workload_in_force(opt_.workload, {}))) + ": ";
+  if (streamed.first_output_weight != whole.first_output_weight)
+    text += "a streamed reply's first output weighs " + weight(streamed) + ", a whole reply's " + weight(whole);
+  else
+    text += "a reply's first output weighs " + weight(streamed);
+  if (!streamed.queue_counts) text += ", the queue's wait not counted";
+  return text;
+}
+
 void Engine::note_decoding(double now_ms, int decoding) {
   std::lock_guard<std::mutex> lock(concurrency_mu_);
   concurrency_.note(now_ms, decoding);

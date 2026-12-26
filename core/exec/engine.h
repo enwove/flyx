@@ -126,6 +126,10 @@ struct EngineOptions {
   // there with nothing published (flyx_seq_layout::bound_pass_rows): -1 the load prices it
   // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
   int bound_pass_rows = -1;
+  // Who reads the replies, and what the time until a reply's first output weighs beside its whole time (--workload,
+  // --first-output-weight): the load's choice of what a reply's time is worth (plan::reply_objective), which a
+  // request's own overrides.
+  plan::WorkloadChoice workload;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and attention reads),
   // FLYX_KV_NVFP4 (4-bit K/V: E2M1 codes, an E4M3 scale per 16 values, a float row factor per head), FLYX_KV_16
   // (binary16, llama.cpp's), or FLYX_KV_DEFAULT: --auto's choice (plan::load_setups), which a load leaves here.  It
@@ -347,6 +351,11 @@ class Engine {
   void note_decoded(const plan::DecodedMix& mix) const;
   // The tokens a generation of this load decodes on average (note_decoded's); 0 before the first ends.
   double tokens_per_generation() const;
+  // What a request's time is worth: the load's choice, the request's own and whether its reply streams
+  // (GenerateRequest::workload, streams), resolved here for every request by plan::reply_objective; and the load's
+  // choice as its log tells it.
+  plan::ReplyObjective reply_objective(const GenerateRequest& req) const;
+  std::string workload_text() const;
   // From `now_ms` on, `decoding` of the running requests are in their rounds (the scheduler's, before each step it gives
   // them): the sessions decoding together (plan::DecodeConcurrency).  Any thread.
   void note_decoding(double now_ms, int decoding);

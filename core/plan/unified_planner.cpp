@@ -266,6 +266,37 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
 
 }  // namespace
 
+bool parse_workload_kind(std::string_view text, WorkloadKind* out) {
+  for (const WorkloadKind k : {WorkloadKind::automatic, WorkloadKind::chat, WorkloadKind::agent, WorkloadKind::batch})
+    if (text == workload_kind_name(k)) return *out = k, true;
+  return false;
+}
+
+const char* workload_kind_name(WorkloadKind kind) {
+  switch (kind) {
+    case WorkloadKind::chat: return "chat";
+    case WorkloadKind::agent: return "agent";
+    case WorkloadKind::batch: return "batch";
+    case WorkloadKind::automatic: break;
+  }
+  return "auto";
+}
+
+ReplyObjective reply_objective(const WorkloadChoice& load, const WorkloadChoice& request, bool streams) {
+  const WorkloadKind kind = workload_in_force(load, request);
+  const auto weight_of = [&](WorkloadKind k) {
+    const bool read_as_chat = k == WorkloadKind::chat || (k == WorkloadKind::automatic && streams);
+    return read_as_chat ? kChatFirstOutputWeight : 0.0;
+  };
+  ReplyObjective out;
+  out.queue_counts = kind != WorkloadKind::batch;
+  if (request.first_output_weight) out.first_output_weight = *request.first_output_weight;
+  else if (request.kind) out.first_output_weight = weight_of(*request.kind);
+  else if (load.first_output_weight) out.first_output_weight = *load.first_output_weight;
+  else out.first_output_weight = weight_of(kind);
+  return out;
+}
+
 uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPlan& wp, const HandPlanShape& shape,
                                   int phase, uint32_t active_classes_mask, bool kv_indexed) {
   const int eff_pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;

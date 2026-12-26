@@ -1,7 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """A server started with no model takes its first model from one POST /v1/load, with the settings that request carries
 (as the dashboard posts them when its load settings were opened before the load): the model loads once, with those,
-and says so in its log; a setting the server refuses starts no load and says why."""
+and says so in its log, the load's workload with it; a setting the server refuses starts no load and says why."""
 import json
 from pathlib import Path
 import re
@@ -55,4 +55,7 @@ if __name__ == "__main__":
         loads = re.findall(r"^flyx-server: loading (.+?)\r?$", log, re.M)
         assert loads == [str(asset)], log
         assert re.search(r"^flyx-server: tiny-chat on .*, context 64, drafter none ", log, re.M), log
+        # the load's workload, which no flag named: each reply as it is read
+        said = "flyx-server: workload auto: a streamed reply's first output weighs 10, a whole reply's 0"
+        assert re.search("^" + re.escape(said) + "\\r?$", log, re.M), log
         print(json.dumps({"loads": loads}))

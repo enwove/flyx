@@ -902,6 +902,7 @@ void log_loaded(const Scheduler& sched, const std::string& name, double load_s) 
                load_s);
   std::fprintf(stderr, "flyx-server: memory: %s; up to %d session%s\n", m.memory.c_str(),
                m.max_sessions, m.max_sessions == 1 ? "" : "s");
+  std::fprintf(stderr, "flyx-server: workload %s\n", m.workload.c_str());
   if (m.vision) {
     std::fprintf(stderr, "flyx-server: vision: %s (%s)%s\n", m.vision_device.c_str(), m.vision_quant.c_str(),
                  m.vision_max_tokens > 0 ? (" max " + std::to_string(m.vision_max_tokens) + " tok/img").c_str() : "");

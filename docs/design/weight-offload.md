@@ -77,6 +77,51 @@ the most time beyond what their states' way to host memory and back costs at the
 time of its rounds on the weights that take the room (at most `DecodeLayoutAmortization::idle_state_rounds`,
 64) and of the prompt rows that slot's session already holds and no stored snapshot does.
 
+## The objective
+
+What a reply's time is worth depends on who reads it. A person reading a stream waits for its first output, and
+after that it arrives faster than they read. A program that takes the reply whole waits for all of it. One number says
+which: `plan::ReplyObjective` (`core/plan/unified_planner.h`) prices a reply at its whole time, and the time until its
+first output once more for each unit of `first_output_weight`:
+
+```
+cost = (1 + first_output_weight) * (time until the first output) + (time after it)
+```
+
+(`ReplyObjective::cost_ms`). At weight 0 a reply costs its whole time and nothing else. The time a request waits in
+the queue before its prompt runs is part of the time until its first output where `queue_counts` holds.
+
+Two arguments choose the objective, each given for the load and for one request:
+
+| | The load (`flyx serve`, `run`, `chat`, `bench`) | A request (the HTTP endpoints) |
+|---|---|---|
+| Who reads the replies | `--workload` | `"workload"` |
+| The weight itself | `--first-output-weight` | `"first_output_weight"` |
+
+| Workload | The first output weighs | The queue's wait |
+|---|---|---|
+| `chat`: a person reading the stream | 10 (`plan::kChatFirstOutputWeight`) | counts |
+| `agent`: a program that takes the whole reply (a coding agent's step, a tool call) | 0 | counts |
+| `batch`: work run for its throughput | 0 | does not count |
+| `auto`, the default: each request as it is read | a streamed reply as `chat`, one returned whole as `agent` | counts |
+
+`plan::reply_objective` takes the first of these that is given: the request's weight, the request's workload, the
+load's weight, the load's workload; with none, `auto`. A weight is a number from 0 to 1e6
+(`plan::valid_first_output_weight`). The queue's wait is left out only where the workload in force, the request's or
+else the load's, is `batch`: a weight given beside a workload replaces the workload's weight and nothing else.
+
+The chat weight is finite so that no choice gives up a reply's whole time without bound for its first output: a stream
+slowed below its reader's pace makes them wait again.
+
+A request carries two facts to the engine: its own choice, which the server reads from the two fields, and whether
+its reply is streamed to its reader (`GenerateRequest::workload`, `streams`). `Engine::reply_objective` holds them
+against the load's `EngineOptions::workload` with `plan::reply_objective`: a request's objective is worked out there
+and nowhere else. A request of the command line or the C API carries no choice. One that generates is read as a
+stream: `flyx run`, `chat` and `flyx_generate` hand each token on as it comes, and `flyx bench` measures such a
+reply. A score or an activation capture, whose result is returned whole, is read whole by every entry point
+(`prepare_request`). The load says its choice in its log (`flyx-server: workload ...`, and `-v` on the command line),
+and `flyx bench --json` records it as `workload` and `first_output_weight`.
+
 ## Output-head memory
 
 The unified CUDA loader keeps the output projection in its planned layout. It creates no extra W12

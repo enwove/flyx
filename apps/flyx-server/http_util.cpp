@@ -144,6 +144,23 @@ bool read_ignore_eos(const ojson& body, Request* in, std::string* err) {
   return read_optional_bool(body, "ignore_eos", &in->gen.ignore_eos, err);
 }
 
+bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err) {
+  plan::WorkloadChoice read;
+  if (const auto kind = body.find("workload"); kind != body.end() && !kind->is_null()) {
+    plan::WorkloadKind parsed;
+    if (!kind->is_string() || !plan::parse_workload_kind(kind->get<std::string>(), &parsed))
+      return *err = "workload must be auto, chat, agent or batch", false;
+    read.kind = parsed;
+  }
+  if (const auto weight = body.find("first_output_weight"); weight != body.end() && !weight->is_null()) {
+    if (!weight->is_number() || !plan::valid_first_output_weight(weight->get<double>()))
+      return *err = "first_output_weight must be a number from 0 to 1e6", false;
+    read.first_output_weight = weight->get<double>();
+  }
+  *out = read;
+  return true;
+}
+
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err) {
   const auto field = body.find(key);
   if (field == body.end() || field->is_null()) return true;
@@ -1079,6 +1096,12 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
     else send_openai_error(res, 400, err);
     return false;
   }
+  if (!read_workload(body, &in.gen.workload, &err)) {
+    if (anthropic) send_anthropic_error(res, 400, err);
+    else send_openai_error(res, 400, err);
+    return false;
+  }
+  in.gen.streams = stream;
   if (!serving(s, res, &out->served, anthropic)) return false;
   const bool images = std::any_of(in.messages.begin(), in.messages.end(), [](const ChatMessage& message) {
     return std::any_of(message.parts.begin(), message.parts.end(), [](const auto& part) {

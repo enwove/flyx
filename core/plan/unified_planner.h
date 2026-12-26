@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +39,52 @@
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
+
+// What a reply's time is worth to whoever reads it, as one cost (docs/design/weight-offload.md, "The objective"): a
+// reply costs its whole time, and the time until its first output once more for each unit of first_output_weight; a
+// wait in the queue before its prompt runs counts there where queue_counts.
+struct ReplyObjective {
+  double first_output_weight = 0.0;
+  bool queue_counts = true;
+  // What `until_first_ms` before the reply's first output and `after_ms` after it cost.
+  double cost_ms(double until_first_ms, double after_ms) const {
+    return (1.0 + first_output_weight) * until_first_ms + after_ms;
+  }
+  bool operator==(const ReplyObjective&) const = default;
+};
+
+// Who reads the replies (`--workload`, a request's "workload"):
+//   chat       a person reading the stream: the wait for its first output is what they feel, the stream outruns their
+//              reading after it (kChatFirstOutputWeight);
+//   agent      a program that takes the whole reply (a coding agent's step, a tool call): its whole time alone;
+//   batch      work run for its throughput: a reply's whole time, and no wait in the queue counted;
+//   automatic  as each request is read: a streamed reply as chat, one returned whole as agent.
+enum class WorkloadKind : uint8_t { automatic, chat, agent, batch };
+// Finite, so that no choice trades whole time for the first output without bound: a stream slowed below its reader's
+// pace makes them wait again.
+inline constexpr double kChatFirstOutputWeight = 10.0;
+bool parse_workload_kind(std::string_view text, WorkloadKind* out);
+const char* workload_kind_name(WorkloadKind kind);
+
+// A choice of objective, the load's (EngineOptions::workload) or a request's (GenerateRequest::workload): its kind, and
+// a weight in place of the kind's (valid_first_output_weight).
+struct WorkloadChoice {
+  std::optional<WorkloadKind> kind;
+  std::optional<double> first_output_weight;
+};
+// The kind in force for a request: its own, else the load's, else automatic.
+inline WorkloadKind workload_in_force(const WorkloadChoice& load, const WorkloadChoice& request) {
+  return request.kind.value_or(load.kind.value_or(WorkloadKind::automatic));
+}
+// A request's objective: its own weight, else its own kind's, else the load's weight, else the load's kind's (automatic
+// read by `streams`: whether the reply is streamed to its reader).  The queue counts unless the kind in force
+// (workload_in_force) is batch.
+ReplyObjective reply_objective(const WorkloadChoice& load, const WorkloadChoice& request, bool streams);
+// The most a weight may be: there a millisecond before the first output already outweighs a quarter hour of reply, and
+// a cost stays far inside a double's exact range.
+inline constexpr double kMaxFirstOutputWeight = 1e6;
+// A weight a request or a flag may give: a number from 0 to kMaxFirstOutputWeight.
+inline bool valid_first_output_weight(double w) { return w >= 0.0 && w <= kMaxFirstOutputWeight; }
 
 // One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis),
 // including exact logical expert IDs when per-expert residency/hotness ranking is active.

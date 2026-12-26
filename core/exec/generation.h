@@ -129,6 +129,13 @@ struct GenerateRequest {
   // event; null: the first text the reply published).  Until then a layout with a dense ring launches the reply's
   // rounds one at a time (Generation::in_flight_limit).
   std::function<bool()> shown;
+  // What the request says of its reply's worth to whoever reads it: its own choice of objective (the server's, from
+  // "workload" and "first_output_weight"; none: the load's holds), and whether the reply is streamed to its reader.  A
+  // reply the command line or the C API generates is, its tokens handed on as they come (the server's as the request
+  // asks); a score or an activation capture, whose result is returned whole, is not (prepare_request, for every entry
+  // point).  Engine::reply_objective resolves the two against the load's choice.
+  plan::WorkloadChoice workload;
+  bool streams = true;
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major

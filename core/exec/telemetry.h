@@ -50,6 +50,7 @@ struct RequestRecord {
 // The loaded model, as of its load.
 struct ModelInfo {
   std::string device, backend, drafter, draft_weights, chat_format, memory;  // memory: Engine::memory_report()
+  std::string workload;  // who reads the replies, the objective's weight (Engine::workload_text)
   bool chat_ok = false, chat_native = false;
   bool vision = false;
   std::string vision_device, vision_quant;

@@ -9,7 +9,8 @@
 // session's tokens.  A thinking budget on the tiny gpt-oss (harmony's control
 // tokens special in its vocabulary): the format's markers as its tokenizer
 // writes them.  Where its replies end: harmony's <|return|> and <|call|> under
-// harmony's template alone.
+// harmony's template alone.  A score and an activation capture are read as
+// replies returned whole, a generated reply as a stream.
 //
 //   request_test MODEL.flyx TEMPLATE.jinja [PREFIXED.flyx [HARMONY.gguf]]
 #include <algorithm>
@@ -121,6 +122,41 @@ void check_logprobs_validation(Engine& e, Session& s) {
   g_typical.logprobs = true;
   g_typical.sampling.accept_typical = 0.2f;
   check_generate_refused(g_typical, want_relaxed, "generate rejects logprobs with accept_typical > 0");
+}
+
+// A score and an activation capture are returned whole whatever entry point asks for them, a generated reply is handed
+// on as it comes: prepare_request reads each so (GenerateRequest::streams), and under a load that names no workload
+// Engine::reply_objective gives the one a whole reply's objective (agent's: its first output weighs 0), the other a
+// stream's (chat's: 10).  A workload the request names holds over how it is read.
+void whole_results(Engine& e, const Session& s) {
+  Request generated;
+  generated.chat = false;
+  generated.tokens = {5, 6, 7, 8};
+  Request scored = generated;
+  scored.score.emplace();
+  scored.score->continuations = {{9, 10}};
+  Request captured = generated;
+  captured.capture.emplace();
+  captured.capture->hooks = {{0, "mlp.down_proj", false, true}};
+  Request scored_as_chat = scored;
+  scored_as_chat.gen.workload.kind = plan::WorkloadKind::chat;
+  struct Case {
+    const Request* request;
+    bool streams;
+    plan::ReplyObjective worth;
+    const char* what;
+  };
+  for (const Case& c : {Case{&generated, true, {10.0, true}, "a generated reply: a stream, chat's objective"},
+                        Case{&scored, false, {0.0, true}, "a score: returned whole, agent's objective"},
+                        Case{&captured, false, {0.0, true}, "an activation capture: returned whole, agent's objective"},
+                        Case{&scored_as_chat, false, {10.0, true}, "a score that names chat: chat's objective"}}) {
+    RenderedChat rc;
+    PreparedRequest p;
+    std::string err;
+    const bool ok = ready(e, s, *c.request, &rc, &p, &err);
+    check(ok && p.gen.streams == c.streams && e.reply_objective(p.gen) == c.worth,
+          std::string(c.what) + " (" + err + ")");
+  }
 }
 
 // A tokenizer whose post-processor puts <s> before a text (MiniCPM5's; the tiny Llama's): a raw prompt is fed after
@@ -966,6 +1002,7 @@ int main(int argc, char** argv) {
   empty.chat = false;
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check_logprobs_validation(e, s);
+  whole_results(e, s);
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
   if (argc > 4) harmony_budget(argv[4]);

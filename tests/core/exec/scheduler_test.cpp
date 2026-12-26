@@ -785,7 +785,8 @@ void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api
 
 // --idle-unload with only the GPU memory the load held (the context's session has a host part: at most 1,024 of its
 // 4,096 positions on the GPU), no session made: freed after the idle time, as sessions are (it is in no slot, and the
-// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again.
+// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again, and the load's
+// choice of what a reply's time is worth with it (--workload, --first-output-weight).
 void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock) {
   // This backend always has device figures while loaded. A snapshot must not straddle an unload or reload.
   mock.device_stats = [](flyx_device_stats*) { return 0; };
@@ -793,6 +794,8 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   eo.max_ctx = 4096;
   eo.kv_gpu = 1024;
   eo.max_new_tokens = 0;
+  eo.workload = {plan::WorkloadKind::batch, 3.0};
+  const plan::ReplyObjective chosen{3.0, false};  // what a request with no choice of its own gets under that load
   SchedulerOptions so;
   so.idle_unload_ms = 1000;
   so.keep_alive_ms = 3500;
@@ -811,6 +814,7 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   constexpr uint64_t kModel = kWeights + kWorkspace;
   const auto initial = state();
   const uint64_t loaded = initial.ledger_used;
+  const bool chosen_at_load = sched.engine()->reply_objective(GenerateRequest{}) == chosen;
   // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
   const double t0 = os::now_ms();
   auto idle = initial;
@@ -846,6 +850,8 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
             reloaded.sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
   check(consistent, "the model and device agree in every snapshot through a keep-alive unload and reload");
+  check(chosen_at_load && unloaded && sched.is_loaded() && sched.engine()->reply_objective(GenerateRequest{}) == chosen,
+        "a keep-alive reload: the load's workload and first output weight in force again");
   // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
   // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
   auto whole = send(sched, raw(sched, "host K/V", "Tell me about two birds", 4000));
@@ -1813,6 +1819,75 @@ exec::FusedBatchLaunch run_fused(size_t n, FusedLaunchLog* log, int refuse = -1,
       [&](size_t i) { log->calls.push_back("fail" + std::to_string(i)); });
 }
 
+// What a request's time is worth is resolved in one place, Engine::reply_objective, from the load's choice
+// (EngineOptions::workload, as the scheduler loads it) and the two facts the request carries
+// (GenerateRequest::workload, streams): the request's weight, else its workload's, else the load's weight, else the
+// load's workload's, where the workload is auto a streamed reply read as chat and a whole one as agent; the queue's
+// wait counted unless the workload in force is batch.  A weight of 0 that is given holds as any other does.
+void check_reply_objective(const char* model, EngineOptions eo, const SchedulerOptions& so) {
+  using Kind = plan::WorkloadKind;
+  using Choice = plan::WorkloadChoice;
+  struct Asked {
+    Choice request;
+    bool streams;
+    plan::ReplyObjective worth;
+    const char* what;
+  };
+  const auto resolves = [&](const Choice& load, const std::string& load_name, const std::vector<Asked>& asked) {
+    eo.workload = load;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, "the objective, " + load_name + ": " + err);
+    for (const Asked& a : asked) {
+      GenerateRequest request;
+      request.workload = a.request;
+      request.streams = a.streams;
+      const plan::ReplyObjective got = sched.engine()->reply_objective(request);
+      check(got == a.worth,
+            "the objective, " + load_name + ": " + a.what + (a.streams ? ", streamed" : ", whole") + " (weight " +
+                std::to_string(got.first_output_weight) +
+                (got.queue_counts ? ", the queue's wait counted)" : ", the queue's wait not counted)"));
+    }
+  };
+  const Choice none;
+  const GenerateRequest silent;
+  check(silent.streams && !silent.workload.kind && !silent.workload.first_output_weight,
+        "the objective: a request that says nothing has no choice of its own and is read as a stream");
+  resolves(none, "a load with no choice",
+           {{none, true, {10.0, true}, "no choice, a stream read as chat"},
+            {none, false, {0.0, true}, "no choice, a whole reply read as agent"},
+            {{Kind::automatic}, true, {10.0, true}, "a request's auto"},
+            {{Kind::automatic}, false, {0.0, true}, "a request's auto"},
+            {{Kind::chat}, false, {10.0, true}, "a request's chat"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent"},
+            {{Kind::batch}, true, {0.0, false}, "a request's batch"},
+            {{std::nullopt, 2.5}, false, {2.5, true}, "a request's weight"},
+            {{Kind::batch, 4.0}, true, {4.0, false}, "a request's weight over its batch's, whose queue rule holds"},
+            {{Kind::chat, 0.0}, true, {0.0, true}, "a request's weight of 0 over its chat's 10"},
+            {{std::nullopt, 0.0}, true, {0.0, true}, "a request's weight of 0 over a stream's 10"}});
+  resolves({Kind::batch, 3.0}, "a load of batch and weight 3",
+           {{none, true, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
+            {none, false, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent over all the load says"},
+            {{Kind::chat}, false, {10.0, true}, "a request's chat over all the load says"},
+            {{Kind::batch}, true, {0.0, false}, "a request's batch: its own 0, not the load's 3"},
+            {{Kind::automatic}, true, {10.0, true}, "a request's auto, read by its stream"},
+            {{Kind::automatic}, false, {0.0, true}, "a request's auto, read by its stream"},
+            {{std::nullopt, 2.0}, false, {2.0, false}, "a request's weight, the load's batch still in force"},
+            {{std::nullopt, 0.0}, true, {0.0, false}, "a request's weight of 0 over the load's 3"}});
+  resolves({Kind::chat}, "a chat load",
+           {{none, true, {10.0, true}, "the load's chat"},
+            {none, false, {10.0, true}, "the load's chat"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent"},
+            {{std::nullopt, 0.0}, false, {0.0, true}, "a request's weight of 0 over the load's chat"}});
+  resolves({std::nullopt, 0.0}, "a load of weight 0 and no workload",
+           {{none, true, {0.0, true}, "the load's weight of 0, not auto's 10"},
+            {none, false, {0.0, true}, "the load's weight of 0"},
+            {{Kind::chat}, true, {10.0, true}, "a request's chat over the load's weight"}});
+  resolves({Kind::chat, 0.0}, "a load of chat and weight 0",
+           {{none, true, {0.0, true}, "the load's weight of 0 over its chat's 10"}});
+}
+
 void check_fused_batch_publisher() {
   using Calls = std::vector<std::string>;
   FusedLaunchLog normal, refused, empty, split, single;
@@ -1897,6 +1972,7 @@ int main(int argc, char** argv) {
     check_interrupted_prewarm(argv[1], eo, so, mode);
     return flyx::test::finish("scheduler_test");
   }
+  if (mode.empty()) check_reply_objective(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
   std::string err;
   if (!sched.ok(&err)) {

@@ -96,6 +96,8 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
                            {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
+                           {"workload", plan::workload_kind_name(plan::workload_in_force(e.options().workload, {}))},
+                           {"first_output_weight", e.reply_objective(GenerateRequest{}).first_output_weight},
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},

@@ -17,7 +17,9 @@
 //     include every priced double);
 //   - the pass manifests of a long prompt built on threads: the plan one thread gives, each manifest built once;
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
-//     turns the choice to the pass-major shape, which quotes lower.
+//     turns the choice to the pass-major shape, which quotes lower;
+//   - the objective (reply_objective): whose weight holds, a request's or the load's, its kind's or one given; the
+//     queue's wait counted for every kind but batch; the kinds' names; what a reply costs under it.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -3411,6 +3413,109 @@ void test_bound_pass_room_keeps_full_context_sessions() {
         "full-context room: experts off the device, the committed session promised, two rooms off the budget");
 }
 
+// The objective: a request's own weight, else its own kind's, else the load's weight, else the load's kind's, and
+// where neither names a kind each request as it is read (a stream as chat, a whole reply as agent).
+void test_reply_objective() {
+  using Kind = WorkloadKind;
+  const auto choice = [](std::optional<Kind> kind, std::optional<double> weight = std::nullopt) {
+    WorkloadChoice c;
+    c.kind = kind;
+    c.first_output_weight = weight;
+    return c;
+  };
+  const auto weighs = [](const WorkloadChoice& load, const WorkloadChoice& request, bool streams, double weight,
+                         bool queue_counts) {
+    return reply_objective(load, request, streams) == ReplyObjective{weight, queue_counts};
+  };
+  const WorkloadChoice none;
+  check(kChatFirstOutputWeight == 10.0, "the objective: chat's first output weighs 10");
+  check(weighs(none, none, true, 10.0, true) && weighs(none, none, false, 0.0, true),
+        "the objective: no choice, a stream read as chat and a whole reply as agent");
+  check(weighs(choice(Kind::automatic), none, true, 10.0, true) &&
+            weighs(choice(Kind::automatic), none, false, 0.0, true),
+        "the objective: a load that says auto is one that says nothing");
+  for (const bool streams : {true, false}) {
+    const std::string how = streams ? " (streamed)" : " (whole)";
+    check(weighs(choice(Kind::chat), none, streams, 10.0, true), "the objective: a chat load, 10" + how);
+    check(weighs(choice(Kind::agent), none, streams, 0.0, true), "the objective: an agent load, 0" + how);
+    check(weighs(choice(Kind::batch), none, streams, 0.0, false),
+          "the objective: a batch load, 0 and the queue's wait not counted" + how);
+    // the load's weight over the load's kind, which still says whether the queue counts
+    check(weighs(choice(std::nullopt, 3.0), none, streams, 3.0, true) &&
+              weighs(choice(Kind::chat, 3.0), none, streams, 3.0, true) &&
+              weighs(choice(Kind::agent, 3.0), none, streams, 3.0, true) &&
+              weighs(choice(Kind::batch, 3.0), none, streams, 3.0, false),
+          "the objective: the load's weight in place of its kind's" + how);
+    // a request's kind over all the load says
+    check(weighs(choice(Kind::chat, 3.0), choice(Kind::agent), streams, 0.0, true) &&
+              weighs(choice(Kind::agent, 3.0), choice(Kind::chat), streams, 10.0, true) &&
+              weighs(choice(Kind::chat), choice(Kind::batch), streams, 0.0, false) &&
+              weighs(choice(Kind::batch, 3.0), choice(Kind::chat), streams, 10.0, true),
+          "the objective: a request's kind over the load's weight and kind" + how);
+    check(weighs(choice(Kind::batch, 3.0), choice(Kind::automatic), streams, streams ? 10.0 : 0.0, true),
+          "the objective: a request that says auto is read by its stream, whatever the load says" + how);
+    // a request's weight over its own kind and the load's
+    check(weighs(choice(Kind::chat, 3.0), choice(std::nullopt, 2.5), streams, 2.5, true) &&
+              weighs(choice(Kind::batch, 3.0), choice(std::nullopt, 2.5), streams, 2.5, false) &&
+              weighs(none, choice(Kind::chat, 0.5), streams, 0.5, true) &&
+              weighs(choice(Kind::chat), choice(Kind::batch, 4.0), streams, 4.0, false) &&
+              weighs(choice(Kind::batch), choice(Kind::agent, 0.0), streams, 0.0, true),
+          "the objective: a request's weight over its kind's and the load's" + how);
+    // a weight of 0 that is given holds as any other does: it is not one left out
+    check(weighs(choice(Kind::chat), choice(std::nullopt, 0.0), streams, 0.0, true),
+          "the objective: a request's weight of 0 over a chat load's 10" + how);
+    check(weighs(none, choice(Kind::chat, 0.0), streams, 0.0, true),
+          "the objective: a request's weight of 0 over its own chat's 10" + how);
+    check(weighs(choice(Kind::chat, 0.0), none, streams, 0.0, true),
+          "the objective: a load's weight of 0 over its own chat's 10" + how);
+    check(weighs(choice(std::nullopt, 0.0), none, streams, 0.0, true),
+          "the objective: a load's weight of 0 alone, not auto's weight" + how);
+  }
+  // The kind in force: the request's, else the load's, else auto.  Only where it is batch is the queue's wait left out.
+  const std::optional<Kind> kinds[] = {std::nullopt, Kind::automatic, Kind::chat, Kind::agent, Kind::batch};
+  const std::optional<double> weights[] = {std::nullopt, 0.0, 7.0};
+  bool kind_ok = true, queue_ok = true;
+  for (const auto& load_kind : kinds)
+    for (const auto& request_kind : kinds)
+      for (const auto& load_weight : weights)
+        for (const auto& request_weight : weights)
+          for (const bool streams : {true, false}) {
+            const Kind in_force = request_kind ? *request_kind : load_kind.value_or(Kind::automatic);
+            const WorkloadChoice load = choice(load_kind, load_weight), request = choice(request_kind, request_weight);
+            kind_ok = kind_ok && workload_in_force(load, request) == in_force;
+            queue_ok = queue_ok && reply_objective(load, request, streams).queue_counts == (in_force != Kind::batch);
+          }
+  check(kind_ok, "the objective: the kind in force the request's, else the load's, else auto, whatever the weights");
+  check(queue_ok, "the objective: the queue's wait counted unless the kind in force is batch, whatever the weights");
+
+  const std::pair<Kind, const char*> names[] = {
+      {Kind::automatic, "auto"}, {Kind::chat, "chat"}, {Kind::agent, "agent"}, {Kind::batch, "batch"}};
+  for (const auto& [kind, name] : names) {
+    Kind parsed = kind == Kind::chat ? Kind::agent : Kind::chat;
+    check(std::string(workload_kind_name(kind)) == name && parse_workload_kind(name, &parsed) && parsed == kind,
+          std::string("the objective: the kind named ") + name + ", and read back");
+  }
+  for (const char* bad : {"", "Chat", "automatic", "chat ", " chat", "fast", "batch,chat"}) {
+    Kind parsed = Kind::agent;
+    check(!parse_workload_kind(bad, &parsed) && parsed == Kind::agent,
+          std::string("the objective: no kind named '") + bad + "', the kind left as it was");
+  }
+
+  // What a reply costs: its whole time, and the time until its first output once more for each unit of the weight.
+  check(ReplyObjective{0.0, true}.cost_ms(100.0, 400.0) == 500.0, "the objective: weight 0, a reply's whole time");
+  check(ReplyObjective{10.0, true}.cost_ms(100.0, 400.0) == 1500.0,
+        "the objective: weight 10, the time to the first output eleven times");
+  check(ReplyObjective{2.5, false}.cost_ms(40.0, 0.0) == 140.0 && ReplyObjective{2.5, true}.cost_ms(0.0, 60.0) == 60.0,
+        "the objective: the weight on the time before the first output alone");
+  check(valid_first_output_weight(0.0) && valid_first_output_weight(-0.0) && valid_first_output_weight(10.0) &&
+            valid_first_output_weight(kMaxFirstOutputWeight),
+        "the objective: a weight from 0 to the most it may be");
+  check(!valid_first_output_weight(-1e-9) && !valid_first_output_weight(kMaxFirstOutputWeight * 1.000001) &&
+            !valid_first_output_weight(std::numeric_limits<double>::infinity()) &&
+            !valid_first_output_weight(std::numeric_limits<double>::quiet_NaN()),
+        "the objective: no weight below 0, past the most, or no number");
+}
+
 int main(int argc, char** argv) {
   FILE* dump = nullptr;
   std::map<std::string, uint64_t> expect;
@@ -3452,6 +3557,7 @@ int main(int argc, char** argv) {
   test_stay_home_places_the_arena_in_the_bound_pool();
   test_bound_pass_width_quotes();
   test_bound_pass_room_keeps_full_context_sessions();
+  test_reply_objective();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_pass_manifests_on_threads();
   test_long_prompt_layer_major();

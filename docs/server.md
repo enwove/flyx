@@ -59,6 +59,8 @@ All commands that load a model share the parser in `apps/common/engine_flags.cpp
 | `--lora` | `DIR` \| `HF` | none | A LoRA adapter as Hugging Face PEFT saves it (`adapter_config.json` and `adapter_model.safetensors`): its folder, or a Hub repository (`org/name`, `org/name:FOLDER` for one in a folder of it, `@REV`), run unmerged beside the model's linears in every pass (a Hub adapter whose `adapter_config.json` is listed past 16 MiB, what a load reads, is refused before either file is fetched; any rank; Llama, Qwen3 and Qwen3.5/3.8: attention, MLP and gated delta net linears; Inkling-2: relative attention, routed experts and head; GGUF block weights included). The command line's model takes it; a model loaded via `flyx-ui` or `POST /v1/load` takes `"lora"`. |
 | `--mmproj` | `PATH` | auto (HF Hub) / none (local) | Multimodal vision projector GGUF (`mmproj-*.gguf`, e.g., `mmproj-BF16.gguf`) paired with the model file. Auto-fetched from Hugging Face Hub repos when available, for the architectures this build reads vision for (`qwen35`, `qwen4exp`, `inkling2_loop`, `muse-glimmer` and `nemochonk`), unless `--no-vision` is set. |
 | `--prefer` | `context` \| `quality` | `context` | Which tier a Hub repository of `.flyx` tiers with a `flyx-tiers.json` takes for a name without one: the tier measured for this card with the longest context, or the one of the finer quantization; the other where the one preferred is not measured or does not load with this machine's RAM ([models](models.md#choosing-a-tier-by-the-card-flyx-tiersjson)). A name with a tier (`org/name:QUANT`) takes that one. |
+| `--workload` | `auto` \| `chat` \| `agent` \| `batch` | `auto` | Who reads the replies, and so what their time is worth ([the objective](design/weight-offload.md#the-objective)): `chat`, a person reading the stream (the time until a reply's first output weighs 10 beside its whole time); `agent`, a program that takes the whole reply (its whole time alone); `batch`, work run for its throughput (its whole time, the wait in the queue not counted); `auto`, each request as it is read: a streamed reply as `chat`, one returned whole as `agent`. A request's `workload` overrides it ([the reply's objective](#the-replys-objective)). The load's log states the choice (with `-v` on the command line, whose generated replies are read as a stream's), and `flyx bench --json` records it as `workload` and `first_output_weight`. |
+| `--first-output-weight` | `X` (0 to 1e6) | the workload's | What the time until a reply's first output weighs beside its whole time, in place of the workload's weight: a reply costs its whole time and `X` times the time until its first output. A request's `workload` or `first_output_weight` overrides it ([the reply's objective](#the-replys-objective)). |
 | `--no-vision` | flag | off | Disable loading any vision encoder / `mmproj` projector even if available. |
 | `--vision-offload` | flag | on (`disk`) | Shorthand for `--vision-device disk`: offload vision weights to an auto-deleted temp file on disk (0 VRAM, 0 locked host RAM) and stream via OS page cache into GPU staging. |
 | `--vision-device` | `disk` \| `host` \| `gpu` \| `auto` | `disk` | Where vision encoder weights live (`disk`: auto-deleted temp file, 0 VRAM & 0 locked host RAM so host KV budget is untouched, 3-stage streamed with bit-identical outputs; `host`: pinned host RAM, 0 VRAM; `gpu`: resident on GPU; `auto`: GPU when >= 8 GB VRAM remain free after weights, else `disk`). |
@@ -641,6 +643,24 @@ other endpoints the key affects placement only. `/v1/messages` reads its identit
 `x-claude-code-agent-id`, and `/v1/responses` from the `thread-id` header, so two Messages requests that differ only in
 `x-flyx-session-id` and send the same messages still replace each other. Ids decide only when both requests carry one:
 equal ids, or a request without one, are compared by their messages.
+
+### The reply's objective
+
+A request can say what its reply's time is worth to whoever reads it
+([the objective](design/weight-offload.md#the-objective)). The endpoints that run the model for a request
+(`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, `/v1/score` and `/v1/activations`) take
+two optional body fields:
+
+| Field | Values | Meaning |
+|---|---|---|
+| `workload` | `"auto"` \| `"chat"` \| `"agent"` \| `"batch"` | Who reads this reply, as `--workload` says it for the load. |
+| `first_output_weight` | a number from 0 to 1e6 | What the time until this reply's first output weighs beside its whole time, in place of the workload's weight. |
+
+The first of these that is given holds: the request's `first_output_weight`, the request's `workload`, the server's
+`--first-output-weight`, the server's `--workload`. With none, the workload is `auto`: a request with `stream: true` is
+read as `chat`, any other as `agent`. The wait in the queue is left out only where the workload in force, the request's
+or else the server's, is `batch`. A field that is `null` is one left out. Any other value is refused with HTTP 400
+naming the field, by `/v1/messages/count_tokens` too.
 
 ### Sampling defaults
 
