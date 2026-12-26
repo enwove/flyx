@@ -2970,13 +2970,20 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
   };
   const int rows = kept_rows(kept.get());
   const std::vector<int>& widths = kept->widths();
+  const std::vector<bool>& trees = kept->round_trees();
   const size_t n = widths.size();
-  size_t plain = n, drafted = n;  // the plain round's plan and the widest drafted one
+  size_t plain = n, drafted = n;  // the plain round's plan and the widest chain drafted one
+  std::vector<size_t> chain_plans;
   for (size_t i = 0; i < n; ++i) {
     if (widths[i] == 0) plain = i;
-    else if (drafted == n || widths[i] > widths[drafted]) drafted = i;
+    else if (!trees[i]) {
+      chain_plans.push_back(i);
+      if (drafted == n || widths[i] > widths[drafted]) drafted = i;
+    }
   }
-  if (rows <= 0 || kept_rows(each.get()) != 0 || plain == n || drafted == n || widths != each->widths()) {
+  std::sort(chain_plans.begin(), chain_plans.end(), [&](size_t a, size_t b) { return widths[a] < widths[b]; });
+  if (rows <= 0 || kept_rows(each.get()) != 0 || plain == n || drafted == n || chain_plans.empty() ||
+      widths != each->widths() || trees != each->round_trees()) {
     check(false, "kept taps: " + std::to_string(rows) + " rows kept, " + std::to_string(kept_rows(each.get())) +
                      " with kept_taps=0, " + std::to_string(n) + " round plans (" +
                      std::string(plain == n ? "no" : "a") + " plain one, " + std::string(drafted == n ? "no" : "a") +
@@ -3024,6 +3031,24 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
     // past the rows the taps hold, then drafted
     ok = ok && rounds(drafted, 1) && rounds(plain, rows + 6) && rounds(drafted, 2) && rounds(plain, 5) &&
          rounds(drafted, 1);
+    // width transitions across all chain drafted plans (e.g. w15 -> w7 -> w3 -> w0 -> w3 -> w7 -> w15), steady-state
+    // narrow replay, active-span settle_kept flushes (< FLYX_MAX_ROWS and > FLYX_MAX_ROWS with remainder), and
+    // two-in-flight shrink/grow transitions
+    const size_t narrow = chain_plans.front();
+    const size_t mid = chain_plans[chain_plans.size() / 2];
+    for (size_t k = chain_plans.size(); ok && k-- > 0;) ok = rounds(chain_plans[k], 1);
+    ok = ok && rounds(plain, 1);
+    for (size_t plan : chain_plans) ok = ok && rounds(plan, 1);
+    ok = ok && rounds(narrow, 2);
+    if (chain_plans.size() >= 3) ok = ok && rounds(mid, 2);
+    ok = ok && rounds(plain, 3) && rounds(narrow, 1);
+    ok = ok && rounds(plain, 21) && rounds(narrow, 1);
+    ok = ok && launch(drafted) && launch(narrow) && read() && read();
+    ok = ok && launch(narrow) && launch(drafted) && read() && read();
+    if (chain_plans.size() >= 3) {
+      ok = ok && launch(drafted) && launch(mid) && read() && read();
+      ok = ok && launch(mid) && launch(narrow) && read() && read();
+    }
     // two in flight, either order
     ok = ok && launch(plain) && launch(drafted) && read() && read() && launch(drafted) && launch(plain) && read() &&
          read();
@@ -3051,7 +3076,7 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
       const int32_t pos = int32_t(stream.size()) - 2;
       out.push_back(api->rewind(s.seq(), pos, stream[size_t(pos)]));
       stream.resize(size_t(pos) + 1);
-      ok = out.back() == 1 && rounds(drafted, 2) && rounds(plain, 4) && rounds(drafted, 1);
+      ok = out.back() == 1 && rounds(drafted, 2) && rounds(plain, 4) && rounds(drafted, 1) && rounds(narrow, 1);
     }
     // a checkpoint, rounds past it, its restore
     if (ok) {
@@ -3065,7 +3090,8 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
         ok = out.back() == at && rounds(drafted, 1) && rounds(plain, 20) && rounds(drafted, 1);
       }
     }
-    // a prompt continued after kept rows
+    // a prompt continued after kept rows (non-multiple-of-16 eager settle_kept flush)
+    if (ok) ok = rounds(plain, 19);
     if (ok) {
       stream.insert(stream.end(), prompt.begin(), prompt.begin() + std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)));
       const std::vector<int32_t> more(stream.end() - std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)) - 1,
@@ -3092,12 +3118,27 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
             "every round folding its own (" + std::to_string(a.size()) + " values against " +
             std::to_string(c.size()) + ")");
   {
+    auto beside = make(model, "cuda", true, g_block, KvFormat::binary16, "context_beside=1", false, 1024, -1);
+    auto ahead = make(model, "cuda", true, g_block, KvFormat::binary16, "context_beside=0", false, 1024, -1);
+    int with_beside = 0, with_ahead = 0;
+    const bool plans = beside->widths() == widths && beside->round_trees() == trees && ahead->widths() == widths &&
+                       ahead->round_trees() == trees;
+    const std::vector<int64_t> d = plans ? script(beside.get(), &with_beside) : std::vector<int64_t>{},
+                               e = plans ? script(ahead.get(), &with_ahead) : std::vector<int64_t>{};
+    check(plans && !d.empty() && d.back() != -1 && d == e && d == b && with_beside > 10,
+          "context beside: " + std::to_string(with_beside) + " drafted rounds on native drafter weights, their drafts, " +
+              "confidences and tokens those of the step ahead of the drafting and kept_taps=0 (" +
+              std::to_string(d.size()) + " values against " + std::to_string(e.size()) +
+              (plans ? ")" : "; other round plans)"));
+  }
+  {
     auto beside = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=1", false,
                        1024, -1);
     auto ahead = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=0", false,
                       1024, -1);
     int with_beside = 0, with_ahead = 0;
-    const bool plans = beside->widths() == widths && ahead->widths() == widths;
+    const bool plans = beside->widths() == widths && beside->round_trees() == trees && ahead->widths() == widths &&
+                       ahead->round_trees() == trees;
     const std::vector<int64_t> d = plans ? script(beside.get(), &with_beside) : std::vector<int64_t>{},
                                e = plans ? script(ahead.get(), &with_ahead) : std::vector<int64_t>{};
     check(plans && !d.empty() && d.back() != -1 && d == e && with_beside > 10,

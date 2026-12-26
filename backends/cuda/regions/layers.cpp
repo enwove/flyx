@@ -6915,7 +6915,10 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const KvBuf& kv = s->kv[size_t(b.kv)];
-  const int H = b.hidden, F = b.n_taps * b.target_hidden, n = FLYX_MAX_ROWS;
+  if (ps.kept_rows > FLYX_MAX_ROWS)
+    throw std::logic_error("kept_context_rows: kept_rows exceeds FLYX_MAX_ROWS");
+  const int H = b.hidden, F = b.n_taps * b.target_hidden;
+  const int n = ps.kept_rows > 0 ? ps.kept_rows : FLYX_MAX_ROWS;
   // Beside: a DFlash2 drafter's step on the pass's side stream while the drafting's first layer runs its pre-attention
   // projections on st (draft_block joins it ahead of layer 0's attention):
   // - Q8_0 fc/ctx stage into glu_inputs(side_scratch) (q8_glu + side_parts/side_count) vs st's q8 + round_parts.

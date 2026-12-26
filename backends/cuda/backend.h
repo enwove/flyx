@@ -1744,12 +1744,12 @@ struct flyx_seq {
   flyx::cuda::SeqDrafterState drafter;
   // A block drafter's (DFlash2's, DSpine's) context step reads a row's taps alone, so a round need not run it: a
   // round of the sequence's own keeps its rows' taps instead (draft_context), and a round that drafts from the block
-  // first runs the step on the last FLYX_MAX_ROWS positions (kept_context, in its graph), the rows before them ahead
-  // of it (settle_kept), as a round that does not draft does on every row waiting where its rows would overrun the
-  // taps kept.  So does a call that reads or copies the drafter's cache or runs the step itself (a prompt pass, a
-  // checkpoint, a round of several sequences), and the publish of a prefill plan, for every sequence (its weights may
-  // have no pages outside its steps).  The K and V rows are the bits the step writes a round at a time (a row's bits
-  // whatever rows run beside it).  P->context_end: the position below which the step ran.
+  // first runs the step on the last Pass::kept_rows (min(FLYX_MAX_ROWS, rows)) positions (kept_context, in its graph),
+  // the rows before them ahead of it (settle_kept), as a round that does not draft does on every row waiting where its
+  // rows would overrun the taps kept.  So does a call that reads or copies the drafter's cache or runs the step
+  // itself (a prompt pass, a checkpoint, a round of several sequences), and the publish of a prefill plan, for every
+  // sequence (its weights may have no pages outside its steps).  The K and V rows are the bits the step writes a round
+  // at a time (a row's bits whatever rows run beside it).  P->context_end: the position below which the step ran.
   struct KeptTaps {
     // [flyx_bmodel::kept_tap_rows][the block's n_taps * target_hidden]: position p's taps at row p % kept_tap_rows.
     float* taps = nullptr;
@@ -2702,10 +2702,11 @@ struct Pass {
   const int32_t* mtp_pos_3d = nullptr;
   RowView v{};           // the rows it works on (rows_of(s) for a sequence's own pass)
   // A round of a sequence that keeps its taps (flyx_seq::KeptTaps): its context step keeps its rows' taps, and it
-  // first runs the step on the kept rows of the last kept_chunks * FLYX_MAX_ROWS positions (a round that drafts from
-  // the block: one chunk; settle_kept: those it gives).
+  // first runs the step on the kept rows of the last kept_chunks * kept_rows positions (a round that drafts from the
+  // block: one chunk of min(FLYX_MAX_ROWS, rows) rows; settle_kept: those it gives).
   bool keeps_taps = false;
   int kept_chunks = 0;
+  int kept_rows = FLYX_MAX_ROWS;
   // A drafted chain round of a sequence whose gated delta nets fold in two launches (fold_ahead option): beside its
   // drafting it runs the fold the round before it left (gdn_fold_due on flyx_seq::fold_side, joined before its
   // target's first node), and leaves its own to the next (its accept sets P->fold_due); its commit folds its ShortConv
@@ -2822,10 +2823,10 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
 void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
-// The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks), but
-// the last `leave` positions, in the pass's row buffers before its own rows fill them; settle_kept: every such row
-// but the last `leave`, out of a round.  beside: a round's on its side stream (KernelOptions::context_beside;
-// flyx_seq::kept_beside), joined by the drafter's first attention or kept_context_join.
+// The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks,
+// Pass::kept_rows), but the last `leave` positions, in the pass's row buffers before its own rows fill them;
+// settle_kept: every such row but the last `leave`, out of a round.  beside: a round's on its side stream
+// (KernelOptions::context_beside; flyx_seq::kept_beside), joined by the drafter's first attention or kept_context_join.
 void kept_context(const Pass& ps, int leave = 0, bool beside = false);
 // The round's context step joined on its stream where it runs beside the drafting and nothing has joined it yet.
 void kept_context_join(const Pass& ps);

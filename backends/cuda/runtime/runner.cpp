@@ -688,11 +688,23 @@ static void context_whole(flyx_seq* s) {
 
 void settle_kept(flyx_seq* s, int leave) {
   auto& kept = s->kept_taps;
+  leave = std::max(0, leave);
   if (!kept.taps || kept.span <= leave) return;
+  const int need = kept.span - leave;
   Pass ps{nullptr, s, 0, true, false};
   ps.v = rows_of(s);
-  ps.kept_chunks = (kept.span - leave + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
-  kept_context(ps, leave);
+  const int full = need / FLYX_MAX_ROWS;
+  const int rem = need % FLYX_MAX_ROWS;
+  if (rem > 0) {
+    ps.kept_chunks = 1;
+    ps.kept_rows = rem;
+    kept_context(ps, leave + full * FLYX_MAX_ROWS);
+  }
+  if (full > 0) {
+    ps.kept_chunks = full;
+    ps.kept_rows = FLYX_MAX_ROWS;
+    kept_context(ps, leave);
+  }
   kept.span = leave;
 }
 
@@ -706,7 +718,7 @@ void settle_fold(flyx_seq* s) {
 // chunk of a round that drafts, every one where the rows of a round that does not would overrun the taps kept.
 static void settle_ahead(flyx_seq* s, const Pass& ps) {
   if (!ps.keeps_taps) return;
-  if (ps.kept_chunks > 0) settle_kept(s, ps.kept_chunks * FLYX_MAX_ROWS);
+  if (ps.kept_chunks > 0) settle_kept(s, ps.kept_chunks * ps.kept_rows);
   else if (s->kept_taps.span + ps.rows > s->m->kept_tap_rows) settle_kept(s);
 }
 
@@ -2643,10 +2655,11 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
   if (ps.want_logprobs) r->key.second |= 1 << 11;                   // separate graph when logprobs kernels are present
   // A sequence that keeps its taps (flyx_seq::KeptTaps): the round keeps its rows', and one that drafts from the block
-  // first runs the context step on the last chunk of positions (settle_ahead: the rows before them), a graph of the
-  // plan's whatever rows wait.
+  // first runs the context step on the last chunk of min(FLYX_MAX_ROWS, rows) positions (settle_ahead: the rows before
+  // them), a graph of the plan's whatever rows wait.
   if (s->kept_taps.taps) {
     ps.keeps_taps = true;
+    ps.kept_rows = std::min(FLYX_MAX_ROWS, std::max(1, ps.rows));
     for (size_t i = 0; i < target_start(p); ++i)
       if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->nodes[i].block == s->m->drafters.dflash_block()) ps.kept_chunks = 1;
   }
