@@ -809,12 +809,20 @@ bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::stri
   for (auto& a : full_args) argv.push_back(a.data());
   argv.push_back(nullptr);
 
-  auto valid_key = [](std::string_view k) { return !k.empty() && k.find('=') == std::string_view::npos; };
+  auto valid_key = [](std::string_view k) {
+    return !k.empty() && k.find('=') == std::string_view::npos && k.find('\0') == std::string_view::npos;
+  };
+  auto valid_val = [](std::string_view v) { return v.find('\0') == std::string_view::npos; };
+  std::vector<std::pair<std::string_view, std::string_view>> valid_overrides;
+  valid_overrides.reserve(env_overrides.size());
+  for (const auto& [k, v] : env_overrides) {
+    if (valid_key(k) && valid_val(v)) valid_overrides.emplace_back(k, v);
+  }
   auto should_skip = [&](std::string_view key) {
     for (const auto& u : env_unset)
       if (valid_key(u) && key == u) return true;
-    for (const auto& kv : env_overrides)
-      if (valid_key(kv.first) && key == kv.first) return true;
+    for (const auto& kv : valid_overrides)
+      if (key == kv.first) return true;
     return false;
   };
   std::vector<std::string> env_storage;
@@ -826,17 +834,23 @@ bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::stri
       if (!should_skip(key)) env_storage.emplace_back(entry);
     }
   }
-  for (size_t i = 0; i < env_overrides.size(); ++i) {
-    const auto& [k, v] = env_overrides[i];
-    if (!valid_key(k)) continue;
+  for (size_t i = 0; i < valid_overrides.size(); ++i) {
+    const auto& [k, v] = valid_overrides[i];
     bool overridden_later = false;
-    for (size_t j = i + 1; j < env_overrides.size(); ++j) {
-      if (env_overrides[j].first == k) {
+    for (size_t j = i + 1; j < valid_overrides.size(); ++j) {
+      if (valid_overrides[j].first == k) {
         overridden_later = true;
         break;
       }
     }
-    if (!overridden_later) env_storage.push_back(k + "=" + v);
+    if (!overridden_later) {
+      std::string entry;
+      entry.reserve(k.size() + 1 + v.size());
+      entry.append(k);
+      entry.push_back('=');
+      entry.append(v);
+      env_storage.push_back(std::move(entry));
+    }
   }
   std::vector<char*> envp;
   envp.reserve(env_storage.size() + 1);

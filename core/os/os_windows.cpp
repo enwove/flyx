@@ -1079,13 +1079,17 @@ std::wstring format_env_block(const wchar_t* base_block,
     return CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE);
   };
   auto same = [&](const std::wstring& a, const std::wstring& b) { return cmp_ordinal(a, b) == CSTR_EQUAL; };
-  auto valid_key = [](const std::wstring& k) { return !k.empty() && k.find(L'=') == std::wstring::npos; };
+  auto valid_key = [](const std::wstring& k) {
+    return !k.empty() && k.find(L'=') == std::wstring::npos && k.find(L'\0') == std::wstring::npos;
+  };
   std::vector<std::pair<std::wstring, std::wstring>> valid_set;
   valid_set.reserve(set.size());
   for (const auto& [name, value] : set) {
     std::wstring key = wide(name);
     if (!valid_key(key)) continue;
-    valid_set.emplace_back(std::move(key), wide(value));
+    std::wstring val = wide(value);
+    if (val.find(L'\0') != std::wstring::npos) continue;
+    valid_set.emplace_back(std::move(key), std::move(val));
   }
   std::vector<std::wstring> skip;
   skip.reserve(valid_set.size() + unset.size());
