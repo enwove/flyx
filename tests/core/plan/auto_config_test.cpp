@@ -1149,6 +1149,14 @@ void test_offered_draft_tokens() {
   const std::vector<DraftRecord> blocks_alone = {{kModel, "dflash2", 3.0, "code"}};
   check(same(offered_draft_tokens(kModel, "mtp+dflash2", "mtp", "dflash2", blocks_alone), 0, 1, 0, true),
         "the block drafters' alone measured, the MTP layer's not: not taken");
+  // EAGLE-4 and llama.cpp's DSpark GGUF draft in the MTP layer's place (models/model.h: choose_drafters): the model
+  // drafts with them alone, and without them with its MTP layer.
+  const std::vector<DraftRecord> in_its_place = {
+      {kModel, "eagle4", 4.1, "code"}, {kModel, "dspark", 4.0, "code"}, {kModel, "mtp", 3.8, "code"}};
+  check(same(offered_draft_tokens(kModel, "eagle4", "mtp", "eagle4", in_its_place), 4.1, 3.8, 0, true) &&
+            same(offered_draft_tokens(kModel, "dspark", "mtp", "dspark", in_its_place), 4.0, 3.8, 0, true),
+        "EAGLE-4, a DSpark GGUF in the MTP layer's place: their rounds against the MTP layer's alone, and no MTP layer "
+        "beside them to leave out");
 }
 
 // The records are kept under the architecture a file opens as, the name the engine looks them up by: Qwen4-35B-A3B's

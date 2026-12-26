@@ -123,13 +123,15 @@ double draft_tokens(const ModelShape& model, std::string_view drafters,
 // The tokens a round gives with the block drafters offered, and without them (draft_tokens): with 0, the rounds of one
 // of the two were not measured on the model; without 1, the model's without them were not, or it drafts nothing
 // without them.  mtp_layer: without them the model drafts with its MTP layer, its rounds measured or not.  alone: the
-// block drafters' without the MTP layer beside them (0: not measured, or no MTP layer: it stays).
+// block drafters' without the MTP layer beside them (0: not measured, or no MTP layer beside them: the model has none,
+// or they draft in its place, as EAGLE-4 and llama.cpp's DSpark GGUF do; no setup leaves it out).
 struct DraftTokens {
   double with = 0, without = 1, alone = 0;
   bool mtp_layer = false;
 };
 // The DraftTokens of a load offered its block drafters `blocks`: `drafters`, all it drafts with beside them
-// (Model::drafter, "mtp+dflash2"); `others`, what it drafts with without them ("mtp", "": nothing).
+// (Model::drafter, "mtp+dflash2"; `blocks` where they draft in the MTP layer's place); `others`, what it drafts with
+// without them ("mtp", "": nothing).
 DraftTokens offered_draft_tokens(const ModelShape& model, std::string_view drafters, std::string_view others,
                                  std::string_view blocks, std::span<const DraftRecord> records = draft_records());
 

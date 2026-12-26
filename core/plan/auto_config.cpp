@@ -122,7 +122,10 @@ DraftTokens offered_draft_tokens(const ModelShape& model, std::string_view draft
   const double with = draft_tokens(model, drafters, records), without = draft_tokens(model, others, records);
   if (without > 0) tokens.without = without;
   if (with > 0 && without > 0) tokens.with = with;
-  if (tokens.with > 0 && tokens.mtp_layer) tokens.alone = draft_tokens(model, blocks, records);
+  // Where they draft in the MTP layer's place (EAGLE-4, llama.cpp's DSpark GGUF), no MTP layer stands beside them to
+  // leave out.
+  const bool mtp_layer_beside = tokens.mtp_layer && drafters != blocks;
+  if (tokens.with > 0 && mtp_layer_beside) tokens.alone = draft_tokens(model, blocks, records);
   return tokens;
 }
 
