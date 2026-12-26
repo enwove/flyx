@@ -677,15 +677,25 @@ int run_for_output(const std::vector<std::string>& args, std::string* out) {
 }
 
 // capture_stderr: the sink, and the descriptor standard error had before (-1: no capture).
-std::mutex g_capture_mu;
-std::function<void(const std::string&)> g_capture_sink;
-int g_original_stderr = -1;
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
+// outlive static destructors.
+struct CaptureState {
+  std::mutex mu;
+  std::function<void(const std::string&)> sink;
+  int original_stderr = -1;
+};
+
+CaptureState& capture_state() {
+  static auto* const state = new CaptureState();
+  return *state;
+}
 
 void deliver(const std::string& line) {
   std::function<void(const std::string&)> sink;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    sink = g_capture_sink;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    sink = state.sink;
   }
   if (sink) sink(line);
 }
@@ -746,9 +756,10 @@ Picked pick_folder(const std::string& title, const std::string& start, std::stri
 }
 
 bool capture_stderr(std::function<void(const std::string& line)> sink) {
-  std::lock_guard<std::mutex> lock(g_capture_mu);
-  if (g_original_stderr >= 0) {
-    g_capture_sink = std::move(sink);
+  CaptureState& state = capture_state();
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (state.original_stderr >= 0) {
+    state.sink = std::move(sink);
     return true;
   }
   int p[2];
@@ -765,8 +776,8 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   std::setvbuf(stderr, nullptr, _IONBF, 0);
   fcntl(saved, F_SETFD, FD_CLOEXEC);
   fcntl(p[0], F_SETFD, FD_CLOEXEC);
-  g_original_stderr = saved;
-  g_capture_sink = std::move(sink);
+  state.original_stderr = saved;
+  state.sink = std::move(sink);
   std::thread([fd = p[0]] {
     std::string line;
     char buf[4096];
@@ -791,8 +802,9 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
 void write_original_stderr(const std::string& text) {
   int fd = STDERR_FILENO;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    if (g_original_stderr >= 0) fd = g_original_stderr;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    if (state.original_stderr >= 0) fd = state.original_stderr;
   }
   write_all(fd, text.data(), text.size());
 }

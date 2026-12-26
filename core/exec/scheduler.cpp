@@ -849,8 +849,8 @@ void Scheduler::failed(Running& r, JobEvent ev) {
   r.rec.ttft_ms = r.job->ttft_ms_;
   r.rec.status = "error";
   r.rec.error = ev.text;
-  r.job->push(std::move(ev));
   telemetry_->finish(r.telemetry_id, r.rec);
+  r.job->push(std::move(ev));
   notify_device_failure();
 }
 

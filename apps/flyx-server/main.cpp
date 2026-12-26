@@ -452,6 +452,8 @@ class DeviceFailureShutdown {
     if (in_flight_ > 0 && --in_flight_ == 0 && triggered_) cv_.notify_all();
   }
 
+  bool enabled() const { return enabled_; }
+
   bool triggered_fast() const { return triggered_fast_.load(std::memory_order_acquire); }
 
   bool is_triggered(std::string* reason = nullptr) const {
@@ -557,24 +559,42 @@ int run(int argc, char** argv) {
   // On a terminal: the dashboard from now on (what the process writes to standard error goes into its log), and the
   // page in the browser once the server answers.
   const std::string base = local_url(host, port);
-  static std::atomic<bool> into_dashboard{false};
-  static std::atomic<bool> saw_device_failure_exit_log{false};
-  saw_device_failure_exit_log.store(false, std::memory_order_relaxed);
-  static SystemLog system_log;  // single stderr buffer backing both GET /v1/logs and the terminal dashboard
+  // Immortal singleton: os::capture_stderr()'s detached reader thread runs until process exit, so anything its
+  // callback touches must outlive static destructors.
+  struct StderrState {
+    std::atomic<bool> into_dashboard{false};
+    SystemLog system_log;  // single stderr buffer backing both GET /v1/logs and the terminal dashboard
+    std::mutex exit_log_mu;
+    std::condition_variable exit_log_cv;
+    bool saw_device_failure_exit_log = false;
+  };
+  static auto* const stderr_state = new StderrState();
+  stderr_state->into_dashboard.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
+    stderr_state->saw_device_failure_exit_log = false;
+  }
+  static constexpr char kDeviceFailureExitLogPrefix[] = "flyx-server: exiting due to --exit-on-device-failure:";
   const bool captured = (args.system_log || (args.monitor_wanted && interactive)) &&
                         os::capture_stderr([](const std::string& line) {
-                          system_log.add(line);
-                          if (!into_dashboard) os::write_original_stderr(line + "\n");
-                          if (line.find("exiting due to --exit-on-device-failure") != std::string::npos)
-                            saw_device_failure_exit_log.store(true, std::memory_order_release);
+                          stderr_state->system_log.add(line);
+                          if (!stderr_state->into_dashboard.load(std::memory_order_acquire))
+                            os::write_original_stderr(line + "\n");
+                          if (line.find(kDeviceFailureExitLogPrefix) != std::string::npos) {
+                            {
+                              std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
+                              stderr_state->saw_device_failure_exit_log = true;
+                            }
+                            stderr_state->exit_log_cv.notify_all();
+                          }
                         });
-  system_log.set_enabled(captured && args.system_log);
+  stderr_state->system_log.set_enabled(captured && args.system_log);
   monitor::ServeView view;
   view.model = model.empty() ? "no model yet: name one on the page" : model;
   view.url = base;
   view.key = cfg.api_key;
   view.page = base + "/";
-  view.recent_logs = [](size_t n) { return system_log.last(n); };
+  view.recent_logs = [](size_t n) { return stderr_state->system_log.last(n); };
   // The key, if any, in the address's fragment: the page keeps it and takes it off the address; it never reaches
   // the server in a request line.
   const std::string to_open =
@@ -584,16 +604,16 @@ int run(int argc, char** argv) {
   std::atomic<bool> startup_abort{false};
   std::thread dashboard;
   if (args.monitor_wanted && interactive && captured) {
-    into_dashboard = true;
+    stderr_state->into_dashboard.store(true, std::memory_order_release);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
     dashboard = std::thread([&view, &startup_abort] {
       monitor::serve_dashboard(&view);
       if (view.listening || startup_abort.load()) return;
       // Quit while the model loads: the loading cannot be cut short, so the process goes now (as Ctrl-C did).
-      into_dashboard = false;
+      stderr_state->into_dashboard.store(false, std::memory_order_release);
       std::string tail;
-      for (const auto& l : system_log.last(12)) tail += l + "\n";
+      for (const auto& l : stderr_state->system_log.last(12)) tail += l + "\n";
       os::write_original_stderr(tail + "flyx-server: stopped while loading\n");
       std::_Exit(130);
     });
@@ -604,9 +624,9 @@ int run(int argc, char** argv) {
     if (aborting) startup_abort = true;
     view.quit = true;
     dashboard.join();
-    into_dashboard = false;
+    stderr_state->into_dashboard.store(false, std::memory_order_release);
     std::string tail;
-    for (const auto& l : system_log.last(12)) tail += l + "\n";
+    for (const auto& l : stderr_state->system_log.last(12)) tail += l + "\n";
     os::write_original_stderr(tail);
   };
   if (!args.port_given && port != args.port)
@@ -636,7 +656,7 @@ int run(int argc, char** argv) {
   srv.listener = make_listen_config(bound_host, port, args.host ? std::string_view(*args.host) : std::string_view{});
   RequestLog requests(args.request_log);
   srv.requests = &requests;
-  srv.logs = args.system_log ? &system_log : nullptr;
+  srv.logs = args.system_log ? &stderr_state->system_log : nullptr;
   for (const std::string& d : args.models_dirs) {
     const std::string canon = apps::canonical_model_dir(d);
     if (!canon.empty() && std::find(srv.models_dirs.begin(), srv.models_dirs.end(), canon) == srv.models_dirs.end())
@@ -774,9 +794,14 @@ int run(int argc, char** argv) {
     if (req.get_header_value_u64("Content-Length") >= kLeasedBody) acquire_request_core();
     return httplib::Server::HandlerResponse::Unhandled;
   });
-  http.set_post_routing_handler([shutdown](const httplib::Request&, httplib::Response& res) {
+  http.set_post_routing_handler([&models, shutdown](const httplib::Request&, httplib::Response& res) {
     release_request_core();
-    if (shutdown->triggered_fast()) {
+    bool closing = shutdown->triggered_fast();
+    if (!closing && shutdown->enabled()) {
+      if (auto sched = models.served().sched) closing = !sched->device_failure().empty();
+    }
+    if (closing) {
+      res.headers.erase("Connection");
       res.set_header("Connection", "close");
       res.headers.erase("Keep-Alive");
     }
@@ -825,7 +850,11 @@ int run(int argc, char** argv) {
   const bool exit_on_failure = !g_stop_signal && !view.quit && shutdown->is_triggered(&failure_reason);
   end_dashboard();
   if (exit_on_failure) {
-    log::error("flyx-server: exiting due to --exit-on-device-failure: %s", failure_reason.c_str());
+    {
+      std::lock_guard<std::mutex> lock(stderr_state->exit_log_mu);
+      stderr_state->saw_device_failure_exit_log = false;
+    }
+    log::error("%s %s", kDeviceFailureExitLogPrefix, failure_reason.c_str());
     std::fflush(stderr);
     models.cancel();
     // Wait for every request already in flight when the failure latched to finish writing its complete HTTP/SSE error
@@ -842,7 +871,9 @@ int run(int argc, char** argv) {
     serving_thread.join();
     if (auto sched = models.served().sched) sched->close();
     if (captured) {
-      for (int i = 0; i < 40 && !saw_device_failure_exit_log.load(std::memory_order_acquire); ++i) os::sleep_ms(5);
+      std::unique_lock<std::mutex> lock(stderr_state->exit_log_mu);
+      stderr_state->exit_log_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                         [] { return stderr_state->saw_device_failure_exit_log; });
     }
     return 1;
   }
