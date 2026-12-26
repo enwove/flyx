@@ -1777,6 +1777,7 @@ struct flyx_seq {
   // scratch (head, sampling, DFlash2 drafter)
   int *drafts = nullptr, *dtok = nullptr, *cand = nullptr, *argi = nullptr;
   float *logits = nullptr, *argv = nullptr, *unary = nullptr, *hid = nullptr;
+  size_t logits_bytes = 0;  // capacity of `logits` in bytes (build_seq; disjoint from cz/ci/fp4_parts)
   float* topv = nullptr;  // topk_rows' slices' candidates: top_rows x kTopkParts x 16
   int* topi = nullptr;
   float* walk_pairs = nullptr;  // the DFlash2 selector walk's table (selector_walk's pairs; null: none)
