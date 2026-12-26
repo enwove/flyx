@@ -226,18 +226,28 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
           label, [&] { for (int i = 0; i < kMoeRouteSets; ++i) invoke_one(indices + size_t(i) * rows * top); }, hash,
           status);
     };
+    auto default_label = [&]() -> std::string {
+      if (down) {
+        const int th = moe_down_half(options.tuning, dtype, rows, K);
+        if (th > 0 && moe_down_half_compiled(dtype, th, rows))
+          return std::string(nvfp4 ? "q8(half" : "def(half") + moe_down_half_name(th) + ")";
+        const char* dn = moe_dp4a_name(moe_down_dp4a(options.tuning, dtype, rows, K));
+        return std::string(nvfp4 ? "q8(" : "def(") + (std::strcmp(dn, "original") == 0 ? "orig" : dn) + ")";
+      }
+      return nvfp4 ? "q8" : "default";
+    };
     if (nvfp4) {
       run_case(kNvfp4RoundsMma, -1, -1, "mma", false);
       run_case(kNvfp4RoundsVec, -1, -1, "vec", false);
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
-        const std::string name = c < 0 ? "q8" : (std::string("q8:") + moe_dp4a_name(c));
+        const std::string name = c < 0 ? default_label() : (std::string("q8:") + moe_dp4a_name(c));
         run_case(kNvfp4RoundsQ8, c, -1, name.c_str(), true);
       }
       if (down && K <= 32 * 16) {
         run_case(kNvfp4RoundsQ8, 0, 0, "q8:full", true);
         for (int hc : {1, 2, 4}) {
-          if (!moe_down_half_compiled(dtype, hc)) continue;
+          if (!moe_down_half_compiled(dtype, hc, rows)) continue;
           const std::string name = std::string("q8:half") + moe_down_half_name(hc);
           run_case(kNvfp4RoundsQ8, -1, hc, name.c_str(), true);
         }
@@ -245,16 +255,17 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
     } else {
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
-        run_case(kNvfp4RoundsMma, c, -1, moe_dp4a_name(c), true);
+        const std::string name = c < 0 ? default_label() : std::string(moe_dp4a_name(c));
+        run_case(kNvfp4RoundsMma, c, -1, name.c_str(), true);
       }
       if (down && K <= 32 * 16) {
         bool any_half = false;
         for (int hc : {1, 2, 4})
-          if (moe_down_half_compiled(dtype, hc)) any_half = true;
+          if (moe_down_half_compiled(dtype, hc, rows)) any_half = true;
         if (any_half) {
           run_case(kNvfp4RoundsMma, 0, 0, "full", true);
           for (int hc : {1, 2, 4}) {
-            if (!moe_down_half_compiled(dtype, hc)) continue;
+            if (!moe_down_half_compiled(dtype, hc, rows)) continue;
             const std::string name = std::string("half") + moe_down_half_name(hc);
             run_case(kNvfp4RoundsMma, -1, hc, name.c_str(), true);
           }
