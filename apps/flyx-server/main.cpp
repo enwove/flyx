@@ -356,7 +356,7 @@ bool dashboard_file(const std::string& dir, const std::string& path, bool allow_
 void add_base_routes(httplib::Server& http, ModelHost& models, const std::string& dashboard_dir) {
   http.Get("/health", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
-    // A device whose context failed serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
+    // A lost device serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
     const std::string failure = m.sched ? m.sched->device_failure() : std::string();
     ojson body{{"status", failure.empty() ? "ok" : "error"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
                {"queued", m.sched ? m.sched->queued() : 0}, {"loaded", m.sched && m.sched->is_loaded()},

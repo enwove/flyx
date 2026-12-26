@@ -7078,6 +7078,23 @@ void probe_out_of_memory() {
           "an error the context keeps at both waits: FLYX_ERR_DEVICE, latched");
 }
 
+// A publish that left a weight with no copy to read (DeviceStateLost) latches FLYX_ERR_DEVICE as a failed context
+// does, on a device that answers every wait: the GPU holds no plan's contents, so a later call is refused with the
+// first error's message, not tried on them.
+void probe_device_state_lost() {
+  struct Guard {
+    ~Guard() { device_lost_for_test(-1); }
+  } guard;
+  device_lost_for_test(0);
+  const int rc = fail_exception(DeviceStateLost("paged publish: a mapping refused, after the switch"), "test: ");
+  require(rc == FLYX_ERR_DEVICE && device_lost() && g_error.find("restart flyx") != std::string::npos &&
+              g_error.find("a mapping refused") != std::string::npos,
+          "a lost device state: FLYX_ERR_DEVICE, latched, the message naming the first error and the restart");
+  const std::string first = g_error;
+  require(fail_exception(OutOfDeviceMemory("a later refusal"), "test: ") == FLYX_ERR_DEVICE && g_error == first,
+          "a later failure: the first error's message");
+}
+
 // Context-fatal CUDA error codes (including cudaErrorInvalidAddressSpace=717 and cudaErrorInvalidPc=718) must not be
 // swallowed by probes or collapsed to generic -1 in plan_facts: they must throw CudaContextFatal and route
 // through fail_exception to FLYX_ERR_DEVICE with device_lost latched.
@@ -7978,6 +7995,7 @@ int main(int argc, char** argv) {
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
+    probe_device_state_lost();
     probe_capability_failure_and_incomplete_disk_record();
     hybrid_scratch_matches_pool();
     per_cache_nonuniform_kv();

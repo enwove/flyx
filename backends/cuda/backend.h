@@ -104,13 +104,14 @@ int fail(const std::string& m);
 int fail_oom(const std::string& m);
 // A call that threw: FLYX_ERR_DEVICE where the device's context failed (told by the device, not the message: past
 // the error it still fails to synchronize twice over, the second time with any error the context does not keep
-// cleared first, and not for out of memory: a device short of it), else FLYX_ERR_OOM for device memory, else -1;
+// cleared first, and not for out of memory: a device short of it) or where a switch of plans left a weight with no
+// copy to read (DeviceStateLost: the device itself still answers), else FLYX_ERR_OOM for device memory, else -1;
 // `what` before the exception's message.  The probe runs only here, on a call that already failed: a call that
-// succeeds waits for nothing more.  The failed context is latched for the process (device_lost), its first error kept
-// for every later message.
+// succeeds waits for nothing more.  Either loss is latched for the process (device_lost), its first error kept for
+// every later message.
 int fail_exception(const std::exception& e, const std::string& what = {});
-// Whether the device's context failed earlier in this process (fail_exception); fail_device_lost() records the
-// message naming its first error and returns FLYX_ERR_DEVICE.
+// Whether fail_exception found the device lost earlier in this process; fail_device_lost() records the message
+// naming its first error and returns FLYX_ERR_DEVICE.
 bool device_lost();
 int fail_device_lost();
 // Testing: what fail_exception's probe answers (1 failed, 0 working), as if the device had said so; -1 the device's own.

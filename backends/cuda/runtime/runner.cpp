@@ -55,7 +55,7 @@ void copy_ring(flyx_seq* s, bool drain = true) { flyx::cuda::copy_ring(s, s->st,
 
 template <class Fn>
 int guarded(Fn&& fn) {
-  if (device_lost()) return fail_device_lost();  // its context failed: nothing more runs on the device
+  if (device_lost()) return fail_device_lost();  // lost earlier: nothing more runs on the device
   try {
     return fn();
   } catch (const std::exception& e) {
@@ -1120,7 +1120,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                                                    in->n_prev_tokens, boundaries.empty() ? nullptr : boundaries.data(),
                                                    boundaries.empty() ? 0 : int(boundaries.size()) - 1);
     if (!lock.owns_lock()) lock.lock();
-    if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
+    if (device_lost()) return fail_device_lost();  // the device was lost while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
     if ((!own_bufs && n > s->pass_cap) || (own_bufs && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
       return fail("prefill chunk size out of range for the session's cache rings");

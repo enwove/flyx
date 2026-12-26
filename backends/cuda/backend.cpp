@@ -267,28 +267,30 @@ int fail_device_lost() {
   return FLYX_ERR_DEVICE;
 }
 
+// The device is lost to the process from here; `why` is the message of the first loss, kept for every later one.
+static int latch_device_lost(const std::string& why) {
+  {
+    std::lock_guard<std::mutex> lock(g_device_lost_mu);
+    if (g_device_lost_why.empty()) g_device_lost_why = why;
+  }
+  g_device_lost.store(true, std::memory_order_release);
+  return fail_device_lost();
+}
+
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
   if (context_failed(&device)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
   }
   if (dynamic_cast<const CudaContextFatal*>(&e)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
+  }
+  if (dynamic_cast<const DeviceStateLost*>(&e)) {
+    return latch_device_lost("the GPU no longer holds the loaded model (" + what + e.what() +
+                             "); every later call on the GPU is refused: restart flyx");
   }
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());

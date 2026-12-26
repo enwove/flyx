@@ -838,7 +838,7 @@ void Scheduler::notify_device_failure() {
 }
 
 void Scheduler::failed(Running& r, JobEvent ev) {
-  // A device whose context failed fails this request and every later one the same way: say so, once, and refuse the
+  // A lost device fails this request and every later one the same way: say so, once, and refuse the
   // rest (submit, admit) rather than let each fail on its own.
   std::string why;
   if (engine_ && engine_->device_failed(&why)) {

@@ -321,6 +321,9 @@ class PagedRuntime {
   // a publish takes it again when it budgets the transfers after its copies.  Unset: the ceiling the publish was given
   // holds throughout.
   void set_pinned_ceiling(std::function<size_t()> ceiling) { pinned_ceiling_ = std::move(ceiling); }
+  // Tests only: runs in a publish once its copies inside the pool have settled and the arena has shrunk, before its
+  // new fixed holds map.  A throw from it stands for a mapping the driver refuses there.
+  void set_late_hold_fault_for_test(std::function<void()> fault) { late_hold_fault_ = std::move(fault); }
   size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
@@ -493,6 +496,7 @@ class PagedRuntime {
                                                      // took its buffers (trim_device_pool_after_decode_bind)
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   std::function<size_t()> pinned_ceiling_;  // set_pinned_ceiling
+  std::function<void()> late_hold_fault_;   // set_late_hold_fault_for_test
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

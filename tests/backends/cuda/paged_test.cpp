@@ -9402,14 +9402,37 @@ static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
 
 // A publish that moves a pool slot in place, gives back the pool's mapped tail under a tight device ceiling and pins a
 // new object on its own VA maps the pin with the granules the tail gave back: it creates none, and the pool lends no
-// more at its peak than the plan before it.  `refused`: the tail gives back less than the pin maps and the pool may
-// create nothing, so the publish is refused, before the relocation, with the decode plan whole.
-static void check_new_fixed_hold_after_the_pool_tail(bool refused) {
+// more at its peak than the plan before it (`mapped`).  `refused`: the tail gives back less than the pin maps and the
+// pool may create nothing, so the publish is refused, before the relocation, with the decode plan whole.
+// The others have the driver refuse the pin's mapping, once the copies inside the pool have run and the pool holds its
+// tail for the pin; the decode plan's slots are bound again, and what its weights lost is settled:
+//   `refused_late`: the tail is still mapped, so its two slots stand over their own bytes, layer 2's only copy among
+//     them; the slot the move wrote over is read from host memory again.
+//   `refused_late_tail_unmapped`: the pool had taken the tail's granules, so its two slots come back on other pages
+//     and are read again too (layer 2 has a host copy here).
+//   `lost_with_the_tail`: the same while the pool holds layer 2's only copy.
+//   `lost_under_a_move`: the prefill keeps layer 3 too, the pool its only copy: it moves to the pool's bottom and
+//     layer 2 onto its slot, inside what the pool keeps mapped.
+//   `lost_after_promotion`: the prefill brings layer 0 into the pool from page-locked memory, which the copy then
+//     releases; the decode plan reads it from there.
+enum class LateHold {
+  mapped,
+  refused,
+  refused_late,
+  refused_late_tail_unmapped,
+  lost_with_the_tail,
+  lost_under_a_move,
+  lost_after_promotion,
+};
+
+static void check_new_fixed_hold_after_the_pool_tail(LateHold what) {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   if (!flyx::cuda::vmm_supported()) return;
 
-  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
   const size_t g = rt.device_pool().granule();
   const size_t w_b = 2 * g;
   constexpr int kLayers = 5;
@@ -9474,36 +9497,66 @@ static void check_new_fixed_hold_after_the_pool_tail(bool refused) {
   // A pageable copy may still be landing when the publish's own streams relocate into its range (layer 2 onto layer
   // 4's [0, 2g)).
   CK(cudaDeviceSynchronize());
-  // Layer 2's only copy is the pool's: moving its slot is a device-to-device relocation, made in place.
-  rt.objects().release_host_backing(tids[2]);
-  EXPECT(!rt.objects().get(tids[2]).has_host_copy());
+  const bool refused = what == LateHold::refused;
+  const bool refused_late = what != LateHold::mapped && !refused;
+  const bool tail_unmapped =
+      what == LateHold::refused_late_tail_unmapped || what == LateHold::lost_with_the_tail;
+  const bool lost = what == LateHold::lost_with_the_tail || what == LateHold::lost_under_a_move ||
+                    what == LateHold::lost_after_promotion;
+  // Layer 2's only copy is the pool's: moving its slot is a device-to-device relocation, made in place.  A weight held
+  // on the host too moves the same way while its slot is valid.
+  const bool single_copy = what != LateHold::refused_late_tail_unmapped;
+  std::vector<int> only_in_pool;
+  if (single_copy) only_in_pool.push_back(2);
+  if (what == LateHold::lost_under_a_move) only_in_pool.push_back(3);
+  for (int i : only_in_pool) rt.objects().release_host_backing(tids[size_t(i)]);
+  EXPECT(rt.objects().get(tids[2]).has_host_copy() == !single_copy);
 
   // Prefill: layer 2 moves to the pool's bottom, layer 0 is pinned on its own VA, the others are read from host
   // memory.  Under a 6g ceiling beside layer 0's 2g the pool keeps 4g mapped: 4g of its tail go back, 2g of which
-  // layer 0 maps.
+  // layer 0 maps.  `lost_under_a_move` keeps layer 3 below layer 2; `lost_after_promotion` has layer 0 in the pool,
+  // above layer 2, in place of the pin.
+  const bool promoted = what == LateHold::lost_after_promotion;
   WalkPlan wp_pf = floor_plan(m);
   wp_pf.keep.assign(kLayers, Keep::host_read);
-  wp_pf.keep[0] = Keep::resident;
-  wp_pf.keep[2] = Keep::resident;
   wp_pf.ownership.assign(kLayers, OwnershipPolicy::keep_host_for_streaming);
-  wp_pf.ownership[2] = OwnershipPolicy::single_copy;
   wp_pf.host_tier.assign(kLayers, int8_t(FLYX_RES_HOST_PINNED));
-  wp_pf.host_tier[2] = int8_t(FLYX_RES_HOST_NONE);
+  PoolLayoutRequest pf_objects;
+  pf_objects.objects = {0, 2};
+  if (what == LateHold::lost_under_a_move) pf_objects.objects.push_back(3);
+  for (int i : pf_objects.objects) wp_pf.keep[size_t(i)] = Keep::resident;
+  if (promoted) only_in_pool.push_back(0);  // once the publish has copied it there
+  for (int i : only_in_pool) {
+    wp_pf.ownership[size_t(i)] = OwnershipPolicy::single_copy;
+    wp_pf.host_tier[size_t(i)] = int8_t(FLYX_RES_HOST_NONE);
+  }
   WalkOptions wopt{};
   wopt.held_granule_bytes = g;
   wopt.stream_arena_kind_mask = kAllObjectClasses;
   const WalkResult wr_pf = walk(m, wp_pf, wopt);
   EXPECT(wr_pf.valid);
-  PoolLayoutRequest pf_objects;
-  pf_objects.objects = {0, 2};
   pf_objects.fixed_va.assign(kLayers, 0);
-  pf_objects.fixed_va[0] = 1;
+  pf_objects.fixed_va[0] = promoted ? 0 : 1;
   const PoolLayout pf_layout = build_prefill_resident_slots(m, pf_objects, 0);
   const PoolSlotLayout* pf_2 = flyx::test::slot_of(pf_layout, 2);
-  EXPECT(pf_2 && pf_2->offset == 0);
+  if (what == LateHold::lost_under_a_move) {
+    const PoolSlotLayout* pf_3 = flyx::test::slot_of(pf_layout, 3);
+    EXPECT(pf_3 && pf_3->offset == 0 && pf_2 && pf_2->offset == 2 * g);
+  } else {
+    EXPECT(pf_2 && pf_2->offset == 0);
+  }
+  if (promoted) {
+    const PoolSlotLayout* pf_0 = flyx::test::slot_of(pf_layout, 0);
+    EXPECT(pf_0 && pf_0->offset == 2 * g);
+  }
   const FlatResourcePlan flat_pf =
       flatten_resource_plan(m, wr_pf, req_pf, 0, nullptr, &wp_pf, nullptr, &pf_layout, &dec_layout);
   std::vector<uint8_t> got(w_b);
+  const size_t dec_offset[kLayers] = {0, 6 * g, 4 * g, 2 * g, 0};
+  const auto slot_bytes = [&](int layer) -> const std::vector<uint8_t>& {
+    CK(cudaMemcpy(got.data(), rt.resident_device_ptr(tids[size_t(layer)]), w_b, cudaMemcpyDeviceToHost));
+    return got;
+  };
   if (refused) {
     // Under a 9g ceiling the pool keeps 7g mapped: its tail gives back 1g of the 2g layer 0 maps, and the pool, with
     // nothing idle, may not create the other.
@@ -9518,38 +9571,120 @@ static void check_new_fixed_hold_after_the_pool_tail(bool refused) {
     EXPECT(refusal.find("paged pool cap reached") != std::string::npos);
     // The decode plan is whole: every slot where it was with its own bytes, and the host copies kept.
     EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
-    const size_t dec_offset[kLayers] = {0, 6 * g, 4 * g, 2 * g, 0};
     for (int i = 1; i < kLayers; ++i) {
       const int tid = tids[size_t(i)];
       EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
       EXPECT(rt.is_pool_contents_valid(tid, w_b));
-      CK(cudaMemcpy(got.data(), rt.resident_device_ptr(tid), w_b, cudaMemcpyDeviceToHost));
-      EXPECT(got == want[size_t(i)]);
+      EXPECT(slot_bytes(i) == want[size_t(i)]);
       EXPECT(rt.objects().get(tid).has_host_copy() == (i != 2));
     }
     rt.device_pool().set_cap_bytes(std::numeric_limits<size_t>::max());
   }
+  if (refused_late) {
+    // The refusal comes once the copies inside the pool have settled and the pool holds its tail; the pool takes the
+    // tail's granules first where the case says so, as it does for a pin it then fails to map.
+    const std::string refusal = "the pin's mapping refused (test)";
+    rt.set_late_hold_fault_for_test([&rt, tail_unmapped, refusal] {
+      if (tail_unmapped) rt.device_pool().trim(0);
+      throw OutOfDeviceMemory(refusal);
+    });
+    std::string out_of_memory, state_lost;
+    try {
+      publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/6 * g);
+    } catch (const OutOfDeviceMemory& e) {
+      out_of_memory = e.what();
+    } catch (const DeviceStateLost& e) {
+      state_lost = e.what();
+    }
+    rt.set_late_hold_fault_for_test({});
+    if (lost) {
+      // A weight the decode plan reads has no copy left: the refusal is named, and nothing is served from here.
+      EXPECT(out_of_memory.empty());
+      EXPECT(state_lost.find(refusal) != std::string::npos);
+      rt.clear();
+      return;
+    }
+    EXPECT(out_of_memory == refusal);
+    // The decode plan's slots are bound where they were.  Layer 4's holds layer 2's bytes, and the tail's two are
+    // other pages where the pool took its granules: those are valid no longer and have their host copies.
+    EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+    for (int i = 1; i < kLayers; ++i) {
+      const int tid = tids[size_t(i)];
+      const bool stands = i == 3 || (i != 4 && !tail_unmapped);
+      EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
+      EXPECT(rt.is_pool_contents_valid(tid, w_b) == stands);
+      EXPECT(stands || rt.objects().get(tid).has_host_copy());
+      if (stands) EXPECT(slot_bytes(i) == want[size_t(i)]);
+    }
+    EXPECT(slot_bytes(4) == want[2]);
+    if (!tail_unmapped) {
+      // The decode plan's bind reads layer 4 from host memory again, over layer 2's bytes.
+      std::array<uint8_t*, kLayers> bound{};
+      std::vector<PagedDenseTestBinding> dense;
+      for (int i = 0; i < kLayers; ++i) {
+        PagedDenseTestBinding d;
+        d.tid = tids[size_t(i)];
+        d.kind = int(ObjectClass::dense_weights);
+        d.layer_index = i;
+        d.packed_bytes = w_b;
+        d.target_ptr = &bound[size_t(i)];
+        dense.push_back(d);
+      }
+      install_paged_weight_bindings_for_test(&bm, dense, {});
+      bind_paged_weights(&bm);
+      CK(cudaDeviceSynchronize());
+      for (int i = 1; i < kLayers; ++i) {
+        EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_b));
+        EXPECT(slot_bytes(i) == want[size_t(i)]);
+      }
+    }
+  }
   const size_t peak_before = rt.device_pool().peak_lent_bytes();
   rt.reset_load_vmm_stats();
   publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/(refused ? 9 : 6) * g);
-  EXPECT(rt.last_load_diag().reloc_count == 1);
   EXPECT(rt.stream_arena_mapped_bytes() == (refused ? 7 : 4) * g);
-  EXPECT(rt.load_vmm_stats().create_calls == (refused ? 1u : 0u));
-  if (!refused) EXPECT(rt.device_pool().peak_lent_bytes() == peak_before);
   EXPECT(rt.is_resident_object(tids[0]));
   EXPECT(rt.objects().current_device_ptr(tids[0]) == rt.objects().get(tids[0]).fixed_device_ptr());
   EXPECT(rt.resident_device_ptr(tids[2]) == rt.objects().stream_arena_ptr());
-  CK(cudaMemcpy(got.data(), rt.resident_device_ptr(tids[2]), w_b, cudaMemcpyDeviceToHost));
-  EXPECT(got == want[2]);
+  if (tail_unmapped) {
+    // Layer 2's slot was valid no longer: nothing is moved from it, and its new slot waits for the bind's copy.
+    EXPECT(rt.last_load_diag().reloc_count == 0);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_b));
+  } else {
+    EXPECT(rt.last_load_diag().reloc_count == 1);
+    EXPECT(rt.load_vmm_stats().create_calls == (refused ? 1u : 0u));
+    if (what == LateHold::mapped) EXPECT(rt.device_pool().peak_lent_bytes() == peak_before);
+    EXPECT(slot_bytes(2) == want[2]);
+  }
   rt.clear();
 }
 
 static void test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back() {
-  check_new_fixed_hold_after_the_pool_tail(/*refused=*/false);
+  check_new_fixed_hold_after_the_pool_tail(LateHold::mapped);
 }
 
 static void test_refused_fixed_hold_after_the_pool_tail_moves_nothing() {
-  check_new_fixed_hold_after_the_pool_tail(/*refused=*/true);
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused);
+}
+
+static void test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late);
+}
+
+static void test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late_tail_unmapped);
+}
+
+static void test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_with_the_tail);
+}
+
+static void test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_under_a_move);
+}
+
+static void test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_after_promotion);
 }
 
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
@@ -12650,6 +12785,16 @@ int main() {
       test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back);
   run("test_refused_fixed_hold_after_the_pool_tail_moves_nothing",
       test_refused_fixed_hold_after_the_pool_tail_moves_nothing);
+  run("test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again",
+      test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again);
+  run("test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again",
+      test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again);
+  run("test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal",
+      test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal);
+  run("test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal",
+      test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal);
+  run("test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal",
+      test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",

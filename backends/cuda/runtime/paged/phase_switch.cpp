@@ -980,7 +980,6 @@ void PhaseSwitch::reserve_and_evict() {
 
   std::vector<StepPiece> retired_before;
   std::vector<StepPiece> rollback_acquired;
-  size_t arena_mapped_floor = tp_.prev_arena_mapped;
   // The in-place swap's copies are the runtime's transfer engine's online batches (kH2DCritical: promotions,
   // relocations, bounces; kD2H: evictions): a cross-lane wait only before a batch that conflicts with a pending one,
   // each batch's host work run once its copies completed, instead of draining both streams after every wave.  A
@@ -1010,12 +1009,10 @@ void PhaseSwitch::reserve_and_evict() {
     if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.arena_end == 0 &&
         tp_.prev_arena_mapped > 0) {
       rt_.table_.shrink_stream_arena(0);
-      arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     } else if (tp_.simulate_pools && tp_.arena_mapped_target > tp_.prev_arena_mapped) {
       rt_.table_.ensure_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
     } else if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped && !run_inplace_pool_ops) {
       rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
-      arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
     }
 
     if (run_inplace_pool_ops) {
@@ -1197,6 +1194,7 @@ void PhaseSwitch::reserve_and_evict() {
             }
             lanes.order_batch(kH2d, acc);
             for (const auto& d : ready_d2d) {
+              pool_written_.push_back({d.new_off, d.new_off + d.bytes});
               if (!ranges_overlap(d.new_off, d.bytes, d.old_off, d.bytes)) {
                 CK(cudaMemcpyAsync(arena_base + d.new_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
                                    rt_.h2d_stream_));
@@ -1233,6 +1231,7 @@ void PhaseSwitch::reserve_and_evict() {
               const std::vector<ArenaAccess> acc = {{d.new_off, d.bytes, true}};
               if (staged_d2d[i].in_wave_bounce) {
                 lanes.order_batch(kH2d, acc);
+                pool_written_.push_back({d.new_off, d.new_off + d.bytes});
                 CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice,
                                    rt_.h2d_stream_));
                 (void)lanes.close_batch(kH2d, acc);
@@ -1246,6 +1245,7 @@ void PhaseSwitch::reserve_and_evict() {
                 const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
                 const size_t b_cap = wave_bounce_cap - b_off;
                 lanes.order_batch(kH2d, acc);
+                pool_written_.push_back({d.new_off, d.new_off + d.bytes});
                 host_copy::copy_staged<cudaMemcpyHostToDevice>(
                     arena_base + d.new_off, staged_d2d[i].buf.data(), d.bytes, rt_.h2d_stream_,
                     wave_bounce ? wave_bounce + b_off : nullptr, b_cap, {});
@@ -1341,6 +1341,8 @@ void PhaseSwitch::reserve_and_evict() {
             lanes.order_batch(kH2d, acc);
             for (const auto& pr : cur_promotes) {
               const auto& prec = rt_.table_.get(pr.tid);
+              pool_written_.push_back({pr.new_off, pr.new_off + pr.bytes});
+              promoted_tids_.push_back(pr.tid);
               CK(cudaMemcpyAsync(arena_base + pr.new_off, prec.host_ptr(), pr.bytes, cudaMemcpyHostToDevice,
                                  rt_.h2d_stream_));
             }
@@ -1445,6 +1447,7 @@ void PhaseSwitch::reserve_and_evict() {
               scratch_acc.push_back({d.old_off, d.bytes, false});
               scratch_acc.push_back({scratch_off, d.bytes, true});
               lanes.order_batch(kH2d, std::vector<ArenaAccess>(scratch_acc.end() - 2, scratch_acc.end()));
+              pool_written_.push_back({scratch_off, scratch_off + d.bytes});
               CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
                                  rt_.h2d_stream_));
               h2d_d2d_pending = true;
@@ -1495,6 +1498,7 @@ void PhaseSwitch::reserve_and_evict() {
             const std::vector<ArenaAccess> acc = {{d.old_off, d.bytes, false}, {d.new_off, d.bytes, true}};
             lanes.order_batch(kH2d, acc);
             CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
+            pool_written_.push_back({d.new_off, d.new_off + d.bytes});
             CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice, rt_.h2d_stream_));
             (void)lanes.close_batch(kH2d, acc);
             h2d_d2d_pending = true;
@@ -1547,13 +1551,14 @@ void PhaseSwitch::reserve_and_evict() {
       rt_.last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
       if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped) {
         rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
-        arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
       }
     }
 
     // The new fixed holds map once the arena has shrunk, as pins retire before they acquire: the granules the arena
     // gave back serve them, where acquiring first would create as many and leave those for the trim to release.
-    // After in-place ops every granule they map is idle (reserved above), so no create can refuse them there.
+    // After in-place ops every granule they map is idle (reserved above), so no create can refuse them there; a
+    // mapping the driver still refuses finds the pool as the copies left it (settle_overwritten_pool).
+    if (rt_.late_hold_fault_) rt_.late_hold_fault_();
     for (const auto& acq : to_acquire) {
       rt_.table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &rt_.load_vmm_stats_);
       rollback_acquired.push_back(acq);
@@ -1568,6 +1573,9 @@ void PhaseSwitch::reserve_and_evict() {
         const auto& rrec = rt_.table_.get(rp.object);
         if (!rrec.has_host_backing()) continue;
         if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move) continue;
+        if (rrec.is_pool_resident()) {
+          pool_written_.push_back({rrec.resident_pool_offset, rrec.resident_pool_offset + rp.bytes});
+        }
         (void)rt_.lanes().h2d([&](cudaStream_t lane) {
           const auto copy =
               copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
@@ -1595,7 +1603,10 @@ void PhaseSwitch::reserve_and_evict() {
       } catch (...) {
       }
     }
-    rt_.drop_pool_validity_past(std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes()));
+    // The pool kept its pages below this: a shrink holds the arena's tail, still mapped, an acquire that lacks
+    // granules unmaps them from the tail's end, and the arena does not grow again in the switch that shrank it.
+    const size_t intact_end = std::min(
+        tp_.prev_arena_mapped, rt_.table_.stream_arena_mapped_bytes() + rt_.table_.stream_arena_held_bytes());
     try {
       if (rt_.table_.stream_arena_mapped_bytes() > tp_.prev_arena_mapped) {
         rt_.table_.shrink_stream_arena(tp_.prev_arena_mapped);
@@ -1630,8 +1641,52 @@ void PhaseSwitch::reserve_and_evict() {
       }
     }
     pending_async_evict_segments_.clear();
+    // The previous slots are bound again, not all over their own bytes: the copies wrote over some, and the granules
+    // the arena's tail gave up return as other pages.
+    if (!settle_overwritten_pool(intact_end)) {
+      std::string first = "an error";
+      try {
+        throw;
+      } catch (const std::exception& e) {
+        first = e.what();
+      } catch (...) {
+      }
+      throw DeviceStateLost("paged publish: " + first + ", after the switch had left a weight with no copy to read");
+    }
     throw;
   }
+}
+
+bool PhaseSwitch::settle_overwritten_pool(size_t intact_end) {
+  const auto gone = [&](size_t offset, size_t bytes) noexcept {
+    if (offset + bytes > intact_end) return true;
+    for (const auto& [lo, hi] : pool_written_) {
+      if (offset < hi && lo < offset + bytes) return true;
+    }
+    return false;
+  };
+  const auto only_copy = [&](int tid) {
+    const ObjectRecord& rec = rt_.table_.get(tid);
+    return is_weight_object_class(rec.kind) && !rec.has_host_copy();
+  };
+  bool every_copy_left = true;
+  for (const PagedRuntime::PoolSlot& prev : tp_.prev_pool_bindings) {
+    if (gone(prev.offset, prev.bytes) && only_copy(prev.tid)) every_copy_left = false;
+  }
+  // So do the weights an earlier plan left valid above the slots, which the previous plan reads where they are.
+  for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
+    if (!gone(it->second.offset, it->second.bytes)) {
+      ++it;
+      continue;
+    }
+    if (only_copy(it->first)) every_copy_left = false;
+    it = rt_.erase_pool_valid_it(it);
+  }
+  // A promoted weight sits in a slot the previous plan does not bind: its host copy is the one that plan reads.
+  for (int tid : promoted_tids_) {
+    if (!rt_.table_.get(tid).has_host_copy()) every_copy_left = false;
+  }
+  return every_copy_left;
 }
 
 void PhaseSwitch::restore_remapped_state(const std::vector<StepPiece>& ranges) {

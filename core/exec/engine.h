@@ -277,7 +277,7 @@ class Engine {
   bool device_stats(flyx_device_stats* out) const {
     return api_ && api_->device_stats && api_->device_stats(out) == 0;
   }
-  // Whether the device's context failed (the backend answers FLYX_ERR_DEVICE from then on, memory() among its
+  // Whether the backend lost the device (it answers FLYX_ERR_DEVICE from then on, memory() among its
   // calls): nothing more runs until the process restarts; *why the backend's message, which names the first error.
   // Asked after a request failed, never on the way of one that runs.
   bool device_failed(std::string* why) const {
