@@ -668,11 +668,12 @@ const std::vector<OptionSpec>& option_specs() {
          }
          for (int c : {1, 2, 4}) {
            if (val != moe_down_half_name(c)) continue;
-           for (int dtype : kMoeDp4aTypes)
-             if (!moe_down_half_compiled(dtype, c)) {
-               *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
-               return false;
-             }
+           for (int dtype : kMoeDp4aHalfTypes)
+             for (int r : {1, 2})
+               if (!moe_down_half_compiled(dtype, c, r)) {
+                 *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+                 return false;
+               }
            o->kernels.moe_down_half = c;
            return true;
          }

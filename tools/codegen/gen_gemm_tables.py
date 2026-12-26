@@ -256,10 +256,18 @@ bits too.
 
 MoE layers' packed expert GEMMs on dp4a (``moe_dp4a``: output columns a warp,
 units a lane has in flight; 0 and 0, the original tiles) have rules for their
-fused gate|up GEMM (``moe_gate_up``) by block type and the pass's rows; the
-original tiles are the one configuration every block type compiles, the others
-are compiled for MOE_DP4A_TYPES alone, so only the rules naming those types may
-pick another.  Every one gives the same bits.
+fused gate|up GEMM (``moe_gate_up``) by block type and the pass's rows, and for
+their down projection (``moe_down``) by block type, rows and optional ``k_max``
+(default: any K).  The original tiles are the one configuration every block type
+compiles; non-original full-warp configurations are compiled for MOE_DP4A_TYPES
+alone, so only rules naming those types may pick one.  In ``moe_down``, a rule
+may instead select the half-warp down tile (``half = 1``, ``2`` or ``4``,
+mutually exclusive with ``columns`` and ``units``, ``k_max`` defaulting to 512
+and at most 512) for types in MOE_DP4A_HALF_TYPES (the 32-value tables-free
+types plus the 256-value MOE_DP4A_TYPES); each type group and the rules for
+every other type still end with a full-warp catch-all rule so K > 512 and
+``moe_down_half=off`` always resolve to a compiled full-warp configuration.
+Every one gives the same bits.
 
 The bf16 MXFP4 expert passes' tasks (``mxfp4_bf16_pass``,
 moe_mxfp4_bf16_pass_plan: gpt-oss's experts with bf16 inputs): the first rule
@@ -396,6 +404,14 @@ MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (launchers/moe.cuh:
 # kMoeDp4aTypes).
 MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ3_S", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
+# The 32-value tables-free types that default to half-warp C = 2 on original moe_down for K <= 512
+# (variants/moe_down.h: is_moe_dp4a_half_default_type).
+MOE_DP4A_HALF_DEFAULT_TYPES = frozenset({"Q4_0", "Q5_0", "Q8_0", "IQ4_NL", "NVFP4"})
+# All block types k_moe_blocks_q8_dp4a_half supports (launchers/moe.cuh: kMoeDp4aHalfTypes): 32-value tables-free
+# types plus 256-value MOE_DP4A_TYPES whose <= 8-lane block/shuffle groups stay inside each 16-lane half-warp.
+MOE_DP4A_HALF_TYPES = MOE_DP4A_HALF_DEFAULT_TYPES | MOE_DP4A_TYPES
+MOE_DOWN_HALF_CS = (1, 2, 4)
+MOE_HALF_MAX_K = 512  # 16 units of 32 values: maximum K for half-warp down tile
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts.
 MT_PARTS = {"bf16_rows": 3}
 MT_ROWS = (17, 64)
@@ -728,35 +744,90 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
 
 def moe_rules(rules, where, c: Compiled, family: str = "moe_gate_up"):
     """MoE layers' packed expert dp4a GEMMs (moe_gate_up or moe_down): the first rule that matches the block types
-    it names (none: every other type) and the pass's rows (1 and more).  Rules naming types come first, and each list
-    of types, like the rules for every other type, ends with a rule for the rest, so a type is served by its own rules
-    alone.  A rule that serves a type outside MOE_DP4A_TYPES (each rule for every other type among them) takes the
-    original tiles, the one configuration those types compile.  (types, lo, hi, cfg)."""
+    it names (none: every other type), the pass's rows (1 and more), and for moe_down optional k_max (1..INF; defaults
+    to INF for full-warp rules, 512 for half-warp rules).  Rules naming types come first, and each list of types, like
+    the rules for every other type, ends with a full-warp rule for the rest (no rows, no k_max, no half), so every
+    (dtype, rows, K) — including K > 512 and moe_down_half=off — is served by its own rules alone.
+    - Full-warp rules name `columns` and `units`; only MOE_DP4A_TYPES may pick a configuration beside MOE_ORIGINAL.
+    - In moe_down alone, a rule may instead name `half = 1 | 2 | 4` (mutually exclusive with `columns`/`units`,
+      `k_max <= 512`, types in MOE_DP4A_HALF_TYPES) for k_moe_blocks_q8_dp4a_half.
+    Returns (types, lo, hi, cfg) for moe_gate_up, and (types, lo, hi, k_max, cfg, half) for moe_down."""
+    is_down = family == "moe_down"
+    allowed = {"types", "rows", *MOE_KEYS, "k_max", "half"} if is_down else {"types", "rows", *MOE_KEYS}
     out, groups, generic = [], [], False
     for r in rules:
-        types = tuple(r.get("types", ()))
-        if (any(t not in GGML_TYPES for t in types) or not set(MOE_KEYS) <= set(r)
-                or set(r) - {"types", "rows", *MOE_KEYS}):
+        if not isinstance(r, dict):
+            raise SystemExit(f"{where}: a {family} rule must be a table: {r}")
+        if not is_down and "half" in r:
+            raise SystemExit(f"{where}: half is only valid in moe_down rules, not {family}: {r}")
+        raw_types = r.get("types", [])
+        if not isinstance(raw_types, list) or any(not isinstance(t, str) or t not in GGML_TYPES for t in raw_types):
+            raise SystemExit(f"{where}: a {family} rule names known block types: {r}")
+        types = tuple(raw_types)
+        if set(r) - allowed:
+            if is_down:
+                raise SystemExit(f"{where}: a moe_down rule names known block types, maybe rows and k_max, and "
+                                 f"either columns and units or half: {r}")
             raise SystemExit(f"{where}: a {family} rule names known block types, maybe rows, and columns and units: "
                              f"{r}")
-        lo, hi = r.get("rows", [1, INF])
-        k = key(r, MOE_KEYS)
-        if not 1 <= lo <= hi or k not in c.moe:
+        rows = r.get("rows", [1, INF])
+        if not _int_pair(rows, 1, INF):
             raise SystemExit(f"{where}: a {family} rule takes rows from 1 on and a compiled moe_dp4a "
                              f"configuration: {r}")
-        if k != MOE_ORIGINAL and (not types or any(t not in MOE_DP4A_TYPES for t in types)):
-            raise SystemExit(f"{where}: {family} rule {r}: only {', '.join(sorted(MOE_DP4A_TYPES))} compile "
-                             "configurations beside the original tiles (columns 0, units 0)")
+        lo, hi = rows
+        if is_down and "half" in r:
+            if "columns" in r or "units" in r:
+                raise SystemExit(f"{where}: a moe_down rule takes either half or columns and units, not both: {r}")
+            half = r["half"]
+            if type(half) is not int or half not in MOE_DOWN_HALF_CS:
+                raise SystemExit(f"{where}: moe_down half takes 1, 2 or 4 (outputs per half-warp): {r}")
+            if not types or any(t not in MOE_DP4A_HALF_TYPES for t in types):
+                raise SystemExit(f"{where}: moe_down half rule {r}: only {', '.join(sorted(MOE_DP4A_HALF_TYPES))} "
+                                 "support k_moe_blocks_q8_dp4a_half")
+            k_max = r.get("k_max", MOE_HALF_MAX_K)
+            if type(k_max) is not int or not 1 <= k_max <= MOE_HALF_MAX_K:
+                raise SystemExit(f"{where}: moe_down half-warp rules require k_max within 1..{MOE_HALF_MAX_K}: {r}")
+            cfg = -1
+        else:
+            if not set(MOE_KEYS) <= set(r):
+                if is_down:
+                    raise SystemExit(f"{where}: a moe_down rule names columns and units, or half: {r}")
+                raise SystemExit(f"{where}: a {family} rule names known block types, maybe rows, and columns and "
+                                 f"units: {r}")
+            if any(type(r[m]) is not int for m in MOE_KEYS):
+                raise SystemExit(f"{where}: a {family} rule takes rows from 1 on and a compiled moe_dp4a "
+                                 f"configuration: {r}")
+            k = key(r, MOE_KEYS)
+            if k not in c.moe:
+                raise SystemExit(f"{where}: a {family} rule takes rows from 1 on and a compiled moe_dp4a "
+                                 f"configuration: {r}")
+            if k != MOE_ORIGINAL and (not types or any(t not in MOE_DP4A_TYPES for t in types)):
+                raise SystemExit(f"{where}: {family} rule {r}: only {', '.join(sorted(MOE_DP4A_TYPES))} compile "
+                                 "configurations beside the original tiles (columns 0, units 0)")
+            half = 0
+            k_max = r.get("k_max", INF) if is_down else INF
+            if is_down and (type(k_max) is not int or not 1 <= k_max <= INF):
+                raise SystemExit(f"{where}: a moe_down rule's k_max must be an integer within 1..{INF}: {r}")
+            cfg = c.moe.index(k)
         if types and generic:
             raise SystemExit(f"{where}: {family} rules that name types come before the others")
         generic = generic or not types
         if not groups or groups[-1][0] != types:
             groups.append((types, []))
-        groups[-1][1].append((lo, hi))
-        out.append((types, lo, hi, c.moe.index(k)))
+        if is_down:
+            groups[-1][1].append((lo, hi, k_max, half))
+            out.append((types, lo, hi, k_max, cfg, half))
+        else:
+            groups[-1][1].append((lo, hi))
+            out.append((types, lo, hi, cfg))
     named = [t for types, _ in groups for t in types]
+    catch_all = (1, INF, INF, 0) if is_down else (1, INF)
     if (not generic or len(named) != len(set(named)) or len(groups) != len({types for types, _ in groups})
-            or any(rs[-1] != (1, INF) for _, rs in groups)):
+            or any(rs[-1] != catch_all for _, rs in groups)):
+        if is_down:
+            raise SystemExit(f"{where}: each list of types in the {family} rules, and the rules for every other type, "
+                             "are consecutive and end with a rule for the rest (full-warp, no rows, no k_max); a type "
+                             "is named once")
         raise SystemExit(f"{where}: each list of types in the {family} rules, and the rules for every other type, "
                          "are consecutive and end with a rule for the rest (no rows); a type is named once")
     return out
@@ -1253,9 +1324,16 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
     mt_mask = [0] * n_b  # bf16_mt configurations (k_gemm_skinny_mt, 17..64 rows)
     # moe_dp4a configurations for fused gate|up and down by rows band (0: rows == 1, 1: rows >= 2);
     # the original tiles stay compiled for every type in both bands (and for unfused gate|up projections).
+    # moe_down_half bit c (1 << c for c in {1, 2, 4}): half-warp down tile C outputs/half-warp by band and type;
+    # default C = 2 stays compiled for MOE_DP4A_HALF_DEFAULT_TYPES in both bands on every architecture.
     orig_bit = 1 << c.moe.index(MOE_ORIGINAL)
+    half_default_bit = 1 << 2
     moe = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
     moe_down = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
+    moe_down_half = [
+        [[half_default_bit if dt in MOE_DP4A_HALF_DEFAULT_TYPES else 0 for dt in GGML_TYPES] for _ in range(2)]
+        for _ in range(n_b)
+    ]
 
     # Per-SKU shape rules; bf16_rows (fmt 3) names bf16_mt configurations, not a 1..16-row kernel's
     rules_by_sku = {}
@@ -1352,22 +1430,44 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
         if any(sid >= 0 and wide[sid] > 16 for sid in bskus):
             for di in range(n_dt):
                 round_tc[bi][di] |= 1 << ROUND_WIDE_TC_BIT
-        # moe_gate_up and moe_down (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
-        for fam_name, mat in (("moe_gate_up", moe), ("moe_down", moe_down)):
-            for sid in bskus:
-                mr = resolve(sid, fam_name)
-                probes = sorted({1, 2, INF} | {v for _, lo, hi, _ in mr for v in (lo, hi, hi + 1) if v <= INF})
-                for dt in GGML_TYPES:
-                    di = dt_idx[dt]
-                    for rows in probes:
-                        for types, lo, hi, cfg in mr:
-                            if (not types or dt in types) and lo <= rows <= hi:
-                                mat[bi][0 if rows == 1 else 1][di] |= 1 << cfg
+        # moe_gate_up (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
+        for sid in bskus:
+            mr = resolve(sid, "moe_gate_up")
+            probes = sorted({1, 2, INF} | {v for _, lo, hi, _ in mr for v in (lo, hi, hi + 1) if v <= INF})
+            for dt in GGML_TYPES:
+                di = dt_idx[dt]
+                for rows in probes:
+                    for types, lo, hi, cfg in mr:
+                        if (not types or dt in types) and lo <= rows <= hi:
+                            moe[bi][0 if rows == 1 else 1][di] |= 1 << cfg
+                            break
+        # moe_down (exact first-match by type, rows and K; allow_half=True collects reached half-warp C values
+        # and full-warp configs, allow_half=False ensures moe_down_half=off also hits a compiled full-warp config)
+        for sid in bskus:
+            mr = resolve(sid, "moe_down")
+            row_probes = sorted({1, 2, INF} | {v for _, lo, hi, *_ in mr for v in (lo, hi, hi + 1) if v <= INF})
+            k_probes = sorted({1, MOE_HALF_MAX_K, MOE_HALF_MAX_K + 1, INF}
+                              | {v for _, _, _, kmax, *_ in mr for v in (kmax, kmax + 1) if v <= INF})
+            for dt in GGML_TYPES:
+                di = dt_idx[dt]
+                for rows in row_probes:
+                    band = 0 if rows == 1 else 1
+                    for k in k_probes:
+                        for allow_half in (True, False):
+                            for types, lo, hi, kmax, cfg, half in mr:
+                                if (not allow_half and half) or not ((not types or dt in types)
+                                                                     and lo <= rows <= hi and k <= kmax):
+                                    continue
+                                if half:
+                                    moe_down_half[bi][band][di] |= 1 << half
+                                else:
+                                    moe_down[bi][band][di] |= 1 << cfg
                                 break
     return {
         "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
         "bf16": bf16_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe, "moe_down": moe_down,
+        "moe_down_half": moe_down_half,
     }
 
 
@@ -1563,8 +1663,13 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
     out.append("// the fused gate|up GEMM's rules: block type (-1: every type no rule names), passes of lo..hi rows, the")
     out.append("// first rule that matches.")
     out.append(f"inline constexpr int kMoeDp4aOriginal = {c.moe.index(MOE_ORIGINAL)};")
+    out.append(f"inline constexpr int kMoeDownHalfMaxK = {MOE_HALF_MAX_K};")
     emit_table("MoeGateUpRule", "int sku, dtype, lo, hi, cfg", "kMoeGateUp", typed_rows("moe_gate_up"))
-    emit_table("MoeGateUpRule", None, "kMoeDown", typed_rows("moe_down"))
+    out.append("// MoE down projection dp4a rules: block type (-1: every type no rule names), passes of lo..hi rows and")
+    out.append("// K <= k_max, the first rule that matches.  half 0: full-warp configuration cfg (FLYX_MOE_DP4A);")
+    out.append("// half 1, 2 or 4 (cfg -1, k_max <= kMoeDownHalfMaxK): half-warp down tile C outputs/half-warp.")
+    emit_table("MoeDownRule", "int sku, dtype, lo, hi, k_max, cfg, half", "kMoeDown", typed_rows("moe_down"),
+               count="kMoeDownCount")
     out.append("// The bf16 MXFP4 expert passes' tasks: a sku's first rule whose rows lo..hi hold the pass's and whose e_max")
     out.append("// the rows its experts average (pairs <= e_max * n_experts): tasks of `tasks` rows for every expert, 0 two")
     out.append("// classes (experts of up to 112 rows in tasks of 32, the others in tasks of 128: moe_mxfp4_bf16_pass_plan).")
@@ -1628,8 +1733,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
     # 9:split1_16 10:warps8_8 11:warps8_16 12:split_wide (ROUND_WIDE_TC_BIT, a wide round's 17 to 32 rows)
     emit_mat("kReachRoundTc", reach["round_tc"])
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
-    # bit i: moe_dp4a configuration i for fused gate|up and down ([arch_bucket][rows > 1][ggml_type])
-    for name, key_name in (("kReachMoeDp4a", "moe"), ("kReachMoeDownDp4a", "moe_down")):
+    # bit i: moe_dp4a configuration i for fused gate|up and down ([arch_bucket][rows > 1][ggml_type]);
+    # kReachMoeDownHalf bit c (1u << 1, 1u << 2, 1u << 4): half-warp down tile C outputs/half-warp.
+    for name, key_name in (("kReachMoeDp4a", "moe"), ("kReachMoeDownDp4a", "moe_down"),
+                           ("kReachMoeDownHalf", "moe_down_half")):
         out.append(f"inline constexpr unsigned {name}[{n_buckets}][2][{len(GGML_TYPES)}] = {{")
         for bmat in reach[key_name]:
             out.append("    {")

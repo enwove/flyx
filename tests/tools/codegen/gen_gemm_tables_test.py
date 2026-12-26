@@ -1069,8 +1069,9 @@ moe_down = [
     check(dn_t is not None, "a table with MoE down rules generates (including Q8_0)", dn_err)
     if dn_t:
         own_dn = [r for r in entries(dn_t, "kMoeDown") if r.startswith("{0,")]
-        check(own_dn == [f"{{0, FLYX_DT_GGML_Q8_0, 1, 1, {moe[(2, 2)]}}}",
-                         f"{{0, FLYX_DT_GGML_Q8_0, 1, {INF}, {moe[(4, 1)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
+        check(own_dn == [f"{{0, FLYX_DT_GGML_Q8_0, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+                         f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}"],
               "kMoeDown emits the GPU's down rules in order", own_dn)
         dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", dn_t, re.S).group(1)
         dn_rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", dn_body)]
@@ -1080,9 +1081,11 @@ moe_down = [
                   (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
               "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
 
-    # MOE_DP4A_TYPES parity with launchers/moe.cuh (kMoeDp4aTypes[] and has_moe_dp4a_variants) and IQ3_S dispatch.
+    # MOE_DP4A_TYPES, MOE_DP4A_HALF_DEFAULT_TYPES, and MOE_DP4A_HALF_TYPES parity with C++ headers.
     with open(os.path.join(ROOT, "backends/cuda/kernels/launchers/moe.cuh"), encoding="utf-8") as f:
         moe_cuh = f.read()
+    with open(os.path.join(ROOT, "backends/cuda/variants/moe_down.h"), encoding="utf-8") as f:
+        moe_down_h = f.read()
     m_arr = re.search(r"kMoeDp4aTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
     arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_arr.group(1))) if m_arr else frozenset()
     m_fn = re.search(r"has_moe_dp4a_variants\(int dtype\)\s*\{(.*?)\}", moe_cuh, re.S)
@@ -1090,6 +1093,16 @@ moe_down = [
     check(gen.MOE_DP4A_TYPES == arr_types and gen.MOE_DP4A_TYPES == fn_types,
           "MOE_DP4A_TYPES matches launchers/moe.cuh kMoeDp4aTypes and has_moe_dp4a_variants",
           (sorted(gen.MOE_DP4A_TYPES), sorted(arr_types), sorted(fn_types)))
+    m_half_arr = re.search(r"kMoeDp4aHalfTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
+    half_arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_half_arr.group(1))) if m_half_arr else frozenset()
+    m_half_def = re.search(r"is_moe_dp4a_half_default_type\(int dtype\)\s*\{(.*?)\}", moe_down_h, re.S)
+    half_def_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_half_def.group(1))) if m_half_def else frozenset()
+    check(gen.MOE_DP4A_HALF_TYPES == half_arr_types,
+          "MOE_DP4A_HALF_TYPES matches launchers/moe.cuh kMoeDp4aHalfTypes",
+          (sorted(gen.MOE_DP4A_HALF_TYPES), sorted(half_arr_types)))
+    check(gen.MOE_DP4A_HALF_DEFAULT_TYPES == half_def_types,
+          "MOE_DP4A_HALF_DEFAULT_TYPES matches variants/moe_down.h is_moe_dp4a_half_default_type",
+          (sorted(gen.MOE_DP4A_HALF_DEFAULT_TYPES), sorted(half_def_types)))
 
     MOE_IQ3_S = """
 sku = "a"
@@ -1115,9 +1128,9 @@ moe_down = [
                          f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(2, 1)]}}}",
                          f"{{0, -1, 1, {INF}, {original}}}"],
               "kMoeGateUp emits IQ3_S rules in order followed by original fallback", own_gu)
-        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 2)]}}}",
-                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(4, 1)]}}}",
-                         f"{{0, -1, 1, {INF}, {original}}}"],
+        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {INF}, {moe[(1, 2)]}, 0}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+                         f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}"],
               "kMoeDown emits IQ3_S rules in order followed by original fallback", own_dn)
         gu_reach = moe_reach(iq3s_t)
         dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", iq3s_t, re.S).group(1)
@@ -1133,10 +1146,14 @@ moe_down = [
                   for i in range(7)),
               "IQ3_S kReachMoeDownDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
         # Default / unconfigured SKU lookup for IQ3_S resolves to original tiles (0x0 / kMoeDp4aOriginal).
-        def moe_lookup(arr, sku_id, dt_tok, rows):
+        def moe_lookup(arr, sku_id, dt_tok, rows, k=INF):
             for e in entries(iq3s_t, arr):
                 parts = [p.strip() for p in e.strip("{}").split(",")]
                 if int(parts[0]) == sku_id and (parts[1] == dt_tok or parts[1] == "-1") and int(parts[2]) <= rows <= int(parts[3]):
+                    if arr == "kMoeDown":
+                        if k > int(parts[4]):
+                            continue
+                        return int(parts[5])
                     return int(parts[4])
             return -1
         check(moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 1)] and
@@ -1146,6 +1163,102 @@ moe_down = [
               moe_lookup("kMoeGateUp", -1, "FLYX_DT_GGML_IQ3_S", 1) == original and
               moe_lookup("kMoeDown", -1, "FLYX_DT_GGML_IQ3_S", 8) == original,
               "IQ3_S lookup selects SKU rules for configured GPU and original fallback for unconfigured GPUs")
+
+    # MoE down half-warp rules (half = 1 | 2 | 4, optional k_max <= 512) and kReachMoeDownHalf reachability.
+    def moe_down_half_reach(t):
+        body = re.search(rf"kReachMoeDownHalf\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
+        rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
+        assert len(rows) == 14
+        return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]
+
+    def moe_down_reach(t):
+        body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
+        rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
+        assert len(rows) == 14
+        return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]
+
+    check(f"kMoeDownHalfMaxK = {gen.MOE_HALF_MAX_K};" in base, "kMoeDownHalfMaxK = 512 is emitted")
+    base_half = moe_down_half_reach(base)
+    check(all(base_half[bi][band][di] == ((1 << 2) if dt in gen.MOE_DP4A_HALF_DEFAULT_TYPES else 0)
+              for bi in range(7) for band in (0, 1) for di, dt in enumerate(gen.GGML_TYPES)),
+          "defaults kReachMoeDownHalf keeps only C = 2 on MOE_DP4A_HALF_DEFAULT_TYPES and 0 elsewhere")
+
+    MOE_DOWN_HALF = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+moe_down = [
+  { types = ["IQ3_XXS"], rows = [1, 1], half = 2 },
+  { types = ["IQ3_XXS"], half = 4 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 2, units = 2 },
+  { types = ["IQ3_XXS"], columns = 4, units = 1 },
+  { types = ["Q4_K"], k_max = 256, half = 1 },
+  { types = ["Q4_K"], k_max = 512, half = 4 },
+  { types = ["Q4_K"], k_max = 512, columns = 1, units = 1 },
+  { types = ["Q4_K"], columns = 4, units = 1 },
+  { types = ["Q4_0"], rows = [2, 16], half = 4 },
+  { types = ["Q4_0"], columns = 0, units = 0 },
+  { types = ["NVFP4"], rows = [1, 1], columns = 2, units = 2 },
+  { types = ["NVFP4"], k_max = 512, half = 4 },
+  { types = ["NVFP4"], columns = 0, units = 0 },
+  { columns = 0, units = 0 },
+]
+"""
+    half_t, half_err = generate({"a": MOE_DOWN_HALF, "b": 'sku = "b"\narchitectures = ["8.9"]\n',
+                                 "c": 'sku = "c"\ninherit = "a"\narchitectures = ["9.0"]\n'})
+    check(half_t is not None, "a table with moe_down half-warp and k_max rules generates", half_err)
+    if half_t:
+        own_h = [r for r in entries(half_t, "kMoeDown") if r.startswith("{0,")]
+        check(own_h == [
+            "{0, FLYX_DT_GGML_IQ3_XXS, 1, 1, 512, -1, 2}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 256, -1, 1}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 512, {moe[(1, 1)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+            "{0, FLYX_DT_GGML_Q4_0, 2, 16, 512, -1, 4}",
+            f"{{0, FLYX_DT_GGML_Q4_0, 1, {INF}, {INF}, {original}, 0}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, {INF}, {INF}, {original}, 0}}",
+            f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}",
+        ], "kMoeDown emits half-warp rules (implicit/explicit k_max, cfg -1) and full-warp fallbacks", own_h)
+        hr = moe_down_half_reach(half_t)
+        dr = moe_down_reach(half_t)
+        # sm_90 (bucket 3, inherited by c), sm_120 (bucket 5, a), and any (bucket 6) reach a's rules; sm_80/86/89/100 do not.
+        reached_buckets = {3, 5, 6}
+        iq3_i = gen.GGML_TYPES.index("IQ3_XXS")
+        q4k_i = gen.GGML_TYPES.index("Q4_K")
+        q40_i = gen.GGML_TYPES.index("Q4_0")
+        nv_i = gen.GGML_TYPES.index("NVFP4")
+        for bi in range(7):
+            on = bi in reached_buckets
+            check(hr[bi][0][iq3_i] == ((1 << 2) if on else 0) and hr[bi][1][iq3_i] == ((1 << 4) if on else 0),
+                  f"bucket {bi}: IQ3_XXS kReachMoeDownHalf splits r=1 (C=2) and r>=2 (C=4)", (hr[bi][0][iq3_i], hr[bi][1][iq3_i]))
+            check(hr[bi][0][q4k_i] == (((1 << 1) | (1 << 4)) if on else 0) and
+                  hr[bi][1][q4k_i] == (((1 << 1) | (1 << 4)) if on else 0),
+                  f"bucket {bi}: Q4_K kReachMoeDownHalf reaches both k_max=256 (C=1) and k_max=512 (C=4)")
+            check(hr[bi][0][q40_i] == (1 << 2) and hr[bi][1][q40_i] == ((1 << 2) | ((1 << 4) if on else 0)),
+                  f"bucket {bi}: Q4_0 keeps default C=2 at r=1 and adds C=4 at r>=2")
+            check(hr[bi][0][nv_i] == (1 << 2) and hr[bi][1][nv_i] == ((1 << 2) | ((1 << 4) if on else 0)),
+                  f"bucket {bi}: NVFP4 r=1 full-warp 2x2 shadows half=4 (keeps default C=2 only); r>=2 adds C=4")
+            # Full-warp reachability includes both K > 512 fallbacks and moe_down_half=off fallbacks (Q4_K 1x1 at K<=512).
+            want_iq3_r1 = (1 << original) | ((1 << moe[(2, 2)]) if on else 0)
+            want_iq3_r2 = (1 << original) | ((1 << moe[(4, 1)]) if on else 0)
+            want_q4k_dn = (1 << original) | (((1 << moe[(1, 1)]) | (1 << moe[(4, 1)])) if on else 0)
+            check(dr[bi][0][iq3_i] == want_iq3_r1 and dr[bi][1][iq3_i] == want_iq3_r2 and
+                  dr[bi][0][q4k_i] == want_q4k_dn and dr[bi][1][q4k_i] == want_q4k_dn,
+                  f"bucket {bi}: kReachMoeDownDp4a keeps K>512 and moe_down_half=off full-warp fallbacks compiled")
+        # Built-archs pruning: building only sm_89 keeps sm_120-only half-warp rules out of the any bucket (bucket 6).
+        ada_only, ada_err = generate({"a": MOE_DOWN_HALF, "b": 'sku = "b"\narchitectures = ["8.9"]\n'}, "89-real")
+        check(ada_only is not None, "moe_down half-warp table generates with --archs 89-real", ada_err)
+        if ada_only:
+            ahr = moe_down_half_reach(ada_only)
+            check(ahr[6][0][iq3_i] == 0 and ahr[6][1][iq3_i] == 0 and ahr[6][0][q4k_i] == 0 and ahr[6][1][q4k_i] == 0 and
+                  ahr[5][1][iq3_i] == (1 << 4),
+                  "89-real build keeps sm_120-only half-warp rules out of kArchBucketAny (bucket 6)")
 # The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
 # a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
 # rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
@@ -1364,6 +1477,66 @@ refusals = {
         f'{{ types = ["IQ2_S", "IQ2_XS"], columns = 1, units = 1 }}, {MOE_REST}]\n', "a type is named once"),
     "a MoE rule with a key it does not take": (
         "[rules]\nmoe_gate_up = [{ columns = 0, units = 0, n_max = 64 }]\n", "maybe rows, and columns and units"),
+    "half in moe_gate_up": (
+        f'[rules]\nmoe_gate_up = [{{ types = ["IQ3_XXS"], half = 4 }}, {MOE_REST}]\n', "only valid in moe_down"),
+    "k_max in moe_gate_up": (
+        f'[rules]\nmoe_gate_up = [{{ types = ["IQ3_XXS"], k_max = 512, columns = 1, units = 1 }}, {MOE_REST}]\n',
+        "maybe rows, and columns and units"),
+    "moe_down half on unsupported Q2_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q2_K"], half = 2 }}, {{ types = ["Q2_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q3_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q3_K"], half = 4 }}, {{ types = ["Q3_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q5_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q5_K"], half = 1 }}, {{ types = ["Q5_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q6_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q6_K"], half = 2 }}, {{ types = ["Q6_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q4_1": (
+        f'[rules]\nmoe_down = [{{ types = ["Q4_1"], half = 2 }}, {{ types = ["Q4_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q5_1": (
+        f'[rules]\nmoe_down = [{{ types = ["Q5_1"], half = 2 }}, {{ types = ["Q5_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported IQ4_XS": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ4_XS"], half = 4 }}, {{ types = ["IQ4_XS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on untyped rule": (
+        f"[rules]\nmoe_down = [{{ half = 2 }}, {MOE_REST}]\n", "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half combined with columns and units": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 4, columns = 4, units = 1 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 4, units = 1 }}, {MOE_REST}]\n', "not both"),
+    "moe_down half with invalid value 3": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 3 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with invalid value 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 0 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with boolean true": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = true }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with k_max above 512": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 513, half = 4 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "require k_max within 1..512"),
+    "moe_down half with k_max 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 0, half = 4 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "require k_max within 1..512"),
+    "moe_down full-warp with k_max 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 0, columns = 4, units = 1 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "k_max must be an integer"),
+    "moe_down group ending with half rule (no full-warp catch-all)": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 4 }}, {MOE_REST}]\n', "end with a rule for the rest"),
+    "moe_down group ending with k_max-bounded full-warp rule": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 512, columns = 4, units = 1 }}, {MOE_REST}]\n',
+        "end with a rule for the rest"),
+    "moe_down Q4_0 non-original full-warp fallback after half": (
+        f'[rules]\nmoe_down = [{{ types = ["Q4_0"], half = 4 }}, {{ types = ["Q4_0"], columns = 4, units = 1 }}, {MOE_REST}]\n',
+        "beside the original tiles"),
+    "moe_down rule missing both half and columns/units": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 512 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "names columns and units, or half"),
     "host-copy edges wider than the host copies": (PLACEMENT.replace("edge_host = 2", "edge_host = 7"), "invalid strata_placement"),
     "two placements for one strata layout": (PLACEMENT + PLACEMENT, "duplicate strata_placement"),
     "a placement key it does not take": (PLACEMENT + "scan_halves = true\n", "strata_placement takes"),
