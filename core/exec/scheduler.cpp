@@ -1115,8 +1115,13 @@ void Scheduler::advance_all() {
     return;
   }
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
-  // then each does what the device is ready for, none waited for.
-  for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
+  // then each does what the device is ready for, none waited for.  Every one is batched before any advances: one
+  // left to launch its own rounds (a request just past its prefill, behind one whose rounds in flight are at its
+  // limit) reads the weights again for its rows alone, and the others' next rounds wait for those.
+  for (auto& r : running_) {
+    r->gen->set_alone(false);  // the time between its reads is others' rounds' too
+    r->gen->set_batched(opt_.batch_rounds);
+  }
   bool worked = opt_.batch_rounds && launch_rounds();
   for (auto& r : running_) {
     if (r->gen->done()) continue;
@@ -1133,14 +1138,24 @@ void Scheduler::advance_all() {
   }
 }
 
-// Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
-// phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
+// Every running generation's next round, jointly scheduled across sessions into batches of at most the backend's
+// rows of a round of several sequences (Engine::batch_rows; core/speculation/batch_schedule.h). In step: they go out
+// when every generation in its round phase has one to launch (one whose rounds in flight are at its limit reads one
+// soon), so they share rounds rather than each keeping its own two in flight at its own times.  While a request's
+// prompt has its last pass out, its first token not yet read, they go out a batch at a time, none behind a round in
+// flight: that token read, the request's first round goes out in the next batch, behind one batch on the device at
+// most, not two (a request whose reply is one token launches no round and holds none).
 bool Scheduler::launch_rounds() {
+  bool first_token_due = false, in_flight = false;
   for (auto& r : running_) {
-    r->gen->set_batched(true);
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    if (r->gen->done()) continue;
+    if (r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    first_token_due = first_token_due || r->gen->first_token_due();
+    in_flight = in_flight || r->gen->in_flight() > 0;
+  }
+  if (first_token_due && in_flight) {
+    turn_.forget_read();  // the launch waits for the round in flight: the host's turn starts at that one's read
+    return false;
   }
   batch_ready_.clear();
   size_t idx = 0;
@@ -1164,12 +1179,10 @@ bool Scheduler::launch_rounds() {
   batch_cands_.resize(idx);
   if (batch_cost_epoch_ != engine_->round_prices_epoch()) build_batch_cost();
   batch_cost_.set_turn(turn_.ms());
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  const auto batches = plan_batches(batch_cost_, batch_cands_, engine_->batch_rows());
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
   // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
-  bool alone = true;
-  for (auto& r : running_)
-    if (!r->gen->done() && r->gen->in_flight() > 0) alone = false;
+  const bool alone = !in_flight;
   turn_.launched(os::now_ms(), alone, batch_cost_.target_ms(1));
   const auto* api = engine_->api();
   bool shared = false;

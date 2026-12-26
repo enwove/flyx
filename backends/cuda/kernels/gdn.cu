@@ -1266,12 +1266,13 @@ __global__ void __launch_bounds__(512, 2)
 // memory, as k_gdn_gated_norm's block_sum adds its warps' (block y of the
 // cluster holds what warp y there holds).  next_sel >= 0 (plain decoding, one
 // row): the advanced window and state go to that slot, unless P->stopped.
+// gdn_round_block: a block of that grid's (x, y) on those operands, for k_gdn_round and for k_gdn_round_seqs, whose
+// grid holds one such grid a sequence.
 template <int DK, int CK, int RT>
-__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
-                                                   float* win, size_t win_stride, float* S, size_t s_stride,
-                                                   int next_sel, const float* A_log, const float* dt_bias,
-                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
-                                                   int rows, Out y) {
+__device__ __forceinline__ void gdn_round_block(const float* proj, int ld, const float* conv_w, float* win,
+                                                size_t win_stride, float* S, size_t s_stride, int next_sel,
+                                                const float* A_log, const float* dt_bias, const float* gw, float eps,
+                                                GdnBufs bufs, const DevParams* P, int rows, Out y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   __trap();  // clusters are sm_90's: below it gdn_round_supported() runs the layer's kernels one by one instead
 #else
@@ -1408,6 +1409,27 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   cluster.sync();  // the other blocks have read spart
 #endif
 }
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, const float* conv_w,
+                                                   float* win, size_t win_stride, float* S, size_t s_stride,
+                                                   int next_sel, const float* A_log, const float* dt_bias,
+                                                   const float* gw, float eps, GdnBufs bufs, const DevParams* P,
+                                                   int rows, Out y) {
+  gdn_round_block<DK, CK, RT>(proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias, gw, eps, bufs,
+                              P, rows, y);
+}
+// gdn_round_seqs: grid (nv, ceil(dv / kGdnJB), sequences) in the same clusters; the blocks of z = i are k_gdn_round's
+// for sequence i: its rows of proj and of the output (proj and y: the launch's), its window, state and replay buffers.
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128) k_gdn_round_seqs(const __grid_constant__ GdnSeqs t, const float* proj, int ld,
+                                                        const float* conv_w, size_t win_stride, size_t s_stride,
+                                                        const float* A_log, const float* dt_bias, const float* gw,
+                                                        float eps, Out y) {
+  const GdnSeqs::Seq& q = t.e[blockIdx.z];
+  gdn_round_block<DK, CK, RT>(proj + size_t(q.first) * ld, ld, conv_w, q.win, win_stride, q.S, s_stride, q.next_sel,
+                              A_log, dt_bias, gw, eps, t.bufs(blockIdx.z), q.P, q.rows,
+                              out_from_row(y, q.first, t.d.nv * t.d.dv));
+}
 
 // k_gdn_round without clusters (every architecture; below sm_90 the only one): one CTA a head, of 128 threads for
 // each of the cluster's gridDim.y blocks.  Threads [128 b, 128 b + 128) do what block y = b of a cluster does, with
@@ -1417,10 +1439,11 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
 // parts in lane order as the cluster's warps add map_shared_rank(&spart, lane).  dv <= kGdnRoundParts * kGdnJB.
 constexpr int kGdnRoundParts = 4;
 template <int DK, int CK, int RT>
-__global__ void __launch_bounds__(128 * kGdnRoundParts)
-    k_gdn_round_nocluster(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
-                          size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw,
-                          float eps, GdnBufs bufs, const DevParams* P, int rows, Out y) {
+__device__ __forceinline__ void gdn_round_nocluster_block(const float* proj, int ld, const float* conv_w, float* win,
+                                                          size_t win_stride, float* S, size_t s_stride, int next_sel,
+                                                          const float* A_log, const float* dt_bias, const float* gw,
+                                                          float eps, GdnBufs bufs, const DevParams* P, int rows,
+                                                          Out y) {
   constexpr int NB = kGdnRoundParts, JW = NB * kGdnJB;
   __shared__ __align__(16) float sq[RT][DK], sk[RT][DK];
   __shared__ float sv[RT][JW], so[RT][JW], sbeta[RT], sg[RT], skq[RT];
@@ -1543,6 +1566,25 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
       put<true>(y, at, at, so[r][jj] * inv * gate_w * sz);
     }
   }
+}
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128 * kGdnRoundParts)
+    k_gdn_round_nocluster(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
+                          size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw,
+                          float eps, GdnBufs bufs, const DevParams* P, int rows, Out y) {
+  gdn_round_nocluster_block<DK, CK, RT>(proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias, gw,
+                                        eps, bufs, P, rows, y);
+}
+// gdn_round_seqs without clusters: grid (nv, sequences), the CTAs of y = i k_gdn_round_nocluster's for sequence i.
+template <int DK, int CK, int RT>
+__global__ void __launch_bounds__(128 * kGdnRoundParts)
+    k_gdn_round_nocluster_seqs(const __grid_constant__ GdnSeqs t, const float* proj, int ld, const float* conv_w,
+                               size_t win_stride, size_t s_stride, const float* A_log, const float* dt_bias,
+                               const float* gw, float eps, Out y) {
+  const GdnSeqs::Seq& q = t.e[blockIdx.y];
+  gdn_round_nocluster_block<DK, CK, RT>(proj + size_t(q.first) * ld, ld, conv_w, q.win, win_stride, q.S, s_stride,
+                                        q.next_sel, A_log, dt_bias, gw, eps, t.bufs(blockIdx.y), q.P, q.rows,
+                                        out_from_row(y, q.first, t.d.nv * t.d.dv));
 }
 
 // ---- Mamba-2 (FLYX_GDN_RULE_SSM) fused decode rounds -----------------------------------------
@@ -2242,14 +2284,14 @@ void launch_ssm_round_recur(const GdnDims& d, const Launch& L, Args... args) {
 }
 }  // namespace
 
-// grid (nv, ceil(dv / kGdnJB)), one head per cluster.  Launched as a
+// grid (nv, ceil(dv / kGdnJB), seqs), one head per cluster (seqs: 1, or gdn_round_seqs' sequences).  Launched as a
 // programmatic dependent of the input projection: its state rows load while
 // that GEMM finishes (+1% plain decode).
-template <int DK, int CK, int RT, class... Args>
-void launch_gdn_round(const GdnDims& d, cudaStream_t st, Args... args) {
+template <class... KArgs, class... Args>
+void launch_gdn_round(void (*kernel)(KArgs...), const GdnDims& d, int seqs, cudaStream_t st, Args... args) {
   const int ny = ceil_div(d.dv, kGdnJB);
   cudaLaunchConfig_t cfg{};
-  cfg.gridDim = dim3(d.nv, ny);
+  cfg.gridDim = dim3(d.nv, ny, seqs);
   cfg.blockDim = dim3(128);
   cfg.stream = st;
   cudaLaunchAttribute at[2]{};
@@ -2261,27 +2303,39 @@ void launch_gdn_round(const GdnDims& d, cudaStream_t st, Args... args) {
   at[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
   cfg.numAttrs = 2;
-  cudaLaunchKernelEx(&cfg, k_gdn_round<DK, CK, RT>, args...);
+  cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
 }
 
-// One CTA a head of 128 threads for every kGdnJB values, a programmatic dependent where the GPU has them.
-template <int DK, int CK, int RT, class... Args>
-void launch_gdn_round_nocluster(const GdnDims& d, const Launch& L, Args... args) {
+// One CTA a head (and a sequence) of 128 threads for every kGdnJB values, a programmatic dependent where the GPU has
+// them.
+template <class... KArgs, class... Args>
+void launch_gdn_round_nocluster(void (*kernel)(KArgs...), const GdnDims& d, int seqs, const Launch& L, Args... args) {
   KernelOptions o = opts(L);
   o.pdl = true;  // as the cluster launch: the state rows load while the input projection finishes (sm_90 and later)
   Launch l = L;
   l.opt = &o;
-  launch_dependent(k_gdn_round_nocluster<DK, CK, RT>, dim3(d.nv), dim3(128 * ceil_div(d.dv, kGdnJB)), l, args...);
+  launch_dependent(kernel, dim3(d.nv, seqs), dim3(128 * ceil_div(d.dv, kGdnJB)), l, args...);
 }
 
 template <int DK, int RT, class... Args>
 void launch_gdn_round_ck(const GdnDims& d, const Launch& L, Args... args) {
   if (gdn_round_clustered(opts(L))) {
-    if (d.ck == 4) launch_gdn_round<DK, 4, RT>(d, L.st, args...);
-    else launch_gdn_round<DK, 0, RT>(d, L.st, args...);
+    if (d.ck == 4) launch_gdn_round(k_gdn_round<DK, 4, RT>, d, 1, L.st, args...);
+    else launch_gdn_round(k_gdn_round<DK, 0, RT>, d, 1, L.st, args...);
   } else {
-    if (d.ck == 4) launch_gdn_round_nocluster<DK, 4, RT>(d, L, args...);
-    else launch_gdn_round_nocluster<DK, 0, RT>(d, L, args...);
+    if (d.ck == 4) launch_gdn_round_nocluster(k_gdn_round_nocluster<DK, 4, RT>, d, 1, L, args...);
+    else launch_gdn_round_nocluster(k_gdn_round_nocluster<DK, 0, RT>, d, 1, L, args...);
+  }
+}
+
+template <int DK, int RT, class... Args>
+void launch_gdn_round_seqs_ck(const GdnDims& d, int seqs, const Launch& L, Args... args) {
+  if (gdn_round_clustered(opts(L))) {
+    if (d.ck == 4) launch_gdn_round(k_gdn_round_seqs<DK, 4, RT>, d, seqs, L.st, args...);
+    else launch_gdn_round(k_gdn_round_seqs<DK, 0, RT>, d, seqs, L.st, args...);
+  } else {
+    if (d.ck == 4) launch_gdn_round_nocluster(k_gdn_round_nocluster_seqs<DK, 4, RT>, d, seqs, L, args...);
+    else launch_gdn_round_nocluster(k_gdn_round_nocluster_seqs<DK, 0, RT>, d, seqs, L, args...);
   }
 }
 
@@ -2353,6 +2407,54 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
     return true;
   };
   switch (bufs.d.dk) {
+    case 16: return launch(std::integral_constant<int, 16>{});
+    case 32: return launch(std::integral_constant<int, 32>{});
+    case 64: return launch(std::integral_constant<int, 64>{});
+    case 128: return launch(std::integral_constant<int, 128>{});
+    default: return false;
+  }
+}
+
+bool gdn_round_seqs(const GdnSeq* seqs, int n, const float* proj, int ld, const float* conv_w, size_t win_stride,
+                    size_t s_stride, const float* A_log, const float* dt_bias, const float* gw, float eps, float* y,
+                    const Launch& L, bool q8, int total_rows, float* also) {
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("gdn_round_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  GdnSeqs t{};
+  int count = 0, most = 0, end = 0;  // the sequences that have rows, the most rows of one, where the last one's end
+  for (int i = 0; i < n; ++i) {
+    const GdnSeq& q = seqs[i];
+    if (q.rows <= 0) continue;
+    if (q.first < end || q.first + q.rows > total_rows)
+      throw std::invalid_argument("gdn_round_seqs: the sequences' rows lie one after the other in the launch's");
+    if (count && std::memcmp(&q.bufs.d, &t.d, sizeof(GdnDims)) != 0)
+      throw std::invalid_argument("gdn_round_seqs: the sequences' buffers are one layer's");
+    const GdnBufs& b = q.bufs;
+    const bool held = !b.d.ssm && b.d.updates == 1 && q.first <= UINT8_MAX && b.rows_cap >= 0 &&
+                      b.rows_cap <= UINT8_MAX && b.slot_stride <= UINT32_MAX && q.next_sel >= INT8_MIN &&
+                      q.next_sel <= INT8_MAX;
+    if (!held || !gdn_round_fits(b.d, q.rows, q.S, s_stride, L, q8)) return false;
+    end = q.first + q.rows;
+    most = std::max(most, q.rows);
+    t.d = b.d;
+    t.e[count++] = GdnSeqs::Seq{q.P, q.win, q.S, b.base, b.qn, uint32_t(b.slot_stride), uint8_t(b.rows_cap),
+                                uint8_t(q.first), uint8_t(q.rows), int8_t(q.next_sel)};
+  }
+  if (!count) return true;
+  const GdnDims d = t.d;
+  Out out = y ? Out{y, nullptr, nullptr} : split_out(L, total_rows, d.nv * d.dv, q8);
+  if (!y) out.also = also;
+  auto launch = [&](auto dk) {
+    constexpr int DK = decltype(dk)::value;
+    if (most <= kGdnRoundFew)
+      launch_gdn_round_seqs_ck<DK, kGdnRoundFew>(d, count, L, t, proj, ld, conv_w, win_stride, s_stride, A_log,
+                                                 dt_bias, gw, eps, out);
+    else
+      launch_gdn_round_seqs_ck<DK, kGdnRoundRows>(d, count, L, t, proj, ld, conv_w, win_stride, s_stride, A_log,
+                                                  dt_bias, gw, eps, out);
+    return true;
+  };
+  switch (d.dk) {
     case 16: return launch(std::integral_constant<int, 16>{});
     case 32: return launch(std::integral_constant<int, 32>{});
     case 64: return launch(std::integral_constant<int, 64>{});

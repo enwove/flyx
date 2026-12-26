@@ -379,11 +379,12 @@ bool model_supports_batch_graphs(const flyx_bmodel* m) {
 }
 
 bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
-  // launch_batch() runs tree and adaptive rounds alone, and batches n >= 2 sequences (each >= 1 row) within
-  // FLYX_MAX_ROWS total rows, so any plan of FLYX_MAX_ROWS or more rows can never join a batch graph. A stack's
+  // launch_batch() runs tree and adaptive rounds alone, and batches n >= 2 sequences (each 1 to FLYX_MAX_ROWS rows)
+  // within the model's batch_rows total rows, so a plan of more than FLYX_MAX_ROWS rows, or of as many as leave
+  // another sequence no row of batch_rows, can never join a batch graph. A stack's
   // shared round takes the plans whose target it runs (SharedStack::target, as shares_round asks); without a stack,
   // structural target-node checks mirror batch_takes() in regions/batch.cpp without dynamic residency flags.
-  if (!p || p->adaptive() || p->tree || p->width + 1 >= FLYX_MAX_ROWS) return false;
+  if (!p || p->adaptive() || p->tree || p->width + 1 > std::min(FLYX_MAX_ROWS, m->batch_rows - 1)) return false;
   if (const SharedStack* stack = m->batch->stack) return stack->target(p);
   size_t start = 0;
   while (start < p->nodes.size() &&
@@ -562,7 +563,9 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   // And a share of a batch graph beside them (only where the model and at least one lowered plan can run in a batch
   // graph), so that a session going from rounds alone to rounds with another and back keeps both graphs: a batch graph
   // of n sessions' rounds holds fewer nodes than their n rounds alone (each weight's GEMM is one launch for all their
-  // rows), so its share is at most the largest batch-eligible flat round's.
+  // rows), so its share is at most the largest batch-eligible flat round's.  (The graph of a round of more than
+  // FLYX_MAX_ROWS rows in all, whose rows' nodes run on the generic regions, may take a larger share: it is kept where
+  // each sequence's room takes it, make_batch_room, and the round launched kernel by kernel where one does not.)
   return {room, batch_most};
 }
 

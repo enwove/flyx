@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 147. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 148. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -616,7 +616,9 @@ Several sessions' rounds in a layout that reads its overflow weights in place sh
 them; a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own.
 So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
 each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
-block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The engine solves its layouts for one
+block drafter's verify of `FLYX_MAX_ROWS` rows is priced as a launch of its own. (With the backend option `wide=1` a
+launch of several sessions may hold more rows, up to the model's `batch_rows` in all, such a verify among them: the
+prices count launches of `FLYX_MAX_ROWS` rows there too.) The engine solves its layouts for one
 session from the load, a lone user's, and measures the sessions decoding together as the scheduler runs them
 (`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do). Where they differ,
 at a lone session's decode home it prices the current layout and the one solved for the measured count, both for

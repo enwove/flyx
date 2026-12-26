@@ -2,10 +2,14 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks but the sweep of the hybrid experts' split (--filter hybrid_split), exit
-//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds)
+//                           1 on any failure (ctest runs it in parts: cuda_ops_<shard>, cuda_ops_inkling2_rounds,
+//                           cuda_ops_round_seqs)
 //   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk
 //                           a part of the run, for parallel GPU slots: the parts and the long families make the run
-//   cuda_op_test --filter inkling2_rounds          the long families (ctest's cuda_ops_inkling2_rounds)
+//   cuda_op_test --filter inkling2_rounds          the long families of Inkling-2's rounds and the prefill GEMM
+//                                                   (ctest's cuda_ops_inkling2_rounds)
+//   cuda_op_test --filter round_seqs               the long family of one launch for a round's sequences (ctest's
+//                                                   cuda_ops_round_seqs)
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
 //   cuda_op_test --filter attn_res_mix              AttnRes mixes (standalone)
@@ -16,6 +20,7 @@
 //   cuda_op_test --filter gemma4                    Gemma 4's norms after projections, scales, GELU (tanh),
 //                                                   attn_prep, per-layer inputs, clustered head and experts
 //   cuda_op_test --filter moe_lora                  routed experts' adapters (Inkling-2's)
+//   cuda_op_test --filter gemm_tc                   the prefill GEMM's configurations on a long prompt's passes
 //   cuda_op_test --filter expert_cache              the decode expert cache against a host model of its policy
 //   cuda_op_test --filter pass_gather               a prompt pass's cold experts copied in waves beside its GEMMs
 //   cuda_op_test --bits FILE [--shard S | --filter F]
@@ -27,6 +32,8 @@
 // tensor-core GEMM).
 //
 // The tests live a family a file (op_test_*.cu); main() runs them in this order.
+#include <cuda.h>
+
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -34,6 +41,38 @@ void test_attention_swa();
 void test_attention_rows_packed();
 void test_attention_flash_packed();
 void test_attention_flash_tiles();
+
+void expect_graph_params(const std::string& what, const std::set<void*>& kernels) {
+  constexpr size_t kNodeParams = 1024;  // kGraphParamBytes (backends/cuda/backend.h)
+  using ParamInfo = CUresult(CUDAAPI*)(CUfunction, size_t, size_t*, size_t*);
+  void* entry = nullptr;
+  cudaDriverEntryPointQueryResult found{};
+  if (cudaGetDriverEntryPointByVersion("cuFuncGetParamInfo", &entry, 12040, cudaEnableDefault, &found) != cudaSuccess ||
+      found != cudaDriverEntryPointSuccess) {
+    cudaGetLastError();
+    std::printf("  skip %s: the driver does not say a kernel's parameter bytes\n", what.c_str());
+    return;
+  }
+  const ParamInfo info = reinterpret_cast<ParamInfo>(entry);
+  size_t most = 0;
+  bool known = !kernels.empty();
+  for (void* kernel : kernels) {
+    cudaFunction_t f = nullptr;
+    CK(cudaGetFuncBySymbol(&f, kernel));
+    size_t end = 0;  // where the last parameter ends
+    for (size_t i = 0;; ++i) {
+      size_t offset = 0, size = 0;
+      if (info(reinterpret_cast<CUfunction>(f), i, &offset, &size) != CUDA_SUCCESS) break;
+      end = std::max(end, offset + size);
+    }
+    known = known && end > 0;
+    most = std::max(most, end);
+  }
+  const bool ok = known && most <= kNodeParams;
+  std::printf("  %-4s %s: %zu kernels, %zu bytes of parameters at most (a round graph's kernel node: %zu)\n",
+              ok ? "ok" : "FAIL", what.c_str(), kernels.size(), most, kNodeParams);
+  g_fail += !ok;
+}
 }  // namespace flyx::optest
 
 using namespace flyx::optest;
@@ -74,6 +113,23 @@ void test_sublayer_boundary() {
 void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
   test_rel_rounds();
+  test_gemm_tc_units();  // the prefill GEMM's configurations on a long prompt's passes (4096 rows of 17408 values)
+}
+
+// One launch for a round's sequences over its shapes, a long family as test_inkling2_rounds' (--filter round_seqs):
+// the attention's formats, row sets and forms, the gated delta net's round at the models' heads, and a draft step's
+// pick and its launches on the sequences' own state.  The run's parts keep a case a kernel (test_attention_seqs,
+// test_gdn_seqs at the tiny model's heads, test_draft_pick_seqs, test_draft_step_seqs).
+void test_round_seqs() {
+  test_attention_seqs_shapes();
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4});           // Qwen3.5 head dims
+  test_gdn_seqs(GdnDims{4, 8, 128, 128, 4, 0, true});  // Qwen4 sigmoid output gate
+  test_gdn_seqs(GdnDims{2, 4, 64, 48, 4});             // a partial block of state rows
+  test_gdn_seqs(GdnDims{2, 4, 32, 32, 2});             // ck 2
+  // Heads of 64 values under a decay floor: at three updates k_gdp_round's dims, whose table gdn_round_seqs refuses.
+  test_gdn_seqs(GdnDims{4, 4, 128, 64, 4, 0, 0, 0, 1, -1.f});
+  test_draft_pick_seqs_shapes();
+  test_draft_step_seqs_shapes();
 }
 
 void test_qsa_all() {
@@ -196,6 +252,7 @@ void test_attention_family() {
   test_attention_rows_packed();
   test_attention_flash_packed();
   test_attention_flash_tiles();
+  test_attention_seqs();
   std::printf("strata attention\n");
   test_strata(256, 24, 4, 7, 3000, 3, true);   // the 27B's shape, a round of MTP's rows, FP8 cache
   test_strata(256, 24, 4, 1, 257, 3, false);   // single-row 3-bit scan with binary16 K/V and a partial tile
@@ -285,6 +342,7 @@ void run_shard_gemm() {
   for (int K : {4096, 5120, 8192}) test_draft_pick(2048, K, true);
   test_draft_pick(5000, 6656, true);  // a second pass of 2560, and a wide pick's 1024 candidates
   test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
+  test_draft_pick_seqs();                     // ... of a draft step's sequences (the shapes: test_round_seqs)
   test_draft_pick_blocks();
   test_draft_pick_fp4();  // a head kept as NVFP4 planes (HeadBlock::wn)
   test_quantize_q8_0();
@@ -317,6 +375,7 @@ void run_shard_blocks() {
   test_ple();
   test_grouped_conv();
   test_select();
+  test_draft_step_seqs();  // a draft step's launches for several sequences (the shapes: test_round_seqs)
   test_stop_decide();
   test_dspine();
   test_sample();
@@ -351,6 +410,7 @@ void run_shard_attention() {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
+  test_gdn_seqs(GdnDims{2, 4, 16, 16, 4});                 // tiny model (the other heads: test_round_seqs)
   for (const bool bf16_rows : {false, true}) {
     test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
     test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block
@@ -442,6 +502,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "shortconv_res_mix_norm") == 0) filtered_test = test_sublayer_boundary;
     if (std::strcmp(argv[2], "inkling2_rel_attn") == 0) filtered_test = test_rel_attention;
     if (std::strcmp(argv[2], "inkling2_rounds") == 0) filtered_test = test_inkling2_rounds;
+    if (std::strcmp(argv[2], "round_seqs") == 0) filtered_test = test_round_seqs;
     if (std::strcmp(argv[2], "inkling2_moe") == 0) filtered_test = test_inkling2_moe;
     if (std::strcmp(argv[2], "inkling2_loop_ctrl") == 0) filtered_test = test_inkling2_loop_ctrl;
     if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_shortconv;
@@ -461,6 +522,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "lora_packed") == 0) filtered_test = test_lora_packed;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
+    if (std::strcmp(argv[2], "gemm_tc") == 0) filtered_test = test_gemm_tc_units;
     if (std::strcmp(argv[2], "sampling") == 0) filtered_test = test_sampling_family;
     if (std::strcmp(argv[2], "logprobs_rows") == 0) filtered_test = test_logprobs_rows;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
@@ -479,11 +541,11 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: cuda_op_test [--bits FILE] [--shard gemm|blocks|attention|models|gpt_oss|hybrid|nemochonk] "
                  "[--filter inkling2_rounds|"
-                 "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
+                 "round_seqs|attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
-                 "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache]\n");
+                 "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|gemm_tc|sampling|dense_cpu_mlp_exact|"
+                 "dense_cpu_mlp|expert_cache]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -505,11 +567,12 @@ int main(int argc, char** argv) {
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
-    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
+    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits, a round's
+    // sequences stage their rows in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
                        filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss &&
-                       filtered_test != test_inkling2_rounds &&
+                       filtered_test != test_inkling2_rounds && filtered_test != test_round_seqs &&
                        filtered_test != test_nemotron_h;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);
@@ -554,6 +617,7 @@ int main(int argc, char** argv) {
     run_shard_hybrid();
     run_shard_nemochonk();
     test_inkling2_rounds();  // the long families
+    test_round_seqs();
   }
   return report_result();
 }

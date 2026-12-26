@@ -4819,6 +4819,260 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
          Vec(Wdev.begin() + w_stride, Wdev.begin() + 2 * w_stride), 0);
 }
 
+// gdn_round_seqs against gdn_round launched for each sequence on its own rows, byte for byte: the output rows
+// (float32 rows, or where the split holds them, bf16 parts or 8 bits, with `also` beside them) and every sequence's
+// state, window and replay buffers, whole.  2 to 16 sequences of different rows (none; one, with a next slot as plain
+// decoding has it; up to gdn_round's most), each at a round slot and with replay rows of its own, one of them stopped;
+// more than 16 rows in all; rows no sequence has, which stay as they were; both forms of the kernel and both of its
+// row counts; the tables it refuses, a Mamba-2 block's and a gated delta product's among them; and its kernels'
+// parameters, which a round graph's kernel node holds (expect_graph_params).
+void test_gdn_seqs(const GdnDims d) {
+  std::printf("gated delta net, several sequences in one launch (dk %d, dv %d, ck %d)\n", d.dk, d.dv, d.ck);
+  seed("gated delta net of several sequences", d.nk, d.nv, d.dk, d.dv, d.ck, d.sigmoid_output);
+  const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
+  const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
+  constexpr int kMostRows = FLYX_MAX_WIDE_ROWS + 4;
+  Vec convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5), dtb = randv(d.nv, 0.5), gw = randv(d.dv, 0.3);
+  for (auto& g : gw) g += 1.0;
+  float *dproj = up(randv(size_t(kMostRows) * ld)), *dcw = up(convw), *dal = up(alog), *ddt = up(dtb), *dgw = up(gw);
+  // A sequence: its parameters, and two sets of state, window and replay buffers that start alike: gdn_round's ([0])
+  // and gdn_round_seqs' ([1]).
+  struct Seq {
+    DevParams* P;
+    float *S[2], *W[2], *S0, *W0;
+    GdnBufs bufs[2];
+    size_t replay_bytes;
+  };
+  std::vector<Seq> seqs(kRoundSeqs + 1);
+  for (size_t i = 0; i < seqs.size(); ++i) {
+    Seq& q = seqs[i];
+    DevParams hp{};
+    hp.round = int(i) % 5;
+    hp.position = 100 * int(i);
+    hp.stopped = i == 4;
+    q.P = dev<DevParams>(1);
+    CK(cuda_copy(q.P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    q.S0 = up(randv(FLYX_ROUND_SLOTS * s_stride, 0.2));
+    q.W0 = up(randv(FLYX_ROUND_SLOTS * w_stride));
+    for (int k = 0; k < 2; ++k) {
+      q.S[k] = dev<float>(FLYX_ROUND_SLOTS * s_stride);
+      q.W[k] = dev<float>(FLYX_ROUND_SLOTS * w_stride);
+      q.bufs[k] = GdnBufs::round(i % 2 ? 8 + int(i) % 7 : 16, d);  // the replay rows a sequence's own
+      q.replay_bytes = kGdnReplaySlots * q.bufs[k].slot_stride * sizeof(float);
+      q.bufs[k].base = dev<float>(kGdnReplaySlots * q.bufs[k].slot_stride);
+    }
+  }
+  auto reset = [&](int n) {
+    for (int i = 0; i < n; ++i)
+      for (int k = 0; k < 2; ++k) {
+        CK(cuda_copy(seqs[i].S[k], seqs[i].S0, FLYX_ROUND_SLOTS * s_stride * 4, cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(seqs[i].W[k], seqs[i].W0, FLYX_ROUND_SLOTS * w_stride * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemset(seqs[i].bufs[k].base, 0x7f, seqs[i].replay_bytes));
+      }
+  };
+  float *dy[2] = {dev<float>(size_t(kMostRows) * vd), dev<float>(size_t(kMostRows) * vd)};
+  float *dalso[2] = {dev<float>(size_t(kMostRows) * vd), dev<float>(size_t(kMostRows) * vd)};
+  const Scratch& sc = *TL.scratch;
+  // The rows gdn_round takes of a sequence on this GPU (its table's), 8 at the most.
+  int most = 0;
+  for (int r = 1; r <= FLYX_MAX_ROWS; ++r)
+    if (gdn_round_fits(d, r, seqs[0].S[0], s_stride, TL)) most = r;
+  if (!most) {
+    std::printf("  (one-kernel round path: not for these shapes)\n");
+    return;
+  }
+  // Each sequence's rows (at most `most`), then rows no sequence has before the last sequence's.
+  struct Shape {
+    std::vector<int> rows;
+    int gap;
+  };
+  const std::vector<Shape> shapes = {
+      {{1, 1}, 0},
+      {{3, 0, 8, 1, 2}, 2},
+      {{1, 2, 3, 4, 1, 2, 3, 4, 4, 3, 2, 1, 4, 3, 2, 1}, 0},
+      {{8, 1, 7, 2, 6, 3, 5, 4, 8, 1, 7, 2, 6, 3, 1, 0}, 0},
+      {{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, 0},
+      {{4, 2, 1, 4, 3, 2}, 0},
+      {{5, 0, 3, 8}, 0},
+  };
+  enum Into { kRows, kParts, kEight };
+  for (const bool cluster : {true, false}) {
+    KernelOptions ko = opts(TL);
+    ko.gdn_round_cluster = cluster;
+    Launch RL = TL;
+    RL.opt = &ko;
+    for (const Shape& shape : shapes) {
+      const int n = int(shape.rows.size());
+      std::vector<GdnSeq> table(static_cast<size_t>(n));
+      int total = 0;
+      for (int i = 0; i < n; ++i) {
+        const int rows = std::min(shape.rows[size_t(i)], most);
+        if (i == n - 1) total += shape.gap;
+        // plain decoding (one row, the next slot written in the pass) for every other sequence of one row
+        const int next = rows == 1 && i % 2 == 0 ? kSlotNext : -1;
+        table[size_t(i)] = GdnSeq{seqs[size_t(i)].P, nullptr, nullptr, GdnBufs{}, total, rows, next};
+        total += rows;
+      }
+      for (const Into into : {kRows, kParts, kEight}) {
+        if (into != kRows && total > FLYX_MAX_ROWS) continue;
+        if (into == kEight && d.dv % 32 != 0) continue;
+        const bool q8 = into == kEight;
+        std::vector<uint8_t> out[2], also[2];
+        reset(n);
+        for (int k = 0; k < 2; ++k) {  // gdn_round a sequence, then gdn_round_seqs
+          CK(cudaMemset(dy[k], 0xff, size_t(total) * vd * 4));
+          CK(cudaMemset(dalso[k], 0xff, size_t(total) * vd * 4));
+          if (into == kParts)
+            for (int i = 0; i < 3; ++i) CK(cudaMemset(sc.plane(i, total, vd, "test"), 0xff, size_t(total) * vd * 2));
+          if (into == kEight) poison_q8(sc, size_t(total) * vd);
+          float* y = into == kRows ? dy[k] : nullptr;
+          for (int i = 0; i < n; ++i) {
+            table[size_t(i)].win = seqs[i].W[k];
+            table[size_t(i)].S = seqs[i].S[k];
+            table[size_t(i)].bufs = seqs[i].bufs[k];
+          }
+          bool ran = true;
+          if (k == 0) {
+            for (const GdnSeq& q : table)
+              if (q.rows > 0)
+                ran = ran && gdn_round(dproj + size_t(q.first) * ld, ld, dcw, q.win, w_stride, q.S, s_stride,
+                                       q.next_sel, dal, ddt, dgw, 1e-6f, q.bufs, q.P, q.rows,
+                                       y ? y + size_t(q.first) * vd : nullptr, RL, q8, total, q.first,
+                                       dalso[k] + size_t(q.first) * vd);
+          } else {
+            ran = gdn_round_seqs(table.data(), n, dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f, y, RL, q8,
+                                 total, dalso[k]);
+          }
+          if (!ran) {
+            std::printf("  FAIL %s: not launched\n", k ? "gdn_round_seqs" : "gdn_round");
+            ++g_fail;
+          }
+          if (into == kRows) {
+            out[k] = down_bytes(dy[k], size_t(total) * vd * 4);
+          } else if (into == kParts) {
+            for (int i = 0; i < 3; ++i) {
+              const auto plane = down_bytes(sc.plane(i, total, vd, "test"), size_t(total) * vd * 2);
+              out[k].insert(out[k].end(), plane.begin(), plane.end());
+            }
+          } else {
+            const Q8Rows rows8 = q8_rows(total, vd);
+            out[k].assign(reinterpret_cast<const uint8_t*>(rows8.q.data()),
+                          reinterpret_cast<const uint8_t*>(rows8.q.data()) + rows8.q.size());
+            for (const std::vector<float>* f : {&rows8.d, &rows8.sums})
+              out[k].insert(out[k].end(), reinterpret_cast<const uint8_t*>(f->data()),
+                            reinterpret_cast<const uint8_t*>(f->data() + f->size()));
+          }
+          also[k] = down_bytes(dalso[k], size_t(total) * vd * 4);
+        }
+        SameBytes same;
+        same.add("the output rows", out[1], out[0]);
+        if (into != kRows) same.add("also", also[1], also[0]);
+        for (int i = 0; i < n; ++i) {
+          const std::string of = " of sequence " + std::to_string(i);
+          same.add("the state" + of, down_bytes(seqs[i].S[1], FLYX_ROUND_SLOTS * s_stride * 4),
+                   down_bytes(seqs[i].S[0], FLYX_ROUND_SLOTS * s_stride * 4));
+          same.add("the window" + of, down_bytes(seqs[i].W[1], FLYX_ROUND_SLOTS * w_stride * 4),
+                   down_bytes(seqs[i].W[0], FLYX_ROUND_SLOTS * w_stride * 4));
+          same.add("the replay buffers" + of, down_bytes(seqs[i].bufs[1].base, seqs[i].replay_bytes),
+                   down_bytes(seqs[i].bufs[0].base, seqs[i].replay_bytes));
+        }
+        // Every row of a sequence written, no other: float32 rows (y, or also beside the split).
+        const std::vector<uint8_t>& rows32 = into == kRows ? out[1] : also[1];
+        bool exact = true;
+        for (int r = 0, i = 0; r < total; ++r) {
+          while (i < n && r >= table[size_t(i)].first + table[size_t(i)].rows) ++i;
+          const bool held = i < n && r >= table[size_t(i)].first;
+          const auto row = rows32.begin() + size_t(r) * vd * 4;
+          const bool untouched = std::all_of(row, row + size_t(vd) * 4, [](uint8_t b) { return b == 0xff; });
+          exact = exact && held != untouched;
+        }
+        if (!exact) same.differ += std::string(same.differ.empty() ? "" : ", ") + "rows written that no sequence has";
+        std::string what = std::to_string(n) + " sequences, " + std::to_string(total) + " rows";
+        if (shape.gap) what += " (" + std::to_string(shape.gap) + " of no sequence)";
+        same.report(what + (cluster ? "" : ", no cluster") +
+                    (into == kRows ? ", float32 rows" : into == kParts ? ", bf16 parts" : ", 8 bits"));
+      }
+    }
+    // What it does not take: a sequence of more rows than gdn_round has, a first row or replay rows past what the
+    // kernels' table holds (nothing launched); more than kRoundSeqs sequences, rows of two sequences that cross, rows
+    // past the launch's, buffers of another layer's dims (refused).
+    reset(int(seqs.size()));
+    auto entry = [&](int i, int first, int rows) {
+      return GdnSeq{seqs[i].P, seqs[i].W[1], seqs[i].S[1], seqs[i].bufs[1], first, rows, -1};
+    };
+    auto launched = [&](const std::vector<GdnSeq>& table, int total) {
+      return gdn_round_seqs(table.data(), int(table.size()), dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f,
+                            dy[1], RL, false, total);
+    };
+    auto thrown = [&](const std::vector<GdnSeq>& table, int total) {
+      try {
+        launched(table, total);
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+      return false;
+    };
+    CK(cudaMemset(dy[1], 0xff, size_t(kMostRows) * vd * 4));
+    bool refused = most == FLYX_MAX_ROWS || !launched({entry(0, 0, 1), entry(1, 1, most + 1)}, most + 2);
+    GdnSeq deep = entry(1, 1, 1), other = entry(1, 1, 1);
+    deep.bufs.rows_cap = UINT8_MAX + 1;
+    other.bufs.d.sigmoid_output ^= 1;
+    refused = refused && !launched({entry(0, 0, 1), deep}, 2) &&
+              !launched({entry(0, 0, 1), entry(1, UINT8_MAX + 1, 1)}, UINT8_MAX + 2);
+    std::vector<GdnSeq> many;
+    for (int i = 0; i <= kRoundSeqs; ++i) many.push_back(entry(i, i, 1));
+    refused = refused && thrown(many, kRoundSeqs + 1) && thrown({entry(0, 1, 1), entry(1, 1, 1)}, 2) &&
+              thrown({entry(0, 0, 1), entry(1, 1, 1)}, 1) && thrown({entry(0, 0, 1), other}, 2);
+    // A Mamba-2 block's sequences (d.ssm): the launch's kernels are the delta rule's, so nothing is launched, also
+    // where gdn_round takes each of them in a launch of its own (k_ssm_round: gdn_round_fits).
+    std::vector<GdnSeq> mamba = {entry(0, 0, 1), entry(1, 1, 1)};
+    for (GdnSeq& q : mamba) q.bufs.d.ssm = 1;
+    const bool mamba_own = gdn_round_fits(mamba[0].bufs.d, 1, mamba[0].S, s_stride, RL);
+    const bool mamba_refused = !launched(mamba, 2);
+    // A gated delta product's sequences (d.updates over 1): the kernels take one update a row, so nothing is
+    // launched either, also where gdn_round takes each of them in a launch of its own (k_gdp_round).
+    std::vector<GdnSeq> product = {entry(0, 0, 1), entry(1, 1, 1)};
+    for (GdnSeq& q : product) q.bufs.d.updates = 3;
+    const bool product_own = gdn_round_fits(product[0].bufs.d, 1, product[0].S, s_stride, RL);
+    const bool product_refused = !launched(product, 2);
+    const auto y = down_bytes(dy[1], size_t(kMostRows) * vd * 4);
+    bool untouched = std::all_of(y.begin(), y.end(), [](uint8_t b) { return b == 0xff; });
+    const size_t state_bytes = FLYX_ROUND_SLOTS * s_stride * 4;
+    for (const Seq& q : seqs) untouched = untouched && down_bytes(q.S[1], state_bytes) == down_bytes(q.S0, state_bytes);
+    std::printf("  %-4s tables it does not take%s: refused, nothing written\n", refused && untouched ? "ok" : "FAIL",
+                cluster ? "" : ", no cluster");
+    std::printf("  %-4s a Mamba-2 block's sequences%s%s: refused, nothing written\n",
+                mamba_refused && untouched ? "ok" : "FAIL", mamba_own ? ", each a launch of gdn_round's" : "",
+                cluster ? "" : ", no cluster");
+    std::printf("  %-4s a gated delta product's sequences%s%s: refused, nothing written\n",
+                product_refused && untouched ? "ok" : "FAIL", product_own ? ", each a launch of gdn_round's" : "",
+                cluster ? "" : ", no cluster");
+    g_fail += !(refused && untouched) + !(mamba_refused && untouched) + !(product_refused && untouched);
+    // The launch's kernels, of both row counts, as a round graph holds them.
+    cudaStream_t cap;
+    CK(cudaStreamCreateWithFlags(&cap, cudaStreamNonBlocking));
+    Launch on = RL;
+    on.st = cap;
+    std::set<void*> kernels;
+    for (const int rows : {1, most}) {
+      const std::set<void*> own = launched_kernels(cap, [&] {
+        const std::vector<GdnSeq> two = {entry(0, 0, rows), entry(1, rows, rows)};
+        gdn_round_seqs(two.data(), 2, dproj, ld, dcw, w_stride, s_stride, dal, ddt, dgw, 1e-6f, dy[1], on, false,
+                       2 * rows);
+      });
+      kernels.insert(own.begin(), own.end());
+    }
+    CK(cudaStreamDestroy(cap));
+    expect_graph_params(std::string("the launch's kernels") + (cluster ? "" : ", no cluster"), kernels);
+  }
+  for (const Seq& q : seqs)
+    for (void* p : std::initializer_list<void*>{q.P, q.S[0], q.S[1], q.W[0], q.W[1], q.S0, q.W0, q.bufs[0].base,
+                                                q.bufs[1].base})
+      CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dproj, dcw, dal, ddt, dgw, dy[0], dy[1], dalso[0], dalso[1]})
+    CK(cudaFree(p));
+}
+
 // gdn_conv_prep (a prefill pass's conv and prep in one kernel) against gdn_conv then gdn_prep: the same bits in
 // every buffer they write (v, normalised q and k, beta, g), the advanced window and a snapshot's window (before the
 // first row, inside a block, at a block's end, after the last row), float32 and bf16 rows; against float64 too (g

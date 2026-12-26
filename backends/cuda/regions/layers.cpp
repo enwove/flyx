@@ -520,7 +520,7 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in) {
     gemm_blocks_staged(h.wb, H, v.logits, V, n, false, v.L);
   } else if (h.wn.q) {  // the file's NVFP4 planes: a round's rows each the 1..16-row bits (gemm, linear.cpp)
     gemm(x, H, h.wn, V, H, v.logits, V, n, false, v.L);
-  } else {
+  } else {  // bf16 rows: a round's rows each the 1..16-row bits too (gemm, Launch::round_rows)
     gemm(x, H, h.w, V, H, v.logits, V, n, false, v.L);
   }
   if (h.lora.out_rank > 0) {  // its adapter (ABI 92 / ABI 146 packed): logits += b (scale a x) before the softcap
@@ -1097,45 +1097,145 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
 
 // EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  Draft step i
 // runs at position P->position - 1 + i: h is the ring's at P->position - 1 for the first step, the step before's
-// normed output (StepDrafterScratch::mg) after it.
-void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
-  auto& sd = s->drafter.step;
-  const auto* m = s->m;
-  const auto& E = block<EmbedBlock>(m, b.embed);
+// normed output after it (the sequence's row of g; a chain's g is StepDrafterScratch::mg).
+namespace {
+// The parts of the step that read or write a sequence's own state, for the step's n sequences (row j of v's rows:
+// seqs[j]): one launch of each kernel for all of them (the launchers of several sequences, each sequence's bytes
+// those of its own launch), else a launch a sequence.
+
+// Each sequence's token and h: [in_norm(embed[token]) | hidden_norm(h)] into mcat, and h itself, the residual the
+// attention and MLP add to, into mx.
+void eagle4_step_inputs(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, const float* g,
+                        bool once) {
+  const auto& E = block<EmbedBlock>(seqs[0]->m, b.embed);
+  const int H = b.hidden;
+  cudaStream_t st = v.L.st;
+  const float* h = i == 0 ? nullptr : g;  // (the first step's: each sequence's ring's)
+  if (once) {
+    std::vector<GatherSeq> rows;
+    for (int j = 0; j < n; ++j)
+      rows.push_back(GatherSeq{seqs[j]->P, seqs[j]->ring, seqs[j]->drafter.step.mtok + i, j, 1});
+    if (E.blk.data) {
+      // a packed table's rows, of the sequences' tokens side by side (v's tokens are free: the round writes its rows'
+      // after its drafting)
+      std::vector<IntsSeq> tokens;
+      for (int j = 0; j < n; ++j) tokens.push_back(IntsSeq{rows[size_t(j)].tokens, v.b.tokens + j, 1});
+      copy_ints_seqs(tokens.data(), n, st);
+      embed_blocks(v.b.tokens, E.blk, H, v.b.h, n, st);
+    }
+    mtp_gather_seqs(rows.data(), n, kPosPosition, false, h, nullptr, H, E.table, v.b.h, b.in_norm.w, b.hidden_norm.w,
+                    b.in_norm.offset, b.in_norm.eps, H, v.b.mcat, st);
+    pair_hidden_seqs(rows.data(), n, kPosPosition, h, H, H, v.b.mx, st);
+    return;
+  }
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = seqs[j];
+    const int* tok = s->drafter.step.mtok + i;
+    const float* own_h = h ? h + size_t(j) * H : nullptr;
+    float* e = v.b.h + size_t(j) * H;  // free until the step's norm
+    if (E.blk.data) embed_blocks(tok, E.blk, H, e, 1, st);
+    mtp_gather(s->P, kPosPosition, false, own_h, s->ring, nullptr, 0, tok, E.table, e, b.in_norm.w, b.hidden_norm.w,
+               b.in_norm.offset, b.in_norm.eps, H, 1, v.b.mcat + size_t(j) * 2 * H, st);
+    pair_hidden(s->P, kPosPosition, own_h, s->ring, H, v.b.mx + size_t(j) * H, st);
+  }
+}
+
+// Each sequence's rotary, its K/V entry and its attention.  caches: the sequences as one launch takes them (null: a
+// launch a sequence; the caches one launch takes lie whole on the device, with nothing to stage).
+void eagle4_step_attention(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v,
+                           const AttnSeq* caches) {
   const AttnBlock& a = b.attn;
-  const KvBuf& kv = s->kv[size_t(a.kv)];
-  const RowBufs& own = s->own;
-  const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, V = b.vocab;
-  const int ld = std::max(V, kDraftPickFloats);
-  const int K = std::min(ops::kMtpCands, V);
+  const int nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd, v_off = a.q_width() + nkv * hd;
+  const float scale = 1.f / std::sqrt(float(hd));
+  const Launch& L = v.L;
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
-  for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
-    // [in_norm(embed[token]) | hidden_norm(h)], and h itself: the residual the attention and MLP add to
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
-               b.in_norm.w, b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, 1, own.mcat, st);
-    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, H, own.mx, st);
-    gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
-    attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta,
-              a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
-              a.mrope());
+  if (caches) {
+    attn_prep_seqs(caches, n, v.b.proj, v.ld_proj, 0, a.q_width(), v_off, nullptr, nullptr, 0.f, 0.f, a.theta, a.rot,
+                   nh, nkv, hd, v.b.qbuf, st, a.mrope(), nullptr, 0.f, nullptr, kPosPosition, false, i - 1);
+    attention_seqs(caches, n, v.b.qbuf, nh, nkv, hd, scale, nullptr, 0, v.b.act, w, v.b.part, kRoundSplits, L,
+                   b.window, nullptr, false, i - 1);
+    return;
+  }
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = seqs[j];
+    const KvBuf& kv = s->kv[size_t(a.kv)];
+    float* q = v.b.qbuf + size_t(j) * w;
+    attn_prep(v.b.proj + size_t(j) * v.ld_proj, v.ld_proj, 0, a.q_width(), v_off, nullptr, nullptr, 0.f, 0.f, a.theta,
+              a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, q, kv.ref(), st, i - 1, nullptr, 0, a.mrope());
     s->stage_before(kv, i - 1, 1, st);
-    attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
-              nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
-    gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    mlp_body(own.mx, b.mlp, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
-    // The candidate head: its low-rank scores over the vocabulary, their n_cands best scored exactly by the head, the
-    // best kMtpCands of those; then the draft as MTP's (mtp_choose).
-    gemm(sd.mg, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, 1, false, L);
-    gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, 1, false, L);
-    draft_pick_rough(sd.mg, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval, s->logits, L,
-                     s->draft_prob + i, s->draft_margin + i);
+    attention(q, kv.staged(), nh, nkv, hd, 1, true, 0, scale, s->P, nullptr, 0, v.b.act + size_t(j) * w, w, v.b.part,
+              kRoundSplits, L, i - 1, b.window);
+  }
+}
+
+static_assert(ops::kMtpCands <= kDraftSeqsTopk, "eagle4_step_drafts: a step's candidates in draft_pick_rough_seqs");
+// Each sequence's pick from its row of the rough scores (the n_cands best scored exactly by the head, the best
+// kMtpCands of those into its own candidates, the best one's probability and margin into its own), then its draft as
+// MTP's (mtp_choose).
+void eagle4_step_drafts(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, const float* g,
+                        bool once) {
+  const int H = b.hidden, V = b.vocab, K = std::min(ops::kMtpCands, V);
+  const Launch& L = v.L;
+  cudaStream_t st = L.st;
+  if (once) {
+    std::vector<PickSeq> picks;
+    std::vector<ChooseSeq> choices;
+    for (int j = 0; j < n; ++j) {
+      flyx_seq* s = seqs[j];
+      auto& sd = s->drafter.step;
+      picks.push_back(PickSeq{sd.mcand, sd.mval, s->draft_prob + i, s->draft_margin + i});
+      choices.push_back(ChooseSeq{s->P, s->G, s->reply.count, sd.mcand, sd.mval, s->oracle, sd.mtok});
+    }
+    draft_pick_rough_seqs(picks.data(), n, g, H, b.head, V, H, b.n_cands, K, v.logits, L);
+    mtp_choose_seqs(choices.data(), n, K, V, i, st);
+    mtp_oracle_seqs(choices.data(), n, i, st);
+    return;
+  }
+  const int ld = std::max(V, kDraftPickFloats);
+  for (int j = 0; j < n; ++j) {
+    flyx_seq* s = seqs[j];
+    auto& sd = s->drafter.step;
+    draft_pick_rough(g + size_t(j) * H, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval,
+                     v.logits + size_t(j) * ld, L, s->draft_prob + i, s->draft_margin + i);
     mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, V, i, sd.mtok, st);
     mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
-  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+}
+}  // namespace
+
+void eagle4_draft_step(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, float* g,
+                       bool fused) {
+  const AttnBlock& a = b.attn;
+  const int H = b.hidden, w = a.nh * a.hd, V = b.vocab;
+  const int ld = std::max(V, kDraftPickFloats);
+  const Launch& L = v.L;
+  // Several sequences whose attention one launch takes (attention_seqs_takes: their caches whole on the device and on
+  // the same kernels) are one launch of each kernel on their own state; a chain alone, and sequences one launch does
+  // not take, a launch a sequence.
+  std::vector<AttnSeq> caches;
+  if (n > 1)
+    for (int j = 0; j < n; ++j) caches.push_back(AttnSeq{seqs[j]->kv[size_t(a.kv)].ref(), seqs[j]->P, j, 1});
+  const bool once = n > 1 && attention_seqs_takes(caches.data(), n, a.nh, a.nkv, a.hd, b.window, L);
+  eagle4_step_inputs(b, seqs, n, i, v, g, once);
+  gemm(v.b.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, v.b.proj, v.ld_proj, n, false, L);
+  eagle4_step_attention(b, seqs, n, i, v, once ? caches.data() : nullptr);
+  gemm(v.b.act, w, a.w_out, H, w, v.b.mx, H, n, true, L);
+  mlp_body(v.b.mx, b.mlp, n, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
+  rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, n, H, L.st);
+  // The candidate head: its low-rank scores over the vocabulary (the rows' low-rank codes in proj, free past the
+  // MLP), then each sequence's pick and draft from its row of them.
+  gemm(g, H, b.cand_down, b.cand_rank, H, v.b.proj, b.cand_rank, n, false, L);
+  gemm(v.b.proj, b.cand_rank, b.cand_up, V, b.cand_rank, v.logits, ld, n, false, L);
+  eagle4_step_drafts(b, seqs, n, i, v, g, once);
+}
+
+void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
+  auto& sd = s->drafter.step;
+  RowView v = rows_of(s);
+  v.L = L;
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, L.st);  // mtok[0] = anchor
+  for (int i = start; i < width; ++i) eagle4_draft_step(b, &s, 1, i, v, sd.mg, fused);
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, L.st);
 }
 
 int eagle4_tree_steps(const flyx_bmodel* m, int width) {
@@ -6461,12 +6561,13 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   const int r0 = last_only ? ps.rows - 1 : 0, n = last_only ? 1 : ps.rows;
   cudaStream_t st = rv.L.st;
   if (ps.round && n > FLYX_MAX_ROWS) {
-    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head with it (the
-    // logits hold a round's 16), or once for every row where the model's head blocks score a wide round's rows at
-    // once (flyx_bmodel::head_once_rows: each of them packed, with inputs in 8 bits, whose launches take them,
-    // gemm_blocks_staged; the session's logits hold them).  A tree's row chooses at its depth's position and its
-    // penalties count its ancestors' drafts; for the relaxed rules each row's statistics, and each draft's logit in
-    // its parent's row (child_logits: what accept_tree reads of the logits), are kept as the rows go.
+    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head in one
+    // head_gemm call for every row where the model's head blocks score a wide round's rows at once
+    // (flyx_bmodel::head_once_rows: each row the bits it has in a round of 16; the session's logits hold them),
+    // else with the choice (a head of packed blocks whose inputs are not in 8 bits: the logits hold a round's 16).
+    // A tree's row chooses at its depth's position and its penalties count its ancestors' drafts; for the relaxed
+    // rules each row's statistics, and each draft's logit in its parent's row (child_logits: what accept_tree reads
+    // of the logits), are kept as the rows go.
     const TreeRows* tree = tree_of(ps);
     const bool once = n <= s->m->head_once_rows;
     if (once) {

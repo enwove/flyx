@@ -224,6 +224,108 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
                         int window = 0);
+// The shapes and caches attention_rows_mma takes (elsewhere it launches nothing).
+bool attention_rows_mma_takes(const KvRef& kv, int nh, int nkv, int hd, int window);
+
+// attn_prep and attention of several sequences' rows, one launch of each kernel for all of them (a round of several
+// sequences, regions/batch.cpp; EAGLE-4's draft step of the sequences that draft in lockstep, regions/layers.cpp): an
+// entry a sequence: its cache, its parameters and its rows [first, first + rows) of the launch's row buffers (qkv, q,
+// gate, out, the partials, the split buffer: a sequence's rows where the launch's rows have them).  A sequence's row
+// r stands at its base + pos_add + r - first, the base its P->position (attn_prep_seqs by pos_sel: or P->start, its
+// round's start) and pos_add the launch's, and every byte it gets is what a launch of its rows alone gives it with
+// that pos_add: q and its K/V entries as attn_prep's (no tree), the output row as attention's on a round's rows
+// (causal, no tree; Launch::round_rows or 16 rows).  A sequence of no rows has no part in a launch.
+struct AttnSeq {
+  KvRef kv;
+  const DevParams* P = nullptr;
+  int first = 0, rows = 0;
+};
+// The table a kernel of such a launch takes by value: the sequences that have rows, in their order, each cache as
+// what two sequences' caches of a layer differ in where they lie whole on the device (the planes, the scales, the
+// ring), the rest once.  784 bytes, so that a kernel's parameters stay within the 1 KB a round graph's kernel node is
+// priced with (backend.h: kGraphParamBytes).  What it holds: kRoundSeqs sequences of up to FLYX_MAX_ROWS rows, one's
+// rows after another's, from a first row of 255 at most (a round has FLYX_MAX_WIDE_ROWS rows); caches with no low-bit
+// copy, no positions, scales or writes in host memory and no pageable layer, all of one format, sink, ring pad and
+// rounding; the launch's pos_add.
+struct AttnSeqs {
+  struct Seq {
+    void *k, *v;
+    float *ks, *vs;
+    const DevParams* P;
+    int ring;
+    uint8_t first, rows;
+  };
+  Seq e[kRoundSeqs];
+  int sink = 0, ring_pad = 0;
+  int pos_add = 0;
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // KvRef::format()
+  bool saturate = false;
+  // Sequence i's pos_add as a kernel of one sequence's rows takes it, for the launch's rows: its row r at its base +
+  // shift(i) + r.
+  __host__ __device__ int shift(int i) const { return pos_add - int(e[i].first); }
+  __host__ __device__ KvRef kv(int i) const {  // sequence i's cache
+    KvRef r{e[i].k, e[i].v, e[i].ks, e[i].vs};
+    r.ring = e[i].ring;
+    r.sink = sink;
+    r.ring_pad = ring_pad;
+    r.saturate = saturate;
+    r.fmt = fmt;
+    return r;
+  }
+  int most() const {  // the most rows of a sequence
+    int rows = 0;
+    for (const Seq& s : e) rows = rows > s.rows ? rows : s.rows;
+    return rows;
+  }
+  // The launch's row blocks of `per` rows: each sequence's from its own first row, one sequence's after another's.
+  __host__ __device__ int blocks(int per) const {
+    int count = 0;
+    for (int i = 0; i < kRoundSeqs; ++i) count += (e[i].rows + per - 1) / per;
+    return count;
+  }
+  // The sequence of row block b, and the block's first row among the launch's (*row).
+  __host__ __device__ int of_block(int per, int b, int* row) const {
+    int i = 0;
+    for (; i < kRoundSeqs - 1; ++i) {
+      const int own = (e[i].rows + per - 1) / per;
+      if (b < own) break;
+      b -= own;
+    }
+    *row = e[i].first + b * per;
+    return i;
+  }
+};
+static_assert(sizeof(AttnSeqs) <= 784, "AttnSeqs: 1 KB of parameters with a kernel's others (k_attn_prep_seqs: 192)");
+static_assert(FLYX_MAX_WIDE_ROWS <= UINT8_MAX, "AttnSeqs: a round's rows in 8 bits");
+// Whether one launch takes the sequences' attention: sequences and caches the table holds (AttnSeqs), all on the same
+// kernels (attention_split's choice for each: its `from`, the per-head kernel only on binary16 caches whose ring keeps
+// no first positions), the tensor-core rows kernel among them on the warps and blocks of each sequence's own launch
+// (attention_rows_mma_seqs_takes).  Elsewhere each sequence is a launch of its own (attn_prep, attention), and
+// attention_seqs throws std::invalid_argument; attn_prep_seqs throws it for sequences the table does not hold.
+bool attention_seqs_takes(const AttnSeq* seqs, int n, int nh, int nkv, int hd, int window, const Launch& L);
+// mrope: the layer's sections and YaRN (no positions of its own: pos_3d null); bias, v_eps, rope, pos_sel,
+// skip_if_noop (a sequence whose round did nothing: nothing written) and pos_add: attn_prep's.
+void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_off, int k_off, int v_off,
+                    const float* q_norm, const float* k_norm, float norm_offset, float eps, double theta, int rot_dim,
+                    int nh, int nkv, int hd, float* q_out, cudaStream_t st, MRoPE mrope = {},
+                    const float* bias = nullptr, float v_eps = 0.f, const double* rope = nullptr,
+                    int pos_sel = kPosPosition, bool skip_if_noop = false, int pos_add = 0);
+// out null: the rows where split_out puts them (16 rows in all at most; q8: in 8 bits), else float32 rows.  pos_add
+// and also (out null: the launch's rows [rows][nh * hd] in float32 beside the staged ones): attention's.
+void attention_seqs(const AttnSeq* seqs, int n, const float* q, int nh, int nkv, int hd, float scale,
+                    const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
+                    const Launch& L, int window = 0, const float* sinks = nullptr, bool q8 = false, int pos_add = 0,
+                    float* also = nullptr);
+// The sequences attention_rows_mma_seqs takes: a shape and caches attention_rows_mma takes, and each sequence's rows
+// on the default warps and blocks in a launch of its own, which are the ones this launch runs.  A GPU's table may
+// give a launch of FP8 caches' rows others (KernelOptions::tuning, variants/attention_rows.h: the same bits): the
+// table keeps deciding, and such sequences are a launch each.
+bool attention_rows_mma_seqs_takes(const AttnSeqs& seqs, int nh, int nkv, int hd, int window, const Launch& L);
+// attention_rows_mma for the sequences' rows of `from` active keys or more, a row's blocks, warps and parts those of
+// a launch of its sequence alone (the same bits); false (nothing launched): sequences attention_rows_mma_seqs_takes
+// refuses.
+bool attention_rows_mma_seqs(const AttnSeqs& seqs, const float* q, int nh, int nkv, int hd, float scale,
+                             float* partial, int splits, const Launch& L, int from, int window = 0);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, its deferred FP8 value-scale exponent bit-cast in slot 5 for grouped FP8 kernels, and its output,

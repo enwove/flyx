@@ -142,6 +142,17 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused = false,
 void mtp_context(const Pass& ps, const MtpBlock& b, bool fused = false);  // MTP K/V for the rows of a pass
 // EAGLE-4: draft steps [start, width), MTP's timing; its context: the pass's rows' h kept, (h, next token) K/V written
 void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused = false, int start = 0);
+// Draft step i of EAGLE-4's layer for n sequences (FLYX_MAX_ROWS at most), a row each of v's rows: one sequence's
+// chain on its own rows (eagle4_draft), or the sequences of a round that are at the step together, on the round's
+// (regions/batch.cpp).  The layer's GEMMs, its MLP and its norm run once on the n rows, a row the bits it has alone.
+// What reads or writes a sequence's own state (its token and h, rotary and its K/V entry, its attention, its pick of
+// the candidates, its choice) is one launch of each kernel for several sequences whose attention one launch takes
+// (attention_seqs_takes), each sequence's bytes those of its own launch on its row (its drafts' probabilities to the
+// order its candidates are listed in, draft_pick_rough_seqs), and that launch for a chain alone and for sequences one
+// launch does not take: a sequence's step is its chain's whoever is beside it.  g [n][hidden]: the rows' normed
+// outputs, each row the h of its sequence's next step (the first step's is the ring's).
+void eagle4_draft_step(const Eagle4Block& b, flyx_seq* const* seqs, int n, int i, const RowView& v, float* g,
+                       bool fused);
 // MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant): drafts start .. width - 1, a step each
 // at the anchor's position; its context: the pass's rows' final-normed hidden into the ring.
 void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, const Launch& L, bool fused = false,
@@ -298,8 +309,9 @@ bool bank_node(const flyx_node& n);
 // indexer, a PLE block, a DSpark drafter.
 bool needs_stack(const flyx_bmodel* m);
 // Whether these sequences' rounds run as one.  For every model, the plans: each sequence's request, a round's plan
-// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round), the others'
-// targets the first one's nodes; FLYX_MAX_ROWS rows in all at most.  Without a stack, besides: a model with nothing
+// with a chain of a fixed width under the plain acceptance rule (no tree, adaptive or relaxed round) and
+// FLYX_MAX_ROWS rows at most, the others' targets the first one's nodes; in all, the rows the model's rounds of
+// several sequences hold at most (batch_row_limit).  Without a stack, besides: a model with nothing
 // only a stack runs, whose run_batch's own blocks take the first plan (batch_takes).  With one, besides, what every
 // stack holds a shared round to.  The model: its paged weights on the device under the live decode plan, asked at
 // each launch (launch_batch holds the model's residency lock): every block's object and every expert group resident
@@ -445,9 +457,11 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
 void own_node(const Pass& ps, size_t k, cudaStream_t st);
 // What of a gated delta net reads or writes sequence i's own state in a round of several sequences, on its rows of
 // the round's in-projection (BatchPass::v), as a round of its own runs it, on L's stream: for run_batch's own block
-// (gdn_rows: the sequences one after the other on the round's stream) and the hyper-connection stack's (gdn_seqs:
-// abreast).  (An attention's: attn_round_seq, for attn_rows and the stack's attn_seqs alike; a QSA layer's:
-// qsa_round_seq, for attn_layer's own round and the stack's attn_seqs alike.)
+// (gdn_rows, where one launch does not take the round's sequences: a Mamba-2 block's and a gated delta product's fused
+// rounds, and off the fused round its convolution and recurrence, the sequences one after the other on the round's
+// stream) and the hyper-connection stack's (gdn_seqs: abreast).  (An attention's: attn_round_seq, for attn_rows, where
+// one launch does not take the round's sequences, and the stack's attn_seqs alike; a QSA layer's: qsa_round_seq, for
+// attn_layer's own round and the stack's attn_seqs alike.)
 // gdn_rounds_fit: whether every sequence's rows take gdn_round (gdn_layer's test for a round of its own);
 // gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,
 // gates and recurrence into its rows of gdn_o.

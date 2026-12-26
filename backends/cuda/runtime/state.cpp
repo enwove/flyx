@@ -467,12 +467,13 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         if (l->q8_inputs()) n.q8 = true;
       ks({2 * g->target_hidden, g->hidden});
     } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
-      // MTP's row buffers (mcat, mx, mhn), its taps; its context's q|k|v of a prefill pass go to act (mcat and mhn
-      // are in proj's slot there: eagle4_context)
+      // MTP's row buffers (mcat, mx, mhn), its taps; a draft step's rows' low-rank codes of the candidate head go to
+      // proj (eagle4_draft_step); its context's q|k|v of a prefill pass go to act (mcat and mhn are in proj's slot
+      // there: eagle4_context)
       const AttnBlock& a = e->attn;
       n.mtp = true;
       n.feats += e->n_taps * e->target_hidden;
-      n.proj = std::max({n.proj, a.n_in(), 2 * e->mlp.inter});
+      n.proj = std::max({n.proj, a.n_in(), 2 * e->mlp.inter, e->cand_rank});
       n.act = std::max({n.act, a.n_in(), a.nh * a.hd, e->mlp.inter});
       n.q = std::max(n.q, a.nh * a.hd);
       n.attn_state = std::max(n.attn_state, a.nh * kFlashStateFloats(a.hd));
@@ -744,6 +745,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       part = std::max(part, attention_partial_floats(std::max(d->block, FLYX_MAX_ROWS), d->nh, d->hd, kRoundSplits));
     } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
       part = std::max(part, attention_partial_floats(ds->block, ds->nh, ds->hd, kRoundSplits));
+    } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
+      // a draft step's rows: a row each of the sequences that draft in lockstep (eagle4_draft_step)
+      part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), e->attn.nh, e->attn.hd, kRoundSplits));
     }
   }
   if (n.feats) b->feats = carry_floats(n.feats);
@@ -4755,6 +4759,7 @@ void alloc_batch(flyx_bmodel* m) {
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);
   }
   B->stack = shared_stack(m);
+  m->batch_rows = batch_row_limit(m, B->stack);
   // A stack of relative-position attention: the tables its sequences' kernels find their rows' sequence in
   // (regions/batch_rel.cpp seq_tables), a table a ShortConv state, which holds the K/V cache of the one attention
   // block whose visit the state is (rel_model).

@@ -1857,10 +1857,11 @@ bool passed_over(const std::string& what, const std::string& opts) {
 // after the prompt, a lookup round of 31, 47 or 63 given drafts (plain decoding's own continuation, so every row is
 // accepted) gives plain decoding's tokens, and the two plain rounds after it the logits plain decoding has at those
 // positions, bit for bit: what the round's rows left in the caches is what the plain rounds of those rows leave
-// (the head's logits of a wide round's own rows are not kept a row each).  opts: both engines'; kv: their K/V
-// caches (FLYX_KV_16, FLYX_KV_FP8); lora: both engines' adapter (its directory); reference: the float64 backend's
-// tokens of the same prompt (the prompt's choice and FLYX_MAX_WIDE_ROWS + 2 after it), which plain decoding's are
-// held to, and so the wide rounds' drafts and tokens.
+// (the head's logits of a wide round's own rows: tests/backends/cuda/wide_head_test.cpp).  opts: both engines'; kv:
+// their K/V caches (FLYX_KV_16, FLYX_KV_FP8); lora: both engines' adapter (its directory); reference: the float64
+// backend's tokens of the same prompt (the prompt's choice and FLYX_MAX_WIDE_ROWS + 2 after it), which plain
+// decoding's are held to, and so the wide rounds' drafts and tokens.  With wide rows too the model's rounds of several
+// sequences hold FLYX_MAX_ROWS rows in all: its blocks are a shared stack's (regions/batch.cpp batch_row_limit).
 void test_wide_round_rows(const std::filesystem::path& path, const std::string& what,
                           const std::vector<int32_t>& prompt, const std::string& opts, int kv = FLYX_KV_16,
                           const std::string& lora = "", const std::vector<int32_t>* reference = nullptr) {
@@ -1874,6 +1875,9 @@ void test_wide_round_rows(const std::filesystem::path& path, const std::string& 
                            .kv = kv,
                            .backend_opts = "wide=1," + opts,
                            .lora = lora});
+  check(wide->batch_rows() == FLYX_MAX_ROWS,
+        what + ": with wide rows its rounds of several sequences hold FLYX_MAX_ROWS rows in all (" +
+            std::to_string(wide->batch_rows()) + ")");
   const int vocab = plain->model().desc().vocab, prefix = int(prompt.size());
   constexpr int kAfter = 2;  // plain rounds after the wide one
   const flyx_gen_params g = greedy_params();

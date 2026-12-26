@@ -368,8 +368,8 @@ struct Out {
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
   // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
   // Written by put, put_q8 and put_q8_pairs where their ALSO is true: the producers handed it (rmsnorm_split,
-  // swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other kernel leaves the
-  // store out of its code.
+  // swiglu_split, gdn_round's gated norm, attention_combine_block, round_glu) take those; every other kernel leaves
+  // the store out of its code.
   float* also = nullptr;
 };
 
@@ -538,6 +538,27 @@ __device__ __forceinline__ void put(const Out& o, size_t at_y, size_t at_split, 
   } else {
     o.y[at_y] = v;
   }
+}
+// o's rows from row `first` on, of K values each: what split_out_slice gives a producer of those rows alone (and y
+// and also from that row), for a kernel whose blocks each take one sequence's rows of a launch.
+__device__ __forceinline__ Out out_from_row(Out o, int first, int K) {
+  const size_t off = size_t(first) * size_t(K);
+  if (o.y) o.y += off;
+  if (o.also) o.also += off;
+  if (o.q8) {
+    o.q8 += off;
+    o.q8_d += off / 32;
+    if (o.q8_sums) o.q8_sums += off / 16;
+  } else if (o.f32) {
+    o.f32 += off;
+  } else if (o.hi) {
+    o.hi += off;
+    if (o.mid) {
+      o.mid += off;
+      o.lo += off;
+    }
+  }
+  return o;
 }
 
 __device__ inline float block_max(float v) {

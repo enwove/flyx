@@ -884,21 +884,44 @@ __device__ __forceinline__ void mtp_gather_row(const bf16* e, const float* ef, c
   }
 }
 
+// A block's row r of a sequence's rows, which are the rows from `first` on of h0, hn, emb and cat (tokens: the
+// sequence's): k_mtp_gather's (first 0) and k_mtp_gather_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void mtp_gather_block(const DevParams* P, int pos_sel, int skip_if_noop, const float* h0,
+                                                const float* hring, const float* hn, int ldh, const int* tokens,
+                                                const bf16* E, const float* emb, const float* we, const float* wh,
+                                                float offset, float eps, int H, float* cat, int first, int r) {
+  if (skip_if_noop && P->noop) return;
+  const int base = pos_sel == kPosStart ? P->start : P->position;
+  const size_t row = size_t(first) + r;
+  const float* h = r > 0 ? hn + (row - 1) * ldh
+                 : h0    ? h0 + row * ldh
+                         : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
+  const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
+  const float* ef = e ? nullptr : emb + row * H;
+  mtp_gather_row(e, ef, h, we, wh, offset, eps, H, cat + row * 2 * H);
+}
+
 __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, int pos_sel, int skip_if_noop,
                                                              const float* h0, const float* hring, const float* hn,
                                                              int ldh, const int* tokens, const bf16* E,
                                                              const float* emb, const float* we, const float* wh,
                                                              float offset, float eps, int H, float* cat) {
   pdl_trigger();
-  if (skip_if_noop && P->noop) return;
-  const int r = blockIdx.x;
-  const int base = pos_sel == kPosStart ? P->start : P->position;
-  const float* h = r > 0 ? hn + size_t(r - 1) * ldh
-                 : h0    ? h0
-                         : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
-  const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
-  const float* ef = e ? nullptr : emb + size_t(r) * H;
-  mtp_gather_row(e, ef, h, we, wh, offset, eps, H, cat + size_t(r) * 2 * H);
+  mtp_gather_block(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E, emb, we, wh, offset, eps, H, cat, 0,
+                   blockIdx.x);
+}
+
+// grid (a sequence's rows at most, sequences).  Row blockIdx.x of sequence blockIdx.y.
+__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_seqs(const __grid_constant__ GatherSeqs t, int pos_sel,
+                                                                  int skip_if_noop, const float* h0, const float* hn,
+                                                                  int ldh, const bf16* E, const float* emb,
+                                                                  const float* we, const float* wh, float offset,
+                                                                  float eps, int H, float* cat) {
+  pdl_trigger();
+  const GatherSeq& q = t.e[blockIdx.y];
+  if (int(blockIdx.x) >= q.rows) return;
+  mtp_gather_block(q.P, pos_sel, skip_if_noop, h0, q.hring, hn, ldh, q.tokens, E, emb, we, wh, offset, eps, H, cat,
+                   q.first, blockIdx.x);
 }
 
 __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* P, int pos_sel, int skip_if_noop,
@@ -949,24 +972,54 @@ __global__ void k_hring_put_seqs(const __grid_constant__ HringSeqs t, int pos_se
   hring_put_block(q.P, pos_sel, skip_if_noop, hn + size_t(q.first) * ldh, ldh, q.rows, q.hring, H, blockIdx.x);
 }
 
-// The hidden row 0 of mtp_gather reads (h0, else the ring's at base - 1) copied to out.
-__global__ void k_pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out) {
-  pdl_trigger();
+// The hidden row 0 of mtp_gather reads (h0, else the ring's at base - 1) copied to out: k_pair_hidden's, and
+// k_pair_hidden_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void pair_hidden_block(const DevParams* P, int pos_sel, const float* h0,
+                                                 const float* hring, int H, float* out) {
   const int base = pos_sel == kPosStart ? P->start : P->position;
   const float* h = h0 ? h0 : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
   for (int c = threadIdx.x; c < H; c += blockDim.x) out[c] = h[c];
 }
 
-__global__ void k_mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok) {
+__global__ void k_pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* hring, int H, float* out) {
   pdl_trigger();
+  pair_hidden_block(P, pos_sel, h0, hring, H, out);
+}
+
+// grid (sequences).  Sequence blockIdx.x: its row `first` of h0 and of out.
+__global__ void k_pair_hidden_seqs(const __grid_constant__ GatherSeqs t, int pos_sel, const float* h0, int ldh, int H,
+                                   float* out) {
+  pdl_trigger();
+  const GatherSeq& q = t.e[blockIdx.x];
+  if (q.rows < 1) return;
+  pair_hidden_block(q.P, pos_sel, h0 ? h0 + size_t(q.first) * ldh : nullptr, q.hring, H, out + size_t(q.first) * H);
+}
+
+// A sequence's token of draft step `step` where its oracle gives one: k_mtp_oracle's, and k_mtp_oracle_seqs' for its
+// sequence (the same code in both kernels).
+__device__ __forceinline__ void mtp_oracle_one(const DevParams* P, const int* oracle, int step, int* mtok) {
   if (P->oracle_len <= 0) return;
   const int pos = P->position + 1 + step;
   mtok[step + 1] = pos < P->oracle_len ? oracle[pos] : 0;
 }
 
-__global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand,
-                             const float* val, int k, int vocab, int step, int* mtok) {
+__global__ void k_mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok) {
   pdl_trigger();
+  mtp_oracle_one(P, oracle, step, mtok);
+}
+
+// grid (sequences), a thread a sequence.
+__global__ void k_mtp_oracle_seqs(const __grid_constant__ ChooseSeqs t, int step) {
+  pdl_trigger();
+  const ChooseSeq& q = t.e[blockIdx.x];
+  mtp_oracle_one(q.P, q.oracle, step, q.mtok);
+}
+
+// A sequence's token of draft step `step` from its candidates: k_mtp_choose's, and k_mtp_choose_seqs' for its
+// sequence (the same code in both kernels).
+__device__ __forceinline__ void mtp_choose_one(const DevParams* P, const DevGen* G, const int* reply_count,
+                                              const int* cand, const float* val, int k, int vocab, int step,
+                                              int* mtok) {
   // each candidate's count as the row verifying this draft counts it: the reply's and the round's drafts before it
   // (a candidate outside the vocabulary is none: draft_choice skips it)
   int count[ops::kMtpCands];
@@ -980,6 +1033,19 @@ __global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* rep
                                      G->presence, G->frequency, G->seed, int64_t(P->position) + 1 + step);
 }
 
+__global__ void k_mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand,
+                             const float* val, int k, int vocab, int step, int* mtok) {
+  pdl_trigger();
+  mtp_choose_one(P, G, reply_count, cand, val, k, vocab, step, mtok);
+}
+
+// grid (sequences), a thread a sequence.
+__global__ void k_mtp_choose_seqs(const __grid_constant__ ChooseSeqs t, int k, int vocab, int step) {
+  pdl_trigger();
+  const ChooseSeq& q = t.e[blockIdx.x];
+  mtp_choose_one(q.P, q.G, q.reply_count, q.cand, q.val, k, vocab, step, q.mtok);
+}
+
 __global__ void k_given_drafts(const DevParams* P, const int* oracle, int width, int* drafts) {
   pdl_trigger();
   const int i = threadIdx.x;
@@ -988,9 +1054,21 @@ __global__ void k_given_drafts(const DevParams* P, const int* oracle, int width,
   drafts[i] = pos < P->oracle_len ? oracle[pos] : 0;
 }
 
+// A thread's int of a copy of n: k_copy_ints', and k_copy_ints_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void copy_ints_block(const int* src, int* dst, int n) {
+  if (int(threadIdx.x) < n) dst[threadIdx.x] = src[threadIdx.x];
+}
+
 __global__ void k_copy_ints(const int* src, int* dst, int n) {
   pdl_trigger();
-  if (int(threadIdx.x) < n) dst[threadIdx.x] = src[threadIdx.x];
+  copy_ints_block(src, dst, n);
+}
+
+// grid (sequences).
+__global__ void k_copy_ints_seqs(const __grid_constant__ IntsSeqs t) {
+  pdl_trigger();
+  const IntsSeq& q = t.e[blockIdx.x];
+  copy_ints_block(q.src, q.dst, q.n);
 }
 
 }  // namespace
@@ -1005,6 +1083,21 @@ void mtp_gather(const DevParams* P, int pos_sel, bool skip_if_noop, const float*
   else
     k_mtp_gather<<<rows, kMtpThreads, 0, st>>>(P, pos_sel, skip_if_noop, h0, hring, hn, ldh, tokens, E, emb, we, wh,
                                                offset, eps, H, cat);
+}
+
+void mtp_gather_seqs(const GatherSeq* seqs, int n, int pos_sel, bool skip_if_noop, const float* h0, const float* hn,
+                     int ldh, const bf16* E, const float* emb, const float* we, const float* wh, float offset,
+                     float eps, int H, float* cat, cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("mtp_gather_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  GatherSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  int rows = 0;
+  for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
+  if (rows > 0)
+    k_mtp_gather_seqs<<<dim3(rows, n), kMtpThreads, 0, st>>>(t, pos_sel, skip_if_noop, h0, hn, ldh, E, emb, we, wh,
+                                                             offset, eps, H, cat);
 }
 
 void hring_put(const DevParams* P, int pos_sel, bool skip_if_noop, const float* hn, int ldh, int rows, float* hring,
@@ -1029,14 +1122,43 @@ void pair_hidden(const DevParams* P, int pos_sel, const float* h0, const float* 
   k_pair_hidden<<<1, 512, 0, st>>>(P, pos_sel, h0, hring, H, out);
 }
 
+void pair_hidden_seqs(const GatherSeq* seqs, int n, int pos_sel, const float* h0, int ldh, int H, float* out,
+                      cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("pair_hidden_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  GatherSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  k_pair_hidden_seqs<<<n, 512, 0, st>>>(t, pos_sel, h0, ldh, H, out);
+}
+
 void mtp_oracle(const DevParams* P, const int* oracle, int step, int* mtok, cudaStream_t st) {
   k_mtp_oracle<<<1, 1, 0, st>>>(P, oracle, step, mtok);
+}
+
+void mtp_oracle_seqs(const ChooseSeq* seqs, int n, int step, cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("mtp_oracle_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  ChooseSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  k_mtp_oracle_seqs<<<n, 1, 0, st>>>(t, step);
 }
 
 void mtp_choose(const DevParams* P, const DevGen* G, const int* reply_count, const int* cand, const float* val, int k,
                 int vocab, int step, int* mtok, cudaStream_t st) {
   if (k < 1 || k > ops::kMtpCands || k > vocab) throw std::runtime_error("mtp_choose: candidates out of range");
   k_mtp_choose<<<1, 1, 0, st>>>(P, G, reply_count, cand, val, k, vocab, step, mtok);
+}
+
+void mtp_choose_seqs(const ChooseSeq* seqs, int n, int k, int vocab, int step, cudaStream_t st) {
+  if (k < 1 || k > ops::kMtpCands || k > vocab) throw std::runtime_error("mtp_choose_seqs: candidates out of range");
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("mtp_choose_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  ChooseSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  k_mtp_choose_seqs<<<n, 1, 0, st>>>(t, k, vocab, step);
 }
 
 __global__ void k_shift_params(const DevParams* P, DevParams* dst, int add) {
@@ -1054,6 +1176,15 @@ void given_drafts(const DevParams* P, const int* oracle, int width, int* drafts,
 }
 
 void copy_ints(const int* src, int* dst, int n, cudaStream_t st) { k_copy_ints<<<1, 32, 0, st>>>(src, dst, n); }
+
+void copy_ints_seqs(const IntsSeq* seqs, int n, cudaStream_t st) {
+  if (n < 1) return;
+  if (n > kRoundSeqs)
+    throw std::invalid_argument("copy_ints_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
+  IntsSeqs t{};
+  std::copy(seqs, seqs + n, t.e);
+  k_copy_ints_seqs<<<n, 32, 0, st>>>(t);
+}
 
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st) {

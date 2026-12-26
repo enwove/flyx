@@ -574,6 +574,8 @@ flyx_add_unit_test(file_reads_test backends/cuda/file_reads_test.cpp)
 target_sources(working_set_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/working_set.cpp)
 add_executable(gemm_q8_tma_probe_test backends/cuda/gemm_q8_tma_probe_test.cpp)
 target_include_directories(gemm_q8_tma_probe_test PRIVATE ${CMAKE_SOURCE_DIR})
+add_executable(tc_tma_units_test backends/cuda/tc_tma_units_test.cpp)
+target_include_directories(tc_tma_units_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
@@ -819,6 +821,7 @@ flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
 flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
+flyx_register_test(tc_tma_units tc_tma_units_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME divergence_checkpoint COMMAND divergence_checkpoint_test ${ASSETS}/tiny.flyx)
@@ -1077,6 +1080,14 @@ add_test(NAME scheduler_prewarmed_history COMMAND scheduler_test ${ASSETS}/tiny.
 add_test(NAME scheduler_device_failure COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref device-failure)
 add_test(NAME scheduler_seq_refused COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref seq-refused)
 add_test(NAME scheduler_oom_recovery COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref oom-recovery)
+# Rounds of several sessions as each session's alone: none past a request's max_new_tokens, and a reply's opening
+# round masked where its grammar allows one token there.
+add_test(NAME scheduler_batch_limits COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-limits)
+# The rows of a round of several sessions are the backend's (batch_rows), FLYX_MAX_ROWS at least and
+# FLYX_MAX_WIDE_ROWS at most by the engine: FLYX_MAX_WIDE_ROWS of them in a call, at most, to a backend that says so,
+# each session's round FLYX_MAX_ROWS at most; two sessions' rounds to one that says 40; FLYX_MAX_ROWS to one that
+# says that.
+add_test(NAME scheduler_batch_width COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref batch-width)
 # Raw prompts of different clients (the same text, or one extending another's) each run to their own end; a shared
 # conversation id replaces.
 flyx_register_test(scheduler_raw_clients scheduler_test ${ASSETS}/tiny.flyx cpu_ref raw-clients)
@@ -1085,6 +1096,13 @@ add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
 add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
+# A request that starts while another's rounds are in flight at their limit launches none of its rounds itself: each
+# goes out in a pass of launch_rounds with the others'.  With --no-batch every request launches its own.
+add_test(NAME scheduler_newcomer COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer)
+# A request whose prompt's last pass is out while others are in their rounds: theirs go out a batch at a time
+# meanwhile (not through its passes before the last, nor through a prewarm's), and its first round in the next pass
+# once its first token is read.
+add_test(NAME scheduler_newcomer_hold COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref newcomer-hold)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
@@ -1161,7 +1179,8 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery
+                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_batch_limits
+                     scheduler_batch_width scheduler_newcomer scheduler_newcomer_hold
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
@@ -1234,8 +1253,8 @@ if(TARGET flyx-cuda)
   # kernel of the backend runs there); skipped without nvidia-smi.
   add_test(NAME gpu_preflight COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_preflight.py)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
-  # Share compiled backend.cpp objects across the 10 CUDA runtime test executables (8 plain + 2 with
-  # FLYX_TEST_DEVICE_ALLOC) instead of recompiling backend.cpp ten times per build.
+  # Share compiled backend.cpp objects across the CUDA runtime test executables (the plain ones, and the two with
+  # FLYX_TEST_DEVICE_ALLOC) instead of recompiling backend.cpp for each of them per build.
   add_library(flyx_cuda_backend_test_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_link_libraries(flyx_cuda_backend_test_obj PRIVATE flyx_cuda_host flyx_core)
   add_library(flyx_cuda_backend_test_alloc_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
@@ -1350,8 +1369,9 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_sticky_error APPEND PROPERTY LABELS gpu_serial)
   # A round of several sequences that fails (launch_batch's contract, by the backend's own fault point): refused whole
   # before anything of it is out, each sequence's own failure after that, on the tiny Inkling-2 (the rows' pass a graph
-  # of its own) and the tiny Qwen4Exp (whole rounds).  The backend is linked in: the fault point is its own.  A run a
-  # stack (rel, hc), so that one stack's failure does not hide the other's.
+  # of its own), the tiny Qwen4Exp (whole rounds) and, in rounds of more than 16 rows that no stack runs, the tiny
+  # Qwen3.5 under wide=1.  The backend is linked in: the fault point is its own.  A run a stack (rel, hc) and one for
+  # those rounds (wide), so that one's failure does not hide another's.
   add_executable(cuda_shared_faults_test backends/cuda/shared_faults_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_shared_faults_test PRIVATE flyx_cuda_host flyx_core)
@@ -1359,6 +1379,58 @@ if(TARGET flyx-cuda)
   set_tests_properties(cuda_shared_faults_rel PROPERTIES FIXTURES_REQUIRED inkling2_models)
   flyx_register_test(cuda_shared_faults_hc cuda_shared_faults_test hc ${qwen4exp_assets})
   set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+  flyx_register_test(cuda_shared_faults_wide cuda_shared_faults_test wide ${ASSETS})
+  set_tests_properties(cuda_shared_faults_wide PROPERTIES FIXTURES_REQUIRED assets)
+  # Rounds of several sequences on run_batch's own blocks (the tiny Qwen3.5: gated delta nets beside attention; the
+  # tiny gpt-oss, Qwen3, Llama and Gemma 4: attention without them; the tiny Nemotron-H: Mamba-2 mixers beside it):
+  # every sequence its twin's ring entries, rows of the head's logits and checkpoint bytes, its tokens plain
+  # decoding's; the rows' pass of a round launches as many kernels whichever sequences' its rows are, 16 rows of two
+  # to sixteen sequences and 8 of one to eight (a gated delta net's round, an attention's rotary, K/V append and
+  # attention: one launch for the round's sequences; a Mamba-2 mixer: a launch a sequence), and the attention a launch
+  # a sequence where a sequence's K/V lie in host memory or keep a low-bit copy.  The backend is linked in: a round's
+  # kernels are counted on the graph that records its rows' pass.
+  add_executable(cuda_round_seqs_test backends/cuda/round_seqs_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_round_seqs_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_round_seqs cuda_round_seqs_test ${ASSETS})
+  set_tests_properties(cuda_round_seqs PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+  # The head of a wide round (wide=1: 17 to 64 rows of one sequence) scored for all of the round's rows at once: every
+  # row's logits the bits of its round alone and the ABI's logits the round's first rows, on bf16 heads (the tiny
+  # Qwen3.5, Qwen3 and Llama's NVFP4 copy) and on a packed head with inputs in 8 bits (a tiny Qwen3 of Q8_0 blocks);
+  # the same packed head with binary16 inputs keeps 16 rows at a time.  The backend is linked in: the sessions' logits
+  # are read where they lie on the device.
+  add_executable(cuda_wide_head_test backends/cuda/wide_head_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_wide_head_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_wide_head cuda_wide_head_test ${ASSETS})
+  set_tests_properties(cuda_wide_head PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+  # Rounds of several sequences of more than 16 rows in all (wide=1: up to 64, a sequence's own round 16 at most):
+  # every sequence its twin's ring entries, rows of the head's logits and checkpoint bytes, its tokens plain
+  # decoding's, and the model's own count saying their rows ran together, rounds of them from a graph.  Lookup rounds,
+  # a drafter's (the MTP layer, DFlash2, EAGLE-4, DSpine, DFlash, Gemma 4's assistant; sixteen sequences that all
+  # draft; rounds in flight unread) and plain decoding, by requests that sample, carry penalties, stop and choose under
+  # a mask, on bf16, NVFP4 and packed linears (the exact SwiGLU of 8-bit inputs among them), gated delta nets, Mamba-2
+  # mixers, experts (gateless ones among them), Gemma 4's layers and adapters; a model whose packed head takes binary16
+  # inputs keeps 16 rows, and so does an NVFP4 model without the wide option.  A batch of more rows than a round holds
+  # is refused.  The backend is linked in: the count is its structures'.
+  add_executable(cuda_wide_batch_test backends/cuda/wide_batch_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_wide_batch_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_wide_batch cuda_wide_batch_test ${ASSETS})
+  set_tests_properties(cuda_wide_batch PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
+  # Rounds of several sequences that draft with an EAGLE-4 chain: a round leaves of every sequence on the device what
+  # it leaves of its twin alone, bit for bit (its drafts, their margins, its chain's state, the drafter's K/V and
+  # ring) and the drafts' probabilities to the rounding of a sum, its ring entries and checkpoint bytes its twin's;
+  # chains of different widths, requests that sample, carry penalties, stop and choose under a mask, the oracle,
+  # lookup and plain rounds beside them, 16 rows and more, sixteen sequences; the drafter's linears NVFP4, bf16 and
+  # Q8_0 blocks, fused and generic, beside the NVFP4 copy, a sliding window, a target of attention alone, a target of
+  # GGML blocks whose embedding table is in blocks (the tiny Qwen3.5's GGUF of them).  The sequences' draft steps and
+  # their context run together: fewer kernels than the sequences' own on the GPU's tuning table, and by the defaults'
+  # rules a step and the context the kernels of one sequence's own however many sequences they have (beside a table
+  # in blocks a step of several one more), counted on the graphs that record the round's parts.  The backend is
+  # linked in: the state is read where it lies on the device.
+  add_executable(cuda_eagle4_batch_test backends/cuda/eagle4_batch_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_eagle4_batch_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_eagle4_batch cuda_eagle4_batch_test ${ASSETS})
+  set_tests_properties(cuda_eagle4_batch PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   flyx_register_test(elastic_load_cuda elastic_load_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(elastic_load_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
@@ -1451,7 +1523,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
-                 backends/cuda/op_test_rows.cu backends/cuda/op_test_vision.cu
+                 backends/cuda/op_test_rows.cu backends/cuda/op_test_vision.cu backends/cuda/op_test_draft.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_nemotron.cu backends/cuda/op_test_prefill_shapes.cu
@@ -1472,8 +1544,10 @@ if(TARGET flyx-cuda)
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid nemochonk)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
-  # The run's long families (test_inkling2_rounds in op_test.cu), which no part has: not a smoke test.
+  # The run's long families (test_inkling2_rounds and test_round_seqs in op_test.cu), which no part has: not smoke
+  # tests.
   add_test(NAME cuda_ops_inkling2_rounds COMMAND cuda_op_test --filter inkling2_rounds)
+  add_test(NAME cuda_ops_round_seqs COMMAND cuda_op_test --filter round_seqs)
   add_dependencies(inkling2_test flyx-cuda)
   # The CUDA run in parts for parallel GPU slots (inkling2_cuda_<section>, --section) with programmatic dependent
   # launch on in every CUDA load, and inkling2_cuda_no_pdl the whole run with it off (golden_cuda_pdl's and
@@ -1502,6 +1576,12 @@ if(TARGET flyx-cuda)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
   set_tests_properties(scheduler_cuda PROPERTIES FIXTURES_REQUIRED assets)
+  # The same run with the backend's rounds of several sequences of FLYX_MAX_WIDE_ROWS rows (wide=1): the sessions of
+  # its requests at once share rounds of more than FLYX_MAX_ROWS rows, by the backend's report (check_shared_rows),
+  # and every reply is still the one its request gives alone.
+  add_test(NAME scheduler_cuda_wide COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
+  set_tests_properties(scheduler_cuda_wide PROPERTIES FIXTURES_REQUIRED assets
+                       ENVIRONMENT FLYX_BACKEND_OPTIONS=wide=1)
   add_test(NAME scheduler_made_ahead_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda made-ahead)
   set_tests_properties(scheduler_made_ahead_cuda PROPERTIES FIXTURES_REQUIRED assets)
 

@@ -28,6 +28,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/relflash.cu
                             microbench/relround.cu
                             microbench/loopctl.cu
+                            microbench/round_seqs.cu
                             microbench/sublayer.cu
                             microbench/inkling_prefill.cu microbench/qwen4_bench.cu)
   # flyx_core: the model file reader, for the matrices `cuda_bench tune FILE...` weighs its rules by

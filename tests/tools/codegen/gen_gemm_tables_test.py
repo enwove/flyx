@@ -294,6 +294,9 @@ text, err = generate({"a": 'sku = "a"\n', "b": INHERITS})
 check(text and all(f"k{n}Count = 0;" in text for n in ("RelFlashHeads", "RoutePass", "PrefillTc", "Q8_0Tiles",
                                                           "Q5_0Pass", "Q4_0Pass", "Iq4NlPass")),
       "no table's prompt-pass shapes: no rule", err)
+text, err = generate({"a": OWN + PREFILL_SHAPES.replace("cfg = 6", "cfg = 8", 1)})
+check(text and entries(text, "kPrefillTc") == ["{0, 64, 4608, 257, 4096, 8}"],
+      "a prefill_tc rule names the TMA configuration (kTcTma) as any other", err)
 for before, after, error in [
     ("window = 0", "window = 1024", "overlapping rel_flash_heads range"),
     ('kv = "fp8"', 'kv = "half"', 'takes kv = "binary16" or "fp8"'),
@@ -308,7 +311,7 @@ for before, after, error in [
     ("rows = [561, 1120]", "rows = [256, 1120]", "within 257.."),
     ("rows_a_block = 16", "rows_a_block = 12", "rows_a_block 8, 16 or 24"),
     ("experts = 128", "experts = 256", "33..128 experts"),
-    ("cfg = 6", "cfg = 8", "cfg below 8"),
+    ("cfg = 6", "cfg = 9", "cfg below 9"),
     ("rows = [257, 4096]", "rows = [16, 4096]", "within 17.."),
     ("n = 6528", "n = 512", "n >= 1024"),
     ("k = 2304\nrows = [384", "k = 2300\nrows = [384", "k % 64 == 0"),

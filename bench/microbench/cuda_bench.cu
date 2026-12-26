@@ -10,7 +10,8 @@
 //   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
 //   cuda_bench gdn [27b]   a GDN layer between its projections: four kernels or one (the 4B's, or the 27B's)
 //   cuda_bench decode      the NVFP4 decode GEMMs in graphs, against a read of their bytes
-//   cuda_bench tc          the prefill GEMM's configurations by shape and rows
+//   cuda_bench tc [NxK ...] [ROWS ...]  the prefill GEMM's configurations by shape and rows (the 4B's shapes at
+//                          32..2048 rows unless given)
 //   cuda_bench tcg [ROWS...]  the same on Gemma 4's dense shapes at a short prompt's rows (24..256 by default), us
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
@@ -28,6 +29,9 @@
 //   cuda_bench loopctl [ROWS[,ROWS ...] [FLUSH_MB [REPS [f32]]]]  Inkling-2-Mini's loop gate controllers (three and
 //                          one, a gate block's outputs 1, 2, 4 and the options') and its router in a graph of a
 //                          round's visits: us a visit by rows (loopctl.cu)
+//   cuda_bench seqs [SEQS [ROWS [CTX [REPS [KV [MODEL]]]]]]  a round of several sequences on a GDN layer and an
+//                          attention block: a launch a sequence against one launch for all of them, the kernels
+//                          and us a layer and whether both left the same bytes (round_seqs.cu)
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
 //   cuda_bench place KMAX [unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
 //                          KMAX values, in graphs: bf16 in the table's configuration (unlisted: as a shape no table
@@ -86,9 +90,11 @@
 //                          (Windows pages them to host memory), one cudaMalloc or VMM pieces a step (paging.cu)
 //   cuda_bench granules [RANGE]  mapping, making accessible and unmapping RANGE MiB of device memory, by the size of
 //                          the handles it is mapped from (paging.cu)
-//   cuda_bench mt [ROWS]   bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head: the prefill
-//                          kernel, the 1..16-row kernel a tile of 16 rows at a time, and every k_gemm_skinny_mt
-//                          configuration (bf16_mt), us and GB/s of weights
+//   cuda_bench mt [ROWS [N K]]  bf16 GEMMs of 17..64 rows on MiniCPM5-1B's layers and head, or on the shape given
+//                          (a head's: its vocabulary by its hidden size): the prefill kernel, the 1..16-row kernel a
+//                          tile of 16 rows at a time (a wide round's head 16 rows at a time), a round's GEMM by this
+//                          GPU's table (its head's rows at once), and every k_gemm_skinny_mt configuration (bf16_mt),
+//                          us and GB/s of weights
 //   cuda_bench planes N K ROWS K_MAX [PAGES [KIB,...]]  the 1..16-row bf16 GEMM (this GPU's table's configuration)
 //                          on the planes a producer leaves it from the start of each of PAGES 2 MiB pages (8),
 //                          plane_gap(K) apart (a session's round set: lay_out) and each spacing listed apart (KiB),
@@ -1537,16 +1543,42 @@ void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
   cudaStreamDestroy(st);
 }
 
-// The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
-// bf16 and NVFP4 weights.  Each call includes the float32 -> bf16 rounding of
-// the activations (k_to_bf16), which a prefill pass mostly leaves to the
-// producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM
-// alone (bench/trace).
-void bench_tc() {
+// The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS, bf16 and NVFP4 weights, then the
+// default's choice (auto: the GPU table's rule for the shape, else tc_auto_config's); "-" for kTcTma where
+// gemm_tc_tma's kernels do not run (NVFP4 weights, a device without them: it would time configuration 1's tile).
+// Each call includes the float32 -> bf16 rounding of the activations (k_to_bf16), which a prefill pass mostly leaves
+// to the producer kernels (gemm_tc_staged): the trace of a real pass shows the GEMM alone (bench/trace).
+// cuda_bench tc [NxK ...] [ROWS ...]: the shapes given (kShapes unless any) at the rows given (32..2048 unless any).
+void bench_tc(int argc, char** argv) {
   header();
-  std::printf("prefill GEMM TFLOPS per configuration (bf16 | nvfp4), random weights and activations\n");
-  for (const auto& s : kShapes) {
-    if (s.N == 248320) continue;
+  std::vector<Shape> shapes;
+  std::vector<int> rows_list;
+  bool usage = false;
+  for (int i = 2; i < argc; ++i) {
+    int n = 0, k = 0;
+    if (std::sscanf(argv[i], "%dx%d", &n, &k) == 2) {
+      shapes.push_back({argv[i], n, k});
+      usage |= n < 1 || k < 32 || k % 32 != 0;
+    } else {
+      rows_list.push_back(std::atoi(argv[i]));
+      usage |= rows_list.back() < 17;
+    }
+  }
+  if (usage) {
+    std::printf("usage: cuda_bench tc [NxK ...] [ROWS ...]  (K %% 32 == 0, ROWS >= 17)\n");
+    std::exit(2);
+  }
+  if (shapes.empty())
+    for (const auto& s : kShapes)
+      if (s.N != 248320) shapes.push_back(s);
+  if (rows_list.empty()) rows_list = {32, 64, 128, 256, 512, 1024, 2048};
+  const int most = *std::max_element(rows_list.begin(), rows_list.end());
+  int k_most = 0;
+  for (const auto& s : shapes) k_most = std::max(k_most, s.K);
+  if (!bench_scratch_reserve(most, k_most)) std::exit(2);  // any rows: the scratch grows to them
+  std::printf("prefill GEMM TFLOPS per configuration, then the default's (bf16 | nvfp4), random weights and "
+              "activations\n");
+  for (const auto& s : shapes) {
     Weights W(s, true);
     const size_t qb = size_t(s.N) * s.K / 2, sb = size_t(s.N) * s.K / 16;
     uint8_t *q, *sc;
@@ -1557,19 +1589,25 @@ void bench_tc() {
     k_fill<<<1024, 256>>>(sc, sb, 13u, 0x28, 0x18);  // e4m3 scales around 0.125 .. 1
     CK(cudaMalloc(&rs, size_t(s.N) * 4));
     k_fill_f<<<64, 256>>>(rs, size_t(s.N), 17u, 0.01f, 0.01f);
-    CK(cudaMalloc(&x, size_t(2048) * s.K * 4));
-    k_fill_f<<<1024, 256>>>(x, size_t(2048) * s.K, 19u, -2.f, 4.f);
-    CK(cudaMalloc(&y, size_t(2048) * s.N * 4));
-    for (int rows : {32, 64, 128, 256, 512, 1024, 2048}) {
+    CK(cudaMalloc(&x, size_t(most) * s.K * 4));
+    k_fill_f<<<1024, 256>>>(x, size_t(most) * s.K, 19u, -2.f, 4.f);
+    CK(cudaMalloc(&y, size_t(most) * s.N * 4));
+    for (int rows : rows_list) {
       std::printf("%-14s r%-5d", s.name, rows);
       const double tf = 2.0 * rows * s.N * s.K / 1e12;
       for (int fp4 = 0; fp4 < 2; ++fp4) {
-        for (int c = 0; c < kTcConfigs; ++c) {
+        for (int c = 0; c <= kTcConfigs; ++c) {  // the default's (cfg -1) last
+          const int cfg = c < kTcConfigs ? c : -1;
+          if (cfg == kTcTma && (fp4 || !gemm_tc_tma_supported())) {
+            std::printf(" cfg%d     -", cfg);
+            continue;
+          }
           const double ms = time_ms([&] {
-            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), c);
-            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), c);
+            if (fp4) gemm_fp4_tc(x, s.K, q, sc, rs, s.N, s.K, y, s.N, rows, true, BL(0), cfg);
+            else gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, true, BL(0), cfg);
           }, 10);
-          std::printf(" cfg%d %5.1f", c, tf / (ms / 1e3));
+          if (cfg >= 0) std::printf(" cfg%d %5.1f", cfg, tf / (ms / 1e3));
+          else std::printf(" auto %5.1f", tf / (ms / 1e3));
         }
         std::printf(fp4 ? "\n" : "  |");
       }
@@ -1583,7 +1621,8 @@ void bench_tc() {
 }
 
 // The prefill GEMM's configurations on Gemma 4's dense shapes at the row counts of short prompts
-// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice.
+// (`cuda_bench tcg [ROWS...]`): us a call and the weights' GB/s, bf16 weights; auto: the default's choice; "-" for
+// kTcTma where gemm_tc_tma's kernels do not run.
 void bench_tcg(int argc, char** argv) {
   header();
   const Shape shapes[] = {{"12B qkv", 8192, 3840},    {"12B o", 3840, 4096},     {"12B gate|up", 30720, 3840},
@@ -1613,6 +1652,10 @@ void bench_tcg(int argc, char** argv) {
     for (int rows : rows_list) {
       std::printf("%-12s r%-4d", s.name, rows);
       for (int c = -1; c < kTcConfigs; ++c) {
+        if (c == kTcTma && !gemm_tc_tma_supported()) {  // it would time configuration 1's tile
+          std::printf(" %13s", "-");
+          continue;
+        }
         const double ms =
             time_ms([&] { gemm_tc(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, BL(0), c); }, 20);
         std::printf(" %s%7.1f(%4.0f)", c < 0 ? "auto" : "", ms * 1e3, gb / (ms / 1e3));
@@ -4897,20 +4940,27 @@ void bench_mt(int argc, char** argv) {
   header();
   std::vector<int> rows_list = {17, 32, 48, 64};
   if (argc > 2) rows_list = {std::atoi(argv[2])};
+  // A shape of the command line (a head's: N its vocabulary, K its hidden size) in place of MiniCPM5-1B's.
+  std::vector<Shape> shapes(std::begin(kRowsShapes), std::end(kRowsShapes));
+  if (argc > 4) shapes = {{"N x K", std::atoi(argv[3]), std::atoi(argv[4])}};
   const int max_rows = *std::max_element(rows_list.begin(), rows_list.end());
-  if (*std::min_element(rows_list.begin(), rows_list.end()) < 1 || max_rows > kMtMostRows) {
-    std::printf("usage: cuda_bench mt [ROWS]  (ROWS 1..%d)\n", kMtMostRows);
+  if (*std::min_element(rows_list.begin(), rows_list.end()) < 1 || max_rows > kMtMostRows || argc == 4 ||
+      shapes[0].N < 1 || shapes[0].K < 32 || shapes[0].K % 32 != 0) {
+    std::printf("usage: cuda_bench mt [ROWS [N K]]  (ROWS 1..%d, K a multiple of 32)\n", kMtMostRows);
     std::exit(2);
   }
   int max_k = 0;
-  for (const auto& s : kRowsShapes) max_k = std::max(max_k, s.K);
+  for (const auto& s : shapes) max_k = std::max(max_k, s.K);
   if (!bench_scratch_reserve(max_rows, max_k)) std::exit(2);  // the prefill GEMM's rows staged
-  std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time; "
-              "mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
+  std::printf("us (GB/s of weights) per GEMM: prefill = gemm_tc, tiles = the 1..16-row kernel 16 rows at a time, "
+              "round = a round's GEMM of these rows by this GPU's table (gemm, Launch::round_rows: a head's bf16 "
+              "rows at once); mt c = bf16_mt configuration c (nt, chunks, unroll, parts)\n");
   for (int c = 0; c < kMtConfigCount; ++c)
     std::printf("  mt %2d: nt %d, chunks %2d, unroll %d, parts %d\n", c, kMtConfigs[c].nt, kMtConfigs[c].chunks,
                 kMtConfigs[c].unroll, kMtConfigs[c].parts);
-  for (const auto& s : kRowsShapes) {
+  Launch as_round = BL(0);
+  as_round.round_rows = true;
+  for (const auto& s : shapes) {
     Weights W(s, true);
     float *x, *y;
     CK(cudaMalloc(&x, size_t(max_rows) * s.K * 4));
@@ -4928,6 +4978,8 @@ void bench_mt(int argc, char** argv) {
           gemm_skinny(x + size_t(r0) * s.K, s.K, w, s.N, s.K, y + size_t(r0) * s.N, s.N, std::min(16, rows - r0),
                       false, BL(0));
       }, 20));
+      std::printf(" round");
+      cell(time_ms([&] { gemm(x, s.K, W.next(), s.N, s.K, y, s.N, rows, false, as_round); }, 20));
       std::printf("\n%-38s", "");
       for (int c = 0; c < kMtConfigCount; ++c) {
         std::printf(" mt%d", c);
@@ -5285,7 +5337,7 @@ int main(int argc, char** argv) {
   else if (what == "decode") bench_decode();
   else if (what == "fp4cfgs") bench_fp4cfgs(argc, argv);
   else if (what == "fp4rows") bench_fp4rows(argc, argv);
-  else if (what == "tc") bench_tc();
+  else if (what == "tc") bench_tc(argc, argv);
   else if (what == "tcg") bench_tcg(argc, argv);
   else if (what == "attn") bench_attn(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atoi(argv[3]) : 32,
                                        argc > 4 ? std::atoi(argv[4]) : 0, argc > 5 ? std::atoi(argv[5]) : 4,
@@ -5315,6 +5367,7 @@ int main(int argc, char** argv) {
   else if (what == "group") bench_group(argc, argv);
   else if (what == "sublayer") bench_sublayer(argc, argv);
   else if (what == "loopctl") bench_loopctl(argc, argv);
+  else if (what == "seqs") bench_seqs(argc, argv);
   else if (what == "mma") bench_mma();
   else if (what == "host_read") bench_host_read();
   else if (what == "stream") bench_stream();
@@ -5325,7 +5378,7 @@ int main(int argc, char** argv) {
   else {
     std::printf("usage: cuda_bench "
                 "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|flash_pack|relflash|"
-                "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|round|moe|moepf|"
+                "relround|strata|mlp|w4a4|place|pick|dots|blocks|q8runs|rounds|sublayer|loopctl|seqs|round|moe|moepf|"
                 "cold_dot|moe_pass|route|moe_prefill|glu|pass|passtiles|passbands|decode_once|stack|group|mma|"
                 "host_read|stream|graphs|expert_cache|paging|"
                 "sample|"

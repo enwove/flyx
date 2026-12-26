@@ -44,9 +44,11 @@ instead of the grouped three-head kernel (for one cache dtype kv = "fp8" or
 "binary16", d_rel, the bias table's rel_extent and the exact window, 0 for the full context); the rows a block
 of the router's one-launch pass (for one weight dtype, weights = "bf16" or
 "float32": the kernels' stagings differ); a bf16 GEMM's tensor-core configuration
-(kTcConfigs); a wide Q8_0 projection on gemm_q8_0_pass's tiles instead of the
-TMA kernel; a Q5_0, Q4_0 or IQ4_NL one on them instead of the blocks_q8 rules'.  Only the named
-SKU uses them, and only for a shape it names whole:
+(kTcConfigs; kTcTma's TMA pipeline runs where the GPU, sm_120a, and the call
+allow it, and its cp.async tile elsewhere); a wide Q8_0 projection on
+gemm_q8_0_pass's tiles instead of the TMA kernel; a Q5_0, Q4_0 or IQ4_NL one on
+them instead of the blocks_q8 rules'.  Only the named SKU uses them, and only
+for a shape it names whole:
 a dtype, d_rel or window it does not name keeps the kernel's own choice.
 [[rel_flash_block]] names for a head shape (nh, nkv, hd) over one cache dtype
 (kv) the block relative attention's prompt passes take there, whatever their
@@ -984,7 +986,7 @@ PREFILL_SHAPE_SECTIONS = {
     "q4_0_pass": (("n", "k"), (), MIN_PASS_ROWS),
     "iq4_nl_pass": (("n", "k"), (), MIN_PASS_ROWS),
 }
-TC_CONFIGS = 8  # gemm_prefill.cu kTcTiles
+TC_CONFIGS = 9  # gemm_prefill.cu kTcTiles
 # the keys naming a dtype: their values, in the order of the 0 / 1 the tables emit (prefill_shapes.h's bool)
 PREFILL_SHAPE_DTYPES = {"kv": ("binary16", "fp8"), "weights": ("float32", "bf16")}
 

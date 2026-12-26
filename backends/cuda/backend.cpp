@@ -1374,13 +1374,20 @@ void take_table_counts(BackendOptions* r) {
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
 }
 
-// Whether a model's head scores a wide round's rows at once: the round GEMM of every head block of the model, a
-// drafter's own head among them, is its packed blocks' with inputs in 8 bits (head_gemm), whose launches take a
-// wide round's rows (gemm_blocks_staged).
+// Whether head_gemm gives each of a wide round's rows the bits it has in a round of 16, by the weights it takes, in
+// its order: packed blocks with inputs in 8 bits (gemm_blocks_staged), not with other inputs (binary16: past 16 rows
+// gemm_blocks_staged runs a prompt pass's kernel on them, which adds a row's products in another order); the file's
+// NVFP4 planes (gemm_fp4_rows); bf16 rows (gemm, Launch::round_rows).
+static bool head_block_scores_wide(const HeadBlock& h) {
+  if (h.wb.data) return h.wb.q8;
+  return h.wn.q || h.w;
+}
+
+// Whether a model's head scores a wide round's rows at once: every head block of the model does, a drafter's own
+// head among them.
 static bool head_scores_wide(const flyx_bmodel* m) {
   for (const Block& b : m->blocks)
-    if (const auto* h = std::get_if<HeadBlock>(&b))
-      if (!h->wb.data || !h->wb.q8) return false;
+    if (const auto* h = std::get_if<HeadBlock>(&b); h && !head_block_scores_wide(*h)) return false;
   return true;
 }
 
@@ -1759,8 +1766,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
 void close_model(flyx_bmodel* m) {
   if (!m) return;
   const auto& batch = m->batch;
-  // (tests/common/shared_rounds.h reads this line: the rounds of several sequences, those from graphs and the graphs,
-  // those a launch a sequence, and the sequences a DSpark drafter drafted for together)
+  // (tests/common/shared_rounds.h reads this line: the rounds of several sequences and their rows each, those from
+  // graphs and the graphs, those a launch a sequence, and the sequences a DSpark drafter drafted for together)
   if (batch && m->verbose && batch->launched) {
     std::fprintf(stderr,
                  "flyx-cuda: %ld rounds of several sequences (%.2f sequences, %.1f rows each), %ld of them from "
@@ -1811,6 +1818,9 @@ void close_model(flyx_bmodel* m) {
 const char* last_error() { return g_error.c_str(); }
 
 int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
+
+// The rows the model's rounds of several sequences hold in all (batch_row_limit: shares_round runs no more as one).
+int32_t batch_rows(flyx_bmodel* m) { return m->batch_rows; }
 
 // Page-locked, portable (any context may copy through it): a 32K-token snapshot of the 27B (2.3 GB) moves in about
 // 0.1 s instead of the second or two that fresh pageable memory took.
@@ -2556,6 +2566,7 @@ const flyx_backend_api kApi = {
     expert_cache_layers,
     read_logprobs,        // ABI 145: runtime/runner.cpp
     score_head,           // ABI 145: runtime/runner.cpp
+    batch_rows,
 };
 
 }  // namespace flyx::cuda
