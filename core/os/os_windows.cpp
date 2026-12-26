@@ -1093,15 +1093,25 @@ bool open_shell_window(const std::string& dir, const std::string& command,
 namespace {
 
 // capture_stderr: the sink, and standard error's handle before (nullptr: no capture).
-std::mutex g_capture_mu;
-std::function<void(const std::string&)> g_capture_sink;
-HANDLE g_original_stderr = nullptr;
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
+// outlive static destructors.
+struct CaptureState {
+  std::mutex mu;
+  std::function<void(const std::string&)> sink;
+  HANDLE original_stderr = nullptr;
+};
+
+CaptureState& capture_state() {
+  static auto* const state = new CaptureState();
+  return *state;
+}
 
 void deliver(const std::string& line) {
   std::function<void(const std::string&)> sink;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    sink = g_capture_sink;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    sink = state.sink;
   }
   if (sink) sink(line);
 }
@@ -1109,9 +1119,10 @@ void deliver(const std::string& line) {
 }  // namespace
 
 bool capture_stderr(std::function<void(const std::string& line)> sink) {
-  std::lock_guard<std::mutex> lock(g_capture_mu);
-  if (g_original_stderr) {
-    g_capture_sink = std::move(sink);
+  CaptureState& state = capture_state();
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (state.original_stderr) {
+    state.sink = std::move(sink);
     return true;
   }
   HANDLE r = nullptr, w = nullptr;
@@ -1134,8 +1145,8 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   std::setvbuf(stderr, nullptr, _IONBF, 0);
   // Libraries loaded after this (the backends, each with a C runtime of its own) take standard error from here.
   SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(2)));
-  g_original_stderr = original ? original : INVALID_HANDLE_VALUE;
-  g_capture_sink = std::move(sink);
+  state.original_stderr = original ? original : INVALID_HANDLE_VALUE;
+  state.sink = std::move(sink);
   std::thread([r] {
     std::string line;
     char buf[4096];
@@ -1158,8 +1169,9 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
 void write_original_stderr(const std::string& text) {
   HANDLE h = nullptr;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    h = g_original_stderr;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    h = state.original_stderr;
   }
   if (!h) {
     std::fwrite(text.data(), 1, text.size(), stderr);

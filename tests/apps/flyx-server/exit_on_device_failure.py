@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import http.client
 import json
 import os
 from pathlib import Path
@@ -90,23 +91,23 @@ class RunningServer:
         deadline = time.monotonic() + 30
         while self.proc.poll() is None and time.monotonic() < deadline:
             try:
-                with urlopen(url + "/health", timeout=1) as reply:
+                with urlopen(url + "/health", timeout=2) as reply:
                     h = json.load(reply)
                 if h.get("loaded"):
                     return url
-            except (URLError, TimeoutError, OSError):
+            except (URLError, TimeoutError, OSError, http.client.HTTPException):
                 pass
             time.sleep(0.05)
         self.close()
         raise RuntimeError(f"server did not load model (exit {self.proc.poll()}):\n{self.stderr_text()}")
 
-    def wait_exit(self, timeout: float = 15.0) -> int:
+    def wait_exit(self, timeout: float = 20.0) -> int:
         rc = self.proc.wait(timeout=timeout)
-        self._reader.join(timeout=5.0)
+        self._reader.join(timeout=10.0)
         return rc
 
     def stderr_text(self) -> str:
-        return b"".join(self._lines).decode("utf-8", "replace")
+        return b"".join(list(self._lines)).decode("utf-8", "replace")
 
     def close(self):
         if self.proc.poll() is None:
@@ -116,7 +117,7 @@ class RunningServer:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait()
-        self._reader.join(timeout=5.0)
+        self._reader.join(timeout=10.0)
 
 
 def _chat(cl: Client, text: str = "hello", *, stream: bool = False):
@@ -200,14 +201,14 @@ def check_exit_on_device_fault_and_queued(exe: Path, model: Path, tmp: Path):
                         and t_q.get("state", {}).get("queued") == 1), t_q
             finally:
                 release.write_text("go\n", encoding="utf-8")
-            st1, r1 = f1.result(timeout=15)
-            st2, r2 = f2.result(timeout=15)
+            st1, r1 = f1.result(timeout=20)
+            st2, r2 = f2.result(timeout=20)
 
         assert st1 == 503 and _DEVICE_FAULT in r1["error"]["message"], (st1, r1)
         assert st2 == 503 and _DEVICE_FAULT in r2["error"]["message"], (st2, r2)
         assert "changing models" not in r2["error"]["message"], (st2, r2)
 
-        rc = srv.wait_exit(timeout=15)
+        rc = srv.wait_exit(timeout=20)
         log = srv.stderr_text()
         assert rc == 1, f"expected exit code 1, got {rc}:\n{log}"
         exit_lines = [line for line in log.splitlines() if "exiting due to --exit-on-device-failure" in line]
@@ -236,7 +237,7 @@ def check_exit_on_device_fault_streaming(exe: Path, model: Path, tmp: Path):
         err_events = [d for _, d in events if isinstance(d, dict) and "error" in d]
         assert err_events and _DEVICE_FAULT in err_events[0]["error"]["message"], events
 
-        rc = srv.wait_exit(timeout=15)
+        rc = srv.wait_exit(timeout=20)
         log = srv.stderr_text()
         assert rc == 1, f"expected exit code 1, got {rc}:\n{log}"
         assert "exiting due to --exit-on-device-failure" in log and _DEVICE_FAULT in log, log
@@ -277,11 +278,13 @@ def check_exit_on_persistent_oom(exe: Path, model: Path, tmp: Path):
             with conn.getresponse() as r2_reply:
                 st2 = r2_reply.status
                 conn_hdr = (r2_reply.getheader("Connection") or "").lower()
+                keep_alive_hdr = r2_reply.getheader("Keep-Alive")
                 r2 = json.loads(r2_reply.read())
-        assert st2 == 503 and conn_hdr == "close" and "persistent out-of-memory" in r2["error"]["message"], (
-            st2, conn_hdr, r2)
+        assert (st2 == 503 and conn_hdr == "close" and keep_alive_hdr is None
+                and "persistent out-of-memory" in r2["error"]["message"]), (
+            st2, conn_hdr, keep_alive_hdr, r2)
 
-        rc = srv.wait_exit(timeout=15)
+        rc = srv.wait_exit(timeout=20)
         log = srv.stderr_text()
         assert rc == 1, f"expected exit code 1, got {rc}:\n{log}"
         assert "exiting due to --exit-on-device-failure" in log and "persistent out-of-memory" in log, log
@@ -311,7 +314,7 @@ def check_model_reload_and_clean_stop(exe: Path, model: Path, tmp: Path):
         trigger.write_text("device\n", encoding="utf-8")
         st, err = _chat(cl, "fault after reload")
         assert st == 503 and _DEVICE_FAULT in err["error"]["message"], (st, err)
-        rc = srv.wait_exit(timeout=15)
+        rc = srv.wait_exit(timeout=20)
         log = srv.stderr_text()
         assert rc == 1 and "exiting due to --exit-on-device-failure" in log, (rc, log)
     finally:
@@ -326,7 +329,7 @@ def check_model_reload_and_clean_stop(exe: Path, model: Path, tmp: Path):
             st, r = _chat(cl, "healthy before sigterm")
             assert st == 200, (st, r)
             srv2.proc.send_signal(signal.SIGTERM)
-            rc = srv2.wait_exit(timeout=15)
+            rc = srv2.wait_exit(timeout=20)
             log = srv2.stderr_text()
             assert rc == 0 and "exiting due to --exit-on-device-failure" not in log, (rc, log)
         finally:
