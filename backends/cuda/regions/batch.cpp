@@ -411,7 +411,8 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
         const KvRef kvr = kv.draft_ref(j);
         float* q_g = df.dq + g * B * nh * hd;
         attn_prep(df.dproj + g * B * df.ld_dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w,
-                  l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q_g, kvr, st);
+                  l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q_g, kvr, st,
+                  0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
         Scratch sc;
         Launch seq_L = L;
         if (split_o) {
@@ -584,7 +585,7 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
     const KvBuf& kv = ps.s->kv[size_t(a.kv)];
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, rv.b.qbuf, kv.ref(), st,
-              -1, nullptr, 0, a.mrope());
+              -1, nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
   }
 }
 
@@ -601,7 +602,7 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
   for (const Pass& ps : bp.seq) {
     const KvBuf& kv = ps.s->kv[size_t(b.kv)];
     draft_ctx_kv(ps.v.b.ckv, ps.v.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, ps.rows,
-                 ps.s->P, kPosStart, true, kv.draft_ctx_cache(), st);
+                 ps.s->P, kPosStart, true, kv.draft_ctx_cache(), st, &L);
     if (ps.s->kept_taps.taps) kept_context_end(ps.s->P, 0, st);
   }
 }
