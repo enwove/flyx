@@ -1284,8 +1284,8 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   static_assert(CS == 1 || CS == 2, "k_gdn_round cluster x-dimension must be 1 or 2");
   constexpr int kChunk = RT < 4 ? RT : 4;
   constexpr int kWarpRows = (RT + 3) / 4;
-  // svo holds v before each recurrence step and o after it (all 4 lanes of group jl read svo[r][jl] before
-  // gdn_lanes_decayed's warp shuffles; only lane p == 0 writes svo[r][jl] = o after the shuffles).
+  // svo holds v before each recurrence step and o after it: all 4 lanes of group jl read svo[r][jl] before
+  // gdn_lanes_decayed, and __syncwarp() orders all 4 lanes' reads before lane p == 0 overwrites svo[r][jl] = o.
   __shared__ __align__(16) float sq[RT][DK];
   __shared__ __align__(16) float sk[RT][DK];
   __shared__ float svo[RT][kGdnJB], sbeta[RT], sdecay[RT], skq[RT];
@@ -1470,6 +1470,7 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
     for (int r = 0; r < nrows; ++r) {
       const float vj = live ? svo[r][jl] : 0.f;
       const float o = gdn_lanes_decayed<DK, true>(s, sk[r], sq[r], vj, sbeta[r], sdecay[r], skq[r], p);
+      __syncwarp();
       if (live && p == 0) svo[r][jl] = o;
     }
     if (advance && live)
@@ -1671,6 +1672,7 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
   for (int r = 0; r < nrows; ++r) {  // the recurrence (k_gdn_recur_lanes), using precomputed sdecay[r]
     const float vj = live ? svo[r][j] : 0.f;
     const float o = gdn_lanes_decayed<DK, true>(s, sk[r], sq[r], vj, sbeta[r], sdecay[r], skq[r], p);
+    __syncwarp();
     if (live && p == 0) svo[r][j] = o;
   }
   if (advance && live)

@@ -5986,6 +5986,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
         const std::string form = cluster ? "cluster" : "nocluster";
         check_flag(gdn_round_fits(cd, cr, cdS, cs_stride, RL), form + ": gdn_round_fits == true");
         CK(cudaMemset(cbf.base + cbf.slot_stride, 0, cbf.floats() * sizeof(float)));
+        CK(cudaMemset(cdy1, 0x7f, cy_ref.size() * sizeof(float)));
         const bool ran =
             gdn_round(cdproj, cld, cdcw, cdW, cw_stride, cdS, cs_stride, -1, cdal, cddt, cdgw, 1e-6f, cbf, cP, cr, cdy1,
                       RL);
@@ -6001,13 +6002,42 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
         } else {
           check_flag(y1_bits == cluster_bits, "cluster == nocluster output (0 ULP)");
         }
+        Q8Rows staged;
         if (cd.dv % 32 == 0) {
           blocks_stage(cdy1, cvd, cvd, cr, TL, true);
-          const Q8Rows staged = q8_rows(cr, cvd);
+          staged = q8_rows(cr, cvd);
           poison_staged(cr, cvd, true);
           gdn_round(cdproj, cld, cdcw, cdW, cw_stride, cdS, cs_stride, -1, cdal, cddt, cdgw, 1e-6f, cbf, cP, cr,
                     nullptr, RL, true);
           check_flag(q8_rows(cr, cvd) == staged, form + ": 8-bit q8 staging == blocks_stage (0 ULP)");
+        }
+        if (cr >= 9) {
+          const int off = cr < 16 ? std::min(3, 16 - cr) : (TL.scratch->abuf_cap >= size_t(cr + 3) * cvd ? 3 : 0);
+          const int total_also = cr + off + 1;
+          const size_t before_n = size_t(off) * cvd;
+          const size_t row_n = size_t(cvd);
+          float* cdalso = dev<float>(size_t(total_also) * cvd);
+          const std::vector<uint32_t> sentinel_before(before_n, 0x7f7f7f7fu);
+          const std::vector<uint32_t> sentinel_after(row_n, 0x7f7f7f7fu);
+          for (const bool q8 : {false, true}) {
+            if (q8 && cd.dv % 32 != 0) continue;
+            for (int si = 0; si < (off > 0 ? 2 : 1); ++si) {
+              const int at = si ? off : 0;
+              const int tot = cr + at;
+              CK(cudaMemset(cdalso, 0x7f, size_t(total_also) * cvd * sizeof(float)));
+              poison_staged(tot, cvd, q8);
+              const bool ran_also =
+                  gdn_round(cdproj, cld, cdcw, cdW, cw_stride, cdS, cs_stride, -1, cdal, cddt, cdgw, 1e-6f, cbf, cP,
+                            cr, nullptr, RL, q8, tot, at, cdalso + size_t(at) * cvd);
+              const std::string how = form + (q8 ? " q8" : " bf16") + (at ? " row_offset>0" : " row_offset=0");
+              bool ok_also = ran_also && copy_u32(cdalso + size_t(at) * cvd, cy_ref.size()) == y4_bits;
+              if (at > 0) ok_also &= copy_u32(cdalso, before_n) == sentinel_before;
+              ok_also &= copy_u32(cdalso + size_t(at + cr) * cvd, row_n) == sentinel_after;
+              if (q8 && tot <= 16) ok_also &= q8_rows_of(*TL.scratch, size_t(at), cr, cvd, true) == staged;
+              check_flag(ok_also, how + ": also & slice (0 ULP, sentinels intact)");
+            }
+          }
+          CK(cudaFree(cdalso));
         }
 
         // Gate 4: multi-row gdn_round(next_sel = kSlotNext, cr) vs sequential R = 1 gdn_round(next_sel = kSlotNext, 1)
@@ -6080,23 +6110,40 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
     const GdnDims rep3_tiled{4, 12, 128, 128, 4, 1, 0};
     for (const int r : {8, 12, 16}) run_case(rep3_tiled, r, "rep=3 CS=1");
 
-    // 4. Partial dv=48 (ny=2, gate_ry=1, both CS=2 and CS=1) and non-4 ck=3 (CK=0)
+    // 4. Partial dv=48 (ny=2, gate_ry=1, both CS=2 and CS=1), non-4 ck=3 (CK=0), and DK=16 with cluster ny >= 2
     const GdnDims partial_cs2{2, 4, 64, 48, 4, 1, 1};
     for (const int r : {1, 5, 12, 16}) run_case(partial_cs2, r, "dv=48 ny=2 CS=2");
     const GdnDims partial_cs1{4, 4, 64, 48, 4, 0, 0};
     for (const int r : {6, 16}) run_case(partial_cs1, r, "dv=48 ny=2 CS=1");
     const GdnDims ck3_cs2{2, 4, 32, 64, 3, 1, 0};
     for (const int r : {5, 12, 16}) run_case(ck3_cs2, r, "ck=3 CK=0 CS=2");
+    const GdnDims dk16_cs2{2, 4, 16, 64, 4, 1, 1};
+    for (const int r : {1, 5, 12, 16}) run_case(dk16_cs2, r, "dk=16 ny=2 CS=2");
+    const GdnDims dk16_cs1{4, 4, 16, 96, 4, 0, 0};
+    for (const int r : {6, 16}) run_case(dk16_cs1, r, "dk=16 ny=3 CS=1");
 
-    // 5. ny=5 (dv=160 > 128, forces CS=1 cluster when sm_90+)
+    // 5. ny=5 (dv=160 > 128) and ny=8 (dv=256, spart_in[RT][8] upper bound), forcing CS=1 cluster when sm_90+
     if (sm90_or_newer()) {
       const GdnDims wide_dv{2, 4, 64, 160, 4, 1, 0};
       for (const int r : {4, 12, 16}) run_case(wide_dv, r, "dv=160 ny=5 CS=1");
+      const GdnDims max_ny_dv{2, 4, 64, 256, 4, 0, 1};
+      for (const int r : {4, 12, 16}) run_case(max_ny_dv, r, "dv=256 ny=8 CS=1");
     }
 
-    // 6. gdn_round_fits row limits & tuning cap preservation
+    // 6. gdn_round_fits row limits, ny=8 upper bound, & tuning cap preservation
     check_flag(gdn_round_fits(qwen4_tiled, 16, nullptr, 4, TL) && !gdn_round_fits(qwen4_tiled, 17, nullptr, 4, TL),
                "gdn_round_fits accepts R=16 and rejects R=17");
+    if (sm90_or_newer()) {
+      const GdnDims dv256{2, 4, 64, 256, 4, 0, 1};
+      const GdnDims dv257{2, 4, 64, 257, 4, 0, 1};
+      KernelOptions ko_nc = opts(TL);
+      ko_nc.gdn_round_cluster = false;
+      Launch L_nc = TL;
+      L_nc.opt = &ko_nc;
+      check_flag(gdn_round_fits(dv256, 16, nullptr, 4, TL) && !gdn_round_fits(dv256, 16, nullptr, 4, L_nc) &&
+                     !gdn_round_fits(dv257, 16, nullptr, 4, TL),
+                 "gdn_round_fits accepts dv=256 cluster, rejects dv=256 nocluster and dv=257");
+    }
     const int sku_5070ti = gemm_tuning_named("rtx5070ti");
     if (sku_5070ti >= 0) {
       KernelOptions ko5070 = opts(TL);
