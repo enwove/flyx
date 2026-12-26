@@ -5289,6 +5289,359 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     }
 
+    // hc_moe_scatter_rmsnorm 4-CTA cluster DSMEM cooperative path (C=4, H%128==0, sm_90+) & non-cluster fallback:
+    // Gate 1 float64 reference, Gate 2/4 0-ULP bit-identity vs unfused reference across R in {1, 2, 4, 6, 8, 16},
+    // all shared modes (with shared_out + shared_gate, with shared_out + no gate, without shared_out/gate),
+    // skip_norm in {false, true} (inv_rms mode from #676), inputs_ahead in {false, true}, PDL in {false, true},
+    // PDL write_late safety, and fallback/partial-slice/K>8 shapes (C=2, H=160, H=640, K=12).
+    {
+      const int H = 2048, C = 4, K = 8, Wd = C * H, RM = 16;
+      const float offset = 1.f, eps = 1e-6f;
+      seed("hc_moe_scatter_cluster_dsmem", RM, C, H, K);
+      const Vec slots = randv(size_t(RM) * K * H), ew = randv(size_t(RM) * K, 0.25);
+      const Vec sx = randv(size_t(RM) * H), srot = randv(H, 0.25), sexp = randv(size_t(RM) * H);
+      const Vec wide0 = randv(size_t(RM) * Wd), inj = randv(size_t(RM) * C, 0.5), rmsw = randv(Wd, 0.5);
+      const std::vector<float> wide0_f = as_f32(wide0);
+      auto* d_sl = up(slots);
+      auto* d_ew = up(ew);
+      auto* d_in = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_inj = up(inj);
+      auto* d_rmsw = up(rmsw);
+      auto* d_x = dev<float>(size_t(RM) * H);
+      auto* d_wide = dev<float>(size_t(RM) * Wd);
+      auto* d_copy = dev<float>(size_t(RM) * Wd);
+      auto* d_norm = dev<float>(size_t(RM) * Wd);
+      auto* d_inv = dev<float>(size_t(RM) * C);
+      const size_t sc_b = scratch_bytes(RM, Wd, true);
+      auto* sc_mem = dev<unsigned char>(sc_b);
+      KernelOptions ko_pdl = opts(TL);
+      ko_pdl.pdl = true;
+
+      auto host_vec = [](const float* p, size_t n) {
+        std::vector<float> h(n);
+        CK(cuda_copy(h.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+        return h;
+      };
+      auto same_bytes = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return a.size() >= b.size() && std::memcmp(a.data(), b.data(), b.size() * sizeof(float)) == 0;
+      };
+
+      // Mode 0: gated shared_out; Mode 1: ungated shared_out (shared_router=null); Mode 2: no shared_out/gate.
+      for (int mode = 0; mode < 3; ++mode) {
+        const bool has_shared = mode != 2;
+        const bool has_gate = mode == 0;
+        const std::string mname = mode == 0 ? "gated_shared" : mode == 1 ? "ungated_shared" : "no_shared";
+
+        // Gate 1: float64 reference over RM=16 rows.
+        Vec ref_wide(size_t(RM) * Wd), ref_norm(size_t(RM) * Wd), ref_inv(size_t(RM) * C);
+        for (int r = 0; r < RM; ++r) {
+          double gate = 1.0;
+          if (has_gate) {
+            double dot = 0.0;
+            for (int i = 0; i < H; ++i) dot += sx[size_t(r) * H + i] * srot[i];
+            gate = ops::sigmoid(dot);
+          }
+          Vec y(H, 0.0);
+          for (int i = 0; i < H; ++i) {
+            double sum = 0.0;
+            for (int k = 0; k < K; ++k) sum += ew[size_t(r) * K + k] * slots[(size_t(r) * K + k) * H + i];
+            y[i] = has_shared ? (sum + gate * sexp[size_t(r) * H + i]) : sum;
+          }
+          for (int c = 0; c < C; ++c) {
+            const double isc = 2.0 * ops::sigmoid(inj[size_t(r) * C + c] / double(C));
+            double ss = 0.0;
+            for (int i = 0; i < H; ++i) {
+              const size_t idx = (size_t(r) * C + c) * H + i;
+              const double v = wide0[idx] + isc * y[i];
+              ref_wide[idx] = v;
+              ss += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(ss / double(H) + double(eps));
+            ref_inv[size_t(r) * C + c] = inv;
+            for (int i = 0; i < H; ++i) {
+              const size_t idx = (size_t(r) * C + c) * H + i;
+              ref_norm[idx] = ref_wide[idx] * inv * (double(offset) + rmsw[size_t(c) * H + i]);
+            }
+          }
+        }
+
+        const float* mode_in = has_gate ? d_in : nullptr;
+        const float* mode_rot = has_gate ? d_srot : nullptr;
+        const float* mode_exp = has_shared ? d_sexp : nullptr;
+
+        struct OutSnap {
+          std::vector<float> wide, copy, norm, inv;
+          Q8Rows q8;
+        };
+        auto run_case = [&](int R, bool fused, bool skip_norm, bool ahead, bool pdl) {
+          CK(cudaMemset(sc_mem, 0x5a, sc_b));
+          Scratch sc = scratch_in(sc_mem, sc_b, R, Wd, true);
+          Launch L = TL;
+          L.scratch = &sc;
+          if (pdl) L.opt = &ko_pdl;
+          CK(cuda_copy(d_wide, wide0_f.data(), size_t(R) * Wd * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cudaMemset(d_copy, 0x5a, size_t(R) * Wd * sizeof(float)));
+          CK(cudaMemset(d_norm, 0x5a, size_t(R) * Wd * sizeof(float)));
+          CK(cudaMemset(d_inv, 0x5a, size_t(R) * C * sizeof(float)));
+          CK(cudaDeviceSynchronize());
+          if (!fused) {
+            if (has_shared) {
+              moe_sum_slots_shared(d_sl, d_ew, R, K, H, d_x, mode_in, mode_rot, mode_exp, L);
+            } else {
+              moe_sum_slots(d_sl, d_ew, R, K, H, d_x, false, L.st, true);
+            }
+            hc_scatter_rmsnorm(d_x, d_inj, d_wide, d_copy, d_rmsw, offset, eps, skip_norm ? nullptr : d_norm, R, C, H,
+                               L, true, true, d_inv);
+          } else {
+            hc_moe_scatter_rmsnorm(d_sl, d_ew, K, mode_in, mode_rot, mode_exp, d_inj, d_wide, d_copy, d_rmsw, offset,
+                                   eps, skip_norm ? nullptr : d_norm, R, C, H, L, true, true, d_inv, ahead);
+          }
+          CK(cudaGetLastError());
+          OutSnap s;
+          s.q8 = read_q8(sc, R, Wd);  // synchronizes
+          s.wide = host_vec(d_wide, size_t(R) * Wd);
+          s.copy = host_vec(d_copy, size_t(R) * Wd);
+          if (!skip_norm) s.norm = host_vec(d_norm, size_t(R) * Wd);
+          s.inv = host_vec(d_inv, size_t(R) * C);
+          return s;
+        };
+
+        const OutSnap f16 = run_case(RM, true, false, false, false);
+        expect("hc_moe_scatter_rmsnorm(" + mname + ") wide vs f64", Vec(f16.wide.begin(), f16.wide.end()), ref_wide,
+               1e-5);
+        expect("hc_moe_scatter_rmsnorm(" + mname + ") norm vs f64", Vec(f16.norm.begin(), f16.norm.end()), ref_norm,
+               1e-5);
+        expect("hc_moe_scatter_rmsnorm(" + mname + ") inv_rms vs f64", Vec(f16.inv.begin(), f16.inv.end()), ref_inv,
+               1e-5);
+
+        bool all_0ulp = true, gate4_ok = true;
+        for (const int R : {1, 2, 4, 6, 8, 16}) {
+          const OutSnap ref = run_case(R, false, false, false, false);
+          for (const bool skip_norm : {false, true})
+            for (const bool ahead : {false, true})
+              for (const bool pdl : {false, true}) {
+                const OutSnap got = run_case(R, true, skip_norm, ahead, pdl);
+                const bool ok = same_bytes(got.wide, ref.wide) && same_bytes(got.copy, ref.copy) &&
+                                same_bytes(got.inv, ref.inv) && got.q8 == ref.q8 &&
+                                (skip_norm || same_bytes(got.norm, ref.norm));
+                if (!ok)
+                  std::printf("    hc_moe_scatter_rmsnorm(%s) R=%d skip=%d ahead=%d pdl=%d mismatch\n", mname.c_str(), R,
+                              int(skip_norm), int(ahead), int(pdl));
+                all_0ulp = all_0ulp && ok;
+                if (!skip_norm && !ahead && !pdl)
+                  gate4_ok = gate4_ok && same_bytes(f16.wide, got.wide) && same_bytes(f16.norm, got.norm) &&
+                             same_bytes(f16.inv, got.inv);
+              }
+        }
+        check_flag(all_0ulp, "hc_moe_scatter_rmsnorm(" + mname + ") R=1,2,4,6,8,16 skip/ahead/PDL 0-ULP");
+        check_flag(gate4_ok, "hc_moe_scatter_rmsnorm(" + mname + ") Gate 4 R=1..16 bit-exact");
+      }
+
+      // PDL late-write safety check on late_stream(): poison dependent inputs and write them late behind write_late()
+      // (AHEAD=false with all 6 dependent inputs late; AHEAD=true with down_buf + shared_expert late), both skip_norm.
+      {
+        const int R = 4;
+        CK(cudaMemset(sc_mem, 0x5a, sc_b));
+        Scratch sc_ref = scratch_in(sc_mem, sc_b, R, Wd, true);
+        Launch L_ref = TL;
+        L_ref.scratch = &sc_ref;
+        CK(cuda_copy(d_wide, wide0_f.data(), size_t(R) * Wd * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_norm, 0x5a, size_t(R) * Wd * sizeof(float)));
+        CK(cudaMemset(d_inv, 0x5a, size_t(R) * C * sizeof(float)));
+        CK(cudaDeviceSynchronize());
+        hc_moe_scatter_rmsnorm(d_sl, d_ew, K, d_in, d_srot, d_sexp, d_inj, d_wide, nullptr, d_rmsw, offset, eps, d_norm,
+                               R, C, H, L_ref, true, true, d_inv, false);
+        const Q8Rows q_ref = read_q8(sc_ref, R, Wd);
+        const std::vector<float> w_ref = host_vec(d_wide, size_t(R) * Wd);
+        const std::vector<float> n_ref = host_vec(d_norm, size_t(R) * Wd);
+        const std::vector<float> i_ref = host_vec(d_inv, size_t(R) * C);
+
+        auto* d_sl_l = dev<float>(size_t(R) * K * H);
+        auto* d_ew_l = dev<float>(size_t(R) * K);
+        auto* d_in_l = dev<float>(size_t(R) * H);
+        auto* d_se_l = dev<float>(size_t(R) * H);
+        auto* d_ij_l = dev<float>(size_t(R) * C);
+        auto* d_wd_l = dev<float>(size_t(R) * Wd);
+        auto* d_wd_src = up(Vec(wide0.begin(), wide0.begin() + size_t(R) * Wd));
+        cudaStream_t lst = late_stream();
+        bool late_ok = true;
+        for (const bool skip_norm : {false, true})
+          for (const bool ahead : {false, true}) {
+            CK(cudaMemset(sc_mem, 0x5a, sc_b));
+            Scratch sc_l = scratch_in(sc_mem, sc_b, R, Wd, true);
+            Launch L_late = TL;
+            L_late.st = lst;
+            L_late.scratch = &sc_l;
+            L_late.opt = &ko_pdl;
+            CK(cudaMemset(d_norm, 0x5a, size_t(R) * Wd * sizeof(float)));
+            CK(cudaMemset(d_inv, 0x5a, size_t(R) * C * sizeof(float)));
+            if (!ahead) {
+              const LateSpan spans[6] = {
+                  {d_sl_l, d_sl, size_t(R) * K * H * sizeof(float)},
+                  {d_se_l, d_sexp, size_t(R) * H * sizeof(float)},
+                  {d_ew_l, d_ew, size_t(R) * K * sizeof(float)},
+                  {d_in_l, d_in, size_t(R) * H * sizeof(float)},
+                  {d_ij_l, d_inj, size_t(R) * C * sizeof(float)},
+                  {d_wd_l, d_wd_src, size_t(R) * Wd * sizeof(float)},
+              };
+              write_late(spans, 6, lst);
+              hc_moe_scatter_rmsnorm(d_sl_l, d_ew_l, K, d_in_l, d_srot, d_se_l, d_ij_l, d_wd_l, nullptr, d_rmsw, offset,
+                                     eps, skip_norm ? nullptr : d_norm, R, C, H, L_late, true, true, d_inv, false);
+            } else {
+              CK(cuda_copy(d_wd_l, wide0_f.data(), size_t(R) * Wd * sizeof(float), cudaMemcpyHostToDevice));
+              const LateSpan spans[2] = {
+                  {d_sl_l, d_sl, size_t(R) * K * H * sizeof(float)},
+                  {d_se_l, d_sexp, size_t(R) * H * sizeof(float)},
+              };
+              write_late(spans, 2, lst);
+              hc_moe_scatter_rmsnorm(d_sl_l, d_ew, K, d_in, d_srot, d_se_l, d_inj, d_wd_l, nullptr, d_rmsw, offset, eps,
+                                     skip_norm ? nullptr : d_norm, R, C, H, L_late, true, true, d_inv, true);
+            }
+            CK(cudaStreamSynchronize(lst));
+            CK(cudaGetLastError());
+            const Q8Rows q_got = read_q8(sc_l, R, Wd);
+            const std::vector<float> w_got = host_vec(d_wd_l, size_t(R) * Wd);
+            const std::vector<float> i_got = host_vec(d_inv, size_t(R) * C);
+            bool ok = same_bytes(w_got, w_ref) && same_bytes(i_got, i_ref) && q_got == q_ref;
+            if (!skip_norm) ok = ok && same_bytes(host_vec(d_norm, size_t(R) * Wd), n_ref);
+            late_ok = late_ok && ok;
+          }
+        check_flag(late_ok, "hc_moe_scatter_rmsnorm PDL write_late (ahead, skip_norm) 0-ULP");
+        for (float* p : {d_sl_l, d_ew_l, d_in_l, d_se_l, d_ij_l, d_wd_l, d_wd_src}) CK(cudaFree(p));
+      }
+
+      // Precondition checks for nullable shared_expert / shared_router combinations.
+      {
+        auto expect_invalid = [&](auto fn, const std::string& label) {
+          bool threw = false;
+          try {
+            fn();
+          } catch (const std::invalid_argument&) {
+            threw = true;
+          }
+          check_flag(threw, label);
+        };
+        expect_invalid(
+            [&] {
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, K, d_in, d_srot, nullptr, d_inj, d_wide, nullptr, d_rmsw, offset, eps,
+                                     d_norm, 1, C, H, TL, false, false, nullptr, false);
+            },
+            "hc_moe_scatter_rmsnorm rejects shared_router without shared_expert");
+        expect_invalid(
+            [&] {
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, K, nullptr, d_srot, d_sexp, d_inj, d_wide, nullptr, d_rmsw, offset,
+                                     eps, d_norm, 1, C, H, TL, false, false, nullptr, false);
+            },
+            "hc_moe_scatter_rmsnorm rejects shared_router without moe_input");
+      }
+
+      for (float* p : {d_sl, d_ew, d_in, d_srot, d_sexp, d_inj, d_rmsw, d_x, d_wide, d_copy, d_norm, d_inv})
+        CK(cudaFree(p));
+      CK(cudaFree(sc_mem));
+
+      // Non-cluster fallbacks (C=2, unaligned H=160/H=260), partial-slice cluster (C=4, H=640), and K=12 > kAhead
+      // (C=4, H=2048), across stage=false, stage=true/q8=false (bf16 split), and stage=true/q8=true/skip_norm=true.
+      struct ShapeCase {
+        int c, h, k, r;
+        const char* tag;
+      };
+      const ShapeCase cases[] = {
+          {2, 2048, 8, 4, "fallback C=2 H=2048"},
+          {4, 160, 8, 4, "fallback C=4 H=160"},
+          {4, 260, 8, 4, "fallback C=4 H=260"},
+          {4, 640, 8, 4, "cluster_slice C=4 H=640"},
+          {4, 2048, 12, 4, "cluster_k12 C=4 H=2048 K=12"},
+      };
+      for (const ShapeCase& scase : cases) {
+        const int cs = scase.c, ch = scase.h, ck = scase.k, cr = scase.r, cw = cs * ch;
+        seed("hc_moe_scatter_shapes", cs, ch, ck, cr);
+        const Vec sl = randv(size_t(cr) * ck * ch), ew_v = randv(size_t(cr) * ck, 0.25);
+        const Vec in_v = randv(size_t(cr) * ch), rot_v = randv(ch, 0.25), exp_v = randv(size_t(cr) * ch);
+        const Vec w0_v = randv(size_t(cr) * cw), ij_v = randv(size_t(cr) * cs, 0.5), nw_v = randv(cw, 0.5);
+        const std::vector<float> w0_f = as_f32(w0_v);
+        auto* p_sl = up(sl);
+        auto* p_ew = up(ew_v);
+        auto* p_in = up(in_v);
+        auto* p_rot = up(rot_v);
+        auto* p_exp = up(exp_v);
+        auto* p_ij = up(ij_v);
+        auto* p_nw = up(nw_v);
+        auto* p_x = dev<float>(size_t(cr) * ch);
+        auto* p_w0 = dev<float>(size_t(cr) * cw);
+        auto* p_w1 = dev<float>(size_t(cr) * cw);
+        auto* p_n0 = dev<float>(size_t(cr) * cw);
+        auto* p_n1 = dev<float>(size_t(cr) * cw);
+        auto* p_i0 = dev<float>(size_t(cr) * cs);
+        auto* p_i1 = dev<float>(size_t(cr) * cs);
+        const size_t sb = scratch_bytes(cr, cw, true);
+        auto* sm0 = dev<unsigned char>(sb);
+        auto* sm1 = dev<unsigned char>(sb);
+        bool shape_ok = true;
+        const int n_subs = (ch % 32 == 0) ? 3 : 2;
+        for (int mode = 0; mode < 3; ++mode) {
+          const bool hs = mode != 2, hg = mode == 0;
+          const float* mi = hg ? p_in : nullptr;
+          const float* mr = hg ? p_rot : nullptr;
+          const float* me = hs ? p_exp : nullptr;
+          // Sub-cases: (0) stage=false, (1) stage=true q8=false, (2) stage=true q8=true skip_norm=true (when H%32==0).
+          for (int sub = 0; sub < n_subs; ++sub) {
+            const bool stage = sub != 0;
+            const bool q8 = sub == 2;
+            const bool skip_norm = sub == 2;
+            CK(cudaMemset(sm0, 0x5a, sb));
+            CK(cudaMemset(sm1, 0x5a, sb));
+            Scratch s0 = scratch_in(sm0, sb, cr, cw, true);
+            Scratch s1 = scratch_in(sm1, sb, cr, cw, true);
+            Launch L0 = TL, L1 = TL;
+            L0.scratch = &s0;
+            L1.scratch = &s1;
+            CK(cuda_copy(p_w0, w0_f.data(), size_t(cr) * cw * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cuda_copy(p_w1, w0_f.data(), size_t(cr) * cw * sizeof(float), cudaMemcpyHostToDevice));
+            CK(cudaMemset(p_n0, 0x5a, size_t(cr) * cw * sizeof(float)));
+            CK(cudaMemset(p_n1, 0x5a, size_t(cr) * cw * sizeof(float)));
+            CK(cudaMemset(p_i0, 0x5a, size_t(cr) * cs * sizeof(float)));
+            CK(cudaMemset(p_i1, 0x5a, size_t(cr) * cs * sizeof(float)));
+            CK(cudaDeviceSynchronize());
+            if (hs) {
+              moe_sum_slots_shared(p_sl, p_ew, cr, ck, ch, p_x, mi, mr, me, L0);
+            } else {
+              moe_sum_slots(p_sl, p_ew, cr, ck, ch, p_x, false, L0.st, true);
+            }
+            hc_scatter_rmsnorm(p_x, p_ij, p_w0, nullptr, p_nw, offset, eps, skip_norm ? nullptr : p_n0, cr, cs, ch, L0,
+                               stage, q8, p_i0);
+            hc_moe_scatter_rmsnorm(p_sl, p_ew, ck, mi, mr, me, p_ij, p_w1, nullptr, p_nw, offset, eps,
+                                   skip_norm ? nullptr : p_n1, cr, cs, ch, L1, stage, q8, p_i1, sub == 2);
+            CK(cudaGetLastError());
+            bool ok = same_f32_bits(p_w0, p_w1, size_t(cr) * cw) && same_f32_bits(p_i0, p_i1, size_t(cr) * cs);
+            if (!skip_norm) ok = ok && same_f32_bits(p_n0, p_n1, size_t(cr) * cw);
+            if (q8) {
+              ok = ok && (read_q8(s0, cr, cw) == read_q8(s1, cr, cw));
+            } else if (stage) {
+              const Out o0 = split_out(L0, cr, cw, false), o1 = split_out(L1, cr, cw, false);
+              const size_t n = size_t(cr) * cw;
+              auto same_u16 = [](const bf16* a, const bf16* b, size_t cnt) {
+                std::vector<uint16_t> ha(cnt), hb(cnt);
+                CK(cuda_copy(ha.data(), a, cnt * 2, cudaMemcpyDeviceToHost));
+                CK(cuda_copy(hb.data(), b, cnt * 2, cudaMemcpyDeviceToHost));
+                return ha == hb;
+              };
+              if (o0.hi) ok = ok && same_u16(o0.hi, o1.hi, n);
+              if (o0.mid) ok = ok && same_u16(o0.mid, o1.mid, n);
+              if (o0.lo) ok = ok && same_u16(o0.lo, o1.lo, n);
+            }
+            shape_ok = shape_ok && ok;
+          }
+        }
+        check_flag(shape_ok, std::string("hc_moe_scatter_rmsnorm ") + scase.tag + " 0-ULP");
+        for (float* p : {p_sl, p_ew, p_in, p_rot, p_exp, p_ij, p_nw, p_x, p_w0, p_w1, p_n0, p_n1, p_i0, p_i1})
+          CK(cudaFree(p));
+        CK(cudaFree(sm0));
+        CK(cudaFree(sm1));
+      }
+    }
+
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.

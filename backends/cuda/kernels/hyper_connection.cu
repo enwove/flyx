@@ -248,10 +248,20 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-// Fused MoE routed weighted sum + scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional Q8
-// staging) for hidden <= 2048 (H4 <= 512): each (stream, row) CTA computes x[r] in shared s_x[2048] (never writing
+// The cluster barrier's relaxed entry arrival (sm_90+): every thread of every CTA in the cluster arrives once at
+// kernel entry without ordering memory, and waits once before its first store into a peer's shared memory (which
+// needs the peer running).
+__device__ __forceinline__ void hc_cluster_arrive_relaxed() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+  __cluster_barrier_arrive_relaxed();
+#endif
+}
+
+// Fused MoE routed weighted sum + optional scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional
+// Q8 staging) for hidden <= 2048 (H4 <= 512): each (stream, row) CTA computes x[r] in shared s_x[2048] (never writing
 // rv.b.x), scatters into wide[r, c], and normalizes/stages in exact k_moe_weighted_sum_shared_vec4<false> +
-// k_hc_scatter_rmsnorm<4> FMA order (0-ULP bit-identical, strictly R-independent).
+// k_hc_scatter_rmsnorm<4> FMA order (0-ULP bit-identical, strictly R-independent).  shared_expert may be null (routed
+// sum only); shared_router may be null when shared_expert is non-null (ungated shared expert, gate = 1).
 // AHEAD (hc_moe_scatter_rmsnorm's inputs_ahead: nothing this launch follows still writes them once it can start):
 // the row's reads the experts do not write (the routing's weights, the gate's input, the inject and this stream's
 // slice of wide) and the shared expert's gate before pdl_wait, beside the routed experts' down projection.  The same
@@ -268,6 +278,8 @@ __global__ void __launch_bounds__(512, 2)
   const int W = streams * hidden;
   const size_t base = size_t(r) * W + size_t(c) * hidden;
   const float* wr = w + size_t(c) * hidden;
+  const bool has_shared = shared_expert != nullptr;
+  const bool has_gate = has_shared && shared_router != nullptr;
   const float4* r4 = reinterpret_cast<const float4*>(shared_router);
 
   // Preload static norm and shared-router weights while the preceding MoE/shared kernels complete (PDL overlap).
@@ -277,7 +289,8 @@ __global__ void __launch_bounds__(512, 2)
     const int i = tid + u * 512;
     if (i < hidden) wv[u] = wr[i];
   }
-  const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 r0 = (has_gate && tid < H4) ? r4[tid] : zero;
   if constexpr (!AHEAD) {
     pdl_wait();
     pdl_trigger();
@@ -291,7 +304,6 @@ __global__ void __launch_bounds__(512, 2)
   // the first kAhead experts' rows, the shared expert's, the inject and this stream's slice of wide (AHEAD: the
   // experts' and the shared expert's rows after the gate, once pdl_wait returns).
   constexpr int kAhead = 8;
-  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
   const size_t row4 = size_t(r) * H4;
   const size_t db_at = size_t(r) * top_k * H4 + tid;
   const float4* down4 = reinterpret_cast<const float4*>(down_buf);
@@ -300,13 +312,13 @@ __global__ void __launch_bounds__(512, 2)
   for (int k = 0; k < kAhead; ++k) dv[k] = zero;
   const auto experts_rows = [&] {
     if (tid < H4) {
-      ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
+      if (has_shared) ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
 #pragma unroll
       for (int k = 0; k < kAhead; ++k)
         if (k < top_k) dv[k] = down4[db_at + size_t(k) * H4];
     }
   };
-  if (tid < H4) iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
+  if (has_gate && tid < H4) iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
   if constexpr (!AHEAD) experts_rows();
   const float inj = inject[size_t(r) * streams + c];
   float xv[4];
@@ -316,15 +328,20 @@ __global__ void __launch_bounds__(512, 2)
     xv[u] = i < hidden ? wide[base + i] : 0.f;
   }
 
-  float dot = 0.f;
-  if (tid < H4) {
-    dot = __fmaf_rn(iv.x, r0.x, dot);
-    dot = __fmaf_rn(iv.y, r0.y, dot);
-    dot = __fmaf_rn(iv.z, r0.z, dot);
-    dot = __fmaf_rn(iv.w, r0.w, dot);
+  float gate = 1.f;
+  if (has_gate) {
+    float dot = 0.f;
+    if (tid < H4) {
+      dot = __fmaf_rn(iv.x, r0.x, dot);
+      dot = __fmaf_rn(iv.y, r0.y, dot);
+      dot = __fmaf_rn(iv.z, r0.z, dot);
+      dot = __fmaf_rn(iv.w, r0.w, dot);
+    }
+    // block512_sum synchronizes the CTA, making s_w visible to all threads before weighted accumulation.
+    gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  } else {
+    __syncthreads();
   }
-  // block512_sum synchronizes the CTA, making s_w visible to all threads before weighted accumulation.
-  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   if constexpr (AHEAD) {
     pdl_wait();
     pdl_trigger();
@@ -342,9 +359,10 @@ __global__ void __launch_bounds__(512, 2)
     for (int k = 0; k < kAhead; ++k)
       if (k < top_k) add(s_w[k], dv[k]);
     for (int k = kAhead; k < top_k; ++k) add(s_w[k], down4[db_at + size_t(k) * H4]);
-    reinterpret_cast<float4*>(s_x)[tid] = make_float4(
-        __fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y), __fmaf_rn(gate, ev.z, total.z),
-        __fmaf_rn(gate, ev.w, total.w));
+    reinterpret_cast<float4*>(s_x)[tid] =
+        has_shared ? make_float4(__fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y),
+                                 __fmaf_rn(gate, ev.z, total.z), __fmaf_rn(gate, ev.w, total.w))
+                   : total;
   }
   __syncthreads();
 
@@ -384,6 +402,204 @@ __global__ void __launch_bounds__(512, 2)
     const int i = tid + u * 512;
     if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
   }
+}
+
+// 4-CTA cluster (clusterDim = (4, 1, 1), gridDim = (4, rows), sm_90+) version of k_hc_moe_scatter_rmsnorm for
+// streams == 4 and hidden % 128 == 0 (hidden <= 2048): the 4 stream CTAs (c = 0..3) of row r cooperatively compute
+// both the shared-router gate (1/4 of H4 float4s per CTA, pushing its 4 warp partials into every peer's s_dot[16])
+// and the MoE + shared-expert weighted sum (slice = hidden / 4 contiguous elements per CTA via streaming __ldcs loads,
+// pushing each element into every peer's s_x[2048] in staggered peer order with zero SMEM bank conflicts).  Because
+// all peer DSMEM transfers are pushes completed before the final cluster barrier and no peer DSMEM is accessed after
+// it, every CTA finishes its local scatter/RMSNorm/stores (including inv_rms / skip_norm and Q8 staging) and exits
+// independently with no trailing cluster barrier.  0-ULP bit-identical to k_hc_moe_scatter_rmsnorm (Gate 4).
+template <bool AHEAD>
+__global__ void __launch_bounds__(512, 2)
+    k_hc_moe_scatter_rmsnorm_cluster(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                                     const float* __restrict__ shared_router, const float* shared_expert,
+                                     const float* inject, float* wide, float* wide_copy, const float* __restrict__ w,
+                                     float offset, float eps, Out o, int hidden, float* inv_rms_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  (void)down_buf;
+  (void)ew;
+  (void)top_k;
+  (void)moe_input;
+  (void)shared_router;
+  (void)shared_expert;
+  (void)inject;
+  (void)wide;
+  (void)wide_copy;
+  (void)w;
+  (void)offset;
+  (void)eps;
+  (void)o;
+  (void)hidden;
+  (void)inv_rms_out;
+  __trap();
+#else
+  constexpr int kStreams = 4;
+  constexpr int kAhead = 8;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int c = blockIdx.x, r = blockIdx.y;
+  const int H4 = hidden >> 2;
+  const int slice = H4;  // hidden / 4 (multiple of 32, <= 512)
+  const int W = kStreams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+  const bool has_shared = shared_expert != nullptr;
+  const bool has_gate = has_shared && shared_router != nullptr;
+  const float4* r4 = reinterpret_cast<const float4*>(shared_router);
+
+  // Relaxed entry arrival so peers may push into our SMEM once they pass the matching wait below.
+  hc_cluster_arrive_relaxed();
+
+  __shared__ float s_w[kMoeRouteMaxTopK];
+  __shared__ float s_dot[16];
+  __shared__ float s_x[2048];
+
+  // Preload static weights ONLY (stream norm weights and CTA c's 1/4 slice of shared_router) ahead of pdl_wait().
+  float wv[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = tid + u * 512;
+    if (i < hidden) wv[u] = wr[i];
+  }
+  const int orig_tid = c * 128 + tid;
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+  const float4 r0 = (has_gate && tid < 128 && orig_tid < H4) ? r4[orig_tid] : zero;
+  if constexpr (!AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+  }
+
+  // Dependent inputs are non-__restrict__ and read strictly after pdl_wait() (or ahead when AHEAD guarantees ready).
+  if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
+  const size_t row4 = size_t(r) * H4;
+  const float4 iv =
+      (has_gate && tid < 128 && orig_tid < H4) ? reinterpret_cast<const float4*>(moe_input)[row4 + orig_tid] : zero;
+  const int my_i = c * slice + tid;
+  const size_t db_base = size_t(r) * top_k * hidden + my_i;
+  float ev = 0.f;
+  float dv[kAhead];
+#pragma unroll
+  for (int k = 0; k < kAhead; ++k) dv[k] = 0.f;
+  const auto load_experts = [&] {
+    if (tid < slice) {
+      if (has_shared) ev = __ldcs(shared_expert + size_t(r) * hidden + my_i);
+#pragma unroll
+      for (int k = 0; k < kAhead; ++k)
+        if (k < top_k) dv[k] = __ldcs(down_buf + db_base + size_t(k) * hidden);
+    }
+  };
+  if constexpr (!AHEAD) load_experts();
+  const float inj = inject[size_t(r) * kStreams + c];
+  float xv[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = tid + u * 512;
+    xv[u] = i < hidden ? wide[base + i] : 0.f;
+  }
+
+  // Cooperative 1/4 shared-router dot product: warps 0..3 of CTA c reproduce exact warp sums 4*c .. 4*c+3 of
+  // k_hc_moe_scatter_rmsnorm's block512_sum(dot), then push them into s_dot[4*c + warp] of all 4 CTAs.
+  float gate = 1.f;
+  if (has_gate) {
+    float ws = 0.f;
+    if (tid < 128) {
+      float dot = 0.f;
+      if (orig_tid < H4) {
+        dot = __fmaf_rn(iv.x, r0.x, dot);
+        dot = __fmaf_rn(iv.y, r0.y, dot);
+        dot = __fmaf_rn(iv.z, r0.z, dot);
+        dot = __fmaf_rn(iv.w, r0.w, dot);
+      }
+      ws = warp_sum(dot);
+    }
+    __cluster_barrier_wait();  // completes entry arrival: all 4 peers' SMEM is live
+    if (tid < 128 && lane == 0) {
+      const int slot = 4 * c + warp;
+      s_dot[slot] = ws;
+#pragma unroll
+      for (int d = 1; d < kStreams; ++d) {
+        const unsigned peer = unsigned((c + d) & 3);
+        *static_cast<float*>(__cluster_map_shared_rank(&s_dot[slot], peer)) = ws;
+      }
+    }
+    // Cluster barrier 1: makes all 16 s_dot partials (from peers) and local s_w[0..top_k-1] visible to all threads.
+    __cluster_barrier_arrive();
+    __cluster_barrier_wait();
+    gate = 1.f / (1.f + expf(-warp_sum(lane < 16 ? s_dot[lane] : 0.f)));
+  } else {
+    __syncthreads();           // makes local s_w[0..top_k-1] visible to all threads
+    __cluster_barrier_wait();  // completes entry arrival: all 4 peers' SMEM is live before s_x push
+  }
+
+  if constexpr (AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+    load_experts();
+  }
+
+  float x_mine = 0.f;
+  if (tid < slice) {
+    float total = 0.f;
+#pragma unroll
+    for (int k = 0; k < kAhead; ++k)
+      if (k < top_k) total = __fmaf_rn(s_w[k], dv[k], total);
+    for (int k = kAhead; k < top_k; ++k)
+      total = __fmaf_rn(s_w[k], __ldcs(down_buf + db_base + size_t(k) * hidden), total);
+    x_mine = has_shared ? __fmaf_rn(gate, ev, total) : total;
+    if (hidden != 2048) s_x[my_i] = x_mine;
+#pragma unroll
+    for (int d = 1; d < kStreams; ++d) {
+      const unsigned peer = unsigned((c + d) & 3);
+      *static_cast<float*>(__cluster_map_shared_rank(&s_x[my_i], peer)) = x_mine;
+    }
+  }
+  // Final cluster barrier: all 4 slices of s_x have landed in every CTA's local SMEM (no global store is outstanding
+  // yet, so its release waits only on DSMEM pushes).  No peer DSMEM is read or written past this point.
+  __cluster_barrier_arrive();
+  __cluster_barrier_wait();
+
+  const float inj_scale = 2.f / (1.f + expf(-inj / kStreams));
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = tid + u * 512;
+    if (i < hidden) {
+      const float sx = (hidden == 2048 && u == c) ? x_mine : s_x[i];
+      float v = xv[u];
+      v += inj_scale * sx;
+      wide[base + i] = v;
+      if (wide_copy) wide_copy[base + i] = v;
+      xv[u] = v;
+    }
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < 4; ++u)
+    if (tid + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
+  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
+  if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * kStreams + c] = inv;
+  if (o.q8) {
+    // put_q8's groups side by side (put_q8_groups): element tid + 512 u is in group grp0 + 16 u.
+    float yv[4];
+    bool in[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i = tid + u * 512;
+      in[u] = i < hidden;
+      yv[u] = in[u] ? __fmul_rn(xv[u] * inv, offset + wv[u]) : 0.f;
+    }
+    put_q8_groups<false, 4, true>(o, r, (c * hidden + tid) >> 5, 16, yv, in);
+    return;
+  }
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = tid + u * 512;
+    if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
+  }
+#endif
 }
 
 // Multi-CTA per-stream RMSNorm when no in-place scatter writes to `wide` (race-free, bit-identical to k_hc_rmsnorm).
@@ -681,15 +897,6 @@ __global__ void __launch_bounds__(256)
       if (moe_o.q8) put_q8<true, false>(moe_o, r, i0 >> 5, v);
     }
   }
-}
-
-// The 2-CTA cluster barrier's halves for k_hc_up_mix_q8 (sm_90+): every thread of both CTAs arrives once at the
-// kernel's start, without ordering anything, and waits once before its first store into the peer's shared memory
-// (which needs the peer running).
-__device__ __forceinline__ void hc_cluster_arrive_relaxed() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-  __cluster_barrier_arrive_relaxed();
-#endif
 }
 
 // 2-CTA cluster Q8 epilogue for 16-column k_hc_up_mix_q8 (sm_90+): each CTA holds 16 consecutive outputs of a
@@ -1905,11 +2112,15 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
                             int streams, int hidden, const Launch& L, bool stage, bool q8, float* inv_rms_out,
                             bool inputs_ahead) {
   if (rows <= 0) return;
-  const uintptr_t bits = reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(moe_input) |
-                         reinterpret_cast<uintptr_t>(shared_router) | reinterpret_cast<uintptr_t>(shared_expert);
-  if (!down_buf || !ew || !moe_input || !shared_router || !shared_expert || !inject || !wide || !w || streams <= 0 ||
-      hidden <= 0 || hidden > 2048 || (hidden & 3) != 0 || top_k <= 0 || top_k > kMoeRouteMaxTopK ||
-      (bits & 15u) != 0)
+  const bool has_shared = shared_expert != nullptr;
+  const bool has_gate = has_shared && shared_router != nullptr;
+  const uintptr_t bits =
+      reinterpret_cast<uintptr_t>(down_buf) |
+      (has_shared ? reinterpret_cast<uintptr_t>(shared_expert) : 0u) |
+      (has_gate ? (reinterpret_cast<uintptr_t>(moe_input) | reinterpret_cast<uintptr_t>(shared_router)) : 0u);
+  if (!down_buf || !ew || (has_gate && !moe_input) || (!has_shared && shared_router) || !inject || !wide || !w ||
+      streams <= 0 || hidden <= 0 || hidden > 2048 || (hidden & 3) != 0 || top_k <= 0 ||
+      top_k > kMoeRouteMaxTopK || (bits & 15u) != 0)
     throw std::invalid_argument("hc_moe_scatter_rmsnorm: unaligned pointers or unsupported dimensions");
   if (stage && q8 && hidden % 32 != 0)
     throw std::runtime_error("hc_moe_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
@@ -1921,6 +2132,33 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
     o.also = hc_norm;
   } else {
     o.y = hc_norm;
+  }
+  if (streams == 4 && (hidden & 127) == 0 && rows <= kMaxGridY && sm90_or_newer()) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(4, rows);
+    cfg.blockDim = dim3(512);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = L.st;
+    cudaLaunchAttribute at[2]{};
+    unsigned n = 0;
+    at[n].id = cudaLaunchAttributeClusterDimension;
+    at[n].val.clusterDim.x = 4;
+    at[n].val.clusterDim.y = 1;
+    at[n].val.clusterDim.z = 1;
+    ++n;
+    if (pdl_on(L)) {
+      at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      at[n++].val.programmaticStreamSerializationAllowed = 1;
+    }
+    cfg.attrs = at;
+    cfg.numAttrs = n;
+    const auto err =
+        cudaLaunchKernelEx(&cfg, inputs_ahead ? k_hc_moe_scatter_rmsnorm_cluster<true>
+                                              : k_hc_moe_scatter_rmsnorm_cluster<false>,
+                           down_buf, ew, top_k, moe_input, shared_router, shared_expert, inject, wide, wide_copy, w,
+                           offset, eps, o, hidden, inv_rms_out);
+    if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+    return;
   }
   launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm<true> : k_hc_moe_scatter_rmsnorm<false>,
                    dim3(streams, rows), dim3(512), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
