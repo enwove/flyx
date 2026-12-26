@@ -151,7 +151,8 @@ this would spend at most twice what the better of never moving and moving at onc
 other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
 so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
 prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
-it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks.
+it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks,
+and the move's price takes the longer of the two (the repacks after the CPU's bounce of the pageable copies).
 
 ## Per-request plans
 
