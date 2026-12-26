@@ -5289,6 +5289,645 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     }
 
+    // 128-thread float4 vec4 kernels (k_hc_scatter_rmsnorm_vec4, k_hc_rmsnorm_spread_vec4,
+    // k_hc_moe_scatter_rmsnorm_vec4) vs 512-thread scalar fallback (+1-float misaligned pointers) + Gate 1 float64
+    // + Gate 4 R=1/4/8/16 row invariance + PDL Rule 5 write_late verification across all NormStage outputs.
+    {
+      auto copy_bytes = [](const void* p, size_t bytes) {
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> h(bytes);
+        if (bytes) CK(cuda_copy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
+        return h;
+      };
+      auto up_pad1 = [](const Vec& v) {
+        std::vector<float> f(v.size() + 1, 0.f);
+        for (size_t i = 0; i < v.size(); ++i) f[i + 1] = float(v[i]);
+        float* d = dev<float>(f.size());
+        CK(cuda_copy(d, f.data(), f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        return d;
+      };
+      KernelOptions ko_pdl = opts(TL);
+      ko_pdl.pdl = true;
+
+      // 1) hc_scatter_rmsnorm: H = 512, 2048 (Qwen4, Cache=4), 2560 (Flash-Next, Cache=5), 4096 (Cache=8 boundary),
+      //    4128 (Cache=8 + partial Q8 tail), 5632 (Cache=8 + full tail), 48 (H%4==0, !Q8), 50 (H%4!=0 fallback).
+      struct ScatVec4Case {
+        int streams, hidden;
+      };
+      const ScatVec4Case sc_cases[] = {
+          {4, 512},  {4, 2048}, {4, 2560}, {2, 4096},
+          {2, 4128}, {2, 5632}, {4, 48},   {4, 50},
+      };
+      for (const ScatVec4Case& scase : sc_cases) {
+        const int sc_c = scase.streams, sc_h = scase.hidden, sc_w = sc_c * sc_h, sc_rmax = 16;
+        const bool can_q8 = (sc_h % 32 == 0);
+        seed("hc_scatter_rmsnorm_vec4", sc_c, sc_h);
+        const Vec v_wide = randv(size_t(sc_rmax) * sc_w);
+        const Vec v_x = randv(size_t(sc_rmax) * sc_h);
+        const Vec v_inj = randv(size_t(sc_rmax) * sc_c, 0.5);
+        const Vec v_w = randv(sc_w, 0.5);
+        const std::vector<float> f_wide = as_f32(v_wide);
+
+        auto* d_w = up(v_w);
+        auto* d_x = up(v_x);
+        auto* d_inj = up(v_inj);
+        auto* d_wide_a = dev<float>(size_t(sc_rmax) * sc_w);
+        auto* d_copy_a = dev<float>(size_t(sc_rmax) * sc_w);
+        auto* d_norm_a = dev<float>(size_t(sc_rmax) * sc_w);
+        auto* d_inv_a = dev<float>(size_t(sc_rmax) * sc_c);
+
+        // +1-float misaligned buffers force the 512-thread scalar fallback kernels.
+        auto* d_w_p1 = up_pad1(v_w);
+        auto* d_x_p1 = up_pad1(v_x);
+        auto* d_wide_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
+        auto* d_copy_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
+        auto* d_norm_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
+        auto* d_inv_b = dev<float>(size_t(sc_rmax) * sc_c);
+
+        const size_t sc_b = scratch_bytes(sc_rmax, sc_w, true);
+        auto* sc_mem_a = dev<uint8_t>(sc_b);
+        auto* sc_mem_b = dev<uint8_t>(sc_b);
+        const Scratch sc_a = scratch_in(sc_mem_a, sc_b, sc_rmax, sc_w, true);
+        const Scratch sc_b_buf = scratch_in(sc_mem_b, sc_b, sc_rmax, sc_w, true);
+
+        bool vec4_vs_scalar = true, gate4_ok = true;
+        std::vector<uint8_t> r16_wide[2], r16_norm[2], r16_inv[2];
+        Q8Rows r16_q8[2];
+
+        for (const int rr : {16, 1, 4, 8}) {
+          const size_t nw = size_t(rr) * sc_w;
+          const size_t nw_b = nw * sizeof(float);
+          const size_t inv_b = size_t(rr) * sc_c * sizeof(float);
+          Launch La{0, &sc_a};
+          Launch Lb{0, &sc_b_buf};
+          if (rr == 4 || rr == 16) {
+            La.opt = &ko_pdl;
+            Lb.opt = &ko_pdl;
+          }
+          for (const int ds : {1, 0}) {
+            const bool do_scat = (ds != 0);
+            // (a) Plain (stage=false, q8=false) + wide_copy + inv_rms_out
+            CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+            CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+            CK(cudaMemset(d_copy_a, 0x5a, nw_b));
+            CK(cudaMemset(d_copy_p1 + 1, 0x5a, nw_b));
+            CK(cudaMemset(d_norm_a, 0xff, nw_b));
+            CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+            CK(cudaMemset(d_inv_a, 0xff, inv_b));
+            CK(cudaMemset(d_inv_b, 0xff, inv_b));
+            hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
+                               d_norm_a, rr, sc_c, sc_h, La, false, false, d_inv_a);
+            hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1,
+                               d_copy_p1 + 1, d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, rr, sc_c, sc_h, Lb, false, false,
+                               d_inv_b);
+            const auto wb_a = copy_bytes(d_wide_a, nw_b), wb_b = copy_bytes(d_wide_p1 + 1, nw_b);
+            const auto cb_a = copy_bytes(d_copy_a, nw_b), cb_b = copy_bytes(d_copy_p1 + 1, nw_b);
+            const auto nb_a = copy_bytes(d_norm_a, nw_b), nb_b = copy_bytes(d_norm_p1 + 1, nw_b);
+            const auto ib_a = copy_bytes(d_inv_a, inv_b), ib_b = copy_bytes(d_inv_b, inv_b);
+            vec4_vs_scalar = vec4_vs_scalar && (wb_a == wb_b) && (cb_a == cb_b) && (nb_a == nb_b) && (ib_a == ib_b);
+            if (rr == 16) {
+              r16_wide[ds] = wb_a;
+              r16_norm[ds] = nb_a;
+              r16_inv[ds] = ib_a;
+            } else {
+              gate4_ok = gate4_ok && std::equal(wb_a.begin(), wb_a.end(), r16_wide[ds].begin()) &&
+                         std::equal(nb_a.begin(), nb_a.end(), r16_norm[ds].begin()) &&
+                         std::equal(ib_a.begin(), ib_a.end(), r16_inv[ds].begin());
+            }
+
+            // (b) Split3 (stage=true, q8=false, R <= 16) + o.also (hc_norm)
+            CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+            CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+            CK(cudaMemset(d_norm_a, 0xff, nw_b));
+            CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+            for (int pl = 0; pl < 3; ++pl) {
+              CK(cudaMemset(sc_a.plane(pl, rr, sc_w, "test"), 0x5a, nw * sizeof(bf16)));
+              CK(cudaMemset(sc_b_buf.plane(pl, rr, sc_w, "test"), 0x5a, nw * sizeof(bf16)));
+            }
+            hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 0.f, 1e-6f,
+                               d_norm_a, rr, sc_c, sc_h, La, true, false, nullptr);
+            hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
+                               d_w_p1 + 1, 0.f, 1e-6f, d_norm_p1 + 1, rr, sc_c, sc_h, Lb, true, false, nullptr);
+            vec4_vs_scalar = vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
+            for (int pl = 0; pl < 3; ++pl) {
+              vec4_vs_scalar =
+                  vec4_vs_scalar &&
+                  (copy_bytes(sc_a.plane(pl, rr, sc_w, "test"), nw * sizeof(bf16)) ==
+                   copy_bytes(sc_b_buf.plane(pl, rr, sc_w, "test"), nw * sizeof(bf16)));
+            }
+
+            // (c) Q8 (stage=true, q8=true): both hc_norm != nullptr (o.also) and hc_norm == nullptr (skip_norm)
+            if (can_q8) {
+              for (const bool with_norm : {true, false}) {
+                CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+                CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+                CK(cudaMemset(d_norm_a, 0xff, nw_b));
+                CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+                CK(cudaMemset(d_inv_a, 0xff, inv_b));
+                CK(cudaMemset(d_inv_b, 0xff, inv_b));
+                poison_q8(sc_a, nw);
+                poison_q8(sc_b_buf, nw);
+                hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f,
+                                   1e-6f, with_norm ? d_norm_a : nullptr, rr, sc_c, sc_h, La, true, true, d_inv_a);
+                hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
+                                   d_w_p1 + 1, 1.f, 1e-6f, with_norm ? (d_norm_p1 + 1) : nullptr, rr, sc_c, sc_h, Lb,
+                                   true, true, d_inv_b);
+                const Q8Rows qa = q8_rows_of(sc_a, 0, rr, sc_w, true);
+                const Q8Rows qb = q8_rows_of(sc_b_buf, 0, rr, sc_w, true);
+                vec4_vs_scalar = vec4_vs_scalar && (qa == qb) &&
+                                 (copy_bytes(d_wide_a, nw_b) == copy_bytes(d_wide_p1 + 1, nw_b)) &&
+                                 (copy_bytes(d_inv_a, inv_b) == copy_bytes(d_inv_b, inv_b));
+                if (with_norm) {
+                  vec4_vs_scalar =
+                      vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
+                } else if (rr == 16) {
+                  r16_q8[ds] = qa;
+                } else {
+                  gate4_ok = gate4_ok && std::equal(qa.q.begin(), qa.q.end(), r16_q8[ds].q.begin()) &&
+                             std::memcmp(qa.d.data(), r16_q8[ds].d.data(), qa.d.size() * sizeof(float)) == 0 &&
+                             std::memcmp(qa.sums.data(), r16_q8[ds].sums.data(), qa.sums.size() * sizeof(float)) == 0;
+                }
+              }
+            }
+          }
+        }
+
+        // Gate 1 float64 reference on R = 4, do_scat = true (verifies vec4 / scalar against float64).
+        {
+          const int rr = 4;
+          const size_t nw = size_t(rr) * sc_w;
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw * sizeof(float), cudaMemcpyHostToDevice));
+          hc_scatter_rmsnorm(d_x, d_inj, d_wide_a, nullptr, d_w, 1.f, 1e-6f, d_norm_a, rr, sc_c, sc_h, TL, false,
+                             false, nullptr);
+          Vec ref_wide(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)), ref_norm(nw, 0.0);
+          for (int r = 0; r < rr; ++r)
+            for (int c = 0; c < sc_c; ++c) {
+              const double g = 2.0 * ops::sigmoid(v_inj[size_t(r) * sc_c + c] / sc_c);
+              for (int i = 0; i < sc_h; ++i)
+                ref_wide[(size_t(r) * sc_c + c) * sc_h + i] += g * v_x[size_t(r) * sc_h + i];
+              ops::rmsnorm(&ref_wide[(size_t(r) * sc_c + c) * sc_h], &v_w[size_t(c) * sc_h], sc_h, 1e-6, 1.0,
+                           &ref_norm[(size_t(r) * sc_c + c) * sc_h]);
+            }
+          const std::string stag =
+              "hc_scatter_rmsnorm vec4(C=" + std::to_string(sc_c) + ",H=" + std::to_string(sc_h) + ")";
+          expect(stag + " wide vs float64", down(d_wide_a, nw), ref_wide, 1e-6);
+          expect(stag + " norm vs float64", down(d_norm_a, nw), ref_norm, 1e-5);
+          check_flag(vec4_vs_scalar, stag + " == 512-thread scalar (0-ULP)");
+          check_flag(gate4_ok, stag + " Gate 4 R=1,4,8 == R=16 (0-ULP)");
+        }
+
+        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_a, d_copy_a, d_norm_a, d_inv_a, d_w_p1,
+                                                    d_x_p1, d_wide_p1, d_copy_p1, d_norm_p1, d_inv_b, sc_mem_a,
+                                                    sc_mem_b})
+          CK(cudaFree(p));
+      }
+
+      // 2) hc_scatter_rmsnorm wide/prefill stages (R = 17, H = 4128 > kHcRowMaxHidden so k_hc_scatter_rmsnorm_vec4<S, 8>
+      //    runs directly for HiOnly, F32, and wide-round Q8, with do_scat in {false, true}) vs 512-thread scalar.
+      {
+        const int sc_r = 17, sc_c = 2, sc_h = 4128, sc_w = sc_c * sc_h;
+        seed("hc_scatter_rmsnorm_vec4_wide", sc_r, sc_h);
+        const Vec v_wide = randv(size_t(sc_r) * sc_w), v_x = randv(size_t(sc_r) * sc_h);
+        const Vec v_inj = randv(size_t(sc_r) * sc_c, 0.5), v_w = randv(sc_w, 0.5);
+        const std::vector<float> f_wide = as_f32(v_wide);
+        const size_t nw = size_t(sc_r) * sc_w, nw_b = nw * sizeof(float);
+
+        auto* d_w = up(v_w);
+        auto* d_x = up(v_x);
+        auto* d_inj = up(v_inj);
+        auto* d_wide_a = dev<float>(nw);
+        auto* d_norm_a = dev<float>(nw);
+        auto* d_w_p1 = up_pad1(v_w);
+        auto* d_x_p1 = up_pad1(v_x);
+        auto* d_wide_p1 = dev<float>(nw + 1);
+        auto* d_norm_p1 = dev<float>(nw + 1);
+
+        ScratchRoom room{};
+        room.round_q8 = nw;
+        const size_t sb_hi = scratch_bytes(sc_r, sc_w, true, false, true, true, kPlanesStaged, room);
+        const size_t sb_f32 = scratch_bytes(sc_r, sc_w, true, true);
+        auto* m_hi_a = dev<uint8_t>(sb_hi);
+        auto* m_hi_b = dev<uint8_t>(sb_hi);
+        auto* m_f32_a = dev<uint8_t>(sb_f32);
+        auto* m_f32_b = dev<uint8_t>(sb_f32);
+        const Scratch s_hi_a = scratch_in(m_hi_a, sb_hi, sc_r, sc_w, true, false, kPlanesStaged, room);
+        const Scratch s_hi_b = scratch_in(m_hi_b, sb_hi, sc_r, sc_w, true, false, kPlanesStaged, room);
+        const Scratch s_f32_a = scratch_in(m_f32_a, sb_f32, sc_r, sc_w, true, true);
+        const Scratch s_f32_b = scratch_in(m_f32_b, sb_f32, sc_r, sc_w, true, true);
+
+        bool wide_ok = true;
+        for (const bool do_scat : {true, false}) {
+          // HiOnly (abuf)
+          Launch La{0, &s_hi_a}, Lb{0, &s_hi_b};
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cudaMemset(s_hi_a.abuf, 0x5a, nw * sizeof(bf16)));
+          CK(cudaMemset(s_hi_b.abuf, 0x5a, nw * sizeof(bf16)));
+          CK(cudaMemset(d_norm_a, 0xff, nw_b));
+          CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
+                             d_norm_a, sc_r, sc_c, sc_h, La, true, false, nullptr);
+          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
+                             d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, sc_r, sc_c, sc_h, Lb, true, false, nullptr);
+          wide_ok = wide_ok && (copy_bytes(s_hi_a.abuf, nw * sizeof(bf16)) ==
+                                copy_bytes(s_hi_b.abuf, nw * sizeof(bf16))) &&
+                    (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
+
+          // F32 (af32)
+          Launch Lfa{0, &s_f32_a}, Lfb{0, &s_f32_b};
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cudaMemset(s_f32_a.af32, 0x5a, nw_b));
+          CK(cudaMemset(s_f32_b.af32, 0x5a, nw_b));
+          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
+                             nullptr, sc_r, sc_c, sc_h, Lfa, true, false, nullptr);
+          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
+                             d_w_p1 + 1, 1.f, 1e-6f, nullptr, sc_r, sc_c, sc_h, Lfb, true, false, nullptr);
+          wide_ok = wide_ok && (copy_bytes(s_f32_a.af32, nw_b) == copy_bytes(s_f32_b.af32, nw_b));
+
+          // Wide-round Q8 (L.round_rows = true -> round_q8_at + q8_sums on R = 17)
+          La.round_rows = true;
+          Lb.round_rows = true;
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          poison_q8(s_hi_a, nw);
+          poison_q8(s_hi_b, nw);
+          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
+                             nullptr, sc_r, sc_c, sc_h, La, true, true, nullptr);
+          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
+                             d_w_p1 + 1, 1.f, 1e-6f, nullptr, sc_r, sc_c, sc_h, Lb, true, true, nullptr);
+          wide_ok = wide_ok && (q8_rows_of(s_hi_a, 0, sc_r, sc_w, true) == q8_rows_of(s_hi_b, 0, sc_r, sc_w, true));
+        }
+        check_flag(wide_ok, "hc_scatter_rmsnorm vec4(R=17,H=4128) HiOnly/F32/wideQ8 == scalar (0-ULP)");
+        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_a, d_norm_a, d_w_p1, d_x_p1, d_wide_p1,
+                                                    d_norm_p1, m_hi_a, m_hi_b, m_f32_a, m_f32_b})
+          CK(cudaFree(p));
+      }
+
+      // 3) Individual pointer misalignment fallbacks + PDL Rule 5 write_late test for hc_scatter_rmsnorm (H=2048).
+      {
+        const int pr = 4, pc = 4, ph = 2048, pw = pc * ph;
+        seed("hc_scatter_rmsnorm_vec4_pdl", pr, ph);
+        const Vec v_wide = randv(size_t(pr) * pw), v_x = randv(size_t(pr) * ph);
+        const Vec v_inj = randv(size_t(pr) * pc, 0.5), v_w = randv(pw, 0.5);
+        const std::vector<float> f_wide = as_f32(v_wide);
+        const size_t nw = size_t(pr) * pw, nw_b = nw * sizeof(float), nx_b = size_t(pr) * ph * sizeof(float),
+                     ni_b = size_t(pr) * pc * sizeof(float);
+        auto* d_w = up(v_w);
+        auto* d_x = up(v_x);
+        auto* d_inj = up(v_inj);
+        auto* d_wide_src = up(v_wide);
+        auto* d_wide_ref = up(v_wide);
+        auto* d_copy_ref = dev<float>(nw);
+        auto* d_norm_ref = dev<float>(nw);
+        auto* d_inv_ref = dev<float>(size_t(pr) * pc);
+        const size_t sc_b = scratch_bytes(pr, pw, true);
+        auto* sc_m0 = dev<uint8_t>(sc_b);
+        auto* sc_m1 = dev<uint8_t>(sc_b);
+        const Scratch sc0 = scratch_in(sc_m0, sc_b, pr, pw, true);
+        const Scratch sc1 = scratch_in(sc_m1, sc_b, pr, pw, true);
+        Launch L0{0, &sc0};
+        hc_scatter_rmsnorm(d_x, d_inj, d_wide_ref, d_copy_ref, d_w, 1.f, 1e-6f, d_norm_ref, pr, pc, ph, L0, true, true,
+                           d_inv_ref);
+        const Q8Rows q_ref = q8_rows_of(sc0, 0, pr, pw, true);
+        const auto w_ref_b = copy_bytes(d_wide_ref, nw_b), c_ref_b = copy_bytes(d_copy_ref, nw_b),
+                   n_ref_b = copy_bytes(d_norm_ref, nw_b), i_ref_b = copy_bytes(d_inv_ref, ni_b);
+
+        // Single-pointer +1 float misalignment on each pointer in turn (x_scat, wide_copy, w, hc_norm).
+        auto* d_w_p1 = up_pad1(v_w);
+        auto* d_x_p1 = up_pad1(v_x);
+        auto* d_wide_t = dev<float>(nw);
+        auto* d_copy_p1 = dev<float>(nw + 1);
+        auto* d_norm_p1 = dev<float>(nw + 1);
+        auto* d_inv_t = dev<float>(size_t(pr) * pc);
+        bool mis_ok = true;
+        for (int which = 0; which < 4; ++which) {
+          CK(cuda_copy(d_wide_t, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cudaMemset(d_copy_p1, 0x5a, (nw + 1) * sizeof(float)));
+          CK(cudaMemset(d_norm_p1, 0xff, (nw + 1) * sizeof(float)));
+          poison_q8(sc1, nw);
+          Launch Lt{0, &sc1};
+          float* cp = (which == 1) ? (d_copy_p1 + 1) : d_copy_p1;
+          float* np = (which == 3) ? (d_norm_p1 + 1) : d_norm_p1;
+          hc_scatter_rmsnorm(which == 0 ? (d_x_p1 + 1) : d_x, d_inj, d_wide_t, cp, which == 2 ? (d_w_p1 + 1) : d_w, 1.f,
+                             1e-6f, np, pr, pc, ph, Lt, true, true, d_inv_t);
+          mis_ok = mis_ok && (copy_bytes(d_wide_t, nw_b) == w_ref_b) && (copy_bytes(cp, nw_b) == c_ref_b) &&
+                   (copy_bytes(np, nw_b) == n_ref_b) && (copy_bytes(d_inv_t, ni_b) == i_ref_b) &&
+                   (q8_rows_of(sc1, 0, pr, pw, true) == q_ref);
+        }
+        check_flag(mis_ok, "hc_scatter_rmsnorm single-ptr misaligned fallback == vec4 (0-ULP)");
+
+        // PDL Rule 5 write_late check (both scattered vec4 and no-scatter spread vec4).
+        auto* d_x_late = dev<float>(size_t(pr) * ph);
+        auto* d_inj_late = dev<float>(size_t(pr) * pc);
+        auto* d_wide_late = dev<float>(nw);
+        auto* d_norm_ns = dev<float>(nw);
+        auto* d_inv_ns = dev<float>(size_t(pr) * pc);
+        hc_scatter_rmsnorm(nullptr, nullptr, d_wide_src, nullptr, d_w, 1.f, 1e-6f, d_norm_ns, pr, pc, ph, L0, true,
+                           true, d_inv_ns);
+        const Q8Rows q_ns_ref = q8_rows_of(sc0, 0, pr, pw, true);
+        const auto n_ns_ref = copy_bytes(d_norm_ns, nw_b), i_ns_ref = copy_bytes(d_inv_ns, ni_b);
+
+        cudaStream_t lst = late_stream();
+        Launch Llate{lst, &sc1};
+        Llate.opt = &ko_pdl;
+        poison_q8(sc1, nw);
+        CK(cudaMemset(d_copy_p1, 0x5a, nw_b));
+        CK(cudaMemset(d_norm_p1, 0xff, nw_b));
+        const LateSpan scat_spans[3] = {{d_x_late, d_x, nx_b}, {d_inj_late, d_inj, ni_b}, {d_wide_late, d_wide_src, nw_b}};
+        write_late(scat_spans, 3, lst);
+        hc_scatter_rmsnorm(d_x_late, d_inj_late, d_wide_late, d_copy_p1, d_w, 1.f, 1e-6f, d_norm_p1, pr, pc, ph, Llate,
+                           true, true, d_inv_t);
+        const bool pdl_scat_ok = (copy_bytes(d_wide_late, nw_b) == w_ref_b) &&
+                                 (copy_bytes(d_copy_p1, nw_b) == c_ref_b) &&
+                                 (copy_bytes(d_norm_p1, nw_b) == n_ref_b) && (copy_bytes(d_inv_t, ni_b) == i_ref_b) &&
+                                 (q8_rows_of(sc1, 0, pr, pw, true) == q_ref);
+
+        poison_q8(sc1, nw);
+        CK(cudaMemset(d_norm_p1, 0xff, nw_b));
+        const LateSpan ns_span[1] = {{d_wide_late, d_wide_src, nw_b}};
+        write_late(ns_span, 1, lst);
+        hc_scatter_rmsnorm(nullptr, nullptr, d_wide_late, nullptr, d_w, 1.f, 1e-6f, d_norm_p1, pr, pc, ph, Llate, true,
+                           true, d_inv_t);
+        const bool pdl_ns_ok = (copy_bytes(d_norm_p1, nw_b) == n_ns_ref) && (copy_bytes(d_inv_t, ni_b) == i_ns_ref) &&
+                               (q8_rows_of(sc1, 0, pr, pw, true) == q_ns_ref);
+        check_flag(pdl_scat_ok && pdl_ns_ok, "hc_scatter_rmsnorm vec4 PDL write_late (scatter & spread) 0-ULP");
+
+        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_src, d_wide_ref, d_copy_ref, d_norm_ref,
+                                                    d_inv_ref, sc_m0, sc_m1, d_w_p1, d_x_p1, d_wide_t, d_copy_p1,
+                                                    d_norm_p1, d_inv_t, d_x_late, d_inj_late, d_wide_late, d_norm_ns,
+                                                    d_inv_ns})
+          CK(cudaFree(p));
+      }
+
+      // 4) hc_moe_scatter_rmsnorm 128-thread vec4 (zero s_x[2048]) vs 512-thread scalar fallback (+1-float
+      //    misaligned wide/wide_copy/w/hc_norm) + Gate 1 float64 + Gate 4 R=1/4/8/16 + PDL Rule 5 write_late.
+      struct MoeVec4Case {
+        int streams, hidden, top_k;
+        bool zero_shared;
+      };
+      const MoeVec4Case moe_cases[] = {
+          {4, 32, 3, false},    // partial single stripe, odd top_k
+          {4, 48, 7, false},    // H%4==0, H%32!=0 (!Q8), odd top_k
+          {4, 512, 1, false},   // single full stripe, top_k=1 (pure odd tail)
+          {4, 2048, 8, false},  // Qwen4-35B-A3B exact shape
+          {4, 2048, 5, false},  // Qwen4 width, odd top_k=5
+          {4, 2048, 8, true},   // zero shared_router & shared_expert edge case
+      };
+      for (const MoeVec4Case& mc : moe_cases) {
+        const int c_n = mc.streams, h_n = mc.hidden, k_n = mc.top_k, w_n = c_n * h_n, rmax = 16;
+        const bool can_q8 = (h_n % 32 == 0);
+        seed("hc_moe_scatter_rmsnorm_vec4", c_n, h_n, k_n, int(mc.zero_shared));
+        const Vec v_sl = randv(size_t(rmax) * k_n * h_n);
+        const Vec v_ew = randv(size_t(rmax) * k_n, 0.25);
+        const Vec v_in = randv(size_t(rmax) * h_n);
+        const Vec v_srot = mc.zero_shared ? Vec(size_t(h_n), 0.0) : randv(h_n, 0.25);
+        const Vec v_sexp = mc.zero_shared ? Vec(size_t(rmax) * h_n, 0.0) : randv(size_t(rmax) * h_n);
+        const Vec v_wide = randv(size_t(rmax) * w_n);
+        const Vec v_inj = randv(size_t(rmax) * c_n, 0.5);
+        const Vec v_w = randv(w_n, 0.5);
+        const std::vector<float> f_wide = as_f32(v_wide);
+
+        auto* d_sl = up(v_sl);
+        auto* d_ew = up(v_ew);
+        auto* d_in = up(v_in);
+        auto* d_srot = up(v_srot);
+        auto* d_sexp = up(v_sexp);
+        auto* d_inj = up(v_inj);
+        auto* d_w = up(v_w);
+        auto* d_wide_a = dev<float>(size_t(rmax) * w_n);
+        auto* d_copy_a = dev<float>(size_t(rmax) * w_n);
+        auto* d_norm_a = dev<float>(size_t(rmax) * w_n);
+        auto* d_inv_a = dev<float>(size_t(rmax) * c_n);
+
+        // +1-float misaligned wide/wide_copy/w/hc_norm force the 512-thread scalar k_hc_moe_scatter_rmsnorm<AHEAD>.
+        auto* d_w_p1 = up_pad1(v_w);
+        auto* d_wide_p1 = dev<float>(size_t(rmax) * w_n + 1);
+        auto* d_copy_p1 = dev<float>(size_t(rmax) * w_n + 1);
+        auto* d_norm_p1 = dev<float>(size_t(rmax) * w_n + 1);
+        auto* d_inv_b = dev<float>(size_t(rmax) * c_n);
+
+        const size_t sc_b = scratch_bytes(rmax, w_n, true);
+        auto* sc_ma = dev<uint8_t>(sc_b);
+        auto* sc_mb = dev<uint8_t>(sc_b);
+        const Scratch sc_a = scratch_in(sc_ma, sc_b, rmax, w_n, true);
+        const Scratch sc_b_buf = scratch_in(sc_mb, sc_b, rmax, w_n, true);
+
+        bool vec4_vs_scalar = true, gate4_ok = true;
+        std::vector<uint8_t> r16_wide, r16_norm, r16_inv;
+        Q8Rows r16_q8;
+
+        for (const int rr : {16, 1, 4, 8}) {
+          const size_t nw = size_t(rr) * w_n, nw_b = nw * sizeof(float);
+          const size_t inv_b = size_t(rr) * c_n * sizeof(float);
+          for (const bool ahead : {false, true}) {
+            const std::vector<bool> pdl_modes =
+                (h_n == 2048 && k_n == 8 && !mc.zero_shared) ? std::vector<bool>{false, true}
+                                                             : std::vector<bool>{rr == 4 || rr == 16};
+            for (const bool pdl : pdl_modes) {
+              Launch La{0, &sc_a}, Lb{0, &sc_b_buf};
+              if (pdl) {
+                La.opt = &ko_pdl;
+                Lb.opt = &ko_pdl;
+              }
+              // (a) Plain (stage=false, q8=false) + wide_copy + inv_rms_out
+              CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+              CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+              CK(cudaMemset(d_copy_a, 0x5a, nw_b));
+              CK(cudaMemset(d_copy_p1 + 1, 0x5a, nw_b));
+              CK(cudaMemset(d_norm_a, 0xff, nw_b));
+              CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+              CK(cudaMemset(d_inv_a, 0xff, inv_b));
+              CK(cudaMemset(d_inv_b, 0xff, inv_b));
+              CK(cudaDeviceSynchronize());
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
+                                     d_norm_a, rr, c_n, h_n, La, false, false, d_inv_a, ahead);
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, d_copy_p1 + 1,
+                                     d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, rr, c_n, h_n, Lb, false, false, d_inv_b,
+                                     ahead);
+              const auto wb_a = copy_bytes(d_wide_a, nw_b), wb_b = copy_bytes(d_wide_p1 + 1, nw_b);
+              const auto cb_a = copy_bytes(d_copy_a, nw_b), cb_b = copy_bytes(d_copy_p1 + 1, nw_b);
+              const auto nb_a = copy_bytes(d_norm_a, nw_b), nb_b = copy_bytes(d_norm_p1 + 1, nw_b);
+              const auto ib_a = copy_bytes(d_inv_a, inv_b), ib_b = copy_bytes(d_inv_b, inv_b);
+              vec4_vs_scalar = vec4_vs_scalar && (wb_a == wb_b) && (cb_a == cb_b) && (nb_a == nb_b) && (ib_a == ib_b);
+              if (rr == 16 && !ahead && !pdl) {
+                r16_wide = wb_a;
+                r16_norm = nb_a;
+                r16_inv = ib_a;
+              } else if (rr == 16 && r16_wide.empty()) {
+                r16_wide = wb_a;
+                r16_norm = nb_a;
+                r16_inv = ib_a;
+              } else {
+                gate4_ok = gate4_ok && std::equal(wb_a.begin(), wb_a.end(), r16_wide.begin()) &&
+                           std::equal(nb_a.begin(), nb_a.end(), r16_norm.begin()) &&
+                           std::equal(ib_a.begin(), ib_a.end(), r16_inv.begin());
+              }
+
+              // (b) Split3 (stage=true, q8=false) + hc_norm (o.also)
+              CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+              CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+              CK(cudaMemset(d_norm_a, 0xff, nw_b));
+              CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+              for (int pl = 0; pl < 3; ++pl) {
+                CK(cudaMemset(sc_a.plane(pl, rr, w_n, "test"), 0x5a, nw * sizeof(bf16)));
+                CK(cudaMemset(sc_b_buf.plane(pl, rr, w_n, "test"), 0x5a, nw * sizeof(bf16)));
+              }
+              CK(cudaDeviceSynchronize());
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 0.f, 1e-6f,
+                                     d_norm_a, rr, c_n, h_n, La, true, false, nullptr, ahead);
+              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, nullptr, d_w_p1 + 1,
+                                     0.f, 1e-6f, d_norm_p1 + 1, rr, c_n, h_n, Lb, true, false, nullptr, ahead);
+              vec4_vs_scalar = vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
+              for (int pl = 0; pl < 3; ++pl) {
+                vec4_vs_scalar =
+                    vec4_vs_scalar &&
+                    (copy_bytes(sc_a.plane(pl, rr, w_n, "test"), nw * sizeof(bf16)) ==
+                     copy_bytes(sc_b_buf.plane(pl, rr, w_n, "test"), nw * sizeof(bf16)));
+              }
+
+              // (c) Q8 (stage=true, q8=true): both hc_norm != nullptr and hc_norm == nullptr (skip_norm)
+              if (can_q8) {
+                for (const bool with_norm : {true, false}) {
+                  CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+                  CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+                  CK(cudaMemset(d_norm_a, 0xff, nw_b));
+                  CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
+                  CK(cudaMemset(d_inv_a, 0xff, inv_b));
+                  CK(cudaMemset(d_inv_b, 0xff, inv_b));
+                  poison_q8(sc_a, nw);
+                  poison_q8(sc_b_buf, nw);
+                  CK(cudaDeviceSynchronize());
+                  hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 1.f,
+                                         1e-6f, with_norm ? d_norm_a : nullptr, rr, c_n, h_n, La, true, true, d_inv_a,
+                                         ahead);
+                  hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, nullptr,
+                                         d_w_p1 + 1, 1.f, 1e-6f, with_norm ? (d_norm_p1 + 1) : nullptr, rr, c_n, h_n,
+                                         Lb, true, true, d_inv_b, ahead);
+                  const Q8Rows qa = q8_rows_of(sc_a, 0, rr, w_n, true);
+                  const Q8Rows qb = q8_rows_of(sc_b_buf, 0, rr, w_n, true);
+                  vec4_vs_scalar = vec4_vs_scalar && (qa == qb) &&
+                                   (copy_bytes(d_wide_a, nw_b) == copy_bytes(d_wide_p1 + 1, nw_b)) &&
+                                   (copy_bytes(d_inv_a, inv_b) == copy_bytes(d_inv_b, inv_b));
+                  if (with_norm) {
+                    vec4_vs_scalar =
+                        vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
+                  } else if (rr == 16 && r16_q8.q.empty()) {
+                    r16_q8 = qa;
+                  } else if (!r16_q8.q.empty()) {
+                    gate4_ok = gate4_ok && std::equal(qa.q.begin(), qa.q.end(), r16_q8.q.begin()) &&
+                               std::memcmp(qa.d.data(), r16_q8.d.data(), qa.d.size() * sizeof(float)) == 0 &&
+                               std::memcmp(qa.sums.data(), r16_q8.sums.data(), qa.sums.size() * sizeof(float)) == 0;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Gate 1 float64 reference on R = 4.
+        {
+          const int rr = 4;
+          const size_t nw = size_t(rr) * w_n;
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw * sizeof(float), cudaMemcpyHostToDevice));
+          hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
+                                 d_norm_a, rr, c_n, h_n, TL, false, false, nullptr, false);
+          Vec ref_wide(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)), ref_norm(nw, 0.0);
+          for (int r = 0; r < rr; ++r) {
+            double dot = 0.0;
+            for (int i = 0; i < h_n; ++i) dot += v_in[size_t(r) * h_n + i] * v_srot[i];
+            const double gate = ops::sigmoid(dot);
+            Vec x_moe(size_t(h_n), 0.0);
+            for (int i = 0; i < h_n; ++i) {
+              double sum = 0.0;
+              for (int k = 0; k < k_n; ++k)
+                sum += v_ew[size_t(r) * k_n + k] * v_sl[(size_t(r) * k_n + k) * h_n + i];
+              x_moe[i] = sum + gate * v_sexp[size_t(r) * h_n + i];
+            }
+            for (int c = 0; c < c_n; ++c) {
+              const double g = 2.0 * ops::sigmoid(v_inj[size_t(r) * c_n + c] / c_n);
+              for (int i = 0; i < h_n; ++i)
+                ref_wide[(size_t(r) * c_n + c) * h_n + i] += g * x_moe[i];
+              ops::rmsnorm(&ref_wide[(size_t(r) * c_n + c) * h_n], &v_w[size_t(c) * h_n], h_n, 1e-6, 1.0,
+                           &ref_norm[(size_t(r) * c_n + c) * h_n]);
+            }
+          }
+          const std::string mtag = "hc_moe_scatter_rmsnorm vec4(H=" + std::to_string(h_n) + ",K=" +
+                                   std::to_string(k_n) + (mc.zero_shared ? ",zero_sh" : "") + ")";
+          expect(mtag + " wide vs float64", down(d_wide_a, nw), ref_wide, 1e-5);
+          expect(mtag + " norm vs float64", down(d_norm_a, nw), ref_norm, 1e-5);
+          check_flag(vec4_vs_scalar, mtag + " == 512-thread scalar (0-ULP)");
+          check_flag(gate4_ok, mtag + " Gate 4 R=1,4,8 == R=16 (0-ULP)");
+        }
+
+        // PDL Rule 5 write_late verification on Qwen4 shape (H=2048, K=8, non-zero shared):
+        // AHEAD=false poisons all 6 producer buffers; AHEAD=true poisons down_buf + shared_expert.
+        if (h_n == 2048 && k_n == 8 && !mc.zero_shared) {
+          const int pr = 4;
+          const size_t nw = size_t(pr) * w_n, nw_b = nw * sizeof(float);
+          const size_t nsl_b = size_t(pr) * k_n * h_n * sizeof(float);
+          const size_t new_b = size_t(pr) * k_n * sizeof(float);
+          const size_t nin_b = size_t(pr) * h_n * sizeof(float);
+          const size_t ninj_b = size_t(pr) * c_n * sizeof(float);
+          auto* d_wide_src = up(Vec(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)));
+          auto* d_sl_l = dev<float>(size_t(pr) * k_n * h_n);
+          auto* d_ew_l = dev<float>(size_t(pr) * k_n);
+          auto* d_in_l = dev<float>(size_t(pr) * h_n);
+          auto* d_sexp_l = dev<float>(size_t(pr) * h_n);
+          auto* d_inj_l = dev<float>(size_t(pr) * c_n);
+          auto* d_wide_l = dev<float>(nw);
+
+          Launch Lref{0, &sc_a};
+          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
+          CK(cudaMemset(d_copy_a, 0x5a, nw_b));
+          CK(cudaMemset(d_norm_a, 0xff, nw_b));
+          poison_q8(sc_a, nw);
+          hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
+                                 d_norm_a, pr, c_n, h_n, Lref, true, true, d_inv_a, false);
+          const Q8Rows q_ref = q8_rows_of(sc_a, 0, pr, w_n, true);
+          const auto w_ref_b = copy_bytes(d_wide_a, nw_b), c_ref_b = copy_bytes(d_copy_a, nw_b),
+                     n_ref_b = copy_bytes(d_norm_a, nw_b), i_ref_b = copy_bytes(d_inv_a, ninj_b);
+
+          cudaStream_t lst = late_stream();
+          Launch Llate{lst, &sc_b_buf};
+          Llate.opt = &ko_pdl;
+          bool pdl_moe_ok = true;
+          for (const bool ahead : {false, true}) {
+            poison_q8(sc_b_buf, nw);
+            CK(cudaMemset(d_copy_a, 0x5a, nw_b));
+            CK(cudaMemset(d_norm_a, 0xff, nw_b));
+            CK(cudaMemset(d_inv_b, 0xff, ninj_b));
+            if (!ahead) {
+              const LateSpan spans[6] = {{d_sl_l, d_sl, nsl_b},     {d_ew_l, d_ew, new_b},
+                                         {d_in_l, d_in, nin_b},     {d_sexp_l, d_sexp, nin_b},
+                                         {d_inj_l, d_inj, ninj_b},  {d_wide_l, d_wide_src, nw_b}};
+              write_late(spans, 6, lst);
+            } else {
+              CK(cuda_copy(d_ew_l, d_ew, new_b, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_in_l, d_in, nin_b, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_inj_l, d_inj, ninj_b, cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(d_wide_l, d_wide_src, nw_b, cudaMemcpyDeviceToDevice));
+              const LateSpan spans[2] = {{d_sl_l, d_sl, nsl_b}, {d_sexp_l, d_sexp, nin_b}};
+              write_late(spans, 2, lst);
+            }
+            hc_moe_scatter_rmsnorm(d_sl_l, d_ew_l, k_n, d_in_l, d_srot, d_sexp_l, d_inj_l, d_wide_l, d_copy_a, d_w, 1.f,
+                                   1e-6f, d_norm_a, pr, c_n, h_n, Llate, true, true, d_inv_b, ahead);
+            pdl_moe_ok = pdl_moe_ok && (copy_bytes(d_wide_l, nw_b) == w_ref_b) &&
+                         (copy_bytes(d_copy_a, nw_b) == c_ref_b) && (copy_bytes(d_norm_a, nw_b) == n_ref_b) &&
+                         (copy_bytes(d_inv_b, ninj_b) == i_ref_b) && (q8_rows_of(sc_b_buf, 0, pr, w_n, true) == q_ref);
+          }
+          check_flag(pdl_moe_ok, "hc_moe_scatter_rmsnorm vec4 PDL write_late (ahead=0,1) 0-ULP");
+          for (void* p : std::initializer_list<void*>{d_wide_src, d_sl_l, d_ew_l, d_in_l, d_sexp_l, d_inj_l, d_wide_l})
+            CK(cudaFree(p));
+        }
+
+        for (void* p : std::initializer_list<void*>{d_sl, d_ew, d_in, d_srot, d_sexp, d_inj, d_w, d_wide_a, d_copy_a,
+                                                    d_norm_a, d_inv_a, d_w_p1, d_wide_p1, d_copy_p1, d_norm_p1, d_inv_b,
+                                                    sc_ma, sc_mb})
+          CK(cudaFree(p));
+      }
+    }
+
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.

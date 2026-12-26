@@ -97,6 +97,15 @@ __global__ void __launch_bounds__(512, 2)
   for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) yr[i] = __fmul_rn(xr[i] * inv, offset + wr[i]);
 }
 
+// v = wide + s x, element by element (k_hc_row's `t += inj_scale * x`, k_hc_rows16's `wide + s * x`).
+__device__ __forceinline__ float4 hc_scatter4(float4 v, float s, float4 x) {
+  v.x += s * x.x;
+  v.y += s * x.y;
+  v.z += s * x.z;
+  v.w += s * x.w;
+  return v;
+}
+
 template <int Cache>
 __global__ void __launch_bounds__(512, 2)
     k_hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy,
@@ -184,6 +193,126 @@ __global__ void __launch_bounds__(512, 2)
   if constexpr (Cache >= kNormCache) {
     for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
       put<true>(o, base + i, base + i, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
+  }
+}
+
+// 128-thread float4 form of k_hc_scatter_rmsnorm: thread tid owns elements 4*tid + 512*u + {0,1,2,3} (exact
+// virtual lanes 4*tid + {0,1,2,3} of the 512-thread scalar kernel), reducing via block512_sum_from128 and staging
+// via store_norm_vec4<STAGE> (4x fewer memory transactions, 4-warp barrier, 0-ULP bit-identical).
+// Cache = 4 (hidden <= 2048), 5 (hidden <= 2560), or 8 (hidden > 2560, streaming tail past 4096).
+// PDL Rule 5: only static norm weights w carry __restrict__; producer-written buffers (x_scat, inject, wide) are
+// plain pointers read strictly after pdl_wait().
+template <NormStage STAGE, int Cache>
+__global__ void __launch_bounds__(128, 2)
+    k_hc_scatter_rmsnorm_vec4(const float* x_scat, const float* inject, float* wide, float* wide_copy,
+                              const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden,
+                              float* inv_rms_out) {
+  const int tid = int(threadIdx.x);
+  const int c = int(blockIdx.x), r = int(blockIdx.y);
+  const int W = streams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+  const int base_off = 4 * tid;
+
+  // Preload static norm weights and fold offset + w while the previous kernel finishes (PDL overlap).
+  float4 wg[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = base_off + u * 512;
+    if (i < hidden) {
+      const float4 wf = *reinterpret_cast<const float4*>(wr + i);
+      wg[u] = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
+                          __fadd_rn(offset, wf.w));
+    }
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  // Issue all cached row reads in flight before any scatter stores (the compiler cannot prove wide, wide_copy and
+  // x_scat do not alias).
+  const float* xr = x_scat ? (x_scat + size_t(r) * hidden) : nullptr;
+  const float inj = xr ? inject[size_t(r) * streams + c] : 0.f;
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 xv[Cache], sv[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = base_off + u * 512;
+    const bool in = i < hidden;
+    xv[u] = in ? *reinterpret_cast<const float4*>(wide + base + i) : zero;
+    sv[u] = (xr && in) ? *reinterpret_cast<const float4*>(xr + i) : zero;
+  }
+  const float inj_scale = xr ? (2.f / (1.f + expf(-inj / streams))) : 0.f;
+  if (xr) {
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) {
+      const int i = base_off + u * 512;
+      if (i < hidden) {
+        const float4 v = hc_scatter4(xv[u], inj_scale, sv[u]);
+        *reinterpret_cast<float4*>(wide + base + i) = v;
+        if (wide_copy) *reinterpret_cast<float4*>(wide_copy + base + i) = v;
+        xv[u] = v;
+      }
+    }
+  }
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    if (base_off + u * 512 < hidden) {
+      const float4 v = xv[u];
+      s0 = __fmaf_rn(v.x, v.x, s0);
+      s1 = __fmaf_rn(v.y, v.y, s1);
+      s2 = __fmaf_rn(v.z, v.z, s2);
+      s3 = __fmaf_rn(v.w, v.w, s3);
+    }
+  }
+  if constexpr (Cache >= 8) {
+    for (int i = base_off + Cache * 512; i < hidden; i += 512) {
+      float4 v = *reinterpret_cast<const float4*>(wide + base + i);
+      if (xr) {
+        v = hc_scatter4(v, inj_scale, *reinterpret_cast<const float4*>(xr + i));
+        *reinterpret_cast<float4*>(wide + base + i) = v;
+        if (wide_copy) *reinterpret_cast<float4*>(wide_copy + base + i) = v;
+      }
+      s0 = __fmaf_rn(v.x, v.x, s0);
+      s1 = __fmaf_rn(v.y, v.y, s1);
+      s2 = __fmaf_rn(v.z, v.z, s2);
+      s3 = __fmaf_rn(v.w, v.w, s3);
+    }
+  }
+  __shared__ float sh[16];
+  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / hidden + eps);
+  if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
+  const int col_base = c * hidden;
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    if (u * 512 < hidden) {
+      const int i = base_off + u * 512;
+      const bool active = i < hidden;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      if (active) {
+        a0 = rms_value_gain(xv[u].x, inv, wg[u].x);
+        a1 = rms_value_gain(xv[u].y, inv, wg[u].y);
+        a2 = rms_value_gain(xv[u].z, inv, wg[u].z);
+        a3 = rms_value_gain(xv[u].w, inv, wg[u].w);
+      }
+      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+    }
+  }
+  if constexpr (Cache >= 8) {
+    for (int stride = Cache * 512; stride < hidden; stride += 512) {
+      const int i = stride + base_off;
+      const bool active = i < hidden;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      if (active) {
+        const float4 v = *reinterpret_cast<const float4*>(wide + base + i);
+        const float4 wf = *reinterpret_cast<const float4*>(wr + i);
+        a0 = rms_value<true>(v.x, inv, offset, wf.x);
+        a1 = rms_value<true>(v.y, inv, offset, wf.y);
+        a2 = rms_value<true>(v.z, inv, offset, wf.z);
+        a3 = rms_value<true>(v.w, inv, offset, wf.w);
+      }
+      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+    }
   }
 }
 
@@ -384,6 +513,253 @@ __global__ void __launch_bounds__(512, 2)
     const int i = tid + u * 512;
     if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
   }
+}
+
+// 128-thread float4 form of k_hc_moe_scatter_rmsnorm (hidden <= 2048, H4 <= 512, 4 warps, ZERO s_x[2048] SMEM):
+// thread tid (warp w = tid >> 5, lane l = tid & 31) owns the 4 float4 stripes i4 = tid + 128*u (u = 0..3), which are:
+// - virtual dot lanes i4 = 32*(4*u + w) + l of k_moe_weighted_sum_shared_vec4 / k_hc_moe_scatter_rmsnorm, so
+//   warp_sum on each stripe u writes sh_dot[4*u + w] identically to 512-thread block512_sum (100% coalesced, 0-ULP);
+// - elements 4*tid + 512*u + {0,1,2,3} of both the MoE sum and the scatter/RMSNorm, keeping x_moe in registers
+//   (zero s_x[2048] SMEM, zero transpose barrier), reducing RMS via block512_sum_from128 and staging via
+//   store_norm_vec4<STAGE> (0-ULP bit-identical, strictly R-independent).
+// PDL Rule 5: only static weights (shared_router, w) carry __restrict__; all producer-written buffers (down_buf, ew,
+// moe_input, shared_expert, inject, wide) are plain pointers, and AHEAD reads only the exact subset
+// k_hc_moe_scatter_rmsnorm<true> reads before pdl_wait() (ew, moe_input, inject, wide).
+template <bool AHEAD, NormStage STAGE>
+__global__ void __launch_bounds__(128, 2)
+    k_hc_moe_scatter_rmsnorm_vec4(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                                  const float* __restrict__ shared_router, const float* shared_expert,
+                                  const float* inject, float* wide, float* wide_copy, const float* __restrict__ w,
+                                  float offset, float eps, Out o, int streams, int hidden, float* inv_rms_out) {
+  static_assert(kMoeRouteMaxTopK <= 128, "128-thread CTA loads all top_k weights in one step");
+  const int tid = int(threadIdx.x);
+  const int lane = tid & 31, warp = tid >> 5;
+  const int c = int(blockIdx.x), r = int(blockIdx.y);
+  const int H4 = hidden >> 2;
+  const int W = streams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+  const float4* r4 = reinterpret_cast<const float4*>(shared_router);
+  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
+  const int base_off = 4 * tid;
+
+  // Preload static norm weights (folded with offset) and shared-router weights before pdl_wait (PDL overlap).
+  float4 wg[4], rv[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i4 = tid + u * 128;
+    if (i4 < H4) {
+      const float4 wf = *reinterpret_cast<const float4*>(wr + 4 * i4);
+      wg[u] = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
+                          __fadd_rn(offset, wf.w));
+      rv[u] = r4[i4];
+    } else {
+      rv[u] = zero;
+    }
+  }
+  if constexpr (!AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+  }
+
+  __shared__ float s_w[kMoeRouteMaxTopK];
+  __shared__ float sh_dot[16];
+  __shared__ float sh_rms[16];
+  if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
+
+  const size_t row4 = size_t(r) * H4;
+  const size_t db_row4 = size_t(r) * top_k * H4;
+  const float4* in4 = reinterpret_cast<const float4*>(moe_input) + row4;
+  const float4* exp4 = reinterpret_cast<const float4*>(shared_expert) + row4;
+  const float4* down4 = reinterpret_cast<const float4*>(down_buf) + db_row4;
+
+  // Issue inputs in flight before the gate barrier: moe_input, inject, wide (and when !AHEAD, shared_expert too).
+  float4 iv[4], xv[4], ev[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i4 = tid + u * 128;
+    const bool in = i4 < H4;
+    iv[u] = in ? in4[i4] : zero;
+    xv[u] = in ? *reinterpret_cast<const float4*>(wide + base + 4 * i4) : zero;
+    if constexpr (!AHEAD) ev[u] = in ? exp4[i4] : zero;
+  }
+  const float inj = inject[size_t(r) * streams + c];
+  const float inj_scale = 2.f / (1.f + expf(-inj / streams));
+
+  // 0-ULP shared_router . moe_input reduction in exact 512-thread block512_sum order:
+  // stripe u on physical warp `warp` is virtual warp `4 * u + warp` (lanes 0..31 match 1-to-1).
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    float d = 0.f;
+    if (tid + u * 128 < H4) {
+      d = __fmaf_rn(iv[u].x, rv[u].x, d);
+      d = __fmaf_rn(iv[u].y, rv[u].y, d);
+      d = __fmaf_rn(iv[u].z, rv[u].z, d);
+      d = __fmaf_rn(iv[u].w, rv[u].w, d);
+    }
+    d = warp_sum(d);
+    if (lane == 0) sh_dot[4 * u + warp] = d;
+  }
+  // Synchronizes both sh_dot and s_w before weighted expert accumulation.
+  __syncthreads();
+  const float gate = 1.f / (1.f + expf(-warp_sum(lane < 16 ? sh_dot[lane] : 0.f)));
+
+  if constexpr (AHEAD) {
+    pdl_wait();
+    pdl_trigger();
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i4 = tid + u * 128;
+      ev[u] = i4 < H4 ? exp4[i4] : zero;
+    }
+  }
+
+  // Exact k = 0..top_k-1 FMA order per element across all 4 stripes (in registers; zero s_x[2048] SMEM).
+  float4 total[4] = {zero, zero, zero, zero};
+  int k = 0;
+  for (; k + 1 < top_k; k += 2) {
+    const float wk0 = s_w[k], wk1 = s_w[k + 1];
+    const float4* dk0 = down4 + size_t(k) * H4;
+    const float4* dk1 = down4 + size_t(k + 1) * H4;
+    float4 d0[4], d1[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i4 = tid + u * 128;
+      const bool in = i4 < H4;
+      d0[u] = in ? dk0[i4] : zero;
+      d1[u] = in ? dk1[i4] : zero;
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      total[u].x = __fmaf_rn(wk0, d0[u].x, total[u].x);
+      total[u].y = __fmaf_rn(wk0, d0[u].y, total[u].y);
+      total[u].z = __fmaf_rn(wk0, d0[u].z, total[u].z);
+      total[u].w = __fmaf_rn(wk0, d0[u].w, total[u].w);
+      total[u].x = __fmaf_rn(wk1, d1[u].x, total[u].x);
+      total[u].y = __fmaf_rn(wk1, d1[u].y, total[u].y);
+      total[u].z = __fmaf_rn(wk1, d1[u].z, total[u].z);
+      total[u].w = __fmaf_rn(wk1, d1[u].w, total[u].w);
+    }
+  }
+  if (k < top_k) {
+    const float wk = s_w[k];
+    const float4* dk = down4 + size_t(k) * H4;
+    float4 d0[4];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int i4 = tid + u * 128;
+      d0[u] = i4 < H4 ? dk[i4] : zero;
+    }
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      total[u].x = __fmaf_rn(wk, d0[u].x, total[u].x);
+      total[u].y = __fmaf_rn(wk, d0[u].y, total[u].y);
+      total[u].z = __fmaf_rn(wk, d0[u].z, total[u].z);
+      total[u].w = __fmaf_rn(wk, d0[u].w, total[u].w);
+    }
+  }
+
+  // Add gated shared expert, scatter into wide (and optional wide_copy), and accumulate RMS sum-of-squares.
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const int i = base_off + u * 512;
+    if (i < hidden) {
+      const float4 x_moe = make_float4(__fmaf_rn(gate, ev[u].x, total[u].x), __fmaf_rn(gate, ev[u].y, total[u].y),
+                                       __fmaf_rn(gate, ev[u].z, total[u].z), __fmaf_rn(gate, ev[u].w, total[u].w));
+      const float4 v = hc_scatter4(xv[u], inj_scale, x_moe);
+      *reinterpret_cast<float4*>(wide + base + i) = v;
+      if (wide_copy) *reinterpret_cast<float4*>(wide_copy + base + i) = v;
+      xv[u] = v;
+      s0 = __fmaf_rn(v.x, v.x, s0);
+      s1 = __fmaf_rn(v.y, v.y, s1);
+      s2 = __fmaf_rn(v.z, v.z, s2);
+      s3 = __fmaf_rn(v.w, v.w, s3);
+    }
+  }
+  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh_rms) / hidden + eps);
+  if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
+  const int col_base = c * hidden;
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    if (u * 512 < hidden) {
+      const int i = base_off + u * 512;
+      const bool active = i < hidden;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      if (active) {
+        a0 = rms_value_gain(xv[u].x, inv, wg[u].x);
+        a1 = rms_value_gain(xv[u].y, inv, wg[u].y);
+        a2 = rms_value_gain(xv[u].z, inv, wg[u].z);
+        a3 = rms_value_gain(xv[u].w, inv, wg[u].w);
+      }
+      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+    }
+  }
+}
+
+// 128-thread float4 form of k_hc_rmsnorm_spread (no-scatter decode path: 4x fewer LDGs, 4-warp barrier,
+// block512_sum_from128 + store_norm_vec4<STAGE>, 0-ULP bit-identical).
+// PDL Rule 5: only static norm weights w carry __restrict__; producer-written wide is read strictly after pdl_wait().
+template <NormStage STAGE>
+__global__ void __launch_bounds__(128, 2)
+    k_hc_rmsnorm_spread_vec4(const float* wide, const float* __restrict__ w, float offset, float eps, Out o,
+                             int streams, int hidden, float* inv_rms_out) {
+  const int tid = int(threadIdx.x);
+  const int c = int(blockIdx.x), seg = int(blockIdx.y), r = int(blockIdx.z);
+  const int base_off = 4 * tid;
+  const int i = seg * 512 + base_off;
+  const int W = streams * hidden;
+  const size_t base = size_t(r) * W + size_t(c) * hidden;
+  const bool active = i < hidden;
+  float4 wg = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (active) {
+    const float4 wf = *reinterpret_cast<const float4*>(w + size_t(c) * hidden + i);
+    wg = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
+                     __fadd_rn(offset, wf.w));
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  const float* xr = wide + base;
+  constexpr int kSpreadCache = 8;
+  float4 xv[kSpreadCache];
+#pragma unroll
+  for (int u = 0; u < kSpreadCache; ++u) {
+    const int j = base_off + u * 512;
+    if (j < hidden) xv[u] = *reinterpret_cast<const float4*>(xr + j);
+  }
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  float4 xval = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int u = 0; u < kSpreadCache; ++u) {
+    if (base_off + u * 512 < hidden) {
+      const float4 v = xv[u];
+      s0 = __fmaf_rn(v.x, v.x, s0);
+      s1 = __fmaf_rn(v.y, v.y, s1);
+      s2 = __fmaf_rn(v.z, v.z, s2);
+      s3 = __fmaf_rn(v.w, v.w, s3);
+      if (u == seg) xval = v;
+    }
+  }
+  for (int j = base_off + kSpreadCache * 512; j < hidden; j += 512) {
+    const float4 v = *reinterpret_cast<const float4*>(xr + j);
+    s0 = __fmaf_rn(v.x, v.x, s0);
+    s1 = __fmaf_rn(v.y, v.y, s1);
+    s2 = __fmaf_rn(v.z, v.z, s2);
+    s3 = __fmaf_rn(v.w, v.w, s3);
+    if (j == i) xval = v;
+  }
+  __shared__ float sh[16];
+  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / hidden + eps);
+  if (inv_rms_out && seg == 0 && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
+  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+  if (active) {
+    a0 = rms_value_gain(xval.x, inv, wg.x);
+    a1 = rms_value_gain(xval.y, inv, wg.y);
+    a2 = rms_value_gain(xval.z, inv, wg.z);
+    a3 = rms_value_gain(xval.w, inv, wg.w);
+  }
+  store_norm_vec4<STAGE>(o, r, W, W, c * hidden + i, a0, a1, a2, a3, active);
 }
 
 // Multi-CTA per-stream RMSNorm when no in-place scatter writes to `wide` (race-free, bit-identical to k_hc_rmsnorm).
@@ -1421,14 +1797,6 @@ __device__ __forceinline__ float4 bf16x4_to_float4(uint2 raw) {
 __device__ __forceinline__ uint2 float4_to_bf16x4(float4 v) {
   return make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
 }
-// v = wide + s x, element by element (k_hc_row's `t += inj_scale * x`, k_hc_rows16's `wide + s * x`).
-__device__ __forceinline__ float4 hc_scatter4(float4 v, float s, float4 x) {
-  v.x += s * x.x;
-  v.y += s * x.y;
-  v.z += s * x.z;
-  v.w += s * x.w;
-  return v;
-}
 
 // k_hc_row on bf16 streams with each thread's values four consecutive ones: thread t owns elements 4 i4 .. 4 i4 + 3,
 // i4 = t + 512 k (k < K4, i4 < hidden / 4), read and written 8 bytes (streams), 16 bytes (x, weights, also) at a
@@ -1847,6 +2215,7 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
   if (stage && q8 && hidden % 32 != 0)
     throw std::runtime_error("hc_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
   if (!stage && !hc_norm) throw std::runtime_error("hc_scatter_rmsnorm: no output (hc_norm null and nothing staged)");
+  if (rows <= 0) return;
   Out o{};
   if (stage) {
     o = split_out(L, rows, streams * hidden, q8);
@@ -1854,13 +2223,39 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
   } else {
     o.y = hc_norm;
   }
+  const NormStage st = norm_stage_of(o);
+  const bool out_vec4 = hidden > 0 && norm_aligned(wide, 16) && norm_aligned(w, 16) &&
+                        norm_out_aligned_vec4(o, st, streams * hidden, hidden);
   if (!x_scat && rows <= 16) {
-    launch_dependent(k_hc_rmsnorm_spread, dim3(streams, ceil_div(hidden, 512), rows), dim3(512), L, wide, w, offset,
-                     eps, o, streams, hidden, inv_rms_out);
+    const dim3 grid(streams, ceil_div(hidden, 512), rows);
+    if (out_vec4) {
+      norm_stage_visit(st, [&](auto s_tag) {
+        launch_dependent(k_hc_rmsnorm_spread_vec4<decltype(s_tag)::value>, grid, dim3(128), L, wide, w, offset, eps, o,
+                         streams, hidden, inv_rms_out);
+      });
+    } else {
+      launch_dependent(k_hc_rmsnorm_spread, grid, dim3(512), L, wide, w, offset, eps, o, streams, hidden, inv_rms_out);
+    }
     return;
   }
   if (hc_row_kernel_takes(rows, streams, hidden, L)) {  // a pass's rows: one CTA a row, the same bits
     launch_hc_row_norm(x_scat, inject, wide, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+    return;
+  }
+  if (out_vec4 && norm_aligned(x_scat, 16) && norm_aligned(wide_copy, 16)) {
+    norm_stage_visit(st, [&](auto s_tag) {
+      constexpr NormStage S = decltype(s_tag)::value;
+      if (hidden <= 2048) {
+        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 4>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
+                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+      } else if (hidden <= 2560) {
+        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 5>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
+                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+      } else {
+        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 8>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
+                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+      }
+    });
     return;
   }
   if (hidden <= 2048) {
@@ -1921,6 +2316,17 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
     o.also = hc_norm;
   } else {
     o.y = hc_norm;
+  }
+  const NormStage st = norm_stage_of(o);
+  if (norm_aligned(wide, 16) && norm_aligned(wide_copy, 16) && norm_aligned(w, 16) &&
+      norm_out_aligned_vec4(o, st, streams * hidden, hidden)) {
+    norm_stage_visit(st, [&](auto s_tag) {
+      constexpr NormStage S = decltype(s_tag)::value;
+      launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm_vec4<true, S> : k_hc_moe_scatter_rmsnorm_vec4<false, S>,
+                       dim3(streams, rows), dim3(128), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
+                       inject, wide, wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+    });
+    return;
   }
   launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm<true> : k_hc_moe_scatter_rmsnorm<false>,
                    dim3(streams, rows), dim3(512), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
