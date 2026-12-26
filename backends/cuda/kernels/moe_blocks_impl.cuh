@@ -668,8 +668,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
     else qs_base[b] = nullptr;
   }
 
-  auto load_unit = [&](typename F::Unit& dst, uint32_t& dst_sc, const uint8_t* wn_p, const uint16_t* dn_p,
-                       uint32_t u_idx) {
+  auto load_unit = [&](typename F::Unit& dst, [[maybe_unused]] uint32_t& dst_sc, const uint8_t* wn_p,
+                       const uint16_t* dn_p, uint32_t u_idx) {
     const size_t blk = size_t(u_idx / uint32_t(GROUPS));
     dst = block_unit<F>(wn_p, dn_p, blk, G);
     if constexpr (EXT_SCALE) dst_sc = block_scales_word<F>(wn_p, dn_p, blk);
@@ -746,27 +746,31 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[c] = 0.f;
 
-#pragma unroll
-        for (int ci = 0; ci < CACHE_U; ++ci) {
-          if (lane + 32 * ci < units) {
-            constexpr int slot = ci % U_CACHED;
+        static_assert(CACHE_U == 2 || CACHE_U == 3, "BT == 1 cached-act fast path expects CACHE_U in {2, 3}");
+        auto step = [&](auto ci_tag) {
+          constexpr int CI = decltype(ci_tag)::value;
+          if (lane + 32 * CI < units) {
+            constexpr int slot = CI % U_CACHED;
 #pragma unroll
             for (int c = 0; c < NC; ++c) {
               uint32_t sc_w = 0u;
               if constexpr (EXT_SCALE) sc_w = sc[slot][c];
               const MoeDecodedCol d = moe_decode_unit<F>(T, raw[slot][c], sc_w, G);
-              moe_dp4a_dot_one<F>(d, cached[ci], acc[c]);
+              moe_dp4a_dot_one<F>(d, cached[CI], acc[c]);
             }
-            if constexpr (ci + U_CACHED < CACHE_U) {
-              if (lane + 32 * (ci + U_CACHED) < units) {
-                const uint32_t u_n = uint32_t(lane + 32 * (ci + U_CACHED));
+            if constexpr (CI + U_CACHED < CACHE_U) {
+              if (lane + 32 * (CI + U_CACHED) < units) {
+                const uint32_t u_n = uint32_t(lane + 32 * (CI + U_CACHED));
 #pragma unroll
                 for (int c = 0; c < NC; ++c)
                   load_unit(raw[slot][c], sc[EXT_SCALE ? slot : 0][EXT_SCALE ? c : 0], wn[c], dn[c], u_n);
               }
             }
           }
-        }
+        };
+        step(std::integral_constant<int, 0>{});
+        step(std::integral_constant<int, 1>{});
+        if constexpr (CACHE_U > 2) step(std::integral_constant<int, 2>{});
         finish_pass(pass, acc);
       }
     } else {

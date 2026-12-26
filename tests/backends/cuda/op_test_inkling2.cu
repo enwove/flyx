@@ -4508,9 +4508,10 @@ void test_moe_gu_units2() {
     }
 
     // Gate 4 row invariance (R = 1 == R in {2, 3, 4, 8, 12, 16}) for both U = 1 and U = 2 across tied and half-tied
-    // routes with half-group sums enabled: directly cross-checks BT = 1 (C = 1, 2-pass cached-act, DIRECT_R1 U = 2
-    // and multi-row nb = 1 U = 1 & U = 2) against BT = 2 (C = 2, 1-pass, PING_PONG == false) and BT = 4 (C = 2,
-    // 1-pass, PING_PONG == true for partial nb = 3 and full nb = 4), for both gated and gateless experts.
+    // routes with half-group sums enabled: directly cross-checks BT = 1 (C = 1, 2-pass cached-act / streaming,
+    // DIRECT_R1 U = 2 and multi-row nb = 1 U = 1 & U = 2) against BT = 2 (C = 2, 1-pass: gated U = 1 PING_PONG,
+    // U = 2 & gateless raw[U][NC]) and BT = 4 (partial nb = 3 & full nb = 4: pair-streaming C = 1 2-pass gated for
+    // U = 1 and C = 2 1-pass gateless for U = 1 & U = 2; gated U = 2 C = 2 1-pass PING_PONG).
     {
       float* q8_r1 = dev<float>(size_t(top_k) * I);
       const Case inv_cases[] = {
