@@ -216,11 +216,11 @@ struct AttnBlock {
   int mrope_interleaved = 0;
   RopeYaRN yarn{};
   bool body_only = false;
-  bool gate = false;           // the q projection is [q (nh*hd) | gate (nh*hd)]
-  bool separate_gate = false;  // gate came from gate_w (FLYX_GATE_SEPARATE); w_in stacks q | gate | k | v
+  bool gate = false;           // has an output gate (fused [q | gate | k | v], or separate [q | k | v | gate])
+  bool separate_gate = false;  // gate came from gate_w (FLYX_GATE_SEPARATE); w_in stacks q | k | v | gate
   Norm norm, q_norm, k_norm;   // q_norm and k_norm share offset and eps; w null: none (Llama's heads as projected)
   Lin w_in, w_out;             // w_in: the projections stacked as above
-  Adapters lora;               // its own adapters on q, [gate if separate_gate], k, v and o
+  Adapters lora;               // its own adapters on q, k, v, [gate if separate_gate] and o
   int kv = -1;                 // its cache (StateTable::kv)
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
@@ -248,9 +248,14 @@ struct AttnBlock {
   Norm post_norm;
   bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
+  int kv_width() const { return kv_shared ? 0 : (v_from_k ? 1 : 2) * nkv * hd; }
   int out_lora_index() const { return separate_gate ? 4 : int(FLYX_LIN_O); }
-  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
-  int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
+  int n_in() const { return q_width() + kv_width() + dsa_key; }
+  // Column offsets in w_in's output: fused gate keeps [q | gate | k | v]; separate gate packs [q | k | v | gate]
+  // so shared-quant q/k/v merge into one contiguous BlockMat run.
+  int k_off() const { return (gate && !separate_gate ? 2 : 1) * nh * hd; }
+  int v_off() const { return k_off() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
+  int gate_off() const { return separate_gate ? nh * hd + kv_width() : nh * hd; }
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};
   }

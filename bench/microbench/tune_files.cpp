@@ -314,12 +314,12 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
                   {{"attn_q.weight", "q"}, {"attn_gate.weight", "gate"}, {"attn_rel.weight", "rel"}},
                   /*require_compatible=*/true);
       } else if (lookup_2d(p + "attn_q.weight")) {
-        // Standard attention: q | [separate gate] | [k] | [v].
+        // Standard attention: q | [k] | [v] | [separate gate].
         try_stack(p, "attn_",
                   {{"attn_q.weight", "q"},
-                   {"attn_gate.weight", "gate"},
                    {"attn_k.weight", "k"},
-                   {"attn_v.weight", "v"}},
+                   {"attn_v.weight", "v"},
+                   {"attn_gate.weight", "gate"}},
                   /*require_compatible=*/false);
       }
       try_stack(p, "ffn_", {{"ffn_gate.weight", "gate"}, {"ffn_up.weight", "up"}}, /*require_compatible=*/false);
@@ -343,7 +343,7 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
                   /*require_compatible=*/false);
       }
       if (lookup_2d(p + "attn.q")) {
-        try_stack(p, "attn.", {{"attn.q", "q"}, {"attn.gate", "gate"}, {"attn.k", "k"}, {"attn.v", "v"}},
+        try_stack(p, "attn.", {{"attn.q", "q"}, {"attn.k", "k"}, {"attn.v", "v"}, {"attn.gate", "gate"}},
                   /*require_compatible=*/false);
       }
       try_stack(p, "mlp.", {{"mlp.gate", "gate"}, {"mlp.up", "up"}}, /*require_compatible=*/false);
@@ -352,7 +352,8 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
         try_stack(p, "attn_",
                   {{"self_attn.q_proj.weight", "q"},
                    {"self_attn.k_proj.weight", "k"},
-                   {"self_attn.v_proj.weight", "v"}},
+                   {"self_attn.v_proj.weight", "v"},
+                   {"self_attn.gate_proj.weight", "gate"}},
                   /*require_compatible=*/false);
       }
       try_stack(p, "mlp_", {{"mlp.gate_proj.weight", "gate"}, {"mlp.up_proj.weight", "up"}},
