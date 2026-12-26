@@ -150,7 +150,8 @@ faster whose replies take longer is rated at what they took. Like renting skis b
 this would spend at most twice what the better of never moving and moving at once would have spent, however long the
 other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
 so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
-prices, so the chooser and the scheduler's batches start from that layout's costs.
+prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
+it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks.
 
 ## Per-request plans
 
