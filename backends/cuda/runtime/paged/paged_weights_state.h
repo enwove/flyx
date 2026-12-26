@@ -282,6 +282,10 @@ struct PagedWeightsState {
   bool head_read_by_context = false;  // drafter_context_reads_head: the head is read outside its own step too
   std::vector<int> drafter_obj_idx;  // dense_objs index of each migrated drafter_weights part
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
+  // Serializes in-place m->blocks / dense_ring pointer mutations between dry segmented capture (seq_size ->
+  // count_round_graphs -> DecodeDenseCaptureBindGuard) and live decode rounds (DecodeDenseRoundGuard / capture).
+  // Lock order: leaf after residency_mu (shared), graph_mu, prefill_mu, and expert_cache.mu.
+  std::mutex dense_ring_mu;
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
   // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
   bool has_decode_sig = false;

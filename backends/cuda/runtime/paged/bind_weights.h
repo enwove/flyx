@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -56,9 +57,10 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
 // Synchronize the binder's internal H2D copy stream (called before unmapping/rebinding resident weight pins).
 void drain_paged_weight_streams(flyx_bmodel* m);
 
-// Number of paged dense_weights objects on `m` (0 when weights are not paged or have no dense layers): used by
-// graphs.cpp to reserve per-segment CUDA graph headroom for flat round plans across any 1..L spill count.
-size_t paged_dense_object_count(const flyx_bmodel* m);
+// Worst-case extra graphed segments (past the 1 whole-round baseline graph) a flat round plan `p` may split into
+// on `m` across any 1..L dense-ring spill / cpu_split assignment (0 when weights are not paged or `p` is adaptive):
+// used by graphs.cpp to reserve per-segment graph and first-fork headroom without double-counting counted segments.
+size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p);
 
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
@@ -174,9 +176,15 @@ struct DecodeDenseSegment {
 
 std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m, const flyx_plan* p, int rows);
 
-// RAII guard for dry segmented graph capture (zero DMA, zero PassMark mutations): binds each segment's ring object
-// directly to its deterministic slot address r.base + (step % 2) * slot_stride, and restores baselines on destruction.
+// Re-arms the surviving decode plan's dense ring after a failed enter_decode/enter_prefill publish that already
+// ran release_pageable_stage() (quiescing the ring) before throwing.  Under residency_mu exclusive.
+void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m);
+
+// RAII guard for dry segmented graph capture (zero DMA, zero PassMark mutations): holds dense_ring_mu, binds each
+// segment's ring object directly to its deterministic slot address r.base + (step % 2) * slot_stride, and restores
+// baselines before releasing dense_ring_mu on destruction.
 struct DecodeDenseCaptureBindGuard {
+  std::unique_lock<std::mutex> ring_lock;
   flyx_bmodel* m = nullptr;
   bool active = false;
 
@@ -188,35 +196,22 @@ struct DecodeDenseCaptureBindGuard {
   ~DecodeDenseCaptureBindGuard() noexcept;
 };
 
-// RAII scope guard pairing decode_dense_round_begin / decode_dense_round_end: finish() ends the round on the normal
-// path (propagating errors), while the destructor restores baselines and marks the round end on exception unwind.
+// RAII scope guard pairing decode_dense_round_begin / decode_dense_round_end under dense_ring_mu: finish() ends the
+// round on the normal path (propagating errors) and releases dense_ring_mu, while the destructor restores baselines,
+// marks the round end, and unlocks on exception unwind.
 struct DecodeDenseRoundGuard {
+  std::unique_lock<std::mutex> ring_lock;
   flyx_bmodel* m = nullptr;
   cudaStream_t st = nullptr;
   bool active = false;
 
   DecodeDenseRoundGuard(flyx_bmodel* model, const flyx_plan* p, size_t begin, size_t end, cudaStream_t stream,
-                        bool enable)
-      : m(model), st(stream), active(enable) {
-    if (active) decode_dense_round_begin(m, p, begin, end, st);
-  }
+                        bool enable);
   DecodeDenseRoundGuard(const DecodeDenseRoundGuard&) = delete;
   DecodeDenseRoundGuard& operator=(const DecodeDenseRoundGuard&) = delete;
 
-  void finish() {
-    if (!active) return;
-    active = false;
-    decode_dense_round_end(m, st);
-  }
-
-  ~DecodeDenseRoundGuard() noexcept {
-    if (!active) return;
-    active = false;
-    try {
-      decode_dense_round_end(m, st);
-    } catch (...) {
-    }
-  }
+  void finish();
+  ~DecodeDenseRoundGuard() noexcept;
 };
 
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights

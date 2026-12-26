@@ -2443,6 +2443,9 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
           m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
         } catch (...) {
         }
+        // release_pageable_stage() quiesced the decode dense ring ahead of enter_decode/enter_prefill; re-arm the
+        // surviving decode plan's ring so subsequent rounds and seq_size() dry captures still have an active ring.
+        paged::restore_decode_dense_ring_after_failed_publish(m);
       }
     }
     const int rc = fail_exception(e, std::string(op) + ": ");

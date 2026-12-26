@@ -13297,13 +13297,18 @@ struct TinyDenseRuntime {
     lay_p2.out_object_cpu_mlp_bytes = cpu_mlp_bytes.data();
     check_ok(api->place_weights(m, &lay_p2));
 
-    const flyx_program prog{FLYX_PHASE_ROUND, 0, 1, int32_t(fx.round_nodes.size()), fx.round_nodes.data()};
+    flyx_program prog{};
+    prog.phase = FLYX_PHASE_ROUND;
+    prog.max_rows = 1;
+    prog.n_nodes = int32_t(fx.round_nodes.size());
+    prog.nodes = fx.round_nodes.data();
     check_ok(api->lower(m, &prog, &rd));
   }
 
-  void publish_decode(const std::vector<flyx::plan::Keep>& layer_keep,
-                      const std::vector<int32_t>& layer_compute,
-                      uint64_t extra_ring_offset = 0) {
+  int publish_decode_rc(const std::vector<flyx::plan::Keep>& layer_keep,
+                        const std::vector<int32_t>& layer_compute,
+                        uint64_t extra_ring_offset = 0,
+                        uint64_t device_budget_bytes = 0) {
     using namespace flyx::plan;
     WalkPlan wp = floor_plan(man);
     wp.keep.assign(man.objects.size(), Keep::resident);
@@ -13338,7 +13343,14 @@ struct TinyDenseRuntime {
     req.phase = flyx::interfaces::ManifestPhase::decode;
     req.rows = req.pass_rows = 1;
     auto flat_dec = flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena, &dec_layout, &dec_layout);
-    check_ok(api->enter_decode(m, flat_dec.c_pass()));
+    flat_dec.header.device_budget_bytes = device_budget_bytes;
+    return api->enter_decode(m, flat_dec.c_pass());
+  }
+
+  void publish_decode(const std::vector<flyx::plan::Keep>& layer_keep,
+                      const std::vector<int32_t>& layer_compute,
+                      uint64_t extra_ring_offset = 0) {
+    check_ok(publish_decode_rc(layer_keep, layer_compute, extra_ring_offset, 0));
   }
 
   struct DecodeRun {
@@ -13560,6 +13572,188 @@ static void test_decode_dense_ring_relocation_bumps_opened_epoch() {
   rt.check_ok(rt.api->graph_stats(seq.get(), &gs1));
   EXPECT(gs1.captured == 2 && gs1.from_graph == 2 && gs1.without_graph == 0);
   EXPECT(tok1 == e_tok1 && std::memcmp(logits1.data(), e_logits1.data(), logits1.size() * sizeof(float)) == 0);
+
+  // Failed publish after release_pageable_stage() quiesced the ring (device_budget_bytes = 1 -> FLYX_ERR_OOM):
+  // MUST re-arm the surviving decode plan's dense ring so subsequent rounds and seq_size() still succeed cleanly.
+  const int fail_rc = rt.publish_decode_rc({Keep::streamed, Keep::streamed}, all_gpu, /*extra_ring_offset=*/0,
+                                           /*device_budget_bytes=*/1);
+  EXPECT(fail_rc != 0);
+  EXPECT(rt.m->paged_streamed_dense_decode && rt.m->paged_weights->dense_ring.base == base0 + 4096);
+  {
+    flyx_seq_layout lay{};
+    lay.max_ctx = 32;
+    lay.device_positions = 32;
+    lay.method = FLYX_KV_READ_ALL;
+    lay.paged_kv = FLYX_PAGED_KV_OFF;
+    flyx_seq_size sz{};
+    rt.check_ok(rt.api->seq_size(rt.m, &lay, &sz));
+    EXPECT(sz.graph_device > 0);
+  }
+  std::vector<float> logits2, e_logits2;
+  const int32_t tok2 = launch_one(rt, seq.get(), &logits2);
+  const int32_t e_tok2 = launch_one(eager, eseq.get(), &e_logits2);
+  flyx_graph_stats gs2{};
+  rt.check_ok(rt.api->graph_stats(seq.get(), &gs2));
+  EXPECT(gs2.from_graph == 3 && gs2.without_graph == 0);
+  EXPECT(tok2 == e_tok2 && std::memcmp(logits2.data(), e_logits2.data(), logits2.size() * sizeof(float)) == 0);
+}
+
+// End-to-end coverage of segmented decode-dense-ring CUDA graphs under:
+//  1) in_flight == 2 pipelining (two rounds queued concurrently on one stream),
+//  2) 2-sequence launch_batch serial fallback,
+//  3) fusion=0 (Gate 2) with cpu_split + streamed dense decode,
+//  4) L = 1 cpu_split make_graph_room fit after load-time single-graph count_round_graphs().
+static void test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room() {
+  if (!flyx::cuda::vmm_supported()) return;
+  using flyx::plan::Keep;
+
+  // 1) in_flight == 2 pipelining + 2) 2-sequence launch_batch serial fallback on 3-layer streamed model.
+  {
+    TinyDenseQ4KFixture fx(3);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx, "moe_situ=exact");
+    eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+
+    const std::vector<Keep> keeps = {Keep::streamed, Keep::resident, Keep::streamed};
+    const std::vector<int32_t> all_gpu(3, FLYX_RES_COMPUTE_GPU);
+    graphed.publish_decode(keeps, all_gpu);
+    eager.publish_decode(keeps, all_gpu);
+
+    // 1) in_flight == 2 steady-state pipelining (4 rounds: launch 0, launch 1, read 0, launch 2, read 1, ...).
+    {
+      const auto ref = eager.run_rounds(4, 0.f, 0);
+      flyx_seq* raw = nullptr;
+      graphed.check_ok(graphed.api->seq_new(graphed.m, 32, &raw));
+      std::unique_ptr<flyx_seq, decltype(graphed.api->seq_free)> seq(raw, graphed.api->seq_free);
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 32;
+      std::vector<int32_t> pipe_toks;
+      graphed.check_ok(graphed.api->launch(graphed.rd, seq.get(), &gen));
+      for (int step = 0; step < 4; ++step) {
+        if (step + 1 < 4) graphed.check_ok(graphed.api->launch(graphed.rd, seq.get(), &gen));
+        flyx_round_result rr{};
+        graphed.check_ok(graphed.api->read(seq.get(), &rr));
+        EXPECT(rr.n_tokens == 1);
+        pipe_toks.push_back(rr.tokens[0]);
+      }
+      std::vector<float> pipe_logits(TinyDenseQ4KFixture::V, 0.f);
+      graphed.check_ok(graphed.api->logits(seq.get(), 0, pipe_logits.data()));
+      flyx_graph_stats gs{};
+      graphed.check_ok(graphed.api->graph_stats(seq.get(), &gs));
+      EXPECT(gs.from_graph == 4 && gs.without_graph == 0);
+      EXPECT(pipe_toks == ref.tokens);
+      EXPECT(std::memcmp(pipe_logits.data(), ref.last_logits.data(), pipe_logits.size() * sizeof(float)) == 0);
+    }
+
+    // 2) 2-sequence launch_batch serial fallback (distinct seeds across 4 rounds).
+    {
+      auto run_batch2 = [](TinyDenseRuntime& rt, std::vector<int32_t>* out_a, std::vector<int32_t>* out_b,
+                           std::vector<float>* log_a, std::vector<float>* log_b, flyx_graph_stats* st_a,
+                           flyx_graph_stats* st_b) {
+        flyx_seq *ra = nullptr, *rb = nullptr;
+        rt.check_ok(rt.api->seq_new(rt.m, 32, &ra));
+        rt.check_ok(rt.api->seq_new(rt.m, 32, &rb));
+        std::unique_ptr<flyx_seq, decltype(rt.api->seq_free)> sa(ra, rt.api->seq_free);
+        std::unique_ptr<flyx_seq, decltype(rt.api->seq_free)> sb(rb, rt.api->seq_free);
+        flyx_gen_params ga{}, gb{};
+        ga.temperature = 0.8f;
+        ga.top_p = 1.f;
+        ga.top_k = 8;
+        ga.seed = 101ull;
+        ga.limit = 32;
+        gb = ga;
+        gb.seed = 202ull;
+        flyx_plan* plans[2] = {rt.rd, rt.rd};
+        flyx_seq* seqs[2] = {sa.get(), sb.get()};
+        const flyx_gen_params* gens[2] = {&ga, &gb};
+        for (int step = 0; step < 4; ++step) {
+          rt.check_ok(rt.api->launch_batch(plans, seqs, gens, 2));
+          flyx_round_result rra{}, rrb{};
+          rt.check_ok(rt.api->read(sa.get(), &rra));
+          rt.check_ok(rt.api->read(sb.get(), &rrb));
+          out_a->push_back(rra.tokens[0]);
+          out_b->push_back(rrb.tokens[0]);
+        }
+        log_a->assign(TinyDenseQ4KFixture::V, 0.f);
+        log_b->assign(TinyDenseQ4KFixture::V, 0.f);
+        rt.check_ok(rt.api->logits(sa.get(), 0, log_a->data()));
+        rt.check_ok(rt.api->logits(sb.get(), 0, log_b->data()));
+        rt.check_ok(rt.api->graph_stats(sa.get(), st_a));
+        rt.check_ok(rt.api->graph_stats(sb.get(), st_b));
+      };
+      std::vector<int32_t> ga_t, gb_t, ea_t, eb_t;
+      std::vector<float> ga_l, gb_l, ea_l, eb_l;
+      flyx_graph_stats ga_s{}, gb_s{}, ea_s{}, eb_s{};
+      run_batch2(graphed, &ga_t, &gb_t, &ga_l, &gb_l, &ga_s, &gb_s);
+      run_batch2(eager, &ea_t, &eb_t, &ea_l, &eb_l, &ea_s, &eb_s);
+      EXPECT(ga_s.from_graph == 4 && ga_s.without_graph == 0);
+      EXPECT(gb_s.from_graph == 4 && gb_s.without_graph == 0);
+      EXPECT(ga_t == ea_t && gb_t == eb_t);
+      EXPECT(std::memcmp(ga_l.data(), ea_l.data(), ga_l.size() * sizeof(float)) == 0);
+      EXPECT(std::memcmp(gb_l.data(), eb_l.data(), gb_l.size() * sizeof(float)) == 0);
+    }
+  }
+
+  // 3) fusion=0 (Gate 2) with cpu_split + streamed dense decode.
+  {
+    TinyDenseQ4KFixture fx(3);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx, "fusion=0,moe_situ=exact");
+    eager.open_and_materialize(fx, "graphs=0,fusion=0,moe_situ=exact");
+
+    const std::vector<Keep> keeps = {Keep::resident, Keep::host_read, Keep::streamed};
+    const std::vector<int32_t> targets = {FLYX_RES_COMPUTE_GPU, FLYX_RES_COMPUTE_CPU, FLYX_RES_COMPUTE_GPU};
+    graphed.publish_decode(keeps, targets);
+    eager.publish_decode(keeps, targets);
+    EXPECT(graphed.m->paged_streamed_dense_decode && graphed.m->paged_any_cpu_dense_decode);
+
+    const auto g_run = graphed.run_rounds(4, 0.f, 0);
+    const auto e_run = eager.run_rounds(4, 0.f, 0);
+    EXPECT(g_run.stats.from_graph == 4 && g_run.stats.without_graph == 0);
+    EXPECT(g_run.seg_count == 4 && g_run.has_eager_mlp_seg);
+    EXPECT(g_run.tokens == e_run.tokens);
+    EXPECT(std::memcmp(g_run.last_logits.data(), e_run.last_logits.data(),
+                       g_run.last_logits.size() * sizeof(float)) == 0);
+  }
+
+  // 4) L = 1 cpu_split make_graph_room fit: count_round_graphs() runs while 100%-resident (single graph), then
+  //    Layer 0 switches to cpu_split (3 graphed segments + 1 eager MLP cut) and must fit inside graph_keep() with
+  //    zero eager fallback.
+  {
+    TinyDenseQ4KFixture fx1(1);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx1, "moe_situ=exact");
+    eager.open_and_materialize(fx1, "graphs=0,moe_situ=exact");
+
+    // Count whole-round single graph via seq_size() while all-resident.
+    graphed.publish_decode({Keep::resident}, {FLYX_RES_COMPUTE_GPU});
+    EXPECT(!graphed.m->paged_streamed_dense_decode && !graphed.m->paged_any_cpu_dense_decode);
+    {
+      flyx_seq_layout lay{};
+      lay.max_ctx = 32;
+      lay.device_positions = 32;
+      lay.method = FLYX_KV_READ_ALL;
+      lay.paged_kv = FLYX_PAGED_KV_OFF;
+      flyx_seq_size sz{};
+      graphed.check_ok(graphed.api->seq_size(graphed.m, &lay, &sz));
+      EXPECT(sz.graph_device > 0);
+    }
+
+    // Switch L0 to cpu_split -> [Embed], [L0.Attn], [L0.Mlp eager], [Head+Accept+Commit+copy_ring] = 4 segments
+    // (3 graphed = 2 extra segments past load-time single-graph count).
+    graphed.publish_decode({Keep::host_read}, {FLYX_RES_COMPUTE_CPU});
+    eager.publish_decode({Keep::host_read}, {FLYX_RES_COMPUTE_CPU});
+    EXPECT(graphed.m->paged_streamed_dense_decode && graphed.m->paged_any_cpu_dense_decode);
+
+    const auto g_run = graphed.run_rounds(4, 0.f, 0);
+    const auto e_run = eager.run_rounds(4, 0.f, 0);
+    EXPECT(g_run.stats.from_graph == 4 && g_run.stats.without_graph == 0);
+    EXPECT(g_run.seg_count == 4 && g_run.has_eager_mlp_seg);
+    EXPECT(g_run.tokens == e_run.tokens);
+    EXPECT(std::memcmp(g_run.last_logits.data(), e_run.last_logits.data(),
+                       g_run.last_logits.size() * sizeof(float)) == 0);
+  }
 }
 
 int main() {
@@ -13731,6 +13925,8 @@ int main() {
   run("test_decode_dense_ring_cpu_split_segmented_graphs_parity",
       test_decode_dense_ring_cpu_split_segmented_graphs_parity);
   run("test_decode_dense_ring_relocation_bumps_opened_epoch", test_decode_dense_ring_relocation_bumps_opened_epoch);
+  run("test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room",
+      test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

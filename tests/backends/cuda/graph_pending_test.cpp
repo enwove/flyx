@@ -382,12 +382,16 @@ void dense_ring_headroom() {
   make_dry(s, &m);
   const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
   const size_t count = size_t(1) << 20;
+  constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
+  constexpr size_t kPerSeg = kGraphBytes + kSegForkSurcharge;
 
-  flyx_plan flat_plain{}, flat_wide{}, adaptive{};
+  flyx_plan flat_plain{}, flat_wide{}, flat_over_max{}, adaptive{};
   make_round(flat_plain, &m, 4);
   flat_plain.width = 0;
   make_round(flat_wide, &m, 4);
   flat_wide.width = 3;
+  make_round(flat_over_max, &m, 4);
+  flat_over_max.width = FLYX_MAX_ROWS;  // rows = FLYX_MAX_ROWS + 1 > FLYX_MAX_ROWS: no CPU-MLP cuts, not batch-eligible
   adaptive.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, 7, 0});
   adaptive.block.push_back(&m.blocks[4]);
   adaptive.impl.push_back(nullptr);
@@ -396,42 +400,69 @@ void dense_ring_headroom() {
   adaptive.has_draft = true;
   adaptive.checkpoints = {1, 3, 7};
 
-  for (flyx_plan* p : {&flat_plain, &flat_wide, &adaptive}) {
+  for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive}) {
     plan_lowered(&m, p);
     plan_counted(&m, p, count, m.gather_flips.load());
   }
 
   // Without paged_weights: zero segmented headroom.
   const GraphRoom base = graph_keep_parts(s, false);
-  const size_t expected_base_own = 2 * (count + heads) + (count + 3 * heads);
+  const size_t expected_base_own = 3 * (count + heads) + (count + 3 * heads);
   require(base.own == expected_base_own && base.batch == count + heads,
           "dense_ring_headroom: baseline without paged_weights adds zero extra bytes");
 
-  // With paged_weights holding embed_weights + head_weights + 5 dense_weights:
-  // only dense_weights objects add D * kGraphBytes per flat round plan to `own` (never to `batch` or adaptive plans).
+  // 1) Pure streamed dense model (embed + head + 5 dense_weights, none CPU-MLP capable):
+  //    each flat round plan adds 5 * (kGraphBytes + (kGraphForkBytes - kGraphForkMoreBytes)) to `own`
+  //    (never to `batch` or adaptive plans).
   m.paged_weights.reset(new paged::PagedWeightsState);
-  auto add_obj = [&](paged::ObjectClass kind, int layer) {
+  auto add_obj = [&](paged::ObjectClass kind, int layer, size_t cpu_hi = 0) {
     paged::DenseObject o;
     o.kind = kind;
     o.layer_index = layer;
+    o.cpu_lo = 0;
+    o.cpu_hi = cpu_hi;
     m.paged_weights->dense_objs.push_back(std::move(o));
   };
   add_obj(paged::ObjectClass::embed_weights, -1);
   add_obj(paged::ObjectClass::head_weights, -1);
   for (int l = 0; l < 5; ++l) add_obj(paged::ObjectClass::dense_weights, l);
 
-  const GraphRoom paged_parts = graph_keep_parts(s, false);
-  const size_t per_flat_extra = size_t(5) * kGraphBytes;
-  require(paged_parts.own == expected_base_own + 2 * per_flat_extra,
-          "dense_ring_headroom: flat round plans add dense_objs_count * kGraphBytes each to own");
-  require(paged_parts.batch == base.batch,
+  const GraphRoom streamed_parts = graph_keep_parts(s, false);
+  require(streamed_parts.own == expected_base_own + 3 * (size_t(5) * kPerSeg),
+          "dense_ring_headroom: pure streamed flat plans reserve D * (kGraphBytes + fork surcharge) each");
+  require(streamed_parts.batch == base.batch,
           "dense_ring_headroom: batch graph share is unaffected by segmented headroom");
-  const GraphRoom paged_room = graph_room(s, false);
-  require(paged_room.own == paged_parts.own + paged_parts.own / kGraphPoolPart &&
-              paged_room.batch == paged_parts.batch + paged_parts.batch / kGraphPoolPart,
+  const GraphRoom streamed_room = graph_room(s, false);
+  require(streamed_room.own == streamed_parts.own + streamed_parts.own / kGraphPoolPart &&
+              streamed_room.batch == streamed_parts.batch + streamed_parts.batch / kGraphPoolPart,
           "dense_ring_headroom: graph_room applies pool slack over segmented headroom");
 
-  for (flyx_plan* p : {&flat_plain, &flat_wide, &adaptive}) forget_graphs(&m, p);
+  // 2) cpu_split capable layers: mark 3 of the 5 dense_weights as CPU-MLP capable (cpu_hi > cpu_lo).
+  //    Narrow flat plans (rows <= FLYX_MAX_ROWS) can split post-MLP nodes/tail -> (5 + 3) = 8 extra segments each;
+  //    wide flat plans (rows > FLYX_MAX_ROWS) never run eager CPU MLP -> still 5 extra segments.
+  for (size_t i = 2; i < 5; ++i) m.paged_weights->dense_objs[i].cpu_hi = 4096;
+  const GraphRoom cpu_parts = graph_keep_parts(s, false);
+  const size_t expected_cpu_extra = 2 * (size_t(8) * kPerSeg) + size_t(5) * kPerSeg;
+  require(cpu_parts.own == expected_base_own + expected_cpu_extra && cpu_parts.batch == base.batch,
+          "dense_ring_headroom: cpu_split adds extra segments for rows <= FLYX_MAX_ROWS and not wide plans");
+
+  // 3) Avoid double-counting when a plan was already counted while segmented: recount flat_plain with
+  //    3 extra graphed segments and 2 extra forked segments already priced inside `count`.
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, /*extra_segs=*/3, /*extra_fork_segs=*/2);
+  const GraphRoom partial_parts = graph_keep_parts(s, false);
+  const size_t flat_plain_rem = (8 - 3) * kGraphBytes + (8 - 2) * kSegForkSurcharge;
+  require(partial_parts.own == expected_base_own + flat_plain_rem + size_t(8) * kPerSeg + size_t(5) * kPerSeg,
+          "dense_ring_headroom: subtracts already-counted extra segments and forked segments without double-counting");
+
+  // Counted at full worst-case segmentation (8 extra segments, 8 extra forked segments): 0 remaining headroom.
+  m.gather_flips.fetch_add(1);
+  plan_counted(&m, &flat_plain, count, m.gather_flips.load(), false, /*extra_segs=*/8, /*extra_fork_segs=*/8);
+  const GraphRoom full_parts = graph_keep_parts(s, false);
+  require(full_parts.own == expected_base_own + size_t(8) * kPerSeg + size_t(5) * kPerSeg,
+          "dense_ring_headroom: fully segmented count adds zero redundant headroom");
+
+  for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive}) forget_graphs(&m, p);
 }
 
 void refusals() {

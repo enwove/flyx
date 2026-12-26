@@ -774,6 +774,8 @@ struct GraphSize {
   size_t params_unknown = 0;  // kernels whose parameters the driver did not say (priced at kGraphParamBytes)
   size_t bodies = 0;          // graphs its nodes hold (a conditional node's bodies), each priced as a graph
   size_t bodies_unknown = 0;  // conditional nodes whose bodies the driver did not give (priced as the node alone)
+  size_t extra_graph_segs = 0;  // segmented round graphs: graphed segments past the first (0 for whole-round)
+  size_t extra_fork_segs = 0;   // segmented round graphs: forked graphed segments past the first (0 for whole-round)
 };
 // A session's room holds a graph of every round plan lowered (graph_keep: an adaptive plan's conditional graph only
 // where the session's rounds may stop on the device, and once it is counted never both it and its drafter's plans of
@@ -812,6 +814,8 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
   size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
+  size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
+  size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   // bytes are a session's round whose head chose one way (Pass::choose): its room until seq_size counts the round
@@ -1344,7 +1348,7 @@ struct flyx_bmodel : ModelAllocations {
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
   // Lock order: residency_mu, batch->mu, graph_mu, prefill_mu, the expert cache's (paged::ExpertCacheTurn),
-  // active_seqs_mu.
+  // dense_ring_mu (DecodeDenseCaptureBindGuard / DecodeDenseRoundGuard; leaf), active_seqs_mu.
   std::mutex prefill_mu;
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
@@ -3039,7 +3043,8 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 // A captured graph's bytes as the plan's count, where the plan has none, one of fewer `flips` (the model's
 // gather_flips as the caller read them ahead of the capture), or one of a round whose head chose one way where this
 // graph's chooses either (one_way: its head chose its request's way alone, PlanGraph::one_way).
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false);
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false,
+                  size_t extra_segs = 0, size_t extra_fork_segs = 0);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 // The drafter block whose adaptive graph runs flat plan p's rounds on s (a chain of its drafts no wider than a counted

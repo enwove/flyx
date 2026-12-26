@@ -282,6 +282,37 @@ void dense_layers_where_they_run() {
   const double st4 = price(4), st16 = price(16);
   check(st4 > res4 && std::fabs((st16 - st4) - (res16 - res4)) < 0.25 * st4,
         "streamed layers: their copies, whatever the rows (" + ms(st4) + ", " + ms(st16) + " at 4, 16 rows)");
+
+  // Per-segment launch overhead under segmented CUDA graphs scales with offloaded segments (1 per streamed visit,
+  // 2 per CPU-MLP visit) at 2 * gpu_launch_overhead_ms per segment, rather than every step in the model.
+  // Use fast link rates so ring copies stay hidden behind compute (isolating floor_ms + segmented launch_ms cleanly).
+  {
+    HardwareSpeeds fast = sp;
+    fast.pcie_h2d_bytes_per_ms = 1e12;
+    fast.decode_copy_bytes_per_ms = 1e12;
+    const double delta = 0.05;
+    auto price_fast = [&](const WalkPlan& p, const std::vector<ObjectLocation>& l, double extra_launch) {
+      HardwareSpeeds s = fast;
+      s.gpu_launch_overhead_ms += extra_launch;
+      return price_decode_round({&m, &p, &l, work, nullptr, &s, &fits}, 4, 64).ms;
+    };
+    WalkPlan wp_res;
+    wp_res.keep.assign(m.objects.size(), Keep::resident);
+    std::vector<ObjectLocation> loc_res(m.objects.size(), ObjectLocation::resident);
+    const double res_d = price_fast(wp_res, loc_res, delta) - price_fast(wp_res, loc_res, 0.0);
+
+    const double st_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
+    check(std::fabs((st_d - res_d) - 4.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 streamed layers add 4 * 2 * delta launch overhead beyond step floors");
+
+    for (int i = 0; i < 4; ++i) {
+      wp.keep[size_t(ids[size_t(i)])] = Keep::host_read;
+      locs[size_t(ids[size_t(i)])] = ObjectLocation::host_compute;
+    }
+    const double cpu_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
+    check(std::fabs((cpu_d - res_d) - 8.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 CPU-MLP layers add 2 * 4 * 2 * delta launch overhead beyond step floors");
+  }
 }
 
 void kv_follows_the_step_work() {

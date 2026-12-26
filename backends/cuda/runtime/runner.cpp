@@ -2734,6 +2734,8 @@ bool capture_segmented_round(flyx_seq* s, const RoundPass& r,
   std::vector<CapturedSegment> segs;
   segs.reserve(plan_segs.size());
   GraphSize total{};
+  size_t graphed_segs = 0;
+  size_t forked_segs = 0;
   ResState carry{};
   carry.x_cur = r.ps.v.b.x;
   bool started = false;
@@ -2762,10 +2764,14 @@ bool capture_segmented_round(flyx_seq* s, const RoundPass& r,
     if (!ok) return false;
     started = true;
     const GraphSize gs = graph_size(cs.captured.graph, s->m->graph_prices);
+    ++graphed_segs;
+    if (gs.forks > 0) ++forked_segs;
     total = add_graph_size(total, gs);
     if (load_kernels) load_graph_kernels(cs.captured.graph);
     segs.push_back(std::move(cs));
   }
+  total.extra_graph_segs = graphed_segs > 1 ? graphed_segs - 1 : 0;
+  total.extra_fork_segs = forked_segs > 1 ? forked_segs - 1 : 0;
   if (out_size) *out_size = total;
   if (out_segs) *out_segs = std::move(segs);
   return true;
@@ -3119,7 +3125,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (!captured) {
           failed = true;
         } else {
-          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either);
+          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
+                       size.extra_graph_segs, size.extra_fork_segs);
           if (!make_graph_room(s, size.bytes)) {
             s->graph_retry = s->seq_no + kGraphRecent;
             if (s->m->verbose && !s->graph_short)
@@ -3162,7 +3169,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (!captured) {
           failed = true;
         } else {
-          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either);
+          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
+                       size.extra_graph_segs, size.extra_fork_segs);
           if (!make_graph_room(s, size.bytes)) {
             s->graph_retry = s->seq_no + kGraphRecent;
             if (s->m->verbose && !s->graph_short)

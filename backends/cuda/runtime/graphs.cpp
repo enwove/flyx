@@ -281,7 +281,8 @@ size_t count_gathered_moe(const flyx_bmodel* m, const flyx_plan* p) {
 
 }  // namespace
 
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way) {
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way,
+                  size_t extra_segs, size_t extra_fork_segs) {
   std::lock_guard<std::mutex> lock(m->graph_mu);
   const auto it = m->round_graphs.find(p);
   if (it == m->round_graphs.end()) return;
@@ -292,6 +293,8 @@ void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t fli
   const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
   g.cached_at_count = cached.blocks;
   g.beside_at_count = cached.beside;
+  g.extra_segs_at_count = extra_segs;
+  g.extra_fork_segs_at_count = extra_fork_segs;
   g.counted = true;
   g.one_way = one_way;
   g.gather_flips = flips;
@@ -333,11 +336,14 @@ void count_round_graphs(flyx_bmodel* m) {
   const std::unique_ptr<flyx_seq> scratch(s);
   for (auto& [plan, g] : m->round_graphs)
     if (!current(g)) {
-      g.bytes = round_graph_size(const_cast<flyx_plan*>(plan), s).bytes;
+      const GraphSize sz = round_graph_size(const_cast<flyx_plan*>(plan), s);
+      g.bytes = sz.bytes;
       g.gathered_at_count = count_gathered_moe(m, plan);
       const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
       g.cached_at_count = cached.blocks;
       g.beside_at_count = cached.beside;
+      g.extra_segs_at_count = sz.extra_graph_segs;
+      g.extra_fork_segs_at_count = sz.extra_fork_segs;
       g.counted = true;
       g.one_way = false;
       g.gather_flips = flips;
@@ -496,7 +502,7 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   const bool stops_on_device = may_stop_on_device(s);
   const bool batch_ok = model_supports_batch_graphs(m);
   const bool hybrid_down = m->hybrid_down();
-  const size_t dense_objs_count = paged::paged_dense_object_count(m);
+  constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
   size_t room = 0, batch_most = 0;
   std::unordered_map<int, size_t> auto_adaptive_room, auto_subsumed_flat_room;
   for (const auto& [plan, g] : m->round_graphs) {
@@ -551,9 +557,15 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     }
     if (batch_plan) batch_most = std::max(batch_most, round);
     if (dblk_subsumed >= 0 && !s.page_spill_auto) continue;
-    // Reserve per-segment graph overhead for flat plans on models with paged dense_weights so a later decode publish
-    // spilling 1..L layers into the decode dense ring (or cpu_split) never causes make_graph_room() to reject it.
-    const size_t seg_headroom = !plan->adaptive() ? dense_objs_count * kGraphBytes : 0;
+    // Reserve per-segment graph and first-fork headroom for flat plans on models with paged dense_weights so a later
+    // decode publish spilling 1..L layers into the decode dense ring (or cpu_split, which can split post-MLP nodes /
+    // tail) never causes make_graph_room() to reject it, without double-counting segments already inside g.bytes.
+    const size_t max_extra = paged::paged_dense_max_extra_segments(m, plan);
+    const size_t rem_segs =
+        !g.counted ? max_extra : (max_extra > g.extra_segs_at_count ? max_extra - g.extra_segs_at_count : 0);
+    const size_t rem_fork_segs =
+        !g.counted ? max_extra : (max_extra > g.extra_fork_segs_at_count ? max_extra - g.extra_fork_segs_at_count : 0);
+    const size_t seg_headroom = rem_segs * kGraphBytes + rem_fork_segs * kSegForkSurcharge;
     // Keep room for both gate|up-only and whole-pair graphs (where the load can switch modes) beside each other
     // without evicting during mode switches.
     const size_t solo = (1 + size_t(hybrid_down)) * (round + seg_headroom);
