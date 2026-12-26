@@ -356,6 +356,23 @@ void sleep_us(int64_t us);
 // session over SSH, a Linux console without a display) or the opener did not start.  WSL opens it in Windows.
 bool open_url(const std::string& url);
 
+// Locates an executable `name` (appending ".exe" on Windows when absent): checks `sibling_dir` (executable_dir() for
+// find_executable) first, then absolute entries of `path_env` (PATH for find_executable), skipping empty and relative
+// entries.  Verifies a regular file (and execute permission on POSIX).  Returns the resolved path, or "".
+std::string find_executable_in(const std::string& name, const std::string& sibling_dir, const std::string& path_env);
+std::string find_executable(const std::string& name);
+
+// True when a local desktop can host a native GUI window (false over SSH, under a non-interactive Windows service, or
+// on Linux/WSL without DISPLAY or WAYLAND_DISPLAY).
+bool has_desktop_session();
+
+// Spawns `exe_path` detached with argv = {exe_path, args...}, inheriting the current environment with `env_overrides`
+// applied and `env_unset` removed.  Detached from the parent console/process group with standard handles disconnected
+// or redirected to /dev/null so child output cannot corrupt a terminal dashboard or captured stderr pipe.
+bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::string>& args,
+                        const std::vector<std::pair<std::string, std::string>>& env_overrides,
+                        const std::vector<std::string>& env_unset, std::string* err = nullptr);
+
 // Asks the person at this machine for a folder with the desktop's own dialog, and waits for the answer.  `title` heads
 // the dialog; it opens at `start` ("" for where the desktop puts it).  kFolder: *path is the one chosen.  kUnavailable:
 // no dialog could be shown (a session over SSH, no display, no dialog program), *err says why.

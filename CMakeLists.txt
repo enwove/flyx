@@ -21,6 +21,7 @@ if(FLYX_COMPILER_CACHE)
 endif()
 option(FLYX_STATIC_RUNTIME "Link the C++ runtime statically (release packages need only libc and the driver)" OFF)
 option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends linked in" OFF)
+option(FLYX_BUILD_UI "Build native CPUI console (requires Rust/Cargo)" OFF)
 # The device code's line tables (-lineinfo): which source line each instruction came from, for profilers.  They and
 # the PTX text they point into are most of a build's device code bytes; the release package leaves them out.  They
 # never change the machine code.
@@ -333,6 +334,7 @@ add_custom_target(flyx_version
 add_library(flyx_app_support STATIC
     apps/flyx-server/http_util.cpp apps/flyx-server/model_host.cpp
     apps/flyx-server/request_log.cpp apps/flyx-server/agent_launch.cpp
+    apps/flyx-server/ui_launch.cpp
     apps/flyx-server/gpu_apps.cpp apps/flyx-server/drafter_speeds.cpp
     apps/flyx-server/hub_search.cpp
     apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
@@ -541,6 +543,30 @@ if(FLYX_STANDALONE_EXE)
     target_link_libraries(flyx-standalone PRIVATE flyx_cuda_static)
   endif()
   flyx_program(flyx-standalone)
+endif()
+
+if(FLYX_BUILD_UI)
+  find_program(FLYX_CARGO cargo REQUIRED)
+  set(FLYX_UI_TARGET_DIR "${CMAKE_BINARY_DIR}/flyx-ui-target")
+  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(FLYX_UI_CARGO_FLAGS "")
+    set(FLYX_UI_CARGO_OUT "${FLYX_UI_TARGET_DIR}/debug/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+  else()
+    set(FLYX_UI_CARGO_FLAGS "--release")
+    set(FLYX_UI_CARGO_OUT "${FLYX_UI_TARGET_DIR}/release/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+  endif()
+  add_custom_target(flyx-ui ALL
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${FLYX_UI_TARGET_DIR}"
+            ${FLYX_CARGO} build ${FLYX_UI_CARGO_FLAGS}
+            --manifest-path "${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FLYX_UI_CARGO_OUT}"
+            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}"
+    COMMENT "Building native flyx-ui console"
+    VERBATIM)
+  install(PROGRAMS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}"
+          DESTINATION bin)
 endif()
 
 # ---- install: the layout of the release package ------------------------------------------

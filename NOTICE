@@ -43,6 +43,12 @@ This product includes software developed by third parties:
   Public Domain, Copyright (c) 2017 Sean Barrett. See third_party/stb/LICENSE
   and third_party/stb/README.flyx.md.
 
+  cpui (https://github.com/DEEIX-AI/cpui), Apache License 2.0,
+  Copyright 2026 Chenyme and DEEIX AI (rendering layer cpui-render derived
+  from Winc, https://github.com/DEEIX-AI/Winc, Copyright 2026 Chenyme and
+  DEEIX AI, Apache License 2.0). Pulled via Cargo for the optional native
+  flyx-ui console (not vendored under third_party/).
+
 The dashboard's Integration page names five coding agents by their marks:
 Claude Code (Anthropic), Codex (OpenAI), DeepSeek, OpenCode and Pi. The marks
 are trademarks of their owners, shown only to name those clients; flyx is not

@@ -132,7 +132,8 @@ The switch saves `lan_access` in `serve.json`. It takes effect on the next launc
 | `--exit-on-device-failure` | flag | off | Exit cleanly with status `1` after finishing delivery of in-flight error responses if the scheduler latches a fatal device failure or persistent out-of-memory fault (for process supervisors such as systemd or container orchestrators; without it the server stays running and answers `503` on inference routes and `/health`). Normal `SIGINT`/`SIGTERM` shutdown still exits `0`. |
 | `--threads` | `1..4096` | `64` | HTTP worker threads. A request holds one while it is queued or running, so keep it above `--sessions` + `--queue`; connections past the workers wait (as many again), and the ones past that are closed. |
 | `--no-monitor` | flag | off | Disable terminal dashboard (auto-disabled if stdout is not a TTY). |
-| `--no-browser` | flag | off | Do not auto-open browser dashboard (auto-disabled in SSH/headless sessions). |
+| `--ui` | `auto` \| `native` \| `web` \| `none` | `auto` | Dashboard UI to open once serving. `auto` launches the native `flyx-ui` console when installed beside `flyx` or on `PATH` in a local desktop session, falling back to the browser dashboard otherwise (auto-disabled when non-interactive unless `--ui` is given explicitly). `native` launches `flyx-ui` only and prints a notice without opening a browser if unavailable. `web` always opens the browser dashboard. `none` opens no UI. Cannot be combined with `--no-browser`. |
+| `--no-browser` | flag | off | Same as `--ui none`: do not auto-open the dashboard UI (auto-disabled in SSH/headless sessions; cannot be combined with `--ui`). |
 | `--no-request-log` | flag | off | Disable in-memory ring buffer of last 50 requests (`GET /v1/requests`). |
 | `--no-system-log` | flag | off | Disable in-memory ring buffer of last 2000 stderr lines (`GET /v1/logs`). |
 | `--dashboard-dir` | `DIR` | embedded | Serve dashboard static files from `DIR` (e.g., `apps/flyx-server/dashboard`) before embedded assets. |
@@ -171,6 +172,7 @@ The engine and server register their environment variables in `core/os/env.h`. E
 | `FLYX_DECODE_STREAM` | `0` \| `1` \| `all` | `1` (default): a decode layout may stream the dense layers the GPU does not hold (copied a layer ahead into a two-slot device ring, the rounds then run without captured graphs) where that prices a faster round than reading them in place from pinned memory, or where the pinned budget cannot hold their host copies (the rest then sits in pageable memory and streams). `0`: they are read in place, as before. `all`: every dense layer is streamed in decode, also where the GPU holds it (to test the streamed rounds). The tokens are the same either way (the same bytes reach the same kernels). See [Dense weights off the GPU](design/weight-offload.md#dense-weights-off-the-gpu). |
 | `FLYX_CHAT_NATIVE` | `0` \| `1` | Force Jinja engine (`0`) instead of native chat renderer (`1`, default). |
 | `FLYX_API_KEY` / `FLYX_KEY` | string | Default server API key when `--api-key` is unset. |
+| `FLYX_UI_API_KEY` | string | API key passed by `flyx serve` to the native `flyx-ui` console via its environment (never on the command line); stripped when the server runs without an API key or with `--no-auth`. |
 | `FLYX_MODELS_DIR` | paths (`:` Linux / `;` Win) | Additional local model directories appended to `--models-dir`. |
 | `FLYX_LIB` | path | Explicit `libflyx.so` / `flyx.dll` path for Python `flyx.Engine`. |
 | `CUDA_VISIBLE_DEVICES` | GPU index list | Selects device 0 used by the CUDA backend. |

@@ -121,6 +121,7 @@
         "FLYX_DECODE_STREAM": "",
         "FLYX_API_KEY": "",
         "FLYX_KEY": "",
+        "FLYX_UI_API_KEY": "",
         "FLYX_MODELS_DIR": "",
         "FLYX_SC_CLUSTER": "",
         "FLYX_MOE_VEC": "",

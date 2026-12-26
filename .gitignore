@@ -1,4 +1,5 @@
 build/
+apps/flyx-ui/target/
 *.flyx
 __pycache__/
 *.pyc

@@ -579,6 +579,7 @@ target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMA
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
 flyx_add_unit_test(request_log_test apps/flyx-server/request_log_test.cpp flyx_app_support)
 flyx_add_unit_test(agent_launch_test apps/flyx-server/agent_launch_test.cpp flyx_app_support)
+flyx_add_unit_test(ui_launch_test apps/flyx-server/ui_launch_test.cpp flyx_app_support)
 flyx_add_unit_test(gpu_apps_test apps/flyx-server/gpu_apps_test.cpp flyx_app_support)
 flyx_add_unit_test(http_util_test apps/flyx-server/http_util_test.cpp flyx_app_support)
 
@@ -828,6 +829,7 @@ set_tests_properties(positional_rewind PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME response_store COMMAND response_store_test)
 add_test(NAME request_log COMMAND request_log_test)
 add_test(NAME agent_launch COMMAND agent_launch_test)
+add_test(NAME ui_launch COMMAND ui_launch_test)
 add_test(NAME gpu_apps COMMAND gpu_apps_test)
 add_test(NAME http_util COMMAND http_util_test)
 # Which round next: the drafter's widths by acceptance, lookup rounds, the rest after a poor one (no model).

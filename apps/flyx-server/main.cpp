@@ -17,9 +17,10 @@
 // GET /dashboard and its files under /dashboard/. One thread runs the model; requests queue behind it.
 //
 // On a terminal it draws its dashboard there (monitor.h: the model loading,
-// then the live panel and its log) and opens the page in the desktop's
-// browser once it serves; --no-monitor and --no-browser leave
-// either out, and neither happens when its output is not a terminal.
+// then the live panel and its log) and opens the native console (flyx-ui) or
+// the web dashboard once it serves; --no-monitor and --ui none / --no-browser
+// leave either out, and neither auto-opens when its output is not a terminal
+// (unless --ui is given explicitly).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -44,6 +45,7 @@
 #include "apps/common/numbers.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-server/server.h"
+#include "apps/flyx-server/ui_launch.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -144,7 +146,9 @@ void pause_owned_console() {
                "  --threads N          HTTP worker threads (default 64): one per request in flight, queued or running\n"
                "  --no-monitor         no dashboard on the terminal, the log as it comes (also when the output is\n"
                "                       not a terminal)\n"
-               "  --no-browser         do not open the dashboard page (GET /) in the browser once serving\n"
+               "  --ui MODE            UI to open once serving: auto (default: flyx-ui if installed, else browser),\n"
+               "                       native (flyx-ui only), web (browser only), or none\n"
+               "  --no-browser         same as --ui none (cannot combine with --ui)\n"
                "  --no-request-log     keep no log of requests: by default the last 50 prompts and answers are kept\n"
                "                       in memory (never on disk) for the dashboard, readable from this machine or\n"
                "                       with the API key (GET /v1/requests)\n"
@@ -217,7 +221,9 @@ struct ServeArgs {
   std::string dashboard_dir;  // --dashboard-dir: the page's files read from here first
   int port = flyx::apps::kDefaultPort, threads = flyx::apps::kDefaultHttpThreads;
   bool port_given = false, no_auth = false, exit_on_device_failure = false;
-  bool monitor_wanted = true, browser_wanted = true, request_log = true, system_log = true;
+  bool monitor_wanted = true, request_log = true, system_log = true;
+  UiMode ui_mode = UiMode::Auto;
+  bool ui_explicit = false, no_browser = false;
   EngineOptions eo;
   SchedulerOptions so;
   apps::SamplingOverrides sampling;
@@ -270,7 +276,15 @@ ServeArgs parse_args(int argc, char** argv) {
     else if (f == "--exit-on-device-failure") a.exit_on_device_failure = true;
     else if (f == "--threads") a.threads = apps::whole_flag("--threads", next(), 1, 4096);
     else if (f == "--no-monitor") a.monitor_wanted = false;
-    else if (f == "--no-browser") a.browser_wanted = false;
+    else if (f == "--ui") {
+      const std::string v = next();
+      if (!parse_ui_mode(v, &a.ui_mode)) bad_usage("--ui expects auto, native, web, or none");
+      a.ui_explicit = true;
+    }
+    else if (f == "--no-browser") {
+      a.no_browser = true;
+      a.ui_mode = UiMode::None;
+    }
     else if (f == "--no-request-log") a.request_log = false;
     else if (f == "--no-system-log") a.system_log = false;
     else if (f == "--dashboard-dir") a.dashboard_dir = next();
@@ -283,6 +297,7 @@ ServeArgs parse_args(int argc, char** argv) {
   }
   if (no_think) a.cfg.chat_defaults["enable_thinking"] = false;
   if (a.no_auth && !a.cfg.api_key.empty()) bad_usage("--no-auth cannot be combined with --api-key");
+  if (a.no_browser && a.ui_explicit) bad_usage("--no-browser cannot be combined with --ui");
   if (!a.no_auth && a.cfg.api_key.empty()) a.cfg.api_key = apps::api_key_from_env();
   for (const std::string& d : apps::models_dirs_from_env()) a.models_dirs.push_back(d);
   return a;
@@ -527,10 +542,11 @@ int run(int argc, char** argv) {
     if (args.port_given) break;
     const std::string existing = local_url(host, p);
     if (flyx_running_at(existing)) {
-      const std::string page =
-          existing + "/" + (cfg.api_key.empty() ? "" : "#key=" + httplib::detail::encode_query_param(cfg.api_key));
       if (os::owns_console()) {
-        if (args.browser_wanted) os::open_url(page);
+        if (args.ui_mode != UiMode::None) {
+          const UiLaunchResult r = launch_ui(args.ui_mode, existing, cfg.api_key, /*has_browser_fallback=*/true);
+          if (!r.notice.empty()) os::write_original_stderr("flyx-server: " + r.notice + "\n");
+        }
         os::write_original_stderr("flyx-server: already running at " + existing + "/\n");
         return 0;
       }
@@ -595,11 +611,11 @@ int run(int argc, char** argv) {
   view.key = cfg.api_key;
   view.page = base + "/";
   view.recent_logs = [](size_t n) { return stderr_state->system_log.last(n); };
-  // The key, if any, in the address's fragment: the page keeps it and takes it off the address; it never reaches
-  // the server in a request line.
-  const std::string to_open =
-      view.page + (cfg.api_key.empty() ? "" : "#key=" + httplib::detail::encode_query_param(cfg.api_key));
-  view.open_page = [to_open] { return os::open_url(to_open); };
+  // Pressing `o` in the terminal monitor opens the UI even if startup auto-open was disabled with --no-browser.
+  const UiMode open_mode = args.ui_mode == UiMode::None ? UiMode::Auto : args.ui_mode;
+  view.open_page = [open_mode, base, api_key = cfg.api_key]() -> std::string {
+    return launch_ui(open_mode, base, api_key, /*has_browser_fallback=*/true).notice;
+  };
   g_stop_signal = 0;
   std::atomic<bool> startup_abort{false};
   std::thread dashboard;
@@ -832,10 +848,6 @@ int run(int argc, char** argv) {
     std::fprintf(stderr, "flyx-server: --cors '*' without --api-key: any web page opened in a browser that reaches this "
                          "server can use the model\n");
   if (remembered && !models.start(later, &err)) std::fprintf(stderr, "flyx-server: %s\n", err.c_str());
-  if (args.browser_wanted && interactive) {
-    if (os::open_url(to_open)) std::fprintf(stderr, "flyx-server: opened the dashboard in the browser\n");
-    else std::fprintf(stderr, "flyx-server: no browser to open the dashboard in here (an SSH session, no display)\n");
-  }
   std::atomic<bool> listener_done{false};
   std::thread serving_thread([&http, &listener_done] {
     http.listen_after_bind();
@@ -843,6 +855,10 @@ int run(int argc, char** argv) {
   });
   while (!http.is_running() && !listener_done) os::sleep_ms(1);
   view.listening = true;
+  if (!listener_done && args.ui_mode != UiMode::None && (interactive || args.ui_explicit)) {
+    const UiLaunchResult r = launch_ui(args.ui_mode, base, cfg.api_key, /*has_browser_fallback=*/true);
+    if (!r.notice.empty()) std::fprintf(stderr, "flyx-server: %s\n", r.notice.c_str());
+  }
   shutdown->wait_until([&](bool failed, int) {
     return listener_done.load() || view.quit.load() || g_stop_signal != 0 || failed;
   }, 50);

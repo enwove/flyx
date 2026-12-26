@@ -920,7 +920,7 @@ void serve_dashboard(ServeView* v) {
     } else if (now < notice_until) {
       lines.push_back(style.paint(kAccent, fit(notice, cols)));
     } else {
-      lines.push_back(style.paint(kDim, fit("q stop the server   o open the web page (" + v->page + ")   l log   space freeze"
+      lines.push_back(style.paint(kDim, fit("q stop the server   o open UI (" + v->page + ")   l log   space freeze"
                                             "   r refresh",
                                             cols)));
     }
@@ -936,8 +936,8 @@ void serve_dashboard(ServeView* v) {
     if (k == 3) break;  // Ctrl-C where it arrives as a key
     quit_armed_until = 0;
     if (k == 'o' || k == 'O') {
-      notice = v->open_page && v->open_page() ? "opened " + v->page + " in the browser"
-                                              : "no browser here: open " + v->page + " in one";
+      notice = v->open_page ? v->open_page() : "";
+      if (notice.empty()) notice = "no desktop here: open " + v->page + " in a browser";
       notice_until = os::now_ms() + 4000;
     }
     if (k == 'l' || k == 'L') whole_log = !whole_log;

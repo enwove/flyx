@@ -23,6 +23,10 @@
 |---|---|---|
 | `basalt` (Jesús Gulfo) `src/prefill/fp4_dense.cu`, itself adapted from Infernix's `nvfp4_a4_tma_kernel` (Ian Ranson and the Infernix contributors) | MIT / Apache-2.0 | `backends/cuda/kernels/gemm_w4a4.cu` (`tma4`): the W4A4 prefill GEMM's TMA pipeline (three-stage mbarrier ring, a producer warpgroup beside eight consumer warps); operands and epilogue are flyx's |
 
+### Optional Native Console Dependencies
+
+The optional native `flyx-ui` console (`-DFLYX_BUILD_UI=ON`, built via Cargo rather than vendored under `third_party/`) uses [`cpui`](https://github.com/DEEIX-AI/cpui) (DEEIX AI, Apache-2.0) as its CPU-rendered immediate-mode GUI framework.
+
 ### Marks of Other Products
 
 The dashboard names coding agents and Hugging Face by their own marks (`apps/flyx-server/dashboard/index.html`, the `i-agent-*` and `i-hf` symbols). They are trademarks of their owners, shown only to name those clients and services; `flyx` is not affiliated with any of them.
