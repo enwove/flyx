@@ -4364,6 +4364,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cz = reinterpret_cast<float*>(pool + logits_b);
     s->ci = reinterpret_cast<int*>(pool + logits_b + cz_b);
   }
+  s->logits_bytes = s->logits ? logits_b : 0;
   if (fp4_parts_floats > 0) {
     s->own.scratch.fp4_parts_cap = fp4_parts_floats;
     s->own.scratch.fp4_parts = fp4_shares_cz ? s->cz : s->alloc<float>(fp4_parts_floats);

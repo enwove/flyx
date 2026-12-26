@@ -790,15 +790,27 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   // Selector hidden projection (when present and not unit_hid):
   // - Q8_0 on L.side->st with glu_inputs(side_scratch) overlaps draft_head_pick with disjoint scratch (q8_glu +
   //   side_parts/side_count vs draft_head_pick's planes + q8).
-  // - Otherwise when stageable (e.g. BF16), stage alongside b.norm and run gemm_presplit before draft_head_pick.
+  // - BF16/NVFP4 on L.side->st with planes_scratch(side_scratch, df.dproj) overlaps draft_head_pick with disjoint
+  //   planes (df.dproj is dead after the final layer's w_down and never touched by draft_head_pick; side_scratch
+  //   clears fp4_parts so NVFP4 TMA runs whole tiles with bit-identical results; neither uses side_parts/side_count).
+  // - Otherwise when stageable, stage alongside b.norm and run gemm_presplit before draft_head_pick.
   const bool has_sel_hid = b.selector() && !b.unit_hid;
-  const bool sel_side_q8 = fused && has_sel_hid && b.sel_hid.q8_inputs() && b.sel_rank <= kSideColumns &&
-                           L.side && L.side->st && opts(L).side_stream && L.scratch && L.scratch->q8_glu &&
-                           L.scratch->side_parts && can_stage_lin(b.sel_hid, H, nr, L);
-  const bool sel_presplit = fused && has_sel_hid && !sel_side_q8 && can_stage_lin(b.sel_hid, H, nr, L);
-  const Scratch sel_side_scr = sel_side_q8 ? glu_inputs(side_scratch(*L.scratch)) : Scratch{};
+  const bool sel_side_base = fused && has_sel_hid && L.side && L.side->st && opts(L).side_stream && L.scratch &&
+                             can_stage_lin(b.sel_hid, H, nr, L);
+  const bool sel_side_q8 = sel_side_base && b.sel_hid.q8_inputs() && b.sel_rank <= kSideColumns &&
+                           L.scratch->q8_glu && L.scratch->side_parts;
+  const bool sel_side_planes = sel_side_base && !b.sel_hid.packed() && df.dproj &&
+                               (reinterpret_cast<uintptr_t>(df.dproj) & 15u) == 0 &&
+                               size_t(B) * size_t(df.ld_dproj) * sizeof(float) >=
+                                   size_t(3) * size_t(nr) * size_t(H) * sizeof(bf16);
+  const bool sel_side = sel_side_q8 || sel_side_planes;
+  const bool sel_presplit = fused && has_sel_hid && !sel_side && can_stage_lin(b.sel_hid, H, nr, L);
+  const Scratch sel_side_scr =
+      sel_side_q8       ? glu_inputs(side_scratch(*L.scratch))
+      : sel_side_planes ? planes_scratch(side_scratch(*L.scratch), reinterpret_cast<bf16*>(df.dproj), nr, H)
+                        : Scratch{};
   Launch L_sel_stage = L;
-  if (sel_side_q8) L_sel_stage.scratch = &sel_side_scr;
+  if (sel_side) L_sel_stage.scratch = &sel_side_scr;
   const bool conv_fuse = b.conv() && fused;
   bool final_norm_done = false;
   for (int j = 0; j < b.layers(); ++j) {
@@ -812,9 +824,9 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
                 lin_hi_only(nl.attn_proj)};
         next_ptr = &next;
       } else {
-        next = {&b.norm, off, nr, df.dh, sel_side_q8 || sel_presplit,
-                (sel_side_q8 || sel_presplit) && b.sel_hid.q8_inputs(), sel_side_q8 ? &L_sel_stage : nullptr,
-                (sel_side_q8 || sel_presplit) && lin_hi_only(b.sel_hid)};
+        next = {&b.norm, off, nr, df.dh, sel_side || sel_presplit,
+                (sel_side || sel_presplit) && b.sel_hid.q8_inputs(), sel_side ? &L_sel_stage : nullptr,
+                (sel_side || sel_presplit) && lin_hi_only(b.sel_hid)};
         next_ptr = &next;
         final_norm_done = true;
       }
@@ -826,8 +838,9 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
   // used.
   if (!final_norm_done) {
-    if (sel_side_q8) {
-      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage, true, df.dh);
+    if (sel_side) {
+      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage,
+                    b.sel_hid.q8_inputs(), df.dh, lin_hi_only(b.sel_hid));
     } else if (sel_presplit) {
       rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
                     b.sel_hid.q8_inputs(), df.dh, lin_hi_only(b.sel_hid));
@@ -836,7 +849,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     }
   }
   if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
-  if (sel_side_q8) {
+  if (sel_side) {
     Launch on = L_sel_stage;
     on.st = L.side->st;
     on.side = nullptr;
@@ -850,10 +863,10 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const bool sel_prob = tree || b.selector();
   draft_head_pick(head, df.dh, nr, b.sel_topk, s->cand, s->unary, s, L, sel_prob ? nullptr : s->draft_prob,
                   sel_prob ? nullptr : s->draft_margin);
-  if (sel_side_q8) CK(cudaStreamWaitEvent(st, L.side->join, 0));
+  if (sel_side) CK(cudaStreamWaitEvent(st, L.side->join, 0));
   // no sel_hid: the selector's score with a unit gate; no selector (rank 0): the head's logits alone
   const float* hid = b.unit_hid ? b.unit_hid : s->hid;
-  if (has_sel_hid && !sel_side_q8 && !sel_presplit)
+  if (has_sel_hid && !sel_side && !sel_presplit)
     gemm(df.dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (tree)
     selector_tree(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, nr,
@@ -1039,7 +1052,9 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       mp.next_fused = fused;
       hc_layer(mp, hc_ffn, fused);
       if (const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)])) {
+        mp.cur_block = b.mlp;
         moe_layer(mp, *f_moe, fused);
+        mp.cur_block = -1;
       } else {
         const auto& f = block<MlpBlock>(m, b.mlp);
         if (fused && mres.x_staged && mres.x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, H, 1, L))
@@ -1103,8 +1118,13 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
                         split_o_q8);
     if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    if (f_moe) moe_layer(mp, *f_moe, fused);
-    else mlp_body(own.mx, *f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    if (f_moe) {
+      mp.cur_block = b.mlp;
+      moe_layer(mp, *f_moe, fused);
+      mp.cur_block = -1;
+    } else {
+      mlp_body(own.mx, *f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    }
     mp.routed_ahead = nullptr;
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
@@ -5622,7 +5642,7 @@ void MoeRun::route_experts(const float* r_rows) {
 
 void MoeRun::place_shared_expert() {
   can_overlap_shared =
-      f.shared_inter > 0 && ps.round && !f.post_conv && !mlp_y && !f.lora &&
+      f.shared_inter > 0 && ps.round && !latent && !f.post_conv && !mlp_y && !f.lora &&
       rv.b.post_raw && rv.b.proj && rv.b.act &&
       rv.b.post_raw != rv.b.moe_act && rv.b.proj != rv.b.moe_act && rv.b.act != rv.b.moe_act &&
       rv.b.post_raw != rv.b.moe_gu && rv.b.proj != rv.b.moe_gu && rv.b.act != rv.b.moe_gu;
@@ -5633,16 +5653,30 @@ void MoeRun::place_shared_expert() {
       fused && can_overlap_shared && R <= FLYX_MAX_ROWS && L.side && L.side->st && opts(L).side_stream && L.scratch &&
       down_out != moe_in && rv.b.post_raw != down_out && rv.b.proj != down_out && rv.b.act != down_out &&
       f.shared_gu.q8_inputs() && f.shared_down.q8_inputs();
-  // From the HC read on, beside the router and the routing too, where the side stream goes ahead of st (the GPU's own
-  // table or the options: BackendOptions::side_ahead), its gate|up rows have a buffer of their own and the router's
-  // launch reads x's float32 rows and writes its logits alone (a float32 or bf16 router in a round: router_f32,
-  // linear_f32), the routing after it the MoE scratch: neither branch writes what the other reads (the shared expert
-  // writes shared_proj, L.scratch's 8-bit rows and the side stream's sums, act and post_raw).  Only where the routed
-  // experts start it first anyway (resident_experts, direct_experts: every expert on the device, no gathered or hybrid
-  // round, which run it on st).  Its blocks go ahead of the routed experts' (the side stream's priority), so it is
-  // done before their down GEMM.
+  // From the HC read on, beside the router, routing and any expert-cache plan/fill too, where the side stream goes
+  // ahead of st (the GPU's own table or the options: BackendOptions::side_ahead), its gate|up rows have a buffer of
+  // their own and the router's launch reads x's float32 rows and writes its logits alone (a float32 or bf16 router in
+  // a round: router_f32, linear_f32), the routing after it the MoE scratch, and expert_cache_plan/fill only the cache
+  // tables and expert slots: neither branch writes what the other reads (the shared expert writes shared_proj,
+  // L.scratch's 8-bit rows and the side stream's sums, act and post_raw).  Only where the routed experts start it
+  // first anyway (resident_experts, or direct_experts with GPU-resident shared weights — including expert_cache and
+  // direct pinned cold experts — never a gathered, hybrid, or pageable-staged round, which either run the shared
+  // expert on st in their copy/CPU bubble or may throw while staging before leave() joins L.side).  Its blocks go
+  // ahead of the routed experts' (the side stream's priority), so it is done before their down GEMM.
+  const bool shared_dense_resident =
+      !paged::has_paged_weights(s->m) ||
+      (ps.cur_block >= 0 && paged::is_paged_block_dense_resident(s->m, ps.cur_block));
+  const bool may_gather =
+      (R > 1 ? f.paged_gather_multi : f.paged_gather_r1) && s->m->opt.expert_overlap && s->gather_side.st &&
+      st == s->st && rv.b.gather_rows > 0 && rv.b.gather_slot && rv.b.gather_ids && rv.b.gathered &&
+      f.paged_resident_dev && f.paged_group_hosts_dev &&
+      (R <= rv.b.gather_rows || (R > 1 && rv.b.gather_rows > 1 && R <= rv.b.gather_id_rows));
+  const bool paged_direct_from_read =
+      f.paged_groups.empty() || f.paged_all_resident ||
+      (!ps.batch && !cold_plan.run_cpu_path && !f.paged_any_pageable_cold && !f.paged_any_cpu_compute && !may_gather &&
+       shared_dense_resident);
   shared_from_read = s->m->opt.side_ahead && shared_on_side && rv.b.shared_proj && !f.router_in && !router_staged() &&
-                     (f.router.round.f32 || f.router.round.b16) && (f.paged_groups.empty() || f.paged_all_resident);
+                     (f.router.round.f32 || f.router.round.b16) && paged_direct_from_read;
 }
 
 void MoeRun::run_shared_body_on(const Launch& L_sh) {
@@ -6834,19 +6868,32 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
   auto* s = ps.s;
   const KvBuf& kv = s->kv[size_t(b.kv)];
   const int H = b.hidden, F = b.n_taps * b.target_hidden, n = FLYX_MAX_ROWS;
-  // Beside: a DFlash2 drafter's step on the pass's side stream, its two GEMMs' rows staged in 8 bits in the side's own
-  // room and their split sums its own (glu_inputs of side_scratch), while the drafting's first layer stages its rows
-  // in q8 and sums in round_parts; draft_block joins it ahead of that layer's attention.  Weights staged in the planes
-  // (bf16, NVFP4) would share the drafting's room, and no table's switch was timed on a DSpine drafter's rounds: their
-  // step runs ahead.
-  const Scratch side_scr = rv.L.scratch ? glu_inputs(side_scratch(*rv.L.scratch)) : Scratch{};
+  // Beside: a DFlash2 drafter's step on the pass's side stream while the drafting's first layer runs its pre-attention
+  // projections on st (draft_block joins it ahead of layer 0's attention):
+  // - Q8_0 fc/ctx stage into glu_inputs(side_scratch) (q8_glu + side_parts/side_count) vs st's q8 + round_parts.
+  // - BF16/NVFP4 fc/ctx stage their planes into s->logits via planes_scratch(side_scratch, s->logits, n, plane_k)
+  //   (s->logits is disjoint from s->cz/s->ci/fp4_parts and untouched by draft_block's pre-attention layer 0 and
+  //   fold_left; s->own.part is first written by layer 0's attention after context_join; side_scratch clears fp4_parts
+  //   so NVFP4 TMA runs whole tiles with bit-identical results).
+  // No table's switch was timed on a DSpine drafter's rounds: their step runs ahead.
+  const bool fc_q8 = b.fc.packed(), ctx_q8 = b.ctx.packed();
+  const bool need_q8 = fc_q8 || ctx_q8;
+  const bool need_planes = !fc_q8 || !ctx_q8;
+  const int plane_k = std::max(fc_q8 ? 0 : F, ctx_q8 ? 0 : H);
+  const size_t plane_bytes = size_t(3) * size_t(n) * size_t(plane_k) * sizeof(bf16);
+  const bool q8_room =
+      !need_q8 || (rv.L.scratch && rv.L.scratch->q8_glu && rv.L.scratch->side_parts && rv.L.scratch->side_count);
+  const bool plane_room = !need_planes ||
+                          (plane_k > 0 && rv.L.round_rows && rv.logits == s->logits && s->logits &&
+                           (reinterpret_cast<uintptr_t>(s->logits) & 15u) == 0 && s->logits_bytes >= plane_bytes);
+  Scratch side_scr = rv.L.scratch ? glu_inputs(side_scratch(*rv.L.scratch)) : Scratch{};
+  if (need_planes && plane_room) side_scr = planes_scratch(side_scr, reinterpret_cast<bf16*>(s->logits), n, plane_k);
   Launch L = rv.L;
   L.st = rv.L.side ? rv.L.side->st : nullptr;
   L.scratch = &side_scr;
   L.side = nullptr;
-  beside = beside && !b.dspine && fused && L.st && opts(rv.L).side_stream && rv.L.scratch && rv.L.scratch->q8_glu &&
-           rv.L.scratch->side_parts && b.fc.packed() && b.ctx.packed() && can_stage_lin(b.fc, F, n, L) &&
-           can_stage_lin(b.ctx, H, n, L);
+  beside = beside && !b.dspine && fused && !ps.capture && L.st && opts(rv.L).side_stream && rv.L.scratch && q8_room &&
+           plane_room && can_stage_lin(b.fc, F, n, L) && can_stage_lin(b.ctx, H, n, L);
   if (beside) {
     CK(cudaEventRecord(rv.L.side->fork, rv.L.st));
     CK(cudaStreamWaitEvent(L.st, rv.L.side->fork, 0));
