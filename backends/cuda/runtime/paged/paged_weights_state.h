@@ -406,7 +406,7 @@ struct WeightHostRef {
   bool gpu_accessible = false;
 };
 
-inline const uint8_t* dense_host_ptr(const ObjectRecord& rec, bool from_test) {
+inline uint8_t* dense_host_ptr(const ObjectRecord& rec, bool from_test) {
   return (from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
 }
 

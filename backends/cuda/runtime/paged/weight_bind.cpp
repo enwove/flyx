@@ -14,7 +14,6 @@
 #include "backends/cuda/runtime/paged/plan_translate.h"
 #include "backends/cuda/runtime/paged/weight_home.h"
 #include "backends/cuda/runtime/working_set.h"
-#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <chrono>
