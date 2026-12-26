@@ -69,6 +69,41 @@ constexpr bool moe_dp4a_kernel_active(int cc) {
   }
 }
 
+// Block types that use the half-warp down tile (k_moe_blocks_q8_dp4a_half, K <= 512) by default on the original
+// configuration: 32-value blocks decoded without shared tables (Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr bool is_moe_dp4a_half_default_type(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_Q4_0:
+    case FLYX_DT_GGML_Q5_0:
+    case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_GGML_IQ4_NL:
+    case FLYX_DT_GGML_NVFP4: return true;
+    default: return false;
+  }
+}
+
+// Whether this build compiles k_moe_blocks_q8_dp4a_half with `c` output columns per half-warp (2 * c outputs per
+// warp; c in {1, 2, 4}) for block type `dtype`.  Release builds (FLYX_TUNE_CANDIDATES=0) keep only the default
+// C = 2 on is_moe_dp4a_half_default_type (zero release bloat); tune/dev builds (FLYX_TUNE_CANDIDATES=1) compile
+// C in {1, 2, 4} for those types plus every remaining kMoeDp4aTypes block type (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS,
+// IQ2_XS, IQ2_S).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+constexpr bool moe_dp4a_half_cfg_compiled(int dtype, int c) {
+  if (c != 1 && c != 2 && c != 4) return false;
+  if (c == 2 && is_moe_dp4a_half_default_type(dtype)) return true;
+#if FLYX_TUNE_CANDIDATES
+  return is_moe_dp4a_half_default_type(dtype) || has_moe_dp4a_variants(dtype);
+#else
+  (void)dtype;
+  return false;
+#endif
+}
+
 // The rows of a task of the prompt passes' tensor-core kernel (k_moe_blocks_q8_mmq).
 constexpr int kMoeMmqRows = 64;
 // The block types it is compiled for: the experts of the GGUFs it is measured on (Inkling-2-Mini UD-Q2_K_XL and

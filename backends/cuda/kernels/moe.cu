@@ -3615,6 +3615,18 @@ int moe_down_dp4a(int tuning, int dtype, int rows) {
   throw std::runtime_error("moe_down: no rule for " + std::to_string(rows) + " rows (variants)");
 }
 
+const char* moe_down_half_name(int cfg) {
+  switch (cfg) {
+    case 0: return "off";
+    case 1: return "1";
+    case 2: return "2";
+    case 4: return "4";
+    default: return "default";
+  }
+}
+
+bool moe_down_half_compiled(int dtype, int c) { return moe_dp4a_half_cfg_compiled(dtype, c); }
+
 void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, const bf16* router_b16,
                       const float* router_f32, const float* bias, bool gating_sigmoid, int E, int H, float* scores,
                       cudaStream_t st) {
