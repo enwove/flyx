@@ -1330,8 +1330,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
               block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
   if (loaded && setup_models.in() == plan::SetupDrafters::kNoMtpLayer)
-    log::info("flyx: MTP layer left out beside drafter %s: its rounds do not pay for the room it costs the model on the "
-              "GPU (--drafter all keeps it)",
+    log::info("flyx: MTP layer left out beside drafter %s by --auto, as its line says (--drafter all keeps it)",
               block_drafters_of(*model_).c_str());
   if (vocab.valid()) {
     try {
