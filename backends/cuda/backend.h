@@ -392,6 +392,10 @@ struct BackendOptions {
   int copy_lead = 0, copy_dma_us = 150;
   // ple_io_depth=N: at most N page reads of a PLE store in flight (0: all the pages one decode round can read).
   int ple_io_depth = 0;
+  // ple_unpinned=copy|file: a PLE table placed in host memory that finds no page-locked room at bind is a pageable
+  // copy (0) or read from its file through its row cache (1; a table with no file stays a copy).  -1: read from its
+  // file where the open's placement is FLYX_PLE_AUTO (the estimate's choice), a copy where it is FLYX_PLE_HOST.
+  int ple_unpinned = -1;
   // Not options: the core's CPU ledger (flyx_open_options::cpu_cap, cpu_brand, cpu_quota_milli; ABI 69,
   // core/resources/core_ledger.h): the threads the CPU pools may keep busy now (null: no ledger, cold_pool.h's
   // cpu_pool_threads), the CPU's brand and its quota in thousandths, for what is measured on this machine.
@@ -1206,7 +1210,7 @@ struct flyx_bmodel : ModelAllocations {
   // outside those two calls, and where the core gives none (the loader reads the mapping).
   const flyx_file_reads* file_reads = nullptr;
   int ple_placement = FLYX_PLE_AUTO;
-  bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
+  bool ple_unpinned_file = false;  // a host table without page-locked room is read from its file (ple_unpinned)
   uint64_t ple_hot_bytes = 0;
   // The PLE stores the load made (bind: a table read from its file or copied to pageable memory), for their reads'
   // counts on unload (say_ple_reads, -v).

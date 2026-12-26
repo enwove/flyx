@@ -337,9 +337,12 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   return cuda_backend || late_member_failure(engine, err);
 }
 
-// The engine resolves AUTO itself: a file-backed table this small goes whole into host memory, which holds it beside
-// the weights, except on WDDM memory, where it stays in its file; a table the options keep in host memory is copied
-// whole.  Either way the load generates.
+// The engine resolves AUTO itself, before the open: a file-backed table this small goes whole into host memory, which
+// holds it beside every weight, but stays in its file on WDDM memory, where page-locked memory has no room for it
+// (pinned_host_mb=0) and where the K/V may take the host memory first (--kv-ram's bytes; positions past --kv-gpu under
+// --kv-ram auto).  A table the options keep in host memory that finds no page-locked room is a pageable copy, or read
+// from its file with ple_unpinned=file, which the engine gives CUDA for a table auto keeps there.  Each load generates,
+// and reads rows from the file only where the table is read from it.
 bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -352,17 +355,46 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
   options.backend = "test-host-kv";
   options.max_ctx = 128;
   options.speculative = false;
+  options.ple_hot_bytes = 0;  // no row cache: a table read from its file reads each row a generation takes there
   fail_after = -1;
-  for (const int placement : {int(FLYX_PLE_AUTO), int(FLYX_PLE_HOST)}) {
-    options.ple_placement = placement;
+  const bool wddm = plan::wddm_device_memory(os::gpu_memory_paged(), device.reserve_floor);
+  const int auto_home = wddm ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+  struct Case {
+    std::string what;
+    int placement, expected;
+    bool reads_file;  // a generation reads the table's rows from its file
+    std::string backend_options;
+    int64_t kv_ram = -1;
+    int kv_gpu = -1;
+  };
+  std::vector<Case> cases = {
+      {"auto", FLYX_PLE_AUTO, auto_home, wddm, ""},
+      {"host", FLYX_PLE_HOST, FLYX_PLE_HOST, false, ""},
+      {"auto beside --kv-ram of the machine's RAM", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "",
+       int64_t(os::host_memory().total)},
+  };
+  if (std::string(backend_name) == "cuda") {
+    cases.push_back({"auto with nothing to pin", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "pinned_host_mb=0"});
+    cases.push_back({"host with nothing to pin: a pageable copy", FLYX_PLE_HOST, FLYX_PLE_HOST, false,
+                     "pinned_host_mb=0"});
+    cases.push_back({"host with nothing to pin and ple_unpinned=file: its file", FLYX_PLE_HOST, FLYX_PLE_HOST, true,
+                     "pinned_host_mb=0,ple_unpinned=file"});
+  } else {
+    // The reference backend holds every position in its own memory whatever the tiers: this checks the engine's choice.
+    cases.push_back({"auto beside positions past --kv-gpu under --kv-ram auto", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "",
+                     -1, 64});
+  }
+  for (const Case& c : cases) {
+    options.ple_placement = c.placement;
+    options.backend_options = c.backend_options;
+    options.kv_ram = c.kv_ram;
+    options.kv_gpu = c.kv_gpu;
+    options.kv_method = c.kv_gpu >= 0 ? "exact" : "auto";
     open_placement = -1;
     Engine engine;
-    if (!engine.load(file, options, err)) return false;
-    const bool wddm = plan::wddm_device_memory(os::gpu_memory_paged(), device.reserve_floor);
-    const int expected = placement != FLYX_PLE_AUTO ? placement : wddm ? FLYX_PLE_DISK : FLYX_PLE_HOST;
-    check(open_placement == expected,
-          "the file-backed table follows the load's default or explicit home (expected " +
-              std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");
+    if (!engine.load(file, options, err)) return *err = c.what + ": " + *err, false;
+    check(open_placement == c.expected, c.what + ": the table opens at " + std::to_string(open_placement) +
+                                            " (expected " + std::to_string(c.expected) + ")");
     Session session(&engine);
     if (!session.init(err)) return false;
     GenerateRequest request;
@@ -375,8 +407,11 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
       n += tokens;
       return true;
     };
-    if (generate(session, request, count, &result, err)) return false;
-    check(n == 2, "and it generates");
+    reads = 0;
+    if (generate(session, request, count, &result, err)) return *err = c.what + ": " + *err, false;
+    check(n == 2, c.what + ": it generates");
+    check((reads > 0) == c.reads_file,
+          c.what + (c.reads_file ? ": its rows read from the file" : ": no row read from the file"));
   }
   return true;
 }

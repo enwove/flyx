@@ -5540,6 +5540,13 @@ void env_aliases() {
     std::string err;
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
   }
+  // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
+  // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
+  require(BackendOptions{}.ple_unpinned == -1, "ple_unpinned left to the open's placement by default");
+  for (const auto& [text, want] : {std::pair{"ple_unpinned=copy", 0}, std::pair{"ple_unpinned=file", 1}}) {
+    const BackendOptions o = resolved(text, {});
+    require(o.ple_unpinned == want && describe(o) == text, text);
+  }
 
   // moe_nvfp4_rounds names the NVFP4 rounds' kernels; auto, the default, leaves them to the load
   // (resolve_nvfp4_decode), the tensor cores until then.  A name given pins it, and the description says so; auto again
@@ -5826,7 +5833,8 @@ void env_aliases() {
                           "moe_down_half=3", "moe_down_half=8", "moe_down_half=",
                           "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "gdn_ahead_blocks=65",
                           "gdn_ahead_blocks=-1", "gdn_ahead_blocks=", "mixer_ahead_blocks=65", "mixer_ahead_blocks=-1",
-                          "mixer_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64", "round_wide="}) {
+                          "mixer_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64", "round_wide=",
+                          "ple_unpinned=1", "ple_unpinned="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);

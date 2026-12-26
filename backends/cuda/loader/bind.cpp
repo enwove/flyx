@@ -4053,7 +4053,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
         }
       }
       if (!p.table) {
-        if ((placement == FLYX_PLE_HOST || placement == FLYX_PLE_AUTO) && m->ple_auto)
+        if ((placement == FLYX_PLE_HOST || placement == FLYX_PLE_AUTO) && m->ple_unpinned_file)
           placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
         const backends::PackedRows::Options io = ple_io_options(pb, p.stride, t.read_batch != nullptr, m->opt);
         p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
