@@ -513,8 +513,8 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
 }
 
 // The head's scores of n rows staged for its packed blocks: the logits, or with pick each row's greedy token
-// (head_screen_pick: the logits left as upper bounds of them; with pick.G, the logits where the request does not
-// screen).
+// (head_screen_pick: the logits buffer reused as compact candidate scratch; with pick.G, the logits where the request
+// does not screen).
 static void blocks_head(const HeadBlock& h, const RowView& v, int n, const HeadPick* pick) {
   if (pick) head_screen_pick(h.wb, h.hidden, h.vocab, n, v.logits, h.vocab, *pick, v.L);
   else gemm_blocks_staged(h.wb, h.hidden, v.logits, h.vocab, n, false, v.L);
@@ -6784,11 +6784,10 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   }
   // A round with drafts of a head held as planes (Pass::screen, HeadBlock::screen; kHeadScreenRows rows at most), one
   // graph for every request: where the request chooses the largest logit with no mask (screens(G)), each row's choice
-  // from the screen of the high plane (head_screen_pick), choose_rows' tokens, the logits left as upper bounds of
-  // them (backend_abi.h: a round with a drafter may reuse them as scratch); else the logits and choose_rows' choice.
-  // Each kernel reads G and returns at once where the request does not take it.  The screen's scratch is
-  // choose_rows': cz (head_rows x V floats, kHeadScreenRows x head_screen_parts(V) of them the bounds), argv and argi
-  // (a value and a token a row per 4096 tokens).
+  // from the screen of the high plane (head_screen_pick), choose_rows' tokens, the logits buffer reused as compact
+  // candidate scratch (backend_abi.h: a round with a drafter may reuse them as scratch); else the logits and
+  // choose_rows' choice.  Each kernel reads G and returns at once where the request does not take it.  The screen's
+  // scratch is choose_rows': cz (head_rows x V floats), argv and argi (a value and a token a row per 4096 tokens).
   if (ps.screen && h.screen && !last_only && !h.lora && n <= kHeadScreenRows) {
     const HeadPick pick{s->cz, s->argv, s->argi, rv.b.choice, s->G};
     head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion, &pick);

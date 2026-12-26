@@ -1178,6 +1178,58 @@ DevGen* request(float temperature, bool mask) {
   return d;
 }
 
+// Check that the first 3 * rows words of Scratch::round_count are back to zero after head_screen_pick.
+bool screen_counts_zero(int rows) {
+  const std::vector<int> c = down_i(TL.scratch->round_count, size_t(3 * rows));
+  for (int v : c)
+    if (v != 0) return false;
+  return true;
+}
+
+// Verify the compact candidate scratch left in y1 [rows][N] (poisoned with 0xFF before head_screen_pick):
+//   - every written cand_v[k] != -1 is a valid token ID in [0, N) with cand_hi[k] >= exact logit lg[r * N + v];
+//   - every tail word [2 * cap, N) is untouched (0xFFFFFFFFu), proving no full-V write occurred;
+//   - for any row that did not fill cap (written < cap), want[r] appeared in cand_v[0..cap).
+bool compact_bounds_ok(const float* y1_dev, const Vec& lg, const std::vector<int>& want, int rows, int N) {
+  std::vector<uint32_t> raw(size_t(rows) * N);
+  CK(cudaDeviceSynchronize());
+  CK(cuda_copy(raw.data(), y1_dev, raw.size() * 4, cudaMemcpyDeviceToHost));
+  const int cap = std::min(kHeadCandCap, N / 2);
+  for (int r = 0; r < rows; ++r) {
+    const uint32_t* row = raw.data() + size_t(r) * N;
+    int written = 0;
+    bool saw_want = false;
+    for (int k = 0; k < cap; ++k) {
+      const int v = static_cast<int>(row[k]);
+      if (v == -1) continue;
+      ++written;
+      if (v < 0 || v >= N) return false;
+      float h = 0.f;
+      std::memcpy(&h, &row[cap + k], 4);
+      if (!(h >= float(lg[size_t(r) * N + v]))) return false;
+      if (v == want[size_t(r)]) saw_want = true;
+    }
+    for (int j = 2 * cap; j < N; ++j)
+      if (row[j] != 0xFFFFFFFFu) return false;
+    if (written < cap && !saw_want) return false;
+  }
+  return true;
+}
+
+// Float64 reference dot product of a single token t against staged float64 row x[r].
+double head_ref_token(const std::vector<uint8_t>& file, int K, int t, const Vec& x, int r) {
+  const int units = K / 32;
+  double a = 0.0;
+  for (int u = 0; u < units; ++u) {
+    const uint8_t* b = file.data() + (size_t(t) * units + u) * 34;
+    uint16_t d16;
+    std::memcpy(&d16, b, 2);
+    const double d = from_f16(d16);
+    for (int e = 0; e < 32; ++e) a += d * double(int8_t(b[2 + e])) * x[size_t(r) * K + 32 * u + e];
+  }
+  return a;
+}
+
 }  // namespace
 
 // A Q8_0 head held as planes: the planes as documented (head_planes_pack and back); its GEMM bit for bit the file
@@ -1185,14 +1237,14 @@ DevGen* request(float temperature, bool mask) {
 // 17..64 rows 16 rows a launch and kRoundWideRows (k_planes_split: a launch a part, as the file layout's split kernel
 // where it is compiled), written and onto y, and against float64; its embedding and candidates' dots bit for bit; and
 // head_screen_pick's tokens those of argmax_rows over the file layout's logits for every round of 1..kHeadScreenRows
-// rows (each row's token the same in every round), its upper bounds above every logit; with a request (HeadPick::G)
-// and choose_rows told the round was screened, the tokens of the request's choice over the file layout's logits:
-// greedy the screen's (the GEMM's kernel does nothing), sampled and greedy with a mask choose_rows' on the logits
-// (the screen's kernels do nothing), the logits the file layout's bits.  The heads: random codes with planted best
-// tokens a row (equal copies of the best below and above it: the lowest wins; a copy with one code one step up: it
-// wins), every code's top six bits zero (every token a candidate), rows of an input scale past the screen's range and
-// of an infinite one (no logit a number: token 0); widths of 3 groups, 8, 64 and 160 (a lane's groups one, two and
-// five).
+// rows (1..8 on dp4a, 9..16 on k_head_screen_mma when K / 32 is even or two dp4a slices when odd; each row's token
+// the same in every round), its compact candidate buffer's upper bounds above each emitted candidate's exact logit
+// with the tail of hi untouched and Scratch::round_count reset to zero; with a request (HeadPick::G) and choose_rows
+// told the round was screened, the tokens of the request's choice over the file layout's logits: greedy the screen's
+// (the GEMM's kernel does nothing), sampled and greedy with a mask choose_rows' on the logits (the screen's kernels
+// do nothing), the logits the file layout's bits.  Also tests small and large vocabularies (V = 1, 64, 513, 4096,
+// 65536 at K = 2048), adversarial all-identical / near-tied overflow fallback, all-negative logits and -0.0f/+0.0f
+// tie-breaking, and !in_range / extreme magnitude / inf / NaN inputs on both lower (r < 8) and upper (r >= 8) rows.
 void test_head_screen() {
   std::printf("head screen on a Q8_0 head held as planes\n");
   expect_dependents_start_early();
@@ -1376,19 +1428,21 @@ void test_head_screen() {
     pick.choice = dev<int>(most);
     float* av = dev<float>(size_t(most) * chunks);
     int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
-    bool tokens = true, bounded = true, alone = true;
+    bool tokens = true, bounded = true, alone = true, counters = true;
     std::vector<int> all;
     for (int rows = kHeadScreenRows; rows >= 1; --rows) {
       blocks_stage(dx, K, K, rows, TL, true);
       gemm_blocks_staged(W, K, y0, N, rows, false, TL);
       argmax_rows(y0, N, N, want_choice, rows, av, ai, 0);
+      CK(cudaMemset(y1, 0xFF, size_t(rows) * N * sizeof(float)));
       head_screen_pick(P, K, N, rows, y1, N, pick, TL);
       const std::vector<int> got = down_i(pick.choice, rows), want = down_i(want_choice, rows);
       tokens = tokens && got == want;
+      counters = counters && screen_counts_zero(rows);
       if (rows == kHeadScreenRows) all = got;
       alone = alone && std::equal(got.begin(), got.end(), all.begin());
-      const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
-      for (size_t i = 0; i < lg.size(); ++i) bounded = bounded && hi[i] >= lg[i];
+      const Vec lg = down(y0, size_t(rows) * N);
+      bounded = bounded && compact_bounds_ok(y1, lg, want, rows, N);
       if (rows == kHeadScreenRows && !cs.low_only)
         for (int r = 0; r < rows; ++r) {  // the planted best: the lowest of the equal copies, the step up
           const int t = 11 + r * ((N - 40) / most);
@@ -1396,9 +1450,10 @@ void test_head_screen() {
         }
     }
     std::printf("  %-4s %s: screen, rounds of 1..%d rows: argmax_rows' tokens, each row's in every round\n",
-                tokens && alone ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows);
-    g_fail += !(tokens && alone);
-    std::printf("  %-4s %s: screen, the upper bounds above every logit\n", bounded ? "ok" : "FAIL", tag.c_str());
+                tokens && alone && counters ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows);
+    g_fail += !(tokens && alone && counters);
+    std::printf("  %-4s %s: screen, compact candidate bounds above exact logits & tail untouched\n",
+                bounded ? "ok" : "FAIL", tag.c_str());
     g_fail += !bounded;
     {  // a captured round's request: greedy, sampled, greedy with a mask on row 0 (every third token)
       DevParams* dP = params(37);
@@ -1423,9 +1478,11 @@ void test_head_screen() {
         for (DevGen* G : {greedy, sampled, masked}) {
           const std::vector<int> untouched(size_t(rows), -7);
           CK(cuda_copy(chosen, untouched.data(), untouched.size() * 4, cudaMemcpyHostToDevice));
+          CK(cudaMemset(y1, 0xFF, size_t(rows) * N * sizeof(float)));
           const HeadPick on{cz, av, ai, chosen, G};
           head_screen_pick(P, K, N, rows, y1, N, on, TL);
           const bool left = down_i(chosen, rows) == untouched;  // the screen's kernels did nothing
+          const bool clean_cnt = screen_counts_zero(rows);
           // rounds of even rows: choose_rows' kernels programmatic dependents of the one before, as a round's are, the
           // first of a kernel that writes what they read late, poisoned until then
           const bool dependent = rows % 2 == 0;
@@ -1444,15 +1501,16 @@ void test_head_screen() {
           const std::vector<int> got = down_i(chosen, rows);
           if (G == greedy) {
             argmax_rows(y0, N, N, want_rows, rows, av, ai, 0);
-            const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
-            bool above = true;
-            for (size_t i = 0; i < lg.size(); ++i) above = above && hi[i] >= lg[i];
-            // (the bounds, not the logits: the GEMM's kernel did nothing)
-            screened = screened && !left && above && !same_bits(y0, y1, size_t(rows) * N) &&
-                       got == down_i(want_rows, rows);
+            const std::vector<int> want_v = down_i(want_rows, rows);
+            const Vec lg = down(y0, size_t(rows) * N);
+            const bool above = compact_bounds_ok(y1, lg, want_v, rows, N);
+            // (the compact candidates, not the logits: the GEMM's kernel did nothing)
+            screened = screened && !left && clean_cnt && above && !same_bits(y0, y1, size_t(rows) * N) &&
+                       got == want_v;
           } else {
             choose_rows(y0, N, N, rows, dP, 1, G, mask, cz2, ci2, av, ai, want_rows, 0);
-            const bool ok = left && same_bits(y0, y1, size_t(rows) * N) && got == down_i(want_rows, rows);
+            const bool ok = left && clean_cnt && same_bits(y0, y1, size_t(rows) * N) &&
+                            got == down_i(want_rows, rows);
             (G == sampled ? sampled_same : masked_same) &= ok;
           }
         }
@@ -1516,6 +1574,329 @@ void test_head_screen() {
       CK(cudaFree(const_cast<uint16_t*>(b.scales)));
     }
   }
+
+  // ---- Multi-vocabulary sizes (tiny cap == 0 / clamped cap / large cap == kHeadCandCap) across R = 1..16 ----------
+  {
+    struct VocabCase {
+      int V, K;
+      bool full_f64;
+    };
+    static constexpr int kRowSet[] = {1, 2, 4, 8, 9, 12, 16};
+    for (const VocabCase vc :
+         {VocabCase{1, 64, true}, VocabCase{64, 2048, true}, VocabCase{513, 2048, true},
+          VocabCase{4096, 2048, false}, VocabCase{65536, 2048, false}}) {
+      const int V = vc.V, K = vc.K, units = K / 32, most = kHeadScreenRows;
+      const int chunks = (V + kHeadPickChunk - 1) / kHeadPickChunk;
+      // Fast deterministic Q8_0 file blocks (uint32 word-wise LCG for large V).
+      std::vector<uint8_t> file(size_t(V) * units * 34);
+      uint32_t st = 0x12345678u ^ uint32_t(V * 2654435761u) ^ uint32_t(K);
+      const uint16_t d_base = to_f16(1.0 / 32.0);
+      for (int n = 0; n < V; ++n) {
+        for (int u = 0; u < units; ++u) {
+          uint8_t* b = file.data() + (size_t(n) * units + u) * 34;
+          const uint16_t d16 = (u & 1) ? d_base : to_f16(1.0 / 16.0);
+          std::memcpy(b, &d16, 2);
+          for (int w = 0; w < 8; ++w) {
+            st = st * 1664525u + 1013904223u;
+            std::memcpy(b + 2 + 4 * w, &st, 4);
+          }
+        }
+      }
+      const Vec x = randv(size_t(most) * K);
+      // Plant late-vocabulary winners (V - 1 - r) and exact ties on even rows (3 + r) with disjoint IDs for V >= 64.
+      if (V >= 64) {
+        const uint16_t d16 = to_f16(1.0 / 16.0);
+        for (int r = 0; r < most; ++r) {
+          const int t_hi = V - 1 - r;
+          const int t_lo = (r % 2 == 0) ? (3 + r) : t_hi;
+          for (int u = 0; u < units; ++u) {
+            double amax = 0.0;
+            for (int e = 0; e < 32; ++e) amax = std::max(amax, std::fabs(x[size_t(r) * K + 32 * u + e]));
+            int8_t c[32];
+            for (int e = 0; e < 32; ++e) {
+              const double v = std::nearbyint(126.0 * x[size_t(r) * K + 32 * u + e] / amax);
+              c[e] = int8_t(std::max(-126.0, std::min(126.0, v)));
+            }
+            put_group(file, K, t_hi, u, d16, c);
+            if (t_lo != t_hi) put_group(file, K, t_lo, u, d16, c);
+          }
+        }
+      }
+      float* dx = up(x);
+      float *y0 = dev<float>(size_t(most) * V), *y1 = dev<float>(size_t(most) * V);
+      float* av = dev<float>(size_t(most) * chunks);
+      int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
+      HeadPick pick;
+      pick.bounds = dev<float>(size_t(most) * head_screen_parts(V));
+      pick.part_v = dev<float>(size_t(most) * chunks);
+      pick.part_i = dev<int>(size_t(most) * chunks);
+      pick.choice = dev<int>(most);
+
+      // Compute exact reference logits y0 and argmax want_choice on file layout W, then free W before large-V screen.
+      BlockMat W = up_blocks(bt.dtype, file, V);
+      W.q8 = true;
+      blocks_stage(dx, K, K, most, TL, true);
+      const Vec x_staged = staged_inputs(most, K, true);
+      gemm_blocks_staged(W, K, y0, V, most, false, TL);
+      argmax_rows(y0, V, V, want_choice, most, av, ai, 0);
+      const std::vector<int> want_all = down_i(want_choice, most);
+      const Vec lg_all = down(y0, size_t(most) * V);
+      CK(cudaFree(const_cast<uint8_t*>(W.data)));
+      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+
+      BlockMat P = up_planes(file, V, K);
+      // Verify head_planes_gemm matches W bit-for-bit at R = 16 and matches float64 reference.
+      gemm_blocks_staged(P, K, y1, V, most, false, TL);
+      const bool gemm_bits = same_bits(y0, y1, size_t(most) * V);
+      if (vc.full_f64) {
+        const Vec f64 = head_ref(file, V, K, x_staged, most);
+        expect("head_planes (" + std::to_string(V) + " x " + std::to_string(K) + ") 16 rows vs float64",
+               down(y1, size_t(most) * V), f64, 1e-5);
+      } else {
+        Vec got_top(most), want_top(most);
+        for (int r = 0; r < most; ++r) {
+          got_top[size_t(r)] = lg_all[size_t(r) * V + want_all[size_t(r)]];
+          want_top[size_t(r)] = head_ref_token(file, K, want_all[size_t(r)], x_staged, r);
+        }
+        expect("head_planes (" + std::to_string(V) + " x " + std::to_string(K) + ") chosen logits vs float64",
+               got_top, want_top, 1e-5);
+      }
+
+      bool ok_tok = true, ok_bounds = true, ok_cnt = true;
+      for (const int rows : kRowSet) {
+        blocks_stage(dx, K, K, rows, TL, true);
+        CK(cudaMemset(y1, 0xFF, size_t(rows) * V * sizeof(float)));
+        head_screen_pick(P, K, V, rows, y1, V, pick, TL);
+        const std::vector<int> got = down_i(pick.choice, rows);
+        const std::vector<int> want_sub(want_all.begin(), want_all.begin() + rows);
+        ok_tok = ok_tok && got == want_sub;
+        ok_cnt = ok_cnt && screen_counts_zero(rows);
+        ok_bounds = ok_bounds && compact_bounds_ok(y1, lg_all, want_sub, rows, V);
+      }
+      const bool ok = gemm_bits && ok_tok && ok_bounds && ok_cnt;
+      std::printf("  %-4s %d x %d: screen across R={1,2,4,8,9,12,16} (cap=%d): exact tokens & compact bounds%s\n",
+                  ok ? "ok" : "FAIL", V, K, std::min(kHeadCandCap, V / 2), ok ? "" : " (MISMATCH)");
+      g_fail += !ok;
+      for (void* p : std::initializer_list<void*>{dx, y0, y1, av, ai, want_choice, pick.bounds, pick.part_v,
+                                                  pick.part_i, pick.choice, const_cast<uint8_t*>(P.data),
+                                                  const_cast<uint16_t*>(P.scales)})
+        CK(cudaFree(p));
+    }
+  }
+
+  // ---- Adversarial overflow tests: all-identical weights & near-tied low-bit winners forcing cand_n >= cap --------
+  {
+    struct OvCase {
+      int V, K;
+    };
+    static constexpr int kRowSet[] = {1, 2, 4, 8, 9, 12, 16};
+    for (const OvCase oc : {OvCase{2048, 2048}, OvCase{40000, 256}}) {
+      const int V = oc.V, K = oc.K, units = K / 32, most = kHeadScreenRows;
+      const int chunks = (V + kHeadPickChunk - 1) / kHeadPickChunk;
+      // Base group shared by all V tokens: top 6 bits identical everywhere -> identical [lo, hi] -> guaranteed overflow!
+      std::vector<uint8_t> file(size_t(V) * units * 34);
+      const uint16_t d16 = to_f16(1.0 / 16.0);
+      std::vector<int8_t> base_c(size_t(units) * 32);
+      for (int i = 0; i < units * 32; ++i) base_c[size_t(i)] = int8_t(((int(rng() % 31) - 15) * 4));  // low 2 bits = 0
+      for (int n = 0; n < V; ++n)
+        for (int u = 0; u < units; ++u) put_group(file, K, n, u, d16, base_c.data() + size_t(u) * 32);
+
+      // Positive inputs so adding +1..+3 to a code's low 2 bits strictly increases the exact logit without changing hi!
+      Vec x(size_t(most) * K);
+      for (size_t i = 0; i < x.size(); ++i) x[i] = 0.25 + 0.75 * double(rng() % 1000) / 1000.0;
+      float* dx = up(x);
+      float *y0 = dev<float>(size_t(most) * V), *y1 = dev<float>(size_t(most) * V);
+      float* av = dev<float>(size_t(most) * chunks);
+      int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
+      HeadPick pick;
+      pick.bounds = dev<float>(size_t(most) * head_screen_parts(V));
+      pick.part_v = dev<float>(size_t(most) * chunks);
+      pick.part_i = dev<int>(size_t(most) * chunks);
+      pick.choice = dev<int>(most);
+
+      // Subcase 1: all V tokens 100% identical -> overflow fallback must return lowest index 0 on every row.
+      BlockMat P_eq = up_planes(file, V, K);
+      bool ok_eq = true;
+      for (const int rows : kRowSet) {
+        blocks_stage(dx, K, K, rows, TL, true);
+        head_screen_pick(P_eq, K, V, rows, y1, V, pick, TL);
+        const std::vector<int> got = down_i(pick.choice, rows);
+        ok_eq = ok_eq && got == std::vector<int>(size_t(rows), 0) && screen_counts_zero(rows);
+      }
+      CK(cudaFree(const_cast<uint8_t*>(P_eq.data)));
+      CK(cudaFree(const_cast<uint16_t*>(P_eq.scales)));
+
+      // Subcase 2: all V tokens share identical high plane (guaranteed overflow!), with planted low-2-bit winners:
+      // token t_tie = V / 3 and token V - 1 share the same +3 bump -> exact tie, lowest index t_tie MUST win!
+      const int t_tie = V / 3, t_last = V - 1;
+      for (int u = 0; u < units; ++u) {
+        int8_t c[32];
+        std::memcpy(c, base_c.data() + size_t(u) * 32, 32);
+        for (int e = 0; e < 32; ++e) c[e] = int8_t(c[e] + 3);  // low 2 bits become 3; top 6 bits unchanged!
+        put_group(file, K, t_tie, u, d16, c);
+        put_group(file, K, t_last, u, d16, c);
+      }
+      BlockMat W_ov = up_blocks(bt.dtype, file, V);
+      W_ov.q8 = true;
+      BlockMat P_ov = up_planes(file, V, K);
+      blocks_stage(dx, K, K, most, TL, true);
+      gemm_blocks_staged(W_ov, K, y0, V, most, false, TL);
+      argmax_rows(y0, V, V, want_choice, most, av, ai, 0);
+      const std::vector<int> want_ov = down_i(want_choice, most);
+      bool ok_ov = want_ov == std::vector<int>(size_t(most), t_tie);
+      for (const int rows : kRowSet) {
+        blocks_stage(dx, K, K, rows, TL, true);
+        head_screen_pick(P_ov, K, V, rows, y1, V, pick, TL);
+        const std::vector<int> got = down_i(pick.choice, rows);
+        ok_ov = ok_ov && got == std::vector<int>(size_t(rows), t_tie) && screen_counts_zero(rows);
+      }
+      std::printf("  %-4s %d x %d: adversarial overflow (all-equal -> 0, low-bit tie -> %d) across R=1..16\n",
+                  ok_eq && ok_ov ? "ok" : "FAIL", V, K, t_tie);
+      g_fail += !(ok_eq && ok_ov);
+      for (void* p : std::initializer_list<void*>{dx, y0, y1, av, ai, want_choice, pick.bounds, pick.part_v,
+                                                  pick.part_i, pick.choice, const_cast<uint8_t*>(W_ov.data),
+                                                  const_cast<uint16_t*>(W_ov.scales), const_cast<uint8_t*>(P_ov.data),
+                                                  const_cast<uint16_t*>(P_ov.scales)})
+        CK(cudaFree(p));
+    }
+  }
+
+  // ---- Adversarial negative-only logits, -0.0f/+0.0f tie-breaking, and !in_range on lower & upper MMA rows --------
+  {
+    static constexpr int V = 4096, K = 2048, units = K / 32, most = kHeadScreenRows;
+    static constexpr int kRowSet[] = {1, 2, 4, 8, 9, 12, 16};
+    const int chunks = (V + kHeadPickChunk - 1) / kHeadPickChunk;
+    // Strictly positive inputs so negative codes produce strictly negative bounds lo <= logit <= hi < 0 everywhere.
+    Vec x(size_t(most) * K);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = 0.25 + 0.75 * double(rng() % 1000) / 1000.0;
+    std::vector<uint8_t> file(size_t(V) * units * 34);
+    const uint16_t d_pos = to_f16(1.0 / 16.0);
+    for (int n = 0; n < V; ++n) {
+      for (int u = 0; u < units; ++u) {
+        int8_t c[32];
+        for (int e = 0; e < 32; ++e) c[e] = int8_t(-120 + int(rng() % 80));  // in [-120, -41], strictly negative
+        put_group(file, K, n, u, d_pos, c);
+      }
+    }
+    // Plant strictly negative best tokens (codes = -8, logit ~ -5 < 0) with exact ties: lowest index wins!
+    const int neg_lo = 137, neg_hi = 3711;
+    {
+      int8_t best_neg[32];
+      std::fill(best_neg, best_neg + 32, int8_t(-8));
+      for (int u = 0; u < units; ++u) {
+        put_group(file, K, neg_lo, u, d_pos, best_neg);
+        put_group(file, K, neg_hi, u, d_pos, best_neg);
+      }
+    }
+    float* dx = up(x);
+    float *y0 = dev<float>(size_t(most) * V), *y1 = dev<float>(size_t(most) * V);
+    float* av = dev<float>(size_t(most) * chunks);
+    int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
+    HeadPick pick;
+    pick.bounds = dev<float>(size_t(most) * head_screen_parts(V));
+    pick.part_v = dev<float>(size_t(most) * chunks);
+    pick.part_i = dev<int>(size_t(most) * chunks);
+    pick.choice = dev<int>(most);
+
+    // Part 1: strictly negative logits everywhere (exercises float_to_ord / ord_to_float on negative floats).
+    BlockMat W_neg = up_blocks(bt.dtype, file, V);
+    W_neg.q8 = true;
+    BlockMat P_neg = up_planes(file, V, K);
+    blocks_stage(dx, K, K, most, TL, true);
+    gemm_blocks_staged(W_neg, K, y0, V, most, false, TL);
+    argmax_rows(y0, V, V, want_choice, most, av, ai, 0);
+    const std::vector<int> want_neg = down_i(want_choice, most);
+    const Vec lg_neg = down(y0, size_t(most) * V);
+    bool all_negative = true;
+    for (double v : lg_neg) all_negative = all_negative && (v < 0.0);
+    bool ok_neg = all_negative && want_neg == std::vector<int>(size_t(most), neg_lo);
+    for (const int rows : kRowSet) {
+      blocks_stage(dx, K, K, rows, TL, true);
+      CK(cudaMemset(y1, 0xFF, size_t(rows) * V * sizeof(float)));
+      head_screen_pick(P_neg, K, V, rows, y1, V, pick, TL);
+      const std::vector<int> got = down_i(pick.choice, rows);
+      const std::vector<int> want_sub(want_neg.begin(), want_neg.begin() + rows);
+      ok_neg = ok_neg && got == want_sub && compact_bounds_ok(y1, lg_neg, want_sub, rows, V) &&
+               screen_counts_zero(rows);
+    }
+    std::printf("  %-4s %d x %d: all-negative logits (float_to_ord negative ordering + tie -> %d) across R=1..16\n",
+                ok_neg ? "ok" : "FAIL", V, K, neg_lo);
+    g_fail += !ok_neg;
+    CK(cudaFree(const_cast<uint8_t*>(W_neg.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W_neg.scales)));
+    CK(cudaFree(const_cast<uint8_t*>(P_neg.data)));
+    CK(cudaFree(const_cast<uint16_t*>(P_neg.scales)));
+
+    // Part 2: exact zero-boundary & signed-zero tie-breaking above strictly negative background:
+    //   neg_lo  (137) : codes = 0, d = -1/16 -> exact logit 0.0f, lo < 0, hi == 0.0f (exact boundary hi == T == 0.0f!)
+    //   neg_mid (900) : codes = 0, d = -0.0f -> exact logit 0.0f, lo == 0.0f, hi == 0.0f (signed -0.0f scale!)
+    //   neg_hi  (3711): codes = 0, d = +1/16 -> exact logit 0.0f, lo == 0.0f (raises T to 0.0f), hi > 0
+    // All three tie at exact logit 0.0f above the strictly negative background -> lowest index neg_lo (137) must win!
+    {
+      int8_t zeros[32] = {};
+      const int neg_mid = 900;
+      const uint16_t d_neg = to_f16(-1.0 / 16.0), neg_zero = 0x8000u;
+      for (int u = 0; u < units; ++u) {
+        put_group(file, K, neg_lo, u, d_neg, zeros);
+        put_group(file, K, neg_mid, u, neg_zero, zeros);
+        put_group(file, K, neg_hi, u, d_pos, zeros);
+      }
+    }
+    BlockMat W_z = up_blocks(bt.dtype, file, V);
+    W_z.q8 = true;
+    BlockMat P_z = up_planes(file, V, K);
+    blocks_stage(dx, K, K, most, TL, true);
+    gemm_blocks_staged(W_z, K, y0, V, most, false, TL);
+    argmax_rows(y0, V, V, want_choice, most, av, ai, 0);
+    const std::vector<int> want_z = down_i(want_choice, most);
+    const Vec lg_z = down(y0, size_t(most) * V);
+    bool ok_z = want_z == std::vector<int>(size_t(most), neg_lo);
+    for (const int rows : kRowSet) {
+      blocks_stage(dx, K, K, rows, TL, true);
+      CK(cudaMemset(y1, 0xFF, size_t(rows) * V * sizeof(float)));
+      head_screen_pick(P_z, K, V, rows, y1, V, pick, TL);
+      const std::vector<int> got = down_i(pick.choice, rows);
+      const std::vector<int> want_sub(want_z.begin(), want_z.begin() + rows);
+      ok_z = ok_z && got == want_sub && compact_bounds_ok(y1, lg_z, want_sub, rows, V) && screen_counts_zero(rows);
+    }
+    std::printf("  %-4s %d x %d: -0.0f/+0.0f & hi==T==0.0f boundary tie-breaking (-> %d) across R=1..16\n",
+                ok_z ? "ok" : "FAIL", V, K, neg_lo);
+    g_fail += !ok_z;
+
+    // Part 3: !in_range (|dx| > 2^56, +inf, all-NaN group so dA[r][0] is NaN) mixed with normal rows on BOTH lower
+    // (r < 8, k_head_screen) and upper (r >= 8, k_head_screen_mma) rows.
+    Vec x_bad = x;
+    x_bad[size_t(1) * K + 70] = 1e20;
+    x_bad[size_t(2) * K + 7] = std::numeric_limits<double>::infinity();
+    x_bad[size_t(9) * K + 70] = 1e20;
+    x_bad[size_t(10) * K + 7] = std::numeric_limits<double>::infinity();
+    for (int e = 0; e < 32; ++e) {
+      x_bad[size_t(4) * K + e] = std::numeric_limits<double>::quiet_NaN();
+      x_bad[size_t(12) * K + e] = std::numeric_limits<double>::quiet_NaN();
+    }
+    float* dx_bad = up(x_bad);
+    bool ok_bad = true;
+    for (const int rows : {3, 8, 12, 16}) {
+      blocks_stage(dx_bad, K, K, rows, TL, true);
+      gemm_blocks_staged(W_z, K, y0, V, rows, false, TL);
+      argmax_rows(y0, V, V, want_choice, rows, av, ai, 0);
+      head_screen_pick(P_z, K, V, rows, y1, V, pick, TL);
+      const std::vector<int> got = down_i(pick.choice, rows), want_b = down_i(want_choice, rows);
+      ok_bad = ok_bad && got == want_b && want_b[2] == 0 && screen_counts_zero(rows);
+      if (rows >= 12) ok_bad = ok_bad && want_b[4] == 0 && want_b[10] == 0;
+      if (rows >= 16) ok_bad = ok_bad && want_b[12] == 0;
+    }
+    std::printf("  %-4s %d x %d: !in_range (1e20, +inf, NaN) on lower & upper MMA rows (R=3,8,12,16)\n",
+                ok_bad ? "ok" : "FAIL", V, K);
+    g_fail += !ok_bad;
+
+    for (void* p : std::initializer_list<void*>{dx, dx_bad, y0, y1, av, ai, want_choice, pick.bounds, pick.part_v,
+                                                pick.part_i, pick.choice, const_cast<uint8_t*>(W_z.data),
+                                                const_cast<uint16_t*>(W_z.scales), const_cast<uint8_t*>(P_z.data),
+                                                const_cast<uint16_t*>(P_z.scales)})
+      CK(cudaFree(p));
+  }
+
   CK(cudaStreamDestroy(cst));
   CK(cudaFree(wide_mem));
 }

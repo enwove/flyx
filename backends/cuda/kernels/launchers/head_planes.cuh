@@ -32,9 +32,12 @@ void head_planes_embed(const int* tokens, const BlockMat& W, int H, float* x, in
 void head_planes_dots(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
                       const float* x, int ldx, int rows, cudaStream_t st, const Launch* L);
 
-// The scratch of a pick of V tokens: bounds, head_screen_parts(V) floats a row (each block of the screen's largest
-// lower bound: at most V / 16 + 1 of them); part_v / part_i, a value and an index a row per kHeadPickChunk tokens.
+// The scratch of a pick of V tokens: bounds, head_screen_parts(V) floats a row; part_v / part_i, a value and an
+// index a row per kHeadPickChunk tokens.  The screen carves a compact per-row candidate list (up to
+// min(kHeadCandCap, ld / 2) pairs of token id and upper bound) inside hi [rows][ld], with 3 * rows zero-between-
+// launches counters in Scratch::round_count (candidate count, monotonic ordered lower bound, overflow flag).
 constexpr int kHeadPickChunk = 4096;
+constexpr int kHeadCandCap = 16384;
 int head_screen_parts(int V);
 struct HeadPick {
   float* bounds = nullptr;
@@ -48,13 +51,14 @@ struct HeadPick {
 };
 // The greedy choice of each of a round's rows (1..kHeadScreenRows, staged in 8 bits as a round's, gemm_blocks_staged's
 // inputs) on a head W held as planes: the token of the largest logit gemm_blocks_staged would give, the lowest of
-// equal ones, 0 where none is a number (argmax_rows' rule).  hi [rows][ld] (ld >= V) is left with an upper bound of
-// every logit, not the logits.  With p.G, where the request does not screen: choice untouched and hi the logits
-// gemm_blocks_staged gives (of W's first V tokens).  A round of more rows takes the GEMM on the tensor cores and its
-// choice: the screen's products of every row on the dp4a units cost more there than the low plane's bytes it saves.
-// The rows come from L's scratch, as does a counter a row (Scratch::round_count, zero between launches): the last of
-// a row's pick blocks to finish chooses.
-constexpr int kHeadScreenRows = 8;
+// equal ones, 0 where none is a number (argmax_rows' rule).  1..8 rows run on dp4a (k_head_screen); 9..16 rows run on
+// the integer tensor cores (k_head_screen_mma when K / 32 is even, or two dp4a slices when odd).  hi [rows][ld]
+// (ld >= V) is reused as per-row compact candidate scratch (not the logits); on candidate overflow, an out-of-range
+// input scale, or cap == 0, k_head_pick falls back seamlessly to an exact full-V scan.  With p.G, where the request
+// does not screen: choice untouched and hi the logits gemm_blocks_staged gives (of W's first V tokens).  The rows
+// come from L's scratch, as do 3 * rows zero-between-launches words in Scratch::round_count, which k_head_pick resets
+// back to zero.
+constexpr int kHeadScreenRows = 16;
 void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int ld, const HeadPick& p, const Launch& L);
 
 }  // namespace flyx::cuda

@@ -30,9 +30,17 @@
 // hi >= the logit, as long as nothing overflows to an infinity (inf - inf would break the order): every head scale
 // finite (head_planes_pack's caller checks them: HeadBlock::screen) and every |dx_u| <= 2^56, so |c_u s_u| < 2^94
 // and K / 32 of them stay far below 2^127.  A row with a larger or non-finite dx_u is screened as if every token were
-// a candidate.  With T the largest lo of the row, the argmax token v* has hi(v*) >= logit(v*) >= the logit of the
-// token of that lo >= T, as has every token whose logit equals logit(v*): the tokens with hi >= T are the candidates,
-// and the largest exact logit among them, the lowest token of equal ones, is argmax_rows' choice over every logit.
+// a candidate.  With T = max_n lo(n) the largest lo of the row, the argmax token v* has hi(v*) >= logit(v*) >= the
+// logit of the token of that lo >= T, as has every token whose logit equals logit(v*).  During the screen (dp4a
+// k_head_screen for 1..8 rows; integer tensor cores k_head_screen_mma for 9..16 rows when K / 32 is even), blocks
+// maintain a monotonic global lower bound cur_lo <= global_lo <= T via atomicMax on an order-preserving float->uint32
+// encoding (0u below -inf, so zero-initialized Scratch::round_count needs no memset) and append (n, hi) into a compact
+// per-row candidate buffer carved inside hi [rows][ld] (cap = min(kHeadCandCap, ld / 2), zero extra VRAM) only when
+// !(hi < cur_lo).  Since cur_lo <= T at every instant, every pruned token strictly satisfies hi(n) < cur_lo <= T and
+// cannot be or tie with v*.  On candidate overflow, !in_range, or cap == 0, an overflow flag sends k_head_pick (one
+// block per row) to an exact full-V scan; otherwise k_head_pick filters cand_hi >= T and scores only the survivors
+// with exact_logit, taking the largest exact logit (lowest token index on ties) and resetting Scratch::round_count to
+// zero.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -221,7 +229,12 @@ __host__ __device__ constexpr int lane_of_pair(int p) { return (((p ^ 1) & 1) <<
 template <int CT>
 __global__ void __launch_bounds__(32 * kTileWarps * CT)
     k_planes_mma(const int8_t* A, const float* dA, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N,
-                 int K, float* __restrict__ y, int ldy, int rows, int accumulate) {
+                 int K, float* __restrict__ y, int ldy, int rows, int accumulate, const DevGen* G) {
+  if (G && screens(G)) {
+    pdl_trigger();
+    pdl_wait();  // ending after the kernel before, as every kernel of the chain does
+    return;
+  }
   using S = MmaSmem<FQ8_0, 16, CT>;
   constexpr int E = S::E, SLOTS = 2;
   extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -601,16 +614,53 @@ __global__ void __launch_bounds__(32 * kDotsWarps) k_planes_dots(const uint8_t* 
 }
 
 // ---- the greedy choice --------------------------------------------------------------------------------------------
-// The screen: every token's bounds lo <= logit <= hi on the high plane alone, the round kernels' chain with each
-// group's sum at an end of its interval.  hi into hi [rows][ld]; each block's largest lo of a row into
-// bounds[r * gridDim.x + block], -inf for a row whose input scales are out of the screen's range (every token a
-// candidate then).  Shared memory: each group's ends 3 N and 3 P of each row (int2 [rows][K / 32]).
-template <int R, int C>
-__global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
-                                                          int N, int K, const int8_t* __restrict__ A,
-                                                          const float* __restrict__ dA, int rows, float* hi, int ld,
-                                                          float* bounds, const DevGen* G) {
-  extern __shared__ int2 ends[];
+// Order-preserving float32 <-> uint32_t encoding for atomicMax over signed lower bounds.
+// Caller guarantees !isnan(f).  Maps -inf -> 0x007FFFFFu, -FLT_MAX -> 0x00800000u, -0.0f/+0.0f -> 0x80000000u,
+// +FLT_MAX -> 0xFF7FFFFFu, +inf -> 0xFF800000u.  0u lies strictly below -inf so zero-initialized Scratch::round_count
+// acts as -INFINITY without a memset node.
+static_assert(sizeof(uint32_t) == sizeof(unsigned int) && sizeof(int) == sizeof(unsigned int),
+              "32-bit int and unsigned int for atomicMax");
+constexpr unsigned int kOrdNegInf = 0x007FFFFFu;
+constexpr int kHeadScreenCacheK = 2048;
+constexpr int kScreenMmaTiles = 2;  // 256 threads/CTA, 16 cols/step; 49.7 KB SMEM for K <= 2048 -> 2 CTAs/SM on SM120
+constexpr int kPickBatch = 512;     // streaming survivor filter batch in k_head_pick (s_cand[2 * kPickBatch] = 4 KB)
+
+__device__ __forceinline__ unsigned int float_to_ord(float f) {
+  if (f == 0.f) return 0x80000000u;
+  const unsigned int u = __float_as_uint(f);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ float ord_to_float(unsigned int ord) {
+  if (ord <= kOrdNegInf) return -INFINITY;
+  const unsigned int u = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+  return __uint_as_float(u);
+}
+
+// A group's low-plane interval endpoints (3 * sum of negative inputs, 3 * sum of positive inputs).
+__device__ __forceinline__ int2 group_ends(uint4 x0, uint4 x1) {
+  const uint32_t x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+  int neg = 0, pos = 0;
+#pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    neg = __dp4a(int(__vmins4(x[k], 0u)), 0x01010101, neg);
+    pos = __dp4a(int(__vmaxs4(x[k], 0u)), 0x01010101, pos);
+  }
+  return make_int2(3 * neg, 3 * pos);
+}
+
+// The dp4a screen (1..8 rows): every token's bounds lo <= logit <= hi on the high plane alone, the round kernels' chain
+// with each group's sum at an end of its interval.  Maintains a monotonic lower bound in global_lo_ord[r] via atomicMax
+// and appends surviving (token, hi) pairs into row r's compact candidate list carved inside hi + r * ld (cand_v[0..cap)
+// and cand_hi[0..cap), cap = min(kHeadCandCap, ld / 2)).  On candidate overflow, !in_range[r], non-finite lower bound,
+// or cap <= 0, sets overflow[r] so k_head_pick falls back to an exact full-V scan.
+// CACHE_A (K <= 2048, units <= 64): for R == 1 caches x0, x1, dx and ends in registers (0 dynamic SMEM); for R > 1
+// stages A, ends and dA once into compact SMEM (<= 22 KB, zero bank conflicts).  For K > 2048 dynamic SMEM holds ends.
+template <int R, int C, bool CACHE_A>
+__global__ void __launch_bounds__(kThreads)
+    k_head_screen(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N, int K, const int8_t* A,
+                  const float* dA, int rows, float* hi, int ld, int cap, int* cand_n, unsigned int* global_lo_ord,
+                  int* overflow, const DevGen* G) {
+  extern __shared__ __align__(16) unsigned char smem_raw[];
   __shared__ int in_range[R];
   __shared__ float best_of[kWarps][R];
   pdl_trigger();
@@ -618,7 +668,7 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
     pdl_wait();            // ending after the kernel before: its end says theirs
     return;
   }
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, units = K / 32, turns = (N + C - 1) / C;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, units = K / 32, turns = (N + C - 1) / C;
   const int warps = gridDim.x * kWarps, first = blockIdx.x * kWarps + warp;
   if (first < turns)
 #pragma unroll
@@ -626,26 +676,64 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
       for (int u = lane; u < min(units, 32 * kAhead); u += 32)
         prefetch_group(W + size_t(min(first * C + c, N - 1)) * units * 32, units, u, false);
   pdl_wait();  // the rows come from the kernel before
-  if (threadIdx.x < R) in_range[threadIdx.x] = 1;
-  __syncthreads();
-  for (int i = threadIdx.x; i < rows * units; i += blockDim.x) {
-    const int r = i / units, u = i % units;
-    uint4 x0, x1;
-    round_inputs(A + size_t(r) * K, units, u, x0, x1);
-    const uint32_t x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-    int neg = 0, pos = 0;
+
+  constexpr bool kRegCache = CACHE_A && R == 1;
+  uint4 rx0[kRegCache ? kAhead : 1], rx1[kRegCache ? kAhead : 1];
+  float rdx[kRegCache ? kAhead : 1];
+  int2 re[kRegCache ? kAhead : 1];
+  bool reg_in_range = true;
+
+  int8_t* const sA = (CACHE_A && R > 1) ? reinterpret_cast<int8_t*>(smem_raw) : nullptr;
+  int2* const sends = (CACHE_A && R > 1) ? reinterpret_cast<int2*>(smem_raw + size_t(rows) * K)
+                                         : reinterpret_cast<int2*>(smem_raw);
+  float* const sdA = (CACHE_A && R > 1) ? reinterpret_cast<float*>(sends + size_t(rows) * units) : nullptr;
+
+  if constexpr (kRegCache) {
+    bool ok = true;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-      neg = __dp4a(int(__vmins4(x[k], 0u)), 0x01010101, neg);
-      pos = __dp4a(int(__vmaxs4(x[k], 0u)), 0x01010101, pos);
+    for (int j = 0; j < kAhead; ++j) {
+      const int u = 32 * j + lane;
+      if (u < units) {
+        round_inputs(A, units, u, rx0[j], rx1[j]);
+        rdx[j] = dA[u];
+        re[j] = group_ends(rx0[j], rx1[j]);
+        if (!(fabsf(rdx[j]) <= kDxMost)) ok = false;
+      }
     }
-    ends[i] = make_int2(3 * neg, 3 * pos);
-    if (!(fabsf(dA[size_t(r) * units + u]) <= kDxMost)) in_range[r] = 0;
+    reg_in_range = __all_sync(0xffffffffu, ok) != 0;
+  } else {
+    if (tid < R) in_range[tid] = 1;
+    __syncthreads();
+    for (int i = tid; i < rows * units; i += blockDim.x) {
+      const int r = i / units, u = i - r * units;
+      uint4 x0, x1;
+      round_inputs(A + size_t(r) * K, units, u, x0, x1);
+      if constexpr (CACHE_A) {
+        int8_t* const dst = sA + size_t(r) * K;
+        *reinterpret_cast<uint4*>(dst + round_q8_at(u, units, 0)) = x0;
+        *reinterpret_cast<uint4*>(dst + round_q8_at(u, units, 1)) = x1;
+      }
+      sends[i] = group_ends(x0, x1);
+      const float dx = dA[size_t(r) * units + u];
+      if constexpr (CACHE_A) sdA[i] = dx;
+      if (!(fabsf(dx) <= kDxMost)) in_range[r] = 0;
+    }
+    __syncthreads();
   }
-  __syncthreads();
-  float best[R];
+
+  float best[R], cur_lo[R];
+  bool row_ov[R];
 #pragma unroll
-  for (int r = 0; r < R; ++r) best[r] = -INFINITY;
+  for (int r = 0; r < R; ++r) {
+    best[r] = -INFINITY;
+    cur_lo[r] = -INFINITY;
+    if constexpr (kRegCache) {
+      row_ov[r] = !reg_in_range || cap <= 0;
+    } else {
+      row_ov[r] = r >= rows || !in_range[r] || cap <= 0;
+    }
+  }
+  int turn_i = 0;
   for (int t = first; t < turns; t += warps) {
     const int n0 = t * C;
     const uint8_t* wc[C];
@@ -661,7 +749,7 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
     for (int r = 0; r < R; ++r)
 #pragma unroll
       for (int c = 0; c < C; ++c) lo[r][c] = up[r][c] = 0.f;
-    for (int u0 = 0; u0 < units; u0 += 32 * kAhead) {
+    for (int u0 = 0; u0 < (CACHE_A ? 1 : units); u0 += 32 * kAhead) {
       High h[kAhead][C];
       float f[kAhead][C];
 #pragma unroll
@@ -677,38 +765,118 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
       for (int j = 0; j < kAhead; ++j) {
         const int u = u0 + 32 * j + lane;
         if (u < units) {
-          uint32_t w[C][8];
-#pragma unroll
-          for (int c = 0; c < C; ++c) high_words(h[j][c], w[c]);
-#pragma unroll
-          for (int r = 0; r < R; ++r) {
-            if (r >= rows) break;
+          if constexpr (R == 1) {
             uint4 x0, x1;
-            round_inputs(A + size_t(r) * K, units, u, x0, x1);
-            const float dx = dA[size_t(r) * units + u];
-            const int2 e = ends[r * units + u];
+            float dx;
+            int2 e;
+            if constexpr (kRegCache) {
+              x0 = rx0[j], x1 = rx1[j], dx = rdx[j], e = re[j];
+            } else {
+              round_inputs(A, units, u, x0, x1);
+              dx = dA[u];
+              e = sends[u];
+            }
 #pragma unroll
             for (int c = 0; c < C; ++c) {
-              const int s4 = magic_sum(w[c], x0, x1);  // the bits of 1.5 2^23 + 4 S
+              uint32_t wc_w[8];
+              high_words(h[j][c], wc_w);
+              const int s4 = magic_sum(wc_w, x0, x1);  // the bits of 1.5 2^23 + 4 S
               const float below = sum_of(s4 + e.x), above = sum_of(s4 + e.y), k = dx * f[j][c];
               const bool rising = k >= 0.f;
-              lo[r][c] = fmaf(rising ? below : above, k, lo[r][c]);
-              up[r][c] = fmaf(rising ? above : below, k, up[r][c]);
+              lo[0][c] = fmaf(rising ? below : above, k, lo[0][c]);
+              up[0][c] = fmaf(rising ? above : below, k, up[0][c]);
+            }
+          } else {
+            uint32_t w[C][8];
+#pragma unroll
+            for (int c = 0; c < C; ++c) high_words(h[j][c], w[c]);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+              if (r >= rows) break;
+              uint4 x0, x1;
+              float dx;
+              if constexpr (CACHE_A) {
+                round_inputs(sA + size_t(r) * K, units, u, x0, x1);
+                dx = sdA[size_t(r) * units + u];
+              } else {
+                round_inputs(A + size_t(r) * K, units, u, x0, x1);
+                dx = dA[size_t(r) * units + u];
+              }
+              const int2 e = sends[r * units + u];
+#pragma unroll
+              for (int c = 0; c < C; ++c) {
+                const int s4 = magic_sum(w[c], x0, x1);  // the bits of 1.5 2^23 + 4 S
+                const float below = sum_of(s4 + e.x), above = sum_of(s4 + e.y), k = dx * f[j][c];
+                const bool rising = k >= 0.f;
+                lo[r][c] = fmaf(rising ? below : above, k, lo[r][c]);
+                up[r][c] = fmaf(rising ? above : below, k, up[r][c]);
+              }
             }
           }
         }
       }
     }
+    const bool refresh = (turn_i & 3) == 0;
+    ++turn_i;
 #pragma unroll
     for (int r = 0; r < R; ++r) {
       if (r >= rows) break;
+      float hv[C];
+      float turn_lo = -INFINITY;
+      bool bad_lo = false;
 #pragma unroll
       for (int c = 0; c < C; ++c) {
-        const float l = tree_sum(lo[r][c]), h = tree_sum(up[r][c]);
+        const float lv = tree_sum(lo[r][c]);
+        hv[c] = tree_sum(up[r][c]);
         if (n0 + c < N) {
-          best[r] = fmaxf(best[r], l);
-          if (lane == (r * C + c) % 32) hi[size_t(r) * ld + n0 + c] = h;
+          if (isfinite(lv)) turn_lo = fmaxf(turn_lo, lv);
+          else if (isnan(lv) || lv > 0.f) bad_lo = true;
         }
+      }
+      if (bad_lo) {
+        row_ov[r] = true;
+        if (lane == 0) atomicOr(overflow + r, 1);
+      }
+      best[r] = fmaxf(best[r], turn_lo);
+      if (!row_ov[r]) {
+        const bool raised = turn_lo > cur_lo[r];
+        if (raised || refresh) {
+          unsigned int ord = 0u;
+          int ov = 0;
+          if (lane == 0) {
+            if (raised) {
+              const unsigned int mine = float_to_ord(turn_lo);
+              const unsigned int prev = atomicMax(global_lo_ord + r, mine);
+              ord = prev > mine ? prev : mine;
+            } else {
+              ord = __ldcg(global_lo_ord + r);
+            }
+            ov = __ldcg(overflow + r);
+          }
+          ord = __shfl_sync(0xffffffffu, ord, 0);
+          ov = __shfl_sync(0xffffffffu, ov, 0);
+          cur_lo[r] = fmaxf(cur_lo[r], ord_to_float(ord));
+          if (ov) row_ov[r] = true;
+        }
+        if (!row_ov[r] && lane == 0) {
+          int* const cv = reinterpret_cast<int*>(hi + size_t(r) * ld);
+          float* const ch = hi + size_t(r) * ld + cap;
+#pragma unroll
+          for (int c = 0; c < C; ++c) {
+            if (n0 + c < N && !(hv[c] < cur_lo[r])) {
+              const int idx = atomicAdd(cand_n + r, 1);
+              if (idx < cap) {
+                cv[idx] = n0 + c;
+                ch[idx] = hv[c];
+              } else {
+                row_ov[r] = true;
+                atomicOr(overflow + r, 1);
+                break;
+              }
+            }
+          }
+        }
+        row_ov[r] = __shfl_sync(0xffffffffu, int(row_ov[r]), 0) != 0;
       }
     }
   }
@@ -716,19 +884,318 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
 #pragma unroll
     for (int r = 0; r < R; ++r) best_of[warp][r] = best[r];
   __syncthreads();
-  if (threadIdx.x < rows) {
-    const int r = threadIdx.x;
-    float b = -INFINITY;
+  if (tid < rows) {
+    const int r = tid;
+    const bool ok = kRegCache ? reg_in_range : (in_range[r] != 0);
+    if (!ok || cap <= 0) {
+      atomicOr(overflow + r, 1);
+    } else {
+      float b = -INFINITY;
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) b = fmaxf(b, best_of[w][r]);
-    bounds[size_t(r) * gridDim.x + blockIdx.x] = in_range[r] ? b : -INFINITY;
+      for (int w = 0; w < kWarps; ++w) b = fmaxf(b, best_of[w][r]);
+      if (isfinite(b)) atomicMax(global_lo_ord + r, float_to_ord(b));
+      else if (isnan(b) || b > 0.f) atomicOr(overflow + r, 1);
+    }
+  }
+}
+
+// Shared memory for the 9..16-row tensor-core screen (k_head_screen_mma):
+//   BUFS = 2 (CACHE_A, K <= 2048): stages the entire A, dA and ends once before the tile loop (49,728 B -> 2 CTAs/SM
+//     on SM86/89/120 with zero bank conflicts).
+//   BUFS = 3 (!CACHE_A, K > 2048): streams 32-group spans through a 3-buffer ring (72,960 B, supports K up to 16,384).
+template <int CT, int BUFS>
+struct ScreenMmaSmem {
+  static constexpr int E = 4;  // rows g and g + 8, cols 2t and 2t + 1
+  alignas(16) int8_t rows[BUFS][16][kSpanRow];
+  float d[BUFS][16][33];
+  int2 ends[BUFS][16][33];
+  float tree[CT][kTileWarps - 1][E][32];  // warps wi = 1..3 reduce into wi = 0 (bank-conflict-free across lanes)
+  float best_of[CT][16];
+  int in_range[16];
+};
+static_assert(sizeof(ScreenMmaSmem<kScreenMmaTiles, 2>) <= 50 * 1024, "2 CTAs/SM on 99 KB SMEM");
+
+// The tensor-core screen (9..16 rows, K a multiple of 64): drops the low_plane load (25% less DRAM traffic than
+// k_planes_mma), computes exact 4 * (c >> 2) via high-plane shuffles + mma_s8_k32_sums, adds ends (3 * neg, 3 * pos)
+// into exact float32 bounds in MmaSmem's stream and tree order, and emits to the same compact candidate list.
+template <int CT, bool CACHE_A>
+__global__ void __launch_bounds__(32 * kTileWarps * CT)
+    k_head_screen_mma(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N, int K, const int8_t* A,
+                      const float* dA, int rows, float* hi, int ld, int cap, int* cand_n, unsigned int* global_lo_ord,
+                      int* overflow, const DevGen* G) {
+  static constexpr int BUFS = CACHE_A ? 2 : kRowBuffers;
+  static constexpr int E = 4, SLOTS = 2, THREADS = 32 * kTileWarps * CT;
+  using S = ScreenMmaSmem<CT, BUFS>;
+  pdl_trigger();
+  if (G && !screens(G)) {
+    pdl_wait();
+    return;
+  }
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<S*>(smem_raw);
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wi = warp % kTileWarps, ct = warp / kTileWarps;
+  const int g = lane >> 2, t = lane & 3, quad = lane & ~3, half = t >> 1, odd = t & 1, pair = pair_of_lane(t);
+  const int units = K / 32, spans = (units + 31) / 32, tiles = (N + 8 * CT - 1) / (8 * CT);
+  if (int(blockIdx.x) < tiles) {
+    const int n0 = int(blockIdx.x) * 8 * CT + ct * 8, n = min(n0 + g, N - 1);
+    const uint8_t* row = W + size_t(n) * units * 32;
+    const int u0 = 8 * wi, up = min(u0 + 2 * pair, units - 2);
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 16 * min(u0 + t, units - 1)));
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 16 * min(u0 + 4 + t, units - 1)));
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(row + 16 * size_t(units) + 8 * up));
+  }
+  pdl_wait();  // A and dA come from the kernel before
+
+  auto stage_span = [&](int j, int b) {
+    const int n_s = min(32, units - 32 * j);
+    for (int i = tid; i < 16 * 2 * n_s; i += THREADS) {
+      const int r = i / (2 * n_s), c = i - r * 2 * n_s, at = c < n_s ? 32 * c : 32 * (c - n_s) + 16;
+      cp_async16(&sm.rows[b][r][at], A + size_t(r < rows ? r : 0) * K + size_t(j) * 1024 + 16 * c, r < rows);
+    }
+    for (int i = tid; i < 16 * n_s; i += THREADS) {
+      const int r = i / n_s, c = i - r * n_s;
+      cp_async4(&sm.d[b][r][c], dA + size_t(r < rows ? r : 0) * units + 32 * j + c, r < rows);
+      if (r < rows) {
+        uint4 x0, x1;
+        round_inputs(A + size_t(r) * K, units, 32 * j + c, x0, x1);
+        sm.ends[b][r][c] = group_ends(x0, x1);
+      } else {
+        sm.ends[b][r][c] = make_int2(0, 0);
+      }
+    }
+    cp_async_commit();
+  };
+
+  if (tid < 16) sm.in_range[tid] = 1;
+  __syncthreads();
+  for (int i = tid; i < rows * units; i += THREADS) {
+    const int r = i / units, u = i - r * units;
+    if (!(fabsf(dA[size_t(r) * units + u]) <= kDxMost)) sm.in_range[r] = 0;
+  }
+  if constexpr (CACHE_A) {
+    for (int j = 0; j < spans; ++j) stage_span(j, j);
+    cp_async_wait<0>();
+  }
+  __syncthreads();
+
+  float best_lo[2] = {-INFINITY, -INFINITY};
+  float cur_lo[2] = {-INFINITY, -INFINITY};
+  bool row_ov[2] = {g >= rows || !sm.in_range[g] || cap <= 0, g + 8 >= rows || !sm.in_range[g + 8] || cap <= 0};
+  int tile_i = 0;
+
+  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const int n0 = tile * 8 * CT + ct * 8, n = min(n0 + g, N - 1);
+    const uint8_t* row = W + size_t(n) * units * 32;
+    const uint16_t* dn = D + size_t(n) * units;
+    uint4 raw[SLOTS][3];    // high plane only: h0..h3 of groups t and 4 + t; h4..h5 of lane's pair
+    uint32_t rs[SLOTS][4];  // 8 binary16 scales packed into 4 words
+    auto load = [&](int j, uint4* r, uint32_t* fs) {
+      const int u0 = 32 * j + 8 * wi, up = min(u0 + 2 * pair, units - 2);
+      r[0] = ldg_stream(row + 16 * min(u0 + t, units - 1));
+      r[1] = ldg_stream(row + 16 * min(u0 + 4 + t, units - 1));
+      r[2] = ldg_stream(row + 16 * size_t(units) + 8 * up);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const uint16_t s0 = dn[min(u0 + 2 * i, units - 1)];
+        const uint16_t s1 = dn[min(u0 + 2 * i + 1, units - 1)];
+        fs[i] = uint32_t(s0) | (uint32_t(s1) << 16);
+      }
+    };
+    float acc_lo[8][E], acc_up[8][E];
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+#pragma unroll
+      for (int e = 0; e < E; ++e) acc_lo[s][e] = acc_up[s][e] = 0.f;
+
+    auto compute = [&](int j, int buf, const uint4* r, const uint32_t* fs) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int ul = 8 * wi + s;
+        if (32 * j + ul >= units) continue;
+        // High-plane-only decode (exact 4 * (c >> 2)): h0..h3 from o1, h4..h5 from o2 (o1 != o2).
+        const int o1 = s & 3, o2 = lane_of_pair(s >> 1);
+        const uint4 h = r[s >> 2];
+        const uint32_t h4 = (s & 1) ? r[2].z : r[2].x;
+        const uint32_t h5 = (s & 1) ? r[2].w : r[2].y;
+        const bool mine = t == o1;
+        const int a = quad + (half ? o2 : o1);
+        const uint32_t s1 = __shfl_sync(0xffffffffu, mine ? h.x : h4, a);  // h0 | h4
+        const uint32_t s2 = __shfl_sync(0xffffffffu, mine ? h.y : h5, a);  // h1 | h5
+        const uint32_t s3 = __shfl_sync(0xffffffffu, h.z, quad + o1);      // h2 | -
+        const uint32_t s4 = __shfl_sync(0xffffffffu, h.w, quad + o1);      // -  | h3
+        const uint32_t ha = half ? s4 : s1, hb = half ? s1 : s2, hc = half ? s2 : s3;
+        const uint32_t w[2] = {
+            (odd ? hc : ha) & kHighBits,
+            odd ? ((ha & kLowBits) << 2 | (hb & kLowBits) << 4 | (hc & kLowBits) << 6) : (hb & kHighBits)};
+        const float f_s = half_of(fs[s >> 1] >> (16 * (s & 1)));
+        const float fc[2] = {__shfl_sync(0xffffffffu, f_s, 8 * t), __shfl_sync(0xffffffffu, f_s, 8 * t + 4)};
+        const uint2 x0 = *reinterpret_cast<const uint2*>(&sm.rows[buf][g][32 * ul + 8 * t]);
+        const uint2 x8 = *reinterpret_cast<const uint2*>(&sm.rows[buf][g + 8][32 * ul + 8 * t]);
+        const float dr[2] = {sm.d[buf][g][ul], sm.d[buf][g + 8][ul]};
+        const int2 er[2] = {sm.ends[buf][g][ul], sm.ends[buf][g + 8][ul]};
+        const uint32_t xa[4] = {x0.x, x8.x, x0.y, x8.y};
+        int c[4];
+        mma_s8_k32_sums(c, xa, w);
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+          const int2 en = er[e >> 1];
+          const float below = mma_sum_float(c[e] + en.x);
+          const float above = mma_sum_float(c[e] + en.y);
+          const float k = dr[e >> 1] * fc[e & 1];
+          const bool rising = k >= 0.f;
+          acc_lo[s][e] = fmaf(rising ? below : above, k, acc_lo[s][e]);
+          acc_up[s][e] = fmaf(rising ? above : below, k, acc_up[s][e]);
+        }
+      }
+    };
+
+    if constexpr (CACHE_A) {
+      load(0, raw[0], rs[0]);
+      if (spans > 1) load(1, raw[1], rs[1]);
+      compute(0, 0, raw[0], rs[0]);
+      if (spans > 1) compute(1, 1, raw[1], rs[1]);
+    } else {
+      load(0, raw[0], rs[0]);
+      stage_span(0, 0);
+      if (spans > 1) stage_span(1, 1);
+#pragma unroll 1
+      for (int j0 = 0; j0 < spans; j0 += SLOTS) {
+#pragma unroll
+        for (int k = 0; k < SLOTS; ++k) {
+          const int j = j0 + k;
+          if (j >= spans) break;
+          if (j + 1 < spans) cp_async_wait<1>();
+          else cp_async_wait<0>();
+          __syncthreads();
+          if (j + 2 < spans) stage_span(j + 2, (j + 2) % BUFS);
+          if (j + SLOTS - 1 < spans) load(j + SLOTS - 1, raw[(k + SLOTS - 1) % SLOTS], rs[(k + SLOTS - 1) % SLOTS]);
+          compute(j, j % BUFS, raw[k], rs[k]);
+        }
+      }
+    }
+
+    // Exact MmaSmem tree reduction (xor 1, 2, 4 within warp; xor 8, 16 across wi = 0..3).
+    float p_lo[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      p_lo[e] = ((acc_lo[0][e] + acc_lo[1][e]) + (acc_lo[2][e] + acc_lo[3][e])) +
+                ((acc_lo[4][e] + acc_lo[5][e]) + (acc_lo[6][e] + acc_lo[7][e]));
+      if (wi != 0) sm.tree[ct][wi - 1][e][lane] = p_lo[e];
+    }
+    __syncthreads();
+    float lo_v[E];
+    if (wi == 0) {
+#pragma unroll
+      for (int e = 0; e < E; ++e)
+        lo_v[e] = (p_lo[e] + sm.tree[ct][0][e][lane]) + (sm.tree[ct][1][e][lane] + sm.tree[ct][2][e][lane]);
+    }
+    __syncthreads();
+    float p_up[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      p_up[e] = ((acc_up[0][e] + acc_up[1][e]) + (acc_up[2][e] + acc_up[3][e])) +
+                ((acc_up[4][e] + acc_up[5][e]) + (acc_up[6][e] + acc_up[7][e]));
+      if (wi != 0) sm.tree[ct][wi - 1][e][lane] = p_up[e];
+    }
+    __syncthreads();
+    if (wi == 0) {
+      float up_v[E];
+#pragma unroll
+      for (int e = 0; e < E; ++e)
+        up_v[e] = (p_up[e] + sm.tree[ct][0][e][lane]) + (sm.tree[ct][1][e][lane] + sm.tree[ct][2][e][lane]);
+      const bool refresh = (tile_i & 3) == 0;
+      ++tile_i;
+#pragma unroll
+      for (int ri = 0; ri < 2; ++ri) {
+        const int r = g + 8 * ri;
+        const bool row_live = r < rows;
+        const int col0 = n0 + 2 * t, col1 = col0 + 1;
+        const float l0 = lo_v[2 * ri], l1 = lo_v[2 * ri + 1];
+        const float h0 = up_v[2 * ri], h1 = up_v[2 * ri + 1];
+        float ql = -INFINITY;
+        bool bad = false;
+        if (row_live && col0 < N) {
+          if (isfinite(l0)) ql = fmaxf(ql, l0);
+          else if (isnan(l0) || l0 > 0.f) bad = true;
+        }
+        if (row_live && col1 < N) {
+          if (isfinite(l1)) ql = fmaxf(ql, l1);
+          else if (isnan(l1) || l1 > 0.f) bad = true;
+        }
+        ql = fmaxf(ql, __shfl_xor_sync(0xffffffffu, ql, 1));
+        ql = fmaxf(ql, __shfl_xor_sync(0xffffffffu, ql, 2));
+        bad = bad || (__shfl_xor_sync(0xffffffffu, int(bad), 1) != 0);
+        bad = bad || (__shfl_xor_sync(0xffffffffu, int(bad), 2) != 0);
+        if (bad && row_live) {
+          row_ov[ri] = true;
+          if (t == 0) atomicOr(overflow + r, 1);
+        }
+        best_lo[ri] = fmaxf(best_lo[ri], ql);
+        const bool active = row_live && !row_ov[ri];
+        const bool raised = active && ql > cur_lo[ri];
+        unsigned int ord = 0u;
+        int ov = 0;
+        if (t == 0 && active && (raised || refresh)) {
+          if (raised) {
+            const unsigned int mine = float_to_ord(ql);
+            const unsigned int prev = atomicMax(global_lo_ord + r, mine);
+            ord = prev > mine ? prev : mine;
+          } else {
+            ord = __ldcg(global_lo_ord + r);
+          }
+          ov = __ldcg(overflow + r);
+        }
+        ord = __shfl_sync(0xffffffffu, ord, quad);
+        ov = __shfl_sync(0xffffffffu, ov, quad);
+        if (active && (raised || refresh)) {
+          cur_lo[ri] = fmaxf(cur_lo[ri], ord_to_float(ord));
+          if (ov) row_ov[ri] = true;
+        }
+        int my_ov = 0;
+        if (row_live && !row_ov[ri]) {
+          int* const cv = reinterpret_cast<int*>(hi + size_t(r) * ld);
+          float* const ch = hi + size_t(r) * ld + cap;
+          if (col0 < N && !(h0 < cur_lo[ri])) {
+            const int idx = atomicAdd(cand_n + r, 1);
+            if (idx < cap) cv[idx] = col0, ch[idx] = h0;
+            else my_ov = 1, atomicOr(overflow + r, 1);
+          }
+          if (!my_ov && col1 < N && !(h1 < cur_lo[ri])) {
+            const int idx = atomicAdd(cand_n + r, 1);
+            if (idx < cap) cv[idx] = col1, ch[idx] = h1;
+            else my_ov = 1, atomicOr(overflow + r, 1);
+          }
+        }
+        my_ov |= __shfl_xor_sync(0xffffffffu, my_ov, 1);
+        my_ov |= __shfl_xor_sync(0xffffffffu, my_ov, 2);
+        if (my_ov) row_ov[ri] = true;
+      }
+    }
+    if constexpr (CACHE_A) __syncthreads();  // wi == 0 done reading sm.tree before next tile writes it
+  }
+
+  if (wi == 0 && t == 0) {
+    sm.best_of[ct][g] = best_lo[0];
+    sm.best_of[ct][g + 8] = best_lo[1];
+  }
+  __syncthreads();
+  if (tid < rows) {
+    const int r = tid;
+    if (!sm.in_range[r] || cap <= 0) {
+      atomicOr(overflow + r, 1);
+    } else {
+      float b = sm.best_of[0][r];
+#pragma unroll
+      for (int c = 1; c < CT; ++c) b = fmaxf(b, sm.best_of[c][r]);
+      if (isfinite(b)) atomicMax(global_lo_ord + r, float_to_ord(b));
+      else if (isnan(b) || b > 0.f) atomicOr(overflow + r, 1);
+    }
   }
 }
 
 // Row r's exact logit of token n, k_round_blocks_q8's (every lane holds it).
 __device__ __forceinline__ float exact_logit(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int n,
-                                             int K, const int8_t* __restrict__ ar, const float* __restrict__ dr,
-                                             int lane) {
+                                             int K, const int8_t* ar, const float* dr, int lane) {
   const int units = K / 32;
   const uint8_t* row = W + size_t(n) * units * 32;
   float acc = 0.f;
@@ -745,90 +1212,67 @@ __device__ __forceinline__ float exact_logit(const uint8_t* __restrict__ W, cons
 // argmax_rows' order: the larger value, then the lower token; a NaN is never taken.
 __device__ __forceinline__ bool takes(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
 
-// The candidates of kHeadPickChunk tokens of a row (grid: rows x chunks): the tokens whose hi is not below the row's
-// largest lo, their exact logits a warp each, the best into part_v / part_i [rows][chunks] (-inf, INT_MAX: none).
-// The row's last block to finish (done[r], zero between launches: it leaves it zero) chooses the row from its chunks'
-// best, 0 where no logit is a number: takes() orders (value, token) totally, so any order of the chunks gives the
-// choice a pass over them in order gives (k_argmax_final's).
-__global__ void __launch_bounds__(kThreads) k_head_pick(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
-                                                        int N, int K, const int8_t* __restrict__ A,
-                                                        const float* __restrict__ dA, const float* hi, int ld,
-                                                        const float* bounds, int parts, float* part_v, int* part_i,
-                                                        int* done, int* choice, const DevGen* G) {
-  __shared__ int cand[kHeadPickChunk];
-  __shared__ int n_cand;
+// Single-CTA-per-row exact pick (grid: rows, block: 256): filters row r's compact candidates against the exact final
+// lower bound T = ord_to_float(global_lo_ord[r]), evaluates exact_logit on the surviving candidates across all 8 warps
+// (or over all N tokens when overflow[r] != 0), picks argmax_rows' exact token (lowest index on ties, 0 where no logit
+// is a number), and resets cand_n[r], global_lo_ord[r] and overflow[r] back to zero.
+__global__ void __launch_bounds__(kThreads)
+    k_head_pick(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N, int K, const int8_t* A,
+                const float* dA, const float* hi, int ld, int cap, int* cand_n, unsigned int* global_lo_ord,
+                int* overflow, int* choice, const DevGen* G) {
+  __shared__ int s_cand[2 * kPickBatch];
+  __shared__ int s_n;
   __shared__ float sv[kWarps];
   __shared__ int si[kWarps];
-  __shared__ bool last;
   pdl_trigger();
-  pdl_wait();  // hi and the bounds come from the screen, the rows from before it
+  pdl_wait();  // candidate lists and state come from the screen, the rows from before it
   if (G && !screens(G)) return;  // the request's choice is choose_rows'
-  const int r = blockIdx.x, chunk = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int v0 = chunk * kHeadPickChunk, v1 = min(N, v0 + kHeadPickChunk);
-  // The thread's tokens' hi asked for with the bounds (both the screen's), before the largest lo is known.
-  constexpr int kPer = kHeadPickChunk / kThreads;
-  static_assert(kHeadPickChunk % kThreads == 0, "a chunk's tokens are the block's threads' kPer each");
-  float up[kPer];
-#pragma unroll
-  for (int k = 0; k < kPer; ++k) {
-    const int v = v0 + int(threadIdx.x) + k * kThreads;
-    up[k] = v < v1 ? hi[size_t(r) * ld + v] : 0.f;
-  }
-  float t = -INFINITY;
-  for (int i = threadIdx.x; i < parts; i += blockDim.x) t = fmaxf(t, bounds[size_t(r) * parts + i]);
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
-  if (lane == 0) sv[warp] = t;
-  if (threadIdx.x == 0) n_cand = 0;
-  __syncthreads();
-  t = sv[0];
-#pragma unroll
-  for (int w = 1; w < kWarps; ++w) t = fmaxf(t, sv[w]);
-#pragma unroll
-  for (int k = 0; k < kPer; ++k) {
-    const int v = v0 + int(threadIdx.x) + k * kThreads;
-    if (v < v1 && !(up[k] < t)) cand[atomicAdd(&n_cand, 1)] = v;
-  }
-  __syncthreads();
-  const int n = n_cand, units = K / 32;
+  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, units = K / 32;
+  const int8_t* const ar = A + size_t(r) * K;
+  const float* const dr = dA + size_t(r) * units;
   float bv = -INFINITY;
   int bi = INT_MAX;
-  for (int k = warp; k < n; k += kWarps) {
-    const int v = cand[k];
-    const float y = exact_logit(W, D, v, K, A + size_t(r) * K, dA + size_t(r) * units, lane);
-    if (takes(y, v, bv, bi)) bv = y, bi = v;
+  if (overflow[r] != 0) {
+    for (int v = warp; v < N; v += kWarps) {
+      const float y = exact_logit(W, D, v, K, ar, dr, lane);
+      if (takes(y, v, bv, bi)) bv = y, bi = v;
+    }
+  } else {
+    const float T = ord_to_float(global_lo_ord[r]);
+    const int n_raw = min(cand_n[r], cap);
+    const int* const cv = reinterpret_cast<const int*>(hi + size_t(r) * ld);
+    const float* const ch = hi + size_t(r) * ld + cap;
+    if (tid == 0) s_n = 0;
+    __syncthreads();
+    for (int base = 0; base < n_raw; base += kPickBatch) {
+      const int lim = min(n_raw - base, kPickBatch);
+      for (int i = tid; i < lim; i += kThreads) {
+        const float h = ch[base + i];
+        if (!(h < T)) s_cand[atomicAdd(&s_n, 1)] = cv[base + i];
+      }
+      __syncthreads();
+      const int cur = s_n;
+      if (cur >= kPickBatch || base + kPickBatch >= n_raw) {
+        for (int k = warp; k < cur; k += kWarps) {
+          const int v = s_cand[k];
+          const float y = exact_logit(W, D, v, K, ar, dr, lane);
+          if (takes(y, v, bv, bi)) bv = y, bi = v;
+        }
+        __syncthreads();
+        if (tid == 0) s_n = 0;
+        __syncthreads();
+      }
+    }
   }
-  __syncthreads();  // sv is read above
   if (lane == 0) sv[warp] = bv, si[warp] = bi;
   __syncthreads();
-  const int chunks = int(gridDim.y);
-  if (threadIdx.x == 0) {
+  if (tid == 0) {
     for (int w = 1; w < kWarps; ++w)
       if (takes(sv[w], si[w], bv, bi)) bv = sv[w], bi = si[w];
-    part_v[size_t(r) * chunks + chunk] = bv;
-    part_i[size_t(r) * chunks + chunk] = bi;
-    __threadfence();  // the chunk's best out before the count that says so
-    last = atomicAdd(done + r, 1) == chunks - 1;
-  }
-  __syncthreads();
-  if (!last || warp != 0) return;
-  __threadfence();  // every chunk's best, as the counts said
-  bv = -INFINITY;
-  bi = INT_MAX;
-  for (int b = lane; b < chunks; b += 32) {
-    const float v = __ldcg(part_v + size_t(r) * chunks + b);
-    const int i = __ldcg(part_i + size_t(r) * chunks + b);
-    if (takes(v, i, bv, bi)) bv = v, bi = i;
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    const float v = __shfl_xor_sync(0xffffffffu, bv, o);
-    const int i = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (takes(v, i, bv, bi)) bv = v, bi = i;
-  }
-  if (lane == 0) {
     choice[r] = bi == INT_MAX ? 0 : bi;
-    done[r] = 0;
+    cand_n[r] = 0;
+    global_lo_ord[r] = 0u;
+    overflow[r] = 0;
   }
 }
 
@@ -853,9 +1297,9 @@ void planes_dp4a(const BlockMat& W, int K, const int8_t* A, const float* dA, int
 
 // k_planes_mma on 9..16 rows (K a multiple of 64), kMmaTiles tiles a block as k_round_blocks_mma takes them.
 void launch_planes_mma(const BlockMat& W, int K, const int8_t* A, const float* dA, int rows, float* y, int ldy,
-                       bool accumulate, const Launch& L) {
+                       bool accumulate, const Launch& L, const DevGen* G = nullptr) {
   using S = MmaSmem<FQ8_0, 16, kMmaTiles>;
-  constexpr int threads = 32 * kTileWarps * kMmaTiles;
+  static constexpr int threads = 32 * kTileWarps * kMmaTiles;
   static const int resident = [&] {
     if (sizeof(S) > device_max_smem_optin()) {
       std::fprintf(stderr, "flyx-cuda: a round on a head held as planes on the tensor cores needs %zu bytes of shared "
@@ -866,7 +1310,7 @@ void launch_planes_mma(const BlockMat& W, int K, const int8_t* A, const float* d
     return resident_blocks(k_planes_mma<kMmaTiles>, threads, sizeof(S));
   }();
   launch_dependent_smem(k_planes_mma<kMmaTiles>, dim3(balanced_grid(W.rows, 8 * kMmaTiles, resident)), dim3(threads),
-                        sizeof(S), L, A, dA, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate));
+                        sizeof(S), L, A, dA, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate), G);
 }
 
 // k_planes_split on a wide round's part of 17..kRoundWideRows rows (sc: the scratch from its first row,
@@ -911,26 +1355,90 @@ void planes_rows(const BlockMat& W, int K, const int8_t* A, const float* dA, int
   }
 }
 
-size_t screen_smem(int rows, int K) { return sizeof(int2) * size_t(rows) * size_t(K / 32); }
+template <int R, bool CACHE_A>
+size_t screen_smem(int rows, int K) {
+  const size_t units = size_t(K / 32);
+  if constexpr (CACHE_A && R == 1) return 0;
+  else if constexpr (CACHE_A) return size_t(rows) * size_t(K) + size_t(rows) * units * (sizeof(int2) + sizeof(float));
+  else return sizeof(int2) * size_t(rows) * units;
+}
 
-// The screen of `rows` rows over W's first N tokens on k_head_screen<R, C> (C >= 2), as many blocks as stay resident
-// and have columns to screen (each block a value of a row's bounds), up to head_screen_parts(N): the blocks launched.
-template <int R, int C>
-int launch_screen(const BlockMat& W, int N, int K, const int8_t* A, const float* dA, int rows, float* hi, int ld,
-                  float* bounds, const DevGen* G, const Launch& L) {
-  static const int limit = optin_dynamic_smem(k_head_screen<R, C>);  // ahead of the occupancy it asks for
+// The dp4a screen of `rows` (1..8) rows over W's first N tokens on k_head_screen<R, C, CACHE_A>.
+template <int R, int C, bool CACHE_A>
+void launch_screen(const BlockMat& W, int N, int K, const int8_t* A, const float* dA, int rows, float* hi, int ld,
+                   int cap, int* cand_n, unsigned int* global_lo_ord, int* overflow, const DevGen* G, const Launch& L) {
+  static const int limit = optin_dynamic_smem(k_head_screen<R, C, CACHE_A>);  // ahead of the occupancy it asks for
   static ResidentCache cache;
-  const size_t smem = screen_smem(rows, K);
+  const size_t smem = screen_smem<R, CACHE_A>(rows, K);
   if (smem > size_t(limit)) {
     std::fprintf(stderr, "flyx-cuda: a head screen of %d rows of %d values has no room in shared memory\n", rows, K);
     std::abort();
   }
-  static_assert(C >= 2, "a block of the screen takes 16 columns or more (head_screen_parts)");
-  const int grid = std::max(1, std::min({head_screen_parts(N), cache.get(k_head_screen<R, C>, kThreads, smem),
-                                         ceil_div(ceil_div(N, C), kWarps)}));
-  launch_dependent_smem(k_head_screen<R, C>, dim3(grid), dim3(kThreads), smem, L, W.data, W.scales, N, K, A, dA, rows,
-                        hi, ld, bounds, G);
-  return grid;
+  const int grid = std::max(1, std::min(cache.get(k_head_screen<R, C, CACHE_A>, kThreads, smem),
+                                        ceil_div(ceil_div(N, C), kWarps)));
+  launch_dependent_smem(k_head_screen<R, C, CACHE_A>, dim3(grid), dim3(kThreads), smem, L, W.data, W.scales, N, K, A,
+                        dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G);
+}
+
+// The tensor-core screen of `rows` (9..16, K a multiple of 64) rows over W's first N tokens on k_head_screen_mma.
+template <bool CACHE_A>
+void launch_screen_mma(const BlockMat& W, int N, int K, const int8_t* A, const float* dA, int rows, float* hi, int ld,
+                       int cap, int* cand_n, unsigned int* global_lo_ord, int* overflow, const DevGen* G,
+                       const Launch& L) {
+  static constexpr int CT = kScreenMmaTiles, threads = 32 * kTileWarps * CT;
+  using S = ScreenMmaSmem<CT, CACHE_A ? 2 : kRowBuffers>;
+  static const int resident = [&] {
+    if (sizeof(S) > device_max_smem_optin()) {
+      std::fprintf(stderr,
+                   "flyx-cuda: a head screen on the tensor cores needs %zu bytes of shared memory a block\n",
+                   sizeof(S));
+      std::abort();
+    }
+    set_dynamic_smem(k_head_screen_mma<CT, CACHE_A>, sizeof(S), true);
+    return resident_blocks(k_head_screen_mma<CT, CACHE_A>, threads, sizeof(S));
+  }();
+  launch_dependent_smem(k_head_screen_mma<CT, CACHE_A>, dim3(balanced_grid(N, 8 * CT, resident)), dim3(threads),
+                        sizeof(S), L, W.data, W.scales, N, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord,
+                        overflow, G);
+}
+
+// One screen + pick slice (either 1..8 rows on dp4a, or 9..16 rows on k_head_screen_mma when K / 32 is even).
+void head_screen_pick_slice(const BlockMat& W, int K, int V, int rows, const int8_t* A, const float* dA, float* hi,
+                            int ld, int* choice, const DevGen* G, const Scratch& sc, const Launch& L) {
+  const int cap = std::min(kHeadCandCap, ld / 2);
+  int* const cand_n = sc.round_count;
+  unsigned int* const global_lo_ord = reinterpret_cast<unsigned int*>(sc.round_count + rows);
+  int* const overflow = sc.round_count + 2 * rows;
+  const bool cache_a = K <= kHeadScreenCacheK;
+  if (rows <= 8) {
+    if (G) {  // the logits of a request that does not screen, ahead of the screen (each returns at once where its
+              // request is the other's), as the round without the screen has them right after the rows
+      BlockMat head = W;
+      head.rows = V;
+      planes_dp4a(head, K, A, dA, rows, hi, ld, false, L, G);
+    }
+    if (cache_a) {
+      if (rows == 1) launch_screen<1, 4, true>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else if (rows == 2) launch_screen<2, 4, true>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else if (rows <= 4) launch_screen<4, 4, true>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else launch_screen<8, 2, true>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+    } else {
+      if (rows == 1) launch_screen<1, 4, false>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else if (rows == 2) launch_screen<2, 4, false>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else if (rows <= 4) launch_screen<4, 4, false>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+      else launch_screen<8, 2, false>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+    }
+  } else {
+    if (G) {
+      BlockMat head = W;
+      head.rows = V;
+      launch_planes_mma(head, K, A, dA, rows, hi, ld, false, L, G);
+    }
+    if (cache_a) launch_screen_mma<true>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+    else launch_screen_mma<false>(W, V, K, A, dA, rows, hi, ld, cap, cand_n, global_lo_ord, overflow, G, L);
+  }
+  launch_dependent(k_head_pick, dim3(rows), dim3(kThreads), L, W.data, W.scales, V, K, A, dA,
+                   static_cast<const float*>(hi), ld, cap, cand_n, global_lo_ord, overflow, choice, G);
 }
 
 void check_planes(const BlockMat& W, int K, const char* what) {
@@ -1038,33 +1546,25 @@ int head_screen_parts(int V) { return std::max(1, std::min(8 * device_sm_count()
 void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int ld, const HeadPick& p,
                       const Launch& L) {
   check_planes(W, K, "a head screen");
-  if (rows < 1 || rows > kHeadScreenRows || V > W.rows || ld < V || !p.bounds || !p.part_v || !p.part_i || !p.choice) {
+  if (rows < 1 || rows > kHeadScreenRows || V < 1 || V > W.rows || ld < V || !p.bounds || !p.part_v || !p.part_i ||
+      !p.choice) {
     std::fprintf(stderr, "flyx-cuda: a head screen of %d rows out of range\n", rows);
     std::abort();
   }
   const Scratch& sc = scratch(L);
-  const int8_t* A = sc.q8;
-  const float* dA = sc.q8_scale;
-  const DevGen* G = p.G;
-  if (G) {  // the logits of a request that does not screen, ahead of the screen (each returns at once where its
-            // request is the other's), as the round without the screen has them right after the rows
-    BlockMat head = W;
-    head.rows = V;
-    planes_dp4a(head, K, A, dA, rows, hi, ld, false, L, G);
-  }
-  const int grid = rows == 1   ? launch_screen<1, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                   : rows == 2 ? launch_screen<2, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                   : rows <= 4 ? launch_screen<4, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                               : launch_screen<8, 2>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L);
-  // the rows' counts of chunks done: the scratch's counters, zero between launches (Scratch::round_count)
-  if (!sc.round_count || sc.round_count_cap < size_t(rows)) {
+  // 3 * rows zero-between-launches words in Scratch::round_count: cand_n, global_lo_ord, overflow.
+  if (!sc.round_count || sc.round_count_cap < size_t(3 * rows)) {
     std::fprintf(stderr, "flyx-cuda: a head screen of %d rows without the scratch's counters\n", rows);
     std::abort();
   }
-  const int chunks = ceil_div(V, kHeadPickChunk);
-  launch_dependent(k_head_pick, dim3(rows, chunks), dim3(kThreads), L, W.data, W.scales, V, K, A, dA,
-                   static_cast<const float*>(hi), ld, static_cast<const float*>(p.bounds), grid, p.part_v, p.part_i,
-                   sc.round_count, p.choice, G);
+  const int units = K / 32;
+  if (rows > 8 && units % 2 != 0) {  // odd K / 32: k_head_screen_mma requires K % 64 == 0, run two dp4a slices
+    head_screen_pick_slice(W, K, V, 8, sc.q8, sc.q8_scale, hi, ld, p.choice, p.G, sc, L);
+    head_screen_pick_slice(W, K, V, rows - 8, sc.q8 + size_t(8) * K, sc.q8_scale + size_t(8) * units,
+                           hi + size_t(8) * ld, ld, p.choice + 8, p.G, sc, L);
+    return;
+  }
+  head_screen_pick_slice(W, K, V, rows, sc.q8, sc.q8_scale, hi, ld, p.choice, p.G, sc, L);
 }
 
 }  // namespace flyx::cuda

@@ -60,8 +60,8 @@ struct Scratch {
   // A round's GEMM in 8 bits whose streams are split among blocks of threads (k_round_blocks_split, and k_planes_split
   // on a head's planes): each set's sums a tile of 8 columns (round_parts_cap floats), and a counter per tile
   // (round_count_cap), zero between launches.  k_rel_round_gqa and DIRECT_R1 k_moe_nvfp4_mma also share round_count
-  // as zero-between-launch combine counters, head_screen_pick's k_head_pick its first `rows` as each row's count of
-  // chunks done (the last block chooses and sets it back to zero), and the NVFP4 experts' prompt tiles
+  // as zero-between-launch combine counters, head_screen_pick its first 3 * rows words as per-row candidate counts,
+  // monotonic ordered lower bounds, and overflow flags (k_head_pick resets them back to zero), and the NVFP4 experts' prompt tiles
   // (k_moe_w4a4_tiles) its first two as their tile queue, zero between launches too.
   float* round_parts = nullptr;
   size_t round_parts_cap = 0;
