@@ -9,6 +9,7 @@
 #include "backends/cuda/runtime/paged/plan_translate.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -36,6 +37,9 @@ class PhaseSwitch {
   void execute();
 
  private:
+  struct ReservePlan;
+  struct SwapState;
+
   bool is_active(int tid) const;
   size_t host_pool_live_cap() const noexcept;
   bool reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit, const std::vector<int>& extra_keep_tids = {},
@@ -46,8 +50,25 @@ class PhaseSwitch {
   bool reclaim_pinned_for_batch(const std::vector<std::pair<int, size_t>>& batch);
   // Pinned backing that spills to pageable memory, counted in the load's statistics and recorded (note_pinned_oom).
   PinnedSpill load_spill() const { return {rt_.table_, &rt_.load_vmm_stats_, &rt_.load_vmm_stats_, &rt_}; }
+  void release_stage_ring_timed();
+  bool has_valid_pool_slot(int tid, size_t offset, size_t bytes) const noexcept;
+  template <class Pred>
+  void erase_pool_valid_if(Pred&& pred);
+
   void budget_transfers();
   void reserve_and_evict();
+  void prepare_reserve_plan(ReservePlan& rp);
+  void plan_async_evictions(ReservePlan& rp);
+  void retire_and_save_residents(ReservePlan& rp);
+  void plan_and_save_relocations(ReservePlan& rp);
+  void restore_relocated_persistent(const std::vector<StepPiece>& relocated_persistent);
+  void run_inplace_pool_swaps(ReservePlan& rp);
+  void drain_ready_d2d(SwapState& st);
+  bool issue_next_swap_wave(SwapState& st);
+  bool stage_d2d_to_vram_scratch(SwapState& st);
+  void break_d2d_cycle_via_host(SwapState& st);
+  bool rollback_failed_reserve(bool swaps_begun, const std::vector<StepPiece>& retired_before,
+                               const std::vector<StepPiece>& rollback_acquired);
   // The rollback's fixed-VA `ranges`, mapped again with whichever pages the pool hands out.  Every host_valid byte of
   // their K/V and state objects (what this switch saved) goes back onto those pages and leaves host_valid, so the
   // previous plan reads its state on the device as before the switch; a range left unmapped keeps its host copy; a
@@ -61,6 +82,11 @@ class PhaseSwitch {
   bool settle_overwritten_pool(size_t intact_end);
   void commit_bindings();
   void issue_post_commit_copies();
+  void adjust_device_pool();
+  void upload_resident_and_retier_weights();
+  size_t size_stage_ring_and_host_pool(size_t live_weight_pinned);
+  void prepare_host_read_kv();
+  void prepare_prefill_scratch_and_writebacks(size_t live_weight_pinned, size_t tight_pool_cap);
 
   PagedRuntime& rt_;
   const PlanInput& plan_;
