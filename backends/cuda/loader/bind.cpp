@@ -90,21 +90,38 @@ backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t s
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   StateMap sm;
-  // The caches block drafters keep their context in (DFlash2's, DSpine's): their kernels write and read binary16, one
-  // layer or more.  Also keep a draft attention block's cache binary16 where FP8 causal kernels do not take its shape
-  // (e.g., an MTP layer with 12 query heads per KV head beside QSA target layers: only drafting reads it, never
+  // Stacked drafter caches (DFlash2's and DSpine's) follow m->kv_format (FP8 or NVFP4) whenever their shape and
+  // options support scaled attention, and fall back to binary16 otherwise (or when draft_kv=16).  EAGLE-4's and
+  // DSpark's caches stay binary16, as does a draft attention block's cache whose shape scaled causal kernels do not
+  // take (e.g., an MTP layer with 12 query heads per KV head beside QSA target layers: only drafting reads it, never
   // altering output tokens).
-  std::vector<bool> keep_kv16(size_t(std::max(d.n_states, 0)), false);
+  const size_t n_states = size_t(std::max(d.n_states, 0));
+  std::vector<bool> keep_kv16(n_states, false);
+  std::vector<bool> allow_stacked_scaled(n_states, false);
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
-    // EAGLE-4's too: its draft steps attend over a window (attention's per-head kernel reads binary16)
-    const int kv = blk.kind == FLYX_BLOCK_DFLASH2  ? blk.dflash2.kv
-                   : blk.kind == FLYX_BLOCK_DSPINE ? blk.dspine.kv
-                   : blk.kind == FLYX_BLOCK_EAGLE4 ? blk.eagle4.kv
-                                                   : -1;
-    if (kv >= 0 && kv < d.n_states) keep_kv16[size_t(kv)] = true;
-    if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.kv >= 0 && blk.attn.kv < d.n_states &&
-        d.states[blk.attn.kv].draft && !blk.attn.has_indexer) {
+    if (blk.kind == FLYX_BLOCK_DFLASH2 || blk.kind == FLYX_BLOCK_DSPINE) {
+      const int kv = blk.kind == FLYX_BLOCK_DFLASH2 ? blk.dflash2.kv : blk.dspine.kv;
+      const int nh = blk.kind == FLYX_BLOCK_DFLASH2 ? blk.dflash2.n_heads : blk.dspine.n_heads;
+      const int nkv = blk.kind == FLYX_BLOCK_DFLASH2 ? blk.dflash2.n_kv : blk.dspine.n_kv;
+      const int hd = blk.kind == FLYX_BLOCK_DFLASH2 ? blk.dflash2.head_dim : blk.dspine.head_dim;
+      const int win = blk.kind == FLYX_BLOCK_DFLASH2 ? blk.dflash2.window : blk.dspine.window;
+      if (kv >= 0 && kv < d.n_states) {
+        if (dflash_kv_scaled_supported(m->opt.kernels, nh, nkv, hd, win, m->kv_format))
+          allow_stacked_scaled[size_t(kv)] = true;
+        else
+          keep_kv16[size_t(kv)] = true;
+      }
+    } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
+      // EAGLE-4's draft steps attend over a window on the per-head binary16 kernel.
+      const int kv = blk.eagle4.kv;
+      if (kv >= 0 && kv < d.n_states) keep_kv16[size_t(kv)] = true;
+    } else if (blk.kind == FLYX_BLOCK_DSPARK_LAYER) {
+      // DSpark's custom block attention kernel reads binary16.
+      const int kv = blk.dspark_layer.kv;
+      if (kv >= 0 && kv < d.n_states) keep_kv16[size_t(kv)] = true;
+    } else if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.kv >= 0 && blk.attn.kv < d.n_states &&
+               d.states[blk.attn.kv].draft && !blk.attn.has_indexer) {
       const bool ok = m->kv_format == kv_storage::KvFormat::nvfp4
                           ? kv_nvfp4_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim)
                           : kv_fp8_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim);
@@ -121,12 +138,13 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
     switch (s.kind) {
       case FLYX_STATE_KV: {
         sm.kv.back() = int(m->states.kv.size());
-        // The requested scaled format (FP8 or NVFP4) for the target's caches and the MTP layer's beside them (only
-        // drafting reads it, so its rounding moves how many drafts are accepted, never the output); a stacked
-        // drafter's, a block drafter's of any number of layers, and a draft layer whose shape causal kernels reject
-        // stay binary16.
+        // The requested scaled format (FP8 or NVFP4) for the target's caches, the MTP layer's beside them, and
+        // supported DFlash2 / DSpine stacked caches (only drafting reads them, so their rounding moves how many drafts
+        // are accepted, never the output); EAGLE-4, DSpark, draft_kv=16, unsupported stacked caches, and draft layers
+        // whose shape scaled kernels reject stay binary16.
+        const bool layers_ok = s.layers == 1 || allow_stacked_scaled[size_t(i)];
         const kv_storage::KvFormat fmt =
-            (m->kv_format != kv_storage::KvFormat::binary16 && s.layers == 1 && !(s.draft && m->opt.draft_kv16) &&
+            (m->kv_format != kv_storage::KvFormat::binary16 && layers_ok && !(s.draft && m->opt.draft_kv16) &&
              !keep_kv16[size_t(i)])
                 ? m->kv_format
                 : kv_storage::KvFormat::binary16;
@@ -301,7 +319,7 @@ Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n) {
 
 namespace {
 
-// The inputs, outputs and adapter list of an attention block: q, [gate if FLYX_GATE_SEPARATE], k, v, o.
+// The inputs, outputs and adapter list of an attention block: q, k, v, [gate if FLYX_GATE_SEPARATE], o.
 int attn_adapters_spec(const flyx_attn_block& b, flyx_lora l[5], int in[5], int out[5]) {
   return interfaces::adapter_sizing::attn_loras(b, l, in, out);
 }
@@ -884,12 +902,12 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
                           !a.gate && b.sinks < 0 && !any_lora(attn_l, attn_n)),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
   // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
-  // q's rows (FLYX_GATE_SEPARATE: the layout FLYX_GATE_AFTER_Q gives the kernels)
+  // k|v (FLYX_GATE_SEPARATE: keeping q|k|v contiguous so shared-quant q/k/v merge into one BlockMat run)
   std::vector<int> in_ws{b.q};
   std::vector<WeightLoader::RowOrder> in_rows{q_rows};
-  if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
   if (!a.kv_shared) in_ws.push_back(b.k), in_rows.push_back(k_rows);
   if (!a.kv_shared && !a.v_from_k) in_ws.push_back(b.v), in_rows.emplace_back();
+  if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
   // A DSA indexer's key projection reads the block's input as q, k and v do: its rows after theirs, one GEMM
   // (backends/common/target_stacks.h)
   const bool dsa = b.has_indexer && b.index_mode == FLYX_INDEX_DSA;
@@ -1254,7 +1272,8 @@ DFlashBlock block_common(WeightLoader& L, const flyx_model_desc& d, const Block&
   f.kv = state_of(sm.kv, b.kv, "K/V");
   const KvSpec& k = L.model()->states.kv[size_t(f.kv)];
   expect(k.layers == f.layers() && k.nkv == f.nkv && k.hd == f.hd, t + " context cache differs from its layers");
-  expect(!k.scaled(), t + " context cache is not binary16");  // what draft_ctx_kv and the draft block write and read
+  expect(!k.scaled() || dflash_kv_scaled_supported(L.model()->opt.kernels, f.nh, f.nkv, f.hd, f.window, k.fmt),
+         t + " context cache scaled format is not supported for its shape or options");
   return f;
 }
 
@@ -2531,10 +2550,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         // as attention(): q alone where the block reads another's K/V, q|k where v is k's projection (n_in's rows)
         a.kv_shared = x.kv_shared != 0;
         a.v_from_k = x.v_from_k != 0;
-        std::vector<int> in_ws{x.q};  // as attention(): a gate weight of its own after q's rows
-        if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
+        std::vector<int> in_ws{x.q};  // as attention(): a gate weight of its own after k|v
         if (!a.kv_shared) in_ws.push_back(x.k);
         if (!a.kv_shared && !a.v_from_k) in_ws.push_back(x.v);
+        if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
         const bool dsa = x.has_indexer && x.index_mode == FLYX_INDEX_DSA;  // as attention(): index_k's rows in w_in
         if (dsa) in_ws.push_back(x.index_k), a.dsa_key = x.index_dim;
         a.w_in = shape_lin_quant(d, o, in_ws, q);
@@ -3226,9 +3245,9 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       // order (pack_rows), none of the core's reads (including rot_dim == 0 global NoPE layers)
       const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED;
       if (!interleaved) q(b.attn.q);
-      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (!interleaved) q(b.attn.k);
       q(b.attn.v);
+      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {  // index_k in w_in; index_w apart
         q(b.attn.index_k); q(b.attn.o); q(b.attn.index_q); q(b.attn.index_w);
       } else {

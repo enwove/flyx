@@ -1973,9 +1973,9 @@ flyx_seq_size ring_session_size(Engine& e, int ctx) {
 // the window of 8 in a ring of 128 slots (256 with wide rounds) that a 300-token prompt and its reply wrap around.
 // * Fewer bytes, and none fewer where the ring would hold no fewer positions than the cache.
 // * The flat cache's tokens and drafts across the wraps, and from a snapshot of the ring loaded elsewhere; plain
-//   decoding's tokens.  The same with the drafter cut to one layer beside FP8 caches: its cache binary16, as its
-//   kernels write and read it, not the FP8 of the MTP layer's (a one-layer cache too); and with the drafter whose
-//   block attends causally.
+//   decoding's tokens.  The same with the drafter cut to one layer beside FP8 caches and with the stacked ring
+//   following FP8 and NVFP4 caches (including draft_replay across ring wraps); and with the drafter whose block
+//   attends causally.
 // * Only the latest replayable prompt end has a host copy. Other overwritten windows cannot be restored
 //   or saved. A rewind past prefill passes that overwrote the window there is refused
 //   (the state reset, as outside the rollback window); a session then recomputes, with a fresh session's tokens and
@@ -2045,26 +2045,27 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
           which + ": a snapshot of the ring after its wraps, loaded elsewhere: the flat cache's tokens and drafts");
     return std::make_pair(std::move(ring_eng), std::move(flat_eng));
   };
+  // A reply longer than the whole draft ring. Replaying the exact same input must restore
+  // both the target head and the draft window (data and scales), including a window split across the ring boundary.
+  auto check_long_reply_retry = [&](Engine& ring_eng, Engine& flat_eng, const std::string& which) {
+    Session rs(&ring_eng), fresh(&flat_eng);
+    std::string err;
+    if (!rs.init(&err) || !fresh.init(&err)) throw std::runtime_error(err);
+    std::vector<int32_t> prompt(wrap_p.begin(), wrap_p.begin() + 132);
+    std::vector<flyx_round_result> first, retry, ref;
+    const auto reply = generate_traced(rs, prompt, 290, {}, &first);
+    int reused = -1;
+    std::string how;
+    const auto got = generate_traced(rs, prompt, 24, {}, &retry, &reused, &how);
+    const auto want = generate_traced(fresh, prompt, 24, {}, &ref);
+    check(reply.size() == 290 && reused == int(prompt.size()) && same_tokens(got, want) && same_rounds(retry, ref),
+          which + ": long reply then exact retry: restored prompt, flat cache tokens and drafts (" + how + ")");
+  };
   {
     auto [ring_eng, flat_eng] =
         against_flat(dir + "/tiny_draft_window.gguf", FLYX_KV_16, "sliding-window DFlash2 ring");
     const auto* api = ring_eng->api();
-    // A reply longer than the whole draft ring. Replaying the exact same input must restore
-    // both the target head and the draft window, including a window split across the ring boundary.
-    {
-      Session rs(ring_eng.get()), fresh(flat_eng.get());
-      std::string err;
-      if (!rs.init(&err) || !fresh.init(&err)) throw std::runtime_error(err);
-      std::vector<int32_t> prompt(wrap_p.begin(), wrap_p.begin() + 132);
-      std::vector<flyx_round_result> first, retry, ref;
-      const auto reply = generate_traced(rs, prompt, 290, {}, &first);
-      int reused = -1;
-      std::string how;
-      const auto got = generate_traced(rs, prompt, 24, {}, &retry, &reused, &how);
-      const auto want = generate_traced(fresh, prompt, 24, {}, &ref);
-      check(reply.size() == 290 && reused == int(prompt.size()) && same_tokens(got, want) && same_rounds(retry, ref),
-            "  long reply then exact retry: restored prompt, flat cache tokens and drafts (" + how + ")");
-    }
+    check_long_reply_retry(*ring_eng, *flat_eng, "  binary16");
     // A checkpoint after the first pass, and one after the prompt; then 16 rows more.  The first one's window's slots
     // hold later positions by then; the second's still hold its window.
     {
@@ -2159,6 +2160,12 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     }
   }
   // The engines above given back before these load (dflash_file: no more alive at a time than in its loop).
+  for (const auto& [kv, name] :
+       {std::pair<int, const char*>{FLYX_KV_FP8, "sliding-window DFlash2 ring (FP8)"},
+        std::pair<int, const char*>{FLYX_KV_NVFP4, "sliding-window DFlash2 ring (NVFP4)"}}) {
+    auto [ring_eng, flat_eng] = against_flat(dir + "/tiny_draft_window.gguf", kv, name);
+    check_long_reply_retry(*ring_eng, *flat_eng, std::string("  ") + name);
+  }
   against_flat(dir + "/tiny_draft_1layer.flyx", FLYX_KV_FP8, "a DFlash2 drafter of one layer beside FP8 caches");
   against_flat(dir + "/tiny_draft_causal.gguf", FLYX_KV_16, "sliding-window causal DFlash2 ring");
 }

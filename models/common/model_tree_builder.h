@@ -158,11 +158,11 @@ class ModelTreeBuilder {
   static void add_dense_weights(interfaces::ModuleNode& node, std::string name, uint64_t bytes,
                                 flyx_dtype dtype = FLYX_DT_BF16, int part = 0);
 
-  // Attach a drafter K/V cache ("drafter K/V i", part i its drafter ordinal: core/interfaces/drafter_kv.h): binary16,
-  // `layers` caches stacked in one plane (a DFlash2's or DSpine's layers; a DSpark layer's alone), of `window` rows
-  // (0: full context).
+  // Attach a drafter K/V cache ("drafter K/V i", part i its drafter ordinal: core/interfaces/drafter_kv.h):
+  // `layers` caches stacked in one plane (a DFlash2's or DSpine's layers, following req.kv_format when `allow_scaled`
+  // is true; a DSpark layer's binary16 alone), of `window` rows (0: full context).
   static void add_drafter_kv_state(interfaces::ModuleNode& drafter, int n_kv, int head_dim, int window, int layers,
-                                   int ordinal);
+                                   int ordinal, bool allow_scaled = false);
 
   // Declare a feature tap the drafter reads (encode_feature_tap in the port's part).
   static void add_feature_tap_input(interfaces::ModuleNode& drafter, std::string name, int hidden, int after_visits,

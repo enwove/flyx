@@ -8,6 +8,7 @@
 
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/backend_types.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::cuda {
 
@@ -245,9 +246,26 @@ void kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P,
 // `leave`), or min(P->context_end, pos) (the rows from pos on are gone: a rewind).
 void kept_context_end(DevParams* P, int leave, cudaStream_t st);
 void kept_context_below(DevParams* P, int pos, cudaStream_t st);
-// Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
-// ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).  kPosKept: the
-// rows at positions below P->context_end write nothing.
+// Stacked drafter context K/V destination (binary16, FP8, or NVFP4): layer l's data starts at byte offset
+// l * layer_bytes and its per-(position, KV head) float32 scales at float offset l * scale_layer_stride.
+struct DraftCtxCache {
+  void* k = nullptr;
+  void* v = nullptr;
+  float* ks = nullptr;
+  float* vs = nullptr;
+  size_t layer_bytes = 0;
+  size_t scale_layer_stride = 0;
+  int ring = 0;
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
+  bool host_writes = false;
+};
+// Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dst.k[layer][slot],
+// v -> dst.v[layer][slot] in dst.fmt (binary16 saturating at +-65504, FP8 e4m3 + per-head scale, or NVFP4 e2m1 +
+// block-16 e4m3 scale + per-head row inv matching k_attn_prep).  ring > 0: slot = pos % ring (sliding-window DFlash2
+// context ring; rotary still uses logical pos).  kPosKept: the rows at positions below P->context_end write nothing.
+void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
+                  int rows, const DevParams* P, int pos_sel, bool skip_if_noop, const DraftCtxCache& dst,
+                  cudaStream_t st);
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
                   size_t layer_stride, cudaStream_t st, int ring = 0);
