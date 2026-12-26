@@ -1261,9 +1261,22 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
   return -1;
 }
 
+bool Generation::shown() const { return req_.shown ? req_.shown() : reply_.published() > 0; }
+
+// The chooser's (RoundChooser::in_flight_limit), and one where every round's first token is masked
+// (GenerateRequest::grammar_reference), and one before the client has been shown the reply's first output where the
+// decode layout carries a dense ring (PlanAllocator::decode_ring).  A round's launch there keeps pace with the device's
+// progress through the round ahead, so the round ahead is read only once the one behind it has been issued, a round
+// late: until the reply's first output, that read is what the client waits for.  Past it the second round in flight
+// keeps the device busy through the host's turn between two rounds.
+int Generation::in_flight_limit() const {
+  if (every_ || (!shown() && e_->plan_allocator().decode_ring())) return 1;
+  return s_->rounds().in_flight_limit();
+}
+
 bool Generation::round_ready() const {
   return in_rounds() && !stage_due_ && !unified_replan_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
-         in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
+         in_flight_ < in_flight_limit();
 }
 
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
@@ -1310,7 +1323,7 @@ bool Generation::round(bool wait, bool* busy) {
     bool dec_oom = false;
     if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
   }
-  // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
+  // Rounds in flight (up to in_flight_limit()): the device runs round k + 1 while the host handles round k.
   bool launched = false;
   if (!batched_ && round_ready()) sync_device_stops();
   while (!batched_ && round_ready()) {
@@ -1329,10 +1342,11 @@ bool Generation::round(bool wait, bool* busy) {
 
   // What the round cost, where the clock tells it (RoundCosts::observe), the device this generation's alone from its
   // launch on: launched behind the round read last (two in flight), the time since that read, its share of the
-  // reply's time with the host's part; launched with none in flight (a lookup round, and every round while lookup
-  // drafts: one in flight), the time from its launch.  Not the first round read since the rounds began or the device
-  // was shared (read_ms_ 0): what ran before may still have been on the device; nor where another generation of the
-  // engine's began or ended since its launch, or runs now (sessions generating at once through the C API).
+  // reply's time with the host's part; launched with none in flight (one in flight: a lookup round, every round while
+  // lookup drafts, and a layout with a dense ring's rounds before the reply's first output), the time from its launch.
+  // Not the first round read since the rounds began or the device was shared (read_ms_ 0): what ran before may still
+  // have been on the device; nor where another generation of the engine's began or ended since its launch, or runs now
+  // (sessions generating at once through the C API).
   const double launched_at = launch_ms_[0];
   const bool behind = read_ms_ > 0 && launched_at < read_ms_;
   const bool idle = read_ms_ > 0 && launch_idle_[0] && launched_at < kUntimed;

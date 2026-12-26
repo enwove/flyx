@@ -644,7 +644,12 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   p.seq_no = s->seq_no;
   p.rope_delta = s->rope_delta;
   CK(cudaMemcpyAsync(s->P, &p, offsetof(DevParams, oracle_len), cudaMemcpyHostToDevice, s->st));
-  if (s->kept_taps.taps) kept_context_below(s->P, position, s->st);  // the kept rows before it stay kept
+  if (s->kept_taps.taps) {
+    kept_context_below(s->P, position, s->st);  // the kept rows before it stay kept
+    // The rows past it are gone: no step runs on them (a settle before a prefill plan's publish would read the drafter's
+    // weights for rows the request's prompt writes again).
+    s->kept_taps.span = std::max(0, s->kept_taps.span - std::max(0, s->position - position));
+  }
   s->position = position;
   s->kept_state = position > 0;
   s->round = round;

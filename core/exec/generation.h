@@ -123,6 +123,10 @@ struct GenerateRequest {
     double took_ms = 0, interval_ms = 0;
   };
   std::function<void(const RoundDetail&)> on_round_detail;
+  // Whether the client has been shown the reply's first output (the scheduler's: its first reasoning, content or tool
+  // event; null: the first text the reply published).  Until then a layout with a dense ring launches the reply's
+  // rounds one at a time (Generation::in_flight_limit).
+  std::function<bool()> shown;
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
@@ -255,6 +259,10 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds that may be in flight together now.
+  int in_flight_limit() const;
+  // The client has been shown the reply's first output (GenerateRequest::shown).
+  bool shown() const;
   // Rounds launched and not yet read.
   int in_flight() const { return in_flight_; }
   // The next call that waits for the device would not wait.

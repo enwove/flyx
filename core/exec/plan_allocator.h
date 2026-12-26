@@ -23,6 +23,7 @@
 // ResourceManifest::refusal) is a refused bind with its reason, never "nothing to bind".
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -148,6 +149,11 @@ class PlanAllocator {
   // core learns before it plans again.  A prompt pass's plan has none; invalidate() leaves them, as the backend does.
   const std::vector<int>& expert_cache_live_layers() const noexcept { return expert_cache_live_layers_; }
   bool expert_cache_live() const noexcept { return !expert_cache_live_layers_.empty(); }
+  // The last decode plan published carries a decode dense ring (plan::UnifiedPlan::decode_ring_bytes): its rounds
+  // issue each object the ring carries once the ring has landed it, so a round's launch keeps pace with the device's
+  // progress through the round ahead.  invalidate() and a prompt pass's publish leave it, as the backend keeps its ring.
+  // A generation's round choice reads it without the resource plan's lock, which another generation's publish holds.
+  bool decode_ring() const noexcept { return decode_ring_.load(std::memory_order_relaxed); }
   // The pinned stage ring of the last prompt pass published (0: none): the backend keeps it through the decode rounds,
   // and the next prompt's walks size their ring with it (RuntimeStateSnapshot::stage_ring_floor_bytes).  invalidate()
   // leaves it, as the backend does.
@@ -329,6 +335,7 @@ class PlanAllocator {
   int active_phase_ = -1;
   std::vector<int> expert_cache_live_layers_;  // expert_cache_live_layers()
   uint64_t stage_ring_bytes_ = 0;              // stage_ring_bytes()
+  std::atomic<bool> decode_ring_{false};       // decode_ring()
   uint64_t session_pinned_peak_bytes_ = 0;     // session_pinned_peak_bytes()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
