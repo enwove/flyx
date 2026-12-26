@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 147. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 148. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -116,27 +116,41 @@ dense layer left off the device on the CPU where one row runs faster there than 
 reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
 (`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
-passage copied accepts many. Each layout is rated by its best round's tokens a millisecond (`Engine::layout_rate`): its
-rounds priced on that placement (`plan::price_drafter_reads` beside `plan::price_decode_round`), the tokens a chain
-gives by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). Before the load publishes either,
-each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
+passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
+(`Engine::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
+`plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
+round plan: what a round's drafts kept is in the tokens it gave), and the tokens no round gave (a reply's first) at its
+best round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`), as
+the load rates the two before anything is decoded. The rounds the sessions ran cost a layout no more than its best
+round would take for their tokens: its chooser takes that round, so a chat decoded by plain rounds where the drafter
+reads host memory rates the held layout at its drafted rounds, not at those plain ones. Before the
+load publishes either, each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
 (`UnifiedPlan::expert_cache_layers`); once it publishes one, both are priced again on the layers whose caches went live,
-so what the two differ by is where the drafter's weights are. The load weighs the two where it decides where the weights
-go and again once they lie there (the backend says which dense layers its CPU runs only of weights it holds:
-`refresh_cold_layer_caps`), decodes in the better by the guess a session starts from, and keeps the other one reachable:
-every weight either layout leaves off the device gets its host copy, pinned where either reads it in place. In the
-host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps
-being measured.
+so what the two differ by is where the drafter's weights are. A summary
+copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs,
+which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
+57 ms with the drafter's weights in host memory, 98 ms with them held); a chat reply is drafted by the drafter, which
+the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
+there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
+in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
+off the device gets its host copy, pinned where either reads it in place. In the host-memory layout the sessions
+still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps being measured.
 
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
 other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
-ended), the engine adds the time the tokens decoded since it last looked lost in the current layout against the other
-(`plan::DraftLayoutRental`), moves once that loss reaches the move's cost, and forgets the loss when the current
-layout leads again. Like renting skis before buying: weighed after every token, this would spend at most twice what
-the better of never moving and moving at once would have spent, however long the other layout leads; weighed only
-where a move can happen, each weighing can add past that bound what the tokens since the one before lost. A move
-installs the new layout's round prices, so the chooser and the scheduler's batches start from that layout's costs.
+ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
+against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
+(`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
+and forgets the loss when the current layout leads again. Each layout is rated at its prices scaled by what the replies
+decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation began or
+ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too): the prices miss what the
+planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other work), so a layout priced
+faster whose replies take longer is rated at what they took. Like renting skis before buying: weighed after every token,
+this would spend at most twice what the better of never moving and moving at once would have spent, however long the
+other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
+so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
+prices, so the chooser and the scheduler's batches start from that layout's costs.
 
 ## Per-request plans
 
@@ -146,9 +160,10 @@ slots of the decode pool and maps its arena in a free range beside them where on
 own. Otherwise the allocator lays the pool out again around the arena and the added residents, moving the slots in their
 way (`build_prefill_resident_slots`). The planner prices that move against the pool the backend holds
 (`RuntimeStateSnapshot::decode_pool`: the allocator's slots, which earlier publishes and the decode expert cache's swaps
-leave in other places than a fresh layout of the decode plan would). A move of more than half the pool drops the weights
-held there twice and copies them from host memory again, on the way in and back (`pool_repack_round_trip_ms`). The
-default session starts with a base width of up to 256 rows, subject to context, backend limits and alignment.
+leave in other places than a fresh layout of the decode plan would). Each slot that moves is copied within the pool, on
+the way in and back (`pool_repack_round_trip_ms`); a weight held twice is copied from host memory again only where its
+destination stays taken and no free range can hold it meanwhile. The default session starts with a base width of up to
+256 rows, subject to context, backend limits and alignment.
 `--prefill-chunk` sets a pass width independently of the initial placement hint.
 
 ```sh
@@ -588,18 +603,43 @@ copies beside a layer that is not streamed), plus the ring's room, what the leas
 a round (two of the largest layer when anything streams, else two of the largest rest). A pinned budget too small for
 every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
 pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
-layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run eagerly (no captured graph) and one
-sequence at a time; the ring copies the object's own packed bytes, so the tokens are those of any other placement.
+layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run
+eagerly (no captured graph) and one sequence at a time. A launch issues each object the ring carries once its copy
+lands, so it keeps pace with the device's progress through the round ahead, and a round launched behind another holds
+the read of the one ahead until it is issued, a round late. A reply's rounds so go out one at a time until the client
+has been shown its first output (`PlanAllocator::decode_ring`, `GenerateRequest::shown`); past it two in flight keep the
+device busy through the host's turn between rounds. The ring copies the object's own packed bytes, so the tokens are
+those of any other placement.
+
+Several sessions' rounds in a layout that reads its overflow weights in place share a launch
+(`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of
+them; a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own.
+So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
+each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
+block drafter's verify of `FLYX_MAX_ROWS` rows is priced as a launch of its own. (With the backend option `wide=1` a
+launch of several sessions may hold more rows, up to the model's `batch_rows` in all, such a verify among them: the
+prices count launches of `FLYX_MAX_ROWS` rows there too.) The engine solves its layouts for one
+session from the load, a lone user's, and measures the sessions decoding together as the scheduler runs them
+(`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do). Where they differ,
+at a lone session's decode home it prices the current layout and the one solved for the measured count, both for
+that many sessions (`Engine::price_layout_rounds`), and moves once decoding in the current one has lost what the move
+costs (`plan::LayoutRental`, as for the drafters' layouts), weighing the drafters' two layouts again for the new count.
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged
 through the host's ring on the lane's own thread, so the compute thread launches layer `i` while layer `i + 1`
 copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it reaches it. Each copy follows the
 compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
-sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
-arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
-256-byte strides of the largest object it carries in pool granules, is inside `held_peak_bytes`, so the device budget
-holds it. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
+sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (a decode plan
+streams nothing else and keeps its workspace out of its arena): `decode_ring_bytes` (`core/plan/dense_offload.h`), two
+256-byte strides of the largest object it carries, is inside `held_peak_bytes`, so the device budget holds it. The
+ring's slots are the decode plan's stream arena, a span of the shared phase pool that `PlanAllocator` places above
+the decode slots, where a prompt's arena lands too when no hole between the slots is as wide: a prompt and the decode
+after it take the same mapped granules, and neither publish maps or unmaps the ring. Its first copy after a publish
+follows what that publish issued on the critical H2D and D2H lanes (an eviction reading the span, the switch's
+scratch copies). A layer whose MLP the CPU computes is priced by its packing's own split, which `place_weights`
+reports (`flyx_res_layout::out_object_cpu_mlp_bytes`): the core sizes the span from the bytes the backend's slots
+take. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
 layout that seldom drafts read it in place for less than a layer's MLP costs on the CPU, and a move off the device
 copies a weight a single-copy load held back to host memory, as it does any weight. A dense layer giving its room up
 runs its MLP on the CPU where the plan runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot

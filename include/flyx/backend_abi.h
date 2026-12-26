@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 147u
+#define FLYX_BACKEND_ABI_VERSION 148u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1210,6 +1210,7 @@ typedef struct {
   double gpu_read, cpu_read; /* simultaneous; point 0: the GPU alone (cpu_threads 0) */
 } flyx_ddr_point;
 #define FLYX_MAX_DDR_POINTS 8
+#define FLYX_DENSE_CPU_WIDTHS 4
 typedef struct {
   int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
@@ -1232,6 +1233,12 @@ typedef struct {
   double pass_read_measured; /* a prompt pass's expert GEMM reading the experts in place in host memory mapped as the
                               * backend maps its weights (bytes/s of weights, 0 if unmeasured or every layer's passes
                               * copy them: FLYX_COLD_CAP_PASS_GATHER) */
+  /* The dense MLP kernel the CPU runs for a model with no cold experts, by round width: its weights read per second
+   * (bytes/s) with dense_cpu_rows[i] rows, rows ascending from one; 0 rows past the widths measured. */
+  int32_t dense_cpu_rows[FLYX_DENSE_CPU_WIDTHS];
+  double dense_cpu_read[FLYX_DENSE_CPU_WIDTHS];
+  double dense_cpu_repack; /* bytes/s of weights a layer's MLP is laid out for that kernel at when a plan puts it on the
+                            * CPU, before its first round there (0: the kernel reads the weights in place) */
 } flyx_plan_facts;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
@@ -1460,7 +1467,8 @@ typedef struct {
   int32_t bound_pass_rows;
 } flyx_seq_layout;
 
-/* Where one of the target's K/V caches lives (flyx_backend_api::seq_kv_geometry); 0 is never written. */
+/* Where one of the K/V caches lives (flyx_backend_api::seq_kv_geometry): the target's, and the drafters' (FLYX_STATE_KV
+ * states with draft != 0); 0 is never written. */
 #define FLYX_KV_HOME_PAGED 1      /* the paged slots' objects: bound by the dry build; under FLYX_PAGED_KV_OWNER also a
                                    * cache the backend binds to them once they exist (before the resource plan made
                                    * them), which flyx_seq_size::paged 0 tells apart */
@@ -1501,6 +1509,11 @@ typedef struct {
   /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
    * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
   uint64_t unpaged_device;
+  /* of device and unpaged_device, the room the sequence's round graphs may take, each with the part the driver's pool
+   * keeps beside them: graph_device its own rounds' graphs, graph_batch_device its share of the graphs of rounds that
+   * several sequences launch together.  A decode plan whose rounds capture no graph of a kind
+   * (flyx_res_pass_plan::round_graphs) leaves that room to its weights. */
+  uint64_t graph_device, graph_batch_device;
   /* the capacity the dry build gave the sequence, read from it, which the resource plan's slot objects are
    * sized from before they exist: kv_cap the positions a full cache holds (the context and the rows a round writes past
    * it: CUDA flyx_seq::cap), rows_cap the most rows a prompt pass writes into its rings (CUDA flyx_seq::rows_cap;
@@ -1510,8 +1523,12 @@ typedef struct {
   /* 1 when the dry build bound the paged slots' objects (any K/V plane, low-bit copy or recurrent window):
    * what a cache's FLYX_KV_HOME_PAGED cannot say under OWNER before the objects exist; 0 otherwise. */
   int32_t paged;
-  /* the target's K/V caches (flyx_seq_layout's per-cache order), the entries seq_kv_geometry's homes take. */
+  /* the target's K/V caches (flyx_seq_layout's per-cache order), the entries seq_kv_geometry's homes take first. */
   int32_t n_kv_home;
+  /* the drafters' K/V caches (FLYX_STATE_KV states with draft != 0, in state order), whose homes seq_kv_geometry gives
+   * after the target's: FLYX_KV_HOME_PAGED where the cache binds FLYX_RES_OWNER_DRAFTER planes, else ARENA; 0 where
+   * the backend keeps every drafter cache in the sequence's memory and gives them no homes. */
+  int32_t n_draft_kv_home;
   /* non-manifest VMM buffers at demand_end. device still quotes full capacity. */
   uint64_t demand_device;
   /* Slots actually allocated for a windowed block drafter, or 0 for flat storage or no such cache. */
@@ -1674,7 +1691,11 @@ typedef enum {
   FLYX_RES_OWNER_LAYER = 1,
   FLYX_RES_OWNER_VISIT = 2,
   FLYX_RES_OWNER_REGION = 3,
-  FLYX_RES_OWNER_MOVER = 4
+  FLYX_RES_OWNER_MOVER = 4,
+  /* a drafter's K/V cache in the paged slots: owner_index its place among the description's drafter caches (the
+   * FLYX_STATE_KV states with draft != 0, in state order), part 2 x owner_index its K plane and 2 x owner_index + 1 its
+   * V, each the cache's layers stacked, layer l's positions from l x positions x a position's bytes */
+  FLYX_RES_OWNER_DRAFTER = 5
 } flyx_res_owner_kind;
 
 typedef enum {
@@ -1840,7 +1861,14 @@ typedef struct {
   flyx_res_vmm_cost* out_vmm_cost;
   uint32_t* out_active_classes_mask;
   uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+  /* place_weights only, optional (length n_objects): of a dense object whose MLP the CPU can compute, the bytes of its
+   * packing that MLP reads in place, which a decode round's dense ring leaves in host memory; 0 for any other. */
+  uint64_t* out_object_cpu_mlp_bytes;
 } flyx_res_layout;
+
+/* The round graphs a decode plan's rounds may capture (flyx_res_pass_plan::round_graphs). */
+#define FLYX_ROUND_GRAPHS_OWN 1u   /* a sequence's own rounds */
+#define FLYX_ROUND_GRAPHS_BATCH 2u /* rounds of several sequences in one launch */
 
 /* executable pass publication for enter_prefill and enter_decode. */
 typedef struct {
@@ -1870,6 +1898,8 @@ typedef struct {
   uint32_t n_resident_spans;
   uint32_t n_cold_splits;
   const flyx_cold_split* cold_splits;
+  /* enter_prefill: the pass's streaming arena.  enter_decode: the decode dense ring's two slots (0: the layout
+   * streams no dense layer and computes no MLP on the CPU), a span of the pool beside the decode slots. */
   uint64_t stream_arena_bytes;
   uint64_t stream_arena_offset;       /* where the arena begins in the pool; the pieces' and steps' arena offsets count
                                        * from the pool's base, so they include it */
@@ -1885,6 +1915,10 @@ typedef struct {
   flyx_res_vmm_cost* out_vmm_cost;
   uint32_t* out_active_classes_mask;
   uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+  /* enter_decode: the round graphs (FLYX_ROUND_GRAPHS_*) the plan's rounds may capture.  The core prices a kind it
+   * leaves out as room for the plan's weights: while the plan is bound the backend captures no graph of it, and it
+   * destroys those it holds before the plan's weights move in.  enter_prefill: ignored. */
+  uint32_t round_graphs;
 } flyx_res_pass_plan;
 
 /* separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
@@ -2176,9 +2210,10 @@ typedef struct flyx_backend_api {
    * binding: nothing is executable yet). A layer it does not know, or one with neither routed experts nor an eligible
    * dense MLP, gets 0. Returns 0 on success, negative on error. */
   int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
-  /* optional.  seq_size for `layout` with the homes its dry build gives the target's K/V caches: *out as
-   * seq_size fills it (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in
-   * flyx_seq_layout's per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied
+  /* optional.  seq_size for `layout` with the homes its dry build gives the K/V caches: *out as seq_size fills it
+   * (paged_kv included), and for i < n a FLYX_KV_HOME_* in homes[i]: the target's cache i in flyx_seq_layout's per-cache
+   * order for i < out->n_kv_home, then the drafters' cache i - out->n_kv_home up to out->n_kv_home +
+   * out->n_draft_kv_home.  n = 0 (homes may be NULL): the counts alone.  Copied
    * into the caller's array: nothing returned points into the backend.  The dry build makes no sequence, claim or mapping
    * and does no device work.  *out's device bytes hold the round graphs' room as seq_size's do: where a round plan's
    * graph is to be sized, CUDA makes seq_size's counting sequence (seq_new_capture) for the call, in device and

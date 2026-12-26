@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace flyx::cuda::paged {
 
@@ -180,8 +182,9 @@ inline KvPlanesFit fit_kv_planes_own(const KvPlaneObject* k, const KvPlaneObject
 // binding does, so a pass's or a round's ranges name the bytes its kernels address.  The same slots: always.  More
 // slots: only a linear binary16 cache, whose rows sit at the same offsets under any slot count and whose longer
 // manifest's ranges cover every row the session writes; never an fp8 cache (its scale plane starts at slots x
-// plane_row: elsewhere under another count) nor a ring (slot_of wraps at the slots).  Fewer: never.  Integer
-// comparisons only: it runs at every round's and every pass step's binding.
+// plane_row: elsewhere under another count) nor a ring (slot_of wraps at the slots), which a stacked cache's planes
+// are checked as (its layers start at multiples of its slots).  Fewer: never.  Integer comparisons only: it runs at
+// every round's and every pass step's binding.
 inline bool kv_plane_live(size_t logical_bytes, size_t slots, size_t plane_row, bool fp8, size_t scale_row,
                           bool ring) {
   const size_t row_all = plane_row + (fp8 ? scale_row : 0);
@@ -189,6 +192,19 @@ inline bool kv_plane_live(size_t logical_bytes, size_t slots, size_t plane_row, 
   const size_t own = slots * row_all;
   if (logical_bytes == own) return true;
   return !fp8 && !ring && logical_bytes > own && logical_bytes % row_all == 0;
+}
+
+// The (offset, bytes) spans of one plane object its cache's first `slots` positions take: their rows in each of its
+// `layers` stacked caches (a drafter's layers, `layer_bytes` apart from byte 0), then, where the object has a scale
+// plane (scale_off and scale_row nonzero: an fp8 cache, one layer), their scales there.  Every mapping, commit, trim
+// and snapshot prefix of a cache's planes takes these spans, so a stacked cache's layers past the first are never left
+// out.
+inline void kv_plane_spans(int layers, size_t layer_bytes, size_t slots, size_t plane_row, size_t scale_off,
+                           size_t scale_row, std::vector<std::pair<size_t, size_t>>& out) {
+  out.clear();
+  if (slots == 0 || plane_row == 0) return;
+  for (int l = 0; l < layers; ++l) out.push_back({size_t(l) * layer_bytes, slots * plane_row});
+  if (scale_off > 0 && scale_row > 0) out.push_back({scale_off, slots * scale_row});
 }
 
 // What a use of a plane in its own layout needs of the live record, when kv_plane_live refuses it (reads after "the

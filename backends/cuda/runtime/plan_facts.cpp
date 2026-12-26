@@ -104,7 +104,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   try {
     out->exact_situ = exact_situ;
     if (!has_paged_moe) {
-      // Pure dense Q4_K model: calibrate the dense MLP kernel's DRAM BW & L2 compute ceiling
+      // Pure dense Q4_K model: the dense MLP kernel's rates by round width, its one-row DRAM BW and its compute ceiling
       // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = any_dense_q4k_exact;
@@ -121,6 +121,12 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
       out->hybrid_dot[kNvfp4RoundsQ8] = qr.bw_gbs * 1e9;
       out->cpu_cold_flops[kNvfp4RoundsQ8] = qr.gflops * 1e9;
+      static_assert(Q4KPanelRates::kWidths == FLYX_DENSE_CPU_WIDTHS);
+      for (int k = 0; k < FLYX_DENSE_CPU_WIDTHS; ++k) {
+        out->dense_cpu_rows[k] = qr.widths[k];
+        out->dense_cpu_read[k] = qr.width_read_gbs[k] * 1e9;
+      }
+      out->dense_cpu_repack = qr.repack_gbs * 1e9;
       out->hybrid_threads = eff_threads;
       return 0;
     }

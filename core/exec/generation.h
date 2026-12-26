@@ -123,6 +123,10 @@ struct GenerateRequest {
     double took_ms = 0, interval_ms = 0;
   };
   std::function<void(const RoundDetail&)> on_round_detail;
+  // Whether the client has been shown the reply's first output (the scheduler's: its first reasoning, content or tool
+  // event; null: the first text the reply published).  Until then a layout with a dense ring launches the reply's
+  // rounds one at a time (Generation::in_flight_limit).
+  std::function<bool()> shown;
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
@@ -258,6 +262,10 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds that may be in flight together now.
+  int in_flight_limit() const;
+  // The client has been shown the reply's first output (GenerateRequest::shown).
+  bool shown() const;
   // Rounds launched and not yet read.
   int in_flight() const { return in_flight_; }
   // The next call that waits for the device would not wait.
@@ -390,6 +398,13 @@ class Generation {
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
+  // The rounds by round plan and the lookup rounds by width, with their tokens and the rounds' wall time; emitted_ at
+  // the end (Engine::note_decoded).
+  plan::DecodedMix decoded_;
+  // As the rounds began: whether this was the engine's only generation, its generation epoch and round prices (the
+  // rounds' time is the layout's where both stay: DecodedMix::ms).
+  bool decode_alone_ = false;
+  uint64_t decode_generation_epoch_ = 0, decode_prices_epoch_ = 0;
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};
   bool score_first_ready_ = false;

@@ -45,7 +45,8 @@ def check_compat(url):
 
     # The version the build is of, for a bug report to name (`flyx --version` prints the same).
     st, t = cl.get("/v1/telemetry?recent=0")
-    assert st == 200 and re.fullmatch(r"\d+\.\d+\.\d+", t["server"]["version"]), (st, t.get("server"))
+    assert st == 200 and re.fullmatch(r"\d+\.\d+\.\d+(?:\+[0-9a-f]+(?:-dirty)?)?", t["server"]["version"]), (
+        st, t.get("server"))
     assert t.get("health") == {"status": "ok", "error": None}, (st, t.get("health"))
     # The machine's disk counters (null where the system gives none); the GPU link's traffic only when asked for
     # (?pcie=1: a thread samples it while someone reads it), null without a device's figures or before its first sample.

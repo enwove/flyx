@@ -798,7 +798,7 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
       check(o.owner.kind == OwnerKind::visit, m + ": K/V owned by its visit");
       const uint64_t row = uint64_t(L.n_kv) * uint64_t(L.head_dim) + uint64_t(L.n_kv) * 4;
       check(o.bytes == uint64_t(geo->kv_cap) * row, m + ": K/V plane = kv_cap x (FP8 row + scale)");
-      check(o.prior_host_valid_bytes > 0, m + ": a continuation's K/V is valid before its first step");
+      check(!o.prior_host_valid.empty(), m + ": a continuation's K/V is valid before its first step");
     }
     check(kv == (L.attention ? 2 : 0), m + ": K and V on attention layers only (layer " + std::to_string(L.layer) + ")");
   }
@@ -858,7 +858,7 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
     const Qwen4Manifest f = generate_qwen4_manifest(tree, t, bound(continuation(rows, pass, 0), geo), opts);
     bool none_valid = !f.refused() && count_kind(f.gen.manifest, ObjectKind::kv_exact) > 0;
     for (const auto& o : f.gen.manifest.objects)
-      if (o.kind == ObjectKind::kv_exact) none_valid = none_valid && o.prior_host_valid_bytes == 0;
+      if (o.kind == ObjectKind::kv_exact) none_valid = none_valid && o.prior_host_valid.empty();
     check(none_valid, m + ": a fresh prompt's K/V has nothing valid before its first step");
     check(!f.refused() && keyed(f.gen.manifest, false) == keyed(man, false),
           m + ": a fresh prompt and a continuation of one session name the same K/V objects (keys, bytes)");

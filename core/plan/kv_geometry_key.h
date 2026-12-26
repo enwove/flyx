@@ -30,7 +30,7 @@ inline bool same_kv_geometry_content(const interfaces::SessionKvGeometry* a, con
   if (!a || !b) return false;
   return a->kv_cap == b->kv_cap && a->rows_cap == b->rows_cap && a->wide_rows == b->wide_rows &&
          a->draft_ring_slots == b->draft_ring_slots && a->cache_home == b->cache_home &&
-         a->paged_kv_mode == b->paged_kv_mode;
+         a->draft_home == b->draft_home && a->paged_kv_mode == b->paged_kv_mode;
 }
 
 // Hash of every field same_kv_geometry_content compares; 0 only for null.
@@ -48,6 +48,8 @@ inline uint64_t kv_geometry_content_hash(const interfaces::SessionKvGeometry* g)
   h = mix(h, uint64_t(g->draft_ring_slots));
   h = mix(h, uint64_t(g->cache_home.size()));
   for (interfaces::KvHome home : g->cache_home) h = mix(h, uint64_t(home));
+  h = mix(h, uint64_t(g->draft_home.size()));
+  for (interfaces::KvHome home : g->draft_home) h = mix(h, uint64_t(home));
   h = mix(h, uint64_t(g->paged_kv_mode));
   return h | 1;
 }

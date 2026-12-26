@@ -2958,7 +2958,7 @@ void graph_room_hosted() {
     flyx_seq s;
     s.dry = true;
     s.m = &m;
-    const size_t room = graph_room(s);
+    const size_t room = graph_room(s).total();
     forget_graphs(&m, &round);
     return room;
   };

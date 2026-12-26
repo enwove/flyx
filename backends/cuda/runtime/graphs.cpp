@@ -418,9 +418,9 @@ bool plan_batch_eligible(const flyx_bmodel* m, const flyx_plan* p) {
 
 }  // namespace
 
-size_t graph_keep(const flyx_seq& s, bool count) {
+GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   auto* m = const_cast<flyx_bmodel*>(s.m);
-  if (!m->opt.graphs) return 0;
+  if (!m->opt.graphs) return {};
   // What a round takes past its plan's count: other heads, the K/V in tiers, rounds that read low-bit copies.
   size_t kernels = kGraphHeadNodes, others = 0, forks = 0;
   bool window = false;
@@ -566,14 +566,16 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   // rows), so its share is at most the largest batch-eligible flat round's.  (The graph of a round of more than
   // FLYX_MAX_ROWS rows in all, whose rows' nodes run on the generic regions, may take a larger share: it is kept where
   // each sequence's room takes it, make_batch_room, and the round launched kernel by kernel where one does not.)
-  return room + batch_most;
+  return {room, batch_most};
 }
 
-size_t graph_room(const flyx_seq& s, bool count) {
+size_t graph_keep(const flyx_seq& s, bool count) { return graph_keep_parts(s, count).total(); }
+
+GraphRoom graph_room(const flyx_seq& s, bool count) {
   // What the session's graphs may hold, and a kGraphPoolPart-th more that they may not: the driver's pool keeps what
   // the graphs a session gave up held and gives it to later graphs only where they fit.
-  const size_t keep = graph_keep(s, count);
-  return keep + keep / kGraphPoolPart;
+  const GraphRoom keep = graph_keep_parts(s, count);
+  return {keep.own + keep.own / kGraphPoolPart, keep.batch + keep.batch / kGraphPoolPart};
 }
 
 namespace {
@@ -663,6 +665,30 @@ bool make_graph_room(flyx_seq* s, size_t bytes) {
   return make_room(s, bytes, B);
 }
 
+void drop_round_graphs(flyx_bmodel* m, uint32_t kinds) {
+  if ((kinds & FLYX_ROUND_GRAPHS_BATCH) && m->batch) {
+    BatchRounds& B = *m->batch;
+    std::lock_guard<std::mutex> lock(B.mu);
+    bool synced = false;
+    for (auto it = B.graphs.begin(); it != B.graphs.end();) it = drop_batch_graph(B, it, &synced);
+  }
+  if (kinds & FLYX_ROUND_GRAPHS_OWN) {
+    std::lock_guard<std::mutex> lock(m->active_seqs_mu);
+    for (flyx_seq* s : m->active_seqs) {
+      if (s->graph.empty()) continue;
+      CK(cudaStreamSynchronize(s->st));
+      // Each graph leaves the map before its destroy, as drop_batch_graph's: one that throws destroys none twice.
+      while (!s->graph.empty()) {
+        const auto it = s->graph.begin();
+        const cudaGraphExec_t exec = it->second.exec;
+        s->graph_held -= it->second.bytes;
+        s->graph.erase(it);
+        if (exec) CK(cudaGraphExecDestroy(exec));
+      }
+    }
+  }
+}
+
 BatchGraphs::iterator drop_batch_graph(BatchRounds& B, BatchGraphs::iterator it, bool* synced, bool quiet) {
   // An error throws; where the caller cannot throw (seq_free, quiet) it is let go, as the driver leaves it.
   auto check = [&](cudaError_t e, const char* what) {
@@ -691,7 +717,7 @@ int graph_stats(flyx_seq* s, flyx_graph_stats* out) {
   try {
     *out = s->graph_stats;
     out->held = s->graph_held;
-    out->room = graph_room(*s);
+    out->room = graph_room(*s).total();
     return 0;
   } catch (const std::exception& e) {
     return fail(e.what());

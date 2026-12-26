@@ -19,7 +19,7 @@ Single reference for the `flyx` CLI, `flyx serve` HTTP endpoints, environment va
 | `template` | `flyx template MODEL MESSAGES.json [--no-think] [--chat-template-kwargs JSON]` | Render a JSON message array through the model's chat template. |
 | `pack` | `flyx pack MODEL -o FILE.flyx [--drafter-file F]... [--no-auto-drafters] [--mmproj F] [--shard F]... [--recommended FILE]` | Pack a GGUF (a path or `org/name:QUANT`, with the files `--shard` names beside it) with its drafters (the repository's MTP file and DSpark drafter unless `--no-auto-drafters`, plus each `--drafter-file`), an optional vision projector and its measured settings into one `.flyx` file (format 2); the GGML blocks are kept byte for byte ([models](models.md#packing-a-gguf-with-its-drafters)). |
 | `monitor` | `flyx monitor [URL] [--key KEY] [--interval S] [--once [--for S]]` | Read-only terminal monitor polling `GET /v1/telemetry` (default `http://127.0.0.1:8080`; `http://` URLs only). |
-| `--version` | `flyx --version` | Print `flyx X.Y.Z` (also `server.version` in `GET /v1/telemetry`). `--help` after any command prints its usage on stdout with status 0; an option the command does not know is named in one line, status 2. |
+| `--version` | `flyx --version` | Print `flyx X.Y.Z` on clean tagged releases or `flyx X.Y.Z+<sha>` on development builds (also `server.version` in `GET /v1/telemetry`). `--help` after any command prints its usage on stdout with status 0; an option the command does not know is named in one line, status 2. |
 
 ---
 

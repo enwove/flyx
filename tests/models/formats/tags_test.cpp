@@ -122,6 +122,15 @@ int main() {
   expect("qwen3_coder: truncated string param closes cleanly on finish", xml, false,
          "<tool_call>\n<function=get_weather>\n<parameter=location>\nHel",
          "[call get_weather {\"location\":\"Hel\"}]");
+  // Literal </function> and </tool_call> actively cut XML parameter parsing (why grammar.cpp excludes both in qwen_xml).
+  expect("qwen3_coder: literal </function> inside string param truncates the call", xml, false,
+         "<tool_call>\n<function=get_weather>\n<parameter=location>\nfoo</function>bar\n"
+         "</parameter>\n</function>\n</tool_call>",
+         "[call get_weather {\"location\":\"foo\"}]");
+  expect("qwen3_coder: literal </tool_call> inside string param cuts the call early", xml, false,
+         "<tool_call>\n<function=get_weather>\n<parameter=location>\nfoo</tool_call>bar\n"
+         "</parameter>\n</function>\n</tool_call>",
+         "[call get_weather {\"location\":\"foo\"}][text bar\n</parameter>\n</function>\n</tool_call>]");
   expect("qwen3_coder: invalid UTF-8 in streamed string param replaced to valid JSON", xml, false,
          std::string("<tool_call>\n<function=get_weather>\n<parameter=location>\nParis \xFF\xFE\n"
                      "</parameter>\n<parameter=city>\n\xE2\x82\n</parameter>\n</function>\n</tool_call>"),

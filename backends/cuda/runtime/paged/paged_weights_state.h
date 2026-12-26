@@ -213,19 +213,20 @@ struct PagedProfileRecorder {
 };
 
 // The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object, or the
-// rest of a layer whose MLP the CPU computes, into a layer ahead of its nodes.  The copies are the paged runtime's
-// TransferEngine's: restores on its background lane (pinned sources chunked on the tail stream, pageable ones staged
-// through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's last
-// reader and of the last round's end.
+// rest of a layer whose MLP the CPU computes, into a layer ahead of its nodes.  The slots are the span of the shared
+// phase pool the bound decode plan names (its stream arena: PagedRuntime::decode_ring_span), so no publish maps or
+// unmaps them: a prompt's arena takes the same granules while no decode plan is bound.  The copies are the paged
+// runtime's TransferEngine's: restores on its background lane (pinned sources chunked on the tail stream, pageable ones
+// staged through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's
+// last reader and of the last round's end.
 struct DecodeDenseRing {
   std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
   size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
-  size_t planned_bytes = 0;             // both slots (take_pageable_stage holds them)
-  PoolVmmBuf vmm;
-  void* raw = nullptr;
-  uint8_t* base = nullptr;
-  size_t held_bytes = 0;
+  uint8_t* base = nullptr;              // the plan's span (null: the bound plan has no ring)
+  // The span was bound by this publish: its first copy follows what the publish issued on the copy lanes over it (a
+  // promotion, an eviction's read, the switch's scratch copies).
+  bool fresh = false;
   // The last round's end was marked (sequences' rounds run on their own streams: a round's copies follow it).
   bool round_marked = false;
   int slot_obj[2] = {-1, -1};
@@ -240,15 +241,10 @@ struct DecodeDenseRing {
   uint64_t copies = 0;
   uint64_t copied_bytes = 0;
   uint64_t pageable_copies = 0;
-  // The device memory only: the lane's copies into it were waited for and synchronized by hold_decode_dense_ring
-  // (a teardown without it synchronizes the device first).
+  // The pool owns the slots: a teardown the ring was not quiesced for waits for the lane's copies into them.
   void destroy() noexcept {
     if (base) (void)cudaDeviceSynchronize();
-    vmm.release();
-    if (raw) (void)cudaFree(raw);
-    raw = nullptr;
     base = nullptr;
-    held_bytes = 0;
     round_marked = false;
     queued = false;
   }
@@ -382,10 +378,10 @@ struct PagedWeightsState {
 };
 
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
-// decode_dense_ring.cpp: the objects the bound decode plan's ring carries and the ring's size (bind), and the ring held
-// (take_pageable_stage) or given back (release_pageable_stage; bytes 0).
+// decode_dense_ring.cpp: the objects the bound decode plan's ring carries, bound to the plan's span (bind), and the
+// ring quiesced before any publish (release_pageable_stage): no copy into its slots in flight, no round reading them.
 void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
-void hold_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
+void quiesce_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
 // The bytes of a packed dense object (at `base`, its blocks bound there) that hold the MLP the CPU can compute
 // (DenseObject::cpu_lo, cpu_hi): the object's packing, whichever path a plan gives it.
 void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base);

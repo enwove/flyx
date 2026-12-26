@@ -253,7 +253,7 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   const DenseCpuMlpLayout layout = dense_cpu_mlp_layout(isa);
   constexpr int kHidden = 4096;
-  constexpr int kBatch = 8;
+  constexpr int kWidest = kDenseCpuMlpWidths[Q4KPanelRates::kWidths - 1];
   // Raw Q4_K bytes of stacked gate|up [2*I, H] + down [H, I] = 3 * H * I * (144 / 256).
   const size_t bytes_per_i = 3u * size_t(kHidden / 256) * sizeof(ops::ggml::block_q4_K);
   const int raw_i = int((stream_bytes + bytes_per_i - 1) / bytes_per_i);
@@ -295,12 +295,15 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
   fill_q4k(raw_down.data(), kHidden, inter / 256);
 
   DenseCpuMlpLayer layer;
+  const auto t_layer = std::chrono::steady_clock::now();
   try {
     layer = dense_cpu_mlp_layer(kHidden, inter, raw_gu.data(), nullptr, raw_down.data(), layout, &pool);
   } catch (const std::bad_alloc&) {
     return out;
   }
+  const double layer_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layer).count();
   if (layout == DenseCpuMlpLayout::panels) {
+    if (layer_s > 0.0) out.repack_gbs = double(gu_bytes + dn_bytes) / layer_s / 1e9;
     // Free raw weights before timing so resident RAM stays bounded to the repacked panels.
     std::vector<uint8_t>().swap(raw_gu);
     std::vector<uint8_t>().swap(raw_down);
@@ -311,34 +314,33 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
   std::vector<float> x, y;
   DenseCpuMlpScratch scratch;
   try {
-    x.resize(size_t(kBatch) * size_t(kHidden));
-    y.assign(size_t(kBatch) * size_t(kHidden), 0.f);
-    scratch.ensure(kBatch, kHidden, inter);
+    x.resize(size_t(kWidest) * size_t(kHidden));
+    y.assign(size_t(kWidest) * size_t(kHidden), 0.f);
+    scratch.ensure(kWidest, kHidden, inter);
   } catch (const std::bad_alloc&) {
-    return out;
+    return Q4KPanelRates{};  // none measured, as where a width's passes time none
   }
-  for (int m = 0; m < kBatch; ++m)
+  for (int m = 0; m < kWidest; ++m)
     for (int k = 0; k < kHidden; ++k) x[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
 
   const double raw_bytes = double(gu_bytes + dn_bytes);
-  double best_bw_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    dense_cpu_mlp_run(layer, x.data(), kHidden, 1, y.data(), kHidden, scratch, &pool, isa);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_bw_s == 0.0 || s < best_bw_s)) best_bw_s = s;
+  // Each width's best of three timed passes after one that warms the pool's threads.
+  double best_s = 0.0;
+  for (int k = 0; k < Q4KPanelRates::kWidths; ++k) {
+    const int rows = kDenseCpuMlpWidths[k];
+    best_s = 0.0;
+    for (int pass = 0; pass < 4; ++pass) {
+      const auto t0 = std::chrono::steady_clock::now();
+      dense_cpu_mlp_run(layer, x.data(), kHidden, rows, y.data(), kHidden, scratch, &pool, isa);
+      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (pass > 0 && (best_s == 0.0 || s < best_s)) best_s = s;
+    }
+    if (!(best_s > 0.0)) return Q4KPanelRates{};
+    out.widths[k] = rows;
+    out.width_read_gbs[k] = raw_bytes / best_s / 1e9;
   }
-  if (best_bw_s > 0.0) out.bw_gbs = raw_bytes / best_bw_s / 1e9;
-
-  double best_comp_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    dense_cpu_mlp_run(layer, x.data(), kHidden, kBatch, y.data(), kHidden, scratch, &pool, isa);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
-  }
-  const double total_flops = 6.0 * double(kHidden) * double(inter) * double(kBatch);
-  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
+  out.bw_gbs = out.width_read_gbs[0];
+  out.gflops = 6.0 * double(kHidden) * double(inter) * double(kWidest) / best_s / 1e9;
   volatile float keep = y[0];
   (void)keep;
   return out;

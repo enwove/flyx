@@ -1267,8 +1267,9 @@ R2Pass r2_pass(const std::vector<R2Use>& uses, double compute_ms, int pull_ahead
     std::vector<StepUse> step_uses;
     if (uses[s].mib > 0) {
       const uint64_t bytes = uses[s].mib << 20;
+      // A written use is a visit's K/V, the state a plan pages.
       const int id = add_obj(p.m, "w", uses[s].written ? ObjectKind::kv_exact : ObjectKind::dense_weights,
-                             OwnerKind::layer, int(s), bytes, 0, uses[s].written);
+                             uses[s].written ? OwnerKind::visit : OwnerKind::layer, int(s), bytes, 0, uses[s].written);
       StepUse u{id, 0, bytes, uses[s].written ? Access::read_write : Access::read};
       if (uses[s].written) u.write_bytes = bytes;
       step_uses.push_back(u);

@@ -49,6 +49,9 @@ RulePlace rule_place(const ResourceObject& o, uint64_t k, int phase, bool kv_ind
     case ObjectKind::kv_draft:
       if (!kv_indexed) return {Keep::lent, FLYX_RES_COMPUTE_GPU, true};
       break;
+    case ObjectKind::kv_exact:
+      if (always_resident(o.kind, o.owner.kind)) return {Keep::resident, FLYX_RES_COMPUTE_GPU, true};
+      break;
     case ObjectKind::row_result:
     case ObjectKind::feature_tap:
     case ObjectKind::staging:  // as the planner's stay-at-home and decode layouts place them

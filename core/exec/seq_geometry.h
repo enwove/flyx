@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A session's K/V geometry (interfaces::SessionKvGeometry) as the backend's dry build gives it for one layout (ABI 113
-// flyx_backend_api::seq_kv_geometry): the build's kv_cap, rows_cap and wide_rows, and each target cache's
-// FLYX_KV_HOME_*.  It is read when a layout is settled, never per request or per token.
+// flyx_backend_api::seq_kv_geometry): the build's kv_cap, rows_cap and wide_rows, and each target cache's and each
+// drafter cache's FLYX_KV_HOME_*.  It is read when a layout is settled, never per request or per token.
 //
 // The layout's paged_kv (FLYX_PAGED_KV_*) is always the caller's choice; nothing here rewrites it.  The load asks for
 // its primary session under FLYX_PAGED_KV_OWNER: the slots that session will hold, whether or not a resource plan has
@@ -12,7 +12,8 @@
 //
 //   kv_home_from_abi, session_kv_geometry_from  the pure conversion of the backend's answer.  It refuses an answer it
 //                                               cannot carry: no capacity, a home that is 0 or no FLYX_KV_HOME_*, or a
-//                                               cache count other than the answer's.  The answer's hosted-cache fetch
+//                                               count of homes other than the answer's caches (the target's and the
+//                                               drafters').  The answer's hosted-cache fetch
 //                                               quote (qsa_round_bytes, qsa_prompt_bytes) is carried as the geometry's
 //                                               price, and its own quote (unpaged_device, host) as what pays for the
 //                                               fixed objects, both outside its identity (kv_geometry_key.h).
@@ -59,8 +60,9 @@ inline bool kv_home_from_abi(int32_t abi_home, interfaces::KvHome* out) {
   }
 }
 
-// The geometry the dry build `size` and its homes[0, n_homes) state.  `n_homes` must be size.n_kv_home (one home per
-// target cache, the ABI 90 per-cache order).  `paged_kv_mode` is the mode the quote was asked under: off only for a
+// The geometry the dry build `size` and its homes[0, n_homes) state.  `n_homes` must be size.n_kv_home +
+// size.n_draft_kv_home: one home per target cache (the ABI 90 per-cache order), then one per drafter cache (by its
+// drafter ordinal).  `paged_kv_mode` is the mode the quote was asked under: off only for a
 // FLYX_PAGED_KV_OFF quote, whose answer must then have bound no slots (size.paged == 0) and paged no home.
 // false: `*err` says what the answer lacks; `*out` is untouched.
 inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* homes, size_t n_homes,
@@ -75,10 +77,13 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   if (size.wide_rows <= 0) return fail("the dry build states no wide_rows (the rows of the widest round)");
   if (size.draft_ring_slots < 0 || size.draft_ring_slots >= size.kv_cap)
     return fail("draft_ring_slots must be zero or smaller than kv_cap");
-  if (size.n_kv_home < 0) return fail("a negative cache count (n_kv_home " + std::to_string(size.n_kv_home) + ")");
-  if (size_t(size.n_kv_home) != n_homes) {
-    return fail("the dry build counts " + std::to_string(size.n_kv_home) + " target caches, " +
-                std::to_string(n_homes) + " homes were read");
+  if (size.n_kv_home < 0 || size.n_draft_kv_home < 0)
+    return fail("a negative cache count (n_kv_home " + std::to_string(size.n_kv_home) + ", n_draft_kv_home " +
+                std::to_string(size.n_draft_kv_home) + ")");
+  if (size_t(size.n_kv_home) + size_t(size.n_draft_kv_home) != n_homes) {
+    return fail("the dry build counts " + std::to_string(size.n_kv_home) + " target and " +
+                std::to_string(size.n_draft_kv_home) + " drafter caches, " + std::to_string(n_homes) +
+                " homes were read");
   }
   if (n_homes > 0 && !homes) return fail("no homes for " + std::to_string(n_homes) + " caches");
   interfaces::SessionKvGeometry g;
@@ -86,14 +91,18 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   g.rows_cap = size.rows_cap;
   g.wide_rows = size.wide_rows;
   g.draft_ring_slots = size.draft_ring_slots;
-  g.cache_home.reserve(n_homes);
+  const size_t n_target = size_t(size.n_kv_home);
+  g.cache_home.reserve(n_target);
+  g.draft_home.reserve(n_homes - n_target);
   for (size_t i = 0; i < n_homes; ++i) {
+    const bool target = i < n_target;
     interfaces::KvHome home = interfaces::KvHome::unknown;
     if (!kv_home_from_abi(homes[i], &home)) {
-      return fail("cache " + std::to_string(i) + " has home " + std::to_string(homes[i]) +
+      return fail((target ? "cache " + std::to_string(i) : "drafter cache " + std::to_string(i - n_target)) +
+                  " has home " + std::to_string(homes[i]) +
                   (homes[i] == 0 ? " (the build placed it nowhere)" : " (no FLYX_KV_HOME_*)"));
     }
-    g.cache_home.push_back(home);
+    (target ? g.cache_home : g.draft_home).push_back(home);
   }
   if (paged_kv_mode == interfaces::PagedKvMode::off && size.paged != 0) {
     return fail("the dry build bound the paged slots (paged " + std::to_string(size.paged) +
@@ -139,26 +148,30 @@ inline bool query_seq_geometry(const flyx_backend_api* api, flyx_bmodel* bm, con
     if (le && *le) why += ": " + std::string(le);
     return fail(why);
   };
-  // One dry build for any model of up to this many target caches; a larger one is asked again with room for all.
+  // One dry build for any model of up to this many caches (the target's and the drafters'); a larger one is asked again
+  // with room for all.
   constexpr int32_t kFirstHomes = 256;
   std::vector<int32_t> homes(size_t(kFirstHomes), 0);  // 0: no home written (refused below)
   flyx_seq_size size{};
   if (const int rc = api->seq_kv_geometry(bm, &layout, &size, homes.data(), kFirstHomes); rc != 0) return refused(rc);
-  if (size.n_kv_home < 0) {
-    return fail("seq_kv_geometry: a negative cache count (n_kv_home " + std::to_string(size.n_kv_home) + ")");
+  if (size.n_kv_home < 0 || size.n_draft_kv_home < 0) {
+    return fail("seq_kv_geometry: a negative cache count (n_kv_home " + std::to_string(size.n_kv_home) +
+                ", n_draft_kv_home " + std::to_string(size.n_draft_kv_home) + ")");
   }
-  if (size.n_kv_home > kFirstHomes) {
-    const int32_t n = size.n_kv_home;
-    homes.assign(size_t(n), 0);
+  const int64_t caches = int64_t(size.n_kv_home) + int64_t(size.n_draft_kv_home);
+  if (caches > kFirstHomes) {
+    homes.assign(size_t(caches), 0);
     flyx_seq_size again{};
-    if (const int rc = api->seq_kv_geometry(bm, &layout, &again, homes.data(), n); rc != 0) return refused(rc);
-    if (again.n_kv_home != n) {
-      return fail("seq_kv_geometry: the same layout's dry build counted " + std::to_string(n) + ", then " +
-                  std::to_string(again.n_kv_home) + " target caches");
+    if (const int rc = api->seq_kv_geometry(bm, &layout, &again, homes.data(), int32_t(caches)); rc != 0)
+      return refused(rc);
+    if (again.n_kv_home != size.n_kv_home || again.n_draft_kv_home != size.n_draft_kv_home) {
+      return fail("seq_kv_geometry: the same layout's dry build counted " + std::to_string(size.n_kv_home) + " and " +
+                  std::to_string(size.n_draft_kv_home) + ", then " + std::to_string(again.n_kv_home) + " and " +
+                  std::to_string(again.n_draft_kv_home) + " target and drafter caches");
     }
     size = again;
   }
-  homes.resize(size_t(size.n_kv_home));
+  homes.resize(size_t(caches));
   interfaces::SessionKvGeometry g;
   std::string why;
   // A successful OFF quote freezes its mode into the geometry; any other quote leaves it unknown (compatible).

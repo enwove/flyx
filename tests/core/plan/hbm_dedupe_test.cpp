@@ -97,7 +97,9 @@ struct Case {
     ResourceObject o;
     o.name = "o" + std::to_string(m.objects.size());
     o.kind = kind;
-    o.owner = {OwnerKind::layer, int(m.objects.size())};
+    // State a plan pages is a visit's; the rest a layer's.
+    const bool state = kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft || kind == ObjectKind::recurrent_state;
+    o.owner = {state ? OwnerKind::visit : OwnerKind::layer, int(m.objects.size())};
     o.bytes = bytes;
     o.slices = slices;
     keep.push_back(how);

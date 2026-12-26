@@ -307,7 +307,8 @@ std::vector<int32_t> target_homes(const flyx_bmodel* m, const flyx_seq* s) {
 struct Geometry {
   int rc = -1;
   flyx_seq_size size{};
-  std::vector<int32_t> homes;
+  std::vector<int32_t> homes;        // the target's caches'
+  std::vector<int32_t> draft_homes;  // the drafters' caches', after the target's in seq_kv_geometry's array
 };
 
 Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
@@ -315,8 +316,10 @@ Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
   Geometry g;
   flyx_seq_size count{};
   if ((g.rc = api->seq_kv_geometry(m, &layout, &count, nullptr, 0)) != 0) return g;
-  g.homes.assign(size_t(count.n_kv_home), 0);
-  g.rc = api->seq_kv_geometry(m, &layout, &g.size, g.homes.data(), count.n_kv_home);
+  std::vector<int32_t> homes(size_t(count.n_kv_home) + size_t(count.n_draft_kv_home), 0);
+  g.rc = api->seq_kv_geometry(m, &layout, &g.size, homes.data(), int32_t(homes.size()));
+  g.homes.assign(homes.begin(), homes.begin() + count.n_kv_home);
+  g.draft_homes.assign(homes.begin() + count.n_kv_home, homes.end());
   return g;
 }
 
@@ -324,7 +327,7 @@ Geometry geometry(const flyx_backend_api* api, flyx_bmodel* m, int paged_kv) {
 bool same_price(const Geometry& a, const Geometry& b) {
   return a.rc == 0 && b.rc == 0 && a.size.device == b.size.device && a.size.unpaged_device == b.size.unpaged_device &&
          a.size.paged == b.size.paged && a.size.kv_cap == b.size.kv_cap && a.size.rows_cap == b.size.rows_cap &&
-         a.homes == b.homes;
+         a.homes == b.homes && a.draft_homes == b.draft_homes;
 }
 
 int count_home(const std::vector<int32_t>& homes, int32_t home) {

@@ -41,10 +41,14 @@ ojson call_tag(const CallSyntax& w, const ojson& fn) {
     if (dumped.size() >= 2) name = dumped.substr(1, dumped.size() - 2);
   }
   // Tool arguments do not depend on key order; forcing declaration order stalls models that emit a later field first.
+  ojson content = {
+      {"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", w.style}, {"any_order", true}};
+  // Raw XML parameter bodies are cut by </function> (XmlCallStream / read_xml_call) and </tool_call> (TaggedParser),
+  // so exclude both alongside </parameter> to keep an unclosed string from escaping the call.
+  if (std::string_view(w.style) == "qwen_xml") content["excludes"] = ojson::array({"</function>", "</tool_call>"});
   return {{"type", "tag"},
           {"begin", std::string(w.begin_prefix) + name + w.begin_suffix},
-          {"content",
-           {{"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", w.style}, {"any_order", true}}},
+          {"content", std::move(content)},
           {"end", w.end}};
 }
 

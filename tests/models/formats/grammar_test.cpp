@@ -705,6 +705,155 @@ int main(int argc, char** argv) {
            ink_think + inkling2_call("freeform", R"({"z":"any","a":"not_int"})"), true);
   }
 
+  // Required-key enforcement under any_order: true and qwen_xml closing-tag exclusions (</function>, </tool_call>).
+  {
+    const std::vector<ojson> req_tools = {
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "update_files",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "fileId": {"type": "string"},
+                "name": {"type": "string"},
+                "description": {"type": "string"}
+              },
+              "required": ["fileId"],
+              "additionalProperties": {"type": "string"}
+            }
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "update_revisions",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "fileId": {"type": "string"},
+                "revisionId": {"type": "string"},
+                "published": {"type": "boolean"}
+              },
+              "required": ["fileId", "revisionId"],
+              "additionalProperties": false
+            }
+          }
+        })"),
+        ojson::parse(R"({
+          "type": "function",
+          "function": {
+            "name": "create_record",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "r0": {"type": "string"},
+                "r1": {"type": "string"},
+                "r2": {"type": "string"},
+                "r3": {"type": "string"},
+                "r4": {"type": "string"},
+                "r5": {"type": "string"},
+                "r6": {"type": "string"},
+                "opt": {"type": "string"}
+              },
+              "required": ["r0", "r1", "r2", "r3", "r4", "r5", "r6"],
+              "additionalProperties": false
+            }
+          }
+        })")};
+
+    const std::string xml_req = reply_grammar(kXml, req_tools, rules(Rules::kRequired), true);
+    // update_files (R = 1 with optional + additionalProperties) in qwen_xml.
+    expect(g, tok, "qwen_xml update_files: empty call rejected", xml_req, think + xml_call("update_files", {}), false);
+    expect(g, tok, "qwen_xml update_files: optional-only rejected", xml_req,
+           think + xml_call("update_files", {{"name", "doc.txt"}}), false);
+    expect(g, tok, "qwen_xml update_files: additional-only rejected", xml_req,
+           think + xml_call("update_files", {{"extra", "val"}}), false);
+    expect(g, tok, "qwen_xml update_files: required alone accepted", xml_req,
+           think + xml_call("update_files", {{"fileId", "f1"}}), true);
+    expect(g, tok, "qwen_xml update_files: required in any order with optional and additional", xml_req,
+           think + xml_call("update_files",
+                            {{"name", "doc.txt"}, {"extra", "val"}, {"fileId", "f1"}, {"description", "notes"}}),
+           true);
+
+    // qwen_xml closing-tag exclusions prevent unclosed string parameters from escaping the call.
+    expect(g, tok, "qwen_xml excludes: escaped phantom call rejected", xml_req,
+           think +
+               "<tool_call>\n<function=update_files>\n<parameter=fileId>\nfoo</function>\n</tool_call>\n"
+               "<tool_call>\n<function=update_files>\n</function>\n</tool_call>",
+           false);
+    expect(g, tok, "qwen_xml excludes: standalone </function> in string param rejected", xml_req,
+           think + xml_call("update_files", {{"fileId", "foo</function>bar"}}), false);
+    expect(g, tok, "qwen_xml excludes: standalone </tool_call> in string param rejected", xml_req,
+           think + xml_call("update_files", {{"fileId", "foo</tool_call>bar"}}), false);
+    expect(g, tok, "qwen_xml excludes: benign XML/HTML tag in string param accepted", xml_req,
+           think + xml_call("update_files", {{"fileId", "<div>hello</div>"}}), true);
+
+    // update_revisions (R = 2, optional "published") across qwen_xml, json (hermes), gemma, and inkling2.
+    expect(g, tok, "qwen_xml update_revisions: missing revisionId rejected", xml_req,
+           think + xml_call("update_revisions", {{"fileId", "1"}}), false);
+    expect(g, tok, "qwen_xml update_revisions: duplicate fileId rejected", xml_req,
+           think + xml_call("update_revisions", {{"fileId", "1"}, {"fileId", "2"}}), false);
+    expect(g, tok, "qwen_xml update_revisions: forward order accepted", xml_req,
+           think + xml_call("update_revisions", {{"fileId", "1"}, {"revisionId", "2"}}), true);
+    expect(g, tok, "qwen_xml update_revisions: reversed order with optional interleaved accepted", xml_req,
+           think + xml_call("update_revisions", {{"published", "true"}, {"revisionId", "2"}, {"fileId", "1"}}), true);
+
+    const std::string hermes_req = reply_grammar(kJson, req_tools, rules(Rules::kRequired), true);
+    expect(g, tok, "hermes update_revisions: missing revisionId rejected", hermes_req,
+           think + json_call("update_revisions", R"({"fileId": "1"})"), false);
+    expect(g, tok, "hermes update_revisions: duplicate fileId rejected", hermes_req,
+           think + json_call("update_revisions", R"({"fileId": "1", "fileId": "2"})"), false);
+    expect(g, tok, "hermes update_revisions: forward order accepted", hermes_req,
+           think + json_call("update_revisions", R"({"fileId": "1", "revisionId": "2"})"), true);
+    expect(g, tok, "hermes update_revisions: reversed order with optional interleaved accepted", hermes_req,
+           think + json_call("update_revisions", R"({"revisionId": "2", "published": true, "fileId": "1"})"), true);
+
+    const std::string gthought = "<|channel>thought\nok<channel|>";
+    const std::string gemma_req = reply_grammar(kGemma4Syntax, req_tools, rules(Rules::kRequired), false);
+    expect(g, tok, "gemma update_revisions: missing revisionId rejected", gemma_req,
+           gthought + gemma_call("update_revisions", "{fileId:<|\"|>1<|\"|>}"), false);
+    expect(g, tok, "gemma update_revisions: duplicate fileId rejected", gemma_req,
+           gthought + gemma_call("update_revisions", "{fileId:<|\"|>1<|\"|>,fileId:<|\"|>2<|\"|>}"), false);
+    expect(g, tok, "gemma update_revisions: forward order accepted", gemma_req,
+           gthought + gemma_call("update_revisions", "{fileId:<|\"|>1<|\"|>,revisionId:<|\"|>2<|\"|>}"), true);
+    expect(g, tok, "gemma update_revisions: reversed order with optional interleaved accepted", gemma_req,
+           gthought +
+               gemma_call("update_revisions", "{revisionId:<|\"|>2<|\"|>,published:true,fileId:<|\"|>1<|\"|>}"),
+           true);
+
+    const std::string ink_think = "<|message_model|><|content_thinking|>ok<|end_message|>";
+    const std::string ink_req = inkling2_reply_grammar(req_tools, rules(Rules::kRequired));
+    expect(g, tok, "inkling2 update_revisions: missing revisionId rejected", ink_req,
+           ink_think + inkling2_call("update_revisions", R"({"fileId":"1"})"), false);
+    expect(g, tok, "inkling2 update_revisions: duplicate fileId rejected", ink_req,
+           ink_think + inkling2_call("update_revisions", R"({"fileId":"1","fileId":"2"})"), false);
+    expect(g, tok, "inkling2 update_revisions: forward order accepted", ink_req,
+           ink_think + inkling2_call("update_revisions", R"({"fileId":"1","revisionId":"2"})"), true);
+    expect(g, tok, "inkling2 update_revisions: reversed order with optional interleaved accepted", ink_req,
+           ink_think + inkling2_call("update_revisions", R"({"revisionId":"2","published":true,"fileId":"1"})"), true);
+
+    // R = 7 fallback in qwen_xml and json: rejects 7 optional-only properties, accepts required keys in any order.
+    expect(g, tok, "qwen_xml R=7: 7 optional-only rejected", xml_req,
+           think + xml_call("create_record",
+                            {{"opt", "0"}, {"opt", "1"}, {"opt", "2"}, {"opt", "3"},
+                             {"opt", "4"}, {"opt", "5"}, {"opt", "6"}}),
+           false);
+    expect(g, tok, "qwen_xml R=7: required keys in reversed order accepted", xml_req,
+           think + xml_call("create_record",
+                            {{"r6", "6"}, {"r5", "5"}, {"r4", "4"}, {"r3", "3"},
+                             {"r2", "2"}, {"r1", "1"}, {"r0", "0"}}),
+           true);
+    expect(g, tok, "hermes R=7: 7 optional-only rejected", hermes_req,
+           think + json_call("create_record",
+                             R"({"opt":"0","opt":"1","opt":"2","opt":"3","opt":"4","opt":"5","opt":"6"})"),
+           false);
+    expect(g, tok, "hermes R=7: required keys in reversed order accepted", hermes_req,
+           think + json_call("create_record",
+                             R"({"r6":"6","r5":"5","r4":"4","r3":"3","r2":"2","r1":"1","r0":"0"})"),
+           true);
+  }
+
   // Nothing to hold the reply to.
   if (!reply_grammar(kXml, {}, rules(Rules::kAuto), true).empty() ||
       !reply_grammar(kXml, kTools, rules(Rules::kNone), true).empty()) {

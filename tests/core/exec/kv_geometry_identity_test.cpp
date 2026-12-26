@@ -353,6 +353,22 @@ void test_interner_identity() {
   CHECK(kv_geometry_content_hash(a.get()) != kv_geometry_content_hash(a_off.get()));
   CHECK(!(in.key_of(a_off) == ka) && in.key_of(a_off_copy) == in.key_of(a_off));
   CHECK(!same_kv_geometry_content(a.get(), nullptr) && same_kv_geometry_content(nullptr, nullptr));
+  // Where a drafter's caches live is identity too: their paged planes are objects of the plan, arena ones are not.
+  const auto with_drafter = [&](KvHome home) {
+    auto g = std::make_shared<SessionKvGeometry>(*a);
+    g->draft_home = {KvHome::arena, home};
+    return Geometry(g);
+  };
+  const Geometry drafter_paged = with_drafter(KvHome::paged);
+  const Geometry drafter_paged_copy = std::make_shared<SessionKvGeometry>(*drafter_paged);
+  const Geometry drafter_arena = with_drafter(KvHome::arena);
+  CHECK(!same_kv_geometry_content(a.get(), drafter_paged.get()) &&
+        !same_kv_geometry_content(drafter_paged.get(), drafter_arena.get()) &&
+        same_kv_geometry_content(drafter_paged.get(), drafter_paged_copy.get()));
+  CHECK(kv_geometry_content_hash(drafter_paged.get()) != kv_geometry_content_hash(drafter_arena.get()) &&
+        kv_geometry_content_hash(drafter_paged.get()) == kv_geometry_content_hash(drafter_paged_copy.get()));
+  CHECK(!(in.key_of(drafter_paged) == ka) && in.key_of(drafter_paged_copy) == in.key_of(drafter_paged) &&
+        !(in.key_of(drafter_arena) == in.key_of(drafter_paged)));
 
   // A key keeps its geometry alive past every other holder: its address cannot be another geometry's while it lives.
   std::weak_ptr<const SessionKvGeometry> watch;

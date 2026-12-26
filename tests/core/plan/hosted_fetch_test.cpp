@@ -434,7 +434,7 @@ ResourceManifest pass_manifest(int64_t pos, int rows, bool native, Ids* ids_out 
       o.expert_first = uint32_t(part);
       o.expert_count = 1;
     }
-    if (kind == ObjectKind::kv_exact) o.prior_host_valid_bytes = uint64_t(pos) * kKvRow;
+    if (kind == ObjectKind::kv_exact && pos > 0) o.prior_host_valid = {{0, uint64_t(pos) * kKvRow}};
     return m.add_object(std::move(o));
   };
   ids.embed = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 4 * kMiB);

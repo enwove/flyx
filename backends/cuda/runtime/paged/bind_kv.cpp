@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/kv_plane_fit.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/op_sizing.h"
 
 #include <algorithm>
@@ -32,6 +33,13 @@ int find_plane(const flyx_bmodel* m, ObjectClass kind, int visit, int part, uint
   return base_id < 0 ? -1 : m->paged->session_object(session_id, base_id);
 }
 
+// The table id of drafter cache `drafter`'s K (side 0) or V (side 1) plane, or -1 when the model published none.
+int find_drafter_plane(const flyx_bmodel* m, int drafter, int side, uint64_t session_id) {
+  const int base_id = m->paged->objects().find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_DRAFTER, drafter,
+                                                        interfaces::drafter_kv_part(drafter, side));
+  return base_id < 0 ? -1 : m->paged->session_object(session_id, base_id);
+}
+
 std::runtime_error mismatch(const ObjectRecord& rec, const std::string& need) {
   return std::runtime_error("paged K/V binding: object '" + rec.name + "' holds " +
                             std::to_string(rec.va_bytes) + " B of VA (" + std::to_string(rec.logical_bytes) +
@@ -52,8 +60,9 @@ struct OwnPlanes {
 OwnPlanes own_planes(const KvBuf& kb) {
   OwnPlanes o;
   o.scaled = kb.paged_k_scale_off > 0;
-  o.ring = kb.ring > 0;
-  o.slots = size_t(std::max(o.ring ? kb.ring : kb.cap, 0));
+  // A stacked cache's layers start at multiples of its slots: like a ring's, its record must state exactly its own.
+  o.ring = kb.ring > 0 || kb.layers > 1;
+  o.slots = size_t(kb.layers) * size_t(std::max(kb.ring > 0 ? kb.ring : kb.cap, 0));
   o.srow = o.scaled ? size_t(std::max(kb.nkv, 0)) * sizeof(float) : 0;
   return o;
 }
@@ -151,14 +160,13 @@ int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool f
   return int64_t(rec.logical_bytes / row_all);
 }
 
-PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
-                              size_t scale_row, bool ring, bool own_layout, uint64_t session_id) {
+namespace {
+
+// The K plane `k_id` and the V plane `v_id` (-1: none) bound for a cache of `positions` slots (paged_kv_planes).
+PagedKvPlanes bind_kv_planes(const flyx_bmodel* m, int k_id, int v_id, int64_t positions, size_t plane_row, bool fp8,
+                             size_t scale_row, bool ring, bool own_layout) {
   PagedKvPlanes out;
-  if (!m || !m->paged || visit < 0 || positions <= 0) return out;
   const ObjectTable& table = m->paged->objects();
-  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0, session_id);
-  if (k_id < 0) return out;  // not covered by the manifest: the old allocation path serves this visit
-  const int v_id = find_plane(m, ObjectClass::kv_exact, visit, 1, session_id);
   // Each object is [data plane: slots][scale plane: slots] (scales only when fp8): slots from its logical bytes, the
   // scale plane right after the data plane; each plane holds every position the cache writes (kv_plane_fit.h).
   auto sizes = [&](int id) {
@@ -184,6 +192,26 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
   }
   out.bound = true;
   return out;
+}
+
+}  // namespace
+
+PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
+                              size_t scale_row, bool ring, bool own_layout, uint64_t session_id) {
+  if (!m || !m->paged || visit < 0 || positions <= 0) return {};
+  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0, session_id);
+  if (k_id < 0) return {};  // not covered by the manifest: the cache keeps its own allocation
+  return bind_kv_planes(m, k_id, find_plane(m, ObjectClass::kv_exact, visit, 1, session_id), positions, plane_row, fp8,
+                        scale_row, ring, own_layout);
+}
+
+PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row,
+                                      uint64_t session_id) {
+  if (!m || !m->paged || slots <= 0) return {};
+  const int k_id = find_drafter_plane(m, drafter, 0, session_id);
+  if (k_id < 0) return {};
+  return bind_kv_planes(m, k_id, find_drafter_plane(m, drafter, 1, session_id), slots, plane_row, /*fp8=*/false,
+                        /*scale_row=*/0, /*ring=*/false, /*own_layout=*/true);
 }
 
 bool has_paged_kv_draft(const flyx_bmodel* m) {
@@ -223,8 +251,11 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
   return m->paged->objects().current_device_base_ptr(id);
 }
 
-void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
-  if (!m || !m->paged || !s || visit < 0) return;
+namespace {
+
+// Rebinds the paged caches `binds` names to their objects' current addresses (rebind_step_kv_pointers').
+template <class Binds>
+void rebind_kv_pointers(const flyx_bmodel* m, flyx_seq* s, Binds&& binds) {
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
   auto resolve_live = [&](int id) -> uint8_t* {
@@ -234,10 +265,7 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
   const bool own = own_layout_of(s);
   for (size_t ki = 0; ki < s->kv.size(); ++ki) {
     KvBuf& kb = s->kv[ki];
-    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    if (kb.paged_visit != visit &&
-        std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) == kb.paged_read_visits.end())
-      continue;
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0 || !binds(kb)) continue;
     if (own) require_own_planes(table, kb);  // this step's kernels address them next
     if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     uint8_t* k_base = resolve_live(kb.paged_k_id);
@@ -271,10 +299,26 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
       }
     }
   }
+}
+
+}  // namespace
+
+void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
+  if (!m || !m->paged || !s || visit < 0) return;
+  rebind_kv_pointers(m, s, [visit](const KvBuf& kb) {
+    return kb.paged_visit == visit ||
+           std::find(kb.paged_read_visits.begin(), kb.paged_read_visits.end(), visit) != kb.paged_read_visits.end();
+  });
+  const ObjectTable& table = m->paged->objects();
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_visit != visit || sc.paged_obj_id < 0) continue;
     sc.win = reinterpret_cast<float*>(table.current_device_base_ptr(sc.paged_obj_id));
   }
+}
+
+void rebind_step_drafter_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
+  if (!m || !m->paged || !s) return;
+  rebind_kv_pointers(m, s, [](const KvBuf& kb) { return kb.paged_drafter >= 0; });
 }
 
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
@@ -671,16 +715,12 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
 
 namespace {
 
+// The first `active_slots` slots of one of kb's planes (kv_plane_fit.h kv_plane_spans: each stacked cache's, and the
+// scale plane's at scale_off).
 void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, size_t scale_off,
                             std::vector<std::pair<size_t, size_t>>& out) {
-  out.clear();
-  if (active_slots <= 0 || kb.row == 0) return;
-  const size_t slots = size_t(active_slots);
-  out.push_back({0, slots * kb.row});
-  const size_t srow = size_t(std::max(kb.nkv, 0)) * sizeof(float);
-  if (scale_off > 0 && srow > 0) {
-    out.push_back({scale_off, slots * srow});
-  }
+  kv_plane_spans(kb.layers, kb.layer_bytes(), size_t(std::max<int64_t>(active_slots, 0)), kb.row, scale_off,
+                 size_t(std::max(kb.nkv, 0)) * sizeof(float), out);
 }
 
 void append_draft_active_spans(const KvBuf& kb, int64_t active_slots, std::vector<std::pair<size_t, size_t>>& out) {
@@ -791,7 +831,8 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int
         return refuse(std::string("is laid out otherwise by the live plan: ") + e.what());
       }
       const int64_t active_slots =
-          kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end);
+          kb.ring > 0 ? int64_t(kb.ring)
+                      : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end + int64_t(kb.lead_rows));
       bool pageable_staged = false;
       if (kb.paged_draft_id >= 0 && active(kb.paged_draft_id)) {
         append_draft_active_spans(kb, std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end), spans);
@@ -878,7 +919,8 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
     const bool pageable_staged =
         draft_active && SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged;
     const int64_t active_slots =
-        kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end);
+        kb.ring > 0 ? int64_t(kb.ring)
+                    : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end + int64_t(kb.lead_rows));
     append_kv_active_spans(kb, active_slots, kb.paged_k_scale_off, spans);
     for (const auto& [off, len] : spans) ensure_span(kb.paged_k_id, off, len, pageable_staged);
     append_kv_active_spans(kb, active_slots, kb.paged_v_scale_off, spans);
@@ -1101,20 +1143,26 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   const int64_t want_end =
       std::min<int64_t>(std::max<int64_t>(s->cap, 1), active_end > 0 ? active_end : default_end);
   bool any = false;
+  std::vector<std::pair<size_t, size_t>> spans;
   for (const KvBuf& kb : s->kv) {
-    const int64_t positions = kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(s->cap, 1), want_end);
+    const int64_t positions =
+        kb.ring > 0 ? int64_t(kb.ring)
+                    : std::min<int64_t>(std::max<int64_t>(s->cap, 1), want_end + int64_t(kb.lead_rows));
     if (positions <= 0 || kb.row == 0) continue;
-    const size_t plane_need = size_t(positions) * kb.row;
-    const size_t scale_need = size_t(positions) * size_t(kb.nkv) * sizeof(float);
+    const size_t scale_row = size_t(kb.nkv) * sizeof(float);
+    // The data planes' spans (each stacked cache's) and the scales', each from where its pointer sits in its object.
     const struct {
       const void* ptr;
-      size_t need;
-    } planes[] = {{kb.k, plane_need}, {kb.v, plane_need}, {kb.ks, scale_need}, {kb.vs, scale_need}};
+      int layers;
+      size_t row;
+    } planes[] = {{kb.k, kb.layers, kb.row}, {kb.v, kb.layers, kb.row}, {kb.ks, 1, scale_row}, {kb.vs, 1, scale_row}};
     for (const auto& plane : planes) {
       size_t off = 0;
       const int tid = find_containing(table, plane.ptr, &off);
-      if (tid < 0 || plane.need == 0) continue;
-      rt.ensure_direct_span(tid, off, plane.need, stream, /*zero=*/false);
+      if (tid < 0) continue;
+      kv_plane_spans(plane.layers, kb.layer_bytes(), size_t(positions), plane.row, 0, 0, spans);
+      if (spans.empty()) continue;
+      for (const auto& [at, bytes] : spans) rt.ensure_direct_span(tid, off + at, bytes, stream, /*zero=*/false);
       any = true;
     }
   }

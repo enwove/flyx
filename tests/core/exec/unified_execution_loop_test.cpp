@@ -4795,13 +4795,16 @@ void test_new_session_joins_bound_decode_layout() {
 }
 
 // A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
-// CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.
+// CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.  The
+// allocator says which of them carries a ring (PlanAllocator::decode_ring: a reply's rounds one at a time until its
+// first output), through the prompt's own layout too.
 void test_prompt_off_decode_layouts_a_pass_cannot_read() {
   struct Case {
     const char* what;
     std::function<void(RuntimeStateSnapshot*)> state;
     bool cpu_experts;
     std::function<bool(const PlanAllocator&)> holds;  // the decode layout is of the case
+    bool ring;                                         // its plan carries a decode dense ring
   };
   auto any_layer = [](const PlanAllocator& a, auto pred) {
     for (const auto& l : a.active_layers())
@@ -4810,7 +4813,8 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
   };
   const std::vector<Case> cases = {
       {"cold experts on the CPU", [](RuntimeStateSnapshot*) {}, true,
-       [&](const PlanAllocator& a) { return any_layer(a, [](const LayerResidency2D& l) { return l.cold_on_cpu; }); }},
+       [&](const PlanAllocator& a) { return any_layer(a, [](const LayerResidency2D& l) { return l.cold_on_cpu; }); },
+       false},
       {"dense layers streamed",
        [](RuntimeStateSnapshot* st) {
          st->decode_streamed_weights = true;
@@ -4819,7 +4823,8 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
        false,
        [&](const PlanAllocator& a) {
          return any_layer(a, [](const LayerResidency2D& l) { return !l.dense_on_device; });
-       }},
+       },
+       true},
   };
   for (const Case& c : cases) {
     BoundDecodeRig rig;
@@ -4832,9 +4837,14 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(loop.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.active_phase() == 1,
                       what + ": the decode layout bound");
     flyx::test::check(c.holds(rig.allocator), what + ": the decode layout is of the case");
+    flyx::test::check(rig.allocator.decode_ring() == c.ring,
+                      what + (c.ring ? ": its rounds run through a ring" : ": no ring"));
     flyx::test::check(
         !loop.prompt_on_bound_decode(rig.work(0, 40, false)) && !loop.prompt_on_bound_decode(rig.work(0, 8, false)),
         what + ": a short prompt solves its own layout");
+    flyx::test::check(loop.prepare_step(rig.work(0, 40, false)).ok && rig.allocator.active_phase() == 0 &&
+                          rig.allocator.decode_ring() == c.ring,
+                      what + ": the prompt's own layout leaves the decode layout's ring as it was");
   }
 }
 

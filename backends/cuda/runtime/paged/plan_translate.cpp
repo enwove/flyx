@@ -314,7 +314,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   tp.arena_begin = size_t(plan.stream_arena_offset);
   const size_t arena_end = size_t(plan.stream_arena_offset + plan.stream_arena_bytes);
   const size_t carried_end = tp.arena_begin + tp.carried_bytes;
-  bool uses_arena = tp.carried_bytes > 0;
+  // A decode plan's arena is its dense ring's two slots (decode_dense_ring.cpp), mapped with the pool, no piece in it.
+  bool uses_arena = tp.carried_bytes > 0 || (plan.phase == 1u && plan.stream_arena_bytes > 0);
   bool has_unarena_step_pieces = false;
   // A decode plan's streamed dense_weights move through the dense decode ring, not the step lists: their pieces
   // are dropped here (the plan's walk states them so its arena and lanes are priced).
@@ -369,12 +370,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         throw std::invalid_argument("paged PagedRuntime::load_plan: streamed piece on '" + rec.name +
                                     "' has no arena_offset (per-pull VMM mapping is deleted; provide a StreamArenaPlan)");
       } else if (is_device_lifecycle) {
-        const bool decode_seq_obj =
-            (plan.phase == 1u) &&
-            (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap ||
-             ((rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) &&
-              rec.owner_kind != FLYX_RES_OWNER_VISIT));
-        if (!decode_seq_obj) has_unarena_step_pieces = true;
+        if (!(plan.phase == 1u && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind)))
+          has_unarena_step_pieces = true;
       }
     }
     return sp;
@@ -580,8 +577,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           throw std::invalid_argument("paged PagedRuntime::load_plan: resident pool slot offset overflows on '" +
                                       rec.name + "'");
         }
-        if (plan.phase == 0u && slot.pool_offset < tp.arena_end && tp.arena_begin < slot.pool_offset + slot.bytes) {
-          throw std::invalid_argument("paged PagedRuntime::load_plan: prefill resident pool slot '" + rec.name +
+        if (slot.pool_offset < tp.arena_end && tp.arena_begin < slot.pool_offset + slot.bytes) {
+          throw std::invalid_argument("paged PagedRuntime::load_plan: resident pool slot '" + rec.name +
                                       "' at offset " + std::to_string(slot.pool_offset) +
                                       " overlaps streaming arena [" + std::to_string(tp.arena_begin) + ", " +
                                       std::to_string(tp.arena_end) + ")");
@@ -663,8 +660,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       tp.next_decode_layout.clear();
       tp.next_decode_layout.reserve(tp.pool_slots.size());
       for (const PoolSlot& slot : tp.pool_slots) tp.next_decode_layout[slot.tid] = slot;
-      tp.next_decode_pool_end =
-          tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
+      tp.next_decode_pool_end = std::max(
+          tp.arena_end, tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes));
     } else if (plan.phase == 0u) {
       const size_t slots_end =
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes);
@@ -748,11 +745,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const StepPiece& sp : tp.fixed_resident) {
         if (sp.bytes == 0 || !is_active(sp.object)) continue;
         const auto& rec = rt.table_.get(sp.object);
-        if (plan.phase == 1u &&
-            (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap ||
-             ((rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) &&
-              rec.owner_kind != FLYX_RES_OWNER_VISIT)))
-          continue;
+        if (plan.phase == 1u && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind)) continue;
         const size_t g0 = sp.offset / gran;
         const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
         auto& bits = fg[sp.object];

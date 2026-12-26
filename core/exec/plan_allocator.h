@@ -23,6 +23,7 @@
 // ResourceManifest::refusal) is a refused bind with its reason, never "nothing to bind".
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -58,6 +59,8 @@ struct AllocateRequest {
   std::optional<plan::VmmCostModel> vmm_cost;
   uint64_t held_granule_bytes = 2ull << 20;
   bool include_lent_in_arena = true;
+  // The MLPs the CPU can run (PlanRequest::dense_cpu_fits; null: none): a decode plan's dense ring is sized by them.
+  const std::vector<plan::DenseCpuFit>* dense_cpu_fits = nullptr;
   plan::BuildManifestForRequestFn build_manifest;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
@@ -146,6 +149,11 @@ class PlanAllocator {
   // core learns before it plans again.  A prompt pass's plan has none; invalidate() leaves them, as the backend does.
   const std::vector<int>& expert_cache_live_layers() const noexcept { return expert_cache_live_layers_; }
   bool expert_cache_live() const noexcept { return !expert_cache_live_layers_.empty(); }
+  // The last decode plan published carries a decode dense ring (plan::UnifiedPlan::decode_ring_bytes): its rounds
+  // issue each object the ring carries once the ring has landed it, so a round's launch keeps pace with the device's
+  // progress through the round ahead.  invalidate() and a prompt pass's publish leave it, as the backend keeps its ring.
+  // A generation's round choice reads it without the resource plan's lock, which another generation's publish holds.
+  bool decode_ring() const noexcept { return decode_ring_.load(std::memory_order_relaxed); }
   // The pinned stage ring of the last prompt pass published (0: none): the backend keeps it through the decode rounds,
   // and the next prompt's walks size their ring with it (RuntimeStateSnapshot::stage_ring_floor_bytes).  invalidate()
   // leaves it, as the backend does.
@@ -160,6 +168,12 @@ class PlanAllocator {
   // holes come out of its budget's spare alone).
   void set_decode_pool_fragment_bytes(uint64_t bytes) { decode_pool_fragment_bytes_ = bytes; }
   uint64_t decode_pool_fragment_bytes() const { return decode_pool_fragment_bytes_; }
+
+  // Told of every decode plan bound, once its enter_decode returned: the round graphs its rounds may capture
+  // (plan::round_graph_bits, which the pass plan publishes) and the sessions' graph room its weights took
+  // (UnifiedPlan::lent_graph_bytes, which its device limit adds).  Kept across clear().
+  using DecodeBoundFn = std::function<void(uint32_t round_graphs, uint64_t lent_graph_bytes)>;
+  void set_on_decode_bound(DecodeBoundFn fn) { on_decode_bound_ = std::move(fn); }
 
   // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
@@ -321,6 +335,7 @@ class PlanAllocator {
   int active_phase_ = -1;
   std::vector<int> expert_cache_live_layers_;  // expert_cache_live_layers()
   uint64_t stage_ring_bytes_ = 0;              // stage_ring_bytes()
+  std::atomic<bool> decode_ring_{false};       // decode_ring()
   uint64_t session_pinned_peak_bytes_ = 0;     // session_pinned_peak_bytes()
   bool active_kv_indexed_ = false;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
@@ -339,6 +354,7 @@ class PlanAllocator {
   plan::KeySet fixed_va_weight_keys_;
   uint64_t decode_pool_fragment_bytes_ = 0;  // set_decode_pool_fragment_bytes
   uint64_t decode_pool_hash() const { return decode_pool_ ? decode_pool_->hash : 0; }
+  DecodeBoundFn on_decode_bound_;
 
   uint64_t epoch_ = 0;
   uint64_t inputs_version_ = 0;

@@ -171,7 +171,7 @@ WalkPlan floor_plan(const ResourceManifest& m) {
         p.keep[i] = Keep::lent;  // mover scratch exists only on device while active
         break;
       default:
-        p.keep[i] = Keep::streamed;
+        p.keep[i] = always_resident(m.objects[i].kind, m.objects[i].owner.kind) ? Keep::resident : Keep::streamed;
         break;
     }
   }
@@ -210,6 +210,10 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
 
   WalkResult r;
   r.steps.resize(n);
+  // State the session holds in its own memory (held_by_session) is no part of any plan, whatever its Keep: the
+  // sequence's allocation keeps it at fixed addresses and seq_size prices it, so nothing here pulls, writes back, maps,
+  // packs or holds it, in a prompt's plan as in a round's.
+  const auto planned = [&](size_t id) { return !held_by_session(m.objects[id].kind, m.objects[id].owner.kind); };
   // A whole weight streamed or read in place is priced from its visits. Lent, or in a detailed walk, it takes the
   // piece path, where every live item is listed.
   const auto from_visits = [&](size_t id) {
@@ -287,6 +291,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
 
   for (const ResourceObject& o : m.objects) {
     const size_t id = size_t(o.id);
+    if (!planned(id)) continue;
     if (plan.keep[id] == Keep::resident) {
       uint64_t res_b = o.bytes;
       if (partial_state(id)) {
@@ -495,7 +500,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
           for (const Interval& rd : read_ivs) {
             const uint64_t b = std::max(v.first, rd.first), e = std::min(v.second, rd.second);
             if (b < e) {
-              if (is_first_run && o.prior_host_valid_bytes > 0) {
+              if (is_first_run && !o.prior_host_valid.empty()) {
                 add_minus_written(candidate, b, e, write_ivs);
               } else {
                 merge_into(candidate, b, e);
@@ -577,9 +582,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     std::vector<Run> runs;
     {
       std::vector<Interval> host_before_first;
-      if (o.prior_host_valid_bytes > 0) {
-        host_before_first.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
-      }
+      for (const auto& [b, e] : o.prior_host_valid) merge_into(host_before_first, b, std::min(e, o.bytes));
       std::vector<Interval> top_before;  // host-valid before the top (last decided) run
       std::vector<Interval> host_after;  // host-valid after the top run (write-back at its last step)
       std::vector<std::vector<Interval>> chain_added;  // per run from chain_base up: its host_after minus its before
@@ -717,9 +720,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
     // mapped so per-granule refcounts balance at granule boundaries between a pull and an allocate interval.
     int prev_wb_step = -1;  // last step at which an earlier run of this piece enqueued a write-back
     std::vector<Interval> host_valid;
-    if (o.prior_host_valid_bytes > 0) {
-      host_valid.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
-    }
+    for (const auto& [b, e] : o.prior_host_valid) merge_into(host_valid, b, std::min(e, o.bytes));
     for (size_t k = 0; k < runs.size(); ++k) {
       const Run& run = runs[k];
       const uint64_t bytes = run_bytes[k];
@@ -736,9 +737,9 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
             for (const Interval& rd : run_read_ivs[k]) {
               const uint64_t b = std::max(v.first, rd.first), e = std::min(v.second, rd.second);
               if (b < e) {
-                if (k == 0 && o.prior_host_valid_bytes > 0) {
-                  // Scalar prior_host_valid_bytes spans up to the scale tail; exclude newly written ranges in run 0
-                  // so continuation passes pull only prior positions, never overwriting new positions from host.
+                if (k == 0 && !o.prior_host_valid.empty()) {
+                  // Run 0's writes replace what they cover of the rows valid before the pass (a ring's wrapped
+                  // slots): it pulls only the rest, never a row the pass writes.
                   add_minus_written(candidate, b, e, run_write_ivs[k]);
                 } else {
                   merge_into(candidate, b, e);
@@ -833,6 +834,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   std::vector<PieceUse> whole_uses;
   for (int oid = 0; oid < int(m.objects.size()); ++oid) {
     const size_t id = size_t(oid);
+    if (!planned(id)) continue;
     if (!index.whole_weight(id)) {
       for (const PieceUses& p : index.pieces(id)) process_piece({oid, p.slice}, p.uses);
       continue;
@@ -1069,7 +1071,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   };
   uint64_t packed_res_weights_bytes = 0;
   for (const auto& o : m.objects) {
-    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && planned(size_t(o.id))) {
       if (options.exclude_decode_lent_rows && lives_in_decode_seq_allocation(o.kind, o.owner.kind)) continue;
       if (is_packed_pool_weight(o)) {
         packed_res_weights_bytes = ((packed_res_weights_bytes + 255ull) & ~255ull) + o.bytes;
@@ -1181,7 +1183,7 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
         // Resident objects and the single transient arena are mapped once at publish (before step 0) and never
         // unmapped during the pass, so their maps are priced here, at step 0, exactly once.
         for (const auto& o : m.objects) {
-          if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+          if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && planned(size_t(o.id))) {
             // A resident is acquired once, as one contiguous range. Only lent
             // ranges below can overlap another acquisition of the same object.
             const auto count = uint32_t(ceil_granules(o.bytes, gran));
@@ -1250,6 +1252,28 @@ WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions&
   return r;
 }
 
+bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr) {
+  if (wr.pageable_stage_bytes > 0) return false;
+  for (size_t id = 0; id < wp.keep.size(); ++id) {
+    if (wp.keep[id] == Keep::streamed) return false;
+    if (wp.keep[id] == Keep::host_read && id < wp.compute_target.size() &&
+        wp.compute_target[id] == FLYX_RES_COMPUTE_CPU)
+      return false;
+  }
+  return true;
+}
+
+uint32_t round_graph_bits(const ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr) {
+  if (wr.pageable_stage_bytes > 0) return 0;
+  for (const ResourceObject& o : manifest.objects) {
+    if (o.kind != ObjectKind::dense_weights) continue;
+    const size_t id = size_t(o.id);
+    if (id < wp.keep.size() && wp.keep[id] == Keep::streamed) return 0;
+    if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return 0;
+  }
+  return FLYX_ROUND_GRAPHS_OWN | (rounds_share_launch(wp, wr) ? FLYX_ROUND_GRAPHS_BATCH : 0u);
+}
+
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes,
@@ -1290,7 +1314,11 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       const auto it = max_object_bytes->find(key);
       if (it != max_object_bytes->end() && it->second > max_b) max_b = it->second;
     }
-    const Keep k = (o.id >= 0 && size_t(o.id) < wp.keep.size()) ? wp.keep[size_t(o.id)] : Keep::streamed;
+    // State the session holds is lent with nothing to lend: the walk gave it no piece, and a slot or a host copy would
+    // be memory the sequence already holds.
+    const Keep k = held_by_session(o.kind, o.owner.kind) ? Keep::lent
+                   : (o.id >= 0 && size_t(o.id) < wp.keep.size()) ? wp.keep[size_t(o.id)]
+                                                                   : Keep::streamed;
     flyx_res_object fo{};
     fo.id = o.id;
     fo.kind = int32_t(o.kind);
@@ -1477,6 +1505,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
   out.is_decode = (req.phase == interfaces::ManifestPhase::decode);
   out.header.struct_size = uint32_t(sizeof(flyx_res_pass_plan));
+  out.header.round_graphs = out.is_decode ? round_graph_bits(manifest, wp, walk_result) : 0u;
   out.header.session_id = req.session_id;
   out.header.rows = req.rows;
   out.header.pass_rows = req.pass_rows;
@@ -1623,11 +1652,20 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   return out;
 }
 
+bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
+  using interfaces::ObjectKind;
+  using interfaces::OwnerKind;
+  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) && owner != OwnerKind::visit &&
+         owner != OwnerKind::drafter;
+}
+
+bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
+  return kind == interfaces::ObjectKind::kv_exact && owner == interfaces::OwnerKind::drafter;
+}
+
 bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
   using interfaces::ObjectKind;
-  if (kind == ObjectKind::row_result || kind == ObjectKind::feature_tap) return true;
-  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) &&
-         owner != interfaces::OwnerKind::visit;
+  return kind == ObjectKind::row_result || kind == ObjectKind::feature_tap || held_by_session(kind, owner);
 }
 
 }  // namespace flyx::plan

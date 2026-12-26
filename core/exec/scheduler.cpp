@@ -648,6 +648,11 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
+    if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
+      int decoding = 0;
+      for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
+      engine_->note_decoding(os::now_ms(), decoding);
+    }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
       lock.unlock();
@@ -1069,6 +1074,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     }
     return !self->job->cancelled_.load();
   };
+  gen.shown = [self] { return self->job->ttft_ms_ >= 0; };
   r->gen = std::make_unique<Generation>(s, gen, std::move(sink));
   job->started();
   *out = std::move(r);
@@ -1111,7 +1117,7 @@ void Scheduler::advance_all() {
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
   // then each does what the device is ready for, none waited for.  Every one is batched before any advances: one
   // left to launch its own rounds (a request just past its prefill, behind one whose rounds in flight are at its
-  // limit) reads the weights again for its rows alone, and the others' next rounds wait for its two.
+  // limit) reads the weights again for its rows alone, and the others' next rounds wait for those.
   for (auto& r : running_) {
     r->gen->set_alone(false);  // the time between its reads is others' rounds' too
     r->gen->set_batched(opt_.batch_rounds);

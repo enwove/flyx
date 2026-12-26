@@ -270,7 +270,8 @@ inline std::string res_layout(const flyx_res_layout* l) {
     << " va=" << l->device_pool_va_bytes << " ws=" << l->max_workspace_bytes << " held=" << l->held_peak_bytes
     << " pinned=" << l->pinned_peak_bytes << " pageable=" << l->pageable_peak_bytes
     << " reads=" << (l->file_reads ? 1 : 0) << " out=" << (l->out_object_bytes ? 1 : 0) << (l->out_vmm_cost ? 1 : 0)
-    << (l->out_active_classes_mask ? 1 : 0) << (l->out_object_host_tier ? 1 : 0) << "}";
+    << (l->out_active_classes_mask ? 1 : 0) << (l->out_object_host_tier ? 1 : 0)
+    << (l->out_object_cpu_mlp_bytes ? 1 : 0) << "}";
   return o.str();
 }
 
@@ -491,7 +492,7 @@ inline std::string seq_size_str(const flyx_seq_size* o) {
   std::ostringstream s;
   s << "size{dev=" << o->device << " host=" << o->host << " positions=" << o->device_positions
     << " strata=" << o->strata_from << " copies=" << o->copies << " kv_cap=" << o->kv_cap << " rows=" << o->rows_cap
-    << "/" << o->wide_rows << " paged=" << o->paged << " homes=" << o->n_kv_home << "}";
+    << "/" << o->wide_rows << " paged=" << o->paged << " homes=" << o->n_kv_home << "+" << o->n_draft_kv_home << "}";
   return s.str();
 }
 inline int seq_size(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out) {
@@ -666,7 +667,7 @@ inline int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_si
   std::string res;
   if (r == 0 && out) {
     res = " " + seq_size_str(out);
-    if (homes && n > 0) res += " homes=" + array(homes, std::min(n, out->n_kv_home));
+    if (homes && n > 0) res += " homes=" + array(homes, std::min(n, out->n_kv_home + out->n_draft_kv_home));
   }
   push("seq_kv_geometry", a + rc(r) + res);
   return r;

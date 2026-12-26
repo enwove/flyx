@@ -206,10 +206,13 @@ ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
   return decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), indexed);
 }
 
-// Whether a decode walk fits the budgets `req` holds a decode layout to (its decode budgets, else its budgets).
-bool fits_decode_budgets(const WalkResult& wr, const PlanRequest& req) {
+// Whether decode layout `d`'s walk fits the budgets `req` holds a decode layout to (its decode budgets, else its
+// budgets), the device's with the graph room it was lent as far as the sessions' room still lends it.
+bool fits_decode_budgets(const UnifiedPlan& d, const PlanRequest& req) {
   const auto b = req.state.decode_budgets.value_or(req.state.budgets);
-  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes) && b.pinned_cap().holds(wr.host_peak_bytes) &&
+  const auto& wr = d.walk_result;
+  const uint64_t lent = std::min(d.lent_graph_bytes, req.state.graph_room.lent(round_graph_bits(d)));
+  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes + lent) && b.pinned_cap().holds(wr.host_peak_bytes) &&
          !(b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes);
 }
 
@@ -918,6 +921,10 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_experts)));
   h = fnv1a_mix(h, uint64_t(k.kv_format));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
+  h = fnv1a_mix(h, k.graph_own);
+  h = fnv1a_mix(h, k.graph_batch);
+  h = fnv1a_mix(h, k.graph_own_taken);
+  h = fnv1a_mix(h, k.graph_batch_taken);
   h = fnv1a_mix(h, k.dense_cpu_fits_hash);
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
@@ -1024,6 +1031,20 @@ bool holds_every_layer(const UnifiedPlan& plan) {
   return true;
 }
 
+bool rounds_share_launch(const UnifiedPlan& plan) {
+  return plan.ok && rounds_share_launch(plan.walk_plan, plan.walk_result);
+}
+
+uint32_t round_graph_bits(const UnifiedPlan& plan) {
+  return plan.ok && plan.manifest ? round_graph_bits(*plan.manifest, plan.walk_plan, plan.walk_result) : 0u;
+}
+
+uint64_t RuntimeStateSnapshot::GraphRoom::lent(uint32_t round_graphs) const {
+  const auto left = [](uint64_t room, uint64_t taken) { return room > taken ? room - taken : 0; };
+  return ((round_graphs & FLYX_ROUND_GRAPHS_OWN) ? 0 : left(own, own_taken)) +
+         ((round_graphs & FLYX_ROUND_GRAPHS_BATCH) ? 0 : left(batch, batch_taken));
+}
+
 bool keeps_draft_trees(bool asked, const UnifiedPlan* decode_layout) {
   return asked || !decode_layout || holds_every_weight(*decode_layout);
 }
@@ -1112,6 +1133,10 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
+  ckey.graph_own = req.state.graph_room.own;
+  ckey.graph_batch = req.state.graph_room.batch;
+  ckey.graph_own_taken = req.state.graph_room.own_taken;
+  ckey.graph_batch_taken = req.state.graph_room.batch_taken;
   {
     uint64_t h = req.dense_cpu_fits.empty() ? 0 : 14695981039346656037ull;
     for (const DenseCpuFit& f : req.dense_cpu_fits) {
@@ -1170,7 +1195,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::bound_decode(const PlanReques
   mr.session_id = last_decode_->manifest_req.session_id;
   if (!same_manifest_request(mr, last_decode_->manifest_req) || (!same_session && !anchor.canonical_sessions))
     return {};
-  if (!fits_decode_budgets(last_decode_->walk_result, req)) return {};
+  if (!fits_decode_budgets(*last_decode_, req)) return {};
   return last_decode_;
 }
 
@@ -1217,7 +1242,7 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::join_bound_decode(const PlanR
   const auto target = session_manifest(req, mr, slot, &kept, &canonical);
   if (!target || !canonical || !target->refusal.empty()) return {};
   UnifiedPlan walked = decode_layout_for_session(from, target, mr, req.state);
-  if (!walked.ok || !fits_decode_budgets(walked.walk_result, req)) return {};
+  if (!walked.ok || !fits_decode_budgets(walked, req)) return {};
   // A session whose bound walk is this one already publishes nothing.
   if (!prompt_reads_layout(walked, req, req.state.active_layout_hash == walked.layout_hash ? 0 : 1)) return {};
   auto plan = std::make_shared<const UnifiedPlan>(std::move(walked));
@@ -1514,6 +1539,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
           locs[id] = ObjectLocation::lent;
         }
+      } else if (always_resident(o.kind, o.owner.kind)) {
+        wp.keep[id] = Keep::resident;
+        locs[id] = ObjectLocation::resident;
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state ||
                  o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap ||
                  o.kind == ObjectKind::staging || o.kind == ObjectKind::kv_draft) {
@@ -2567,35 +2595,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // expert group read in place) until the exact walk fits again.
     std::unordered_map<int, DenseOffloadObject> dense_cpu_objects;  // the overflow objects whose MLP the CPU runs
     // The decode dense ring (backends/cuda/runtime/paged/decode_dense_ring.cpp) holds a streamed dense layer, or the
-    // rest of a layer whose MLP the CPU runs, in one of two device slots (256-byte strides of the largest it carries,
-    // one allocation in the device pool's granules).  A decode plan streams no other class and keeps its workspace
-    // out of the arena, so phase 1 maps no arena: the ring takes the walk's arena share of the held peak
-    // (ceil_g(arena + packed residents) - ceil_g(packed residents), counted here as the arena less a granule: never
-    // more than the walk held for it).
-    const uint64_t ring_granule = std::max<uint64_t>(wopt.held_granule_bytes, 1);
-    // What the ring carries of an object: a streamed dense object whole, the rest of one whose MLP the CPU runs.
+    // rest of a layer whose MLP the CPU runs, in one of two device slots (decode_ring_bytes): the decode plan's stream
+    // arena, a span of the phase pool beside its slots (the plan allocator places it), in place of the walk's arena
+    // share of the held peak (decode_ring_held_bytes).
     const auto ring_carried_bytes = [&](const WalkPlan& p, const ResourceObject& o) -> uint64_t {
-      if (o.kind != ObjectKind::dense_weights) return 0;
-      const size_t id = size_t(o.id);
-      if (p.keep[id] == Keep::streamed) return o.bytes;
-      if (p.keep[id] != Keep::host_read || p.compute_target[id] != FLYX_RES_COMPUTE_CPU) return 0;
-      const auto it = dense_cpu_objects.find(o.id);
-      return it == dense_cpu_objects.end() ? 0 : o.bytes - it->second.cpu.mlp_bytes;
-    };
-    const auto decode_ring_bytes_of = [&](const WalkPlan& p) -> uint64_t {
-      uint64_t largest = 0;
-      for (const ResourceObject& o : m.objects) largest = std::max(largest, ring_carried_bytes(p, o));
-      if (largest == 0) return 0;
-      const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-      return (slots + ring_granule - 1) / ring_granule * ring_granule;
+      return decode_ring_carried_bytes(o, p, req.dense_cpu_fits);
     };
     const auto ring_device_need = [&](const WalkPlan& p, const WalkResult& r) -> uint64_t {
-      const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      const uint64_t ring = decode_ring_bytes_of(p);
-      if (ring == 0) return held;
-      const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;
-      const uint64_t share = arena > ring_granule ? (arena - ring_granule) / ring_granule * ring_granule : 0;
-      return held - std::min(held, share) + ring;
+      return decode_ring_held_bytes(m, p, r, req.dense_cpu_fits, wopt.held_granule_bytes);
     };
     const double round_graph_loss_ms = [&]() -> double {
       if (!req.speeds || req.speeds->is_cpu_backend) return 0.0;
@@ -3072,7 +3079,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     cand.plan.walk_granule_bytes = wopt.held_granule_bytes;
     cand.plan.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
     if (dense_offload) {
-      cand.plan.decode_ring_bytes = decode_ring_bytes_of(wp);
+      cand.plan.decode_ring_bytes = decode_ring_bytes(m, wp, req.dense_cpu_fits);
       if (cand.plan.decode_ring_bytes > 0) {
         cand.plan.held_peak_bytes = ring_device_need(wp, wr);
         // The walk's own held peak says the same, so every walk_device_need (the engine's context check, the stage
@@ -3279,28 +3286,33 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // grows (the most any solve asked), each solve packs less, and a candidate whose pool fits but not with its stage
   // after the last is refused rather than admitted past the budget.  A pool past the budget on its own is the solve's
   // as before (the stage does not decide it); nothing changes for a plan with no pageable group or no device limit.
-  auto solve_staged = [&](bool use_indexed, bool native_kv_host = false, bool dense_offload = false) -> SteadyCandidate {
+  // `lent`: device bytes past the budget the candidate's residency may take (solve_staged).
+  auto solve_staged_on = [&](uint64_t lent, bool use_indexed, bool native_kv_host,
+                             bool dense_offload) -> SteadyCandidate {
     constexpr int kStageSolves = 4;
-    const uint64_t budget = home_given.device_bytes;
+    PrefillBudgets given = home_given;
+    if (given.device_bytes) given.device_bytes += lent;
+    const uint64_t budget = given.device_bytes;
     const auto stage_of = [](const SteadyCandidate& c) { return c.plan.walk_result.pageable_stage_bytes; };
     const auto pool_of = [&](const SteadyCandidate& c) { return walk_device_need(c.plan.walk_result) - stage_of(c); };
     const auto over = [&](const SteadyCandidate& c) {
       return c.plan.ok && stage_of(c) > 0 && walk_device_need(c.plan.walk_result) > budget;
     };
-    home_b = home_given;
+    home_b = given;
     SteadyCandidate c = solve_candidate(use_indexed, native_kv_host, dense_offload);
+    home_b = home_given;
     if (unlimited_vram) return c;
     uint64_t reserve = 0;
     for (int i = 1; i < kStageSolves && over(c); ++i) {
       reserve = std::max(reserve, stage_of(c));
       if (reserve >= budget) break;
+      home_b = given;
       home_b.device_bytes = budget - reserve;
       SteadyCandidate again = solve_candidate(use_indexed, native_kv_host, dense_offload);
       home_b = home_given;
       if (!again.plan.ok) break;  // keep the last solve that placed the layout
       c = std::move(again);
     }
-    home_b = home_given;
     if (over(c) && pool_of(c) <= budget) {
       c.plan.ok = false;
       c.plan.error = "UnifiedPlanner::solve_decode_layout: the decode layout's pool (" + std::to_string(pool_of(c)) +
@@ -3310,6 +3322,23 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                      std::to_string(budget) + " B)";
     }
     return c;
+  };
+
+  // The sessions' room for round graphs is the decode budget's only while the layout's rounds capture graphs: a layout
+  // whose rounds capture none of a kind is solved again with that room past the budget (what graphs took of it aside)
+  // and kept where its rounds still capture none of what it was lent.
+  auto solve_staged = [&](bool use_indexed, bool native_kv_host = false, bool dense_offload = false) -> SteadyCandidate {
+    SteadyCandidate c = solve_staged_on(0, use_indexed, native_kv_host, dense_offload);
+    if (unlimited_vram || !c.plan.ok) return c;
+    const uint32_t bits = round_graph_bits(c.plan);
+    const uint64_t lent = req.state.graph_room.lent(bits);
+    if (lent == 0) return c;
+    SteadyCandidate wider = solve_staged_on(lent, use_indexed, native_kv_host, dense_offload);
+    if (!wider.plan.ok || (round_graph_bits(wider.plan) & ~bits) != 0) return c;
+    // What its weights took of the room, which the allocator, the backend and the engine's session room count alone.
+    const uint64_t need = walk_device_need(wider.plan.walk_result);
+    wider.plan.lent_graph_bytes = need > home_given.device_bytes ? std::min(lent, need - home_given.device_bytes) : 0;
+    return wider;
   };
 
   // The overflow dense weights' paths (core/plan/dense_offload.h) are a second solve of the same candidate, kept only
@@ -4070,29 +4099,14 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     const PoolLayout pf_pool = build_prefill_resident_slots(*home_m_shared, pf_req, cwr.stream_arena_bytes,
                                                             &home_pool_shared, soft_ceil, hard_ceil);
     if (!pf_pool.valid) return 0.0;
-    uint64_t moved_dual_bytes = 0, moved_single_bytes = 0;
+    uint64_t moved_bytes = 0;
     for (const PoolSlotLayout& s : pf_pool.slots) {
       if (s.object_id < 0 || size_t(s.object_id) >= home_slot_offset.size()) continue;
-      if (home_slot_offset[size_t(s.object_id)] == s.offset) continue;
-      const uint8_t src =
-          size_t(s.object_id) < home_src_codes.size() ? home_src_codes[size_t(s.object_id)] : kMoveInUnknown;
-      const bool single_copy =
-          src == kMoveInDeviceOnly ||
-          (src != kMoveInDeviceCopy && size_t(s.object_id) < home_wp_shared.ownership.size() &&
-           home_wp_shared.ownership[size_t(s.object_id)] == OwnershipPolicy::single_copy);
-      if (single_copy) moved_single_bytes += s.bytes;
-      else moved_dual_bytes += s.bytes;
+      if (home_slot_offset[size_t(s.object_id)] != s.offset) moved_bytes += s.bytes;
     }
-    const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
+    // Each slot that moves is copied within the pool (read and write), on the way in and back (phase_switch).
     const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
-    // Matches phase_switch: when total relocated bytes stay within half the pool, dual-copy slots move D2D in HBM
-    // alongside single-copy slots; when a larger repack exceeds half the pool, dual-copy slots are dropped and
-    // repopulated via PCIe H2D on both phase=0 and phase=1, while single-copy slots move D2D (read + write) both ways.
-    const bool dual_moves_d2d =
-        (moved_single_bytes + moved_dual_bytes) <= (home_end / 2u);
-    const uint64_t d2d_bytes = moved_single_bytes + (dual_moves_d2d ? moved_dual_bytes : uint64_t{0});
-    const uint64_t h2d_bytes = dual_moves_d2d ? uint64_t{0} : moved_dual_bytes;
-    return 2.0 * (double(h2d_bytes) / h2d_rate + 2.0 * double(d2d_bytes) / hbm_rate);
+    return 2.0 * 2.0 * double(moved_bytes) / hbm_rate;
   };
 
   // Reuse the decode layout. Workspace can displace cold weights, but the resulting
@@ -4249,6 +4263,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
             base_swp.host_pageable[id] = 1;
             if (base_swp.keep[id] == Keep::streamed) base_any_pg = true;
           }
+        } else if (always_resident(o.kind, o.owner.kind)) {
+          base_swp.keep[id] = Keep::resident;
+          base_swp.ownership[id] = OwnershipPolicy::single_copy;
         } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
           const auto placement = home ? decode_placement_key(o, home->manifest_req.session_id) : k;
           if (decode_plan.resident_keys.count(placement) != 0) {
@@ -5778,26 +5795,42 @@ RebalanceEval evaluate_mid_decode_rebalance(
   return ev;
 }
 
-double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds) {
+double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
+                      const std::vector<DenseCpuFit>& fits) {
   const auto resident = [](const UnifiedPlan& p, const ResourceObject& o) {
     return size_t(o.id) < p.walk_plan.keep.size() && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
   };
-  // `from`'s weights by key: on the device, else whether in pageable memory.
+  // The MLP bytes of a layer's dense weights the plan runs on the CPU (decode_ring_carried_bytes' rule), else 0.
+  const auto cpu_mlp_bytes = [&](const UnifiedPlan& p, const ResourceObject& o) -> uint64_t {
+    const WalkPlan& wp = p.walk_plan;
+    const size_t id = size_t(o.id);
+    if (o.kind != ObjectKind::dense_weights || o.owner.kind != OwnerKind::layer || id >= wp.keep.size() ||
+        wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
+        wp.compute_target[id] != FLYX_RES_COMPUTE_CPU)
+      return 0;
+    for (const DenseCpuFit& f : fits)
+      if (f.physical_layer == o.owner.index) return f.mlp_bytes;
+    return 0;
+  };
+  // `from`'s weights by key: on the device, else whether in pageable memory; and whether the CPU runs their MLP.
   struct Place {
-    bool resident, pageable;
+    bool resident, pageable, cpu_mlp;
   };
   std::unordered_map<uint64_t, Place> was;
   for (const ResourceObject& o : from.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
-    was[object_key_of(o)] = {resident(from, o), id < from.walk_plan.host_tier.size() &&
-                                                    from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)};
+    was[object_key_of(o)] = {resident(from, o),
+                             id < from.walk_plan.host_tier.size() &&
+                                 from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE),
+                             cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
-  uint64_t added = 0, evicted = 0;
+  uint64_t added = 0, evicted = 0, laid_out = 0;
   for (const ResourceObject& o : to.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const auto it = was.find(object_key_of(o));
+    if (it == was.end() || !it->second.cpu_mlp) laid_out += cpu_mlp_bytes(to, o);
     if (it == was.end()) continue;
     const bool held = resident(to, o);
     if (held && !it->second.resident) {
@@ -5808,7 +5841,9 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
     }
   }
   tr.vmm_granules = exchange_vmm_granules(added, evicted, speeds);
-  return speeds.price_transition_ms(tr) + kLayoutGraphRecaptureMs;
+  const double layout_ms =
+      speeds.dense_cpu_repack_bytes_per_ms > 0.0 ? double(laid_out) / speeds.dense_cpu_repack_bytes_per_ms : 0.0;
+  return speeds.price_transition_ms(tr) + layout_ms + kLayoutGraphRecaptureMs;
 }
 
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
