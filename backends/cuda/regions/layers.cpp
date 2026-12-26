@@ -4541,18 +4541,22 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
                        gemm_q8_0_tma_supported();
   const bool pass_stage = pass_up && down_w.q8_inputs() && H % 32 == 0 && opts(L).act_group <= 32 &&
                           opts(L).act_fp4 == 0 && size_t(R) * size_t(W) <= sc->dispatch_abuf_cap();
-  const bool inject_staged = pass_stage && hc.inject.q8_inputs();
-  const bool skip_norm = pass_stage && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
   int8_t *down_w_row = nullptr, *mix_w_row = nullptr;
   float *down_w_rs = nullptr, *mix_w_rs = nullptr;
   const bool fast_hc_down_i8 =
-      !pm && w16 && skip_norm && pass_up && stacked_di && R >= 512 && !L.round_rows && opts(L).q8_tma &&
+      !pm && w16 && pass_stage && stacked_di && R >= 512 && !L.round_rows && opts(L).q8_tma &&
       opts(L).act_group <= 32 && opts(L).act_fp4 == 0 && gemm_i8_row_tma_supported() && hc.rank == 256 && C >= 1 &&
       C <= 4 && W >= 64 && (W & 63) == 0 && W <= 131008 && down_w.packed() && down_w.blk.size() == 1 &&
       down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 && down_w.blk[0].rows == down_n &&
       down_w.blk[0].data && down_w.blk[0].scales && (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0 &&
       hc_scatter_rmsnorm_bf16_row_i8_takes(do_scat ? b.x : nullptr, wide16_of(b), hc.norm.w, R, C, H, L, wide_copy) &&
       carve_i8_row_w(*sc, size_t(down_n) * size_t(W), size_t(down_n) * sizeof(float), down_w_row, down_w_rs);
+  // The norm stages its rows in 8 bits for a GEMM only where gemm would not take them to per-row INT8 in float32
+  // (lin_i8_row_f32_takes; the per-row INT8 HC down, fast_hc_down_i8, writes that GEMM's per-row rows itself): 8-bit
+  // rows would reach it quantized twice.  Else it writes hc_norm's float32 rows, which fusion=0's gemm reads.
+  const bool stage_rows = pass_stage && (fast_hc_down_i8 || !lin_i8_row_f32_takes(down_w, W, R, L));
+  const bool inject_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_row_f32_takes(hc.inject, W, R, L);
+  const bool skip_norm = stage_rows && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
   const auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t act_i8_off = up256(size_t(R) * 256);
   const size_t act_total = act_i8_off + size_t(R) * sizeof(float);
@@ -4565,9 +4569,28 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       act_total <= size_t(R) * 256 * sizeof(float) && disjoint(b.act, act_total, sc->q8, size_t(R) * size_t(H)) &&
       disjoint(b.act, act_total, sc->q8_scale, size_t(R) * size_t(H / 32) * sizeof(float)) &&
       carve_i8_row_w(*sc, size_t(W) * 256, size_t(W) * sizeof(float), mix_w_row, mix_w_rs);
+  // The per-row INT8 up projection and mix on act's staged rows (gemm_i8_row_tma_hc_mix_wide16, fused; its GEMM then
+  // hc_rows, fusion=0): bf16 streams whose norm skipped hc_norm, rank 256, 128 rows or more, and room in the
+  // scratch's tail past q8_scale for act's and up's per-row codes and scales.
+  auto mix_i8_room = [&](int8_t*& tmp_a, float*& tmp_as, int8_t*& tmp_w, float*& tmp_ws) {
+    if (!(pass_up && w16 && skip_norm && hc.rank == 256 && R >= 128 && sc->q8_scale && sc->run_sums &&
+          sc->dispatch_abuf_cap() > 0))
+      return false;
+    const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc->q8_scale) + (sc->abuf_cap / 32) * sizeof(float));
+    uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc->run_sums) + (sc->abuf_cap / 16) * sizeof(float);
+    if (sc->glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc->glu) + sc->glu_cap * sizeof(bf16));
+    const size_t na = up256(size_t(R) * 256), nas = up256(size_t(R) * sizeof(float));
+    const size_t nw = up256(size_t(W) * 256), nws = up256(size_t(W) * sizeof(float));
+    if (sc->dispatch_reg_b_bytes(tail_lo, tail_hi) < na + nas + nw + nws) return false;
+    tmp_a = reinterpret_cast<int8_t*>(tail_lo);
+    tmp_as = reinterpret_cast<float*>(tail_lo + na);
+    tmp_w = reinterpret_cast<int8_t*>(tail_lo + na + nas);
+    tmp_ws = reinterpret_cast<float*>(tail_lo + na + nas + nw);
+    return true;
+  };
   if (fused) {
     const bool stage_down =
-        pass_up ? pass_stage : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
+        pass_up ? stage_rows : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
     // Wave 13A-1 + 13A-2: on large bf16-stream HC_MIX passes with stacked Q8_0 down_inject (rank = 256, streams <= 4),
     // scatter+norm writes per-row INT8 straight into sc->q8 / sc->row_scale (0 q8_scale writes, 0 repack_a), then the
     // 10-warp single-read-A TMA kernel computes both act (optionally quantized directly to per-row INT8 inside b.act)
@@ -4676,57 +4699,50 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         }
         return;
       }
-      Scratch a_sc = *sc;
-      Launch a_launch = L;
-      if (stage_x) {
-        a_sc.q8 += a_at;
-        a_sc.q8_scale += a_at / 32;
-        a_sc.abuf_cap -= a_at;
-        if (a_sc.pass_abuf_cap != ~size_t(0))
-          a_sc.pass_abuf_cap = a_sc.pass_abuf_cap > a_at ? a_sc.pass_abuf_cap - a_at : 0;
-        a_launch.scratch = &a_sc;
-      }
-      blocks_stage(b.act, hc.rank, hc.rank, R, a_launch, true);
-      // bf16 streams: the normalized values recomputed from them (skip_norm) or read from hc_norm, which
-      // hc_scatter_rmsnorm_bf16 wrote from the rounded streams; the float32 kernel reads no stream in the latter.
-      bool launched_mix = false;
-      if (w16 && skip_norm && hc.rank == 256 && R >= 128 && sc->q8_scale && sc->run_sums &&
-          sc->dispatch_abuf_cap() > 0) {
-        const uintptr_t tail_lo =
-            up256(reinterpret_cast<uintptr_t>(sc->q8_scale) + (sc->abuf_cap / 32) * sizeof(float));
-        uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc->run_sums) + (sc->abuf_cap / 16) * sizeof(float);
-        if (sc->glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc->glu) + sc->glu_cap * sizeof(bf16));
-        const size_t na = up256(size_t(R) * 256), nas = up256(size_t(R) * sizeof(float));
-        const size_t nw = up256(size_t(W) * 256), nws = up256(size_t(W) * sizeof(float));
-        if (sc->dispatch_reg_b_bytes(tail_lo, tail_hi) >= na + nas + nw + nws) {
-          auto* tmp_a = reinterpret_cast<int8_t*>(tail_lo);
-          auto* tmp_as = reinterpret_cast<float*>(tail_lo + na);
-          auto* tmp_w = reinterpret_cast<int8_t*>(tail_lo + na + nas);
-          auto* tmp_ws = reinterpret_cast<float*>(tail_lo + na + nas + nw);
-          launched_mix = gemm_i8_row_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b),
-                                                       hc.norm.w, hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R,
-                                                       C, H, hc.rank, tmp_a, tmp_as, tmp_w, tmp_ws, st,
-                                                       stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr);
+      int8_t *tmp_a = nullptr, *tmp_w = nullptr;
+      float *tmp_as = nullptr, *tmp_ws = nullptr;
+      const bool mix_i8 = mix_i8_room(tmp_a, tmp_as, tmp_w, tmp_ws);
+      // Where gemm takes act's float32 rows to per-row INT8 (lin_i8_row_f32_takes) and the per-row INT8 mix does not
+      // run, the Q8_0 mix kernels' 8-bit rows would give other bits: the generic GEMM and mix below, as fusion=0.
+      if (mix_i8 || !lin_i8_row_f32_takes(hc.up, hc.rank, R, L)) {
+        Scratch a_sc = *sc;
+        Launch a_launch = L;
+        if (stage_x) {
+          a_sc.q8 += a_at;
+          a_sc.q8_scale += a_at / 32;
+          a_sc.abuf_cap -= a_at;
+          if (a_sc.pass_abuf_cap != ~size_t(0))
+            a_sc.pass_abuf_cap = a_sc.pass_abuf_cap > a_at ? a_sc.pass_abuf_cap - a_at : 0;
+          a_launch.scratch = &a_sc;
+        }
+        blocks_stage(b.act, hc.rank, hc.rank, R, a_launch, true);
+        // bf16 streams: the normalized values recomputed from them (skip_norm) or read from hc_norm, which
+        // hc_scatter_rmsnorm_bf16 wrote from the rounded streams; the float32 kernel reads no stream in the latter.
+        const bool launched_mix =
+            mix_i8 && gemm_i8_row_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
+                                                    hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H,
+                                                    hc.rank, tmp_a, tmp_as, tmp_w, tmp_ws, st,
+                                                    stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr);
+        if (launched_mix ||
+            (w16 && skip_norm
+                 ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
+                                               hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank,
+                                               tma_runs, st, stage_x ? sc->q8 : nullptr,
+                                               stage_x ? sc->q8_scale : nullptr)
+                 : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w,
+                                        hc.norm.offset, skip_norm ? b.hc_norm : nullptr,
+                                        skip_norm ? nullptr : b.hc_norm, b.x, R, C, H, hc.rank, tma_runs, st))) {
+          if (stage_x && ps.res) {  // x_staged_pass_q8 for the next block (plan.cpp's before_node clears it otherwise)
+            ps.res->x_staged = true;
+            ps.res->x_staged_q8 = true;
+            ps.res->x_staged_moe_q8 = false;
+            ps.res->x_staged_moe_mins = false;
+          }
+          return;
         }
       }
-      if (launched_mix ||
-          (w16 && skip_norm
-               ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
-                                             hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank,
-                                             tma_runs, st, stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr)
-               : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
-                                      skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
-                                      hc.rank, tma_runs, st))) {
-        if (stage_x && ps.res) {  // x_staged_pass_q8 for the next block (plan.cpp's before_node clears it otherwise)
-          ps.res->x_staged = true;
-          ps.res->x_staged_q8 = true;
-          ps.res->x_staged_moe_q8 = false;
-          ps.res->x_staged_moe_mins = false;
-        }
-        return;
-      }
-      // The kernel refused the shapes (no tensor map): the unfused GEMM and mix, hc_norm first where it was skipped
-      // (hc_rmsnorm: hc_scatter_rmsnorm's bits from the scattered wide).
+      // act's float32 rows for gemm, or the kernel refused the shapes (no tensor map): the unfused GEMM and mix,
+      // hc_norm first where it was skipped (hc_rmsnorm: hc_scatter_rmsnorm's bits from the scattered wide).
       if (skip_norm && w16)
         hc_rmsnorm_bf16(wide16_of(b), W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
       else if (skip_norm)
@@ -4815,20 +4831,11 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         !gemm_i8_row_tma(sc->q8, sc->row_scale, mix_w_row, mix_w_rs, W, hc.rank, b.proj, W, R, false, st))
       throw std::logic_error("cuda: unfused per-row INT8 HC up refused a pass it takes");
     unfused_up_done = true;
-  } else if (pass_up && w16 && skip_norm && hc.rank == 256 && R >= 128 && sc->q8_scale && sc->run_sums &&
-             sc->dispatch_abuf_cap() > 0) {
-    const uintptr_t tail_lo =
-        up256(reinterpret_cast<uintptr_t>(sc->q8_scale) + (sc->abuf_cap / 32) * sizeof(float));
-    uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc->run_sums) + (sc->abuf_cap / 16) * sizeof(float);
-    if (sc->glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc->glu) + sc->glu_cap * sizeof(bf16));
-    const size_t na = up256(size_t(R) * 256), nas = up256(size_t(R) * sizeof(float));
-    const size_t nw = up256(size_t(W) * 256), nws = up256(size_t(W) * sizeof(float));
-    if (sc->dispatch_reg_b_bytes(tail_lo, tail_hi) >= na + nas + nw + nws) {
+  } else {
+    int8_t *tmp_a = nullptr, *tmp_w = nullptr;
+    float *tmp_as = nullptr, *tmp_ws = nullptr;
+    if (mix_i8_room(tmp_a, tmp_as, tmp_w, tmp_ws)) {
       const BlockMat& u = hc.up.blk[0];
-      auto* tmp_a = reinterpret_cast<int8_t*>(tail_lo);
-      auto* tmp_as = reinterpret_cast<float*>(tail_lo + na);
-      auto* tmp_w = reinterpret_cast<int8_t*>(tail_lo + na + nas);
-      auto* tmp_ws = reinterpret_cast<float*>(tail_lo + na + nas + nw);
       blocks_stage(b.act, hc.rank, hc.rank, R, L, true);
       if (i8_row_repack_a_q8_0(sc->q8, sc->q8_scale, R, hc.rank, tmp_a, tmp_as, st) &&
           i8_row_repack_w_q8_0(u.data, u.scales, W, hc.rank, tmp_w, tmp_ws, st) &&

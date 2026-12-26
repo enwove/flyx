@@ -16,6 +16,9 @@
                           the same layout with experts wide enough for mapped expert pages (write_wide: 16 of 512 x
                           512 on a hidden size of 512), no reference beside it: gguf_test holds a split's tokens to
                           full residency's
+    tiny_gpt_oss_f32_experts.gguf
+                          the same sizes with the experts in float32 beside Q8_0 attention (write_float_experts), no
+                          reference: gguf_test holds a fused pass to fusion=0's bits
 
 Its vocabulary: the 256 bytes as GPT-2 writes them, harmony's special tokens, reserved ones up to 512.
 """
@@ -217,19 +220,30 @@ WIDE_H, WIDE_E, WIDE_INTER = 512, 16, 512
 def write_wide(out: Path):
     """tiny_gpt_oss_wide.gguf: write's layout with experts wide enough for mapped expert pages, its stacked gate|up
     4 MiB of MXFP4 blocks a layer and its down 2 MiB (the VMM granule is 2 MiB; the tiny model's planes are under it,
-    which sends their split to the CPU path).  No reference: the tokens of every split are full residency's.  Skipped
-    where the file is there, made from the same inputs."""
-    path, stamp = out / "tiny_gpt_oss_wide.gguf", out / "tiny_gpt_oss_wide.stamp"
+    which sends their split to the CPU path).  No reference: the tokens of every split are full residency's."""
+    write_unreferenced(out, "gpt_oss_wide", 20261201, WIDE_H, WIDE_E, WIDE_INTER, gguf.GGMLQuantizationType.MXFP4)
+
+
+def write_float_experts(out: Path):
+    """tiny_gpt_oss_f32_experts.gguf: write's sizes with its experts in float32, which no expert page holds (only
+    NVFP4 and GGML blocks pack), beside Q8_0 attention: a pass's experts the resident ones, their weighted sum's norm
+    for the next attention's in-projection (gguf_test's q8_fusion).  No reference."""
+    write_unreferenced(out, "gpt_oss_f32_experts", 20261226, H, E, INTER, None)
+
+
+def write_unreferenced(out: Path, stem: str, seed: int, h: int, e: int, inter: int, experts):
+    """tiny_{stem}.gguf: write's layout on a hidden size h, e experts of inter, in the type experts (None: float32),
+    every other weight as write quantizes it.  Skipped where the file is there, made from the same inputs."""
+    path, stamp = out / f"tiny_{stem}.gguf", out / f"tiny_{stem}.stamp"
     digest = made_from()
     if stamp.exists() and stamp.read_text() == digest and path.exists():
         return
-    rng = np.random.default_rng(20261201)
-    h, e, inter = WIDE_H, WIDE_E, WIDE_INTER
+    rng = np.random.default_rng(seed)
 
     def rnd(shape, std):
         return rng.normal(0.0, std, size=shape).astype(np.float32)
 
-    Q8, FP4 = gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.MXFP4
+    Q8 = gguf.GGMLQuantizationType.Q8_0
     tensors = []
 
     def put(name, a, typ=None):
@@ -250,9 +264,9 @@ def write_wide(out: Path):
         put(b + "attn_sinks.weight", rnd((NH,), 1.0))
         put(b + "ffn_gate_inp.weight", rnd((e, h), 8 / np.sqrt(h)))
         put(b + "ffn_gate_inp.bias", rnd((e,), 0.5))
-        put(b + "ffn_gate_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), FP4)
-        put(b + "ffn_up_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), FP4)
-        put(b + "ffn_down_exps.weight", rnd((e, h, inter), 1 / np.sqrt(inter)), FP4)
+        put(b + "ffn_gate_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), experts)
+        put(b + "ffn_up_exps.weight", rnd((e, inter, h), 1 / np.sqrt(h)), experts)
+        put(b + "ffn_down_exps.weight", rnd((e, h, inter), 1 / np.sqrt(inter)), experts)
         put(b + "ffn_gate_exps.bias", rnd((e, inter), 0.2))
         put(b + "ffn_up_exps.bias", rnd((e, inter), 0.2))
         put(b + "ffn_down_exps.bias", rnd((e, h), 0.2))

@@ -18,7 +18,8 @@
   own in Q8_0, which the CUDA backend holds as planes: head_screen)
 * a tiny gpt-oss in MXFP4 and Q8_0, the same in float32 and at gpt-oss's head dimension, 64, with transformers'
   tokens for them (tiny_gpt_oss.py), and golden_test's prompts for the last (golden_gpt_oss_plain.json: held to its
-  own plain decoding)
+  own plain decoding); with experts wide enough for mapped expert pages, and with float32 experts beside Q8_0
+  attention, without a reference
 * a tiny Gemma 4 in Q8_0 and the same in float32, with experts too (in Q8_0, float32 and GGML's NVFP4), with
   transformers' tokens for them (tiny_gemma4.py)
 * a small tokenizer of Gemma 4's kind (SentencePiece's BPE) with tokenizers' ids (gemma4_tokenizer.py)
@@ -775,6 +776,7 @@ def main(out):
     tiny_gpt_oss.write(out, quant=False, stem="gpt_oss_f32")
     tiny_gpt_oss.write(out, stem="gpt_oss_hd64", hd=64)
     tiny_gpt_oss.write_wide(out)
+    tiny_gpt_oss.write_float_experts(out)
     # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
     # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
     # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round

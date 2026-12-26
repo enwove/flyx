@@ -1188,10 +1188,7 @@ __global__ void __launch_bounds__(128)
   const float inv = rsqrtf(block4_sum(part) / dv + eps);
 #pragma unroll
   for (int u = 0; u < U; ++u) {
-    float e, rcp_e;
-    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
-    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
-    const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
+    const float sz = sigmoid_output ? 1.f / (1.f + expf(-zv[u])) : silu(zv[u]);  // k_gdn_gated_norm's
     const float val = v[u] * inv * wj[u] * sz;
     if (y.q8 && !y.q8_sums) {
       float m = fabsf(val);
@@ -1250,10 +1247,7 @@ __global__ void __launch_bounds__(512, 2)
       const float inv = rsqrtf(block4_sum(part) / dv + eps);
 #pragma unroll
       for (int u = 0; u < U; ++u) {
-        float e, rcp_e;
-        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
-        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
-        const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
+        const float sz = sigmoid_output ? 1.f / (1.f + expf(-zv[u])) : silu(zv[u]);
         const float yv = v[u] * inv * wj[u] * sz;
         val[hp][u] = yv;
         rmax = fmaxf(rmax, fabsf(yv));
