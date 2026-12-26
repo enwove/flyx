@@ -1,0 +1,19 @@
+[package]
+name = "flyx-ui"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Native CPU-rendered desktop console for flyx-server"
+
+[dependencies]
+base64 = "0.23"
+cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+opt-level = "s"

@@ -1,0 +1,809 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+
+//! `flyx-ui`: native CPU-rendered desktop console for `flyx-server`.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+use flyx_ui::api::types::{CloseDeviceAppRequest, DeviceMemKind};
+use flyx_ui::api::worker::{BackendWorker, RepaintSignal, WorkerCommand};
+use flyx_ui::components::hints::render_hints;
+use flyx_ui::components::sidebar::render_sidebar;
+use flyx_ui::components::topbar::{render_notice_bar, render_topbar};
+use flyx_ui::components::vram_modal::render_vram_modal;
+use flyx_ui::format::gb_bytes;
+use flyx_ui::i18n::{Lang, t};
+use flyx_ui::pages;
+use flyx_ui::state::{AppState, ConfirmAction, Tab};
+use flyx_ui::telemetry::display_phase;
+use flyx_ui::theme::{self, FlyxPalette, ThemeMode};
+use cpui::{
+    App, AppControl, Bitmap, IconName, Key, Locale, Options, Shortcut, Ui, Waker, Window,
+};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread;
+
+const APP_ICON_PNG: &[u8] =
+    include_bytes!("../../flyx-server/dashboard/brand/apple-touch-icon.png");
+const CONFIRM_DIALOG_KEY: &str = "flyx-global-confirm";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    url: Option<String>,
+    page: Option<Tab>,
+    lang: Option<Lang>,
+    theme: Option<ThemeMode>,
+    help: bool,
+    version: bool,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = CliArgs::default();
+    let mut it = args.into_iter();
+    let _prog = it.next();
+    while let Some(arg) = it.next() {
+        let a = arg.as_ref();
+        match a {
+            "-h" | "--help" => parsed.help = true,
+            "-V" | "--version" => parsed.version = true,
+            "--url" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| "--url requires a URL argument".to_owned())?;
+                parsed.url = Some(v.as_ref().to_owned());
+            }
+            "--page" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| "--page requires a tab name".to_owned())?;
+                let tab = Tab::from_str_opt(v.as_ref()).ok_or_else(|| {
+                    format!(
+                        "Unknown --page '{}'. Expected: overview, model, requests, chat, logs, integration, settings",
+                        v.as_ref()
+                    )
+                })?;
+                parsed.page = Some(tab);
+            }
+            "--lang" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| "--lang requires a language code".to_owned())?;
+                let lang = Lang::from_code(v.as_ref()).ok_or_else(|| {
+                    format!(
+                        "Unknown --lang '{}'. Expected: en, zh, es, fr, de, ja, ko",
+                        v.as_ref()
+                    )
+                })?;
+                parsed.lang = Some(lang);
+            }
+            "--theme" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| "--theme requires system, light, or dark".to_owned())?;
+                let theme = ThemeMode::from_str_opt(v.as_ref()).ok_or_else(|| {
+                    format!(
+                        "Unknown --theme '{}'. Expected: system, light, or dark",
+                        v.as_ref()
+                    )
+                })?;
+                parsed.theme = Some(theme);
+            }
+            other if other.starts_with("--url=") => {
+                parsed.url = Some(other["--url=".len()..].to_owned());
+            }
+            other if other.starts_with("--page=") => {
+                let val = &other["--page=".len()..];
+                parsed.page = Some(
+                    Tab::from_str_opt(val)
+                        .ok_or_else(|| format!("Unknown --page '{val}'"))?,
+                );
+            }
+            other if other.starts_with("--lang=") => {
+                let val = &other["--lang=".len()..];
+                parsed.lang = Some(
+                    Lang::from_code(val)
+                        .ok_or_else(|| format!("Unknown --lang '{val}'"))?,
+                );
+            }
+            other if other.starts_with("--theme=") => {
+                let val = &other["--theme=".len()..];
+                parsed.theme = Some(
+                    ThemeMode::from_str_opt(val)
+                        .ok_or_else(|| format!("Unknown --theme '{val}'"))?,
+                );
+            }
+            unknown => {
+                return Err(format!("Unknown argument: {unknown} (try --help)"));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "flyx-ui {} — Native desktop console for flyx-server\n\n\
+         USAGE:\n\
+         \x20 flyx-ui [OPTIONS]\n\n\
+         OPTIONS:\n\
+         \x20 --url <URL>                Server URL (default: saved or http://127.0.0.1:8080)\n\
+         \x20 --page <TAB>               Initial tab: overview|model|requests|chat|logs|integration|settings\n\
+         \x20 --lang <CODE>              UI language: en|zh|es|fr|de|ja|ko\n\
+         \x20 --theme <MODE>             Theme: system|light|dark\n\
+         \x20 -V, --version              Print version\n\
+         \x20 -h, --help                 Print help\n\n\
+         ENVIRONMENT:\n\
+         \x20 FLYX_UI_API_KEY            API key passed by `flyx serve` (falls back to FLYX_API_KEY / FLYX_KEY)",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn read_env_api_key() -> Option<String> {
+    for var in ["FLYX_UI_API_KEY", "FLYX_API_KEY", "FLYX_KEY"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn lang_to_cpui_locale(lang: Lang) -> Locale {
+    match lang {
+        Lang::En => Locale::en(),
+        Lang::Zh => Locale::zh_cn(),
+        Lang::Ja => Locale::ja(),
+        Lang::Ko => Locale::ko(),
+        _ => Locale::for_language(lang.code()).unwrap_or_else(Locale::en),
+    }
+}
+
+struct CpuiRepaintSignal(Waker);
+
+impl RepaintSignal for CpuiRepaintSignal {
+    fn request_repaint(&self) {
+        self.0.wake();
+    }
+}
+
+enum LocalServerMsg {
+    ListeningUrl(String),
+    StatusLine(String),
+    Exited(String),
+}
+
+struct ManagedLocalServer {
+    child: Child,
+    rx: Receiver<LocalServerMsg>,
+}
+
+impl ManagedLocalServer {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedLocalServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct FlyxConsoleApp {
+    state: AppState,
+    waker: Option<Waker>,
+    last_window_visible: bool,
+    last_locale: Option<Lang>,
+    managed_server: Option<ManagedLocalServer>,
+}
+
+impl FlyxConsoleApp {
+    fn new(state: AppState) -> Self {
+        Self {
+            state,
+            waker: None,
+            last_window_visible: true,
+            last_locale: None,
+            managed_server: None,
+        }
+    }
+
+    fn ensure_worker_started(&mut self, waker: Waker) {
+        if self.state.worker.is_some() {
+            return;
+        }
+        self.waker = Some(waker.clone());
+        let repaint: Arc<dyn RepaintSignal> = Arc::new(CpuiRepaintSignal(waker));
+        let worker = BackendWorker::spawn(self.state.connection_config(), repaint);
+        worker.send(WorkerCommand::SetActiveTab(self.state.tab.to_active_tab()));
+        self.state.worker = Some(worker);
+    }
+
+    fn poll_managed_server(&mut self) {
+        if self.state.start_local_server_requested {
+            self.state.start_local_server_requested = false;
+            self.spawn_local_flyx_serve();
+        }
+        if self.state.stop_local_server_requested {
+            self.state.stop_local_server_requested = false;
+            if let Some(mut srv) = self.managed_server.take() {
+                srv.stop();
+            }
+            self.state.local_server_running = false;
+            self.state.server_spawn_status = Some("Stopped local flyx serve.".to_owned());
+        }
+
+        let mut exited_msg: Option<String> = None;
+        let mut new_url: Option<String> = None;
+        let mut status_msg: Option<String> = None;
+        if let Some(srv) = &self.managed_server {
+            while let Ok(msg) = srv.rx.try_recv() {
+                match msg {
+                    LocalServerMsg::ListeningUrl(u) => new_url = Some(u),
+                    LocalServerMsg::StatusLine(s) => status_msg = Some(s),
+                    LocalServerMsg::Exited(e) => exited_msg = Some(e),
+                }
+            }
+        }
+        if let Some(s) = status_msg {
+            self.state.server_spawn_status = Some(s);
+        }
+        if let Some(url) = new_url {
+            self.state.server_spawn_status = Some(format!("Local server listening at {url}"));
+            self.state.apply_server_url(url);
+        }
+        if let Some(e) = exited_msg {
+            self.managed_server = None;
+            self.state.local_server_running = false;
+            self.state.server_spawn_status = Some(e);
+        }
+    }
+
+    fn spawn_local_flyx_serve(&mut self) {
+        if self.managed_server.is_some() {
+            return;
+        }
+        let Some(exe) = find_flyx_executable() else {
+            self.state.server_spawn_status = Some(
+                "Could not find `flyx` beside flyx-ui or on PATH. Start `flyx serve` manually."
+                    .to_owned(),
+            );
+            return;
+        };
+
+        let mut cmd = Command::new(&exe);
+        cmd.args(["serve", "--no-monitor", "--no-browser"])
+            .env_remove("FLYX_UI_API_KEY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                let stderr = child.stderr.take();
+                let (tx, rx) = mpsc::channel();
+                let waker = self.waker.clone();
+                let _ = thread::Builder::new()
+                    .name("flyx-local-serve".to_owned())
+                    .spawn(move || {
+                        if let Some(pipe) = stderr {
+                            let reader = BufReader::new(pipe);
+                            for line in reader.lines().map_while(Result::ok) {
+                                if let Some(url) = extract_listening_url(&line) {
+                                    let _ = tx.send(LocalServerMsg::ListeningUrl(url));
+                                    if let Some(ref w) = waker {
+                                        w.wake();
+                                    }
+                                } else if line.contains("error:") || line.contains("listening on") {
+                                    let _ = tx.send(LocalServerMsg::StatusLine(line));
+                                    if let Some(ref w) = waker {
+                                        w.wake();
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx.send(LocalServerMsg::Exited(
+                            "Local flyx serve process exited.".to_owned(),
+                        ));
+                        if let Some(ref w) = waker {
+                            w.wake();
+                        }
+                    });
+
+                self.managed_server = Some(ManagedLocalServer { child, rx });
+                self.state.local_server_running = true;
+                self.state.server_spawn_status =
+                    Some(format!("Starting {} serve…", exe.display()));
+            }
+            Err(err) => {
+                self.state.server_spawn_status =
+                    Some(format!("Failed to start {}: {err}", exe.display()));
+            }
+        }
+    }
+
+    fn update_window_title(&self, ui: &mut Ui<'_>) {
+        let title = match &self.state.telemetry {
+            None => "FLYX".to_owned(),
+            Some(tm) => {
+                let phase = display_phase(Some(tm));
+                if phase.is_busy_load() {
+                    let target = tm
+                        .load
+                        .target
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(phase.label());
+                    format!("{target} · FLYX")
+                } else if let Some(id) = tm.model.id.as_deref().filter(|s| !s.is_empty()) {
+                    if phase.is_busy_inference() {
+                        format!("▸ {id} · FLYX")
+                    } else {
+                        format!("{id} · FLYX")
+                    }
+                } else {
+                    "No model loaded · FLYX".to_owned()
+                }
+            }
+        };
+        ui.set_title(title);
+    }
+
+    fn handle_shortcuts(&mut self, ui: &mut Ui<'_>) {
+        let digits = ['1', '2', '3', '4', '5', '6', '7'];
+        for (idx, ch) in digits.into_iter().enumerate() {
+            if ui.shortcut_pressed(Shortcut::command(ch))
+                && let Some(tab) = Tab::from_shortcut_digit(idx + 1)
+            {
+                self.state.switch_tab(tab);
+            }
+        }
+
+        if ui.shortcut_pressed(Shortcut::command('[')) {
+            self.state
+                .set_sidebar_collapsed(!self.state.sidebar_collapsed);
+        }
+
+        if ui.key_pressed(Key::Escape) {
+            if self.state.confirm_action.is_some() {
+                self.state.confirm_action = None;
+                ui.close_dialog(CONFIRM_DIALOG_KEY);
+            } else if self.state.vram_modal_kind.is_some() {
+                self.state.close_vram_modal();
+            } else if self.state.integration.launch_dialog_open
+                && !self.state.integration.picking_dir
+            {
+                self.state.integration.launch_dialog_open = false;
+            }
+        }
+    }
+}
+
+impl App for FlyxConsoleApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        self.ensure_worker_started(app.waker());
+
+        if app.windows().is_empty() {
+            if let Some(worker) = self.state.worker.take() {
+                worker.shutdown();
+            }
+            if let Some(mut srv) = self.managed_server.take() {
+                srv.stop();
+            }
+            app.quit();
+            return;
+        }
+
+        let visible = app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
+        if visible != self.last_window_visible {
+            self.last_window_visible = visible;
+            self.state
+                .send_cmd(WorkerCommand::SetWindowVisible(visible));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.ensure_worker_started(ui.waker());
+
+        if self.last_locale != Some(self.state.lang) {
+            self.last_locale = Some(self.state.lang);
+            ui.set_locale(lang_to_cpui_locale(self.state.lang));
+        }
+
+        self.state.poll_events(ui);
+        self.poll_managed_server();
+        self.handle_shortcuts(ui);
+        self.update_window_title(ui);
+
+        let palette = FlyxPalette::from_ui(ui);
+
+        ui.column().fill().bg(palette.bg).children(|ui| {
+            // Top bar (48 px)
+            render_topbar(ui, &mut self.state);
+
+            // Body: Sidebar + Main page area
+            ui.row().fill().items_stretch().children(|ui| {
+                render_sidebar(ui, &mut self.state);
+
+                let full_height_page = matches!(
+                    self.state.tab,
+                    Tab::Chat | Tab::Requests | Tab::Logs
+                );
+
+                if full_height_page {
+                    ui.column().fill().p(16).gap(12).children(|ui| {
+                        render_notice_bar(ui, &mut self.state);
+                        render_hints(ui, &mut self.state);
+                        if self.state.offline && self.state.telemetry.is_none() {
+                            render_offline_connect_card(ui, &mut self.state);
+                        } else {
+                            render_active_page(ui, &mut self.state);
+                        }
+                    });
+                } else {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column().w_fill().p(16).gap(14).children(|ui| {
+                            render_notice_bar(ui, &mut self.state);
+                            render_hints(ui, &mut self.state);
+                            if self.state.offline && self.state.telemetry.is_none() {
+                                render_offline_connect_card(ui, &mut self.state);
+                            } else {
+                                render_active_page(ui, &mut self.state);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+        // Global modals
+        render_vram_modal(ui, &mut self.state);
+        render_confirm_dialog(ui, &mut self.state);
+    }
+}
+
+fn render_active_page(ui: &mut Ui<'_>, state: &mut AppState) {
+    match state.tab {
+        Tab::Overview => pages::overview::render(ui, state),
+        Tab::Model => pages::model::render(ui, state),
+        Tab::Chat => pages::chat::render(ui, state),
+        Tab::Requests => pages::requests::render(ui, state),
+        Tab::Logs => pages::logs::render(ui, state),
+        Tab::Integration => pages::integration::render(ui, state),
+        Tab::Settings => pages::settings::render(ui, state),
+    }
+}
+
+fn render_offline_connect_card(ui: &mut Ui<'_>, state: &mut AppState) {
+    let palette = FlyxPalette::from_ui(ui);
+    let lang = state.lang;
+    let mut apply_url = false;
+    let mut start_local = false;
+
+    ui.column()
+        .w_fill()
+        .max_w(620)
+        .bg(palette.surface)
+        .border(1, palette.border)
+        .rounded(8)
+        .p(20)
+        .gap(12)
+        .children(|ui| {
+            ui.row().gap(10).items_center().children(|ui| {
+                ui.icon(IconName::Server).size(20).text_color(palette.accent);
+                ui.heading(t(lang, "Connect to flyx-server"));
+            });
+            ui.text(t(
+                lang,
+                "No FLYX server answered at the configured address. Start a local server or point to a running instance.",
+            ))
+            .muted()
+            .w_fill();
+
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                let inp = ui
+                    .text_input(&mut state.server_url_draft)
+                    .placeholder("http://127.0.0.1:8080")
+                    .w_fill()
+                    .response();
+                if inp.submitted() {
+                    apply_url = true;
+                }
+                if ui.button(t(lang, "Connect")).outline().clicked() {
+                    apply_url = true;
+                }
+            });
+
+            if state.is_loopback_server() {
+                ui.row().gap(8).items_center().children(|ui| {
+                    if ui
+                        .button(t(lang, "Start local flyx serve"))
+                        .primary()
+                        .icon(IconName::Play)
+                        .disabled(state.local_server_running)
+                        .clicked()
+                    {
+                        start_local = true;
+                    }
+                    if let Some(ref st) = state.server_spawn_status {
+                        ui.text(st).text_sm().muted();
+                    }
+                });
+            }
+        });
+
+    if apply_url {
+        let url = state.server_url_draft.clone();
+        state.apply_server_url(url);
+    }
+    if start_local {
+        state.start_local_server_requested = true;
+    }
+}
+
+fn render_confirm_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
+    let Some(action) = state.confirm_action.clone() else {
+        if ui.is_dialog_open(CONFIRM_DIALOG_KEY) {
+            ui.close_dialog(CONFIRM_DIALOG_KEY);
+        }
+        return;
+    };
+
+    if !ui.is_dialog_open(CONFIRM_DIALOG_KEY) {
+        ui.open_dialog(CONFIRM_DIALOG_KEY);
+    }
+    if ui.dialog_dismissed(CONFIRM_DIALOG_KEY) {
+        state.confirm_action = None;
+        return;
+    }
+
+    let lang = state.lang;
+    let (title, desc, confirm_label, danger) = match &action {
+        ConfirmAction::ReloadModel(want) => (
+            format!("Reload {}?", want.model),
+            format!(
+                "{} is unloaded and loaded again with the same settings.",
+                want.model
+            ),
+            t(lang, "Reload").into_owned(),
+            false,
+        ),
+        ConfirmAction::UnloadModel(name) => (
+            format!("Unload {name}?"),
+            format!(
+                "{name} leaves the GPU; requests get 503 until a model is loaded again."
+            ),
+            t(lang, "Unload").into_owned(),
+            true,
+        ),
+        ConfirmAction::ForceQuitApp { name, kind, .. } => {
+            let mem_txt = match kind {
+                DeviceMemKind::Vram => "GPU memory",
+                DeviceMemKind::Ram => "memory",
+            };
+            (
+                format!("Force quit {name}?"),
+                format!(
+                    "Any unsaved work in {name} may be lost. All processes of {name} will be ended to free {mem_txt}."
+                ),
+                t(lang, "Force quit").into_owned(),
+                true,
+            )
+        }
+        ConfirmAction::DeleteCached { name, size_bytes } => (
+            format!("Delete {name}?"),
+            format!(
+                "{name} ({}) is removed from the Hugging Face cache, freeing its space.",
+                gb_bytes(*size_bytes)
+            ),
+            t(lang, "Delete").into_owned(),
+            true,
+        ),
+        ConfirmAction::ClearAllChats(count) => (
+            t(lang, "Delete the whole history?").into_owned(),
+            format!("{count} conversations kept in this console will be deleted."),
+            t(lang, "Delete all").into_owned(),
+            true,
+        ),
+    };
+
+    let mut dlg = ui
+        .alert_dialog(CONFIRM_DIALOG_KEY, title)
+        .description(desc)
+        .cancel(t(lang, "Cancel"))
+        .confirm(confirm_label);
+    if danger {
+        dlg = dlg.danger();
+    }
+
+    if dlg.confirmed() {
+        state.confirm_action = None;
+        match action {
+            ConfirmAction::ReloadModel(want) => {
+                state.send_cmd(WorkerCommand::LoadModel { want });
+            }
+            ConfirmAction::UnloadModel(_) => {
+                state.send_cmd(WorkerCommand::UnloadModel);
+            }
+            ConfirmAction::ForceQuitApp { id, kind, .. } => {
+                state.send_cmd(WorkerCommand::CloseDeviceApp {
+                    req: CloseDeviceAppRequest {
+                        id,
+                        force: true,
+                        kind,
+                    },
+                });
+            }
+            ConfirmAction::DeleteCached { name, .. } => {
+                state.send_cmd(WorkerCommand::DeleteCached { name });
+            }
+            ConfirmAction::ClearAllChats(_) => {
+                state.chat.chats.clear();
+                state.chat.messages.clear();
+                state.chat.active_chat_id = None;
+                state.persist_store();
+            }
+        }
+    }
+}
+
+fn find_flyx_executable() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let bin_name = "flyx.exe";
+    #[cfg(not(windows))]
+    let bin_name = "flyx";
+
+    // 1. Sibling in executable directory
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(dir) = cur.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+
+    // 2. PATH lookup (skipping empty / relative entries like `.`)
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `<base>` from `flyx-server: listening on http://..., the dashboard at <base>/`.
+fn extract_listening_url(line: &str) -> Option<String> {
+    let marker = "the dashboard at ";
+    let idx = line.find(marker)?;
+    let rest = line[idx + marker.len()..].trim();
+    let url = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['/', ',', '.']);
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.to_owned())
+    } else {
+        None
+    }
+}
+
+fn main() {
+    let cli = match parse_cli_args(std::env::args()) {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    if cli.help {
+        print_help();
+        return;
+    }
+    if cli.version {
+        println!("flyx-ui {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    let env_key = read_env_api_key();
+    let state = AppState::from_store_and_overrides(
+        cli.url,
+        cli.page,
+        cli.lang,
+        cli.theme,
+        env_key,
+    );
+
+    let mut options = Options::new("FLYX")
+        .size(1280, 820)
+        .min_size(900, 600)
+        .centered()
+        .app_id("dev.flyx.desktop")
+        .themes(theme::light_theme(), theme::dark_theme())
+        .appearance(state.theme_mode.to_appearance())
+        .locale(lang_to_cpui_locale(state.lang));
+
+    if let Ok(icon) = Bitmap::from_png(APP_ICON_PNG) {
+        options = options.icon(icon);
+    }
+
+    let app = FlyxConsoleApp::new(state);
+    if let Err(err) = cpui::run(options, app) {
+        eprintln!("flyx-ui error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags_and_rejects_invalid_values() {
+        let args = parse_cli_args([
+            "flyx-ui",
+            "--url",
+            "http://127.0.0.1:9000",
+            "--page",
+            "chat",
+            "--lang",
+            "zh",
+            "--theme",
+            "dark",
+        ])
+        .unwrap();
+        assert_eq!(args.url.as_deref(), Some("http://127.0.0.1:9000"));
+        assert_eq!(args.page, Some(Tab::Chat));
+        assert_eq!(args.lang, Some(Lang::Zh));
+        assert_eq!(args.theme, Some(ThemeMode::Dark));
+
+        let eq_args = parse_cli_args(["flyx-ui", "--page=integration", "--theme=light"]).unwrap();
+        assert_eq!(eq_args.page, Some(Tab::Integration));
+        assert_eq!(eq_args.theme, Some(ThemeMode::Light));
+
+        assert!(parse_cli_args(["flyx-ui", "--page", "invalid"]).is_err());
+        assert!(parse_cli_args(["flyx-ui", "--lang", "xx"]).is_err());
+        assert!(parse_cli_args(["flyx-ui", "--theme", "neon"]).is_err());
+    }
+
+    #[test]
+    fn extracts_listening_url_from_flyx_server_stderr() {
+        let line =
+            "flyx-server: listening on http://0.0.0.0:8080, the dashboard at http://127.0.0.1:8080/";
+        assert_eq!(
+            extract_listening_url(line).as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(extract_listening_url("unrelated log line"), None);
+    }
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly() {
+        let bmp = Bitmap::from_png(APP_ICON_PNG).expect("embedded PNG icon must decode");
+        let (w, h) = bmp.size();
+        assert!(w > 0 && h > 0);
+    }
+}

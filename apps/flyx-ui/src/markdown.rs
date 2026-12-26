@@ -1,0 +1,680 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rust Markdown + `<think>` block and inline parser matching
+//! `apps/flyx-server/dashboard/lib/markdown.js`.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Heading {
+        level: u8,
+        runs: Vec<InlineRun>,
+    },
+    Paragraph(Vec<InlineRun>),
+    BulletItem(Vec<InlineRun>),
+    OrderedItem {
+        number: u32,
+        runs: Vec<InlineRun>,
+    },
+    BlockQuote(Vec<InlineRun>),
+    CodeBlock {
+        id: usize,
+        lang: Option<String>,
+        code: String,
+        closed: bool,
+    },
+    Rule,
+    Table {
+        headers: Vec<Vec<InlineRun>>,
+        rows: Vec<Vec<Vec<InlineRun>>>,
+    },
+    Think {
+        content: String,
+        char_count: usize,
+        complete: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineRun {
+    Text(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+    Strike(String),
+    Link { label: String, url: String },
+    LineBreak,
+}
+
+/// Parses an assistant message combining optional structured `reasoning_content`
+/// and fallback inline `<think>...</think>` regions outside fenced code blocks.
+pub fn parse_assistant_message(
+    content: &str,
+    reasoning_content: Option<&str>,
+    is_streaming: bool,
+) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut code_id = 0usize;
+
+    if let Some(rc) = reasoning_content
+        && !rc.is_empty()
+    {
+        blocks.push(Block::Think {
+            char_count: rc.chars().count(),
+            content: rc.to_owned(),
+            complete: !is_streaming || !content.is_empty(),
+        });
+    }
+
+    let normalized = normalize_newlines(content);
+    let segments = split_think_segments(&normalized);
+    for seg in segments {
+        match seg {
+            Segment::Think { text, closed } => {
+                if !text.is_empty() || !closed {
+                    let trimmed = text.trim_matches('\n').to_owned();
+                    let char_count = trimmed.chars().count();
+                    blocks.push(Block::Think {
+                        content: trimmed,
+                        char_count,
+                        complete: closed || !is_streaming,
+                    });
+                }
+            }
+            Segment::Markdown(md) => {
+                parse_markdown_into(&md, &mut blocks, &mut code_id);
+            }
+        }
+    }
+
+    blocks
+}
+
+/// Parses Markdown text into blocks (including fallback `<think>` handling if present).
+pub fn parse_markdown(src: &str) -> Vec<Block> {
+    let normalized = normalize_newlines(src);
+    let mut blocks = Vec::new();
+    let mut code_id = 0usize;
+    parse_markdown_into(&normalized, &mut blocks, &mut code_id);
+    blocks
+}
+
+fn normalize_newlines(src: &str) -> String {
+    if src.contains('\r') {
+        src.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        src.to_owned()
+    }
+}
+
+enum Segment {
+    Markdown(String),
+    Think { text: String, closed: bool },
+}
+
+/// Splits `<think>...</think>` outside fenced code blocks so `<think>` inside
+/// ```xml ... ``` is never stripped.
+fn split_think_segments(src: &str) -> Vec<Segment> {
+    if !src.contains("<think>") {
+        return vec![Segment::Markdown(src.to_owned())];
+    }
+    let mut out = Vec::new();
+    let mut md_buf = String::new();
+    let mut think_buf = String::new();
+    let mut in_fence = false;
+    let mut in_think = false;
+
+    for chunk in src.split_inclusive('\n') {
+        let line_no_nl = chunk.strip_suffix('\n').unwrap_or(chunk);
+        if !in_think {
+            let trimmed_start = line_no_nl.trim_start();
+            if trimmed_start.starts_with("```") {
+                in_fence = !in_fence;
+                md_buf.push_str(chunk);
+                continue;
+            }
+        }
+
+        if in_fence {
+            md_buf.push_str(chunk);
+            continue;
+        }
+
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if !in_think {
+                if let Some(pos) = rest.find("<think>") {
+                    md_buf.push_str(&rest[..pos]);
+                    if !md_buf.is_empty() {
+                        out.push(Segment::Markdown(std::mem::take(&mut md_buf)));
+                    }
+                    rest = &rest[pos + "<think>".len()..];
+                    in_think = true;
+                } else {
+                    md_buf.push_str(rest);
+                    break;
+                }
+            } else if let Some(pos) = rest.find("</think>") {
+                think_buf.push_str(&rest[..pos]);
+                out.push(Segment::Think {
+                    text: std::mem::take(&mut think_buf),
+                    closed: true,
+                });
+                rest = &rest[pos + "</think>".len()..];
+                in_think = false;
+            } else {
+                think_buf.push_str(rest);
+                break;
+            }
+        }
+    }
+
+    if in_think {
+        out.push(Segment::Think {
+            text: think_buf,
+            closed: false,
+        });
+    } else if !md_buf.is_empty() {
+        out.push(Segment::Markdown(md_buf));
+    }
+    out
+}
+
+fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
+    let lines: Vec<&str> = src.split('\n').collect();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+
+        // Blank line
+        if line.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+
+        // Fenced code block
+        if let Some(lang) = parse_fence_open(line) {
+            let id = *code_id;
+            *code_id += 1;
+            i += 1;
+            let mut code_lines = Vec::new();
+            let mut closed = false;
+            while i < lines.len() {
+                if is_fence_close(lines[i]) {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                code_lines.push(lines[i]);
+                i += 1;
+            }
+            out.push(Block::CodeBlock {
+                id,
+                lang,
+                code: code_lines.join("\n"),
+                closed,
+            });
+            continue;
+        }
+
+        // Heading (# to ####)
+        if let Some((level, rest)) = parse_heading(line) {
+            out.push(Block::Heading {
+                level,
+                runs: parse_inlines(rest),
+            });
+            i += 1;
+            continue;
+        }
+
+        // Horizontal rule
+        if is_horizontal_rule(line) {
+            out.push(Block::Rule);
+            i += 1;
+            continue;
+        }
+
+        // Blockquote
+        if let Some(first_quote) = parse_blockquote_line(line) {
+            let mut runs = parse_inlines(first_quote);
+            i += 1;
+            while i < lines.len() {
+                if let Some(q) = parse_blockquote_line(lines[i]) {
+                    runs.push(InlineRun::LineBreak);
+                    runs.extend(parse_inlines(q));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push(Block::BlockQuote(runs));
+            continue;
+        }
+
+        // Unordered list item
+        if let Some(first) = parse_bullet_line(line) {
+            let mut text = first.to_owned();
+            i += 1;
+            while i < lines.len() && is_list_continuation(lines[i]) {
+                text.push(' ');
+                text.push_str(lines[i].trim());
+                i += 1;
+            }
+            out.push(Block::BulletItem(parse_inlines(&text)));
+            continue;
+        }
+
+        // Ordered list item
+        if let Some((num, first)) = parse_ordered_line(line) {
+            let mut text = first.to_owned();
+            i += 1;
+            while i < lines.len() && is_list_continuation(lines[i]) {
+                text.push(' ');
+                text.push_str(lines[i].trim());
+                i += 1;
+            }
+            out.push(Block::OrderedItem {
+                number: num,
+                runs: parse_inlines(&text),
+            });
+            continue;
+        }
+
+        // Pipe table (header + separator)
+        if i + 1 < lines.len() && is_table_row(line) && is_table_separator(lines[i + 1]) {
+            let headers = split_table_cells(line)
+                .into_iter()
+                .map(parse_inlines)
+                .collect();
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && is_table_row(lines[i]) {
+                rows.push(
+                    split_table_cells(lines[i])
+                        .into_iter()
+                        .map(parse_inlines)
+                        .collect(),
+                );
+                i += 1;
+            }
+            out.push(Block::Table { headers, rows });
+            continue;
+        }
+
+        // Paragraph (consume until blank or block opener)
+        let mut runs = parse_inlines(line);
+        i += 1;
+        while i < lines.len() {
+            let next = lines[i];
+            if next.trim().is_empty()
+                || parse_fence_open(next).is_some()
+                || parse_heading(next).is_some()
+                || is_horizontal_rule(next)
+                || parse_blockquote_line(next).is_some()
+                || parse_bullet_line(next).is_some()
+                || parse_ordered_line(next).is_some()
+                || (i + 1 < lines.len() && is_table_row(next) && is_table_separator(lines[i + 1]))
+            {
+                break;
+            }
+            runs.push(InlineRun::LineBreak);
+            runs.extend(parse_inlines(next));
+            i += 1;
+        }
+        out.push(Block::Paragraph(runs));
+    }
+}
+
+fn parse_fence_open(line: &str) -> Option<Option<String>> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("```")?;
+    let lang = rest.split_whitespace().next().unwrap_or("").trim();
+    if lang.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(lang.to_owned()))
+    }
+}
+
+fn is_fence_close(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("```") && trimmed.chars().all(|c| c == '`')
+}
+
+fn parse_heading(line: &str) -> Option<(u8, &str)> {
+    let bytes = line.as_bytes();
+    let mut hashes = 0usize;
+    while hashes < bytes.len() && hashes < 4 && bytes[hashes] == b'#' {
+        hashes += 1;
+    }
+    if hashes == 0 || hashes >= bytes.len() || !bytes[hashes].is_ascii_whitespace() {
+        return None;
+    }
+    let rest = line[hashes..].trim_start();
+    Some((hashes as u8, rest))
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut kind: Option<char> = None;
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        if c == ' ' || c == '\t' {
+            continue;
+        }
+        if matches!(c, '-' | '*' | '_') {
+            match kind {
+                None => {
+                    kind = Some(c);
+                    count += 1;
+                }
+                Some(k) if k == c => count += 1,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn parse_blockquote_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn parse_bullet_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let first = trimmed.as_bytes().first().copied()?;
+    if matches!(first, b'-' | b'*' | b'+') {
+        let rest = &trimmed[1..];
+        if rest.starts_with(' ') || rest.starts_with('\t') {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+fn parse_ordered_line(line: &str) -> Option<(u32, &str)> {
+    let trimmed = line.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == 0 || idx + 1 >= bytes.len() {
+        return None;
+    }
+    if !matches!(bytes[idx], b'.' | b')') || !matches!(bytes[idx + 1], b' ' | b'\t') {
+        return None;
+    }
+    let number = trimmed[..idx].parse::<u32>().ok()?;
+    Some((number, trimmed[idx + 1..].trim_start()))
+}
+
+fn is_list_continuation(line: &str) -> bool {
+    if !line.starts_with("  ") {
+        return false;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    parse_bullet_line(line).is_none()
+        && parse_ordered_line(line).is_none()
+        && parse_fence_open(line).is_none()
+        && parse_blockquote_line(line).is_none()
+}
+
+fn is_table_row(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= 3 && trimmed.starts_with('|') && trimmed.ends_with('|')
+}
+
+fn is_table_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    is_table_row(trimmed)
+        && trimmed.contains('-')
+        && trimmed
+            .chars()
+            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn split_table_cells(line: &str) -> Vec<&str> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or(trimmed);
+    inner.split('|').map(str::trim).collect()
+}
+
+/// Parses inline Markdown constructs: `` `code` ``, `**bold**`, `~~strike~~`,
+/// `*italic*`, and `[label](https://...)`.
+pub fn parse_inlines(text: &str) -> Vec<InlineRun> {
+    let mut runs: Vec<InlineRun> = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    let flush_plain = |runs: &mut Vec<InlineRun>, start: usize, end: usize| {
+        if start < end {
+            push_text(runs, &text[start..end]);
+        }
+    };
+
+    while i < len {
+        // 1. Inline code: `...`
+        if bytes[i] == b'`'
+            && let Some(rel_end) = text[i + 1..].find('`')
+            && rel_end > 0
+        {
+            flush_plain(&mut runs, plain_start, i);
+            let inner = &text[i + 1..i + 1 + rel_end];
+            runs.push(InlineRun::Code(inner.to_owned()));
+            i = i + 1 + rel_end + 1;
+            plain_start = i;
+            continue;
+        }
+
+        // 2. Bold: **...**
+        if i + 2 < len
+            && bytes[i] == b'*'
+            && bytes[i + 1] == b'*'
+            && let Some(rel_end) = text[i + 2..].find("**")
+            && rel_end > 0
+            && !text[i + 2..i + 2 + rel_end].contains('*')
+        {
+            flush_plain(&mut runs, plain_start, i);
+            runs.push(InlineRun::Bold(text[i + 2..i + 2 + rel_end].to_owned()));
+            i = i + 2 + rel_end + 2;
+            plain_start = i;
+            continue;
+        }
+
+        // 3. Strikethrough: ~~...~~
+        if i + 2 < len
+            && bytes[i] == b'~'
+            && bytes[i + 1] == b'~'
+            && let Some(rel_end) = text[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            flush_plain(&mut runs, plain_start, i);
+            runs.push(InlineRun::Strike(text[i + 2..i + 2 + rel_end].to_owned()));
+            i = i + 2 + rel_end + 2;
+            plain_start = i;
+            continue;
+        }
+
+        // 4. Italic: *...* with ASCII word-boundary guard
+        if bytes[i] == b'*' && (i + 1 >= len || bytes[i + 1] != b'*') {
+            let prev_ok = i == 0 || (!is_ascii_word(bytes[i - 1]) && bytes[i - 1] != b'*');
+            if prev_ok && let Some(rel_end) = text[i + 1..].find('*') && rel_end > 0 {
+                let close = i + 1 + rel_end;
+                let next_ok = close + 1 >= len || !is_ascii_word(bytes[close + 1]);
+                let inner = &text[i + 1..close];
+                if next_ok && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_plain(&mut runs, plain_start, i);
+                    runs.push(InlineRun::Italic(inner.to_owned()));
+                    i = close + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+
+        // 5. Link: [label](http://... | https://...)
+        if bytes[i] == b'['
+            && let Some((label, url, next_i)) = parse_link(text, i)
+        {
+            flush_plain(&mut runs, plain_start, i);
+            runs.push(InlineRun::Link {
+                label: label.to_owned(),
+                url: url.to_owned(),
+            });
+            i = next_i;
+            plain_start = i;
+            continue;
+        }
+
+        // Advance one UTF-8 char
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    flush_plain(&mut runs, plain_start, len);
+    runs
+}
+
+fn parse_link(text: &str, start: usize) -> Option<(&str, &str, usize)> {
+    let rest = &text[start + 1..];
+    let close_bracket = rest.find(']')?;
+    if close_bracket == 0 {
+        return None;
+    }
+    let after_bracket = &rest[close_bracket + 1..];
+    let url_part = after_bracket.strip_prefix('(')?;
+    let close_paren = url_part.find(')')?;
+    let label = &rest[..close_bracket];
+    let url = &url_part[..close_paren];
+    let valid_scheme = url.starts_with("http://") || url.starts_with("https://");
+    if !valid_scheme || url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let next_i = start + 1 + close_bracket + 2 + close_paren + 1;
+    Some((label, url, next_i))
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn push_text(runs: &mut Vec<InlineRun>, s: &str) {
+    if let Some(InlineRun::Text(last)) = runs.last_mut() {
+        last.push_str(s);
+    } else {
+        runs.push(InlineRun::Text(s.to_owned()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_blocks_and_inlines() {
+        let md = "\
+# Title
+
+Hello **bold**, *italic*, ~~old~~, `**code**`, and [docs](https://example.com/a).
+
+---
+
+> quoted line 1
+> quoted line 2
+
+- bullet one
+  continued
+- bullet two
+
+1. first
+2. second
+
+| Col A | Col B |
+| --- | --- |
+| 1 | `x` |
+
+```rust
+fn main() {
+    println!(\"<think>not stripped</think>\");
+}
+```
+";
+        let blocks = parse_assistant_message(md, None, false);
+        assert!(matches!(blocks[0], Block::Heading { level: 1, .. }));
+        assert!(matches!(blocks[1], Block::Paragraph(_)));
+        if let Block::Paragraph(ref runs) = blocks[1] {
+            assert!(runs.contains(&InlineRun::Bold("bold".into())));
+            assert!(runs.contains(&InlineRun::Italic("italic".into())));
+            assert!(runs.contains(&InlineRun::Strike("old".into())));
+            assert!(runs.contains(&InlineRun::Code("**code**".into())));
+            assert!(runs.contains(&InlineRun::Link {
+                label: "docs".into(),
+                url: "https://example.com/a".into(),
+            }));
+        }
+        assert!(blocks.contains(&Block::Rule));
+        assert!(blocks.iter().any(|b| matches!(b, Block::BlockQuote(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::BulletItem(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::OrderedItem { number: 2, .. })));
+        assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
+        let code = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::CodeBlock { lang, code, closed, .. } => Some((lang, code, closed)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(code.0.as_deref(), Some("rust"));
+        assert!(code.1.contains("<think>not stripped</think>"));
+        assert!(*code.2);
+    }
+
+    #[test]
+    fn parses_reasoning_and_streaming_think_tags() {
+        let blocks = parse_assistant_message("Answer here.", Some("Step 1"), true);
+        assert!(matches!(
+            &blocks[0],
+            Block::Think {
+                content,
+                char_count: 6,
+                complete: true
+            } if content == "Step 1"
+        ));
+
+        let streaming = parse_assistant_message("<think>still reasoning", None, true);
+        assert!(matches!(
+            &streaming[0],
+            Block::Think {
+                content,
+                complete: false,
+                ..
+            } if content == "still reasoning"
+        ));
+    }
+
+    #[test]
+    fn rejects_non_http_links_and_preserves_word_asterisks() {
+        let runs = parse_inlines("foo_bar*baz*qux [bad](javascript:alert(1))");
+        assert_eq!(
+            runs,
+            vec![InlineRun::Text("foo_bar*baz*qux [bad](javascript:alert(1))".into())]
+        );
+    }
+}
