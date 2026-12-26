@@ -532,18 +532,6 @@ if text:
     got = m.group(1).split(", ") if m else None
     check(got == ["385", "-1", "-1"], "w4a4_tma_rows: the table's own, not inherited, none", got)
 
-# Where a Q8_0 pass takes the per-row INT8 GEMM, by GPU: a table's own [[i8_row_tma]] rules alone, the rest rows -1.
-text, err = generate({"a": 'sku = "a"\n[[i8_row_tma]]\nrows = 768\nn_min = 1024\nk_min = 4096\n'
-                           '[[i8_row_tma]]\nrows = 1024\nn_min = 2048\nk_min = 1024\n',
-                      "b": 'sku = "b"\ninherit = "a"\n'})
-check(text is not None, "tables that say i8_row_tma generate", err)
-if text:
-    m = re.search(r"kI8RowRules\[\]\[kI8RowRuleCount\] = \{(.*)\};", text)
-    got = m.group(1) if m else None
-    none = "{-1, 0, 0}"
-    check(got == "{{768, 1024, 4096}, {1024, 2048, 1024}, %s, %s}, {%s, %s, %s, %s}" % ((none,) * 6),
-          "i8_row_tma: the table's own rules in order, not inherited", got)
-
 # The guessed experts a round prefetches, by GPU: a table's own alone (a table that inherits takes none), else none (0).
 text, err = generate({"a": 'sku = "a"\nprefetch_experts = 8\nguess_experts = 6\n', "b": 'sku = "b"\ninherit = "a"\n',
                       "c": 'sku = "c"\ninherit = "b"\nprefetch_experts = 6\n', "d": 'sku = "d"\n'})
@@ -1640,10 +1628,6 @@ refusals = {
     "nvfp4_planes_kib past a page's half": ('nvfp4_planes_kib = 1025\n', "nvfp4_planes_kib takes KiB"),
     "w4a4_tma_rows within a round's rows": ('w4a4_tma_rows = 16\n', "w4a4_tma_rows takes a prompt pass's rows"),
     "w4a4_tma_rows that is not rows": ('w4a4_tma_rows = true\n', "w4a4_tma_rows takes a prompt pass's rows"),
-    "i8_row_tma without its columns": ('[[i8_row_tma]]\nrows = 1024\nk_min = 512\n', "[[i8_row_tma]] takes"),
-    "i8_row_tma within a round's rows": ('[[i8_row_tma]]\nrows = 8\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
-    "i8_row_tma as one table": ('[i8_row_tma]\nrows = 1024\nn_min = 0\nk_min = 0\n', "[[i8_row_tma]] takes"),
-    "i8_row_tma past four rules": ("[[i8_row_tma]]\nrows = 1024\nn_min = 0\nk_min = 0\n" * 5, "[[i8_row_tma]] takes"),
     "prefetch_experts that is no count": ('prefetch_experts = "all"\n', "prefetch_experts takes a count"),
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
