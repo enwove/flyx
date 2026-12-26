@@ -86,8 +86,8 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
                                                              float* __restrict__ w_out,
                                                              const float* __restrict__ logit_bias,
                                                              const float* __restrict__ expert_scale) {
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.x, tid = threadIdx.x;
   const float* lr = logits + size_t(r) * E;
   auto lg = [&](int e) {
@@ -183,8 +183,8 @@ __global__ void __launch_bounds__(512)
                     int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
                     float* __restrict__ w_out, uint32_t* __restrict__ route_counts = nullptr,
                     const float* __restrict__ expert_scale = nullptr) {
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.x, tid = threadIdx.x;
   const int lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
   const bool valid = tid < E;
@@ -460,11 +460,11 @@ __global__ void __launch_bounds__(32)
                         float* __restrict__ w_out, uint32_t* __restrict__ route_counts,
                         const float* __restrict__ expert_scale) {
   __shared__ unsigned seen[256];  // the experts' counts, read while the router runs
-  pdl_trigger();
   if (route_counts)
     for (int e = threadIdx.x; e < E; e += 32) seen[e] = __ldcg(route_counts + e);
   __syncwarp();
   pdl_wait();
+  pdl_trigger();
   route_warp256<false>(logits, bias, int(blockIdx.x), E, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale,
                        idx_out, w_out, route_counts, seen, nullptr, nullptr, expert_scale);
 }
@@ -5001,7 +5001,7 @@ bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, i
 int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                            int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
                            bool q8_ready, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
-                           const ExpertGroupTable* gt_up, int grouped_in) {
+                           const ExpertGroupTable* gt_up, int grouped_in, bool act_ahead) {
   if (gt && (!gt->group_base || gt->group_experts <= 0))
     throw std::logic_error("moe_bank_gate_up_q8out: invalid ExpertGroupTable");
   if (gt_up && (!gt || !gt_up->group_base || gt_up->group_experts != gt->group_experts))
@@ -5038,8 +5038,9 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
       group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
     grouped = bm;
   }
+  const bool pdl_preload = act_ahead && q8_ready && rows == 1;
   ops->gu_q8out(x, ldx, W, eidx, rows, top_k, I, K, mact, q8_out, sc, mt, L,
-                moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, Wu, gt, gt_up);
+                moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, Wu, gt, gt_up, pdl_preload);
   return grouped;
 }
 

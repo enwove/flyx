@@ -100,21 +100,21 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
 void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                        MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                        bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
-                       const ExpertGroupTable* gt_up) {
+                       const ExpertGroupTable* gt_up, bool pdl_preload) {
   if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) ||
       sc->q8_capacity() < size_t(rows) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
   if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
     throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
-  // A lane's units in flight: two at one row (pure registers, 0 B dynamic SMEM: K = 2048's DRAM or PCIe latency
-  // hidden); at 2 to 16 rows two where the GPU's own table says (KernelOptions::moe_gu_units2), else one, which keeps
-  // the BT = 1/2/4 tiles' registers.  A lane sums the same units in the same order either way: the same bits.
+  // Single-pass C = 2 already holds 4 weight blocks in flight per warp at U = 1 (<= 64 regs/thread -> 2 CTAs/SM,
+  // fitting all 128 R = 1 CTAs in one wave on 70-SM GPUs); where the GPU's own table says KernelOptions::moe_gu_units2,
+  // U = 2 prefetches 2 units (8 blocks/warp) in flight.  A lane sums the same units in the same order: the same bits.
   if (opts(L).moe_gu_units2)
     launch_dp4a_q8_q8out<F, 2, 2>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
-                                  exact_situ, bank, W_up, gt, gt_up);
+                                  exact_situ, bank, W_up, gt, gt_up, pdl_preload);
   else
-    launch_dp4a_q8_q8out<F, 2, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
-                                  exact_situ, bank, W_up, gt, gt_up);
+    launch_dp4a_q8_q8out<F, 1, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
+                                  exact_situ, bank, W_up, gt, gt_up, pdl_preload);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.

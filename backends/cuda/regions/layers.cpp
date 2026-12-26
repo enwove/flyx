@@ -5309,6 +5309,7 @@ struct MoeRun {
            !f.router_bias_on_logits && E <= 512;
   }
   bool route_pass256 = false;
+  bool routed_here = false;
   int route_pregrouped = 0;
   MoeScratch msc16;
 
@@ -5672,6 +5673,7 @@ void MoeRun::route_experts(const float* r_rows) {
       moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
                 rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale, f.router_bias_on_logits);
     }
+    routed_here = true;
   }
 
   // The adapters' experts by their ids, which a mapped layer's routes are no longer once placed in slots
@@ -5872,7 +5874,8 @@ void MoeRun::resident_gate_up(const Slice& x, bool q8_in, Activations& a) {
     const MoeQ8Out act = act_q8(R);
     const MoeScratch down_sc = moe_down_scratch(*msc, act, R * K, I);
     if (moe_grouped_dp4a_takes(down, R, K, I, &down_sc, L)) {
-      a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, R, K, I, Hx, f.act, act, msc, L, q8_in);
+      a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, R, K, I, Hx, f.act, act, msc, L, q8_in, BankRange{},
+                                         nullptr, nullptr, nullptr, 0, x.whole && q8_in && routed_here && R == 1);
       a.set_in_act(down_sc);
       return;
     }
@@ -6202,7 +6205,8 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       if (all_dp4a() && dp4a_writes_q8(x.rows)) {
         const MoeQ8Out act = act_q8(x.rows);
         a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, x.rows, K, I, Hx, f.act, act, msc, L, q8_in,
-                                           BankRange{}, nullptr, &gt_gu, nullptr, route_pregrouped);
+                                           BankRange{}, nullptr, &gt_gu, nullptr, route_pregrouped,
+                                           x.whole && q8_in && routed_here && R == 1);
         a.set_in_act(moe_down_scratch(*msc, act, x.rows * K, I));
         return;
       }
@@ -6304,7 +6308,8 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
     if (dn_by == GroupedMoe::dp4a && rv.b.moe_act && moe_dp4a_q8out_takes(gate, rows, K, I, Hx, msc, L, &up)) {
       const MoeQ8Out act = act_q8(rows);
       a.grouped = moe_bank_gate_up_q8out(x.in, Hx, gate, x.idx, rows, K, I, Hx, f.act, act, msc, L, q8_in, BankRange{},
-                                         &up, &gt_gu, &gt_up, route_pregrouped);
+                                         &up, &gt_gu, &gt_up, route_pregrouped,
+                                         x.whole && q8_in && routed_here && R == 1);
       a.set_in_act(moe_down_scratch(*msc, act, rows * K, I));
       return;
     }
