@@ -301,7 +301,7 @@ Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n) {
 
 namespace {
 
-// The inputs, outputs and adapter list of an attention block: q, [gate if FLYX_GATE_SEPARATE], k, v, o.
+// The inputs, outputs and adapter list of an attention block: q, k, v, [gate if FLYX_GATE_SEPARATE], o.
 int attn_adapters_spec(const flyx_attn_block& b, flyx_lora l[5], int in[5], int out[5]) {
   return interfaces::adapter_sizing::attn_loras(b, l, in, out);
 }
@@ -884,12 +884,12 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
                           !a.gate && b.sinks < 0 && !any_lora(attn_l, attn_n)),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
   // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
-  // q's rows (FLYX_GATE_SEPARATE: the layout FLYX_GATE_AFTER_Q gives the kernels)
+  // k|v (FLYX_GATE_SEPARATE: keeping q|k|v contiguous so shared-quant q/k/v merge into one BlockMat run)
   std::vector<int> in_ws{b.q};
   std::vector<WeightLoader::RowOrder> in_rows{q_rows};
-  if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
   if (!a.kv_shared) in_ws.push_back(b.k), in_rows.push_back(k_rows);
   if (!a.kv_shared && !a.v_from_k) in_ws.push_back(b.v), in_rows.emplace_back();
+  if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
   // A DSA indexer's key projection reads the block's input as q, k and v do: its rows after theirs, one GEMM
   // (backends/common/target_stacks.h)
   const bool dsa = b.has_indexer && b.index_mode == FLYX_INDEX_DSA;
@@ -2531,10 +2531,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         // as attention(): q alone where the block reads another's K/V, q|k where v is k's projection (n_in's rows)
         a.kv_shared = x.kv_shared != 0;
         a.v_from_k = x.v_from_k != 0;
-        std::vector<int> in_ws{x.q};  // as attention(): a gate weight of its own after q's rows
-        if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
+        std::vector<int> in_ws{x.q};  // as attention(): a gate weight of its own after k|v
         if (!a.kv_shared) in_ws.push_back(x.k);
         if (!a.kv_shared && !a.v_from_k) in_ws.push_back(x.v);
+        if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
         const bool dsa = x.has_indexer && x.index_mode == FLYX_INDEX_DSA;  // as attention(): index_k's rows in w_in
         if (dsa) in_ws.push_back(x.index_k), a.dsa_key = x.index_dim;
         a.w_in = shape_lin_quant(d, o, in_ws, q);
@@ -3226,9 +3226,9 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       // order (pack_rows), none of the core's reads (including rot_dim == 0 global NoPE layers)
       const bool interleaved = b.attn.rope_kind == FLYX_ROPE_INTERLEAVED;
       if (!interleaved) q(b.attn.q);
-      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (!interleaved) q(b.attn.k);
       q(b.attn.v);
+      if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {  // index_k in w_in; index_w apart
         q(b.attn.index_k); q(b.attn.o); q(b.attn.index_q); q(b.attn.index_w);
       } else {

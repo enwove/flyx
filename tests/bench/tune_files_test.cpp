@@ -124,11 +124,12 @@ void test_gguf_separate_gate_and_mlp_stacking(const std::filesystem::path& dir) 
       make_gguf_t("blk.0.ffn_gate.weight", kGgmlQ4_K, 512, 256),
       make_gguf_t("blk.0.ffn_up.weight", kGgmlQ4_K, 512, 256),
       make_gguf_t("blk.0.ffn_down.weight", kGgmlQ4_K, 256, 512),
-      // Mixed quant layer: q+gate IQ3_XXS, k+v Q8_0; gate IQ3_XXS, up Q4_K (must stay separate runs).
-      make_gguf_t("blk.1.attn_q.weight", kGgmlIQ3_XXS, 128, 256),
+      // Mixed quant layer (Muse Glimmer UD-IQ2_M / UD-IQ3_XXS pattern): q/k/v Q4_K merge into one 192x256 run and
+      // attn_gate IQ3_XXS is a single 128x256 run; gate IQ3_XXS, up Q4_K (must stay separate runs).
+      make_gguf_t("blk.1.attn_q.weight", kGgmlQ4_K, 128, 256),
       make_gguf_t("blk.1.attn_gate.weight", kGgmlIQ3_XXS, 128, 256),
-      make_gguf_t("blk.1.attn_k.weight", kGgmlQ8_0, 32, 256),
-      make_gguf_t("blk.1.attn_v.weight", kGgmlQ8_0, 32, 256),
+      make_gguf_t("blk.1.attn_k.weight", kGgmlQ4_K, 32, 256),
+      make_gguf_t("blk.1.attn_v.weight", kGgmlQ4_K, 32, 256),
       make_gguf_t("blk.1.ffn_gate.weight", kGgmlIQ3_XXS, 512, 256),
       make_gguf_t("blk.1.ffn_up.weight", kGgmlQ4_K, 512, 256),
   };
@@ -140,13 +141,13 @@ void test_gguf_separate_gate_and_mlp_stacking(const std::filesystem::path& dir) 
   // Untied embedding skipped; output head kept.
   check(count_triple(ms, FLYX_DT_GGML_Q4_K, 1024, 256) == 1, "only blk.0 ffn_gate+up is 1024x256 Q4_K (not embd)");
   check(count_triple(ms, FLYX_DT_GGML_Q8_0, 1024, 256) == 1, "output.weight kept");
-  // Layer 0 stacked shapes: attn q|gate|k|v = 320x256, ffn gate|up = 1024x256.
-  check(count_triple(ms, FLYX_DT_GGML_Q4_K, 320, 256) == 1, "layer 0 attn_q+gate+k+v stacked to 320x256");
+  // Layer 0 stacked shapes: attn q|k|v|gate = 320x256, ffn gate|up = 1024x256.
+  check(count_triple(ms, FLYX_DT_GGML_Q4_K, 320, 256) == 1, "layer 0 attn_q+k+v+gate stacked to 320x256");
   check(count_triple(ms, FLYX_DT_GGML_Q4_K, 256, 256) == 1, "layer 0 attn_output unstacked 256x256");
   check(count_triple(ms, FLYX_DT_GGML_Q4_K, 256, 512) == 1, "layer 0 ffn_down unstacked 256x512");
-  // Layer 1 mixed runs: IQ3_XXS 256x256 (q+gate) + Q8_0 64x256 (k+v); gate/up separate runs.
-  check(count_triple(ms, FLYX_DT_GGML_IQ3_XXS, 256, 256) == 1, "layer 1 attn_q+gate run 256x256 IQ3_XXS");
-  check(count_triple(ms, FLYX_DT_GGML_Q8_0, 64, 256) == 1, "layer 1 attn_k+v run 64x256 Q8_0");
+  // Layer 1 mixed runs: Q4_K 192x256 (q+k+v merged) + IQ3_XXS 128x256 (gate); gate/up separate runs.
+  check(count_triple(ms, FLYX_DT_GGML_Q4_K, 192, 256) == 1, "layer 1 attn_q+k+v merged run 192x256 Q4_K");
+  check(count_triple(ms, FLYX_DT_GGML_IQ3_XXS, 128, 256) == 1, "layer 1 attn_gate run 128x256 IQ3_XXS");
   check(count_triple(ms, FLYX_DT_GGML_IQ3_XXS, 512, 256) == 1, "layer 1 ffn_gate kept as IQ3_XXS run");
   check(count_triple(ms, FLYX_DT_GGML_Q4_K, 512, 256) == 1, "layer 1 ffn_up kept as Q4_K run");
   check(ms.size() == 9, "exact matrix count for muse_like.gguf");
@@ -337,7 +338,7 @@ void test_cli_shape_parsing_and_labels() {
   check(!parse_gemm_shape_arg("gemm,blocks_round", 0, &fmt, &N, &K, &err), "family list ignored");
 
   check(matrix_role_label("blk.12.ffn_gate+up") == "ffn_gate+up", "role strips blk.N.");
-  check(matrix_role_label("blk.0.attn_q+gate+k+v") == "attn_q+gate+k+v", "role keeps stacked attn label");
+  check(matrix_role_label("blk.0.attn_q+k+v+gate") == "attn_q+k+v+gate", "role keeps stacked attn label");
   check(matrix_role_label("blk.0.attn_output.weight") == "attn_output", "role strips .weight");
   check(matrix_role_label("target.L3.mlp.gate+up") == "mlp.gate+up", "role strips target.LN.");
   check(matrix_role_label("model.layers.2.mlp_gate+up") == "mlp_gate+up", "role strips model.layers.N.");

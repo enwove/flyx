@@ -18,11 +18,11 @@ namespace flyx::backends {
 template <class Fn>
 void for_each_target_stack(const flyx_block& b, Fn&& fn) {
   switch (b.kind) {
-    case FLYX_BLOCK_ATTN: {  // a gate weight of its own (FLYX_GATE_SEPARATE) after q's rows
+    case FLYX_BLOCK_ATTN: {  // a gate weight of its own (FLYX_GATE_SEPARATE) after k|v so q|k|v stay contiguous
       const bool dsa = b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA;
       const int key = dsa ? b.attn.index_k : -1;  // -1: no member (a stack takes the weights >= 0)
       if (b.attn.gate == FLYX_GATE_SEPARATE)
-        fn(std::initializer_list<int>{b.attn.q, b.attn.gate_w, b.attn.k, b.attn.v, key});
+        fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v, b.attn.gate_w, key});
       else
         fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v, key});
       if (b.attn.has_indexer && !dsa) fn(std::initializer_list<int>{b.attn.index_q, b.attn.index_k});

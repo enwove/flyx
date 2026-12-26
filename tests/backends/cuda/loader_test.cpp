@@ -2063,14 +2063,14 @@ void variable_rank_adapters_sizing() {
               attn_a.max_rank == max_padded_rank(attn_l, 4),
           "shape_adapters(attn) matches adapter_sizing");
 
-  // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, gate, k, v, o) with mixed ranks and rank-0 k.
-  const flyx_lora sep_l[5] = {mk(3, 2.f), mk(5, 1.25f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
+  // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
+  const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
   const Adapters sep_a = shape_adapters(sep_l, 5);
   require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
           "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
-  require(sep_a.rank[0] == 8 && sep_a.rank[1] == 8 && sep_a.rank[2] == 0 && sep_a.rank[3] == 16 && sep_a.rank[4] == 16 &&
-              sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 16 && sep_a.u_off[3] == 16 &&
-              sep_a.scale[0] == 2.f && sep_a.scale[1] == 1.25f && sep_a.scale[3] == 0.5f && sep_a.scale[4] == 1.5f,
+  require(sep_a.rank[0] == 8 && sep_a.rank[1] == 0 && sep_a.rank[2] == 16 && sep_a.rank[3] == 8 && sep_a.rank[4] == 16 &&
+              sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
+              sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
   require(sep_a.in_rank == in_padded_rank(sep_l, 4) && sep_a.out_rank == out_padded_rank(sep_l[4]) &&
               sep_a.max_rank == max_padded_rank(sep_l, 5),
@@ -5192,6 +5192,203 @@ void native_nvfp4_head() {
   require(h.w && !h.wn.q && bytes == widened, "a clustered assistant head keeps its bf16 rows");
 }
 
+// FLYX_GATE_SEPARATE stacks w_in as [q | k | v | gate] so shared-quant q/k/v merge into one contiguous BlockMat run
+// (2 segments [Q4_K(q+k+v), IQ3_XXS(gate)] instead of 3), while fused-gate layouts (FLYX_GATE_AFTER_Q,
+// FLYX_GATE_PER_HEAD) keep [q | gate | k | v], and dense + packed LoRA metadata follow [q, k, v, gate, o].
+void separate_gate_qkv_packing() {
+  constexpr int H = 256, NH = 4, NKV = 2, HD = 64, Q = NH * HD, KV = NKV * HD;
+  std::deque<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  auto add_blk = [&](const char* name, int32_t dt, int rows, int cols) {
+    const int32_t bv = flyx_block_values(dt), bb = flyx_block_bytes(dt);
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dt;
+    v.ndim = 2;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.nbytes = uint64_t(rows) * uint64_t(cols / bv) * uint64_t(bb);
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_Q8, 0});
+    return int(weights.size()) - 1;
+  };
+  auto add_mat = [&](const char* name, int32_t dt, int rows, int cols) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dt;
+    v.ndim = 2;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.nbytes = flyx_dtype_is_lora_packed(dt) ? uint64_t(rows) * uint64_t(flyx_lora_packed_row_bytes(dt, cols))
+                                             : uint64_t(rows) * uint64_t(cols) * 2ull;
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+    return int(weights.size()) - 1;
+  };
+  auto add_vec = [&](const char* name, int n) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = FLYX_DT_F32;
+    v.ndim = 1;
+    v.shape[0] = n;
+    v.nbytes = uint64_t(n) * sizeof(float);
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+    return int(weights.size()) - 1;
+  };
+
+  const int w_norm = add_vec("attn_norm.weight", H);
+  const int w_qnorm = add_vec("attn_q_norm.weight", HD);
+  const int w_knorm = add_vec("attn_k_norm.weight", HD);
+  const int w_q = add_blk("attn_q.weight", FLYX_DT_GGML_Q4_K, Q, H);
+  const int w_q_fused = add_blk("attn_q_fused.weight", FLYX_DT_GGML_Q4_K, 2 * Q, H);
+  const int w_k = add_blk("attn_k.weight", FLYX_DT_GGML_Q4_K, KV, H);
+  const int w_v = add_blk("attn_v.weight", FLYX_DT_GGML_Q4_K, KV, H);
+  const int w_gate = add_blk("attn_gate.weight", FLYX_DT_GGML_IQ3_XXS, Q, H);
+  const int w_o = add_blk("attn_output.weight", FLYX_DT_GGML_Q4_K, H, Q);
+
+  flyx_state kv{};
+  kv.kind = FLYX_STATE_KV;
+  kv.layers = 1;
+  kv.n_kv = NKV;
+  kv.head_dim = HD;
+
+  auto make_attn = [&](int gate_mode, int rope_kind, int rot_dim) {
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blk.attn;
+    a.hidden = H;
+    a.n_heads = NH;
+    a.n_kv = NKV;
+    a.head_dim = HD;
+    a.rot_dim = rot_dim;
+    a.gate = gate_mode;
+    a.theta = 10000.0;
+    a.norm = flyx_norm{w_norm, 0, 0.0, 1e-6};
+    a.q_norm = flyx_norm{w_qnorm, 0, 0.0, 1e-6};
+    a.k_norm = flyx_norm{w_knorm, 0, 0.0, 1e-6};
+    a.post_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.q = (gate_mode == FLYX_GATE_AFTER_Q || gate_mode == FLYX_GATE_PER_HEAD) ? w_q_fused : w_q;
+    a.k = w_k;
+    a.v = w_v;
+    a.o = w_o;
+    a.kv = 0;
+    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+    a.index_q = a.index_k = a.index_state = a.index_w = -1;
+    a.index_q_norm = a.index_k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.index_q_in = a.index_k_out = flyx_vnorm{0, -1, -1, 0, 0.0, 0.0};
+    a.rope_kind = rope_kind;
+    a.gate_w = gate_mode == FLYX_GATE_SEPARATE ? w_gate : -1;
+    for (int i = 0; i < 4; ++i) a.lora[i] = flyx_lora{-1, -1, 0, 0.f, -1, -1, 0, 0};
+    a.gate_lora = flyx_lora{-1, -1, 0, 0.f, -1, -1, 0, 0};
+    return blk;
+  };
+  auto bind_attn = [&](flyx_block blk) -> AttnBlock {
+    flyx_model_desc desc{};
+    desc.hidden = H;
+    desc.vocab = 64;
+    desc.n_weights = int32_t(weights.size());
+    desc.weights = weights.data();
+    desc.n_states = 1;
+    desc.states = &kv;
+    desc.n_blocks = 1;
+    desc.blocks = &blk;
+    BackendOptions opts;
+    flyx_bmodel m(opts);
+    m.hidden = H;
+    const StateMap sm = bind_states(&m, desc);
+    WeightLoader loader(&m, desc);
+    SlabSink sink{};
+    sink.measure_only = true;
+    m.slab_sink = &sink;
+    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr, -1,
+                                    nullptr);
+    m.slab_sink = nullptr;
+    return std::get<AttnBlock>(bound);
+  };
+
+  // 1. Muse Glimmer separate gate (both sliding interleaved RoPE and global NoPE): q|k|v merge into one Q4_K run.
+  for (int rot : {HD, 0}) {
+    const AttnBlock a = bind_attn(make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, rot));
+    require(a.gate && a.separate_gate, "FLYX_GATE_SEPARATE sets gate and separate_gate");
+    require(a.w_in.blk.size() == 2 && a.w_in.blk[0].dtype == FLYX_DT_GGML_Q4_K && a.w_in.blk[0].rows == Q + 2 * KV &&
+                a.w_in.blk[1].dtype == FLYX_DT_GGML_IQ3_XXS && a.w_in.blk[1].rows == Q,
+            "FLYX_GATE_SEPARATE merges q|k|v into one Q4_K segment followed by IQ3_XXS gate (2 segments, not 3)");
+    require(a.k_off() == Q && a.v_off() == Q + KV && a.gate_off() == Q + 2 * KV && a.n_in() == 2 * Q + 2 * KV,
+            "FLYX_GATE_SEPARATE column offsets match [q | k | v | gate]");
+  }
+
+  // 2. Dense BF16 LoRA on FLYX_GATE_SEPARATE: upload order [q, k, v, gate, o] matches w_in.
+  {
+    flyx_block blk = make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, HD);
+    auto bf16_lora = [&](int r, int in_d, int out_d, float s) {
+      return flyx_lora{add_mat("a", FLYX_DT_BF16, r, in_d), add_mat("b", FLYX_DT_BF16, out_d, r), r, s, -1, -1, 0, 0};
+    };
+    blk.attn.lora[FLYX_LIN_Q] = bf16_lora(3, H, Q, 2.f);
+    blk.attn.lora[FLYX_LIN_V] = bf16_lora(16, H, KV, 0.5f);
+    blk.attn.gate_lora = bf16_lora(5, H, Q, 1.25f);
+    blk.attn.lora[FLYX_LIN_O] = bf16_lora(9, Q, H, 1.5f);
+    const AttnBlock a = bind_attn(blk);
+    require(!a.lora.packed && a.lora.n_in == 4 && a.lora.in_rank == 32 && a.lora.out_rank == 16 &&
+                a.out_lora_index() == 4,
+            "FLYX_GATE_SEPARATE dense LoRA totals");
+    require(a.lora.rank[0] == 8 && a.lora.rank[1] == 0 && a.lora.rank[2] == 16 && a.lora.rank[3] == 8 &&
+                a.lora.rank[4] == 16 && a.lora.u_off[0] == 0 && a.lora.u_off[1] == 8 && a.lora.u_off[2] == 8 &&
+                a.lora.u_off[3] == 24 && a.lora.scale[0] == 2.f && a.lora.scale[2] == 0.5f &&
+                a.lora.scale[3] == 1.25f && a.lora.scale[4] == 1.5f,
+            "FLYX_GATE_SEPARATE dense LoRA follows [q, k, v, gate, o] order");
+  }
+
+  // 3. Packed 4-bit + 8-bit LoRA on FLYX_GATE_SEPARATE: upload order [q, k, v, gate, o] matches w_in.
+  {
+    flyx_block blk = make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, HD);
+    auto p48_lora = [&](int r4, int r8, int in_d, int out_d, float s) {
+      if (r4 == 0)
+        return flyx_lora{add_mat("a8", FLYX_DT_LORA_Q8_64, r8, in_d), add_mat("b8", FLYX_DT_LORA_Q8_64, r8, out_d), r8,
+                         s, -1, -1, 0, 0};
+      const int a4 = add_mat("a4", FLYX_DT_LORA_Q4_64, r4, in_d), b4 = add_mat("b4", FLYX_DT_LORA_Q4_64, r4, out_d);
+      if (r8 == 0) return flyx_lora{a4, b4, r4, s, -1, -1, 0, 0};
+      return flyx_lora{a4, b4, r4, s, add_mat("a8", FLYX_DT_LORA_Q8_64, r8, in_d),
+                       add_mat("b8", FLYX_DT_LORA_Q8_64, r8, out_d), r8, 0};
+    };
+    blk.attn.lora[FLYX_LIN_Q] = p48_lora(3, 1, H, Q, 2.f);
+    blk.attn.lora[FLYX_LIN_V] = p48_lora(0, 2, H, KV, 0.5f);
+    blk.attn.gate_lora = p48_lora(5, 0, H, Q, 1.25f);
+    blk.attn.lora[FLYX_LIN_O] = p48_lora(4, 1, Q, H, 1.5f);
+    const AttnBlock a = bind_attn(blk);
+    require(a.lora.packed && a.lora.n_in == 4 && a.lora.in_rank4 == 8 && a.lora.in_rank8 == 3 && a.lora.in_rank == 11 &&
+                a.lora.out_rank4 == 4 && a.lora.out_rank8 == 1 && a.out_lora_index() == 4,
+            "FLYX_GATE_SEPARATE packed LoRA totals");
+    require(a.lora.rank4[0] == 3 && a.lora.rank8[0] == 1 && a.lora.rank[1] == 0 && a.lora.rank4[2] == 0 &&
+                a.lora.rank8[2] == 2 && a.lora.rank4[3] == 5 && a.lora.rank8[3] == 0 && a.lora.u_off4[0] == 0 &&
+                a.lora.u_off4[1] == 3 && a.lora.u_off4[2] == 3 && a.lora.u_off4[3] == 3 && a.lora.u_off8[0] == 0 &&
+                a.lora.u_off8[1] == 1 && a.lora.u_off8[2] == 1 && a.lora.u_off8[3] == 3,
+            "FLYX_GATE_SEPARATE packed LoRA follows [q, k, v, gate, o] order");
+  }
+
+  // 4. Fused gate layouts (FLYX_GATE_AFTER_Q, FLYX_GATE_PER_HEAD) keep [q | gate | k | v] untouched.
+  for (int gm : {int(FLYX_GATE_AFTER_Q), int(FLYX_GATE_PER_HEAD)}) {
+    const AttnBlock a = bind_attn(make_attn(gm, FLYX_ROPE_PLAIN, HD));
+    require(a.gate && !a.separate_gate && a.w_in.blk.size() == 1 && a.w_in.blk[0].rows == 2 * Q + 2 * KV &&
+                a.k_off() == 2 * Q && a.v_off() == 2 * Q + KV && a.gate_off() == Q && a.n_in() == 2 * Q + 2 * KV,
+            "fused gate modes keep [q | gate | k | v] layout untouched");
+  }
+
+  // 5. Ungated attention and v_from_k offset invariants.
+  {
+    const AttnBlock a = bind_attn(make_attn(FLYX_GATE_NONE, FLYX_ROPE_PLAIN, HD));
+    require(!a.gate && !a.separate_gate && a.k_off() == Q && a.v_off() == Q + KV && a.n_in() == Q + 2 * KV,
+            "ungated attention offsets untouched");
+    AttnBlock sep_vfk = a;
+    sep_vfk.gate = true;
+    sep_vfk.separate_gate = true;
+    sep_vfk.v_from_k = true;
+    require(sep_vfk.k_off() == Q && sep_vfk.v_off() == Q && sep_vfk.gate_off() == Q + KV &&
+                sep_vfk.n_in() == 2 * Q + KV,
+            "separate gate + v_from_k offsets keep gate after k");
+  }
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -7991,6 +8188,7 @@ int main(int argc, char** argv) {
     packed_drafter(false);
     packed_drafter(true);
     native_nvfp4_head();
+    separate_gate_qkv_packing();
     tuning_loop_gate();
     held_labels();
     env_aliases();
