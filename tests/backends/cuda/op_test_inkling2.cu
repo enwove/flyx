@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <vector>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
@@ -3268,8 +3269,8 @@ void test_moe_down_half_warp() {
 
   struct HalfCase {
     int dtype;
-    std::initializer_list<int> ks;
-    std::initializer_list<int> hs;
+    std::vector<int> ks;
+    std::vector<int> hs;
   };
   const HalfCase cases[] = {
       {FLYX_DT_GGML_Q8_0, {512, 256, 128}, {2048, 27, 131}},

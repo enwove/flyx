@@ -753,8 +753,8 @@ __global__ void __launch_bounds__(32 * 16)
 // kMoeDp4aTypes (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S) whose block/shuffle groups (<= 8 lanes) stay inside
 // each 16-lane half-warp.
 template <class F, int C, int BT, int WARPS, bool PDL_PRELOAD = false, class Local = EmptyLocal>
-__device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local& local, const int8_t* __restrict__ q8_a,
-                                                   const float* __restrict__ q8_d, const float* __restrict__ q8_s,
+__device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local& local, const int8_t* q8_a,
+                                                   const float* q8_d, const float* q8_s,
                                                    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
                                                    const float* __restrict__ RS, int N_exp, int K, int e, int nb,
                                                    const int* pids, float* __restrict__ out, int ld_out) {
@@ -895,12 +895,11 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
 }
 
 template <class F, bool DIRECT_R1, int C, bool PDL_PRELOAD, class Local>
-__device__ __forceinline__ void moe_dp4a_half_body(const Tables& T, const Local& local,
-                                                   const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-                                                   const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
+__device__ __forceinline__ void moe_dp4a_half_body(const Tables& T, const Local& local, const int8_t* q8_a,
+                                                   const float* q8_d, const float* q8_s, const uint8_t* __restrict__ W,
                                                    const uint16_t* __restrict__ D, const float* __restrict__ RS,
                                                    int N_exp, int K, int e, const MoeTask& tk, int pid_r1,
-                                                   const int* __restrict__ pairs, float* __restrict__ out, int ld_out) {
+                                                   const int* pairs, float* __restrict__ out, int ld_out) {
   constexpr int WARPS = kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps;
   (void)tk;
   (void)pid_r1;
@@ -910,13 +909,13 @@ __device__ __forceinline__ void moe_dp4a_half_body(const Tables& T, const Local&
   } else {
     const int nb = tk.nb;
     if (nb == 1) {
-      const int pid = __ldg(pairs + tk.p0);
+      const int pid = pairs[tk.p0];
       moe_dp4a_tile_half<F, C, 1, WARPS, PDL_PRELOAD>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, 1, &pid, out,
                                                       ld_out);
       return;
     }
     if (nb == 2) {
-      const int pids2[2] = {__ldg(pairs + tk.p0), __ldg(pairs + tk.p0 + 1)};
+      const int pids2[2] = {pairs[tk.p0], pairs[tk.p0 + 1]};
       moe_dp4a_tile_half<F, C, 2, WARPS, PDL_PRELOAD>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, 2, pids2, out,
                                                       ld_out);
       return;
@@ -924,7 +923,7 @@ __device__ __forceinline__ void moe_dp4a_half_body(const Tables& T, const Local&
     constexpr int BT = 4;
     int pids[BT];
 #pragma unroll
-    for (int b = 0; b < BT; ++b) pids[b] = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
+    for (int b = 0; b < BT; ++b) pids[b] = b < nb ? pairs[tk.p0 + b] : 0;
     moe_dp4a_tile_half<F, C, BT, WARPS, PDL_PRELOAD>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, nb, pids, out,
                                                      ld_out);
   }
@@ -936,13 +935,11 @@ __device__ __forceinline__ void moe_dp4a_half_body(const Tables& T, const Local&
 // CTA resolves its expert and issues the first CS columns' W/D/RS loads into registers before pdl_wait().
 template <class F, bool DIRECT_R1, int C, bool PDL_PRELOAD = false>
 __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps))
-    k_moe_blocks_q8_dp4a_half(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-                              const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
-                              const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int K,
-                              const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
-                              const int* __restrict__ n_tasks, const int* __restrict__ pairs,
-                              float* __restrict__ out, int ld_out, int bank_first, int bank_count,
-                              ExpertGroupTable gt) {
+    k_moe_blocks_q8_dp4a_half(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+                              const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+                              const float* __restrict__ RS, int N_exp, int K, const int* eidx, const MoeTask* tasks,
+                              const int* n_tasks, const int* pairs, float* __restrict__ out, int ld_out,
+                              int bank_first, int bank_count, ExpertGroupTable gt) {
   if constexpr (!PDL_PRELOAD) {
     pdl_wait();
     pdl_trigger();

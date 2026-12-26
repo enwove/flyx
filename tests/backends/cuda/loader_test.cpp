@@ -5406,10 +5406,13 @@ void env_aliases() {
                                      std::pair{"moe_down_half=4", 4}}) {
       BackendOptions o;
       std::string err;
-      if (parse_options(text, &o, &err))
-        require(o.kernels.moe_down_half == want && describe(o) == text, text);
-      else
-        require(err.find("FLYX_TUNE_CANDIDATES=ON") != std::string::npos, (std::string(text) + ": " + err).c_str());
+      const bool ok = parse_options(text, &o, &err);
+#if FLYX_TUNE_CANDIDATES
+      require(ok && o.kernels.moe_down_half == want && describe(o) == text, (std::string(text) + ": " + err).c_str());
+#else
+      (void)want;
+      require(!ok && err.find("FLYX_TUNE_CANDIDATES=ON") != std::string::npos, (std::string(text) + ": " + err).c_str());
+#endif
     }
   }
 
