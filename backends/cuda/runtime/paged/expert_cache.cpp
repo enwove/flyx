@@ -189,8 +189,8 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     ++c.route_reads;
   }
   const uint32_t* prompt = nullptr;
-  if (st.hist_cached_for_gather && st.host_hist_pinned && li < st.hist_offsets.size() && el.route_histogram)
-    prompt = st.host_hist_pinned + st.hist_offsets[li];
+  if (st.hist_cached_for_gather && st.host_hist_pinned.data && li < st.hist_offsets.size() && el.route_histogram)
+    prompt = st.host_hist_pinned.data + st.hist_offsets[li];
   std::vector<uint32_t> routed(size_t(E), 0), used(size_t(E), 0);
   for (int e = 0; prompt && e < E; ++e) {
     routed[size_t(e)] = prompt[e] - l.prompt_seen[size_t(e)];

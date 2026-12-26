@@ -43,10 +43,7 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
 
   if (eligible.empty() || !req.pinned_budget.capped()) {
     out.feasible = true;
-    for (const auto& c : eligible) {
-      out.pinned_assigned_bytes += c.logical_bytes;
-      out.total_pinned_benefit_ms += c.pinned_benefit_ms;
-    }
+    for (const auto& c : eligible) out.pinned_assigned_bytes += c.logical_bytes;
     return out;
   }
 
@@ -162,7 +159,6 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
       out.estimated_ring_bytes = ring_bytes;
       out.pinned_assigned_bytes = pinned_b;
       out.pageable_assigned_bytes = pageable_b;
-      out.total_pinned_benefit_ms = benefit_ms;
       out.is_pageable = std::move(cand_pg);
     }
   }
@@ -305,36 +301,23 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
   for (const SpillKey& k : order) {
     const size_t i = k.index;
     const HostTierCandidate& c = list[i];
-    uint64_t delta = 0;
-    if (c.arena_group >= 0) {
-      const int slot = cand_slot[i];
-      const GroupAcc before = pinned_groups[size_t(slot)];
-      GroupAcc after = before;
-      after.logical += c.logical_bytes;
-      after.aligned_sum += c.aligned_granule_bytes;
-      ++after.count;
+    const int slot = c.arena_group >= 0 ? cand_slot[i] : -1;
+    GroupAcc after;
+    uint64_t delta = c.aligned_granule_bytes;
+    if (slot >= 0) {
+      const GroupAcc& before = pinned_groups[size_t(slot)];
+      after = {before.logical + c.logical_bytes, before.aligned_sum + c.aligned_granule_bytes, before.count + 1};
       const uint64_t cost_before = group_physical_cost(slot, before);
       const uint64_t cost_after = group_physical_cost(slot, after);
       delta = cost_after > cost_before ? (cost_after - cost_before) : 0;
-      if (c.must_be_pinned || req.pinned_budget.holds(used_pinned + delta)) {
-        pinned_groups[size_t(slot)] = after;
-        used_pinned += delta;
-        out.is_pageable[size_t(c.id)] = 0;
-      } else {
-        out.is_pageable[size_t(c.id)] = 1;
-        out.spilled_logical_bytes += c.logical_bytes;
-        ++out.spilled_count;
-      }
+    }
+    if (c.must_be_pinned || req.pinned_budget.holds(used_pinned + delta)) {
+      if (slot >= 0) pinned_groups[size_t(slot)] = after;
+      used_pinned += delta;
+      out.is_pageable[size_t(c.id)] = 0;
     } else {
-      delta = c.aligned_granule_bytes;
-      if (c.must_be_pinned || req.pinned_budget.holds(used_pinned + delta)) {
-        used_pinned += delta;
-        out.is_pageable[size_t(c.id)] = 0;
-      } else {
-        out.is_pageable[size_t(c.id)] = 1;
-        out.spilled_logical_bytes += c.logical_bytes;
-        ++out.spilled_count;
-      }
+      out.is_pageable[size_t(c.id)] = 1;
+      ++out.spilled_count;
     }
   }
 

@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/launchers/attention.cuh"
@@ -635,6 +636,63 @@ __global__ void k_selector_take(const DevParams* P, const int* cand, int k, cons
   }
 }
 
+__device__ __forceinline__ float tree_calib_a(const flyx_tree_calibration* calib, int d) {
+  const int at_d = d < FLYX_MAX_ROWS - 1 ? d : FLYX_MAX_ROWS - 1;
+  return calib ? fminf(fmaxf(calib->a[at_d], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
+}
+
+__device__ __forceinline__ float tree_calib_b(const flyx_tree_calibration* calib, int d) {
+  const int at_d = d < FLYX_MAX_ROWS - 1 ? d : FLYX_MAX_ROWS - 1;
+  return calib ? fminf(fmaxf(calib->b[at_d], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+}
+
+__device__ __forceinline__ float tree_edge_from_lq(float lq, float ca, float cb) {
+  float edge = -INFINITY;
+  if (lq > -INFINITY) {  // tree_edge: log sigmoid(a x + b), x = logit(q) (q = 1: +inf, the edge 0)
+    const float y = ca * (lq - log1pf(-expf(lq))) + cb;
+    edge = y < 0.f ? y - log1pf(expf(y)) : -log1pf(expf(-y));
+  }
+  return edge;
+}
+
+__device__ __forceinline__ void tree_write_chain_first(int width, const int* row_tok, const int* row_parent,
+                                                       const int* row_depth, const float* row_q, int* order, int* at,
+                                                       int* drafts, TreeRows* tree, float* prob_out,
+                                                       float* margin_out) {
+  // Chain first (best_first_tree): from the anchor down each node's first child taken, then the rest as taken.
+  for (int r = 0; r <= width; ++r) at[r] = -1;
+  int n_order = 0;
+  order[n_order] = 0;
+  at[0] = n_order++;
+  for (int u = 0;;) {
+    int next = -1;
+    for (int r = 1; r <= width && next < 0; ++r)
+      if (row_parent[r] == u && at[r] < 0) next = r;
+    if (next < 0) break;
+    order[n_order] = next;
+    at[next] = n_order++;
+    u = next;
+  }
+  for (int r = 1; r <= width; ++r)
+    if (at[r] < 0) {
+      order[n_order] = r;
+      at[r] = n_order++;
+    }
+  // as set_tree writes a given tree
+  tree->n = width + 1;
+  tree->n_taken = 0;
+  tree->depth[0] = 0;
+  for (int j = 1; j <= width; ++j) {
+    const int r = order[j], p = at[row_parent[r]], dj = row_depth[r];
+    drafts[j - 1] = row_tok[r];
+    if (prob_out) prob_out[j - 1] = row_q[r];
+    if (margin_out) margin_out[j - 1] = 0.f;
+    tree->depth[j] = dj;
+    for (int d = 0; d < dj; ++d) tree->path[j][d] = tree->path[p][d];
+    tree->path[j][dj] = static_cast<unsigned char>(j);
+  }
+}
+
 // ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
 // device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
 // the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
@@ -707,18 +765,12 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         float z = 0.f;
         for (int c = threadIdx.x; c < k; c += blockDim.x) z += expf(score[c] - m);
         z = block_sum(z);
-        const int at_d = d < kRows - 1 ? d : kRows - 1;
-        const float ca = calib ? fminf(fmaxf(calib->a[at_d], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
-        const float cb = calib ? fminf(fmaxf(calib->b[at_d], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+        const float ca = tree_calib_a(calib, d);
+        const float cb = tree_calib_b(calib, d);
         const float lz = logf(z);
         for (int c = threadIdx.x; c < k; c += blockDim.x) {
           const float lq = score[c] - m - lz;
-          float edge = -INFINITY;
-          if (lq > -INFINITY) {  // tree_edge: log sigmoid(a x + b), x = logit(q) (q = 1: +inf, the edge 0)
-            const float y = ca * (lq - log1pf(-expf(lq))) + cb;
-            edge = y < 0.f ? y - log1pf(expf(y)) : -log1pf(expf(-y));
-          }
-          val[n * k + c] = edge;
+          val[n * k + c] = tree_edge_from_lq(lq, ca, cb);
         }
       }
       __syncthreads();
@@ -746,9 +798,8 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
             row_q[r] = 0.f;
           } else {
             const int u = bi / k, du = row_depth[u];
-            const int at_u = du < kRows - 1 ? du : kRows - 1;
-            const float ca = calib ? fminf(fmaxf(calib->a[at_u], FLYX_TREE_SLOPE_MIN), FLYX_TREE_SLOPE_MAX) : 1.f;
-            const float cb = calib ? fminf(fmaxf(calib->b[at_u], -FLYX_TREE_BIAS_MAX), FLYX_TREE_BIAS_MAX) : 0.f;
+            const float ca = tree_calib_a(calib, du);
+            const float cb = tree_calib_b(calib, du);
             // The edge's own probability back from its value: y = e - log(1 - e^e), x = (y - b) / a, q = sigmoid(x).
             const float e = val[bi], miss = -expm1f(e);
             const float x = ((miss > 0.f ? e - logf(miss) : INFINITY) - cb) / ca;
@@ -765,40 +816,181 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    // Chain first (best_first_tree): from the anchor down each node's first child taken, then the rest as taken.
-    for (int r = 0; r <= width; ++r) at[r] = -1;
-    int n_order = 0;
-    order[n_order] = 0;
-    at[0] = n_order++;
-    for (int u = 0;;) {
-      int next = -1;
-      for (int r = 1; r <= width && next < 0; ++r)
-        if (row_parent[r] == u && at[r] < 0) next = r;
-      if (next < 0) break;
-      order[n_order] = next;
-      at[next] = n_order++;
-      u = next;
+  if (threadIdx.x == 0)
+    tree_write_chain_first(width, row_tok, row_parent, row_depth, row_q, order, at, drafts, tree, prob_out, margin_out);
+}
+
+// Stage 1 of the parallel selector tree: for every depth d in [0, eff_depths) and every candidate parent p of the
+// depth before (the anchor at d == 0, or cand[(d - 1) * k + p] for p in [0, k) at d >= 1), precomputes the k
+// calibrated edge values matching k_selector_tree bit for bit into pairs[(d ? 1 + (d - 1) * k + p : 0) * k + c].
+// rank > 0, k <= kWalkPairMax.  grid (eff_depths, kWalkPairGroups), block 32 * k (warp c scores candidate c).
+__global__ void __launch_bounds__(32 * kWalkPairMax)
+    k_selector_tree_pairs(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
+                          const bf16* pred, const bf16* succ, float softcap, int softcap_mode, const DevGen* G,
+                          const flyx_tree_calibration* calib, float* pairs, int per, int stage) {
+  pdl_trigger();
+  if (P->oracle_len > 0) return;  // the oracle's chain: k_selector_tree_take's
+  const int d = int(blockIdx.x);
+  const int p0 = d ? int(blockIdx.y) * per : 0;
+  const int p1 = d ? min(k, p0 + per) : (blockIdx.y ? 0 : 1);
+  if (p0 >= p1) return;
+  const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), c = warp;
+  const int warps = int(blockDim.x >> 5);
+  const float T = G ? G->temperature : 0.f;
+  const float ca = tree_calib_a(calib, d);
+  const float cb = tree_calib_b(calib, d);
+  __shared__ float s_score[kWalkPairMax];
+  extern __shared__ __align__(16) unsigned char pair_smem[];
+  float* s_hs = stage ? reinterpret_cast<float*>(pair_smem) : nullptr;
+  bf16* s_sc = stage ? reinterpret_cast<bf16*>(s_hs + rank) : nullptr;
+  bf16* s_pr = stage ? s_sc + size_t(k) * rank : nullptr;
+  const float* hs = hid + size_t(d) * rank;
+  if (stage) {
+    for (int i = int(threadIdx.x); i < rank; i += int(blockDim.x)) s_hs[i] = hs[i];
+    for (int j = warp; j < k; j += warps) {
+      const bf16* row = succ + size_t(cand[d * k + j]) * rank;
+      for (int i = lane; i < rank; i += 32) s_sc[size_t(j) * rank + i] = row[i];
     }
-    for (int r = 1; r <= width; ++r)
-      if (at[r] < 0) {
-        order[n_order] = r;
-        at[r] = n_order++;
+    for (int p = p0 + warp; p < p1; p += warps) {
+      const bf16* row = pred + size_t(d ? cand[(d - 1) * k + p] : P->anchor) * rank;
+      for (int i = lane; i < rank; i += 32) s_pr[size_t(p - p0) * rank + i] = row[i];
+    }
+    __syncthreads();
+    hs = s_hs;
+  }
+  const int cid = cand[d * k + c];
+  const bf16* sc = stage ? s_sc + size_t(c) * rank : succ + size_t(cid) * rank;
+  const float u = unary[d * k + c];
+  for (int p = p0; p < p1; ++p) {
+    const bf16* pr =
+        stage ? s_pr + size_t(p - p0) * rank : pred + size_t(d ? cand[(d - 1) * k + p] : P->anchor) * rank;
+    float e = 0.f;
+    for (int i = lane; i < rank; i += 32) e += __bfloat162float(pr[i]) * hs[i] * __bfloat162float(sc[i]);
+    e = warp_sum(e);
+    if (lane == 0) {
+      const float v = dflash2_score(u, e, softcap, softcap_mode);
+      s_score[c] = T > 0.f ? ops::coupled_draft_score(v, T, G->seed, int64_t(P->position) + 1 + d, cid) : v;
+    }
+    __syncthreads();
+    const float sc_val = (warp == 0 && lane < k) ? s_score[lane] : -INFINITY;
+    if (p + 1 < p1) __syncthreads();
+    if (warp == 0) {
+      // Exact k_selector_tree reduction order for k <= 32 (where blockDim.x = 32 * k, so only warp 0 holds candidate
+      // scores and warps 1..k-1 contribute -INFINITY / +0.f).
+      float m = lane < k ? fmaxf(-INFINITY, sc_val) : -INFINITY;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+      float z = 0.f;
+      if (lane < k) z += expf(sc_val - m);
+      z = warp_sum(z);
+      const float lz = logf(z);
+      if (lane < k) {
+        const float lq = sc_val - m - lz;
+        pairs[(d ? 1 + size_t(d - 1) * k + p : 0) * k + lane] = tree_edge_from_lq(lq, ca, cb);
       }
-    // as set_tree writes a given tree
-    tree->n = width + 1;
-    tree->n_taken = 0;
-    tree->depth[0] = 0;
-    for (int j = 1; j <= width; ++j) {
-      const int r = order[j], p = at[row_parent[r]], dj = row_depth[r];
-      drafts[j - 1] = row_tok[r];
-      if (prob_out) prob_out[j - 1] = row_q[r];
-      if (margin_out) margin_out[j - 1] = 0.f;
-      tree->depth[j] = dj;
-      for (int d = 0; d < dj; ++d) tree->path[j][d] = tree->path[p][d];
-      tree->path[j][dj] = static_cast<unsigned char>(j);
     }
   }
+}
+
+// Stage 2 of the parallel selector tree: loads the precomputed calibrated edge table (`pairs`) and candidates into
+// shared memory across 256 threads, then warp 0 runs k_selector_tree's exact best-first expansion (each expanded node
+// copying its k edges into its own val[n * k + c] row so duplicate-token siblings never alias), tie-breaking,
+// edge-probability inversion, and chain-first TreeRows write.
+__global__ void __launch_bounds__(256)
+    k_selector_tree_take(const DevParams* P, const int* cand, int k, const float* pairs, int width, int eff_depths,
+                         const int* oracle, int* drafts, TreeRows* tree, const flyx_tree_calibration* calib,
+                         float* prob_out, float* margin_out) {
+  pdl_trigger();
+  constexpr int kRows = FLYX_MAX_ROWS;
+  __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], row_cand_p[kRows], order[kRows], at[kRows];
+  __shared__ float row_val[kRows], row_q[kRows];
+  extern __shared__ __align__(16) unsigned char take_smem[];
+  const int n_tab = int(walk_pair_rows(eff_depths, k)) * k;
+  const int n_val = width * k;
+  const int n_cand = eff_depths * k;
+  float* tab = reinterpret_cast<float*>(take_smem);
+  float* val = tab + n_tab;
+  int* s_cand = reinterpret_cast<int*>(val + n_val);
+
+  for (int i = int(threadIdx.x); i < kRows * kRows; i += int(blockDim.x)) tree->path[i / kRows][i % kRows] = 0;
+  const bool is_oracle = P->oracle_len > 0;
+  if (!is_oracle) {
+    for (int i = int(threadIdx.x); i < n_tab; i += int(blockDim.x)) tab[i] = pairs[i];
+    for (int i = int(threadIdx.x); i < n_val; i += int(blockDim.x)) val[i] = -INFINITY;
+    for (int i = int(threadIdx.x); i < n_cand; i += int(blockDim.x)) s_cand[i] = cand[i];
+  }
+  if (threadIdx.x == 0) {
+    row_tok[0] = P->anchor;
+    row_parent[0] = -1;
+    row_depth[0] = 0;
+    row_cand_p[0] = 0;
+    row_val[0] = 0.f;
+    row_q[0] = 0.f;
+  }
+  __syncthreads();
+  if (threadIdx.x >= 32u) return;
+
+  const int lane = int(threadIdx.x);
+  if (is_oracle) {
+    if (lane == 0)
+      for (int i = 0; i < width; ++i) {
+        const int pos = P->position + 1 + i;
+        row_tok[i + 1] = pos < P->oracle_len ? oracle[pos] : 0;
+        row_parent[i + 1] = i;
+        row_depth[i + 1] = i + 1;
+        row_q[i + 1] = 0.f;
+      }
+  } else {
+    for (int n = 0; n < width; ++n) {
+      const int d = row_depth[n];
+      if (d < eff_depths && row_val[n] > -INFINITY) {
+        const int tab_row = d ? 1 + (d - 1) * k + row_cand_p[n] : 0;
+        if (lane < k) val[n * k + lane] = tab[tab_row * k + lane];
+      }
+      __syncwarp();
+      float bv = -INFINITY;
+      int bi = -1;
+      for (int u = 0; u <= n; ++u) {
+        const float base = row_val[u];
+        if (lane < k) {
+          const int i = u * k + lane;
+          if (val[i] > -INFINITY && (bi < 0 || base + val[i] > bv)) bv = base + val[i], bi = i;
+        }
+      }
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+      }
+      if (lane == 0) {
+        const int r = n + 1;
+        if (bi < 0) {  // no child left: the anchor's first candidate again
+          row_parent[r] = 0;
+          row_tok[r] = s_cand[0];
+          row_cand_p[r] = 0;
+          row_val[r] = -INFINITY;
+          row_q[r] = 0.f;
+        } else {
+          const int u = bi / k, du = row_depth[u], p = bi % k;
+          const float ca = tree_calib_a(calib, du);
+          const float cb = tree_calib_b(calib, du);
+          // The edge's own probability back from its value: y = e - log(1 - e^e), x = (y - b) / a, q = sigmoid(x).
+          const float e = val[bi], miss = -expm1f(e);
+          const float x = ((miss > 0.f ? e - logf(miss) : INFINITY) - cb) / ca;
+          row_parent[r] = u;
+          row_tok[r] = s_cand[du * k + p];
+          row_cand_p[r] = p;
+          row_val[r] = bv;
+          row_q[r] = 1.f / (1.f + expf(-x));
+          val[bi] = -INFINITY;
+        }
+        row_depth[r] = row_depth[row_parent[r]] + 1;
+      }
+      __syncwarp();
+    }
+  }
+  if (lane == 0)
+    tree_write_chain_first(width, row_tok, row_parent, row_depth, row_q, order, at, drafts, tree, prob_out, margin_out);
 }
 
 template <class TIn>
@@ -893,27 +1085,34 @@ __global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, 
 
 // A block's head of row r of kv (layer and head by blockIdx.x) into a sequence's caches: k_draft_ctx_kv's, and
 // k_draft_ctx_kv_seqs' for its sequence (the same code in both kernels).  FP8 and NVFP4 match k_attn_prep bit-for-bit.
+// Preloads static k_norms and rotary inverse frequencies ahead of pdl_wait(); kv and P are never const __restrict__
+// and never read before pdl_wait() (numerics.md rule 5).
 template <kv_storage::KvFormat F>
-__device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, const float* k_norms, float eps,
-                                                   double theta, int nkv, int hd, const DevParams* P, int pos_sel,
-                                                   int skip_if_noop, void* dK, void* dV, float* dKs, float* dVs,
-                                                   size_t layer_bytes, size_t scale_layer_stride, const double* rope,
-                                                   int ring, bool host_writes, int r) {
+__device__ __forceinline__ void draft_ctx_kv_block(bool active, const float* kv, int ld,
+                                                   const float* __restrict__ k_norms, float eps, double theta, int nkv,
+                                                   int hd, const DevParams* P, int pos_sel, int skip_if_noop, void* dK,
+                                                   void* dV, float* dKs, float* dVs, size_t layer_bytes,
+                                                   size_t scale_layer_stride, const double* __restrict__ rope, int ring,
+                                                   bool host_writes, int r) {
   extern __shared__ float sh[];
-  if (skip_if_noop && P->noop) return;
   const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, d = threadIdx.x;
+  const int half = hd / 2, i = d < half ? d : d - half;
+  const float knw = (active && k_norms) ? k_norms[layer * hd + d] : 0.f;
+  const double freq = active ? (rope ? rope[i] : rope_inv(i, hd, theta)) : 0.0;
+  pdl_wait();
+  pdl_trigger();
+  if (!active) return;
+  if (skip_if_noop && P->noop) return;
   const int pos = (pos_sel == kPosStart ? P->start : P->position) + r;
   if (pos_sel == kPosKept && pos < P->context_end) return;  // (the whole block: pos is the row's)
   const float* row = kv + size_t(r) * ld + size_t(layer) * 2 * nkv * hd;
   const float v = row[kh * hd + d];
   const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-  const float nv = v * inv * k_norms[layer * hd + d];
+  const float nv = v * inv * knw;
   sh[d] = nv;
   __syncthreads();
-  const int half = hd / 2, i = d < half ? d : d - half;
   float c, s;
-  if (rope) rope_cs_inv(pos, rope[i], &c, &s);  // rope_table's factor, or its pow
-  else rope_cs(pos, i, hd, theta, &c, &s);
+  rope_cs_inv(pos, freq, &c, &s);
   const float out = d < half ? nv * c - sh[d + half] * s : nv * c + sh[d - half] * s;
   const float vv = row[nkv * hd + kh * hd + d];
   const int cell = ring > 0 ? pos % ring : pos;
@@ -931,48 +1130,12 @@ __device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, cons
       dKs[sat] = ksc;
       dVs[sat] = vsc;
     }
-  } else if constexpr (F == kv_storage::KvFormat::nvfp4) {  // e2m1 codes + e4m3 per-16 scale + fp32 row inv
-    float amax[2] = {fabsf(out), fabsf(vv)};
-    block_max_n(amax);
-    const float kg = nvfp4_row_scale(amax[0]), vg = nvfp4_row_scale(amax[1]);
-    float kb = fabsf(out), vb = fabsf(vv);
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) {
-      kb = fmaxf(kb, __shfl_xor_sync(0xffffffffu, kb, o));
-      vb = fmaxf(vb, __shfl_xor_sync(0xffffffffu, vb, o));
-    }
-    const Nvfp4Block kblk = nvfp4_block(kb, kg), vblk = nvfp4_block(vb, vg);
-    const uint8_t ck = e2m1_nearest(__fmul_rn(out, kblk.fac));
-    const uint8_t cv = e2m1_nearest(__fmul_rn(vv, vblk.fac));
-    const uint32_t ck1 = __shfl_xor_sync(0xffffffffu, uint32_t(ck), 1);
-    const uint32_t cv1 = __shfl_xor_sync(0xffffffffu, uint32_t(cv), 1);
+  } else if constexpr (F == kv_storage::KvFormat::nvfp4) {  // packed 32-bit e2m1 codes + e4m3 per-16 scale + row inv
     const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, kv_storage::KvFormat::nvfp4));
-    const size_t code_bytes = size_t(nkv) * size_t(hd >> 1);
     uint8_t* const krow = k_layer + size_t(cell) * pr;
     uint8_t* const vrow = v_layer + size_t(cell) * pr;
-    if ((d & 1) == 0) {
-      const size_t coff = size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
-      krow[coff] = uint8_t(ck | (ck1 << 4));
-      vrow[coff] = uint8_t(cv | (cv1 << 4));
-    }
-    if ((d & 15) == 0) {
-      const size_t soff = code_bytes + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
-      krow[soff] = kblk.sc;
-      vrow[soff] = vblk.sc;
-    }
-    if (d == 0) {
-      const size_t sat = size_t(layer) * scale_layer_stride + size_t(cell) * nkv + kh;
-      dKs[sat] = nvfp4_row_inv(kg);
-      dVs[sat] = nvfp4_row_inv(vg);
-    }
-    if (kh == nkv - 1) {
-      const size_t used = code_bytes + size_t(nkv) * size_t(hd >> 4);
-      const int pad = int(pr - used);
-      if (d < pad) {
-        krow[used + size_t(d)] = 0;
-        vrow[used + size_t(d)] = 0;
-      }
-    }
+    const size_t sat = size_t(layer) * scale_layer_stride + size_t(cell) * nkv + kh;
+    attn_prep_kv_nvfp4(krow, vrow, dKs + sat, dVs + sat, nkv, hd, kh, d, out, vv);
   } else {
     const size_t at = (size_t(cell) * nkv + kh) * hd + d;
     reinterpret_cast<kv16*>(k_layer)[at] = kv16_of(out);
@@ -983,25 +1146,23 @@ __device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, cons
 
 // grid (layers * nkv, rows); block hd.
 template <kv_storage::KvFormat F>
-__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
-                               const DevParams* P, int pos_sel, int skip_if_noop, void* dK, void* dV, float* dKs,
-                               float* dVs, size_t layer_bytes, size_t scale_layer_stride, const double* rope, int ring,
-                               bool host_writes) {
-  pdl_trigger();
-  draft_ctx_kv_block<F>(kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, dKs, dVs, layer_bytes,
-                        scale_layer_stride, rope, ring, host_writes, blockIdx.y);
+__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* __restrict__ k_norms, float eps, double theta,
+                               int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop, void* dK, void* dV,
+                               float* dKs, float* dVs, size_t layer_bytes, size_t scale_layer_stride,
+                               const double* __restrict__ rope, int ring, bool host_writes) {
+  draft_ctx_kv_block<F>(true, kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, dKs, dVs,
+                        layer_bytes, scale_layer_stride, rope, ring, host_writes, blockIdx.y);
 }
 
 // grid (layers * nkv, a sequence's rows at most, sequences); block hd.  Row blockIdx.y of sequence blockIdx.z.
 __global__ void k_draft_ctx_kv_seqs(const __grid_constant__ CtxKvSeqs t, const float* kv, int ld,
-                                    const float* k_norms, float eps, double theta, int nkv, int hd, int pos_sel,
-                                    int skip_if_noop, const double* rope) {
-  pdl_trigger();
+                                    const float* __restrict__ k_norms, float eps, double theta, int nkv, int hd,
+                                    int pos_sel, int skip_if_noop, const double* __restrict__ rope) {
   const CtxKvSeq& q = t.e[blockIdx.z];
-  if (int(blockIdx.y) >= q.rows) return;
+  const bool active = int(blockIdx.y) < q.rows;
   draft_ctx_kv_block<kv_storage::KvFormat::binary16>(
-      kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK, q.dV, nullptr,
-      nullptr, q.layer_stride * sizeof(kv16), 0, rope, q.ring, false, blockIdx.y);
+      active, kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK, q.dV,
+      nullptr, nullptr, q.layer_stride * sizeof(kv16), 0, rope, q.ring, false, blockIdx.y);
 }
 
 constexpr int kMtpThreads = 512;
@@ -1382,9 +1543,29 @@ size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
                    TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
-                   const flyx_tree_calibration* calib, float* prob_out, float* margin_out) {
+                   const flyx_tree_calibration* calib, float* prob_out, float* margin_out, float* pairs) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
+  if (pairs && rank > 0 && k <= kWalkPairMax && depths > 0) {
+    // Every depth's calibrated edges after every parent of the depth before in parallel (kWalkPairGroups blocks per
+    // depth past depth 0, reusing the session's walk_pairs buffer), then best-first expansion over them: identical
+    // drafts, TreeRows, probabilities and margins to k_selector_tree bit for bit.
+    const int eff_depths = std::min(depths, width);
+    static const int take_room = optin_dynamic_smem(k_selector_tree_take);
+    const size_t take_smem =
+        (walk_pair_rows(eff_depths, k) * size_t(k) + size_t(width) * size_t(k)) * sizeof(float) +
+        size_t(eff_depths) * size_t(k) * sizeof(int);
+    if (take_smem <= size_t(take_room)) {
+      const int per = (k + kWalkPairGroups - 1) / kWalkPairGroups;
+      const size_t staged = size_t(rank) * sizeof(float) + size_t(k + per) * size_t(rank) * sizeof(bf16);
+      const bool stage = staged <= kWalkPairStaged;
+      k_selector_tree_pairs<<<dim3(unsigned(eff_depths), unsigned(kWalkPairGroups)), 32 * k, stage ? staged : 0, st>>>(
+          P, cand, unary, k, hid, rank, pred, succ, softcap, softcap_mode, G, calib, pairs, per, int(stage));
+      k_selector_tree_take<<<1, 256, take_smem, st>>>(P, cand, k, pairs, width, eff_depths, oracle, drafts, tree, calib,
+                                                      prob_out, margin_out);
+      return;
+    }
+  }
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
@@ -1427,11 +1608,12 @@ void kept_context_below(DevParams* P, int pos, cudaStream_t st) { k_kept_context
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, const DraftCtxCache& dst,
-                  cudaStream_t st) {
+                  cudaStream_t st, const Launch* L) {
   if (rows <= 0 || layers <= 0 || nkv <= 0) return;
   const dim3 grid(layers * nkv, rows);
   const size_t smem = size_t(hd) * sizeof(float);
   const double* rope = rope_table(theta, hd);
+  const bool dep = L && pdl_on(*L);
   if (dst.fmt != kv_storage::KvFormat::binary16) {
     if (!dst.ks || !dst.vs)
       throw std::invalid_argument("draft_ctx_kv: scaled KV cache requires k and v scale planes");
@@ -1440,19 +1622,20 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
   }
   switch (dst.fmt) {
     case kv_storage::KvFormat::binary16:
-      k_draft_ctx_kv<kv_storage::KvFormat::binary16><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, nullptr, nullptr,
-          dst.layer_bytes, 0, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::binary16>, grid, dim3(hd), smem, -1, st, kv, ld,
+                          k_norms, eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v,
+                          static_cast<float*>(nullptr), static_cast<float*>(nullptr), dst.layer_bytes, size_t(0), rope,
+                          dst.ring, dst.host_writes);
       break;
     case kv_storage::KvFormat::fp8:
-      k_draft_ctx_kv<kv_storage::KvFormat::fp8><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, dst.ks, dst.vs,
-          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::fp8>, grid, dim3(hd), smem, -1, st, kv, ld, k_norms,
+                          eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v, dst.ks, dst.vs,
+                          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
       break;
     case kv_storage::KvFormat::nvfp4:
-      k_draft_ctx_kv<kv_storage::KvFormat::nvfp4><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, dst.ks, dst.vs,
-          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::nvfp4>, grid, dim3(hd), smem, -1, st, kv, ld,
+                          k_norms, eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v, dst.ks, dst.vs,
+                          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
       break;
     default: throw std::invalid_argument("draft_ctx_kv: unsupported KV format");
   }
@@ -1460,18 +1643,19 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
-                  size_t layer_stride, cudaStream_t st, int ring) {
+                  size_t layer_stride, cudaStream_t st, int ring, const Launch* L) {
   DraftCtxCache dst;
   dst.k = dK;
   dst.v = dV;
   dst.layer_bytes = layer_stride * sizeof(kv16);
   dst.ring = ring;
   dst.fmt = kv_storage::KvFormat::binary16;
-  draft_ctx_kv(kv, ld, k_norms, eps, theta, layers, nkv, hd, rows, P, pos_sel, skip_if_noop, dst, st);
+  draft_ctx_kv(kv, ld, k_norms, eps, theta, layers, nkv, hd, rows, P, pos_sel, skip_if_noop, dst, st, L);
 }
 
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
-                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st) {
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st,
+                       const Launch* L) {
   if (n < 1) return;
   if (n > kRoundSeqs)
     throw std::invalid_argument("draft_ctx_kv_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
@@ -1480,8 +1664,9 @@ void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, con
   int rows = 0;
   for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
   if (rows > 0)
-    k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, n), hd, hd * sizeof(float), st>>>(
-        t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope_table(theta, hd));
+    launch_dependent_if(L && pdl_on(*L), k_draft_ctx_kv_seqs, dim3(layers * nkv, rows, n), dim3(hd),
+                        size_t(hd) * sizeof(float), -1, st, t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel,
+                        int(skip_if_noop), rope_table(theta, hd));
 }
 
 }  // namespace flyx::cuda

@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
-#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <cstring>
@@ -49,21 +48,12 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
   size_t total = 0;
   for (const auto& el : st.expert_layers)
     if (el.route_histogram && el.n_experts > 0) total += size_t(el.n_experts);
-  if (total > rec.pinned_cap) {
-    if (rec.pinned) (void)cudaFreeHost(rec.pinned);
-    rec.pinned = nullptr;
-    rec.pinned_cap = 0;
-    if (cuda_alloc_pinned(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return false;
-    }
-    rec.pinned_cap = total;
-  }
+  if (!rec.pinned.ensure(total)) return false;
   size_t at = 0;
   for (const auto& el : st.expert_layers) {
     if (!el.route_histogram || el.n_experts <= 0) continue;
     const size_t n = size_t(el.n_experts);
-    if (cudaMemcpyAsync(rec.pinned + at, el.route_histogram + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost,
+    if (cudaMemcpyAsync(rec.pinned.data + at, el.route_histogram + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost,
                         stream) != cudaSuccess)
       return false;
     at += n;
@@ -76,7 +66,7 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
     const auto& el = st.expert_layers[li];
     if (!el.route_histogram || el.n_experts <= 0) continue;
     const size_t n = size_t(el.n_experts);
-    (*out)[li].assign(rec.pinned + at, rec.pinned + at + n);
+    (*out)[li].assign(rec.pinned.data + at, rec.pinned.data + at + n);
     (*hists)[li] = el.route_histogram;
     at += n;
   }

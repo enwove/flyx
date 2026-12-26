@@ -2557,5 +2557,220 @@ int main() {
               "), none (" + std::to_string(low) + ")");
   }
 
+  // Run-widening and wider_probe exponential backoff across losing (Regime B), 2-in-flight pipelined, regime-flip,
+  // winning (Regime A), and unlearned-cost/layout-changed workloads.
+  {
+    const std::vector<int> widths = {0, 1, 3, 5, 7, 15};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> steep_costs = {12.7, 13.5, 14.4, 14.8, 15.2, 20.5};  // +35% for stretched w=15
+    const std::vector<double> cheap_costs = {10.0, 10.4, 10.8, 11.2, 11.5, 13.0};  // +13% for stretched w=15
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{0, 1, 3, 5, 7}};
+    const std::vector<int> trained = {7};
+    const std::vector<int> narrower = {-1, -1, 1, 2, 3, 4};
+    const std::vector<int32_t> tok = range(1, 64);
+
+    // 1) Regime B (losing wider width): exponential backoff 16 -> 32 -> 64 -> 128 -> 128, and immediate reset on begin().
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+                   &trained);
+      rc.begin(false, true, true);
+      const RoundChoice r0 = rc.next(tok, 0);
+      rc.result(r0, true, 7, tok, 0, true, 0, r0.adaptive ? 7 : -1);
+      const RoundChoice init_wide = rc.next(tok, 0);
+      check(!init_wide.adaptive && init_wide.width == 15,
+            "Regime B: first w=7 run widens to fixed w=15 to measure it");
+      rc.result(init_wide, true, 7, tok, 0, true);
+      std::vector<int> gaps;
+      int skipped = 0;
+      for (int step = 0; step < 600 && gaps.size() < 5; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) {
+          gaps.push_back(skipped);
+          skipped = 0;
+          rc.result(r, true, 7, tok, 0, true);
+        } else {
+          ++skipped;
+          rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+        }
+      }
+      const std::vector<int> want = {RoundChooser::kRunProbe, 2 * RoundChooser::kRunProbe, 4 * RoundChooser::kRunProbe,
+                                     RoundChooser::kRunProbeMax, RoundChooser::kRunProbeMax};
+      check(gaps == want, "Regime B: losing wider width backs off 16 -> 32 -> 64 -> 128 -> 128");
+
+      // Session reset (begin()) resets backoff back to base interval immediately.
+      rc.begin(false, true, true);
+      const RoundChoice b0 = rc.next(tok, 0);
+      rc.result(b0, true, 7, tok, 0, true, 0, b0.adaptive ? 7 : -1);
+      const RoundChoice b_wide = rc.next(tok, 0);
+      rc.result(b_wide, true, 7, tok, 0, true);
+      int after_reset = 0;
+      for (int step = 0; step < 40; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) break;
+        ++after_reset;
+        rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+      }
+      check(!b_wide.adaptive && b_wide.width == 15 && after_reset == RoundChooser::kRunProbe,
+            "Regime B: begin() resets run backoff back to kRunProbe (" + std::to_string(after_reset) + ")");
+    }
+
+    // 2) Regime B with 2-in-flight pipelining (lag=1): backoff probes never double-launch while one is in flight.
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+                   &trained);
+      rc.begin(false, true, true);
+      std::vector<RoundChoice> pending;
+      for (int step = 0; step < 8; ++step) {
+        while (pending.size() < 2) pending.push_back(rc.next(tok, static_cast<int>(pending.size())));
+        const RoundChoice done = pending.front();
+        pending.erase(pending.begin());
+        rc.result(done, true, 7, tok, static_cast<int>(pending.size()), true, 0, done.adaptive ? 7 : -1);
+      }
+      int wide_probes = 0, consecutive_wide = 0;
+      bool prev_wide = !pending.empty() && !pending.back().adaptive && pending.back().width == 15;
+      for (int step = 0; step < 400; ++step) {
+        while (pending.size() < 2) {
+          const RoundChoice r = rc.next(tok, static_cast<int>(pending.size()));
+          const bool is_wide = !r.adaptive && r.width == 15;
+          if (is_wide) {
+            ++wide_probes;
+            if (prev_wide) ++consecutive_wide;
+          }
+          prev_wide = is_wide;
+          pending.push_back(r);
+        }
+        const RoundChoice done = pending.front();
+        pending.erase(pending.begin());
+        rc.result(done, true, 7, tok, static_cast<int>(pending.size()), true, 0, done.adaptive ? 7 : -1);
+      }
+      check(consecutive_wide == 0 && wide_probes >= 4 && wide_probes <= 6,
+            "Regime B (2-in-flight): zero paired wide probes and exponential backoff (" +
+                std::to_string(wide_probes) + " probes, " + std::to_string(consecutive_wide) +
+                " paired in 400 rounds)");
+    }
+
+    // 3) Regime flip: after backing off to 64, acceptance jumps on the backoff probe -> immediate recovery & reset to 16.
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+                   &trained);
+      rc.begin(false, true, true);
+      const RoundChoice r0 = rc.next(tok, 0);
+      rc.result(r0, true, 7, tok, 0, true, 0, r0.adaptive ? 7 : -1);
+      const RoundChoice init_w = rc.next(tok, 0);
+      rc.result(init_w, true, 7, tok, 0, true);
+      int failed_probes = 0;
+      for (int step = 0; step < 100 && failed_probes < 2; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) {
+          ++failed_probes;
+          rc.result(r, true, 7, tok, 0, true);
+        } else {
+          rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+        }
+      }
+      int skipped_before_flip = 0;
+      RoundChoice flip_probe{};
+      for (int step = 0; step < 100; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) {
+          flip_probe = r;
+          break;
+        }
+        ++skipped_before_flip;
+        rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+      }
+      check(failed_probes == 2 && skipped_before_flip == 4 * RoundChooser::kRunProbe && flip_probe.width == 15,
+            "Regime flip setup: backed off to 64 before regime flip (" + std::to_string(skipped_before_flip) + ")");
+      rc.result(flip_probe, true, 14, tok, 0, true);  // 15 tok / 20.5 ms >> 8 tok / 15.2 ms
+      const RoundChoice hold = rc.next(tok, 0);
+      check(!hold.adaptive && hold.width == 15,
+            "Regime flip: winning backoff probe immediately holds fixed w=15");
+      // Flip back to losing w=15 until runs_pay() becomes false again, then verify backoff reset to kRunProbe (16).
+      rc.result(hold, true, 14, tok, 0, true);
+      int gap_after_flip = 0;
+      bool stopped_widening = false;
+      for (int step = 0; step < 80; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) {
+          if (stopped_widening) break;
+          rc.result(r, true, 7, tok, 0, true);
+        } else {
+          rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+          std::vector<RoundCandidate> next_cands;
+          rc.candidates(tok, 0, &next_cands);
+          const bool widens_now = !next_cands.empty() && !next_cands.front().choice.adaptive &&
+                                  next_cands.front().choice.width == 15;
+          if (!widens_now) {
+            stopped_widening = true;
+            ++gap_after_flip;
+          } else if (stopped_widening) {
+            ++gap_after_flip;
+          }
+        }
+      }
+      check(stopped_widening && gap_after_flip == RoundChooser::kRunProbe,
+            "Regime flip: backoff interval reset cleanly to kRunProbe (" + std::to_string(gap_after_flip) + ")");
+    }
+
+    // 4) Regime A (winning wider width): widens immediately and holds w=15 with zero extra lag.
+    {
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &cheap_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+                   &trained);
+      rc.begin(false, true, true);
+      const RoundChoice first = rc.next(tok, 0);
+      rc.result(first, true, 7, tok, 0, true, 0, first.adaptive ? 7 : -1);
+      int wide_held = 0;
+      for (int step = 0; step < 20; ++step) {
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) ++wide_held;
+        rc.result(r, true, 14, tok, 0, true, 0, r.adaptive ? 7 : -1);
+      }
+      const RoundChoice break_r = rc.next(tok, 0);
+      rc.result(break_r, true, 4, tok, 0, true);
+      const RoundChoice adapt_r = rc.next(tok, 0);
+      rc.result(adapt_r, true, 6, tok, 0, true, 0, adapt_r.adaptive ? 7 : -1);
+      const RoundChoice reenter = rc.next(tok, 0);
+      check(wide_held == 20 && adapt_r.adaptive && !reenter.adaptive && reenter.width == 15,
+            "Regime A: winning wider width stays on w=15 and re-enters on the very first w=7 run (" +
+                std::to_string(wide_held) + "/20)");
+    }
+
+    // 5) wider_probe respects RoundChooser's !runs_pay() backoff even when RoundCosts stays unlearned / resets.
+    {
+      RoundCosts engine;
+      engine.reset(steep_costs, nullptr, 64, &narrower);
+      RoundChooser rc;
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine,
+                   nullptr, &trained);
+      rc.begin(false, true, true);
+      const RoundChoice r0 = rc.next(tok, 0);
+      rc.result(r0, true, 7, tok, 0, true, 0, r0.adaptive ? 7 : -1);
+      const RoundChoice init_w = rc.next(tok, 0);
+      rc.result(init_w, true, 7, tok, 0, true);  // untimed: engine.learned(w=15) remains false
+      std::vector<int> gaps;
+      int skipped = 0;
+      for (int step = 0; step < 140 && gaps.size() < 3; ++step) {
+        if (step > 0 && step % 20 == 0) engine.layout_changed();
+        const RoundChoice r = rc.next(tok, 0);
+        if (!r.adaptive && r.width == 15) {
+          gaps.push_back(skipped);
+          skipped = 0;
+          rc.result(r, true, 7, tok, 0, true);
+        } else {
+          ++skipped;
+          rc.result(r, true, 7, tok, 0, true, 0, r.adaptive ? 7 : -1);
+        }
+      }
+      const std::vector<int> want = {RoundChooser::kRunProbe, 2 * RoundChooser::kRunProbe, 4 * RoundChooser::kRunProbe};
+      check(gaps == want,
+            "wider_probe respects !runs_pay() exponential backoff even across unlearned costs and layout_changed()");
+    }
+  }
+
   return flyx::test::finish("chooser_test");
 }

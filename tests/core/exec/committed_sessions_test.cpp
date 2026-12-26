@@ -31,11 +31,15 @@ exec::CommittedSessionBills bills_300_900() {
   owner.pinned = 64 * kMiB;
   owner.host = 80 * kMiB;
   owner.host_mapped = 16 * kMiB;
+  owner.graph_device = 48 * kMiB;
+  owner.graph_batch_device = 12 * kMiB;
   off.device = 900 * kMiB;
   off.unpaged_device = 900 * kMiB;
   off.pinned = 96 * kMiB;
   off.host = 128 * kMiB;
   off.host_mapped = 32 * kMiB;
+  off.graph_device = 48 * kMiB;
+  off.graph_batch_device = 12 * kMiB;
   return exec::committed_session_bills(owner, off);
 }
 
@@ -61,6 +65,8 @@ void check_bills() {
   check(b.first_host == 80 * kMiB && b.additional_host == 128 * kMiB, "host: 80 first, 128 each other");
   check(b.first_unmapped == 64 * kMiB && b.additional_unmapped == 96 * kMiB,
         "unmapped: host less host_mapped (80-16, 128-32)");
+  check(b.graph_device == 48 * kMiB && b.graph_batch_device == 12 * kMiB,
+        "round-graph room carried from seq_size (48 MiB own, 12 MiB batch)");
   flyx_seq_size cpu{};
   cpu.device = 700 * kMiB;  // a backend reporting no unpaged part: its whole bill
   const exec::CommittedSessionBills c = exec::committed_session_bills(cpu, cpu);

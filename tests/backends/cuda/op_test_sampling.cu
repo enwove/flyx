@@ -1470,6 +1470,448 @@ void test_selector_walk_pairs() {
     CK(cudaFree(x));
 }
 
+// selector_tree over its precomputed calibrated edge table (pairs: k_selector_tree_pairs + k_selector_tree_take)
+// against single-block k_selector_tree (pairs = nullptr), byte for byte on drafts, TreeRows, prob_out and margin_out:
+// k in {1, 4, 8, 16, 17, 32}, depths in {1, 2, 4, 7, 15}, width in {1, 3, 7, 15}, ranks in {0, 37, 64, 256, 512, 2048}
+// (staged and un-staged, host-mapped codebooks), greedy and coupled sampling, both softcaps, calibrated and
+// uncalibrated, duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities, k=1 fallback
+// non-expansion, oracle chains, depths=0 fallback, rank 0 leaving pairs untouched, and CUDA graph capture/replay at
+// k=32 (take_smem > 48 KiB).
+void test_selector_tree_pairs() {
+  std::printf("selector tree over its table of calibrated edges (selector_tree's pairs)\n");
+  seed("selector tree pairs");
+  const int V = 3000, max_rows = FLYX_MAX_ROWS, max_d = FLYX_MAX_ROWS - 1;
+  DevParams hp{};
+  hp.position = 41;
+  hp.anchor = 2711;
+  DevParams* P = dev<DevParams>(1);
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  DevParams ho = hp;  // the oracle's: its tokens from position 42
+  ho.oracle_len = 50;
+  DevParams* Po = dev<DevParams>(1);
+  CK(cuda_copy(Po, &ho, sizeof(ho), cudaMemcpyHostToDevice));
+  std::vector<int> oracle(64);
+  for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
+  int* d_oracle = dev<int>(64);
+  CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
+  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+
+  flyx_tree_calibration cal{};
+  for (int d = 0; d < FLYX_MAX_ROWS; ++d) {
+    cal.a[d] = d == 3 ? 40.f : (d == 6 ? -2.f : 0.5f + 0.25f * float(d % 5));
+    cal.b[d] = d == 5 ? 30.f : -1.5f + 0.5f * float(d % 7);
+  }
+  flyx_tree_calibration* d_cal = dev<flyx_tree_calibration>(1);
+  CK(cuda_copy(d_cal, &cal, sizeof(cal), cudaMemcpyHostToDevice));
+
+  flyx_tree_calibration cal_deg = cal;
+  cal_deg.a[0] = std::numeric_limits<float>::quiet_NaN();
+  cal_deg.b[0] = std::numeric_limits<float>::quiet_NaN();
+  cal_deg.a[1] = 100.f;
+  cal_deg.b[1] = -100.f;
+  flyx_tree_calibration* d_cal_deg = dev<flyx_tree_calibration>(1);
+  CK(cuda_copy(d_cal_deg, &cal_deg, sizeof(cal_deg), cudaMemcpyHostToDevice));
+
+  const size_t pair_bytes = walk_pair_floats(kWalkPairMax) * sizeof(float);
+  float* pairs = dev<float>(walk_pair_floats(kWalkPairMax));
+  int *d_one = dev<int>(size_t(max_rows)), *d_two = dev<int>(size_t(max_rows));
+  float *p_one = dev<float>(size_t(max_rows)), *p_two = dev<float>(size_t(max_rows));
+  float *m_one = dev<float>(size_t(max_rows)), *m_two = dev<float>(size_t(max_rows));
+  TreeRows *t_one = dev<TreeRows>(1), *t_two = dev<TreeRows>(1);
+
+  auto bytes = [](const void* d, size_t n) {
+    std::vector<unsigned char> h(n);
+    CK(cuda_copy(h.data(), d, n, cudaMemcpyDeviceToHost));
+    return h;
+  };
+  auto pairs_untouched = [&]() {
+    const auto tab = bytes(pairs, pair_bytes);
+    return std::all_of(tab.begin(), tab.end(), [](unsigned char b) { return b == 0xff; });
+  };
+
+  int diffs = 0;
+  auto check_case = [&](const char* tag, const DevParams* p, const int* d_cand, const float* d_unary, int k,
+                        const float* d_hid, int rank, const bf16* d_pred_ref, const bf16* d_succ_ref,
+                        const bf16* d_pred_pair, const bf16* d_succ_pair, int width, int depths, float cap, int mode,
+                        const DevGen* g, const flyx_tree_calibration* c_dev, bool probs) -> bool {
+    CK(cudaMemset(d_one, 0xff, size_t(max_rows) * sizeof(int)));
+    CK(cudaMemset(d_two, 0xff, size_t(max_rows) * sizeof(int)));
+    CK(cudaMemset(p_one, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(p_two, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(m_one, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(m_two, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(t_one, 0xff, sizeof(TreeRows)));
+    CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
+    if (rank > 0 && p != Po && depths > 0) CK(cudaMemset(pairs, 0xff, pair_bytes));
+    selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_ref, d_succ_ref, width, depths, d_oracle, d_one, t_one, 0,
+                  cap, mode, g, c_dev, probs ? p_one : nullptr, probs ? m_one : nullptr);
+    selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_pair, d_succ_pair, width, depths, d_oracle, d_two, t_two,
+                  0, cap, mode, g, c_dev, probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
+    const bool ok = bytes(d_one, size_t(max_rows) * sizeof(int)) == bytes(d_two, size_t(max_rows) * sizeof(int)) &&
+                    bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
+                    bytes(p_one, size_t(max_rows) * sizeof(float)) == bytes(p_two, size_t(max_rows) * sizeof(float)) &&
+                    bytes(m_one, size_t(max_rows) * sizeof(float)) == bytes(m_two, size_t(max_rows) * sizeof(float));
+    if (!ok && diffs < 5) {
+      ++diffs;
+      std::printf("  diff [%s]: k %d rank %d width %d depths %d sampled %d cap %.0f mode %d cal %d probs %d oracle %d\n",
+                  tag, k, rank, width, depths, int(g != nullptr), double(cap), mode, int(c_dev != nullptr), int(probs),
+                  int(p == Po));
+    }
+    return ok;
+  };
+
+  // 1. Main shape sweep across k, rank (staged, un-staged, host-mapped, rank=0), depths, width, sampling, softcaps,
+  //    calibration, and prob/margin outputs.
+  bool sweep_ok = true, rank0_untouched = true;
+  int sweep_runs = 0;
+  struct Shape {
+    int k, rank;
+    bool host, full;
+  };
+  const Shape shapes[] = {
+      {1, 64, false, false},    {4, 64, false, false},    {8, 256, false, false},
+      {16, 256, false, true},   {16, 256, true, false},   {16, 512, false, false},
+      {17, 37, false, false},   {32, 256, false, false},  {32, 512, false, false},
+      {16, 2048, false, false}, {8, 0, false, false},
+  };
+  for (const Shape& sh : shapes) {
+    const int k = sh.k, rank = sh.rank, rk = std::max(rank, 1);
+    const size_t n_cand = size_t(max_d) * size_t(k);
+    std::vector<int> cand(n_cand);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(n_cand, 2.0), hid = randv(size_t(max_d) * size_t(rk), 0.5);
+    Vec pred = randv(size_t(V) * size_t(rk), 0.3), succ = randv(size_t(V) * size_t(rk), 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    int* d_cand = up_plane(cand);
+    float *d_unary = up(unary), *d_hid = rank ? up(hid) : nullptr;
+    bf16 *d_pred = rank ? up_bf16(pred) : nullptr, *d_succ = rank ? up_bf16(succ) : nullptr;
+    bf16 *h_pred = nullptr, *h_succ = nullptr;
+    if (sh.host) {
+      h_pred = host_mapped(d_pred, size_t(V) * size_t(rank));
+      h_succ = host_mapped(d_succ, size_t(V) * size_t(rank));
+    }
+    const bf16* pred_pair = sh.host ? h_pred : d_pred;
+    const bf16* succ_pair = sh.host ? h_succ : d_succ;
+    if (rank == 0) CK(cudaMemset(pairs, 0xff, pair_bytes));
+    for (int depths : {1, 2, 4, 7, 15})
+      for (int width : {1, 3, 7, 15}) {
+        if (sh.full) {
+          for (int sampled : {0, 1})
+            for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
+              for (int cal_on : {0, 1})
+                for (int probs : {1, 0}) {
+                  const bool ok = check_case("sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, pred_pair,
+                                             succ_pair, width, depths, cap, mode, sampled ? G : nullptr,
+                                             cal_on ? d_cal : nullptr, probs != 0);
+                  sweep_ok = sweep_ok && ok;
+                  ++sweep_runs;
+                }
+        } else {
+          struct Mode {
+            bool sampled;
+            float cap;
+            int mode;
+            bool cal, probs;
+          };
+          const Mode modes[] = {
+              {false, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, false, true},
+              {true, 3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, true, true},
+              {false, 3.f, FLYX_DFLASH2_SOFTCAP_AFTER, true, false},
+          };
+          for (const Mode& m : modes) {
+            const bool ok = check_case(sh.host ? "host" : "sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ,
+                                       pred_pair, succ_pair, width, depths, m.cap, m.mode, m.sampled ? G : nullptr,
+                                       m.cal ? d_cal : nullptr, m.probs);
+            sweep_ok = sweep_ok && ok;
+            ++sweep_runs;
+          }
+        }
+      }
+    if (rank == 0) rank0_untouched = rank0_untouched && pairs_untouched();
+    if (sh.host) {
+      CK(cudaFreeHost(h_pred));
+      CK(cudaFreeHost(h_succ));
+    }
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ})
+      if (x) CK(cudaFree(x));
+  }
+
+  // 2. Edge cases: duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities,
+  //    k=1 fallback non-expansion, NaN calibration, oracle chains, and depths=0 fallback.
+  bool edge_ok = true, oracle_untouched = true, depth0_untouched = true;
+  int edge_runs = 0;
+  {
+    const int rank = 64;
+    Vec pred = randv(size_t(V) * size_t(rank), 0.3), succ = randv(size_t(V) * size_t(rank), 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    bf16 *d_pred = up_bf16(pred), *d_succ = up_bf16(succ);
+    Vec hid = randv(size_t(max_d) * size_t(rank), 0.5);
+    Vec hid_zero(size_t(max_d) * size_t(rank), 0.0);
+    float *d_hid = up(hid), *d_hid_zero = up(hid_zero);
+
+    // 2a. Duplicate candidate tokens within every depth and across depths (plus all-identical siblings).
+    for (int k : {4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_dup(n_cand);
+      const int pool[3] = {hp.anchor, 17, 42};
+      for (size_t i = 0; i < n_cand; ++i) cand_dup[i] = pool[i % 3];
+      Vec unary_dup = randv(n_cand, 1.5);
+      int* d_cand = up_plane(cand_dup);
+      float* d_unary = up(unary_dup);
+      for (int depths : {2, 7, 15})
+        for (int width : {3, 7, 15})
+          for (int sampled : {0, 1})
+            for (int cal_on : {0, 1}) {
+              const bool ok = check_case("dup", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                         width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
+                                         cal_on ? d_cal : nullptr, true);
+              edge_ok = edge_ok && ok;
+              ++edge_runs;
+            }
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+    {  // Every candidate slot identical token id (forces duplicate-token siblings at every depth)
+      const int k = 8;
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_all(n_cand, 77);
+      Vec unary_all = randv(n_cand, 0.5);
+      int* d_cand = up_plane(cand_all);
+      float* d_unary = up(unary_all);
+      const bool ok = check_case("all_same_tok", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 15,
+                                 4, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+      edge_ok = edge_ok && ok;
+      ++edge_runs;
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+
+    // 2b. Exact ties (identical unary, zero hid).
+    for (int k : {1, 4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_tie(n_cand);
+      for (size_t i = 0; i < n_cand; ++i) cand_tie[i] = int((i * 13u + 5u) % uint32_t(V));
+      std::vector<float> unary_tie(n_cand, 1.25f);
+      int* d_cand = up_plane(cand_tie);
+      float* d_unary = up_plane(unary_tie);
+      for (int depths : {1, 4, 15})
+        for (int width : {1, 7, 15})
+          for (int cal_on : {0, 1}) {
+            const bool ok = check_case("tie", P, d_cand, d_unary, k, d_hid_zero, rank, d_pred, d_succ, d_pred, d_succ,
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr,
+                                       cal_on ? d_cal : nullptr, true);
+            edge_ok = edge_ok && ok;
+            ++edge_runs;
+          }
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+
+    // 2c. Degenerate probabilities: partial -inf, all -inf at depth 0, all -inf at depth 1, q=1 dominant candidate,
+    //     NaN unary, k=1 fallback non-expansion, NaN/extreme calibration, oracle chain, and depths=0 fallback.
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int k : {1, 4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_deg(n_cand);
+      for (size_t i = 0; i < n_cand; ++i) cand_deg[i] = int((i * 31u + 11u) % uint32_t(V));
+      int* d_cand = up_plane(cand_deg);
+
+      // Partial -inf, all -inf depth 0, all -inf depth 1, dominant q=1, NaN at depth 1.
+      std::vector<float> u_part(n_cand, 0.f), u_all0(n_cand, 0.f), u_all1(n_cand, 0.f), u_dom(n_cand, -60.f),
+          u_nan(n_cand, 0.f);
+      for (int d = 0; d < max_d; ++d)
+        for (int c = 0; c < k; ++c) {
+          const size_t idx = size_t(d) * size_t(k) + size_t(c);
+          const float base = float((c % 5) - 2) * 0.4f;
+          u_part[idx] = (c > 0 && (c % 2 == 1)) ? ninf : base;
+          u_all0[idx] = d == 0 ? ninf : base;
+          u_all1[idx] = d == 1 ? ninf : base;
+          u_dom[idx] = c == (d % k) ? 60.f : -60.f;
+          u_nan[idx] = (d == 1 && c == 0) ? qnan : base;
+        }
+      struct Deg {
+        const char* name;
+        const std::vector<float>* u;
+        int depths, width;
+        const flyx_tree_calibration* c_dev;
+      };
+      const Deg degs[] = {
+          {"part_ninf", &u_part, 7, 15, nullptr},
+          {"part_ninf_cal", &u_part, 7, 15, d_cal},
+          {"all_ninf_d0", &u_all0, 4, 7, d_cal},
+          {"all_ninf_d1", &u_all1, 4, 15, d_cal},
+          {"dominant_q1", &u_dom, 7, 15, nullptr},
+          {"dominant_q1_cal", &u_dom, 7, 15, d_cal},
+          {"nan_d1", &u_nan, 4, 15, d_cal},
+          {"nan_cal", &u_part, 7, 15, d_cal_deg},
+          {"k1_fallback", &u_dom, 2, 7, d_cal},
+      };
+      for (const Deg& dg : degs) {
+        float* d_unary = up_plane(*dg.u);
+        for (int sampled : {0, 1}) {
+          const bool ok = check_case(dg.name, P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                     dg.width, dg.depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
+                                     dg.c_dev, true);
+          edge_ok = edge_ok && ok;
+          ++edge_runs;
+        }
+        CK(cudaFree(d_unary));
+      }
+
+      // Oracle mode (pairs must stay untouched) and depths=0 fallback (pairs must stay untouched).
+      if (k == 16) {
+        float* d_unary = up_plane(u_dom);
+        CK(cudaMemset(pairs, 0xff, pair_bytes));
+        for (int depths : {1, 7, 15})
+          for (int width : {1, 7, 15}) {
+            const bool ok = check_case("oracle", Po, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+            edge_ok = edge_ok && ok;
+            ++edge_runs;
+          }
+        oracle_untouched = oracle_untouched && pairs_untouched();
+
+        CK(cudaMemset(pairs, 0xff, pair_bytes));
+        const bool ok_d0 = check_case("depth0", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 7,
+                                      0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+        edge_ok = edge_ok && ok_d0;
+        ++edge_runs;
+        depth0_untouched = depth0_untouched && pairs_untouched();
+        CK(cudaFree(d_unary));
+      }
+      CK(cudaFree(d_cand));
+    }
+
+    for (void* x : std::initializer_list<void*>{d_pred, d_succ, d_hid, d_hid_zero}) CK(cudaFree(x));
+  }
+
+  // 3. CUDA graph capture & replay at k = 32, depths = 15, width = 15 (take_smem = 61312 B > 48 KiB):
+  //    verify 0-ULP bit-identical output against single-block k_selector_tree across greedy, coupled-sampled,
+  //    and oracle replays using the same captured graph.
+  bool graph_ok = true;
+  int graph_replays = 0;
+  {
+    constexpr int k = 32;
+    constexpr int depths = 15;
+    constexpr int width = 15;
+    constexpr int rank = 256;
+    const size_t n_cand = static_cast<size_t>(depths) * static_cast<size_t>(k);
+    const size_t n_hid = static_cast<size_t>(depths) * static_cast<size_t>(rank);
+    const size_t n_codebook = static_cast<size_t>(V) * static_cast<size_t>(rank);
+    const size_t out_int_bytes = static_cast<size_t>(max_rows) * sizeof(int);
+    const size_t out_flt_bytes = static_cast<size_t>(max_rows) * sizeof(float);
+
+    std::vector<int> cand(n_cand);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(n_cand, 2.0);
+    Vec hid = randv(n_hid, 0.5);
+    Vec pred = randv(n_codebook, 0.3);
+    Vec succ = randv(n_codebook, 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+
+    int* d_cand = up_plane(cand);
+    float* d_unary = up(unary);
+    float* d_hid = up(hid);
+    bf16* d_pred = up_bf16(pred);
+    bf16* d_succ = up_bf16(succ);
+    DevParams* d_Pg = dev<DevParams>(1);
+    DevGen* d_Gg = dev<DevGen>(1);
+
+    cudaStream_t st = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CK(cudaStreamCreate(&st));
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_two, t_two, st,
+                  3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_two, m_two, pairs);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&graph_exec, graph, 0));
+
+    struct ReplayCfg {
+      int position;
+      int anchor;
+      int oracle_len;
+      float temperature;
+      uint64_t seed;
+    };
+    const ReplayCfg replays[] = {
+        {41, 2711, 0, 0.f, 0ull},
+        {41, 2711, 0, 0.8f, 4242ull},
+        {57, 1337, 0, 0.7f, 99991ull},
+        {41, 2711, 50, 0.f, 0ull},
+    };
+    for (const ReplayCfg& rc : replays) {
+      DevParams cur_p{};
+      cur_p.position = rc.position;
+      cur_p.anchor = rc.anchor;
+      cur_p.oracle_len = rc.oracle_len;
+      DevGen cur_g{};
+      cur_g.temperature = rc.temperature;
+      cur_g.top_p = 1.f;
+      cur_g.top_k = 0;
+      cur_g.seed = rc.seed;
+
+      CK(cuda_copy(d_Pg, &cur_p, sizeof(cur_p), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_Gg, &cur_g, sizeof(cur_g), cudaMemcpyHostToDevice));
+      CK(cudaMemset(d_one, 0xff, out_int_bytes));
+      CK(cudaMemset(d_two, 0xff, out_int_bytes));
+      CK(cudaMemset(p_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(p_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(t_one, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(pairs, 0xff, pair_bytes));
+
+      selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_one, t_one, 0,
+                    3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_one, m_one);
+      CK(cudaDeviceSynchronize());
+
+      CK(cudaGraphLaunch(graph_exec, st));
+      CK(cudaStreamSynchronize(st));
+
+      const bool ok = bytes(d_one, out_int_bytes) == bytes(d_two, out_int_bytes) &&
+                      bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
+                      bytes(p_one, out_flt_bytes) == bytes(p_two, out_flt_bytes) &&
+                      bytes(m_one, out_flt_bytes) == bytes(m_two, out_flt_bytes);
+      if (!ok && diffs < 5) {
+        ++diffs;
+        std::printf("  diff [graph]: pos %d anchor %d oracle_len %d T %.2f\n", rc.position, rc.anchor, rc.oracle_len,
+                    double(rc.temperature));
+      }
+      graph_ok = graph_ok && ok;
+      ++graph_replays;
+    }
+
+    CK(cudaGraphExecDestroy(graph_exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ, d_Pg, d_Gg}) CK(cudaFree(x));
+  }
+
+  std::printf("  %-4s selector_tree over pairs == single-block k_selector_tree, byte for byte (%d trees)\n",
+              sweep_ok ? "ok" : "FAIL", sweep_runs);
+  g_fail += !sweep_ok;
+  std::printf("  %-4s selector_tree edge cases (duplicates, ties, -inf/NaN/q=1, oracle, depth 0) (%d trees)\n",
+              edge_ok ? "ok" : "FAIL", edge_runs);
+  g_fail += !edge_ok;
+  std::printf("  %-4s selector_tree CUDA graph capture/replay at k=32 (take_smem > 48 KiB, %d replays)\n",
+              graph_ok ? "ok" : "FAIL", graph_replays);
+  g_fail += !graph_ok;
+  std::printf("  %-4s rank 0 / oracle / depth 0: pairs table untouched\n",
+              (rank0_untouched && oracle_untouched && depth0_untouched) ? "ok" : "FAIL");
+  g_fail += !(rank0_untouched && oracle_untouched && depth0_untouched);
+  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, G, d_cal, d_cal_deg, pairs, d_one, d_two, p_one, p_two,
+                                            m_one, m_two, t_one, t_two})
+    CK(cudaFree(x));
+}
+
 namespace {
 // stop_decide_block's choice taken by one thread, a draft and a bucket after another (no conditional handles): the
 // order of every product and sum the block kernel keeps, whose bits it must give.

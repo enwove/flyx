@@ -42,32 +42,17 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-constexpr size_t kSlotAlign = 256;
+constexpr size_t kSlotAlign = DecodeDenseRing::kSlotAlign;
 // PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 a round's end, 3 and 4 the critical H2D and the D2H
 // lanes at the publish that bound the ring.
 constexpr size_t kRoundEndMark = 2;
 constexpr size_t kBindH2dMark = 3;
 constexpr size_t kBindD2hMark = 4;
 
-size_t slot_stride(const DecodeDenseRing& r) { return (r.slot_bytes + kSlotAlign - 1) / kSlotAlign * kSlotAlign; }
+size_t slot_stride(const DecodeDenseRing& r) { return r.slot_stride(); }
 
 BackgroundLane& lane_of(flyx_bmodel* m) { return m->paged->transfers().background(); }
 CudaTransferBackend& device_of(flyx_bmodel* m) { return m->paged->lanes().backend; }
-
-// The object's blocks bound to `base`, or (host: its host copy) to a slot holding its rest, [0, cpu_lo) then
-// [cpu_hi, packed_bytes), the MLP's blocks between them to the host copy.
-void bind_dense_at(DenseObject& obj, uint8_t* base, uint8_t* host = nullptr) {
-  const bool split = host != nullptr;
-  if (obj.last_bound_base == base && obj.last_bound_split == split) return;
-  const size_t gap = obj.cpu_hi - obj.cpu_lo;
-  for (const auto& fix : obj.fixups) {
-    if (!split || fix.offset < obj.cpu_lo) fix.set(base + fix.offset);
-    else if (fix.offset >= obj.cpu_hi) fix.set(base + (fix.offset - gap));
-    else fix.set(host + fix.offset);
-  }
-  obj.last_bound_base = base;
-  obj.last_bound_split = split;
-}
 
 // The copy the ring queued: every byte issued by the lane, then `st`'s later work follows it on the device.
 void wait_queued(flyx_bmodel* m, DecodeDenseRing& r, cudaStream_t st) {
@@ -326,12 +311,237 @@ void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st) {
     wait_queued(m, r, st);
   }
   DenseObject& obj = wst.dense_objs[idx];
-  bind_dense_at(obj, r.base + size_t(slot) * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
+  (void)bind_dense_object(obj, r.base + size_t(slot) * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
   r.current = int(idx);
   r.current_slot = slot;
   // The layer after this one lands in the other slot while this one computes: the compute stream has submitted every
   // node of the layer that slot held.
   if (!r.fallback && r.cursor < r.order.size()) fill_slot(m, wst, r.order[r.cursor], int(r.cursor % 2), st);
+}
+
+bool decode_dense_in_fallback(const flyx_bmodel* m) {
+  if (!m || !m->paged_streamed_dense_decode || !has_paged_weights(m)) return false;
+  return m->paged_weights->dense_ring.fallback;
+}
+
+bool paged_has_dense_weights(const flyx_bmodel* m) {
+  if (!m || !m->paged_weights) return false;
+  for (const DenseObject& obj : m->paged_weights->dense_objs)
+    if (obj.kind == ObjectClass::dense_weights) return true;
+  return false;
+}
+
+size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) {
+  if (!m || !m->paged_weights || !p || p->adaptive()) return 0;
+  const PagedWeightsState& wst = *m->paged_weights;
+  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
+  const int rows = std::max(1, p->width + 1);
+  const bool plan_allows_cpu = rows >= 1 && rows <= FLYX_MAX_ROWS;
+  auto obj_can_cpu_mlp = [&](const DenseObject& obj) -> bool {
+    if (obj.kind != ObjectClass::dense_weights) return false;
+    if (obj.cpu_hi > obj.cpu_lo) return true;
+    for (int bi : obj.blocks) {
+      if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
+      if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(bi)])) {
+        if (dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) return true;
+      }
+    }
+    return false;
+  };
+  if (!wst.block_to_dense.empty()) {
+    // Tight upper bound over all 3^L {resident, streamed, cpu_split} dense-object assignments on this plan's node
+    // sequence: eager CPU-MLP nodes are not graphed, so an already-entered object's CPU-MLP only splits the following
+    // graphed node (or a trailing copy_ring_tail segment) when that node does not already start a new dense_weights
+    // object. Yields L + 1 for standard [Embed, (Attn, Mlp)*L, Head] plans (L without CPU-MLP).
+    int cur_obj = -1;
+    bool saw_graphed = false;
+    bool after_cpu_mlp = false;
+    size_t extra = 0;
+    for (size_t i = 0; i < p->nodes.size(); ++i) {
+      const flyx_node& nd = p->nodes[i];
+      int obj_idx = -1;
+      const DenseObject* dense_obj = nullptr;
+      if (nd.kind == FLYX_NODE_RUN) {
+        const auto it = wst.block_to_dense.find(nd.block);
+        if (it != wst.block_to_dense.end() && wst.dense_objs[it->second].kind == ObjectClass::dense_weights) {
+          obj_idx = int(it->second);
+          dense_obj = &wst.dense_objs[it->second];
+        }
+      }
+      bool is_cpu_mlp = false;
+      if (dense_obj && plan_allows_cpu && nd.block >= 0 && size_t(nd.block) < m->blocks.size()) {
+        if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(nd.block)])) {
+          is_cpu_mlp = !f->lora &&
+                       (dense_obj->cpu_hi > dense_obj->cpu_lo ||
+                        dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4));
+        }
+      }
+      if (is_cpu_mlp && obj_idx == cur_obj) {
+        after_cpu_mlp = true;
+      } else if (obj_idx >= 0 && obj_idx != cur_obj) {
+        cur_obj = obj_idx;
+        after_cpu_mlp = false;
+        if (saw_graphed) ++extra;
+        saw_graphed = true;
+      } else {
+        if (after_cpu_mlp) {
+          if (saw_graphed) ++extra;
+          after_cpu_mlp = false;
+        }
+        saw_graphed = true;
+      }
+    }
+    if (after_cpu_mlp && saw_graphed) ++extra;
+    return extra;
+  }
+  // Fallback for synthetic fixtures that populate dense_objs without block_to_dense/plan block pointers.
+  size_t dense_objs = 0;
+  bool any_cpu_obj = false;
+  for (const DenseObject& obj : wst.dense_objs) {
+    if (obj.kind != ObjectClass::dense_weights) continue;
+    ++dense_objs;
+    if (plan_allows_cpu && !any_cpu_obj && obj_can_cpu_mlp(obj)) any_cpu_obj = true;
+  }
+  return dense_objs + (plan_allows_cpu && any_cpu_obj ? 1 : 0);
+}
+
+void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m) {
+  if (!has_paged_weights(m) || !m->paged) return;
+  try {
+    plan_decode_dense_ring(m, *m->paged_weights);
+  } catch (...) {
+    m->paged_streamed_dense_decode = false;
+  }
+}
+
+std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m, const flyx_plan* p, int rows) {
+  std::vector<DecodeDenseSegment> segs;
+  if (!m || !p) return segs;
+  const bool ring_active = m->paged_streamed_dense_decode && has_paged_weights(m);
+  const PagedWeightsState* wst = ring_active ? m->paged_weights.get() : nullptr;
+  const DecodeDenseRing* r = wst ? &wst->dense_ring : nullptr;
+  const bool cpu_mlp_active = m->paged_any_cpu_dense_decode && rows >= 1 && rows <= FLYX_MAX_ROWS;
+  const size_t n = p->nodes.size();
+  int cur_ring = -1;
+  size_t ring_step = 0;
+  bool open = false;
+  for (size_t i = 0; i < n; ++i) {
+    const flyx_node& nd = p->nodes[i];
+    const Block* blk = i < p->block.size() ? p->block[i] : nullptr;
+    int acquire = -1;
+    size_t step_idx = 0;
+    if (ring_active && nd.kind == FLYX_NODE_RUN && blk) {
+      const auto it = wst->block_to_dense.find(nd.block);
+      if (it != wst->block_to_dense.end() && r->member.count(it->second) != 0) {
+        const int ro = int(it->second);
+        if (ro != cur_ring) {
+          acquire = nd.block;
+          step_idx = ring_step++;
+          cur_ring = ro;
+        }
+      }
+    }
+    bool eager_mlp = false;
+    if (cpu_mlp_active && nd.kind == FLYX_NODE_RUN && blk) {
+      if (const auto* f = std::get_if<MlpBlock>(blk)) {
+        eager_mlp = !f->lora && f->paged_cpu_mlp;
+      }
+    }
+    if (eager_mlp) {
+      open = false;
+      segs.push_back(DecodeDenseSegment{i, i + 1, acquire, step_idx, /*eager_cpu_mlp=*/true,
+                                        /*copy_ring_tail=*/false});
+    } else if (!open || acquire >= 0) {
+      segs.push_back(DecodeDenseSegment{i, i + 1, acquire, step_idx, /*eager_cpu_mlp=*/false,
+                                        /*copy_ring_tail=*/false});
+      open = true;
+    } else {
+      segs.back().end = i + 1;
+    }
+  }
+  if (!segs.empty() && !segs.back().eager_cpu_mlp) {
+    segs.back().copy_ring_tail = true;
+  } else {
+    segs.push_back(DecodeDenseSegment{n, n, -1, 0, /*eager_cpu_mlp=*/false, /*copy_ring_tail=*/true});
+  }
+  return segs;
+}
+
+DecodeDenseCaptureBindGuard::DecodeDenseCaptureBindGuard(flyx_bmodel* model, bool enable)
+    : m(model), active(enable && model && model->paged_streamed_dense_decode && has_paged_weights(model)) {
+  if (!active) return;
+  ring_lock = std::unique_lock<std::mutex>(m->paged_weights->dense_ring_mu);
+  const DecodeDenseRing& r = m->paged_weights->dense_ring;
+  if (r.in_round) {
+    active = false;
+    ring_lock.unlock();
+    throw std::logic_error("paged decode dense ring: capture bind while a round is active");
+  }
+  if (!r.base) {
+    active = false;
+    ring_lock.unlock();
+    throw std::logic_error("paged decode dense ring: capture bind without an active ring");
+  }
+}
+
+void DecodeDenseCaptureBindGuard::bind_for_segment(int block, size_t ring_slot_step) {
+  if (!active || block < 0) return;
+  PagedWeightsState& wst = *m->paged_weights;
+  DecodeDenseRing& r = wst.dense_ring;
+  const auto it = wst.block_to_dense.find(block);
+  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return;
+  DenseObject& obj = wst.dense_objs[it->second];
+  const size_t slot = ring_slot_step % 2;
+  (void)bind_dense_object(obj, r.base + slot * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
+}
+
+DecodeDenseCaptureBindGuard::~DecodeDenseCaptureBindGuard() noexcept {
+  if (active && m && m->paged_weights) {
+    PagedWeightsState& wst = *m->paged_weights;
+    DecodeDenseRing& r = wst.dense_ring;
+    for (size_t idx : r.objs) {
+      DenseObject& obj = wst.dense_objs[idx];
+      if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
+    }
+  }
+  if (ring_lock.owns_lock()) ring_lock.unlock();
+}
+
+DecodeDenseRoundGuard::DecodeDenseRoundGuard(flyx_bmodel* model, const flyx_plan* p, size_t begin, size_t end,
+                                             cudaStream_t stream, bool enable)
+    : m(model), st(stream), active(enable && model && model->paged_streamed_dense_decode && has_paged_weights(model)) {
+  if (!active) return;
+  ring_lock = std::unique_lock<std::mutex>(m->paged_weights->dense_ring_mu);
+  try {
+    decode_dense_round_begin(m, p, begin, end, st);
+  } catch (...) {
+    active = false;
+    ring_lock.unlock();
+    throw;
+  }
+}
+
+void DecodeDenseRoundGuard::finish() {
+  if (!active) return;
+  active = false;
+  struct Unlock {
+    std::unique_lock<std::mutex>& l;
+    ~Unlock() noexcept {
+      if (l.owns_lock()) l.unlock();
+    }
+  } unlock{ring_lock};
+  decode_dense_round_end(m, st);
+}
+
+DecodeDenseRoundGuard::~DecodeDenseRoundGuard() noexcept {
+  if (active) {
+    active = false;
+    try {
+      decode_dense_round_end(m, st);
+    } catch (...) {
+    }
+  }
+  if (ring_lock.owns_lock()) ring_lock.unlock();
 }
 
 void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
@@ -348,8 +558,9 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
       r.in_round = false;
       for (size_t idx : r.objs) {
         DenseObject& obj = wst.dense_objs[idx];
-        if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+        if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
       }
+      r.order.clear();
       r.current = -1;
       r.current_slot = -1;
     }
@@ -362,11 +573,13 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
   } catch (...) {
     wait_err = std::current_exception();
   }
-  try {
-    (void)device_of(m).mark(PassMark::kDecodeRing, kRoundEndMark, st);
-    r.round_marked = true;
-  } catch (...) {
-    if (!wait_err) throw;
+  if (!r.order.empty()) {
+    try {
+      (void)device_of(m).mark(PassMark::kDecodeRing, kRoundEndMark, st);
+      r.round_marked = true;
+    } catch (...) {
+      if (!wait_err) throw;
+    }
   }
   if (wait_err) std::rethrow_exception(wait_err);
 }

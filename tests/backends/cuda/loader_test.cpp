@@ -43,6 +43,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "backends/common/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
@@ -5677,10 +5678,142 @@ void env_aliases() {
     }
   }
 
+  // moe_down_half: default (-1), off (0), and 1|2|4 (when compiled across all half-capable types and row bands).
+  {
+    require(KernelOptions{}.moe_down_half == -1, "moe_down_half defaults to -1");
+    const BackendOptions def = resolved("moe_down_half=default", {});
+    require(def.kernels.moe_down_half == -1 && describe(def) == "defaults", "moe_down_half=default");
+    const BackendOptions off = resolved("moe_down_half=off", {});
+    require(off.kernels.moe_down_half == 0 && describe(off) == "moe_down_half=off", "moe_down_half=off");
+    const BackendOptions reset = resolved("moe_down_half=off,moe_down_half=default", {});
+    require(reset.kernels.moe_down_half == -1 && describe(reset) == "defaults", "moe_down_half reset to default");
+    for (const auto& [text, want] : {std::pair{"moe_down_half=1", 1}, std::pair{"moe_down_half=2", 2},
+                                     std::pair{"moe_down_half=4", 4}}) {
+      BackendOptions o;
+      std::string err;
+      const bool ok = parse_options(text, &o, &err);
+      bool all_compiled = true;
+      for (int dtype : kMoeDp4aHalfTypes)
+        for (int r : {1, 2}) all_compiled = all_compiled && moe_down_half_compiled(dtype, want, r);
+#if FLYX_TUNE_CANDIDATES
+      require(all_compiled && ok && o.kernels.moe_down_half == want && describe(o) == text,
+              (std::string(text) + ": " + err).c_str());
+#else
+      if (all_compiled)
+        require(ok && o.kernels.moe_down_half == want && describe(o) == text, (std::string(text) + ": " + err).c_str());
+      else
+        require(!ok && err.find("FLYX_TUNE_CANDIDATES=ON") != std::string::npos, (std::string(text) + ": " + err).c_str());
+#endif
+    }
+
+    // Synthetic MoeDownRule table lookup: K <= 512 half-warp selection, K > 512 fallback, moe_down_half=off skipping
+    // half-warp rules, default C = 2 preservation on 32-value tables-free types, and option override precedence.
+    constexpr int kInf = std::numeric_limits<int>::max();
+    constexpr int kOrig = tables::kMoeDp4aOriginal;
+    constexpr int kCfg2x2 = 4, kCfg4x1 = 5;
+    static_assert(FLYX_MOE_DP4A_COUNT > kCfg4x1, "synthetic configs assume standard moe_dp4a indices");
+    constexpr tables::MoeDownRule kSyn[] = {
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, 1, 512, -1, 2},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, 1, kInf, kCfg2x2, 0},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, kInf, kInf, kCfg4x1, 0},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, 256, -1, 1},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, kInf, kCfg4x1, 0},
+        {0, FLYX_DT_GGML_Q4_0, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_Q4_0, 1, kInf, kInf, kOrig, 0},
+        {0, FLYX_DT_GGML_Q8_0, 1, 1, kInf, kCfg2x2, 0},
+        {0, FLYX_DT_GGML_Q8_0, 1, kInf, kInf, kOrig, 0},
+        {0, -1, 1, kInf, kInf, kOrig, 0},
+    };
+    constexpr size_t kSynN = sizeof(kSyn) / sizeof(kSyn[0]);
+    // IQ3_XXS: r=1 -> half2, r>=2 -> half4 at K<=512; K>512 falls back to 2x2 / 4x1; off skips half rules.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 513) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 1152) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 1152, true).cfg == kCfg2x2 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 1152, true).cfg == kCfg4x1 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 512, false).cfg == kCfg2x2 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, false).cfg == kCfg4x1,
+            "moe_down synthetic IQ3_XXS half-warp + K>512 + off fallback");
+    // Q4_K: k_max=256 -> half1, k_max=512 -> half4, K>512 -> full-warp 4x1.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 256) == 1 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 513) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 512, false).cfg == kCfg4x1,
+            "moe_down synthetic Q4_K tiered k_max=256/512");
+    // Q4_0 (32-value tables-free): table half4 overrides default C=2 at K<=512, K>512 falls back to original.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 513) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 512, false).cfg == kOrig,
+            "moe_down synthetic Q4_0 half4 + original fallback");
+    // Q8_0: explicit r=1 full-warp 2x2 disables default half2; r>=2 original keeps default half2 at K<=512.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 1, 512) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 513) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_NVFP4, 1, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q2_K, 1, 512) == 0,
+            "moe_down synthetic Q8_0 explicit full-warp vs default half2 preservation");
+    // Override precedence: default (-1), off (0), forced 1|2|4, forced moe_dp4a.
+    require(moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, false, kCfg4x1) == 4 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, 0, false, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, 0, false, kOrig) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, 1, false, kCfg4x1) == 1 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 513, 4, false, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, true, kOrig) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, true, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, -1, true, kOrig) == 2 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, -1, true, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, 4, true, kCfg4x1) == 4,
+            "moe_down_resolve_half override precedence (default, off, 1|2|4, forced moe_dp4a, K>512)");
+
+    // Live generated tables: reachability and compile queries across all SKUs, buckets, types, rows, and K.
+    for (int c : {-1, 0, 3, 8})
+      for (int r : {1, 2}) require(!moe_down_half_compiled(FLYX_DT_GGML_Q8_0, c, r), "invalid half C not compiled");
+    for (int dtype : {FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_Q3_K, FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q4_1,
+                      FLYX_DT_GGML_Q5_1}) {
+      for (int c : {1, 2, 4})
+        for (int r : {1, 2}) require(!moe_down_half_compiled(dtype, c, r), "unsupported dtype never half-compiled");
+      require(moe_down_half(-1, dtype, 1, 512) == 0 && moe_down_half(-1, dtype, 8, 512) == 0,
+              "unsupported dtype resolves half=0");
+    }
+    for (int dtype : {FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_NVFP4})
+      for (int r : {1, 2})
+        require(moe_down_half_compiled(dtype, 2, r) && moe_down_half(-1, dtype, r, 512) == 2 &&
+                    moe_down_half(-1, dtype, r, 513) == 0,
+                "default-half types keep C=2 compiled and selected at K<=512, 0 at K>512");
+    for (int tuning = -1; tuning < tables::kSkuCount; ++tuning) {
+      const int tbl_arch = tuning < 0 ? 0 : tables::kSkuArch[tuning];
+      for (int dtype : kMoeDp4aHalfTypes) {
+        const int di = tables::ggml_type_index(dtype);
+        for (int r : {1, 2, 8, 16}) {
+          const int band = r == 1 ? 0 : 1;
+          for (int k : {128, 256, 512, 513, 1152}) {
+            const int cfg_dn = moe_down_dp4a(tuning, dtype, r, k);
+            const int half_c = moe_down_half(tuning, dtype, r, k);
+            require(cfg_dn >= 0 && cfg_dn < kMoeDp4aConfigCount, "moe_down_dp4a valid config index");
+            require(k <= tables::kMoeDownHalfMaxK || half_c == 0, "moe_down_half returns 0 for K > 512");
+            require(half_c == 0 || half_c == 1 || half_c == 2 || half_c == 4, "moe_down_half returns 0/1/2/4");
+            for (int b = 0; b < tables::kArchBucketCount; ++b) {
+              if (!tables::bucket_runs(b, tbl_arch)) continue;
+              require(di >= 0 && (tables::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn)) != 0,
+                      "kReachMoeDownDp4a covers every table moe_down full-warp rule");
+              if (half_c > 0)
+                require((tables::kReachMoeDownHalf[b][band][di] & (1u << half_c)) != 0,
+                        "kReachMoeDownHalf covers every table moe_down half-warp rule");
+            }
+          }
+        }
+      }
+    }
+  }
+
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=", "moe_down_half=0",
+                          "moe_down_half=3", "moe_down_half=8", "moe_down_half=",
                           "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "gdn_ahead_blocks=65",
                           "gdn_ahead_blocks=-1", "gdn_ahead_blocks=", "mixer_ahead_blocks=65", "mixer_ahead_blocks=-1",
                           "mixer_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64", "round_wide="}) {

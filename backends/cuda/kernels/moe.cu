@@ -37,6 +37,7 @@
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/kernels/norm.cuh"
+#include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include <cooperative_groups.h>
 
@@ -3458,10 +3459,11 @@ bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch
 
 // The moe_dp4a configuration of a packed expert dp4a GEMM of `rows` rows of block type `dtype`: the options' where
 // they force one compiled for this op and row band, else fused gate|up or down rules, else the original tiles.
-int moe_dp4a_cfg(const KernelOptions& o, int dtype, int rows, bool fused_gate_up, bool is_down = false) {
+int moe_dp4a_cfg(const KernelOptions& o, int dtype, int rows, bool fused_gate_up, bool is_down = false,
+                 int K = INT_MAX) {
   if (o.moe_dp4a >= 0 && moe_dp4a_compiled(dtype, o.moe_dp4a, fused_gate_up, rows, is_down)) return o.moe_dp4a;
   if (fused_gate_up) return moe_gate_up_dp4a(o.tuning, dtype, rows);
-  if (is_down) return moe_down_dp4a(o.tuning, dtype, rows);
+  if (is_down) return moe_down_dp4a(o.tuning, dtype, rows, K);
   return tables::kMoeDp4aOriginal;
 }
 
@@ -3608,11 +3610,37 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows) {
   throw std::runtime_error("moe_gate_up: no rule for " + std::to_string(rows) + " rows (variants)");
 }
 
-int moe_down_dp4a(int tuning, int dtype, int rows) {
+int moe_down_dp4a(int tuning, int dtype, int rows, int K) {
   const int s = tables::rules_sku(tuning, tables::kFamilyMoeDown);
-  for (const tables::MoeGateUpRule& r : tables::kMoeDown)
-    if (r.sku == s && (r.dtype == dtype || r.dtype < 0) && rows >= r.lo && rows <= r.hi) return r.cfg;
+  const MoeDownMatch m =
+      moe_down_match_rules(tables::kMoeDown, static_cast<size_t>(tables::kMoeDownCount), s, dtype, rows, K, false);
+  if (m.cfg >= 0) return m.cfg;
   throw std::runtime_error("moe_down: no rule for " + std::to_string(rows) + " rows (variants)");
+}
+
+int moe_down_half(int tuning, int dtype, int rows, int K) {
+  const int s = tables::rules_sku(tuning, tables::kFamilyMoeDown);
+  return moe_down_half_from_rules(tables::kMoeDown, static_cast<size_t>(tables::kMoeDownCount), s, dtype, rows, K);
+}
+
+const char* moe_down_half_name(int cfg) {
+  switch (cfg) {
+    case 0: return "off";
+    case 1: return "1";
+    case 2: return "2";
+    case 4: return "4";
+    default: return "default";
+  }
+}
+
+bool moe_down_half_compiled(int dtype, int c, int rows) {
+#if FLYX_TUNE_CANDIDATES
+  return moe_dp4a_half_cfg_compiled(dtype, c, rows, 0);
+#else
+  if (c == 2 && is_moe_dp4a_half_default_type(dtype)) return true;
+  const int arch = compiled_arch();
+  return arch > 0 && moe_dp4a_half_cfg_compiled(dtype, c, rows, arch);
+#endif
 }
 
 void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, const bf16* router_b16,
@@ -4835,7 +4863,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           can_q8 && has_sc && !ops->rounds_only
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
               : 0;
-      const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false, true);
+      const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false, true, K);
       int mt = 0;
       bool ran_group = false;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
@@ -5098,7 +5126,7 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   const bool staged_q8 =
       !q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows);
   if (staged_q8) stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
-  const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false, true);
+  const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false, true, K);
   int mt = 0;
   bool ran_group = false;
   if (rows > 1) {

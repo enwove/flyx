@@ -3725,8 +3725,8 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
 // attention_rows_mma_from == 0 -> from == 0 skips k_attention completely at every context (short < 512 and wrapped >
 // window) and launches k_attention_combine directly as k_attention_rows_mma's programmatic dependent.
 // Verifies Gate 1 vs float64 ops::attend_range * sigmoid(gate), ring == flat (0 ULP), Gate 4 R in {4, 16} == R = 1
-// (0 ULP), and end-to-end PDL (write_late -> plain attn_prep -> launch_dependent rows_mma -> launch_dependent combine
-// reading gate before pdl_wait) == non-PDL (0 ULP).
+// (0 ULP), and end-to-end PDL (write_late -> dependent attn_prep (waits before triggering) -> launch_dependent
+// rows_mma -> launch_dependent combine reading gate before pdl_wait) == non-PDL (0 ULP).
 void swa_gated_g16_case(int window, int pos, bool check_pdl) {
   constexpr int nh = 32, nkv = 2, hd = 128, G = nh / nkv, R_round = 16;
   const int ring = window + 128;
@@ -3801,8 +3801,9 @@ void swa_gated_g16_case(int window, int pos, bool check_pdl) {
     expect("swa gated R=" + std::to_string(R) + " ring == R=1 " + tag, down(dout_ring, n), r1_slice, 0.0);
   }
 
-  // PDL chain: write_late (simulating w_in) -> plain attn_prep -> dependent k_attention_rows_mma (from == 0) ->
-  // dependent k_attention_combine (reading gate before pdl_wait) == non-PDL bit-for-bit.
+  // PDL chain: write_late (simulating w_in) -> dependent attn_prep (waits before triggering) ->
+  // dependent k_attention_rows_mma (from == 0) -> dependent k_attention_combine (reading gate before pdl_wait) ==
+  // non-PDL bit-for-bit.
   if (check_pdl) {
     const int ld = 2 * qw + 2 * int(kv_row);  // [q | gate | k | v]
     Vec qkv = randv(size_t(R_round) * ld, 1.0);
@@ -3829,7 +3830,8 @@ void swa_gated_g16_case(int window, int pos, bool check_pdl) {
     L_pdl.st = late_stream();
 
     attn_prep(dqkv_src, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
-              R_round, P, kPosPosition, false, dq_a, kva, L_plain.st);
+              R_round, P, kPosPosition, false, dq_a, kva, L_plain.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f,
+              nullptr, &L_plain);
     attention_split(dq_a, kva, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_src + qw, ld, dout_flat, qw, dpart,
                     kRoundSplits, L_plain, 0, window);
     const Vec plain_out = down(dout_flat, size_t(R_round) * qw);
@@ -3837,9 +3839,11 @@ void swa_gated_g16_case(int window, int pos, bool check_pdl) {
     const LateSpan span{dqkv_live, dqkv_src, qkv.size() * sizeof(float)};
     write_late(&span, 1, L_pdl.st);
     attn_prep(dqkv_live, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
-              R_round, P, kPosPosition, false, dq_b, kvb, L_pdl.st);
+              R_round, P, kPosPosition, false, dq_b, kvb, L_pdl.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f,
+              nullptr, &L_pdl);
     attention_split(dq_b, kvb, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_live + qw, ld, dout_ring, qw, dpart,
                     kRoundSplits, L_pdl, 0, window);
+    CK(cudaStreamSynchronize(L_pdl.st));
     expect("swa gated PDL (from=0) == non-PDL " + tag, down(dout_ring, size_t(R_round) * qw), plain_out, 0.0);
 
     for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dq_a, dq_b, dKa, dVa, dKb, dVb}) CK(cudaFree(p));
@@ -4802,6 +4806,187 @@ void round_splits_case(int nh, int nkv, int hd, int splits, int cc) {
   for (void* p : std::initializer_list<void*>{dq, dout, part, P}) CK(cudaFree(p));
 }
 
+// Gate 1 & Gate 4 for Muse Glimmer 1.5's shape (nh = 32, nkv = 2, G = 16, hd = 128) on NVFP4 (and FP8) caches with
+// max_warps = 16 (512 threads/CTA, rows_per_block = 8) vs default max_warps = 8 (rows_per_block = 4):
+// every compiled max_warps = 16 configuration (16w0b2s, 16w1b2s, 16w0b3s, 16w1b3s) at rows = 1, 4, 5, 8, 12, 16 and
+// on a 16-row random tree, for both default 1-part and 3-part (tightest register pressure) q/p, against
+// ops::attend_range (ops/attention/ref.h) and 0-ULP bit-identical to max_warps = 8 and to each row decoded alone.
+void rows_nvfp4_g16_wide_warps_case(int ctx, int splits, int cc) {
+  constexpr int kMost = 16, nh = 32, nkv = 2, hd = 128, G = nh / nkv;
+  const int qw = nh * hd, total = ctx + kMost;
+  const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
+  seed("attention rows nvfp4 g16 wide warps", ctx, splits);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  Vec q = randv(size_t(kMost) * qw);
+  for (double& x : q) x = double(float(x));
+  TreeRows t{};
+  t.n = kMost;
+  for (int r = 1; r < kMost; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+  // Pack NVFP4 cache with ops::kv_nvfp4_pack, including wider V scale swings across positions to exercise ve rescaling.
+  std::vector<uint8_t> K4(size_t(total) * pr, 0), V4(size_t(total) * pr, 0);
+  std::vector<float> Ks(size_t(total) * nkv, 0.f), Vs(size_t(total) * nkv, 0.f);
+  std::vector<float> kf(size_t(nkv) * hd), vf(size_t(nkv) * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    const double vmul = (pos % 17 == 0) ? 8.0 : (pos % 29 == 0) ? 0.125 : 1.0;
+    for (int j = 0; j < nkv; ++j) {
+      const Vec xk = randv(hd), xv = randv(hd, vmul);
+      for (int d = 0; d < hd; ++d) {
+        kf[size_t(j) * hd + d] = float(xk[d]);
+        vf[size_t(j) * hd + d] = float(xv[d]);
+      }
+    }
+    ops::kv_nvfp4_pack(kf.data(), nkv, hd, K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv);
+    ops::kv_nvfp4_pack(vf.data(), nkv, hd, V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv);
+  }
+  // Unpack exact NVFP4 values for the float64 reference (ops/attention/ref.h).
+  Vec Kr(size_t(total) * nkv * hd), Vr(size_t(total) * nkv * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    ops::kv_nvfp4_unpack(K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv, nkv, hd,
+                         Kr.data() + size_t(pos) * nkv * hd);
+    ops::kv_nvfp4_unpack(V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv, nkv, hd,
+                         Vr.data() + size_t(pos) * nkv * hd);
+  }
+  Vec want(size_t(kMost) * qw), want_tree(size_t(kMost) * qw);
+  for (int r = 0; r < kMost; ++r)
+    for (int h = 0; h < nh; ++h)
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, ctx + r + 1, nkv, hd, h / G, scale,
+                        &want[(size_t(r) * nh + h) * hd]);
+  const size_t kv_row = size_t(nkv) * hd;
+  for (int r = 0; r < kMost; ++r) {
+    const int n = ctx + t.depth[r] + 1;
+    Vec Kt(size_t(n) * kv_row), Vt(Kt.size());
+    for (int j = 0; j < n; ++j) {
+      const int s = j < ctx ? j : ctx + t.path[r][j - ctx];
+      std::copy_n(&Kr[size_t(s) * kv_row], kv_row, &Kt[size_t(j) * kv_row]);
+      std::copy_n(&Vr[size_t(s) * kv_row], kv_row, &Vt[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h)
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kt.data(), Vt.data(), 0, n, nkv, hd, h / G, scale,
+                        &want_tree[(size_t(r) * nh + h) * hd]);
+  }
+  uint8_t *dK = up_plane(K4), *dV = up_plane(V4);
+  float *dKs = up_plane(Ks), *dVs = up_plane(Vs);
+  KvRef kv{dK, dV, dKs, dVs};
+  kv.fmt = kv_storage::KvFormat::nvfp4;
+  float *dq = up(q), *dout = dev<float>(size_t(kMost) * qw);
+  const size_t part_n = attention_partial_floats(kMost, nh, hd, splits);
+  float* part = dev<float>(part_n);
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  DevParams* P = params(ctx);
+
+  std::vector<int> wide_cfgs;
+  for (int i = 1; i <= kAttentionRowsConfigCount; ++i)
+    if (kAttentionRowsConfigs[i - 1].max_warps == 16 &&
+        attention_rows_cfg_compiled(i, kv_storage::KvFormat::nvfp4, hd))
+      wide_cfgs.push_back(i);
+
+  const std::string shape = "nvfp4 hd 128 G 16 (32 over 2) ctx " + std::to_string(ctx) + " splits " +
+                            std::to_string(splits);
+  if (wide_cfgs.empty()) {
+    std::printf("  skip no max_warps=16 configuration compiled for %s on sm_%d\n", shape.c_str(), cc);
+  } else {
+    for (const int parts : {0, 3}) {
+      KernelOptions o = opts(TL);
+      o.rows_mma = true;
+      o.rows_mma_from = 0;
+      o.rows_mma_parts = parts;
+      Launch L = TL;
+      L.opt = &o;
+      const double tol = rows_tolerance(true, parts, hd, total);
+      const std::string ptag = parts == 0 ? "" : " parts 3";
+      auto run_chain = [&](int cfg, int rows, int r0) {
+        o.rows_mma_cfg = cfg;
+        CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+        attention_split(dq + size_t(r0) * qw, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0,
+                        dout + size_t(r0) * qw, qw, part, splits, L, r0);
+      };
+      // Baseline max_warps = 8 (default, rows_per_block = 4): row-by-row and 16-row chain + tree.
+      for (int r = 0; r < kMost; ++r) run_chain(0, 1, r);
+      const Vec alone = down(dout, want.size());
+      expect("rows kernel, max_warps=8 alone " + shape + ptag, alone, want, tol);
+      run_chain(0, kMost, 0);
+      const Vec base16 = down(dout, want.size());
+      expect_same_bits("rows kernel, max_warps=8 16 rows == alone " + shape + ptag, base16, alone);
+      o.rows_mma_cfg = 0;
+      CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+      attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, 0,
+                      dtree);
+      const Vec base_tree = down(dout, want_tree.size());
+      expect("rows kernel, max_warps=8 16-row tree " + shape + ptag, base_tree, want_tree, tol);
+
+      // Every compiled max_warps = 16 configuration (rows_per_block = 8).
+      for (const int cfg : wide_cfgs) {
+        const std::string ctag = std::string(attention_rows_cfg_name(cfg)) + " " + shape + ptag;
+        for (const int R : {1, 4, 5, 8, 12, 16}) {
+          run_chain(cfg, R, 0);
+          const size_t n = size_t(R) * qw;
+          const Vec got = down(dout, n);
+          expect("rows kernel, " + ctag + " rows " + std::to_string(R) + " vs f64", got,
+                 Vec(want.begin(), want.begin() + ptrdiff_t(n)), tol);
+          expect_same_bits("rows kernel, " + ctag + " rows " + std::to_string(R) + " == max_warps=8", got,
+                           Vec(base16.begin(), base16.begin() + ptrdiff_t(n)));
+        }
+        // After rows = 16 above, partials past each row's used splits stay untouched (0xFFFFFFFFu).
+        {
+          std::vector<uint32_t> bits(part_n);
+          CK(cuda_copy(bits.data(), part, part_n * sizeof(float), cudaMemcpyDeviceToHost));
+          bool untouched = true;
+          for (int r = 0; r < kMost; ++r) {
+            const int used = attn_split_used(ctx + r + 1, splits);
+            for (int h = 0; h < nh; ++h)
+              for (int sp = used; sp < splits; ++sp)
+                for (int e = 0; e < hd + 2; ++e)
+                  untouched &= bits[((size_t(r) * nh + h) * splits + sp) * (hd + 2) + e] == 0xFFFFFFFFu;
+          }
+          std::printf("  %-4s rows kernel, %s: splits past each row's own left unwritten\n",
+                      untouched ? "ok" : "FAIL", ctag.c_str());
+          g_fail += !untouched;
+        }
+        // 16-row random tree: Gate 1 + Gate 4 vs max_warps = 8.
+        o.rows_mma_cfg = cfg;
+        CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+        attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, 0,
+                        dtree);
+        const Vec got_tree = down(dout, want_tree.size());
+        expect("rows kernel, " + ctag + " 16-row tree vs f64", got_tree, want_tree, tol);
+        expect_same_bits("rows kernel, " + ctag + " 16-row tree == max_warps=8", got_tree, base_tree);
+      }
+    }
+  }
+  // FP8 G = 16 at max_warps = 16 (q in binary16 and in e4m3): 0-ULP bit-identical to max_warps = 8.
+  const int fp8_cfg = attention_rows_cfg_index("16w0b2s");
+  if (fp8_cfg > 0 && attention_rows_cfg_compiled(fp8_cfg, kv_storage::KvFormat::fp8, hd)) {
+    const RowsCache fp8_cache(total, nkv, hd, true);
+    std::vector<void*> fbufs;
+    const KvRef fkv = fp8_cache.up(1, total, fbufs);
+    for (const bool q8 : {false, true}) {
+      KernelOptions o = opts(TL);
+      o.rows_mma = true;
+      o.rows_mma_from = 0;
+      o.rows_mma_q8 = q8;
+      o.fp8_mma = q8 && cc >= 90;
+      Launch L = TL;
+      L.opt = &o;
+      o.rows_mma_cfg = 0;
+      attention_split(dq, fkv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L);
+      const Vec base = down(dout, want.size());
+      o.rows_mma_cfg = fp8_cfg;
+      attention_split(dq, fkv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L);
+      expect_same_bits(std::string("rows kernel, 16w0b2s fp8 hd 128 G 16") + (q8 ? " q in e4m3" : "") +
+                           " 16 rows == max_warps=8",
+                       down(dout, want.size()), base);
+    }
+    for (void* p : fbufs) CK(cudaFree(p));
+  }
+  for (void* p : std::initializer_list<void*>{dK, dV, dKs, dVs, dq, dout, part, dtree, P}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 // k_attention_rows_mma with its (row, query head) pairs packed in its warps' columns, every row on it
@@ -4868,6 +5053,10 @@ void test_attention_rows_configs() {
     rows_configs_case(128, 4, 8, 2000, 0, naming, cc);    // two rows a warp
     rows_configs_case(256, 6, 4, 3000, 900, naming, cc);  // a sliding window
   }
+  // Muse Glimmer 1.5 global shape (nh=32, nkv=2, G=16, hd=128, NVFP4 & FP8): max_warps=16 (rows_per_block=8) vs
+  // default max_warps=8 (rows_per_block=4) and float64 ops::attend_range (Gate 1 + Gate 4).
+  rows_nvfp4_g16_wide_warps_case(1020, kRoundSplits, cc);  // crosses 1024 keys (8 vs 9 splits in one 8-row block)
+  rows_nvfp4_g16_wide_warps_case(300, 3, cc);              // 8 tiles/split (2- and 3-stage pipeline)
   int counts = 0;
   for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
     const auto& r = tables::kRoundSplitsRules[i];
@@ -4881,6 +5070,803 @@ void test_attention_rows_configs() {
     ++counts;
   }
   if (!counts) std::printf("  skip no table names a round's key splits\n");
+}
+
+// 0-ULP PDL pipelining, NoPE (rot_dim == 0) barrier/SMEM skip, and packed 32-bit NVFP4 KV stores in k_attn_prep
+// (plus k_attn_prep_pass) and k_draft_ctx_kv (plus k_draft_ctx_kv_seqs):
+// 1. k_attn_prep across hd in {64, 128, 256}, rot_dim in {0, hd/2, hd}, q_norm/k_norm off & on, and
+//    KvFormat::{binary16, fp8, nvfp4}: pdl = true after write_late(qkv, P) == pdl = false bit-for-bit,
+//    q vs float64 ops::prep_head, and NVFP4 V cache byte-exact vs ops::kv_nvfp4_pack (including zeroed pad for odd nkv).
+// 2. Unaligned NVFP4 pointer fallback, NoPE + hpb > 1 + Strata copy WAR safety, Muse Glimmer 1.5 NoPE NVFP4 gated
+//    chained PDL pipeline (write_late -> attn_prep -> attention_split), k_attn_prep_pass PDL parity, and 3D MRoPE
+//    (contiguous & interleaved) with write_late(qkv, P, pos_3d).
+// 3. k_draft_ctx_kv across KvFormat::{binary16, fp8, nvfp4} and hd in {64, 128, 256}, plus k_draft_ctx_kv_seqs with
+//    uneven row counts: pdl = true after write_late(ckv, P) == pdl = false bit-for-bit, NVFP4 V == ops::kv_nvfp4_pack.
+void test_attn_prep_pdl_and_nvfp4() {
+  std::printf("attn_prep and draft_ctx_kv: PDL pipelining, NoPE skip, packed 32-bit NVFP4 store\n");
+  using kv_storage::KvFormat;
+  expect_dependents_start_early();
+
+  auto verdict = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %-64s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  auto same_bytes = [](const void* a, const void* b, size_t n) {
+    return n == 0 || std::memcmp(a, b, n) == 0;
+  };
+
+  KernelOptions o_off = opts(TL), o_pdl = opts(TL);
+  o_off.pdl = false;
+  o_pdl.pdl = true;
+  Launch L_off = TL, L_pdl = TL;
+  L_off.opt = &o_off;
+  L_off.st = 0;
+  L_pdl.opt = &o_pdl;
+  L_pdl.st = late_stream();
+
+  // 1) k_attn_prep matrix: hd in {64, 128, 256} x rot_dim in {0, hd/2, hd} x qk_norm in {false, true} x KvFormat.
+  constexpr double kTheta = 5e5;
+  constexpr float kEps = 1e-6f;
+  constexpr float kOffset = 1.0f;
+  for (const int hd : {64, 128, 256}) {
+    const int rots[3] = {0, hd / 2, hd};
+    for (const int rot : rots) {
+      for (const bool qk_norm : {false, true}) {
+        for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+          seed("attn_prep_pdl_matrix", hd, rot, int(qk_norm), int(fmt));
+          const int nh = 6, nkv = 3, rows = 8, ctx = 17, cap = ctx + rows + 4;
+          const int q_off = 0, k_off = nh * hd, v_off = (nh + nkv) * hd;
+          const int ld = (nh + 2 * nkv) * hd + 7;  // non-tight stride
+          const bool scaled = fmt != KvFormat::binary16;
+          const bool nv = fmt == KvFormat::nvfp4;
+          const bool use_bias = (rot == 0 && !qk_norm);
+          const size_t pr = static_cast<size_t>(kv_storage::row_bytes(nkv, hd, fmt));
+          const size_t kv_bytes = static_cast<size_t>(cap) * pr;
+          const size_t sc_elems = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+          const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd);
+
+          Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+          Vec qn = randv(static_cast<size_t>(hd), 0.25);
+          Vec kn = randv(static_cast<size_t>(hd), 0.25);
+          Vec bias_v = randv(static_cast<size_t>(ld), 0.15);
+          for (double& x : qkv) x = double(float(x));
+          for (double& x : qn) x = double(float(x));
+          for (double& x : kn) x = double(float(x));
+          for (double& x : bias_v) x = double(float(x));
+          // Edge cases in row 0: zero/-0 K head 0, large outlier V head 1.
+          for (int d = 0; d < hd; ++d) {
+            qkv[static_cast<size_t>(k_off) + static_cast<size_t>(d)] = (d & 1) ? -0.0 : 0.0;
+            qkv[static_cast<size_t>(v_off) + static_cast<size_t>(hd) + static_cast<size_t>(d)] =
+                (d == 0) ? 400.0 : 1e-4;
+            if (use_bias) bias_v[static_cast<size_t>(k_off) + static_cast<size_t>(d)] = 0.0;
+          }
+
+          float* dqkv_src = up(qkv);
+          float* dqkv_live = dev<float>(qkv.size());
+          float* dqn = qk_norm ? up(qn) : nullptr;
+          float* dkn = qk_norm ? up(kn) : nullptr;
+          float* dbias = use_bias ? up(bias_v) : nullptr;
+          float* dq_off = dev<float>(q_elems);
+          float* dq_pdl = dev<float>(q_elems);
+          uint8_t* dK_off = dev<uint8_t>(kv_bytes);
+          uint8_t* dV_off = dev<uint8_t>(kv_bytes);
+          uint8_t* dK_pdl = dev<uint8_t>(kv_bytes);
+          uint8_t* dV_pdl = dev<uint8_t>(kv_bytes);
+          float* dKs_off = scaled ? dev<float>(sc_elems) : nullptr;
+          float* dVs_off = scaled ? dev<float>(sc_elems) : nullptr;
+          float* dKs_pdl = scaled ? dev<float>(sc_elems) : nullptr;
+          float* dVs_pdl = scaled ? dev<float>(sc_elems) : nullptr;
+
+          CK(cudaMemset(dq_off, 0x3c, q_elems * sizeof(float)));
+          CK(cudaMemset(dq_pdl, 0x5a, q_elems * sizeof(float)));
+          CK(cudaMemset(dK_off, 0xA5, kv_bytes));
+          CK(cudaMemset(dV_off, 0xA5, kv_bytes));
+          CK(cudaMemset(dK_pdl, 0xA5, kv_bytes));
+          CK(cudaMemset(dV_pdl, 0xA5, kv_bytes));
+          CK(cudaMemset(dK_off + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+          CK(cudaMemset(dV_off + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+          CK(cudaMemset(dK_pdl + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+          CK(cudaMemset(dV_pdl + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+          if (scaled) {
+            CK(cudaMemset(dKs_off, 0xA5, sc_elems * sizeof(float)));
+            CK(cudaMemset(dVs_off, 0xA5, sc_elems * sizeof(float)));
+            CK(cudaMemset(dKs_pdl, 0xA5, sc_elems * sizeof(float)));
+            CK(cudaMemset(dVs_pdl, 0xA5, sc_elems * sizeof(float)));
+            const size_t sc_off = static_cast<size_t>(ctx) * static_cast<size_t>(nkv);
+            const size_t sc_wr = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float);
+            CK(cudaMemset(dKs_off + sc_off, 0x3c, sc_wr));
+            CK(cudaMemset(dVs_off + sc_off, 0x3c, sc_wr));
+            CK(cudaMemset(dKs_pdl + sc_off, 0x5a, sc_wr));
+            CK(cudaMemset(dVs_pdl + sc_off, 0x5a, sc_wr));
+          }
+
+          DevParams hp{};
+          hp.position = ctx;
+          hp.start = ctx;
+          hp.noop = 0;
+          DevParams* dP_src = dev<DevParams>(1);
+          DevParams* dP_live = dev<DevParams>(1);
+          CK(cuda_copy(dP_src, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+
+          KvRef kv_off{dK_off, dV_off, dKs_off, dVs_off};
+          kv_off.fmt = fmt;
+          KvRef kv_pdl{dK_pdl, dV_pdl, dKs_pdl, dVs_pdl};
+          kv_pdl.fmt = fmt;
+
+          // Baseline: pdl = false
+          attn_prep(dqkv_src, ld, q_off, k_off, v_off, dqn, dkn, kOffset, kEps, kTheta, rot, nh, nkv, hd, rows, dP_src,
+                    kPosPosition, true, dq_off, kv_off, L_off.st, 0, nullptr, 0, MRoPE{}, dbias, nullptr, 0.f, nullptr,
+                    &L_off);
+          CK(cudaDeviceSynchronize());
+
+          // Active PDL race check: write_late poisons both qkv and P (making P->noop = -1, pos = -1, qkv = NaN)
+          // and fills them late while dependent k_attn_prep launches early.
+          const LateSpan spans[2] = {
+              {dqkv_live, dqkv_src, qkv.size() * sizeof(float)},
+              {dP_live, dP_src, sizeof(DevParams)},
+          };
+          write_late(spans, 2, L_pdl.st);
+          attn_prep(dqkv_live, ld, q_off, k_off, v_off, dqn, dkn, kOffset, kEps, kTheta, rot, nh, nkv, hd, rows,
+                    dP_live, kPosPosition, true, dq_pdl, kv_pdl, L_pdl.st, 0, nullptr, 0, MRoPE{}, dbias, nullptr, 0.f,
+                    nullptr, &L_pdl);
+          CK(cudaStreamSynchronize(L_pdl.st));
+
+          std::vector<float> hq_off(q_elems), hq_pdl(q_elems);
+          std::vector<uint8_t> hK_off(kv_bytes), hV_off(kv_bytes), hK_pdl(kv_bytes), hV_pdl(kv_bytes);
+          std::vector<float> hKs_off(scaled ? sc_elems : 0u), hVs_off(scaled ? sc_elems : 0u);
+          std::vector<float> hKs_pdl(scaled ? sc_elems : 0u), hVs_pdl(scaled ? sc_elems : 0u);
+          CK(cuda_copy(hq_off.data(), dq_off, q_elems * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hq_pdl.data(), dq_pdl, q_elems * sizeof(float), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hK_off.data(), dK_off, kv_bytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hV_off.data(), dV_off, kv_bytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hK_pdl.data(), dK_pdl, kv_bytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hV_pdl.data(), dV_pdl, kv_bytes, cudaMemcpyDeviceToHost));
+          if (scaled) {
+            CK(cuda_copy(hKs_off.data(), dKs_off, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(hVs_off.data(), dVs_off, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(hKs_pdl.data(), dKs_pdl, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(hVs_pdl.data(), dVs_pdl, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+          }
+
+          bool bit_exact = same_bytes(hq_off.data(), hq_pdl.data(), q_elems * sizeof(float)) &&
+                           same_bytes(hK_off.data(), hK_pdl.data(), kv_bytes) &&
+                           same_bytes(hV_off.data(), hV_pdl.data(), kv_bytes);
+          if (scaled) {
+            bit_exact &= same_bytes(hKs_off.data(), hKs_pdl.data(), sc_elems * sizeof(float)) &&
+                         same_bytes(hVs_off.data(), hVs_pdl.data(), sc_elems * sizeof(float));
+          }
+
+          // Float64 reference check for Q (Gate 1).
+          Vec q_ref(q_elems, 0.0);
+          Vec q_got(q_elems, 0.0);
+          std::vector<double> tmp_in(static_cast<size_t>(hd));
+          const double* qw = qk_norm ? qn.data() : nullptr;
+          for (int r = 0; r < rows; ++r) {
+            for (int h = 0; h < nh; ++h) {
+              for (int d = 0; d < hd; ++d) {
+                const size_t col = static_cast<size_t>(q_off) + static_cast<size_t>(h) * static_cast<size_t>(hd) +
+                                   static_cast<size_t>(d);
+                float v = float(qkv[static_cast<size_t>(r) * static_cast<size_t>(ld) + col]);
+                if (use_bias) v += float(bias_v[col]);
+                tmp_in[static_cast<size_t>(d)] = double(v);
+              }
+              ops::prep_head(tmp_in.data(), qw, hd, double(kEps), double(kOffset), ctx + r, kTheta, rot,
+                             &q_ref[(static_cast<size_t>(r) * static_cast<size_t>(nh) + static_cast<size_t>(h)) *
+                                    static_cast<size_t>(hd)]);
+            }
+          }
+          for (size_t i = 0; i < q_elems; ++i) q_got[i] = double(hq_off[i]);
+          const bool q_f64_ok = relative_error(q_got, q_ref) <= 1e-5;
+
+          // NVFP4 packed 32-bit V store byte-exact vs ops::kv_nvfp4_pack (including zeroed pad bytes).
+          bool nv_v_exact = true;
+          if (nv) {
+            std::vector<uint8_t> ref_row(pr);
+            std::vector<float> ref_sc(static_cast<size_t>(nkv));
+            std::vector<float> vf_row(static_cast<size_t>(nkv) * static_cast<size_t>(hd));
+            for (int r = 0; r < rows; ++r) {
+              for (int h = 0; h < nkv; ++h) {
+                for (int d = 0; d < hd; ++d) {
+                  const size_t col = static_cast<size_t>(v_off) + static_cast<size_t>(h) * static_cast<size_t>(hd) +
+                                     static_cast<size_t>(d);
+                  float vv = float(qkv[static_cast<size_t>(r) * static_cast<size_t>(ld) + col]);
+                  if (use_bias) vv += float(bias_v[col]);
+                  vf_row[static_cast<size_t>(h) * static_cast<size_t>(hd) + static_cast<size_t>(d)] = vv;
+                }
+              }
+              ops::kv_nvfp4_pack(vf_row.data(), nkv, hd, ref_row.data(), ref_sc.data());
+              const size_t pos = static_cast<size_t>(ctx + r);
+              nv_v_exact &= same_bytes(ref_row.data(), hV_off.data() + pos * pr, pr) &&
+                            same_bytes(ref_sc.data(), hVs_off.data() + pos * static_cast<size_t>(nkv),
+                                       static_cast<size_t>(nkv) * sizeof(float));
+            }
+          }
+
+          const char* fname = fmt == KvFormat::nvfp4 ? "nvfp4" : (fmt == KvFormat::fp8 ? "fp8" : "f16");
+          const std::string tag = "k_attn_prep hd=" + std::to_string(hd) + " rot=" + std::to_string(rot) +
+                                  (qk_norm ? " norm" : " nonorm") + " " + fname +
+                                  (use_bias ? " +bias" : "") + " (pdl==off, f64, nv_pack)";
+          verdict(bit_exact && q_f64_ok && nv_v_exact, tag);
+
+          for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dqn, dkn, dbias, dq_off, dq_pdl, dK_off,
+                                                      dV_off, dK_pdl, dV_pdl, dKs_off, dVs_off, dKs_pdl, dVs_pdl,
+                                                      dP_src, dP_live})
+            CK(cudaFree(p));
+        }
+      }
+    }
+  }
+
+  // 2a) Unaligned NVFP4 pointer fallback (1-byte offset krow/vrow) must match aligned 32-bit packed store bit-for-bit.
+  {
+    seed("attn_prep_nvfp4_unaligned");
+    const int hd = 128, nh = 4, nkv = 3, rows = 4, ctx = 5, cap = ctx + rows + 2;
+    const int ld = (nh + 2 * nkv) * hd;
+    const size_t pr = static_cast<size_t>(kv_storage::row_bytes(nkv, hd, KvFormat::nvfp4));
+    const size_t kv_bytes = static_cast<size_t>(cap) * pr;
+    const size_t sc_elems = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+    const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd);
+    Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+    Vec qn = randv(static_cast<size_t>(hd), 0.2), kn = randv(static_cast<size_t>(hd), 0.2);
+    float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(q_elems);
+    uint8_t *dK_a = dev<uint8_t>(kv_bytes), *dV_a = dev<uint8_t>(kv_bytes);
+    uint8_t *dK_u_raw = dev<uint8_t>(kv_bytes + 4), *dV_u_raw = dev<uint8_t>(kv_bytes + 4);
+    float *dKs_a = dev<float>(sc_elems), *dVs_a = dev<float>(sc_elems);
+    float *dKs_u = dev<float>(sc_elems), *dVs_u = dev<float>(sc_elems);
+    CK(cudaMemset(dK_a, 0xA5, kv_bytes));
+    CK(cudaMemset(dV_a, 0xA5, kv_bytes));
+    CK(cudaMemset(dK_u_raw + 1, 0xA5, kv_bytes));
+    CK(cudaMemset(dV_u_raw + 1, 0xA5, kv_bytes));
+    CK(cudaMemset(dK_a + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dV_a + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dK_u_raw + 1 + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dV_u_raw + 1 + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dKs_a, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dVs_a, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dKs_u, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dVs_u, 0xA5, sc_elems * sizeof(float)));
+    const size_t sc_off = static_cast<size_t>(ctx) * static_cast<size_t>(nkv);
+    const size_t sc_wr = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float);
+    CK(cudaMemset(dKs_a + sc_off, 0x3c, sc_wr));
+    CK(cudaMemset(dVs_a + sc_off, 0x3c, sc_wr));
+    CK(cudaMemset(dKs_u + sc_off, 0x5a, sc_wr));
+    CK(cudaMemset(dVs_u + sc_off, 0x5a, sc_wr));
+    DevParams* P = params(ctx);
+    KvRef kva{dK_a, dV_a, dKs_a, dVs_a};
+    kva.fmt = KvFormat::nvfp4;
+    KvRef kvu{dK_u_raw + 1, dV_u_raw + 1, dKs_u, dVs_u};
+    kvu.fmt = KvFormat::nvfp4;
+    attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.0f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
+              kPosPosition, false, dq, kva, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L_off);
+    attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, 1.0f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
+              kPosPosition, false, dq, kvu, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L_off);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hKa(kv_bytes), hVa(kv_bytes), hKu(kv_bytes), hVu(kv_bytes);
+    std::vector<float> hKsa(sc_elems), hVsa(sc_elems), hKsu(sc_elems), hVsu(sc_elems);
+    CK(cuda_copy(hKa.data(), dK_a, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVa.data(), dV_a, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKu.data(), dK_u_raw + 1, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVu.data(), dV_u_raw + 1, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKsa.data(), dKs_a, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVsa.data(), dVs_a, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKsu.data(), dKs_u, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVsu.data(), dVs_u, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool ok = same_bytes(hKa.data(), hKu.data(), kv_bytes) && same_bytes(hVa.data(), hVu.data(), kv_bytes) &&
+                    same_bytes(hKsa.data(), hKsu.data(), sc_elems * sizeof(float)) &&
+                    same_bytes(hVsa.data(), hVsu.data(), sc_elems * sizeof(float));
+    verdict(ok, "k_attn_prep NVFP4 unaligned fallback == aligned uint32_t store");
+    for (void* p : std::initializer_list<void*>{dqkv, dqn, dkn, dq, dK_a, dV_a, dK_u_raw, dV_u_raw, dKs_a, dVs_a,
+                                                dKs_u, dVs_u, P})
+      CK(cudaFree(p));
+  }
+
+  // 2b) NoPE (rot_dim == 0) + hpb > 1 (prefill rows = 80) + !q_norm + !k_norm + Strata copy (kv.kq != nullptr):
+  // verifies multi-head block loop has zero WAR race on strata_sh and matches row-by-row (hpb == 1) bit-for-bit.
+  {
+    seed("attn_prep_nope_strata_hpb");
+    const int hd = 128, nh = 16, nkv = 4, rows = 80, cap = rows + 16, bits = 2;
+    const int ld = (nh + 2 * nkv) * hd, words = strata_words(hd, bits);
+    const size_t kv_n = static_cast<size_t>(cap) * static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+    const size_t ncode = static_cast<size_t>(strata_positions(cap)) * static_cast<size_t>(nkv) *
+                         static_cast<size_t>(words);
+    const size_t ngrid = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+    const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd);
+    Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+    float *dqkv = up(qkv), *dq_b = dev<float>(q_elems), *dq_1 = dev<float>(q_elems);
+    kv16 *dK_b = dev<kv16>(kv_n), *dV_b = dev<kv16>(kv_n), *dK_1 = dev<kv16>(kv_n), *dV_1 = dev<kv16>(kv_n);
+    uint32_t *dkq_b = dev<uint32_t>(ncode), *dvq_b = dev<uint32_t>(ncode);
+    uint32_t *dkq_1 = dev<uint32_t>(ncode), *dvq_1 = dev<uint32_t>(ncode);
+    __half2 *dkqs_b = dev<__half2>(ngrid), *dvqs_b = dev<__half2>(ngrid);
+    __half2 *dkqs_1 = dev<__half2>(ngrid), *dvqs_1 = dev<__half2>(ngrid);
+    const size_t kv_wr_bytes = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * static_cast<size_t>(hd) *
+                               sizeof(kv16);
+    const size_t code_wr_bytes = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * static_cast<size_t>(words) *
+                                 sizeof(uint32_t);
+    const size_t grid_wr_bytes = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(__half2);
+    CK(cudaMemset(dq_b, 0x3c, q_elems * sizeof(float)));
+    CK(cudaMemset(dq_1, 0x5a, q_elems * sizeof(float)));
+    CK(cudaMemset(dK_b, 0xA5, kv_n * sizeof(kv16)));
+    CK(cudaMemset(dV_b, 0xA5, kv_n * sizeof(kv16)));
+    CK(cudaMemset(dK_1, 0xA5, kv_n * sizeof(kv16)));
+    CK(cudaMemset(dV_1, 0xA5, kv_n * sizeof(kv16)));
+    CK(cudaMemset(dK_b, 0x3c, kv_wr_bytes));
+    CK(cudaMemset(dV_b, 0x3c, kv_wr_bytes));
+    CK(cudaMemset(dK_1, 0x5a, kv_wr_bytes));
+    CK(cudaMemset(dV_1, 0x5a, kv_wr_bytes));
+    CK(cudaMemset(dkq_b, 0xA5, ncode * sizeof(uint32_t)));
+    CK(cudaMemset(dvq_b, 0xA5, ncode * sizeof(uint32_t)));
+    CK(cudaMemset(dkq_1, 0xA5, ncode * sizeof(uint32_t)));
+    CK(cudaMemset(dvq_1, 0xA5, ncode * sizeof(uint32_t)));
+    CK(cudaMemset(dkq_b, 0x3c, code_wr_bytes));
+    CK(cudaMemset(dvq_b, 0x3c, code_wr_bytes));
+    CK(cudaMemset(dkq_1, 0x5a, code_wr_bytes));
+    CK(cudaMemset(dvq_1, 0x5a, code_wr_bytes));
+    CK(cudaMemset(dkqs_b, 0xA5, ngrid * sizeof(__half2)));
+    CK(cudaMemset(dvqs_b, 0xA5, ngrid * sizeof(__half2)));
+    CK(cudaMemset(dkqs_1, 0xA5, ngrid * sizeof(__half2)));
+    CK(cudaMemset(dvqs_1, 0xA5, ngrid * sizeof(__half2)));
+    CK(cudaMemset(dkqs_b, 0x3c, grid_wr_bytes));
+    CK(cudaMemset(dvqs_b, 0x3c, grid_wr_bytes));
+    CK(cudaMemset(dkqs_1, 0x5a, grid_wr_bytes));
+    CK(cudaMemset(dvqs_1, 0x5a, grid_wr_bytes));
+    DevParams* P = params(0);
+    KvRef kv_b{dK_b, dV_b, nullptr, nullptr, dkq_b, dvq_b, dkqs_b, dvqs_b, bits, words, 0};
+    KvRef kv_1{dK_1, dV_1, nullptr, nullptr, dkq_1, dvq_1, dkqs_1, dvqs_1, bits, words, 0};
+    attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
+              kPosPosition, false, dq_b, kv_b, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr,
+              &L_off);
+    for (int r = 0; r < rows; ++r)
+      attn_prep(dqkv + static_cast<size_t>(r) * static_cast<size_t>(ld), ld, 0, nh * hd, (nh + nkv) * hd, nullptr,
+                nullptr, 0.f, kEps, kTheta, 0, nh, nkv, hd, 1, P, kPosPosition, false,
+                dq_1 + static_cast<size_t>(r) * static_cast<size_t>(nh) * static_cast<size_t>(hd), kv_1, L_off.st, r,
+                nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L_off);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hKb(kv_n * sizeof(kv16)), hVb(kv_n * sizeof(kv16));
+    std::vector<uint8_t> hK1(kv_n * sizeof(kv16)), hV1(kv_n * sizeof(kv16));
+    std::vector<uint32_t> hkq_b(ncode), hvq_b(ncode), hkq_1(ncode), hvq_1(ncode);
+    std::vector<uint32_t> hkqs_b(ngrid), hvqs_b(ngrid), hkqs_1(ngrid), hvqs_1(ngrid);
+    CK(cuda_copy(hKb.data(), dK_b, kv_n * sizeof(kv16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVb.data(), dV_b, kv_n * sizeof(kv16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hK1.data(), dK_1, kv_n * sizeof(kv16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hV1.data(), dV_1, kv_n * sizeof(kv16), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hkq_b.data(), dkq_b, ncode * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hvq_b.data(), dvq_b, ncode * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hkq_1.data(), dkq_1, ncode * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hvq_1.data(), dvq_1, ncode * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hkqs_b.data(), dkqs_b, ngrid * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hvqs_b.data(), dvqs_b, ngrid * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hkqs_1.data(), dkqs_1, ngrid * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hvqs_1.data(), dvqs_1, ngrid * sizeof(__half2), cudaMemcpyDeviceToHost));
+    const bool ok = same_bits(down(dq_b, q_elems), down(dq_1, q_elems)) &&
+                    same_bytes(hKb.data(), hK1.data(), kv_n * sizeof(kv16)) &&
+                    same_bytes(hVb.data(), hV1.data(), kv_n * sizeof(kv16)) && hkq_b == hkq_1 && hvq_b == hvq_1 &&
+                    hkqs_b == hkqs_1 && hvqs_b == hvqs_1;
+    verdict(ok, "k_attn_prep NoPE hpb>1 + !qk_norm + Strata == R=1 (zero WAR race)");
+    for (void* p : std::initializer_list<void*>{dqkv, dq_b, dq_1, dK_b, dV_b, dK_1, dV_1, dkq_b, dvq_b, dkq_1, dvq_1,
+                                                dkqs_b, dvqs_b, dkqs_1, dvqs_1, P})
+      CK(cudaFree(p));
+  }
+
+  // 2c) End-to-end Muse Glimmer 1.5 Global NoPE NVFP4 gated PDL chain:
+  // write_late(qkv) -> dependent attn_prep (rot_dim=0, nvfp4) -> dependent rows_mma (from=0) ->
+  // dependent combine (reading gate before pdl_wait) == non-PDL bit-for-bit.
+  {
+    seed("attn_prep_pdl_chain_glimmer_nope_nvfp4");
+    constexpr int nh = 32, nkv = 2, hd = 128, rows = 8, ctx = 64, cap = ctx + rows + 4;
+    const int qw = nh * hd, kvw = nkv * hd, ld = 2 * qw + 2 * kvw;  // [q | gate | k | v]
+    const size_t pr = static_cast<size_t>(kv_storage::row_bytes(nkv, hd, KvFormat::nvfp4));
+    const size_t kv_bytes = static_cast<size_t>(cap) * pr;
+    const size_t sc_elems = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+    const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(qw);
+    const float scale = float(1.0 / std::sqrt(double(hd)));
+
+    Vec qkv_pre = randv(static_cast<size_t>(ctx) * static_cast<size_t>(ld));
+    Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+    Vec qn = randv(static_cast<size_t>(hd), 0.2), kn = randv(static_cast<size_t>(hd), 0.2);
+    float *dqkv_pre = up(qkv_pre), *dqkv_src = up(qkv), *dqkv_live = dev<float>(qkv.size());
+    float *dqn = up(qn), *dkn = up(kn);
+    float *dq_a = dev<float>(q_elems), *dq_b = dev<float>(q_elems);
+    float *dout_a = dev<float>(q_elems), *dout_b = dev<float>(q_elems);
+    float *dpart = dev<float>(attention_partial_floats(rows, nh, hd, kRoundSplits));
+    uint8_t *dKa = dev<uint8_t>(kv_bytes), *dVa = dev<uint8_t>(kv_bytes);
+    uint8_t *dKb = dev<uint8_t>(kv_bytes), *dVb = dev<uint8_t>(kv_bytes);
+    float *dKsa = dev<float>(sc_elems), *dVsa = dev<float>(sc_elems);
+    float *dKsb = dev<float>(sc_elems), *dVsb = dev<float>(sc_elems);
+    KvRef kva{dKa, dVa, dKsa, dVsa}, kvb{dKb, dVb, dKsb, dVsb};
+    kva.fmt = KvFormat::nvfp4;
+    kvb.fmt = KvFormat::nvfp4;
+
+    DevParams* P0 = params(0);
+    DevParams* P = params(ctx);
+    float* dq_tmp = dev<float>(static_cast<size_t>(ctx) * static_cast<size_t>(qw));
+    attn_prep(dqkv_pre, ld, 0, 2 * qw, 2 * qw + kvw, dqn, dkn, 1.0f, kEps, kTheta, 0, nh, nkv, hd, ctx, P0,
+              kPosPosition, false, dq_tmp, kva, L_off.st);
+    CK(cudaDeviceSynchronize());
+    CK(cuda_copy(dKb, dKa, kv_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVb, dVa, kv_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dKsb, dKsa, sc_elems * sizeof(float), cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVsb, dVsa, sc_elems * sizeof(float), cudaMemcpyDeviceToDevice));
+
+    attn_prep(dqkv_src, ld, 0, 2 * qw, 2 * qw + kvw, dqn, dkn, 1.0f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
+              kPosPosition, false, dq_a, kva, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L_off);
+    attention_split(dq_a, kva, nh, nkv, hd, rows, true, 0, scale, P, dqkv_src + qw, ld, dout_a, qw, dpart, kRoundSplits,
+                    L_off);
+    const Vec want_out = down(dout_a, q_elems);
+
+    CK(cudaMemset(dq_b, 0x5a, q_elems * sizeof(float)));
+    CK(cudaMemset(dout_b, 0x5a, q_elems * sizeof(float)));
+    CK(cudaMemset(dKb + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dVb + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dKsb + static_cast<size_t>(ctx) * static_cast<size_t>(nkv), 0x5a,
+                  static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float)));
+    CK(cudaMemset(dVsb + static_cast<size_t>(ctx) * static_cast<size_t>(nkv), 0x5a,
+                  static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float)));
+    const LateSpan span{dqkv_live, dqkv_src, qkv.size() * sizeof(float)};
+    write_late(&span, 1, L_pdl.st);
+    attn_prep(dqkv_live, ld, 0, 2 * qw, 2 * qw + kvw, dqn, dkn, 1.0f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
+              kPosPosition, false, dq_b, kvb, L_pdl.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L_pdl);
+    attention_split(dq_b, kvb, nh, nkv, hd, rows, true, 0, scale, P, dqkv_live + qw, ld, dout_b, qw, dpart,
+                    kRoundSplits, L_pdl);
+    CK(cudaStreamSynchronize(L_pdl.st));
+    verdict(same_bits(down(dout_b, q_elems), want_out),
+            "PDL chain: write_late -> NoPE NVFP4 attn_prep -> rows_mma -> gated combine");
+
+    for (void* p : std::initializer_list<void*>{dqkv_pre, dqkv_src, dqkv_live, dqn, dkn, dq_a, dq_b, dout_a, dout_b,
+                                                dpart, dKa, dVa, dKb, dVb, dKsa, dVsa, dKsb, dVsb, P0, P, dq_tmp})
+      CK(cudaFree(p));
+  }
+
+  // 2d) k_attn_prep_pass<64> PDL parity (hd = 64, rot_dim = 64, rows = 32, !q_norm, !k_norm, binary16).
+  {
+    seed("attn_prep_pass_pdl");
+    const int hd = 64, nh = 8, nkv = 2, rows = 32, ctx = 11, cap = ctx + rows + 4;
+    const int ld = (nh + 2 * nkv) * hd;
+    const double pass_theta = 150000.0;
+    rope_register(pass_theta, hd);
+    const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd);
+    const size_t kv_bytes = static_cast<size_t>(cap) * static_cast<size_t>(nkv) * static_cast<size_t>(hd) *
+                            sizeof(kv16);
+    Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+    Vec bias_v = randv(static_cast<size_t>(ld), 0.1);
+    float *dqkv_src = up(qkv), *dqkv_live = dev<float>(qkv.size()), *dbias = up(bias_v);
+    float *dq_a = dev<float>(q_elems), *dq_b = dev<float>(q_elems);
+    uint8_t *dKa = dev<uint8_t>(kv_bytes), *dVa = dev<uint8_t>(kv_bytes);
+    uint8_t *dKb = dev<uint8_t>(kv_bytes), *dVb = dev<uint8_t>(kv_bytes);
+    const size_t row_bytes = static_cast<size_t>(nkv) * static_cast<size_t>(hd) * sizeof(kv16);
+    CK(cudaMemset(dq_a, 0x3c, q_elems * sizeof(float)));
+    CK(cudaMemset(dq_b, 0x5a, q_elems * sizeof(float)));
+    CK(cudaMemset(dKa, 0xA5, kv_bytes));
+    CK(cudaMemset(dVa, 0xA5, kv_bytes));
+    CK(cudaMemset(dKb, 0xA5, kv_bytes));
+    CK(cudaMemset(dVb, 0xA5, kv_bytes));
+    CK(cudaMemset(dKa + static_cast<size_t>(ctx) * row_bytes, 0x3c, static_cast<size_t>(rows) * row_bytes));
+    CK(cudaMemset(dVa + static_cast<size_t>(ctx) * row_bytes, 0x3c, static_cast<size_t>(rows) * row_bytes));
+    CK(cudaMemset(dKb + static_cast<size_t>(ctx) * row_bytes, 0x5a, static_cast<size_t>(rows) * row_bytes));
+    CK(cudaMemset(dVb + static_cast<size_t>(ctx) * row_bytes, 0x5a, static_cast<size_t>(rows) * row_bytes));
+    DevParams hp{};
+    hp.position = ctx;
+    hp.start = ctx;
+    DevParams *dP_src = dev<DevParams>(1), *dP_live = dev<DevParams>(1);
+    CK(cuda_copy(dP_src, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    KvRef kva{dKa, dVa, nullptr, nullptr}, kvb{dKb, dVb, nullptr, nullptr};
+    attn_prep(dqkv_src, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, kEps, pass_theta, hd, nh, nkv, hd,
+              rows, dP_src, kPosPosition, true, dq_a, kva, L_off.st, 0, nullptr, 0, MRoPE{}, dbias, nullptr, 0.f,
+              nullptr, &L_off);
+    CK(cudaDeviceSynchronize());
+    const LateSpan spans[2] = {
+        {dqkv_live, dqkv_src, qkv.size() * sizeof(float)},
+        {dP_live, dP_src, sizeof(DevParams)},
+    };
+    write_late(spans, 2, L_pdl.st);
+    attn_prep(dqkv_live, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, kEps, pass_theta, hd, nh, nkv, hd,
+              rows, dP_live, kPosPosition, true, dq_b, kvb, L_pdl.st, 0, nullptr, 0, MRoPE{}, dbias, nullptr, 0.f,
+              nullptr, &L_pdl);
+    CK(cudaStreamSynchronize(L_pdl.st));
+    std::vector<uint8_t> hKa(kv_bytes), hVa(kv_bytes), hKb(kv_bytes), hVb(kv_bytes);
+    CK(cuda_copy(hKa.data(), dKa, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVa.data(), dVa, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKb.data(), dKb, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVb.data(), dVb, kv_bytes, cudaMemcpyDeviceToHost));
+    const bool ok = same_bits(down(dq_a, q_elems), down(dq_b, q_elems)) &&
+                    same_bytes(hKa.data(), hKb.data(), kv_bytes) && same_bytes(hVa.data(), hVb.data(), kv_bytes);
+    verdict(ok, "k_attn_prep_pass<64> write_late PDL == non-PDL bit-exact");
+    for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dbias, dq_a, dq_b, dKa, dVa, dKb, dVb, dP_src,
+                                                dP_live})
+      CK(cudaFree(p));
+  }
+
+  // 2e) MRoPE (3D pos_3d written late alongside qkv and P, both contiguous and interleaved axes) PDL Rule 5 parity.
+  for (const int interleaved : {0, 1}) {
+    seed("attn_prep_mrope_pdl", interleaved);
+    const int hd = 128, nh = 4, nkv = 2, rows = 8, ctx = 9, cap = ctx + rows + 4;
+    const int ld = (nh + 2 * nkv) * hd + 3;
+    const size_t pr = static_cast<size_t>(kv_storage::row_bytes(nkv, hd, KvFormat::nvfp4));
+    const size_t kv_bytes = static_cast<size_t>(cap) * pr;
+    const size_t sc_elems = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+    const size_t q_elems = static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(hd);
+    Vec qkv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+    Vec qn = randv(static_cast<size_t>(hd), 0.25), kn = randv(static_cast<size_t>(hd), 0.25);
+    std::vector<int32_t> pos3d_h(static_cast<size_t>(rows) * 3u);
+    for (int r = 0; r < rows; ++r) {
+      pos3d_h[static_cast<size_t>(r) * 3u + 0u] = ctx + r;
+      pos3d_h[static_cast<size_t>(r) * 3u + 1u] = ctx + 100 + 2 * r;
+      pos3d_h[static_cast<size_t>(r) * 3u + 2u] = ctx + 200 + 3 * r;
+    }
+    float *dqkv_src = up(qkv), *dqkv_live = dev<float>(qkv.size());
+    float *dqn = up(qn), *dkn = up(kn);
+    int32_t* dpos_src = dev<int32_t>(pos3d_h.size());
+    int32_t* dpos_live = dev<int32_t>(pos3d_h.size());
+    CK(cuda_copy(dpos_src, pos3d_h.data(), pos3d_h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    float *dq_a = dev<float>(q_elems), *dq_b = dev<float>(q_elems);
+    uint8_t *dKa = dev<uint8_t>(kv_bytes), *dVa = dev<uint8_t>(kv_bytes);
+    uint8_t *dKb = dev<uint8_t>(kv_bytes), *dVb = dev<uint8_t>(kv_bytes);
+    float *dKsa = dev<float>(sc_elems), *dVsa = dev<float>(sc_elems);
+    float *dKsb = dev<float>(sc_elems), *dVsb = dev<float>(sc_elems);
+    CK(cudaMemset(dq_a, 0x3c, q_elems * sizeof(float)));
+    CK(cudaMemset(dq_b, 0x5a, q_elems * sizeof(float)));
+    CK(cudaMemset(dKa, 0xA5, kv_bytes));
+    CK(cudaMemset(dVa, 0xA5, kv_bytes));
+    CK(cudaMemset(dKb, 0xA5, kv_bytes));
+    CK(cudaMemset(dVb, 0xA5, kv_bytes));
+    CK(cudaMemset(dKa + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dVa + static_cast<size_t>(ctx) * pr, 0x3c, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dKb + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dVb + static_cast<size_t>(ctx) * pr, 0x5a, static_cast<size_t>(rows) * pr));
+    CK(cudaMemset(dKsa, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dVsa, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dKsb, 0xA5, sc_elems * sizeof(float)));
+    CK(cudaMemset(dVsb, 0xA5, sc_elems * sizeof(float)));
+    const size_t sc_off = static_cast<size_t>(ctx) * static_cast<size_t>(nkv);
+    const size_t sc_wr = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float);
+    CK(cudaMemset(dKsa + sc_off, 0x3c, sc_wr));
+    CK(cudaMemset(dVsa + sc_off, 0x3c, sc_wr));
+    CK(cudaMemset(dKsb + sc_off, 0x5a, sc_wr));
+    CK(cudaMemset(dVsb + sc_off, 0x5a, sc_wr));
+    DevParams hp{};
+    hp.position = ctx;
+    hp.start = ctx;
+    DevParams *dP_src = dev<DevParams>(1), *dP_live = dev<DevParams>(1);
+    CK(cuda_copy(dP_src, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    KvRef kva{dKa, dVa, dKsa, dVsa}, kvb{dKb, dVb, dKsb, dVsb};
+    kva.fmt = KvFormat::nvfp4;
+    kvb.fmt = KvFormat::nvfp4;
+    MRoPE mr_a{{16, 24, 24}, interleaved, dpos_src, RopeYaRN{}};
+    MRoPE mr_b{{16, 24, 24}, interleaved, dpos_live, RopeYaRN{}};
+    attn_prep(dqkv_src, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, kOffset, kEps, kTheta, hd, nh, nkv, hd, rows,
+              dP_src, kPosPosition, true, dq_a, kva, L_off.st, 0, nullptr, 0, mr_a, nullptr, nullptr, 0.f, nullptr,
+              &L_off);
+    CK(cudaDeviceSynchronize());
+    const LateSpan spans[3] = {
+        {dqkv_live, dqkv_src, qkv.size() * sizeof(float)},
+        {dP_live, dP_src, sizeof(DevParams)},
+        {dpos_live, dpos_src, pos3d_h.size() * sizeof(int32_t)},
+    };
+    write_late(spans, 3, L_pdl.st);
+    attn_prep(dqkv_live, ld, 0, nh * hd, (nh + nkv) * hd, dqn, dkn, kOffset, kEps, kTheta, hd, nh, nkv, hd, rows,
+              dP_live, kPosPosition, true, dq_b, kvb, L_pdl.st, 0, nullptr, 0, mr_b, nullptr, nullptr, 0.f, nullptr,
+              &L_pdl);
+    CK(cudaStreamSynchronize(L_pdl.st));
+    std::vector<uint8_t> hKa(kv_bytes), hVa(kv_bytes), hKb(kv_bytes), hVb(kv_bytes);
+    std::vector<float> hKsa(sc_elems), hVsa(sc_elems), hKsb(sc_elems), hVsb(sc_elems);
+    CK(cuda_copy(hKa.data(), dKa, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVa.data(), dVa, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKb.data(), dKb, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVb.data(), dVb, kv_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKsa.data(), dKsa, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVsa.data(), dVsa, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKsb.data(), dKsb, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVsb.data(), dVsb, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool ok = same_bits(down(dq_a, q_elems), down(dq_b, q_elems)) &&
+                    same_bytes(hKa.data(), hKb.data(), kv_bytes) && same_bytes(hVa.data(), hVb.data(), kv_bytes) &&
+                    same_bytes(hKsa.data(), hKsb.data(), sc_elems * sizeof(float)) &&
+                    same_bytes(hVsa.data(), hVsb.data(), sc_elems * sizeof(float));
+    verdict(ok, std::string("k_attn_prep MRoPE interleaved=") + std::to_string(interleaved) +
+                    " write_late(qkv,P,pos_3d) PDL == non-PDL");
+    for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dqn, dkn, dpos_src, dpos_live, dq_a, dq_b, dKa,
+                                                dVa, dKb, dVb, dKsa, dVsa, dKsb, dVsb, dP_src, dP_live})
+      CK(cudaFree(p));
+  }
+
+  // 3) k_draft_ctx_kv parity + write_late PDL across binary16, fp8, nvfp4 and hd in {64, 128, 256}.
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    const bool scaled = fmt != KvFormat::binary16;
+    const bool nv = fmt == KvFormat::nvfp4;
+    const char* fname = nv ? "nvfp4" : (fmt == KvFormat::fp8 ? "fp8" : "f16");
+    for (const int hd : {64, 128, 256}) {
+      seed("draft_ctx_kv_pdl", int(fmt), hd);
+      const int layers = 3, nkv = 3, rows = 8, ctx = 13, cap = ctx + rows + 4;
+      const int ld = layers * 2 * nkv * hd + 9;
+      const size_t pr = static_cast<size_t>(kv_storage::row_bytes(nkv, hd, fmt));
+      const size_t layer_bytes = static_cast<size_t>(cap) * pr;
+      const size_t scale_layer_stride = static_cast<size_t>(cap) * static_cast<size_t>(nkv);
+      const size_t total_bytes = static_cast<size_t>(layers) * layer_bytes;
+      const size_t total_scales = static_cast<size_t>(layers) * scale_layer_stride;
+
+      Vec ckv = randv(static_cast<size_t>(rows) * static_cast<size_t>(ld));
+      Vec kn = randv(static_cast<size_t>(layers) * static_cast<size_t>(hd), 0.3);
+      for (double& x : ckv) x = double(float(x));
+      for (double& x : kn) x = double(float(x));
+      float *dckv_src = up(ckv), *dckv_live = dev<float>(ckv.size()), *dkn = up(kn);
+      uint8_t *dK_off = dev<uint8_t>(total_bytes), *dV_off = dev<uint8_t>(total_bytes);
+      uint8_t *dK_pdl = dev<uint8_t>(total_bytes), *dV_pdl = dev<uint8_t>(total_bytes);
+      float *dKs_off = scaled ? dev<float>(total_scales) : nullptr;
+      float *dVs_off = scaled ? dev<float>(total_scales) : nullptr;
+      float *dKs_pdl = scaled ? dev<float>(total_scales) : nullptr;
+      float *dVs_pdl = scaled ? dev<float>(total_scales) : nullptr;
+      CK(cudaMemset(dK_off, 0xA5, total_bytes));
+      CK(cudaMemset(dV_off, 0xA5, total_bytes));
+      CK(cudaMemset(dK_pdl, 0xA5, total_bytes));
+      CK(cudaMemset(dV_pdl, 0xA5, total_bytes));
+      for (int l = 0; l < layers; ++l) {
+        const size_t off = static_cast<size_t>(l) * layer_bytes + static_cast<size_t>(ctx) * pr;
+        const size_t wr = static_cast<size_t>(rows) * pr;
+        CK(cudaMemset(dK_off + off, 0x3c, wr));
+        CK(cudaMemset(dV_off + off, 0x3c, wr));
+        CK(cudaMemset(dK_pdl + off, 0x5a, wr));
+        CK(cudaMemset(dV_pdl + off, 0x5a, wr));
+      }
+      if (scaled) {
+        CK(cudaMemset(dKs_off, 0xA5, total_scales * sizeof(float)));
+        CK(cudaMemset(dVs_off, 0xA5, total_scales * sizeof(float)));
+        CK(cudaMemset(dKs_pdl, 0xA5, total_scales * sizeof(float)));
+        CK(cudaMemset(dVs_pdl, 0xA5, total_scales * sizeof(float)));
+        const size_t sc_wr = static_cast<size_t>(rows) * static_cast<size_t>(nkv) * sizeof(float);
+        for (int l = 0; l < layers; ++l) {
+          const size_t sc_off = static_cast<size_t>(l) * scale_layer_stride +
+                                static_cast<size_t>(ctx) * static_cast<size_t>(nkv);
+          CK(cudaMemset(dKs_off + sc_off, 0x3c, sc_wr));
+          CK(cudaMemset(dVs_off + sc_off, 0x3c, sc_wr));
+          CK(cudaMemset(dKs_pdl + sc_off, 0x5a, sc_wr));
+          CK(cudaMemset(dVs_pdl + sc_off, 0x5a, sc_wr));
+        }
+      }
+      DevParams hp{};
+      hp.position = ctx;
+      hp.start = ctx;
+      hp.noop = 0;
+      DevParams *dP_src = dev<DevParams>(1), *dP_live = dev<DevParams>(1);
+      CK(cuda_copy(dP_src, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+
+      DraftCtxCache dst_off{dK_off, dV_off, dKs_off, dVs_off, layer_bytes, scale_layer_stride, 0, fmt, false};
+      DraftCtxCache dst_pdl{dK_pdl, dV_pdl, dKs_pdl, dVs_pdl, layer_bytes, scale_layer_stride, 0, fmt, false};
+
+      draft_ctx_kv(dckv_src, ld, dkn, kEps, 1e6, layers, nkv, hd, rows, dP_src, kPosPosition, true, dst_off, L_off.st,
+                   &L_off);
+      CK(cudaDeviceSynchronize());
+
+      const LateSpan spans[2] = {
+          {dckv_live, dckv_src, ckv.size() * sizeof(float)},
+          {dP_live, dP_src, sizeof(DevParams)},
+      };
+      write_late(spans, 2, L_pdl.st);
+      draft_ctx_kv(dckv_live, ld, dkn, kEps, 1e6, layers, nkv, hd, rows, dP_live, kPosPosition, true, dst_pdl, L_pdl.st,
+                   &L_pdl);
+      CK(cudaStreamSynchronize(L_pdl.st));
+
+      std::vector<uint8_t> hK_off(total_bytes), hV_off(total_bytes), hK_pdl(total_bytes), hV_pdl(total_bytes);
+      std::vector<float> hKs_off(scaled ? total_scales : 0u), hVs_off(scaled ? total_scales : 0u);
+      std::vector<float> hKs_pdl(scaled ? total_scales : 0u), hVs_pdl(scaled ? total_scales : 0u);
+      CK(cuda_copy(hK_off.data(), dK_off, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV_off.data(), dV_off, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hK_pdl.data(), dK_pdl, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV_pdl.data(), dV_pdl, total_bytes, cudaMemcpyDeviceToHost));
+      if (scaled) {
+        CK(cuda_copy(hKs_off.data(), dKs_off, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hVs_off.data(), dVs_off, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hKs_pdl.data(), dKs_pdl, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(hVs_pdl.data(), dVs_pdl, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      }
+
+      bool ok = same_bytes(hK_off.data(), hK_pdl.data(), total_bytes) &&
+                same_bytes(hV_off.data(), hV_pdl.data(), total_bytes);
+      if (scaled) {
+        ok &= same_bytes(hKs_off.data(), hKs_pdl.data(), total_scales * sizeof(float)) &&
+              same_bytes(hVs_off.data(), hVs_pdl.data(), total_scales * sizeof(float));
+      }
+      if (nv) {
+        std::vector<uint8_t> ref_row(pr);
+        std::vector<float> ref_sc(static_cast<size_t>(nkv));
+        std::vector<float> vf_row(static_cast<size_t>(nkv) * static_cast<size_t>(hd));
+        for (int l = 0; l < layers; ++l) {
+          for (int r = 0; r < rows; ++r) {
+            for (int h = 0; h < nkv; ++h) {
+              for (int d = 0; d < hd; ++d) {
+                const size_t src_i = static_cast<size_t>(r) * static_cast<size_t>(ld) +
+                                     static_cast<size_t>(l) * static_cast<size_t>(2 * nkv * hd) +
+                                     static_cast<size_t>(nkv + h) * static_cast<size_t>(hd) + static_cast<size_t>(d);
+                vf_row[static_cast<size_t>(h) * static_cast<size_t>(hd) + static_cast<size_t>(d)] = float(ckv[src_i]);
+              }
+            }
+            ops::kv_nvfp4_pack(vf_row.data(), nkv, hd, ref_row.data(), ref_sc.data());
+            const size_t row_off = static_cast<size_t>(l) * layer_bytes + static_cast<size_t>(ctx + r) * pr;
+            const size_t sc_off = static_cast<size_t>(l) * scale_layer_stride +
+                                  static_cast<size_t>(ctx + r) * static_cast<size_t>(nkv);
+            ok &= same_bytes(ref_row.data(), hV_off.data() + row_off, pr) &&
+                  same_bytes(ref_sc.data(), hVs_off.data() + sc_off, static_cast<size_t>(nkv) * sizeof(float));
+          }
+        }
+      }
+      verdict(ok, std::string("k_draft_ctx_kv ") + fname + " hd=" + std::to_string(hd) +
+                      " write_late PDL == non-PDL (bit-exact)");
+      for (void* p : std::initializer_list<void*>{dckv_src, dckv_live, dkn, dK_off, dV_off, dK_pdl, dV_pdl, dKs_off,
+                                                  dVs_off, dKs_pdl, dVs_pdl, dP_src, dP_live})
+        CK(cudaFree(p));
+    }
+  }
+
+  // 3b) k_draft_ctx_kv_seqs write_late PDL parity with uneven sequence row counts (exercises inactive blocks'
+  // unconditional pdl_wait/pdl_trigger).
+  {
+    seed("draft_ctx_kv_seqs_pdl");
+    const int nseq = 3, layers = 2, nkv = 2, hd = 128;
+    const int seq_rows[3] = {5, 2, 7};
+    const int seq_pos[3] = {4, 19, 11};
+    const int total_rows = seq_rows[0] + seq_rows[1] + seq_rows[2];
+    const int ld = layers * 2 * nkv * hd + 5;
+    const int cap = 32;
+    const size_t layer_stride = static_cast<size_t>(cap) * static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+    const size_t cache_elems = static_cast<size_t>(layers) * layer_stride;
+    const size_t cache_bytes = cache_elems * sizeof(kv16);
+
+    Vec ckv = randv(static_cast<size_t>(total_rows) * static_cast<size_t>(ld));
+    Vec kn = randv(static_cast<size_t>(layers) * static_cast<size_t>(hd), 0.3);
+    float *dckv_src = up(ckv), *dckv_live = dev<float>(ckv.size()), *dkn = up(kn);
+    DevParams* dP_src[3];
+    DevParams* dP_live[3];
+    kv16 *dK_off[3], *dV_off[3], *dK_pdl[3], *dV_pdl[3];
+    CtxKvSeq seqs_off[3]{}, seqs_pdl[3]{};
+    LateSpan spans[4]{};
+    spans[0] = {dckv_live, dckv_src, ckv.size() * sizeof(float)};
+    int first = 0;
+    for (int s = 0; s < nseq; ++s) {
+      DevParams hp{};
+      hp.start = seq_pos[s];
+      hp.position = seq_pos[s];
+      dP_src[s] = dev<DevParams>(1);
+      dP_live[s] = dev<DevParams>(1);
+      CK(cuda_copy(dP_src[s], &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      spans[s + 1] = {dP_live[s], dP_src[s], sizeof(DevParams)};
+      dK_off[s] = dev<kv16>(cache_elems);
+      dV_off[s] = dev<kv16>(cache_elems);
+      dK_pdl[s] = dev<kv16>(cache_elems);
+      dV_pdl[s] = dev<kv16>(cache_elems);
+      CK(cudaMemset(dK_off[s], 0xA5, cache_bytes));
+      CK(cudaMemset(dV_off[s], 0xA5, cache_bytes));
+      CK(cudaMemset(dK_pdl[s], 0xA5, cache_bytes));
+      CK(cudaMemset(dV_pdl[s], 0xA5, cache_bytes));
+      const size_t row_elems = static_cast<size_t>(nkv) * static_cast<size_t>(hd);
+      const size_t wr_bytes = static_cast<size_t>(seq_rows[s]) * row_elems * sizeof(kv16);
+      for (int l = 0; l < layers; ++l) {
+        const size_t off = static_cast<size_t>(l) * layer_stride + static_cast<size_t>(seq_pos[s]) * row_elems;
+        CK(cudaMemset(dK_off[s] + off, 0x3c, wr_bytes));
+        CK(cudaMemset(dV_off[s] + off, 0x3c, wr_bytes));
+        CK(cudaMemset(dK_pdl[s] + off, 0x5a, wr_bytes));
+        CK(cudaMemset(dV_pdl[s] + off, 0x5a, wr_bytes));
+      }
+      seqs_off[s] = {dP_src[s], dK_off[s], dV_off[s], layer_stride, first, seq_rows[s], 0};
+      seqs_pdl[s] = {dP_live[s], dK_pdl[s], dV_pdl[s], layer_stride, first, seq_rows[s], 0};
+      first += seq_rows[s];
+    }
+    draft_ctx_kv_seqs(seqs_off, nseq, dckv_src, ld, dkn, kEps, 1e6, layers, nkv, hd, kPosStart, true, L_off.st, &L_off);
+    CK(cudaDeviceSynchronize());
+    write_late(spans, 4, L_pdl.st);
+    draft_ctx_kv_seqs(seqs_pdl, nseq, dckv_live, ld, dkn, kEps, 1e6, layers, nkv, hd, kPosStart, true, L_pdl.st,
+                      &L_pdl);
+    CK(cudaStreamSynchronize(L_pdl.st));
+    bool ok = true;
+    std::vector<uint8_t> hKa(cache_bytes), hVa(cache_bytes), hKb(cache_bytes), hVb(cache_bytes);
+    for (int s = 0; s < nseq; ++s) {
+      CK(cuda_copy(hKa.data(), dK_off[s], cache_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVa.data(), dV_off[s], cache_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKb.data(), dK_pdl[s], cache_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVb.data(), dV_pdl[s], cache_bytes, cudaMemcpyDeviceToHost));
+      ok &= same_bytes(hKa.data(), hKb.data(), cache_bytes) && same_bytes(hVa.data(), hVb.data(), cache_bytes);
+      for (void* p : std::initializer_list<void*>{dP_src[s], dP_live[s], dK_off[s], dV_off[s], dK_pdl[s], dV_pdl[s]})
+        CK(cudaFree(p));
+    }
+    verdict(ok, "k_draft_ctx_kv_seqs uneven rows write_late PDL == non-PDL");
+    for (void* p : std::initializer_list<void*>{dckv_src, dckv_live, dkn}) CK(cudaFree(p));
+  }
 }
 
 }  // namespace flyx::optest

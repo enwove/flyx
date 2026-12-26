@@ -329,11 +329,11 @@ void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
     }
     if (one_launch) {
       draft_ctx_kv_seqs(caches.data(), n, v.b.ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd,
-                        kPosStart, true, st);
+                        kPosStart, true, st, &v.L);
     } else {
       for (const CtxKvSeq& q : caches)
         draft_ctx_kv(v.b.ckv + size_t(q.first) * v.ld_ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1,
-                     nkv, hd, q.rows, q.P, kPosStart, true, q.dK, q.dV, q.layer_stride, st, q.ring);
+                     nkv, hd, q.rows, q.P, kPosStart, true, q.dK, q.dV, q.layer_stride, st, q.ring, &v.L);
     }
   };
   dspark_context_layers(m, b, v, bp.rows, v.b.feats + b.feats_offset, nullptr, put_rings, put_caches);

@@ -169,7 +169,6 @@ struct EngineOptions {
   // Render with the chat format's own renderer when the template has one;
   // false: the Jinja engine always (FLYX_CHAT_NATIVE=0).
   bool chat_native = true;
-  bool chat_native_given = false;
   bool prepare_reply_vocab = false;  // prepare the grammar's vocabulary alongside the model upload
   // Drafts looked up in the sequence itself when the text just written
   // appeared before, verified 15 at a time with no drafter run;
@@ -191,7 +190,6 @@ struct EngineOptions {
   // The rounds' costs learned from the rounds read (RoundCosts), the load's timings their start; off: the load's
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
-  bool learn_costs_given = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
   // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
   // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).

@@ -33,6 +33,32 @@ bool is_weight_class(ObjectClass c);
 size_t available_pinned_room(flyx_bmodel* m, const PagedRuntime& rt);
 void check_pinned_room(flyx_bmodel* m, const PagedRuntime& rt, size_t need_bytes);
 
+inline constexpr size_t align_up_256(size_t n) noexcept { return (n + 255u) & ~size_t(255u); }
+inline void free_device_ptr(void* p) noexcept {
+  if (p) (void)cudaFree(p);
+}
+
+// Growable page-locked uint32_t host buffer (route histogram D2H staging for gather/router-hits and profile).
+struct PinnedU32Buf {
+  uint32_t* data = nullptr;
+  size_t cap = 0;
+
+  PinnedU32Buf() = default;
+  PinnedU32Buf(const PinnedU32Buf&) = delete;
+  PinnedU32Buf& operator=(const PinnedU32Buf&) = delete;
+  ~PinnedU32Buf() noexcept { reset(); }
+
+  void reset() noexcept {
+    if (data) {
+      (void)cudaFreeHost(data);
+      data = nullptr;
+    }
+    cap = 0;
+  }
+
+  bool ensure(size_t count) noexcept;
+};
+
 struct DenseObject {
   int tid = -1;
   ObjectClass kind = ObjectClass::dense_weights;
@@ -121,10 +147,10 @@ struct ExpertLayer {
         prior_scores(std::move(o.prior_scores)),
         resident_experts(o.resident_experts) {}
   ~ExpertLayer() {
-    if (dev_bases) cudaFree(dev_bases);
-    if (dev_hosts) cudaFree(dev_hosts);
-    if (dev_resident) cudaFree(dev_resident);
-    if (dev_cpu_ok) cudaFree(dev_cpu_ok);
+    for (void* p : {static_cast<void*>(dev_bases), static_cast<void*>(dev_hosts), static_cast<void*>(dev_resident),
+                    static_cast<void*>(dev_cpu_ok)}) {
+      free_device_ptr(p);
+    }
   }
 };
 
@@ -207,12 +233,8 @@ struct PagedProfileRecorder {
   // The window's start: each expert layer's decode half and the counter it was read from (a rebound one starts over).
   std::vector<std::vector<uint32_t>> base;
   std::vector<const uint32_t*> base_hist;
-  uint32_t* pinned = nullptr;
-  size_t pinned_cap = 0;
+  PinnedU32Buf pinned;
   bool failed = false;  // a read failed: no more recording for this model, its requests untouched
-  ~PagedProfileRecorder() {
-    if (pinned) (void)cudaFreeHost(pinned);
-  }
 };
 
 // The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object, or the
@@ -223,9 +245,11 @@ struct PagedProfileRecorder {
 // staged through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's
 // last reader and of the last round's end.
 struct DecodeDenseRing {
+  static constexpr size_t kSlotAlign = 256;
   std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
   size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
+  size_t slot_stride() const { return align_up_256(slot_bytes); }
   uint8_t* base = nullptr;              // the plan's span (null: the bound plan has no ring)
   // The span was bound by this publish: its first copy follows what the publish issued on the copy lanes over it (a
   // promotion, an eviction's read, the switch's scratch copies).
@@ -280,6 +304,10 @@ struct PagedWeightsState {
   bool head_read_by_context = false;  // drafter_context_reads_head: the head is read outside its own step too
   std::vector<int> drafter_obj_idx;  // dense_objs index of each migrated drafter_weights part
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
+  // Serializes in-place m->blocks / dense_ring pointer mutations between dry segmented capture (seq_size ->
+  // count_round_graphs -> DecodeDenseCaptureBindGuard) and live decode rounds (DecodeDenseRoundGuard / capture).
+  // Lock order: leaf after residency_mu (shared), graph_mu, prefill_mu, and expert_cache.mu.
+  std::mutex dense_ring_mu;
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
   // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
   bool has_decode_sig = false;
@@ -288,16 +316,15 @@ struct PagedWeightsState {
   std::vector<uint8_t> last_decode_dense_cpu;
   std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
+  uint8_t* last_decode_ring_base = nullptr;
+  size_t last_decode_ring_stride = 0;
+  std::vector<std::pair<size_t, uint8_t>> last_decode_ring_objs;  // {dense_objs idx, cpu_split}
   bool paged_gather_measured = false;
-  double r1_gather_overhead = 0.0;
-  double r1_gather_save_per_cold = 0.0;
-  double multi_gather_overhead = 0.0;
-  double multi_gather_save_per_cold = 0.0;
-  int multi_gather_probe_rows = 8;
+  PagedGatherRates fused_gather;
   // Cap on multi-row gather scratch rows chosen once by update_paged_gather_flags so post-publish scratch never OOMs
   // (0 = not yet sized, -1 = insufficient post-publish VRAM for multi-row gather, >= 2 = row cap).
   int multi_gather_max_rows = 0;
-  // The separately stored gate/up layers' rates (paged_gather.h); the fields above are gate|up's.
+  // The separately stored gate/up layers' rates (paged_gather.h); fused_gather holds gate|up's.
   PagedGatherRates sep_gather;
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
   // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
@@ -340,8 +367,7 @@ struct PagedWeightsState {
   std::vector<uint8_t> tail_wb_needs_event;
   uint64_t tail_seq = 0;  // TransferTicket::seq of the jobs queued
   cudaStream_t hist_stream = nullptr;
-  uint32_t* host_hist_pinned = nullptr;
-  size_t host_hist_cap = 0;
+  PinnedU32Buf host_hist_pinned;
   std::vector<size_t> hist_offsets;
   std::vector<uint8_t> hist_valid;
   bool hist_cached_for_gather = false;
@@ -363,22 +389,83 @@ struct PagedWeightsState {
     dense_cpu_mlp.reset();
     dense_ring.destroy();
     pageable_decode_vmm.release();
-    if (pageable_decode_raw) {
-      (void)cudaFree(pageable_decode_raw);
-      pageable_decode_raw = nullptr;
-    }
+    free_device_ptr(pageable_decode_raw);
+    pageable_decode_raw = nullptr;
     pageable_decode_buf = nullptr;
     pageable_decode_buf_bytes = 0;
     if (hist_stream) {
       (void)cudaStreamSynchronize(hist_stream);
       (void)cudaStreamDestroy(hist_stream);
     }
-    if (host_hist_pinned) {
-      (void)cudaFreeHost(host_hist_pinned);
-      host_hist_pinned = nullptr;
-    }
+    host_hist_pinned.reset();
   }
 };
+
+struct WeightHostRef {
+  const uint8_t* ptr = nullptr;
+  bool gpu_accessible = false;
+};
+
+inline uint8_t* dense_host_ptr(const ObjectRecord& rec, bool from_test) {
+  return (from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
+}
+
+inline bool dense_gpu_accessible(const DenseObject& obj, const ObjectRecord& rec, bool from_test) {
+  return from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+}
+
+inline void refresh_expert_group_host(ExpertGroupEntry& ge, const ObjectRecord& rec, bool from_test) {
+  ge.host_ptr = dense_host_ptr(rec, from_test);
+  ge.gpu_accessible = rec.is_host_gpu_accessible();
+}
+
+// Rebinds `obj`'s fixups to `base` (or, with non-null `split_host`, to a decode-ring slot carrying [0, cpu_lo) then
+// [cpu_hi, packed_bytes) while the CPU-MLP weights in [cpu_lo, cpu_hi) stay on `split_host`). Returns true iff the
+// bound address or split mode changed.
+inline bool bind_dense_object(DenseObject& obj, uint8_t* base, uint8_t* split_host = nullptr) {
+  const bool split = split_host != nullptr;
+  if (obj.last_bound_base == base && obj.last_bound_split == split) return false;
+  const size_t gap = obj.cpu_hi - obj.cpu_lo;
+  for (const auto& fix : obj.fixups) {
+    if (!split || fix.offset < obj.cpu_lo) fix.set(base + fix.offset);
+    else if (fix.offset >= obj.cpu_hi) fix.set(base + (fix.offset - gap));
+    else fix.set(split_host + fix.offset);
+  }
+  obj.last_bound_base = base;
+  obj.last_bound_split = split;
+  return true;
+}
+
+std::unordered_map<int, WeightHostRef> build_weight_host_map(const PagedWeightsState& st, const ObjectTable& tbl);
+
+// Orders `stream` behind any pending eviction reading `pool_offset`..`pool_offset + bytes` (when pool-resident) or
+// touching `tid` (synchronously on the host when the subsequent copy reads host memory from the CPU).
+void wait_evictions_before_copy(PagedRuntime& rt, cudaStream_t stream, int tid, size_t pool_offset, size_t bytes,
+                                bool host_gpu_accessible);
+
+template <typename T>
+void upload_h2d_vec(TransferLanes& lanes, T* dev_dst, const std::vector<T>& src) {
+  (void)lanes.h2d([&](cudaStream_t s) {
+    copy_on_stream(dev_dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice, s);
+  });
+}
+
+template <typename T>
+bool upload_table_if_changed(TransferLanes& lanes, T* dev_dst, std::vector<T>& cached, std::vector<T>&& next) {
+  if (!dev_dst || next == cached) return false;
+  upload_h2d_vec(lanes, dev_dst, next);
+  cached = std::move(next);
+  return true;
+}
+
+bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el);
+
+inline void clear_tail_stats(PagedWeightsState& st) noexcept {
+  st.tail_preloaded_bytes = 0;
+  st.tail_total_decode_only_bytes = 0;
+  st.tail_scheduled_bytes = 0;
+  st.tail_headroom_bytes = 0;
+}
 
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes);
 // decode_dense_ring.cpp: the objects the bound decode plan's ring carries, bound to the plan's span (bind), and the

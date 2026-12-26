@@ -62,6 +62,11 @@ struct KernelOptions {
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
+  int moe_down_half = -1;     // measurement: half-warp packed expert dp4a down tile (k_moe_blocks_q8_dp4a_half,
+                              // K <= 512): -1 default (consult the GPU table's moe_down rules, keeping C = 2 on
+                              // original 32-value tables-free types and full-warp elsewhere), 0 off (force
+                              // full-warp), or 1/2/4 columns per half-warp (2/4/8 outputs per warp; forcing across
+                              // all half-capable types requires FLYX_TUNE_CANDIDATES=ON)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and/or up's adapter products, for ranks <= 32 (LoraGlu)
@@ -73,6 +78,9 @@ struct KernelOptions {
   int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: kernel default -- 1 for dense
                               // attention_rows_mma at every head dim, 3 for QSA qsa_decode_tc_parts)
   bool rows_mma_q8 = false;   // ... over FP8 caches, q as e4m3 and the scores on FP8 tensor cores
+  int rows_mma_cfg = -1;      // measurement: attention_rows_mma launch configuration (-1: GPU table's
+                              // [[attention_rows]] or default; 0: kAttentionRowsDefault; 1..:
+                              // kAttentionRowsConfigs[cfg - 1], option rows_attention_cfg).  Same bits
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
   int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
                               // coarser scales, written into each group of 32; producers that round their own

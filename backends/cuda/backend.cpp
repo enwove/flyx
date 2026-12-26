@@ -656,6 +656,34 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.moe_dp4a == def.kernels.moe_dp4a) return "";
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
+      {"moe_down_half",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == moe_down_half_name(-1)) {
+           o->kernels.moe_down_half = -1;
+           return true;
+         }
+         if (val == moe_down_half_name(0)) {
+           o->kernels.moe_down_half = 0;
+           return true;
+         }
+         for (int c : {1, 2, 4}) {
+           if (val != moe_down_half_name(c)) continue;
+           for (int dtype : kMoeDp4aHalfTypes)
+             for (int r : {1, 2})
+               if (!moe_down_half_compiled(dtype, c, r)) {
+                 *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+                 return false;
+               }
+           o->kernels.moe_down_half = c;
+           return true;
+         }
+         *err = "bad value \"" + val + "\" for " + key;
+         return false;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.moe_down_half == def.kernels.moe_down_half) return "";
+         return std::string("moe_down_half=") + moe_down_half_name(o.kernels.moe_down_half);
+       }},
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
       {"side_ahead",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -718,6 +746,28 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),
       kernel_int_choice_opt("rows_attention_parts", &KernelOptions::rows_mma_parts, {"1", "2", "3"}),
       kernel_bool_choice_opt("rows_attention_q", &KernelOptions::rows_mma_q8, "fp8", "16"),
+      {"rows_attention_cfg",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         const int idx = attention_rows_cfg_index(val.c_str());
+         if (idx < -1) {
+           *err = "bad value \"" + val + "\" for " + key;
+           return false;
+         }
+         // Every applicable (kv, hd) in {fp8, nvfp4} x {32, 64, 128, 256} (skipping hd > 128 when max_warps > 8)
+         // must compile it: a release build compiles only configurations a GPU table reaches for that (kv, hd), so
+         // forcing a non-default override requires FLYX_TUNE_CANDIDATES=ON.
+         if (idx > 0 && !attention_rows_cfg_compiled(idx)) {
+           *err = key + "=" + val +
+                  " is not compiled for every format/head dim in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+           return false;
+         }
+         o->kernels.rows_mma_cfg = idx;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.rows_mma_cfg == def.kernels.rows_mma_cfg) return "";
+         return std::string("rows_attention_cfg=") + attention_rows_cfg_name(o.kernels.rows_mma_cfg);
+       }},
       {"pdl",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          o->pdl_given = true;
@@ -2432,6 +2482,9 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
           m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
         } catch (...) {
         }
+        // release_pageable_stage() quiesced the decode dense ring ahead of enter_decode/enter_prefill; re-arm the
+        // surviving decode plan's ring so subsequent rounds and seq_size() dry captures still have an active ring.
+        paged::restore_decode_dense_ring_after_failed_publish(m);
       }
     }
     const int rc = fail_exception(e, std::string(op) + ": ");

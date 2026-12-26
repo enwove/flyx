@@ -173,6 +173,10 @@ inline void destroy_side(SideStream& s) {
 //                         rank's 8-element steps), not lora_lanes' choice; other bits
 //   lora_glu=0            gate's and up's adapter products in lora_up, not taken by the SwiGLU (ranks <= 32)
 //   attention=split|head  prefill attention in float32 / no KV-head grouping (and no FP8 K/V)
+//   rows_attention_cfg=auto|default|8w1b2s|6w2b2s6r|8w2b2s|8w0b3s|6w2b2s8r|16w0b2s|16w1b2s|16w0b3s|16w1b3s
+//                         measurement: override k_attention_rows_mma launch bounds and copy stages for FP8 and NVFP4
+//                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
+//                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
 //                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
 //                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
@@ -255,6 +259,13 @@ inline void destroy_side(SideStream& s) {
 //                         elsewhere; original: those tiles everywhere.  A release build compiles non-original
 //                         configurations only for fused gate|up and down in the row bands and architectures its tables
 //                         reach, so forcing a non-original override requires FLYX_TUNE_CANDIDATES=ON.
+//   moe_down_half=default|off|1|2|4  measurement: half-warp down tile (k_moe_blocks_q8_dp4a_half, K <= 512, 0-ULP
+//                         bit-identical to full-warp moe_dp4a_tile) outputs per half-warp (2*C outputs per warp).
+//                         default: consult the GPU table's [rules] moe_down entries (keeping C = 2 on original
+//                         32-value tables-free types Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4 q8, and full-warp elsewhere);
+//                         off: force full-warp everywhere; 1|2|4: force half-warp C across all half-capable types
+//                         (those plus Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S; forcing across all types and
+//                         row bands requires FLYX_TUNE_CANDIDATES=ON).
 enum class WaitMode { poll, spin, automatic };  // option wait=poll|spin|auto
 enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|auto
 struct BackendOptions {
@@ -785,6 +796,8 @@ struct GraphSize {
   size_t params_unknown = 0;  // kernels whose parameters the driver did not say (priced at kGraphParamBytes)
   size_t bodies = 0;          // graphs its nodes hold (a conditional node's bodies), each priced as a graph
   size_t bodies_unknown = 0;  // conditional nodes whose bodies the driver did not give (priced as the node alone)
+  size_t extra_graph_segs = 0;  // segmented round graphs: graphed segments past the first (0 for whole-round)
+  size_t extra_fork_segs = 0;   // segmented round graphs: forked graphed segments past the first (0 for whole-round)
 };
 // A session's room holds a graph of every round plan lowered (graph_keep: an adaptive plan's conditional graph only
 // where the session's rounds may stop on the device, and once it is counted never both it and its drafter's plans of
@@ -823,6 +836,9 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
   size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
+  size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
+  size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
+  size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
   int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
   // bytes are a session's round whose head chose one way (Pass::choose): its room until seq_size counts the round
@@ -1355,7 +1371,7 @@ struct flyx_bmodel : ModelAllocations {
   // Held from a pass's wait for prefill_ev to its record, and while the buffers are replaced: sessions on two
   // threads take them one pass after the other.
   // Lock order: residency_mu, batch->mu, graph_mu, prefill_mu, the expert cache's (paged::ExpertCacheTurn),
-  // active_seqs_mu.
+  // dense_ring_mu (DecodeDenseCaptureBindGuard / DecodeDenseRoundGuard; leaf), active_seqs_mu.
   std::mutex prefill_mu;
   // The QSA caches' reuse distances over every session's rounds (QsaCtl::reuse, collected at request boundaries and
   // when a session ends: qsa_collect), what seq_size prices a cache of a layout with (qsa_round_bytes).
@@ -1875,16 +1891,45 @@ struct flyx_seq {
   bool graphs = true;
   bool residency_request_open = false;
   // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode, the
-  // head's choice).
+  // head's choice).  Whole-round graphs store a single `exec` with `segs` empty; segmented decode-dense-ring rounds
+  // store per-segment execs (and 1-node eager CPU-MLP cuts) in `segs` with `exec` null.
   struct RoundGraph {
-    cudaGraphExec_t exec;
-    int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
+    struct Segment {
+      cudaGraphExec_t exec = nullptr;  // null iff eager_cpu_mlp == true
+      size_t begin = 0, end = 0;
+      int acquire_block = -1;          // >= 0: call decode_dense_acquire(m, acquire_block, st) before this segment
+      bool eager_cpu_mlp = false;      // true: 1-node [begin, begin+1) MlpBlock executed eagerly via execute_dense_cpu_mlp
+      bool has_x_post = false;         // static x_cur selector for eager_cpu_mlp (false: v.b.x, true: v.b.post_out)
+    };
+    cudaGraphExec_t exec = nullptr;
+    std::vector<Segment> segs;
+    int copy_prefix = 0;          // positions transferred by fixed-size H2D nodes captured in this graph
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
     uint64_t expert_base_epoch = 0;
     uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
     uint64_t layout_gen = 0;      // the model's layout_gen when this graph was captured
+
+    cudaError_t destroy_checked() noexcept {
+      cudaError_t err = cudaSuccess;
+      if (exec) {
+        const cudaError_t e = cudaGraphExecDestroy(exec);
+        if (err == cudaSuccess && e != cudaSuccess) err = e;
+        exec = nullptr;
+      }
+      for (Segment& seg : segs) {
+        if (seg.exec) {
+          const cudaError_t e = cudaGraphExecDestroy(seg.exec);
+          if (err == cudaSuccess && e != cudaSuccess) err = e;
+          seg.exec = nullptr;
+        }
+      }
+      segs.clear();
+      return err;
+    }
+
+    void destroy() noexcept { (void)destroy_checked(); }
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // How its last round's head chose (greedy or sampled): the way the graphs prewarm_round_graph captures choose.
@@ -1932,8 +1977,7 @@ struct flyx_seq {
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
-    for (auto& g : graph)
-      if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
+    for (auto& g : graph) g.second.destroy();
     graph.clear();  // release split executions before freeing the buffers they reference
     for (auto& e : ev)
       if (e) cudaEventDestroy(e);
@@ -2773,6 +2817,10 @@ void forward_target(const Pass& ps, int copy_prefix = 0);
 // Head then tail queue the kernels forward_target queues, in its order.
 void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
 void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
+// One segment [begin, end) of a segmented decode round (runtime/runner.cpp): disables internal DecodeDenseRoundGuard,
+// bounds lookahead strictly to `end`, flushes all deferred ResState work and side streams before returning, and carries
+// only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
+void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks), but
 // the last `leave` positions, in the pass's row buffers before its own rows fill them; settle_kept: every such row
@@ -3012,7 +3060,8 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p);
 // A captured graph's bytes as the plan's count, where the plan has none, one of fewer `flips` (the model's
 // gather_flips as the caller read them ahead of the capture), or one of a round whose head chose one way where this
 // graph's chooses either (one_way: its head chose its request's way alone, PlanGraph::one_way).
-void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false);
+void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes, uint64_t flips, bool one_way = false,
+                  size_t extra_segs = 0, size_t extra_fork_segs = 0, size_t forks = 0);
 void plan_ran(flyx_bmodel* m, const flyx_plan* p);  // a session ran a round of p alone (PlanGraph::rounds)
 void forget_graphs(flyx_bmodel* m, const flyx_plan* p);
 // The drafter block whose adaptive graph runs flat plan p's rounds on s (a chain of its drafts no wider than a counted
@@ -3028,6 +3077,7 @@ struct GraphRoom {
 };
 GraphRoom graph_keep_parts(const flyx_seq& s, bool count = false);
 size_t graph_keep(const flyx_seq& s, bool count = false);
+size_t active_graph_keep(const flyx_seq& s);
 GraphRoom graph_room(const flyx_seq& s, bool count = false);
 bool make_graph_room(flyx_seq* s, size_t bytes);
 // Destroys the round graphs of `kinds` (FLYX_ROUND_GRAPHS_*) every sequence holds: their own rounds' (OWN), the batch

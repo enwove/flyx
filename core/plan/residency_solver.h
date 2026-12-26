@@ -495,11 +495,8 @@ struct ResidencySolverResult {
   uint64_t pinned_peak_bytes = 0;       // walk_result.host_peak_bytes
   uint64_t private_host_ram_bytes = 0;  // walk_result.host_peak_bytes + walk_result.private_pageable_bytes
   uint64_t resident_weight_bytes = 0;
-  uint64_t streamed_pinned_weight_bytes = 0;
   uint64_t streamed_pageable_weight_bytes = 0;
   int resident_weight_objects = 0;
-  int streamed_pinned_weight_objects = 0;
-  int streamed_pageable_weight_objects = 0;
   int held_row_result_objects = 0;
   int spilled_row_result_objects = 0;
   uint64_t row_result_pinned_peak_bytes = 0;

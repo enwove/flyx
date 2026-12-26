@@ -117,10 +117,13 @@ bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 // A null q_norm or k_norm: no norm, the heads go to the rotary as projected (Llama).
 // pos = base + pos_add + r, base from P (PosSel); rows at a negative position
 // write no K/V.  Skipped entirely if skip_if_noop and P->noop.
+// L (optional): launched as a programmatic dependent under KernelOptions::pdl (preloading static norm/bias weights
+// and rotary inverse frequencies before pdl_wait(); calling pdl_trigger() only after pdl_wait() so prior GEMM writes
+// such as gate remain visible to downstream attention combine).
 void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, kv16* Kc, kv16* Vc,
-               cudaStream_t st, int pos_add = 0);
+               cudaStream_t st, int pos_add = 0, const Launch* L = nullptr);
 // strata_base: 16-aligned base slot subtracted from Strata output offsets (requires kv.ring == 0 and slot >= strata_base)
 // so prefill can stage host-pinned Strata writes contiguously from offset 0 before flushing via cudaMemcpyAsync.
 // tree: rotary positions by depth, K/V by row.
@@ -137,7 +140,8 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                float v_eps = 0.f,  // > 0: each head's v RMS-normed without a weight at this eps (Gemma 4)
                // rope: the pairs' factors [rot_dim / 2] in device memory where they are not rope_table's for theta,
                // rot_dim and mrope.yarn (proportional rotary's, Gemma 4: no YaRN beside it); null: rope_table's
-               const double* rope = nullptr);
+               const double* rope = nullptr,
+               const Launch* L = nullptr);
 // The MTP layer's positions a draft step reads: its first src.sink positions and its last `window`,
 // [max(0, q - window + 1), q] (q = P->position + pos_add), of src (where src.slot_of says), K, V and their scales,
 // copied in order to dst's first rows; *P_out = *P but for the position at which an attention at pos_add reads
@@ -232,6 +236,13 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
                         int window = 0);
+// Measurement override for attention_rows_mma's launch configuration (KernelOptions::rows_mma_cfg, option
+// rows_attention_cfg): -1 "auto" (the GPU table's [[attention_rows]] or default), 0 "default" ({8, 0, 2, 8}),
+// 1..N the named configurations of variants/attention_rows.h (kAttentionRowsConfigs[cfg - 1]).
+const char* attention_rows_cfg_name(int cfg);
+int attention_rows_cfg_index(const char* name);
+bool attention_rows_cfg_compiled(int cfg, kv_storage::KvFormat fmt, int hd);
+bool attention_rows_cfg_compiled(int cfg);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, k_flash_gqa_scaled's value-scale exponent bit-cast in slot 5 on FP8 and NVFP4 caches alike, and its

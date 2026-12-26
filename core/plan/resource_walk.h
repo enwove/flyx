@@ -60,6 +60,7 @@ struct WalkPlan {
   std::vector<OwnershipPolicy> ownership;      // per object id (empty: legacy keep_host behavior)
   std::vector<int8_t> host_tier;               // per object id (empty: derive from keep/ownership/host_pageable): flyx_res_host_tier
   std::vector<flyx_cold_split> cold_splits;  // physical layer, independent of manifest object numbering
+  bool disable_own_graphs = false;           // planner lent graph_room.own to weights instead of capturing own graphs
 };
 
 // Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
@@ -417,9 +418,10 @@ struct FlatResourcePlan {
 // or stages experts from pageable memory, each of which runs a session's round on its own, one after another (the
 // CUDA backend's launch_batch).
 bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr);
-// The round graphs (FLYX_ROUND_GRAPHS_*) a decode layout's rounds may capture: their own unless one of them streams a
-// dense weight through the decode dense ring, computes a dense MLP on the CPU or stages experts from pageable memory
-// (the CUDA backend runs each of those eagerly), a batch's too where they also share a launch.
+// The round graphs (FLYX_ROUND_GRAPHS_*) a decode layout's rounds may capture: their own unless a round stages cold
+// experts from pageable memory (wr.pageable_stage_bytes > 0) or the planner chose to lend graph_room.own to weights
+// (wp.disable_own_graphs); streamed dense layers and CPU dense MLPs otherwise capture segmented CUDA graphs, and a
+// batch's too where rounds share a launch (rounds_share_launch).
 uint32_t round_graph_bits(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, const WalkResult& wr);
 
 // When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend

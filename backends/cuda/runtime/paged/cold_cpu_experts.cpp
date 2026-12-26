@@ -83,22 +83,16 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
         continue;
       const uint8_t* base = rec.host_ptr();
       if (!base) continue;
+      auto push_panel = [&](bool want, int rows, size_t off, size_t stride, size_t p_row, int K, uint64_t proj,
+                            int in_g) {
+        if (!want || rows <= 0) return;
+        const uint8_t* p = base + off + size_t(in_g) * stride;
+        if (pool->readable(p, size_t(rows) * p_row)) descs.push_back({p, p_row, rows, K, make_tag(ge.tid, in_g, proj)});
+      };
       for (int in_g = 0; in_g < ge.count; ++in_g) {
-        if (want_gu && gu_rows > 0) {
-          const uint8_t* p = base + lo.gu_data_off + size_t(in_g) * lo.gu_data_stride;
-          if (pool->readable(p, size_t(gu_rows) * gu_p_row))
-            descs.push_back({p, gu_p_row, gu_rows, moe.hidden, make_tag(ge.tid, in_g, 0)});
-        }
-        if (want_up && up_rows > 0) {
-          const uint8_t* p = base + lo.up_data_off + size_t(in_g) * lo.up_data_stride;
-          if (pool->readable(p, size_t(up_rows) * gu_p_row))
-            descs.push_back({p, gu_p_row, up_rows, moe.hidden, make_tag(ge.tid, in_g, 1)});
-        }
-        if (want_dn && dn_rows > 0) {
-          const uint8_t* p = base + lo.dn_data_off + size_t(in_g) * lo.dn_data_stride;
-          if (pool->readable(p, size_t(dn_rows) * dn_p_row))
-            descs.push_back({p, dn_p_row, dn_rows, moe.inter, make_tag(ge.tid, in_g, 2)});
-        }
+        push_panel(want_gu, gu_rows, lo.gu_data_off, lo.gu_data_stride, gu_p_row, moe.hidden, 0, in_g);
+        push_panel(want_up, up_rows, lo.up_data_off, lo.up_data_stride, gu_p_row, moe.hidden, 1, in_g);
+        push_panel(want_dn, dn_rows, lo.dn_data_off, lo.dn_data_stride, dn_p_row, moe.inter, 2, in_g);
       }
     }
   }
