@@ -1080,29 +1080,104 @@ int cmd_bench(const Args& a) {
   return 0;
 }
 
-int cmd_capture(const Args& a) {
-  auto split_csv = [](const std::string& csv) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= csv.size()) {
-      const size_t comma = csv.find(',', pos);
-      const size_t end = comma == std::string::npos ? csv.size() : comma;
-      std::string item = csv.substr(pos, end - pos);
-      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
-      if (!item.empty()) out.push_back(std::move(item));
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return out;
-  };
-  auto parse_i32 = [](const std::string& s, int32_t* out) {
-    long long v = 0;
-    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
-    *out = static_cast<int32_t>(v);
-    return true;
-  };
+std::vector<std::string> split_csv(const std::string& csv) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= csv.size()) {
+    const size_t comma = csv.find(',', pos);
+    const size_t end = comma == std::string::npos ? csv.size() : comma;
+    std::string item = csv.substr(pos, end - pos);
+    while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+    while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+    if (!item.empty()) out.push_back(std::move(item));
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
 
+bool parse_i32(const std::string& s, int32_t* out) {
+  long long v = 0;
+  if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
+  *out = static_cast<int32_t>(v);
+  return true;
+}
+
+int parse_csv_tokens(const std::string& csv, const char* flag, std::vector<int32_t>* out) {
+  for (const std::string& t : split_csv(csv)) {
+    int32_t id = 0;
+    if (!parse_i32(t, &id) || id < 0) {
+      std::fprintf(stderr, "error: invalid %s entry '%s'\n", flag, t.c_str());
+      return 2;
+    }
+    out->push_back(id);
+  }
+  if (out->empty()) {
+    std::fprintf(stderr, "error: %s must be non-empty\n", flag);
+    return 2;
+  }
+  return 0;
+}
+
+int build_prefill_request(const Args& a, Request* rq) {
+  rq->split_output = false;
+  rq->prefix_reuse = !a.cap_no_prefix_reuse;
+  rq->chat_options = a.chat_options;
+  rq->gen.prefill_only = true;
+  rq->gen.max_new_tokens = 0;
+
+  std::string err;
+  if (!a.cap_tokens.empty()) {
+    rq->chat = false;
+    if (const int rc = parse_csv_tokens(a.cap_tokens, "--tokens", &rq->tokens); rc != 0) return rc;
+  } else if (!a.cap_messages.empty()) {
+    rq->chat = true;
+    std::ifstream mf(os::to_path(a.cap_messages));
+    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
+    const ojson jm = ojson::parse(mf, nullptr, false);
+    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
+      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
+    }
+    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq->messages, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq->tools, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (!a.cap_tools.empty()) {
+      std::ifstream tf(os::to_path(a.cap_tools));
+      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
+      const ojson jt = ojson::parse(tf, nullptr, false);
+      if (jt.is_discarded() || !tools_from_openai(jt, &rq->tools, &err)) {
+        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
+      }
+    }
+  } else {
+    rq->chat = a.chat;
+    if (a.chat) rq->messages = {msg("user", a.prompt)};
+    else rq->text = a.prompt;
+  }
+  return 0;
+}
+
+int run_prefill_command(const Args& a, const Request& rq, GenerateResult* res,
+                        std::unique_ptr<Engine>* eng_out = nullptr) {
+  auto e = load(a);
+  {
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    PreparedRequest p = prepare(*e, s, rq, false);
+    p.gen.on_prefill = prefill_progress();
+    if (generate(s, p.gen, TextSink(), res, &err) != 0) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+  }
+  if (eng_out) *eng_out = std::move(e);
+  return 0;
+}
+
+int cmd_capture(const Args& a) {
   std::vector<int32_t> layers;
   for (const std::string& tok : split_csv(a.cap_layers)) {
     const size_t dash = tok.find('-', 1);
@@ -1176,65 +1251,11 @@ int cmd_capture(const Args& a) {
   }
 
   Request rq;
-  rq.split_output = false;
-  rq.prefix_reuse = !a.cap_no_prefix_reuse;
-  rq.chat_options = a.chat_options;
-  rq.gen.prefill_only = true;
-  rq.gen.max_new_tokens = 0;
-
-  std::string err;
-  if (!a.cap_tokens.empty()) {
-    rq.chat = false;
-    for (const std::string& t : split_csv(a.cap_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      rq.tokens.push_back(id);
-    }
-    if (rq.tokens.empty()) {
-      std::fprintf(stderr, "error: --tokens must be non-empty\n");
-      return 2;
-    }
-  } else if (!a.cap_messages.empty()) {
-    rq.chat = true;
-    std::ifstream mf(os::to_path(a.cap_messages));
-    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
-    const ojson jm = ojson::parse(mf, nullptr, false);
-    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
-      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
-    }
-    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (!a.cap_tools.empty()) {
-      std::ifstream tf(os::to_path(a.cap_tools));
-      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
-      const ojson jt = ojson::parse(tf, nullptr, false);
-      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
-        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
-      }
-    }
-  } else {
-    rq.chat = a.chat;
-    if (a.chat) rq.messages = {msg("user", a.prompt)};
-    else rq.text = a.prompt;
-  }
+  if (const int rc = build_prefill_request(a, &rq); rc != 0) return rc;
   rq.capture = std::move(spec);
 
-  auto e = load(a);
-  Session s(e.get());
-  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  PreparedRequest p = prepare(*e, s, rq, false);
-  p.gen.on_prefill = prefill_progress();
   GenerateResult res;
-  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
-    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  }
+  if (const int rc = run_prefill_command(a, rq, &res); rc != 0) return rc;
   if (!res.capture) return std::fprintf(stderr, "error: activation capture produced no result\n"), 1;
 
   const ActivationCapturePlan& plan = *res.capture;
@@ -1250,7 +1271,7 @@ int cmd_capture(const Args& a) {
   meta["positions"] = ojson(plan.positions).dump();
   meta["model"] = a.model;
   meta["lora"] = a.engine.lora_file;
-  std::string bytes;
+  std::string bytes, err;
   if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &bytes, &err)) {
     return std::fprintf(stderr, "error: %s\n", err.empty() ? "failed to serialize safetensors" : err.c_str()), 1;
   }
@@ -1266,89 +1287,15 @@ int cmd_capture(const Args& a) {
 }
 
 int cmd_score(const Args& a) {
-  auto split_csv = [](const std::string& csv) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= csv.size()) {
-      const size_t comma = csv.find(',', pos);
-      const size_t end = comma == std::string::npos ? csv.size() : comma;
-      std::string item = csv.substr(pos, end - pos);
-      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
-      if (!item.empty()) out.push_back(std::move(item));
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return out;
-  };
-  auto parse_i32 = [](const std::string& s, int32_t* out) {
-    long long v = 0;
-    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
-    *out = static_cast<int32_t>(v);
-    return true;
-  };
-
   Request rq;
-  rq.split_output = false;
-  rq.prefix_reuse = !a.cap_no_prefix_reuse;
-  rq.chat_options = a.chat_options;
-  rq.gen.prefill_only = true;
-  rq.gen.max_new_tokens = 0;
-
-  std::string err;
-  if (!a.cap_tokens.empty()) {
-    rq.chat = false;
-    for (const std::string& t : split_csv(a.cap_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      rq.tokens.push_back(id);
-    }
-    if (rq.tokens.empty()) return std::fprintf(stderr, "error: --tokens must be non-empty\n"), 2;
-  } else if (!a.cap_messages.empty()) {
-    rq.chat = true;
-    std::ifstream mf(os::to_path(a.cap_messages));
-    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
-    const ojson jm = ojson::parse(mf, nullptr, false);
-    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
-      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
-    }
-    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (!a.cap_tools.empty()) {
-      std::ifstream tf(os::to_path(a.cap_tools));
-      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
-      const ojson jt = ojson::parse(tf, nullptr, false);
-      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
-        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
-      }
-    }
-  } else {
-    rq.chat = a.chat;
-    if (a.chat) rq.messages = {msg("user", a.prompt)};
-    else rq.text = a.prompt;
-  }
+  if (const int rc = build_prefill_request(a, &rq); rc != 0) return rc;
 
   ScoreSpec spec;
   spec.top_logprobs = a.score_top_logprobs;
   spec.no_prefix_reuse = a.cap_no_prefix_reuse;
   if (!a.score_cont_tokens.empty()) {
     std::vector<int32_t> c;
-    for (const std::string& t : split_csv(a.score_cont_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --continuation-tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      c.push_back(id);
-    }
-    if (c.empty()) return std::fprintf(stderr, "error: --continuation-tokens must be non-empty\n"), 2;
+    if (const int rc = parse_csv_tokens(a.score_cont_tokens, "--continuation-tokens", &c); rc != 0) return rc;
     spec.continuations.push_back(std::move(c));
   } else {
     if (a.score_continuation.empty()) return std::fprintf(stderr, "error: --continuation must be non-empty\n"), 2;
@@ -1356,15 +1303,9 @@ int cmd_score(const Args& a) {
   }
   rq.score = std::move(spec);
 
-  auto e = load(a);
-  Session s(e.get());
-  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  PreparedRequest p = prepare(*e, s, rq, false);
-  p.gen.on_prefill = prefill_progress();
+  std::unique_ptr<Engine> e;
   GenerateResult res;
-  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
-    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  }
+  if (const int rc = run_prefill_command(a, rq, &res, &e); rc != 0) return rc;
   if (!res.score || res.score->results.empty()) return std::fprintf(stderr, "error: score produced no result\n"), 1;
 
   const ScoreResult& sr = *res.score;
