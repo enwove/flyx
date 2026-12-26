@@ -1136,8 +1136,10 @@ bool gqa_compiled(int hd, int g) {
 // per-head 10-20 us a layer, tensor cores 25-34; they cross near 16384 / nh keys (E2B's 8 heads over one KV head 2.3K,
 // 26B-A4B's 16 over 2 1.1K, 12B's 16 over 4 0.8K, 31B's 32 over 4 0.55K).  The layer's: one for every round.
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
-// Sliding-window layers (hd <= 256): below 512 active keys per-head k_attention beats k_attention_rows_mma
-// (narrow windows such as window = 128 stay on k_attention; long windows switch to k_attention_rows_mma at 512).
+// Sliding-window layers (hd <= 256): for G <= 8 shapes (where attention_rows_mma_from > 0), below 512 active keys
+// per-head k_attention beats k_attention_rows_mma (narrow windows such as window = 128 stay on k_attention; long
+// windows switch to k_attention_rows_mma at 512).  G > 8 shapes (e.g. G = 16, hd = 128) have base_from == 0 and run
+// k_attention_rows_mma directly at every active key count without launching k_attention.
 constexpr int kSwaRowsMmaFrom = 512;
 }  // namespace
 
@@ -1214,16 +1216,20 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
   // A row of `from` active keys or more takes the tensor-core kernel (binary16 and FP8 caches; sliding-window
-  // layers at head dim <= 256 switch at min(rows_mma_from, 512) active keys per row so narrow windows and short
-  // prompts stay on per-head k_attention while long windows run k_attention_rows_mma), the others the float32 ones:
-  // by its own active key count, so decoding it alone and verifying it with others take the same kernel.  Both launch
-  // only when from > 0 (and only when a row of the window can reach `from`); each skips the other's rows.  FP8 caches
-  // take only the shapes the grouped kernel has (kv_fp8_supported).
+  // layers at head dim <= 256 switch at min(attention_rows_mma_from(...), 512) active keys per row so G <= 8 narrow
+  // windows and short prompts stay on per-head k_attention while long windows and G > 8 shapes (base_from == 0) run
+  // k_attention_rows_mma without launching k_attention), the others the float32 ones: by its own active key count, so
+  // decoding it alone and verifying it with others take the same kernel.  Both launch only when from > 0 (and only
+  // when a row of the window can reach `from`); each skips the other's rows.  When from == 0, k_attention_combine
+  // launches directly as k_attention_rows_mma's programmatic dependent (safe even with gate != nullptr because every
+  // caller produces gate before plain-launched attn_prep, which finishes before k_attention_rows_mma starts).  FP8
+  // caches take only the shapes the grouped kernel has (kv_fp8_supported).
   int from = INT_MAX;
   if (opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
+    const int base_from = attention_rows_mma_from(opts(L), nh, nkv, hd);
     const int want = (window > 0 && hd <= 256)
-                         ? (kv.scaled() ? 0 : std::min(opts(L).rows_mma_from, kSwaRowsMmaFrom))
-                         : attention_rows_mma_from(opts(L), nh, nkv, hd);
+                         ? (kv.scaled() ? 0 : std::min(base_from, kSwaRowsMmaFrom))
+                         : base_from;
     const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
     if (!swa_unreachable &&
         attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,

@@ -514,6 +514,7 @@ void test_gemm_tuning_auto();
 void test_rmsnorm();
 void test_round_rows_bf16();
 void test_gather_f32_rows();
+void test_swiglu_vec4();
 void test_blocks();
 void test_q8_0_pass();
 void test_blocks_decode_once();
