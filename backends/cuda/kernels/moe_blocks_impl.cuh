@@ -3254,7 +3254,7 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
   const bool gateless = mact.kind == FLYX_MOE_RELU2;
   auto dispatch = [&](auto gl_tag) {
     constexpr bool GL = decltype(gl_tag)::value;
-    constexpr int U_R1 = (GL && sizeof(typename F::Unit) <= 20) ? 2 : U;
+    constexpr int U_R1 = (GL && kNoLocalTable<F> && sizeof(typename F::Unit) <= 20) ? 2 : U;
     if (rows == 1) {
       launch_dependent(k_moe_blocks_q8_dp4a_q8out<F, true, U_R1, GL>, dim3(top_k, nx), dim3(32 * 16), L, T, sc->q8_a,
                        sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I, K, eidx,
@@ -3284,10 +3284,11 @@ void moe_blocks_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx,
     throw std::logic_error("moe_gate_up_q8out: packed Q8 blocks require staged rows with I % 32 == 0 and whole blocks");
   if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
     throw std::logic_error("moe_gate_up_q8out: requires SwiGLU, SiTU, or RELU2 without biases");
-  // R = 1 (BT == 1) uses 2-pass C = 1 with cached activations, so compact units (<= 20 B) prefetch U = 2 units
-  // (4 weight blocks/warp) to hide DRAM/PCIe latency; multi-row rounds keep U_MULTI = 1 (BT == 1 2-pass C = 1,
+  // R = 1 (BT == 1) uses 2-pass C = 1 with cached activations: tables-free (kNoLocalTable<F>) compact units (<= 20 B)
+  // prefetch U = 2 units (4 weight blocks/warp) to hide DRAM/PCIe latency, while UnitLocal (!kNoLocalTable<F>) types
+  // keep U = 1 (<= 64 regs/thread, 2 CTAs/SM, 0 spills); multi-row rounds keep U_MULTI = 1 (BT == 1 2-pass C = 1,
   // BT == 2 single-pass C = 2, and BT == 4 pair-streaming at <= 64 regs/thread, 2 CTAs/SM, 0 spills).
-  constexpr int U_GATED_R1 = sizeof(typename F::Unit) <= 20 ? 2 : 1;
+  constexpr int U_GATED_R1 = (kNoLocalTable<F> && sizeof(typename F::Unit) <= 20) ? 2 : 1;
   launch_dp4a_q8_q8out<F, U_GATED_R1, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
                                          exact_situ, bank, W_up, gt, gt_up);
 }
