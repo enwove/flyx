@@ -5677,10 +5677,34 @@ void env_aliases() {
     }
   }
 
+  // moe_down_half: default (-1), off (0), and 1|2|4 (when compiled with FLYX_TUNE_CANDIDATES=ON).
+  {
+    require(KernelOptions{}.moe_down_half == -1, "moe_down_half defaults to -1");
+    const BackendOptions def = resolved("moe_down_half=default", {});
+    require(def.kernels.moe_down_half == -1 && describe(def) == "defaults", "moe_down_half=default");
+    const BackendOptions off = resolved("moe_down_half=off", {});
+    require(off.kernels.moe_down_half == 0 && describe(off) == "moe_down_half=off", "moe_down_half=off");
+    const BackendOptions reset = resolved("moe_down_half=off,moe_down_half=default", {});
+    require(reset.kernels.moe_down_half == -1 && describe(reset) == "defaults", "moe_down_half reset to default");
+    for (const auto& [text, want] : {std::pair{"moe_down_half=1", 1}, std::pair{"moe_down_half=2", 2},
+                                     std::pair{"moe_down_half=4", 4}}) {
+      BackendOptions o;
+      std::string err;
+      const bool ok = parse_options(text, &o, &err);
+#if FLYX_TUNE_CANDIDATES
+      require(ok && o.kernels.moe_down_half == want && describe(o) == text, (std::string(text) + ": " + err).c_str());
+#else
+      (void)want;
+      require(!ok && err.find("FLYX_TUNE_CANDIDATES=ON") != std::string::npos, (std::string(text) + ": " + err).c_str());
+#endif
+    }
+  }
+
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=", "moe_down_half=0",
+                          "moe_down_half=3", "moe_down_half=8", "moe_down_half=",
                           "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "gdn_ahead_blocks=65",
                           "gdn_ahead_blocks=-1", "gdn_ahead_blocks=", "mixer_ahead_blocks=65", "mixer_ahead_blocks=-1",
                           "mixer_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64", "round_wide="}) {
