@@ -335,6 +335,11 @@ def write_golden_hf(hf_dir: str, out_json: str, prompts, n=48, min_margin=0.02, 
     if lora:
         tensors, scale = lora
         with torch.no_grad():
+            if "head.lora_a" in tensors:
+                # A tied embedding is still read unmodified on input.
+                head = model.get_output_embeddings()
+                delta = tensors["head.lora_b"].double() @ tensors["head.lora_a"].double()
+                head.weight = torch.nn.Parameter(head.weight + scale * delta, requires_grad=False)
             for l, layer in enumerate(model.model.layers):
                 for name, (blk, proj) in _HF_LINEARS.items():
                     if f"L{l}.{name}.lora_a" not in tensors:  # a PEFT adapter's linears: some of them
@@ -1068,7 +1073,7 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
 def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
     """A LoRA adapter for the tiny Qwen3.5 as Hugging Face PEFT saves one (peft_qwen35/; the engine's --lora): rank 8,
     lora_alpha 16, on its attention layers' q (each head's q and gate rows, Hugging Face's layout), v and o, its GDN
-    layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down, float32 values that bf16
+    layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down and the output head, float32 values that bf16
     holds; tiny.flyx keeps a head's q rows before its gate rows and a key head's value heads together, tiny_gguf.gguf
     each head's gate after its q and the value heads tiled, so the backends' reordering of the adapter's rows to the
     weights' is held on both.  Its golden tokens from transformers in float64 with it merged (golden_qwen35_lora.json),
@@ -1094,9 +1099,13 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
             p = f"base_model.model.model.layers.{l}.{blk}.{proj}"
             saved[p + ".lora_A.weight"], saved[p + ".lora_B.weight"] = a, b
             tensors[f"L{l}.{name}.lora_a"], tensors[f"L{l}.{name}.lora_b"] = a, b
+    a = (torch.randn(rank, H, generator=gen) / math.sqrt(H)).to(torch.bfloat16).float()
+    b = (torch.randn(cfg.vocab_size, rank, generator=gen) * 0.3 / math.sqrt(rank)).to(torch.bfloat16).float()
+    saved["base_model.model.lm_head.lora_A.weight"], saved["base_model.model.lm_head.lora_B.weight"] = a, b
+    tensors["head.lora_a"], tensors["head.lora_b"] = a, b
     peft_cfg = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": alpha, "use_rslora": False,
                 "bias": "none", "target_modules": ["q_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
-                                                   "in_proj_a", "out_proj", "gate_proj", "down_proj"]}
+                                                   "in_proj_a", "out_proj", "gate_proj", "down_proj", "lm_head"]}
     return _save_and_check_peft(out, tdir, "peft_qwen35", saved, tensors, peft_cfg,
                                 "golden_qwen35_lora.json", "golden.json", prompts, alpha / rank, min_margin=0.05)
 
