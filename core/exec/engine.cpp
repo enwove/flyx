@@ -76,6 +76,22 @@ int auto_file_table_placement(const flyx_model_desc& d, uint64_t table_bytes, co
   return plan::auto_table_placement({total, table_bytes, 0}, room, host_kv);
 }
 
+// The host memory the QSA layers' K/V takes where the backend hosts it (flyx_backend_api::qsa_host_bytes_per_position,
+// under the open's options and K/V format), for `sessions` sessions of `ctx` positions: none where the backend hosts no
+// QSA layer, all of it where it cannot size them.
+uint64_t qsa_host_kv_bytes(const flyx_backend_api& api, const flyx_model_desc& d, const char* options, int32_t kv_format,
+                           int ctx, int sessions) {
+  if (!api.qsa_host_bytes_per_position) return 0;
+  flyx_open_options o{};
+  o.options = options;
+  o.max_ctx = ctx;
+  o.kv_format = kv_format;
+  uint64_t per_position = 0;
+  if (api.qsa_host_bytes_per_position(&d, &o, &per_position) != 0) return UINT64_MAX;
+  const uint64_t positions = uint64_t(std::max(ctx, 1)) * uint64_t(std::max(sessions, 1));
+  return per_position > UINT64_MAX / positions ? UINT64_MAX : per_position * positions;
+}
+
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
 std::string activations_summary(const flyx_model_desc& d) {
@@ -2248,24 +2264,32 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     plan::FitRoom room;
     room.host = ple_host_room;
     room.ple_hot_bytes = opt_.ple_hot_bytes;
-    // What the load may pin: --backend-opt pinned_host_mb where given, else what the backend says the process may
-    // still pin (none where it cannot tell).
+    // What the load may pin: --backend-opt pinned_host_mb where given, never more than the backend says the process
+    // may still pin, and none where it cannot tell and nothing is given.
     uint64_t pinned_usage = 0, pinned_cap = 0;
+    const bool pinned_known = host_pinned(&pinned_usage, &pinned_cap);
     if (placement_.pinned_host_mb >= 0)
       room.pinned = std::min<uint64_t>(uint64_t(placement_.pinned_host_mb), UINT64_MAX >> 20) << 20;
-    else if (!host_pinned(&pinned_usage, &pinned_cap))
+    else if (!pinned_known)
       room.pinned = 0;
-    else if (pinned_cap)
-      room.pinned = pinned_cap - std::min(pinned_cap, pinned_usage);
+    if (pinned_known && pinned_cap)
+      room.pinned = std::min(room.pinned, pinned_cap - std::min(pinned_cap, pinned_usage));
     // The host memory the K/V may take after the open, as the options plan it: --kv-ram's bytes, which bound the host
     // K/V of every session; else what the load leaves, where positions past --kv-gpu go to host memory (--kv-ram auto)
     // or a context read through its low-bit copy keeps its exact K/V there (--kv-method strata, or auto's switch set
-    // inside the context); else none: with the K/V on the GPU the host holds at most every weight, which the placement
-    // counts, and the decode layout hosts K/V past that (QSA's) only as a speed choice where the host memory left holds
-    // it, or where a context's K/V outgrows the GPU on its own, which only the open sizes.
+    // inside the context); else, unless --kv-ram 0 keeps every position on the GPU, the K/V of the QSA layers the
+    // backend may host, for every session the load holds at the whole context.  Not counted: the K/V a layout puts in
+    // host memory where a context's K/V outgrows the GPU on its own, which only the open sizes.
     const bool kv_tier_on_host = tiers.gpu >= 0 && tiers.gpu < target_ctx && tiers.ram < 0;
     const bool kv_copy_read = tiers.force_indexed(target_ctx).value_or(false);
-    const uint64_t host_kv = tiers.ram > 0 ? uint64_t(tiers.ram) : kv_tier_on_host || kv_copy_read ? UINT64_MAX : 0;
+    uint64_t host_kv = 0;
+    if (tiers.ram > 0)
+      host_kv = uint64_t(tiers.ram);
+    else if (kv_tier_on_host || kv_copy_read)
+      host_kv = UINT64_MAX;
+    else if (tiers.ram != 0)
+      host_kv = qsa_host_kv_bytes(*api_, model_->desc(), clean_backend_opts.c_str(), int32_t(opt_.kv_format()),
+                                  target_ctx, sessions_.limit() > 0 ? sessions_.limit() : kDefaultSessions);
     ple_placement = auto_file_table_placement(model_->desc(), ple->nbytes, device_, room, host_kv);
   }
   // The selected model, including its drafters, is fixed before backend open.
