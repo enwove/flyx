@@ -1259,7 +1259,8 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       CK(cudaFree(dVs_edge));
     }
   }
-  if (prop.major * 10 + prop.minor >= 89 && (hd == 128 || hd == 256)) {
+  // The device and the loaded code of sm_89 and later, as the backend keeps flash_fp8 (the kernel traps below that).
+  if (prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89 && (hd == 128 || hd == 256)) {
     // FP8 tensor cores (flash_fp8) against the reference with q rounded as the kernel rounds it: each query times 2^k,
     // k = 3 - floor((e + 2) / 2) for |q|^2 in [2^e, 2^(e + 1)), to the nearest e4m3, and back.
     const Vec qk = down(dq, size_t(rows) * nh * hd);

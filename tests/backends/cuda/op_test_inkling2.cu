@@ -2121,7 +2121,8 @@ void test_inkling2_rel_attn() {
       int cc_major = 0, cc_minor = 0;
       CK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0));
       CK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0));
-      if (c.hd == 128 && c.nh == 3 * c.nkv && c.window == 0 && cc_major * 10 + cc_minor >= 89) {
+      if (c.hd == 128 && c.nh == 3 * c.nkv && c.window == 0 && cc_major * 10 + cc_minor >= 89 &&
+          compiled_arch() >= 89) {  // the device and the loaded code, as the backend keeps flash_fp8
         const size_t state_n = size_t(c.rows) * c.nh * kFlashStateFloats(c.hd);
         float* d_fs = dev<float>(state_n);
         RelWindow lent;

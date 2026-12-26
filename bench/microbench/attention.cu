@@ -390,7 +390,16 @@ void bench_flash(int argc, char** argv, bool pack) {
   const int caches_n = hd > 256 || window > 0 ? 1 : 3;
   g_bench_opts.flash_sums = argc > 8 ? std::atoi(argv[8]) : 0;
   g_bench_opts.flash_fp8 = g_bench_opts.flash_sums == 8;
-  if (g_bench_opts.flash_fp8) g_bench_opts.flash_sums = 0;
+  if (g_bench_opts.flash_fp8) {
+    g_bench_opts.flash_sums = 0;
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    if (prop.major * 10 + prop.minor < 89 || compiled_arch() < 89) {
+      std::fprintf(stderr, "cuda_bench flash: SUMS 8 runs on FP8 tensor cores, which take an sm_89 GPU or newer and "
+                           "code built for one\n");
+      std::exit(2);
+    }
+  }
   FlashWindow fw;
   fw.sliding = window;
   // the (query, key) pairs rows [p0, p0 + rows) attend to: causal, within the window
