@@ -112,7 +112,7 @@ int count_triple(const std::vector<FileMatrix>& ms, int dtype, int N, int K) {
 
 void test_gguf_separate_gate_and_mlp_stacking(const std::filesystem::path& dir) {
   const std::string path = (dir / "muse_like.gguf").string();
-  // Two layers: layer 0 uniform Q4_K (full 4-way attn stack + gate|up), layer 1 mixed IQ3_XXS + Q8_0.
+  // Two layers: layer 0 uniform Q4_K (full 4-way attn stack + gate|up), layer 1 mixed Q4_K + IQ3_XXS.
   const std::vector<GgufTensorSpec> ts = {
       make_gguf_t("token_embd.weight", kGgmlQ4_K, 1024, 256),
       make_gguf_t("output.weight", kGgmlQ8_0, 1024, 256),

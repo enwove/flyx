@@ -1678,7 +1678,7 @@ int main() {
   }
 
   // FLYX_GATE_SEPARATE with gate_lora-only vs full 4-input adapters: active-only adapter_sizing carve in dense
-  // weights and exact padded in_rank workspace sizing (gate_lora-only bills 1 active input linear; q+gate+k+v bills 4).
+  // weights and exact padded in_rank workspace sizing (gate_lora-only bills 1 active input linear; q+k+v+gate bills 4).
   {
     Model sep_plain, sep_gate, sep_all_in;
     make(&sep_plain, 0, false);
@@ -1708,6 +1708,35 @@ int main() {
     const uint64_t ws_all = ws(tf.children[1].children[1].children[0], 64, true);
     check(ws_gate > ws_plain && ws_all > ws_gate,
           "FLYX_GATE_SEPARATE: gate_lora-only widens workspace, and 4 active input linears widen it further");
+  }
+
+  // FLYX_GATE_SEPARATE stacks w_in as [q, k, v, gate]: q/k/v in a decode-once dtype (IQ3_XXS, sub=32) with gate_w in
+  // Q4_K merge into one contiguous (q + 2*kv)-row decode-once run rather than splitting q from k+v.
+  {
+    Model sm;
+    add_pass(&sm);
+    const int attn = attention(sm.d, 0);
+    const uint64_t iq3_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
+    const uint64_t q4k_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_Q4_K));
+    const auto iq3 = [&](int rows) {
+      return sm.d.w_of(FLYX_DT_GGML_IQ3_XXS, {rows, H}, uint64_t(rows) * H / 256 * iq3_block);
+    };
+    const auto q4k = [&](int rows) {
+      return sm.d.w_of(FLYX_DT_GGML_Q4_K, {rows, H}, uint64_t(rows) * H / 256 * q4k_block);
+    };
+    flyx_attn_block& a = sm.d.blocks[size_t(attn)].attn;
+    a.gate = FLYX_GATE_SEPARATE;
+    a.q = iq3(kHeads * kHd);
+    a.k = iq3(kKv * kHd);
+    a.v = iq3(kKv * kHd);
+    a.gate_w = q4k(kHeads * kHd);
+    sm.mixers = {attn};
+    sm.ffns = {-1};
+    const op_sizing::GenericWorkspaceDims w = models::common::target_workspace(sm.d.view());
+    const uint64_t merged_rows = uint64_t(kHeads * kHd + 2 * kKv * kHd);
+    check(w.decode_once_codes_bytes == merged_rows * H &&
+              w.decode_once_scales_bytes == merged_rows * (H / 32) * sizeof(float),
+          "FLYX_GATE_SEPARATE decode-once staging merges q+k+v ahead of gate_w");
   }
 
   // gpt-oss's layers: sinks, a window, routed experts with biases.

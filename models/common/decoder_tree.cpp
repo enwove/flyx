@@ -124,8 +124,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       const int q_dim = a.n_heads * a.head_dim;
       const int kv_dim = a.n_kv * a.head_dim;
       const bool dsa = has_dsa_indexer(a);
-      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, a gate of
-      // its own (FLYX_GATE_SEPARATE), k, v and a DSA indexer's key projection, index_dim rows after them.
+      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, k, v, a
+      // gate of its own (FLYX_GATE_SEPARATE), and a DSA indexer's key projection, index_dim rows after them.
       ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim + (dsa ? a.index_dim : 0));
       ws.act = std::max(ws.act, q_dim);
       ws.q = std::max(ws.q, q_dim);
@@ -134,7 +134,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       if (a.window == 0) ws.has_global_attn = true;
       add_decode_once(ws, d,
-                      {a.q, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, a.k, a.v, dsa ? a.index_k : -1}, a.hidden);
+                      {a.q, a.k, a.v, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       namespace as = interfaces::adapter_sizing;
       flyx_lora attn_l[5];
