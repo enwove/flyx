@@ -5713,7 +5713,7 @@ void MoeRun::place_shared_expert() {
       (R <= rv.b.gather_rows || (R > 1 && rv.b.gather_rows > 1 && R <= rv.b.gather_id_rows));
   const bool paged_direct_from_read =
       f.paged_groups.empty() || f.paged_all_resident ||
-      (!ps.batch && !cold_plan.run_cpu_path && !f.paged_any_pageable_cold && !f.paged_any_cpu_compute && !may_gather &&
+      (!ps.batch && !f.paged_any_pageable_cold && !f.paged_any_cpu_compute && !may_gather &&
        shared_dense_resident);
   shared_from_read = s->m->opt.side_ahead && shared_on_side && rv.b.shared_proj && !f.router_in && !router_staged() &&
                      (f.router.round.f32 || f.router.round.b16) && paged_direct_from_read;
