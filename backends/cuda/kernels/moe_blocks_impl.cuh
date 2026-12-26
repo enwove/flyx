@@ -467,6 +467,29 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
 #endif
 }
 
+// Compact Q8 shared-memory lookup table for k_moe_blocks_q8_dp4a_q8out: EmptyLocal (0 SMEM bytes, no fill, no barrier)
+// for kNoLocalTable<F> types (Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, FNvfp4Planes), and F::Q8Local (1-4 KB, filled before
+// pdl_wait()) for 256-value kMoeDp4aTypes (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS).
+template <class F, class = void>
+struct MoeQ8Local {
+  using type = EmptyLocal;
+  static constexpr bool kUses = false;
+  static __device__ __forceinline__ void fill(const Tables&, type&) {}
+};
+template <class F>
+struct MoeQ8Local<F, std::void_t<typename F::Q8Local>> {
+  static constexpr bool kUses = !kNoLocalTable<F> && !std::is_same_v<typename F::Q8Local, Q8EmptyLocal>;
+  using type = std::conditional_t<kUses, typename F::Q8Local, EmptyLocal>;
+  static __device__ __forceinline__ void fill(const Tables& T, type& L) {
+    if constexpr (kUses) F::q8_tables(T, L);
+  }
+};
+
+// Block types supported by k_moe_blocks_q8_dp4a_q8out: all kNoLocalTable<F> types plus the 256-value kMoeDp4aTypes
+// with compact Unit (<= 20 B) and Q8Local (<= 4 KB): IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS.
+template <class F>
+constexpr bool kMoeQ8OutType = kNoLocalTable<F> || has_moe_dp4a_variants(F::kDtype);
+
 struct MoeQ8Act {
   uint4 lo, hi;
   float dx;
@@ -487,11 +510,11 @@ __device__ __forceinline__ MoeQ8Act moe_load_q8_act(const int8_t* qa_row, const 
   return x;
 }
 
-template <class F>
-__device__ __forceinline__ MoeDecodedCol moe_decode_unit(const Tables& T, const typename F::Unit& unit_val,
+template <class F, class Local>
+__device__ __forceinline__ MoeDecodedCol moe_decode_unit(const Tables& T, const Local& local,
+                                                         const typename F::Unit& unit_val,
                                                          [[maybe_unused]] uint32_t sc_word, int G) {
   static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
-  const EmptyLocal local{};
   MoeDecodedCol d;
   F::unit_codes(T, local, unit_val, G, d.w);
   float sd0 = 0.f, sd1 = 0.f;
@@ -526,12 +549,13 @@ __device__ __forceinline__ void moe_dp4a_dot_one(const MoeDecodedCol& d, const M
   }
 }
 
-template <class F, int BT>
-__device__ __forceinline__ void moe_dp4a_accum_col_cached(const Tables& T, const typename F::Unit& unit_val,
+template <class F, int BT, class Local>
+__device__ __forceinline__ void moe_dp4a_accum_col_cached(const Tables& T, const Local& local,
+                                                          const typename F::Unit& unit_val,
                                                           [[maybe_unused]] uint32_t sc_word, int G,
                                                           [[maybe_unused]] int nb, const MoeQ8Act (&xs)[BT],
                                                           float (&ac)[BT]) {
-  const MoeDecodedCol d = moe_decode_unit<F>(T, unit_val, sc_word, G);
+  const MoeDecodedCol d = moe_decode_unit<F>(T, local, unit_val, sc_word, G);
 #pragma unroll
   for (int b = 0; b < BT; ++b) {
     if constexpr (BT > 2) {
@@ -617,9 +641,11 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
   }
 }
 
-// Fused gate|up (or gateless up with FLYX_MOE_RELU2) dp4a -> Q8 activation output for kNoLocalTable<F> types
-// (32 cols/CTA = 1 Q8_0 group/CTA, I % 32 == 0).  Zero-spill hybrid schedules across task widths (<= 64 regs/thread,
-// 2 CTAs/SM for U == 1 and DIRECT_R1 gateless compact U == 2; 128 regs/thread for multi-row U > 1):
+// Fused gate|up (or gateless up with FLYX_MOE_RELU2) dp4a -> Q8 activation output for kMoeQ8OutType<F> types
+// (32 cols/CTA = 1 Q8_0 group/CTA, I % 32 == 0; kNoLocalTable<F> uses 0 B LUT SMEM while 256-value kMoeDp4aTypes
+// IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS stage 1-4 KB Q8Local into static SMEM before pdl_wait()).  Zero-spill hybrid
+// schedules across task widths (<= 64 regs/thread, 2 CTAs/SM for U == 1 and DIRECT_R1 gateless compact U == 2;
+// 128 regs/thread for multi-row U > 1):
 //   - BT == 1 (nb == 1, including DIRECT_R1 and multi-row nb == 1 tasks): 2-pass C = 1 (PASSES = 2).  For
 //     units <= 32 * CACHE_U (K <= 2048 gated or MINS, K <= 3072 gateless non-MINS), row 0's per-lane Q8 activation
 //     blocks stay in cached[CACHE_U] and are consumed directly in an unrolled loop (no copy/SEL, dead q8_a/d);
@@ -633,15 +659,19 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
 //     units so x[0..3] can never be CSE'd across columns (<= 51 peak GPRs, 0 spills, 2 CTAs/SM).  Gated U > 1
 //     (128-reg cap) keeps single-pass C = 2 with 2-slot column PING_PONG (U_EFF = 1).
 // All paths write padded s_act[BT][34] and share the 0-ULP Q8 quantization epilogue (reading pids from s_pids[BT]).
-template <class F, int U, int BT, int WARPS, bool GATELESS = false>
+template <class F, int U, int BT, int WARPS, bool GATELESS = false, class Local = EmptyLocal>
 __device__ __forceinline__ void moe_dp4a_tile_q8out(
-    const Tables& T, const int8_t* q8_a, const float* q8_d, const float* q8_s, const uint8_t* __restrict__ W,
-    const uint16_t* __restrict__ D, const float* __restrict__ RS, const uint8_t* __restrict__ W_up,
-    const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp, int I, int K, int e, int nb,
-    const int* s_pids, const int* rids_in, float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, bool exact_situ,
-    const MoeAct& mact, float (*s_act)[34]) {
-  static_assert(WARPS == 16 && WARPS >= BT && kNoLocalTable<F>,
-                "q8out CTA covers one 32-column Q8 group with 16 warps without local tables");
+    const Tables& T, const Local& local, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, const float* __restrict__ RS,
+    const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp,
+    int I, int K, int e, int nb, const int* s_pids, const int* rids_in, float situ_beta, float situ_linear_beta,
+    MoeQ8Out q8_out, bool exact_situ, const MoeAct& mact, float (*s_act)[34]) {
+  static_assert(WARPS == 16 && WARPS >= BT && kMoeQ8OutType<F>,
+                "q8out CTA covers one 32-column Q8 group with 16 warps for kMoeQ8OutType<F>");
+  static_assert(F::kValues % 32 == 0 && (32 % (F::kValues / 32) == 0), "q8out requires F::kValues / 32 to divide 32");
+  static_assert(kNoExternalScale<F> || F::kScales <= 2, "q8out block_scales_word packs at most two 16-bit scales");
+  static_assert(!MoeQ8Local<F>::kUses || sizeof(typename MoeQ8Local<F>::type) <= 4096,
+                "q8out static Q8Local must fit 2 CTAs/SM");
   static constexpr int GROUPS = F::kValues / 32;
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
@@ -757,7 +787,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
             for (int c = 0; c < NC; ++c) {
               uint32_t sc_w = 0u;
               if constexpr (EXT_SCALE) sc_w = sc[slot][c];
-              const MoeDecodedCol d = moe_decode_unit<F>(T, raw[slot][c], sc_w, G);
+              const MoeDecodedCol d = moe_decode_unit<F>(T, local, raw[slot][c], sc_w, G);
               moe_dp4a_dot_one<F>(d, cached[CI], acc[c]);
             }
             if constexpr (CI + U_CACHED < CACHE_U) {
@@ -805,7 +835,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
             for (int c = 0; c < NC; ++c) {
               uint32_t sc_w = 0u;
               if constexpr (EXT_SCALE) sc_w = sc[i][c];
-              const MoeDecodedCol d = moe_decode_unit<F>(T, raw[i][c], sc_w, G);
+              const MoeDecodedCol d = moe_decode_unit<F>(T, local, raw[i][c], sc_w, G);
               moe_dp4a_dot_one<F>(d, x, acc[c]);
             }
             if (u + 32 * U < units) {
@@ -866,8 +896,8 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
           load_unit(raw0, sc0, wn0, dn0, u_op);
           load_unit(raw1, sc1, wn1, dn1, u_op);
         }
-        const MoeDecodedCol d0 = moe_decode_unit<F>(T, raw0, sc0, G);
-        const MoeDecodedCol d1 = moe_decode_unit<F>(T, raw1, sc1, G);
+        const MoeDecodedCol d0 = moe_decode_unit<F>(T, local, raw0, sc0, G);
+        const MoeDecodedCol d1 = moe_decode_unit<F>(T, local, raw1, sc1, G);
         if constexpr (PREFETCH_PAIR) {
           if (u + 32 < units) {
             const uint32_t u_n = uint32_t(opaque(u + 32));
@@ -967,7 +997,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
           typename F::Unit raw_c{};
           [[maybe_unused]] uint32_t sc_c = 0u;
           load_unit(raw_c, sc_c, wn[c], dn[c], u_op);
-          moe_dp4a_accum_col_cached<F, BT>(T, raw_c, sc_c, G, nb, xs, acc[c]);
+          moe_dp4a_accum_col_cached<F, BT>(T, local, raw_c, sc_c, G, nb, xs, acc[c]);
         }
       }
     } else if constexpr (PING_PONG) {
@@ -984,16 +1014,16 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
         MoeQ8Act xs[BT];
         load_xs(xs, u_op);
 
-        moe_dp4a_accum_col_cached<F, BT>(T, raw0, sc0, G, nb, xs, acc[0]);
+        moe_dp4a_accum_col_cached<F, BT>(T, local, raw0, sc0, G, nb, xs, acc[0]);
         load_unit(raw0, sc0, wn[2], dn[2], u_op);
 
-        moe_dp4a_accum_col_cached<F, BT>(T, raw1, sc1, G, nb, xs, acc[1]);
+        moe_dp4a_accum_col_cached<F, BT>(T, local, raw1, sc1, G, nb, xs, acc[1]);
         load_unit(raw1, sc1, wn[3], dn[3], u_op);
 
-        moe_dp4a_accum_col_cached<F, BT>(T, raw0, sc0, G, nb, xs, acc[2]);
+        moe_dp4a_accum_col_cached<F, BT>(T, local, raw0, sc0, G, nb, xs, acc[2]);
         if (u + 32 < units) load_unit(raw0, sc0, wn[0], dn[0], uint32_t(opaque(u + 32)));
 
-        moe_dp4a_accum_col_cached<F, BT>(T, raw1, sc1, G, nb, xs, acc[3]);
+        moe_dp4a_accum_col_cached<F, BT>(T, local, raw1, sc1, G, nb, xs, acc[3]);
         if (u + 32 < units) load_unit(raw1, sc1, wn[1], dn[1], uint32_t(opaque(u + 32)));
       }
     } else {
@@ -1021,7 +1051,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
           for (int c = 0; c < NC; ++c) {
             uint32_t sc_w = 0u;
             if constexpr (EXT_SCALE) sc_w = sc[i][c];
-            moe_dp4a_accum_col_cached<F, BT>(T, raw[i][c], sc_w, G, nb, xs, acc[c]);
+            moe_dp4a_accum_col_cached<F, BT>(T, local, raw[i][c], sc_w, G, nb, xs, acc[c]);
             if (u + 32 * U_EFF < units) {
               const uint32_t u_n = uint32_t(opaque(u + 32 * U_EFF));
               load_unit(raw[i][c], sc[EXT_SCALE ? i : 0][EXT_SCALE ? c : 0], wn[c], dn[c], u_n);
@@ -1084,27 +1114,16 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   }
 }
 
-// Producer-written pointers (q8_a, q8_d, q8_s, eidx, tasks, n_tasks, pairs) intentionally omit __restrict__ and __ldg
-// (device.cuh PDL Rule 5).  pdl_wait() precedes pdl_trigger() so the downstream half-warp down kernel never reads
-// stale eidx or tasks.
-template <class F, bool DIRECT_R1, int U = 1, bool GATELESS = false>
-__global__ void __launch_bounds__(32 * 16,
-                                  (U == 1 || (DIRECT_R1 && GATELESS && sizeof(typename F::Unit) <= 20)) ? 2 : 1)
-    k_moe_blocks_q8_dp4a_q8out(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
-                               const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
-                               const float* __restrict__ RS, const uint8_t* __restrict__ W_up,
-                               const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp, int I,
-                               int K, const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs,
-                               int top_k, float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, int exact_situ,
-                               int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
-                               ExpertGroupTable gt_up) {
-  static_assert(kNoLocalTable<F>, "k_moe_blocks_q8_dp4a_q8out requires kNoLocalTable<F>");
-  pdl_wait();
-  pdl_trigger();
+template <class F, bool DIRECT_R1, int U, bool GATELESS, class Local>
+__device__ __forceinline__ void moe_dp4a_q8out_body(
+    const Tables& T, const Local& local, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, const float* __restrict__ RS,
+    const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp,
+    int I, int K, const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs, int top_k,
+    float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, int exact_situ, int bank_first, int bank_count,
+    MoeAct mact, ExpertGroupTable gt, ExpertGroupTable gt_up, float (*s_act)[34], int* s_pids) {
   constexpr int BT = DIRECT_R1 ? 1 : 4;
   constexpr int WARPS = 16;
-  __shared__ float s_act[BT][34];
-  __shared__ int s_pids[BT];
   if constexpr (DIRECT_R1) {
     const int by = int(blockIdx.x);
     int e = eidx[by];
@@ -1116,9 +1135,9 @@ __global__ void __launch_bounds__(32 * 16,
     if (threadIdx.x == 0) s_pids[0] = by;
     const int rids[1] = {0};
     resolve_expert_group_gu<false, !GATELESS>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I);
-    moe_dp4a_tile_q8out<F, U, 1, WARPS, GATELESS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e, 1,
-                                                  s_pids, rids, situ_beta, situ_linear_beta, q8_out, exact_situ != 0,
-                                                  mact, s_act);
+    moe_dp4a_tile_q8out<F, U, 1, WARPS, GATELESS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K,
+                                                  e, 1, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
+                                                  exact_situ != 0, mact, s_act);
   } else {
     const int tid_y = int(blockIdx.x);
     if (tid_y >= *n_tasks) return;
@@ -1129,24 +1148,64 @@ __global__ void __launch_bounds__(32 * 16,
     resolve_expert_group_gu<false, !GATELESS>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I);
     if (nb == 1) {
       const int rids[1] = {pairs[tk.p0] / top_k};
-      moe_dp4a_tile_q8out<F, U, 1, WARPS, GATELESS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
-                                                    1, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
+      moe_dp4a_tile_q8out<F, U, 1, WARPS, GATELESS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I,
+                                                    K, e, 1, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
                                                     exact_situ != 0, mact, s_act);
       return;
     }
     if (nb == 2) {
       const int rids[2] = {pairs[tk.p0] / top_k, pairs[tk.p0 + 1] / top_k};
-      moe_dp4a_tile_q8out<F, U, 2, WARPS, GATELESS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
-                                                    2, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
+      moe_dp4a_tile_q8out<F, U, 2, WARPS, GATELESS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I,
+                                                    K, e, 2, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
                                                     exact_situ != 0, mact, s_act);
       return;
     }
     int rids[BT];
 #pragma unroll
     for (int b = 0; b < BT; ++b) rids[b] = b < nb ? (pairs[tk.p0 + b] / top_k) : 0;
-    moe_dp4a_tile_q8out<F, U, BT, WARPS, GATELESS>(T, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K, e,
-                                                   nb, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
+    moe_dp4a_tile_q8out<F, U, BT, WARPS, GATELESS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I,
+                                                   K, e, nb, s_pids, rids, situ_beta, situ_linear_beta, q8_out,
                                                    exact_situ != 0, mact, s_act);
+  }
+}
+
+// Producer-written pointers (q8_a, q8_d, q8_s, eidx, tasks, n_tasks, pairs) intentionally omit __restrict__ and __ldg
+// (device.cuh PDL Rule 5).  When MoeQ8Local<F>::kUses, immutable Q8 LUTs are staged into static SMEM before pdl_wait()
+// so the fill overlaps the upstream router/grouping/staging kernel via PDL.  pdl_wait() precedes pdl_trigger() so the
+// downstream half-warp down kernel never reads stale eidx or tasks.
+template <class F, bool DIRECT_R1, int U = 1, bool GATELESS = false>
+__global__ void __launch_bounds__(32 * 16,
+                                  (U == 1 || (DIRECT_R1 && GATELESS && sizeof(typename F::Unit) <= 20)) ? 2 : 1)
+    k_moe_blocks_q8_dp4a_q8out(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+                               const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+                               const float* __restrict__ RS, const uint8_t* __restrict__ W_up,
+                               const uint16_t* __restrict__ D_up, const float* __restrict__ RS_up, int N_exp, int I,
+                               int K, const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs,
+                               int top_k, float situ_beta, float situ_linear_beta, MoeQ8Out q8_out, int exact_situ,
+                               int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
+                               ExpertGroupTable gt_up) {
+  static_assert(kMoeQ8OutType<F>, "k_moe_blocks_q8_dp4a_q8out requires kMoeQ8OutType<F>");
+  constexpr int BT = DIRECT_R1 ? 1 : 4;
+  __shared__ float s_act[BT][34];
+  __shared__ int s_pids[BT];
+  if constexpr (MoeQ8Local<F>::kUses) {
+    __shared__ typename MoeQ8Local<F>::type s_local;
+    MoeQ8Local<F>::fill(T, s_local);
+    __syncthreads();
+    pdl_wait();
+    pdl_trigger();
+    moe_dp4a_q8out_body<F, DIRECT_R1, U, GATELESS>(T, s_local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I,
+                                                   K, eidx, tasks, n_tasks, pairs, top_k, situ_beta, situ_linear_beta,
+                                                   q8_out, exact_situ, bank_first, bank_count, mact, gt, gt_up, s_act,
+                                                   s_pids);
+  } else {
+    pdl_wait();
+    pdl_trigger();
+    const EmptyLocal local{};
+    moe_dp4a_q8out_body<F, DIRECT_R1, U, GATELESS>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp, I, K,
+                                                   eidx, tasks, n_tasks, pairs, top_k, situ_beta, situ_linear_beta,
+                                                   q8_out, exact_situ, bank_first, bank_count, mact, gt, gt_up, s_act,
+                                                   s_pids);
   }
 }
 
@@ -3182,7 +3241,7 @@ void launch_dp4a_q8_q8out(const Tables& T, const ExpertMat& W, int I, int K, con
                           MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                           bool exact_situ = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
                           const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr) {
-  static_assert(kNoLocalTable<F>, "launch_dp4a_q8_q8out requires kNoLocalTable<F>");
+  static_assert(kMoeQ8OutType<F>, "launch_dp4a_q8_q8out requires kMoeQ8OutType<F>");
   const int N_exp = W.N;
   const uint8_t* w_up_d = W_up ? W_up->blk.data : nullptr;
   const uint16_t* d_up_d = W_up ? W_up->blk.scales : nullptr;
@@ -3218,10 +3277,11 @@ void moe_blocks_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx,
                          MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
                          bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
                          const ExpertGroupTable* gt_up) {
-  static_assert(kNoLocalTable<F>, "moe_blocks_gu_q8out requires kNoLocalTable<F>");
-  if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) ||
-      sc->q8_capacity() < size_t(rows) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
-    throw std::logic_error("moe_gate_up_q8out: packed Q8 blocks require staged rows with I % 32 == 0");
+  static_assert(kMoeQ8OutType<F>, "moe_blocks_gu_q8out requires kMoeQ8OutType<F>");
+  if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) || (K <= 0) ||
+      (K % F::kValues != 0) || sc->q8_capacity() < size_t(rows) * size_t(K) ||
+      (rows > 1 && (!sc->tasks || max_tiles <= 0)))
+    throw std::logic_error("moe_gate_up_q8out: packed Q8 blocks require staged rows with I % 32 == 0 and whole blocks");
   if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
     throw std::logic_error("moe_gate_up_q8out: requires SwiGLU, SiTU, or RELU2 without biases");
   // R = 1 (BT == 1) uses 2-pass C = 1 with cached activations, so compact units (<= 20 B) prefetch U = 2 units
@@ -3507,7 +3567,7 @@ const MoeBlockOps* moe_block_ops_one() {
                        const ExpertGroupTable*, float) = nullptr;
   if constexpr (moe_hybrid_type(F::kDtype)) finish = &moe_blocks_hybrid_finish<F>;
   if constexpr (moe_hybrid_down_type(F::kDtype)) finish_down = &moe_blocks_hybrid_finish_down<F>;
-  if constexpr (kNoLocalTable<F>) gu_q8out = &moe_blocks_gu_q8out<F>;
+  if constexpr (kMoeQ8OutType<F>) gu_q8out = &moe_blocks_gu_q8out<F>;
   if constexpr (kMoeFastType<F>) gu_mmq_q8out = &moe_blocks_gu_mmq_q8out<F>;
   static const MoeBlockOps ops{F::kFlatRun != 0, moe_mmq_type(F::kDtype), &moe_blocks_gu<F>, &moe_blocks_down<F>,
                                finish, finish_down, false, &moe_wide_rows<F>, gu_q8out, gu_mmq_q8out};
