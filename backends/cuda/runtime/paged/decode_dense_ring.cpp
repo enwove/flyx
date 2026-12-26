@@ -54,21 +54,6 @@ size_t slot_stride(const DecodeDenseRing& r) { return r.slot_stride(); }
 BackgroundLane& lane_of(flyx_bmodel* m) { return m->paged->transfers().background(); }
 CudaTransferBackend& device_of(flyx_bmodel* m) { return m->paged->lanes().backend; }
 
-// The object's blocks bound to `base`, or (host: its host copy) to a slot holding its rest, [0, cpu_lo) then
-// [cpu_hi, packed_bytes), the MLP's blocks between them to the host copy.
-void bind_dense_at(DenseObject& obj, uint8_t* base, uint8_t* host = nullptr) {
-  const bool split = host != nullptr;
-  if (obj.last_bound_base == base && obj.last_bound_split == split) return;
-  const size_t gap = obj.cpu_hi - obj.cpu_lo;
-  for (const auto& fix : obj.fixups) {
-    if (!split || fix.offset < obj.cpu_lo) fix.set(base + fix.offset);
-    else if (fix.offset >= obj.cpu_hi) fix.set(base + (fix.offset - gap));
-    else fix.set(host + fix.offset);
-  }
-  obj.last_bound_base = base;
-  obj.last_bound_split = split;
-}
-
 // The copy the ring queued: every byte issued by the lane, then `st`'s later work follows it on the device.
 void wait_queued(flyx_bmodel* m, DecodeDenseRing& r, cudaStream_t st) {
   if (!r.queued) return;
@@ -326,7 +311,7 @@ void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st) {
     wait_queued(m, r, st);
   }
   DenseObject& obj = wst.dense_objs[idx];
-  bind_dense_at(obj, r.base + size_t(slot) * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
+  (void)bind_dense_object(obj, r.base + size_t(slot) * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
   r.current = int(idx);
   r.current_slot = slot;
   // The layer after this one lands in the other slot while this one computes: the compute stream has submitted every
@@ -507,7 +492,7 @@ void DecodeDenseCaptureBindGuard::bind_for_segment(int block, size_t ring_slot_s
   if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return;
   DenseObject& obj = wst.dense_objs[it->second];
   const size_t slot = ring_slot_step % 2;
-  bind_dense_at(obj, r.base + slot * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
+  (void)bind_dense_object(obj, r.base + slot * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
 }
 
 DecodeDenseCaptureBindGuard::~DecodeDenseCaptureBindGuard() noexcept {
@@ -516,7 +501,7 @@ DecodeDenseCaptureBindGuard::~DecodeDenseCaptureBindGuard() noexcept {
     DecodeDenseRing& r = wst.dense_ring;
     for (size_t idx : r.objs) {
       DenseObject& obj = wst.dense_objs[idx];
-      if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+      if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
     }
   }
   if (ring_lock.owns_lock()) ring_lock.unlock();
@@ -573,7 +558,7 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
       r.in_round = false;
       for (size_t idx : r.objs) {
         DenseObject& obj = wst.dense_objs[idx];
-        if (obj.baseline_base) bind_dense_at(obj, obj.baseline_base);
+        if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
       }
       r.order.clear();
       r.current = -1;

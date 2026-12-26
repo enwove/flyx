@@ -55,12 +55,9 @@ uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl
 
 void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTable& tbl, bool from_test) {
   const auto& rec = tbl.get(obj.tid);
-  const bool gpu_acc = from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  const bool gpu_acc = dense_gpu_accessible(obj, rec, from_test);
   uint8_t* target = resolve_step_weight_base(rt, tbl, obj.tid, obj.packed_bytes, gpu_acc);
-  if (target != obj.last_bound_base) {
-    for (const auto& fix : obj.fixups) fix.set(target + fix.offset);
-    obj.last_bound_base = target;
-  }
+  (void)bind_dense_object(obj, target);
 }
 
 // A weight object read outside its own step through the pointers its fixups set: rebound for the step as its own step
@@ -71,7 +68,7 @@ void bind_for_reader(DenseObject& obj, const PagedRuntime& rt, const ObjectTable
                      const char* reader) {
   rebind_dense_obj(obj, rt, tbl, from_test);
   const auto& rec = tbl.get(obj.tid);
-  const bool gpu_acc = from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  const bool gpu_acc = dense_gpu_accessible(obj, rec, from_test);
   const bool readable = rec.is_arena_bound() || is_object_resident(rt, obj.tid) ||
                         rec.mapped_bytes >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
   if (!readable) {
@@ -154,10 +151,7 @@ void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st) {
   if (!has_paged_weights(m)) return;
   PagedWeightsState& wst = *m->paged_weights;
   for (auto& obj : wst.dense_objs) {
-    if (obj.baseline_base && obj.last_bound_base != obj.baseline_base) {
-      for (const auto& fix : obj.fixups) fix.set(obj.baseline_base + fix.offset);
-      obj.last_bound_base = obj.baseline_base;
-    }
+    if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
   }
   for (auto& el : wst.expert_layers) {
     if (el.baseline_bases.empty() || el.last_bases == el.baseline_bases) continue;
@@ -243,7 +237,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     el.n_experts = total_e;
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
 
-    CK(cuda_alloc_device(reinterpret_cast<void**>(&el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
+    CK(cuda_alloc_device(&el.dev_bases, size_t(n_groups) * sizeof(const uint8_t*)));
     el.baseline_bases.resize(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) {
       el.baseline_bases[size_t(gi)] = tbl.get(el.groups[size_t(gi)].tid).fixed_device_ptr();

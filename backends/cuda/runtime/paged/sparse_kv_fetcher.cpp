@@ -19,6 +19,35 @@ namespace {
 
 inline size_t align256(size_t n) noexcept { return sparse_align(n); }
 
+void free_raw_device(void*& ptr) noexcept {
+  if (ptr) {
+    (void)cudaFree(ptr);
+    ptr = nullptr;
+  }
+}
+
+void free_pinned_host(void*& host, void*& dev, size_t& bytes) noexcept {
+  if (host) {
+    (void)cudaFreeHost(host);
+    host = nullptr;
+    dev = nullptr;
+    bytes = 0;
+  }
+}
+
+void reset_kv_pageable_fields(KvBuf& kb, int cap) noexcept {
+  kb.pageable = false;
+  kb.page_ctx = nullptr;
+  kb.page_ring = 0;
+  kb.page_ring_base = 0;
+  kb.page_safe = 0;
+  kb.device_positions = cap;
+  kb.k_page = nullptr;
+  kb.v_page = nullptr;
+  kb.ks_page = nullptr;
+  kb.vs_page = nullptr;
+}
+
 // move_home_rows' calls by the home's tier (home_moves_for_test): relaxed counters, a call each, never per row.
 std::atomic<uint64_t> g_home_moves[3]{};
 
@@ -113,10 +142,7 @@ void SparseKvFetcher::set_session_ext_bytes(std::atomic<size_t>* counter, size_t
 void SparseKvFetcher::release() noexcept {
   if (fetcher_vmm_) fetcher_vmm_->release();
   set_session_ext_bytes(session_ext_bytes_, fetcher_ext_bytes_, 0);
-  if (fetcher_raw_) {
-    (void)cudaFree(fetcher_raw_);
-    fetcher_raw_ = nullptr;
-  }
+  free_raw_device(fetcher_raw_);
   fetcher_bytes_ = 0;
   rings_total_bytes_ = 0;
   rings_.clear();
@@ -124,18 +150,10 @@ void SparseKvFetcher::release() noexcept {
   drain_dev_ = nullptr;
   if (mat_vmm_) mat_vmm_->release();
   set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, 0);
-  if (mat_raw_) {
-    (void)cudaFree(mat_raw_);
-    mat_raw_ = nullptr;
-  }
+  free_raw_device(mat_raw_);
   mat_buf_ = nullptr;
   mat_bytes_ = 0;
-  if (pinned_host_) {
-    (void)cudaFreeHost(pinned_host_);
-    pinned_host_ = nullptr;
-    pinned_dev_ = nullptr;
-    pinned_bytes_ = 0;
-  }
+  free_pinned_host(pinned_host_, pinned_dev_, pinned_bytes_);
   dev_bytes_ = 0;
   max_misses_ = 0;
   bound_layers_.clear();
@@ -227,12 +245,7 @@ void SparseKvFetcher::ensure_gather_pinned(size_t max_misses, size_t head_bytes_
   }
 
   if (off > pinned_bytes_) {
-    if (pinned_host_) {
-      (void)cudaFreeHost(pinned_host_);
-      pinned_host_ = nullptr;
-      pinned_dev_ = nullptr;
-      pinned_bytes_ = 0;
-    }
+    free_pinned_host(pinned_host_, pinned_dev_, pinned_bytes_);
     CK(cuda_alloc_pinned(&pinned_host_, off, cudaHostAllocMapped));
     std::memset(pinned_host_, 0, off);
     CK(cudaHostGetDevicePointer(&pinned_dev_, pinned_host_, 0));
@@ -254,17 +267,7 @@ bool SparseKvFetcher::unbind_layer(flyx_seq* s, int kv_idx) {
   if (!s || kv_idx < 0 || size_t(kv_idx) >= s->kv.size()) return false;
   auto it = std::find(bound_layers_.begin(), bound_layers_.end(), kv_idx);
   if (it == bound_layers_.end()) return false;
-  KvBuf& kb = s->kv[size_t(kv_idx)];
-  kb.pageable = false;
-  kb.page_ctx = nullptr;
-  kb.page_ring = 0;
-  kb.page_ring_base = 0;
-  kb.page_safe = 0;
-  kb.device_positions = s->cap;
-  kb.k_page = nullptr;
-  kb.v_page = nullptr;
-  kb.ks_page = nullptr;
-  kb.vs_page = nullptr;
+  reset_kv_pageable_fields(s->kv[size_t(kv_idx)], s->cap);
   bound_layers_.erase(it);
   s->page_layers.erase(std::remove(s->page_layers.begin(), s->page_layers.end(), kv_idx), s->page_layers.end());
   if (bound_layers_.empty()) {
@@ -279,17 +282,7 @@ bool SparseKvFetcher::unbind_all(flyx_seq* s) {
   if (!s || bound_layers_.empty()) return false;
   for (int kv_idx : bound_layers_) {
     if (kv_idx < 0 || size_t(kv_idx) >= s->kv.size()) continue;
-    KvBuf& kb = s->kv[size_t(kv_idx)];
-    kb.pageable = false;
-    kb.page_ctx = nullptr;
-    kb.page_ring = 0;
-    kb.page_ring_base = 0;
-    kb.page_safe = 0;
-    kb.device_positions = s->cap;
-    kb.k_page = nullptr;
-    kb.v_page = nullptr;
-    kb.ks_page = nullptr;
-    kb.vs_page = nullptr;
+    reset_kv_pageable_fields(s->kv[size_t(kv_idx)], s->cap);
   }
   bound_layers_.clear();
   s->page_layers.clear();
@@ -352,15 +345,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
   // Unbind any previously bound layers that are no longer pageable_staged.
   for (int old_idx : bound_layers_) {
     if (std::find(want_layers.begin(), want_layers.end(), old_idx) == want_layers.end()) {
-      KvBuf& kb = s->kv[size_t(old_idx)];
-      kb.pageable = false;
-      kb.page_ctx = nullptr;
-      kb.page_ring = 0;
-      kb.page_ring_base = 0;
-      kb.page_safe = 0;
-      kb.device_positions = s->cap;
-      kb.k_page = kb.v_page = nullptr;
-      kb.ks_page = kb.vs_page = nullptr;
+      reset_kv_pageable_fields(s->kv[size_t(old_idx)], s->cap);
       changed = true;
     }
   }
@@ -415,7 +400,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
       if (preserve_rings && fetcher_raw_ && rings_bytes > 0) {
         CK(cudaMemcpy(next_raw, fetcher_raw_, rings_bytes, cudaMemcpyDeviceToDevice));
       }
-      if (fetcher_raw_) (void)cudaFree(fetcher_raw_);
+      free_raw_device(fetcher_raw_);
       fetcher_raw_ = next_raw;
       fetcher_bytes_ = total_dev;
     }
@@ -592,10 +577,7 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
       mat_buf_ = mat_vmm_->data();
       mat_bytes_ = mat_vmm_->mapped_bytes();
     } else {
-      if (mat_raw_) {
-        (void)cudaFree(mat_raw_);
-        mat_raw_ = nullptr;
-      }
+      free_raw_device(mat_raw_);
       CK(cuda_alloc_device(&mat_raw_, need));
       mat_buf_ = mat_raw_;
       mat_bytes_ = need;

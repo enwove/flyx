@@ -14,6 +14,38 @@ namespace flyx::cuda::paged {
 
 namespace {
 
+void clear_tail_schedule(PagedWeightsState& st) noexcept {
+  st.tail_schedule.clear();
+  st.tail_cursor = 0;
+  st.tail_step_needs_event.clear();
+  st.tail_wb_needs_event.clear();
+}
+
+void arm_tail_schedule(PagedWeightsState& st, PagedRuntime& rt, size_t total_decode_only, size_t sched_bytes,
+                       size_t headroom) {
+  st.tail_cursor = 0;
+  st.tail_total_decode_only_bytes = total_decode_only;
+  st.tail_scheduled_bytes = sched_bytes;
+  st.tail_headroom_bytes = headroom;
+  st.tail_preloaded_bytes = 0;
+  st.tail_engine = &rt.transfers();
+  rt.transfers().background().arm();
+}
+
+RestoreJob make_tail_restore_job(const TailPreloadItem& item, uint8_t* dst, size_t pool_offset, bool low_zone,
+                                 uint64_t& seq) {
+  RestoreJob job;
+  job.tid = item.tid;
+  job.dst = dst;
+  job.src = item.host_src;
+  job.bytes = item.bytes;
+  job.pool_offset = pool_offset;
+  job.pinned = item.gpu_accessible;
+  job.low_zone = low_zone;
+  job.ticket = TransferTicket{false, item.ready_after_step, ++seq};
+  return job;
+}
+
 void drain_tail_preload_locked(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   PagedWeightsState& st = *m->paged_weights;
@@ -24,10 +56,7 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
     // is now authoritative), while letting high-zone copies and the job in progress complete.
     err = m->paged->transfers().background().drain(/*stop_low_zone=*/true, &completed);
   }
-  st.tail_schedule.clear();
-  st.tail_cursor = 0;
-  st.tail_step_needs_event.clear();
-  st.tail_wb_needs_event.clear();
+  clear_tail_schedule(st);
   if (err) {
     try {
       m->paged->lanes().backend.bg_sync();  // nothing the lane issued outlives the failure
@@ -78,14 +107,8 @@ void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {
     }
     m->paged->transfer_engine().clear_wc_ring_pending();
   }
-  st.tail_step_needs_event.clear();
-  st.tail_wb_needs_event.clear();
-  st.tail_schedule.clear();
-  st.tail_cursor = 0;
-  st.tail_preloaded_bytes = 0;
-  st.tail_total_decode_only_bytes = 0;
-  st.tail_scheduled_bytes = 0;
-  st.tail_headroom_bytes = 0;
+  clear_tail_schedule(st);
+  clear_tail_stats(st);
   if (m->paged) {
     for (int tid : st.tail_pinned_tids) {
       try {
@@ -108,8 +131,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     cancel_tail_decode_preload(m);
   }
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
-  BackgroundLane& lane = rt.transfers().background();
-  lane.reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited for it, or none ran)
+  rt.transfers().background().reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited, or none ran)
   if (rt.weights_settled()) return;  // every decode weight is in its slot, and the pass writes over none
 
   // Shared phase pool mode:
@@ -122,24 +144,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     const auto all_decode = rt.decode_pool_weights();
     if (all_decode.empty() || !rt.objects().stream_arena_ptr()) return;
     const ObjectTable& tbl = rt.objects();
-    struct HostInfo {
-      const uint8_t* ptr = nullptr;
-      bool gpu_accessible = false;
-    };
-    std::unordered_map<int, HostInfo> host_by_tid;
-    for (const auto& d : st.dense_objs) {
-      const auto& rec = tbl.get(d.tid);
-      const uint8_t* ptr = (st.from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
-      if (ptr) host_by_tid[d.tid] = {ptr, st.from_test ? d.test_gpu_accessible : rec.is_host_gpu_accessible()};
-    }
-    for (const auto& el : st.expert_layers) {
-      for (const auto& ge : el.groups) {
-        const auto& rec = tbl.get(ge.tid);
-        const uint8_t* ptr =
-            ge.host_ptr ? ge.host_ptr : ((st.from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr);
-        if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
-      }
-    }
+    const auto host_by_tid = build_weight_host_map(st, tbl);
 
     // Build exact per-interval last-touch step over the active prefill pass's stream_arena uses.
     const int n_steps = int(active_lists.steps.size());
@@ -241,7 +246,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     // all of them at once by indexes over the pass's touches (span_overlap.h), not by a scan per slot.
     struct TailCandidate {
       const PagedRuntime::PoolSlot* slot = nullptr;
-      const HostInfo* host = nullptr;
+      const WeightHostRef* host = nullptr;
     };
     std::vector<TailCandidate> candidates;
     std::vector<TailSlotSpan> candidate_spans;
@@ -269,7 +274,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     st.tail_wb_needs_event.assign(size_t(n_steps), 0);
     for (size_t ci = 0; ci < candidates.size(); ++ci) {
       const PagedRuntime::PoolSlot& slot = *candidates[ci].slot;
-      const HostInfo& host = *candidates[ci].host;
+      const WeightHostRef& host = *candidates[ci].host;
       const TailSlotOverlap& ov = overlaps[ci];
       // A promote-in-place piece lands in this slot during the pass; another active pool resident sits on it.
       if (ov.promoted || ov.collides_other_res) continue;
@@ -307,14 +312,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
                 if (a.is_expert != b.is_expert) return !a.is_expert;
                 return a.pool_offset < b.pool_offset;
               });
-    st.tail_cursor = 0;
-    st.tail_total_decode_only_bytes = sched_bytes;
-    st.tail_scheduled_bytes = sched_bytes;
     const size_t mapped = rt.objects().stream_arena_mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
-    st.tail_headroom_bytes = mapped > arena ? mapped - arena : 0;
-    st.tail_preloaded_bytes = 0;
-    st.tail_engine = &rt.transfers();
-    lane.arm();
+    arm_tail_schedule(st, rt, sched_bytes, sched_bytes, mapped > arena ? mapped - arena : 0);
     if (m->verbose) {
       size_t early_b = 0, s_penult_b = 0, s_last_b = 0;
       for (const auto& it : st.tail_schedule) {
@@ -364,23 +363,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   }
 
   // Index weight host slabs by table id for O(1) lookup.
-  struct HostInfo {
-    const uint8_t* ptr = nullptr;
-    bool gpu_accessible = false;
-  };
-  std::unordered_map<int, HostInfo> host_by_tid;
-  for (const auto& d : st.dense_objs) {
-    const auto& rec = tbl.get(d.tid);
-    const uint8_t* ptr = rec.host_ptr();
-    if (ptr) host_by_tid[d.tid] = {ptr, st.from_test ? d.test_gpu_accessible : rec.is_host_gpu_accessible()};
-  }
-  for (const auto& el : st.expert_layers) {
-    for (const auto& ge : el.groups) {
-      const auto& rec = tbl.get(ge.tid);
-      const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : rec.host_ptr();
-      if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
-    }
-  }
+  const auto host_by_tid = build_weight_host_map(st, tbl);
 
   std::vector<TailPreloadItem> candidates;
   size_t total_decode_only = 0;
@@ -438,13 +421,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   }
   if (st.tail_schedule.empty()) return;
 
-  st.tail_cursor = 0;
-  st.tail_total_decode_only_bytes = total_decode_only;
-  st.tail_scheduled_bytes = sched_bytes;
-  st.tail_headroom_bytes = headroom;
-  st.tail_preloaded_bytes = 0;
-  st.tail_engine = &rt.transfers();
-  lane.arm();
+  arm_tail_schedule(st, rt, total_decode_only, sched_bytes, headroom);
 }
 
 void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
@@ -502,26 +479,21 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
           item.wait_wb_step >= 0 ? lanes.mark_event(PassMark::kWriteBack, size_t(item.wait_wb_step)) : nullptr;
       if (item.wait_compute_step >= 0 && !wait_ev) continue;  // never write low-zone without its compute-step fence
       if (item.wait_wb_step >= 0 && !wait_wb_ev) continue;    // never overwrite an in-flight write-back D2H span
-      RestoreJob job;
-      job.tid = item.tid;
-      job.dst = arena_base + item.pool_offset;
-      job.src = item.host_src;
-      job.bytes = item.bytes;
-      job.pool_offset = item.pool_offset;
-      job.pinned = item.gpu_accessible;
-      job.low_zone = item.low_zone;
-      if (wait_ev) job.after.push_back(wait_ev);
-      if (wait_wb_ev) job.after.push_back(wait_wb_ev);
+      std::vector<void*> after;
+      if (wait_ev) after.push_back(wait_ev);
+      if (wait_wb_ev) after.push_back(wait_wb_ev);
       for (cudaEvent_t ev : rt.collect_evict_events_for_range(item.pool_offset, item.pool_offset + item.bytes))
-        job.after.push_back(ev);
+        after.push_back(ev);
       if (rt.has_pending_eviction_for_object(item.tid)) {
         if (item.gpu_accessible) {
-          for (cudaEvent_t ev : rt.collect_evict_events_for_object(item.tid)) job.after.push_back(ev);
+          for (cudaEvent_t ev : rt.collect_evict_events_for_object(item.tid)) after.push_back(ev);
         } else {
           rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
         }
       }
-      job.ticket = TransferTicket{false, item.ready_after_step, ++st.tail_seq};
+      RestoreJob job = make_tail_restore_job(item, arena_base + item.pool_offset, item.pool_offset, item.low_zone,
+                                             st.tail_seq);
+      job.after = std::move(after);
       st.tail_preloaded_bytes += item.bytes;
       batch.push_back(std::move(job));
       continue;
@@ -538,14 +510,8 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
     st.tail_pinned_tids.push_back(item.tid);
     st.tail_preloaded_bytes += item.bytes;
     mapped_this_step += item.gran_bytes;
-    RestoreJob job;
-    job.tid = item.tid;
-    job.dst = dev_dst;
-    job.src = item.host_src;
-    job.bytes = item.bytes;
-    job.pinned = item.gpu_accessible;
-    job.ticket = TransferTicket{false, item.ready_after_step, ++st.tail_seq};
-    batch.push_back(std::move(job));
+    batch.push_back(make_tail_restore_job(item, dev_dst, ObjectRecord::kNoPoolOffset, /*low_zone=*/false,
+                                          st.tail_seq));
   }
   rt.transfers().background().submit(std::move(batch));
 }
