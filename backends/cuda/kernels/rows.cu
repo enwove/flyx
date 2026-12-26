@@ -844,9 +844,10 @@ __global__ void __launch_bounds__(128) k_relu2_4(const float* u, int ld, int I, 
 }
 
 // x = (x + rmsnorm(y) (offset + w)) * scale, scale null: 1 (Gemma's norms after attention and the MLP, its layer
-// scalar).  Exact rms_inv + block512_sum order across VEC = 4 (128 threads, float4, n <= 4096), VEC = 2 (256 threads,
-// float2, n > 4096), and VEC = 1 (512-thread scalar fallback); xr is issued in parallel with yr before the reduction
-// so its L2/HBM latency overlaps Pass 1; sum and product not contracted (rule 2).
+// scalar).  Exact rms_inv + block512_sum order across VEC = 4 (128 threads, float4, CACHE = 8 with post-cache tail),
+// VEC = 2 (256 threads, float2, n % 4 == 2 or 8-byte aligned fallback), and VEC = 1 (512-thread scalar fallback); xr
+// is issued in parallel with yr before the reduction so its L2/HBM latency overlaps Pass 1; sum and product not
+// contracted (rule 2).
 template <int VEC = 1, int CACHE = kNormCache>
 __global__ void __launch_bounds__(512 / VEC, VEC >= 2 ? 2 : 1)
     k_norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps, const float* scale,
@@ -880,6 +881,16 @@ __global__ void __launch_bounds__(512 / VEC, VEC >= 2 ? 2 : 1)
         s3 = __fmaf_rn(v.w, v.w, s3);
       }
     }
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 v = *reinterpret_cast<const float4*>(yr + i);
+        s0 = __fmaf_rn(v.x, v.x, s0);
+        s1 = __fmaf_rn(v.y, v.y, s1);
+        s2 = __fmaf_rn(v.z, v.z, s2);
+        s3 = __fmaf_rn(v.w, v.w, s3);
+      }
+    }
     const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / n + eps);
     const bool has_scale = scale != nullptr;
     const float s = has_scale ? *scale : 1.f;
@@ -893,6 +904,21 @@ __global__ void __launch_bounds__(512 / VEC, VEC >= 2 ? 2 : 1)
         const float n3 = rms_value_gain(yv[u].w, inv, wg[u].w);
         const float a0 = __fadd_rn(xv[u].x, n0), a1 = __fadd_rn(xv[u].y, n1);
         const float a2 = __fadd_rn(xv[u].z, n2), a3 = __fadd_rn(xv[u].w, n3);
+        *reinterpret_cast<float4*>(xr + i) =
+            has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                      : make_float4(a0, a1, a2, a3);
+      }
+    }
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 v = *reinterpret_cast<const float4*>(yr + i);
+        const float4 wf = *reinterpret_cast<const float4*>(w + i);
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+        const float a0 = __fadd_rn(x0.x, rms_value<true>(v.x, inv, offset, wf.x));
+        const float a1 = __fadd_rn(x0.y, rms_value<true>(v.y, inv, offset, wf.y));
+        const float a2 = __fadd_rn(x0.z, rms_value<true>(v.z, inv, offset, wf.z));
+        const float a3 = __fadd_rn(x0.w, rms_value<true>(v.w, inv, offset, wf.w));
         *reinterpret_cast<float4*>(xr + i) =
             has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
                       : make_float4(a0, a1, a2, a3);
@@ -974,14 +1000,67 @@ __global__ void __launch_bounds__(512 / VEC, VEC >= 2 ? 2 : 1)
     put_one(i, rms_value<true>(yr[i], inv, offset, w[i]));
 }
 
+// Multi-CTA spread form of k_norm_add for a round's few rows (rows <= 16, n > 512, non-overlapping x and y):
+// grid (rows, ceil(n / 512)).  Every block computes the row's 1 / rms in exact 512-lane block512_sum order
+// (bit-identical to k_norm_add) while overlapping this tile's w and xr loads, then updates only its own disjoint
+// 512-element slice of xr.
+template <int VEC = 1>
+__global__ void __launch_bounds__(512 / VEC, VEC == 4 ? 2 : 1)
+    k_norm_add_spread(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
+                      const float* scale, int n) {
+  pdl_trigger();
+  const int row = int(blockIdx.x);
+  const int tile = int(blockIdx.y);
+  const float* yr = y + size_t(row) * ldy;
+  float* xr = x + size_t(row) * ldx;
+  const bool has_scale = scale != nullptr;
+  const float s = has_scale ? *scale : 1.f;
+  if constexpr (VEC == 4) {
+    const int i = tile * 512 + 4 * int(threadIdx.x);
+    const bool active = i < n;
+    float4 wg = make_float4(0.f, 0.f, 0.f, 0.f);
+    float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (active) {
+      const float4 wf = *reinterpret_cast<const float4*>(w + i);
+      wg = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
+                       __fadd_rn(offset, wf.w));
+      xv = *reinterpret_cast<const float4*>(xr + i);
+    }
+    float4 yv;
+    const float inv = rms_inv_spread_128(yr, n, eps, tile, &yv);
+    if (!active) return;
+    const float n0 = rms_value_gain(yv.x, inv, wg.x);
+    const float n1 = rms_value_gain(yv.y, inv, wg.y);
+    const float n2 = rms_value_gain(yv.z, inv, wg.z);
+    const float n3 = rms_value_gain(yv.w, inv, wg.w);
+    const float a0 = __fadd_rn(xv.x, n0), a1 = __fadd_rn(xv.y, n1);
+    const float a2 = __fadd_rn(xv.z, n2), a3 = __fadd_rn(xv.w, n3);
+    *reinterpret_cast<float4*>(xr + i) =
+        has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                  : make_float4(a0, a1, a2, a3);
+    return;
+  }
+  const int i = tile * 512 + int(threadIdx.x);
+  const bool active = i < n;
+  const float wg = active ? __fadd_rn(offset, w[i]) : 0.f;
+  const float xv = active ? xr[i] : 0.f;
+  float yv = 0.f;
+  const float inv = rms_inv_spread(yr, n, eps, tile, i, &yv);
+  if (!active) return;
+  const float a = __fadd_rn(xv, rms_value_gain(yv, inv, wg));
+  xr[i] = has_scale ? __fmul_rn(a, s) : a;
+}
+
 // Fused sandwich-norm: x = (x + rmsnorm(y, post_w, post_offset, post_eps)) * scale (scale null: 1), then stages
 // rmsnorm(x, next_w, next_offset, next_eps) into Out o (as rmsnorm_split does) directly from registers without
-// re-reading x, post_w, or next_w from DRAM (for n <= kNormCache * 512).  Both static weight vectors (post_w and
-// next_w, with their offsets pre-added) are preloaded ahead of pdl_wait() during PDL overlap with the preceding GEMM;
-// pdl_trigger() fires right after pdl_wait() so the dependent GEMM launches and preloads TMA weights across the free
-// SMs while this block finishes.  xr is issued in parallel with yr in Pass 1 so Pass 2 has zero global loads.
-// VEC == 4 (128 threads, float4, CACHE == 8, n <= 4096) and VEC == 2 (256 threads, float2, CACHE == 16, n > 4096)
-// keep <= ~152 regs/thread (zero spills) and match 512-thread rms_inv + block512_sum bit-for-bit (rules 2 & 4).
+// re-reading x, post_w, or next_w from DRAM (for n <= CACHE * 512, with L1-warm 512-lane tail loops beyond).  Both
+// static weight vectors (post_w and next_w, with their offsets pre-added) are preloaded ahead of pdl_wait() during
+// PDL overlap with the preceding GEMM; pdl_trigger() fires right after pdl_wait() so the dependent GEMM launches and
+// preloads TMA weights across the free SMs while this block finishes.  xr is issued in parallel with yr in Pass 1 so
+// Pass 2 has zero global loads in the cached prefix.
+// VEC == 4 (128 threads, float4, CACHE == 8 with post-cache tail) and VEC == 2 (256 threads, float2, CACHE == 16 for
+// n % 4 == 2 or 8-byte aligned fallback) stay well under the register budget (zero spills) and match 512-thread
+// rms_inv + block512_sum bit-for-bit (rules 2 & 4).
 template <NormStage STAGE, int VEC, int CACHE>
 __global__ void __launch_bounds__(512 / VEC, VEC == 4 ? 2 : 1)
 k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __restrict__ post_w, float post_offset,
@@ -1012,7 +1091,7 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
     const float* yr = y + size_t(row) * ldy;
     float* xr = x + size_t(row) * ldx;
 
-    // Pass 1: issue yr and xr loads together; accumulate ss1 in exact 512-lane order while xr arrives.
+    // Pass 1: issue yr and xr loads together; accumulate ss1 in exact 512-lane order while xr arrives (+ tail).
     float4 v[CACHE], xv[CACHE];
 #pragma unroll
     for (int u = 0; u < CACHE; ++u) {
@@ -1037,9 +1116,19 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
         s3 = __fmaf_rn(a.w, a.w, s3);
       }
     }
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 a = *reinterpret_cast<const float4*>(yr + i);
+        s0 = __fmaf_rn(a.x, a.x, s0);
+        s1 = __fmaf_rn(a.y, a.y, s1);
+        s2 = __fmaf_rn(a.z, a.z, s2);
+        s3 = __fmaf_rn(a.w, a.w, s3);
+      }
+    }
     const float inv1 = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh1) / n + post_eps);
 
-    // Pass 2: pure register residual update + coalesced float4 store; then register-only ss2 accumulation.
+    // Pass 2: pure register residual update + coalesced float4 store; then register-only ss2 accumulation (+ tail).
 #pragma unroll
     for (int u = 0; u < CACHE; ++u) {
       const int i = base_off + u * 512;
@@ -1068,9 +1157,29 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
         t3 = __fmaf_rn(a.w, a.w, t3);
       }
     }
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 yv = *reinterpret_cast<const float4*>(yr + i);
+        const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+        const float a0 = __fadd_rn(x0.x, rms_value<true>(yv.x, inv1, post_offset, pw.x));
+        const float a1 = __fadd_rn(x0.y, rms_value<true>(yv.y, inv1, post_offset, pw.y));
+        const float a2 = __fadd_rn(x0.z, rms_value<true>(yv.z, inv1, post_offset, pw.z));
+        const float a3 = __fadd_rn(x0.w, rms_value<true>(yv.w, inv1, post_offset, pw.w));
+        const float4 xn =
+            has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                      : make_float4(a0, a1, a2, a3);
+        *reinterpret_cast<float4*>(xr + i) = xn;
+        t0 = __fmaf_rn(xn.x, xn.x, t0);
+        t1 = __fmaf_rn(xn.y, xn.y, t1);
+        t2 = __fmaf_rn(xn.z, xn.z, t2);
+        t3 = __fmaf_rn(xn.w, xn.w, t3);
+      }
+    }
     const float inv2 = rsqrtf(block512_sum_from128(t0, t1, t2, t3, sh2) / n + next_eps);
 
-    // Pass 3: register-only staging of rmsnorm(x, next_w) with specialized NormStage stores.
+    // Pass 3: register-only staging of rmsnorm(x, next_w) with specialized NormStage stores (+ tail).
 #pragma unroll
     for (int u = 0; u < CACHE; ++u) {
       if (u * 512 < n) {
@@ -1085,6 +1194,20 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
         }
         store_norm_vec4<STAGE>(o, row, n, n, i, a0, a1, a2, a3, active);
       }
+    }
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      const bool active = i < n;
+      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+      if (active) {
+        const float4 xn = *reinterpret_cast<const float4*>(xr + i);
+        const float4 nw = *reinterpret_cast<const float4*>(next_w + i);
+        a0 = rms_value<true>(xn.x, inv2, next_offset, nw.x);
+        a1 = rms_value<true>(xn.y, inv2, next_offset, nw.y);
+        a2 = rms_value<true>(xn.z, inv2, next_offset, nw.z);
+        a3 = rms_value<true>(xn.w, inv2, next_offset, nw.w);
+      }
+      store_norm_vec4<STAGE>(o, row, n, n, i, a0, a1, a2, a3, active);
     }
     return;
   }
@@ -1553,8 +1676,25 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, co
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st) {
   if (rows <= 0 || n <= 0) return;
-  if (n <= 8 * 512 && (n & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) &&
-      norm_aligned(y, 16) && norm_aligned(w, 16)) {
+  const bool vec4 = (n & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) &&
+                    norm_aligned(y, 16) && norm_aligned(w, 16);
+  if (rows <= 16 && n > 512) {
+    const bool disjoint = [&]() {
+      if (rows > 1 && (ldx < 0 || ldy < 0)) return false;
+      const uintptr_t px = reinterpret_cast<uintptr_t>(x);
+      const uintptr_t py = reinterpret_cast<uintptr_t>(y);
+      const size_t x_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldx) + size_t(n) : size_t(n)) * sizeof(float);
+      const size_t y_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldy) + size_t(n) : size_t(n)) * sizeof(float);
+      return (px < py && (py - px) >= x_bytes) || (py < px && (px - py) >= y_bytes);
+    }();
+    if (disjoint) {
+      const dim3 grid(rows, ceil_div(n, 512));
+      if (vec4) k_norm_add_spread<4><<<grid, 128, 0, st>>>(x, ldx, y, ldy, w, offset, eps, scale, n);
+      else k_norm_add_spread<1><<<grid, 512, 0, st>>>(x, ldx, y, ldy, w, offset, eps, scale, n);
+      return;
+    }
+  }
+  if (vec4) {
     k_norm_add<4, 8><<<rows, 128, 0, st>>>(x, ldx, y, ldy, w, offset, eps, scale, n);
   } else if ((n & 1) == 0 && (ldx & 1) == 0 && (ldy & 1) == 0 && norm_aligned(x, 8) && norm_aligned(y, 8) &&
              norm_aligned(w, 8)) {
@@ -1607,11 +1747,11 @@ void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const fl
         break;
     }
   };
-  if (n <= 8 * 512 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) && norm_aligned(y, 16) &&
+  if ((n & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) && norm_aligned(y, 16) &&
       norm_aligned(post_w, 16) && norm_aligned(next_w, 16) && norm_out_aligned_vec4(o, stage, n, n)) {
     dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{});
-  } else if ((ldx & 1) == 0 && (ldy & 1) == 0 && norm_aligned(x, 8) && norm_aligned(y, 8) && norm_aligned(post_w, 8) &&
-             norm_aligned(next_w, 8) && norm_out_aligned_vec2(o, stage, n, n)) {
+  } else if ((n & 1) == 0 && (ldx & 1) == 0 && (ldy & 1) == 0 && norm_aligned(x, 8) && norm_aligned(y, 8) &&
+             norm_aligned(post_w, 8) && norm_aligned(next_w, 8) && norm_out_aligned_vec2(o, stage, n, n)) {
     dispatch(std::integral_constant<int, 2>{}, std::integral_constant<int, kNormCache>{});
   } else {
     launch_dependent(k_norm_add_rmsnorm<NormStage::Plain, 1, kNormCache>, dim3(rows), dim3(512), L, x, ldx, y, ldy,
