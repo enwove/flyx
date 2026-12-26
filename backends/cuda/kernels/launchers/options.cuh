@@ -73,6 +73,9 @@ struct KernelOptions {
   int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: kernel default -- 1 for dense
                               // attention_rows_mma at every head dim, 3 for QSA qsa_decode_tc_parts)
   bool rows_mma_q8 = false;   // ... over FP8 caches, q as e4m3 and the scores on FP8 tensor cores
+  int rows_mma_cfg = -1;      // measurement: attention_rows_mma launch configuration (-1: GPU table's
+                              // [[attention_rows]] or default; 0: kAttentionRowsDefault; 1..:
+                              // kAttentionRowsConfigs[cfg - 1], option rows_attention_cfg).  Same bits
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
   int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
                               // coarser scales, written into each group of 32; producers that round their own

@@ -718,6 +718,27 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),
       kernel_int_choice_opt("rows_attention_parts", &KernelOptions::rows_mma_parts, {"1", "2", "3"}),
       kernel_bool_choice_opt("rows_attention_q", &KernelOptions::rows_mma_q8, "fp8", "16"),
+      {"rows_attention_cfg",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         const int idx = attention_rows_cfg_index(val.c_str());
+         if (idx < -1) {
+           *err = "bad value \"" + val + "\" for " + key;
+           return false;
+         }
+         if (idx > 0 && !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::fp8, 128) &&
+             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::nvfp4, 128) &&
+             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::fp8, 256) &&
+             !attention_rows_cfg_compiled(idx, kv_storage::KvFormat::nvfp4, 256)) {
+           *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+           return false;
+         }
+         o->kernels.rows_mma_cfg = idx;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.rows_mma_cfg == def.kernels.rows_mma_cfg) return "";
+         return std::string("rows_attention_cfg=") + attention_rows_cfg_name(o.kernels.rows_mma_cfg);
+       }},
       {"pdl",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          o->pdl_given = true;

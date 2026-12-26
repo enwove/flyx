@@ -169,19 +169,59 @@ max_warps = 8
 min_blocks = 2
 """
 text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8}", "{0, 5, 6, 6, 2, 2, 6}",
-                                                   "{0, 9, 12, 8, 2, 2, 8}"]
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8, 1, 1, 0}",
+                                                   "{0, 5, 6, 6, 2, 2, 6, 1, 1, 0}",
+                                                   "{0, 9, 12, 8, 2, 2, 8, 1, 1, 0}"]
       and "kAttentionRowsCount = 3;" in text,
-      "attention rows allow gaps, take two stages and max_warps rows a block where they do not say, and emit no rules "
-      "for the inheriting SKU", err)
+      "attention rows allow gaps, take two stages, min(8, max_warps) rows a block, kv=fp8, warps_a_row=1 and hd=0 "
+      "where they do not say, and emit no rules for the inheriting SKU", err)
 with open(os.path.join(ROOT, "backends/cuda/variants/attention_rows.h"), encoding="utf-8") as f:
     named = re.search(r"kAttentionRowsConfigs\[\] = \{(.*?)\};", f.read(), re.S)
 compiled = tuple(tuple(int(v) for v in c.split(",")) for c in re.findall(r"\{([\d, ]+)\}", named.group(1))) if named else ()
 check(compiled == gen.ATTENTION_ROWS_CONFIGS, "variants/attention_rows.h dispatches the configurations a table may name",
       (compiled, gen.ATTENTION_ROWS_CONFIGS))
 text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
       "an empty attention table emits zero selectable rules", err)
+ATTENTION_ROWS_NVFP4_G16 = """
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [1, 4]
+max_warps = 8
+min_blocks = 0
+stages = 3
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [5, 16]
+max_warps = 16
+min_blocks = 0
+stages = 2
+
+[[attention_rows]]
+kv = "fp8"
+warps_a_row = 2
+hd = 128
+rows = [5, 16]
+max_warps = 16
+min_blocks = 1
+stages = 3
+"""
+text, err = generate({"a": OWN + ATTENTION_ROWS + ATTENTION_ROWS_NVFP4_G16, "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == [
+          "{0, 1, 4, 8, 1, 2, 8, 1, 1, 0}",
+          "{0, 5, 6, 6, 2, 2, 6, 1, 1, 0}",
+          "{0, 9, 12, 8, 2, 2, 8, 1, 1, 0}",
+          "{0, 1, 4, 8, 0, 3, 8, 2, 2, 128}",
+          "{0, 5, 16, 16, 0, 2, 8, 2, 2, 128}",
+          "{0, 5, 16, 16, 1, 3, 8, 1, 2, 128}",
+      ] and "kAttentionRowsCount = 6;" in text,
+      "NVFP4 and FP8 WR=2 (G=16) hd=128 max_warps=16 rules coexist with FP8 WR=1 rules without overlap and default "
+      "rows_a_block to 8", err)
 for before, after, error in [
     ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
     ("[9, 12]", "[9, 17]", "row range within 1..16"),
@@ -190,10 +230,26 @@ for before, after, error in [
     ("min_blocks = 1", "min_blocks = true", "is not compiled"),
     ("min_blocks = 1", "min_blocks = 1\nstages = 5", "is not compiled"),
     ("min_blocks = 1", "min_blocks = 1\nrows_a_block = 7", "is not compiled"),
-    ("min_blocks = 1", "min_blocks = 1\nwarps = 8", "may take stages and rows_a_block"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps = 8", "may take stages, rows_a_block, kv, warps_a_row and hd"),
+    ("min_blocks = 1", 'min_blocks = 1\nkv = "binary16"', 'kv takes "fp8" or "nvfp4"'),
+    ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = 3", "warps_a_row takes 1 or 2"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = true", "warps_a_row takes 1 or 2"),
+    ("min_blocks = 1", "min_blocks = 1\nhd = 512", "hd takes 32, 64, 128 or 256"),
+    ("min_blocks = 1", "min_blocks = 1\n[[attention_rows]]\nrows = [2, 3]\nmax_warps = 8\nmin_blocks = 1\nhd = 128",
+     "overlapping attention_rows range"),
 ]:
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
     check(err is not None and error in err, f"refused attention rows rule with {after!r}", err)
+for bad_wide, error in [
+    ('kv = "nvfp4"\nwarps_a_row = 2\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 0\n',
+     "max_warps > 8 requires hd = 32, 64 or 128"),
+    ('kv = "nvfp4"\nwarps_a_row = 2\nhd = 256\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 0\n',
+     "max_warps > 8 requires hd = 32, 64 or 128"),
+    ('kv = "nvfp4"\nwarps_a_row = 2\nhd = 128\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 2\n',
+     "is not compiled"),
+]:
+    _, err = generate({"a": OWN + "\n[[attention_rows]]\n" + bad_wide})
+    check(err is not None and error in err, f"refused invalid max_warps=16 rule ({error})", err)
 
 PREFILL_SHAPES = """
 [[rel_flash_heads]]
@@ -1561,13 +1617,14 @@ if text is not None:
           (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 1, 4, 8, 1, 2, 8}}", f"{{{sid}, 5, 6, 6, 2, 2, 6}}", f"{{{sid}, 7, 8, 8, 2, 2, 8}}",
-              f"{{{sid}, 9, 12, 6, 2, 2, 6}}", f"{{{sid}, 13, 16, 8, 2, 2, 8}}",
+              f"{{{sid}, 1, 4, 8, 1, 2, 8, 1, 1, 0}}", f"{{{sid}, 5, 6, 6, 2, 2, 6, 1, 1, 0}}",
+              f"{{{sid}, 7, 8, 8, 2, 2, 8, 1, 1, 0}}", f"{{{sid}, 9, 12, 6, 2, 2, 6, 1, 1, 0}}",
+              f"{{{sid}, 13, 16, 8, 2, 2, 8, 1, 1, 0}}",
           ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
     s90 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
-              f"{{{s90}, 1, 4, 8, 0, 3, 8}}", f"{{{s90}, 5, 8, 6, 2, 2, 8}}", f"{{{s90}, 9, 12, 6, 2, 2, 6}}",
-              f"{{{s90}, 13, 16, 6, 2, 2, 8}}",
+              f"{{{s90}, 1, 4, 8, 0, 3, 8, 1, 1, 0}}", f"{{{s90}, 5, 8, 6, 2, 2, 8, 1, 1, 0}}",
+              f"{{{s90}, 9, 12, 6, 2, 2, 6, 1, 1, 0}}", f"{{{s90}, 13, 16, 6, 2, 2, 8, 1, 1, 0}}",
           ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{s90},")] == [
               f"{{{s90}, 24, 4, 256, 85}}",
           ], "RTX 5090 emits its measured FP8 round launches and Qwen3.8's 85 key splits")

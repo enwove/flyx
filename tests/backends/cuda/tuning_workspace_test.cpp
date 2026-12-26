@@ -89,6 +89,23 @@ void test_non_target_gpu_isolation() {
                                                : AttentionRowsConfig{6, 2, 2, 8};
     check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
+  // Existing FP8 WR=1 rules on RTX 5070 Ti / RTX 5090 must stay isolated from NVFP4 and WR=2 (G=16) shapes.
+  check(attention_rows_warps_per_row(24, 4) == 1 && attention_rows_warps_per_row(16, 2) == 1 &&
+            attention_rows_warps_per_row(32, 2) == 2 && attention_rows_warps_per_row(32, 0) == 0,
+        "attention_rows_warps_per_row computes WR = ceil(G / 8)");
+  for (int sku : {s_5070ti, s_5090}) {
+    for (int r = 1; r <= 16; ++r) {
+      check(attention_rows_config(sku, r, kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
+      check(attention_rows_config(sku, r, kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
+      check(attention_rows_config(sku, r, kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
+            "FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
+    }
+  }
+  check(attention_rows_cfg_of(0) == kAttentionRowsDefault &&
+            attention_rows_cfg_of(6) == AttentionRowsConfig{16, 0, 2, 8},
+        "attention_rows_cfg_of maps index 0 to default and 6 to {16, 0, 2, 8}");
   check(round_splits_rule(s_5090, 24, 4, 256) == 85, "RTX 5090 splits Qwen3.8's attention rounds 85 ways");
   check(round_splits_rule(s_5090, 16, 2, 256) == 0 && round_splits_rule(s_5090, 24, 4, 128) == 0 &&
             round_splits_rule(s_5070ti, 24, 4, 256) == 0,

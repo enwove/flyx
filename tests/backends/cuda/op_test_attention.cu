@@ -4157,6 +4157,187 @@ void round_splits_case(int nh, int nkv, int hd, int splits, int cc) {
   for (void* p : std::initializer_list<void*>{dq, dout, part, P}) CK(cudaFree(p));
 }
 
+// Gate 1 & Gate 4 for Muse Glimmer 1.5's shape (nh = 32, nkv = 2, G = 16, hd = 128) on NVFP4 (and FP8) caches with
+// max_warps = 16 (512 threads/CTA, rows_per_block = 8) vs default max_warps = 8 (rows_per_block = 4):
+// every compiled max_warps = 16 configuration (16w0b2s, 16w1b2s, 16w0b3s, 16w1b3s) at rows = 1, 4, 5, 8, 12, 16 and
+// on a 16-row random tree, for both default 1-part and 3-part (tightest register pressure) q/p, against
+// ops::attend_range (ops/attention/ref.h) and 0-ULP bit-identical to max_warps = 8 and to each row decoded alone.
+void rows_nvfp4_g16_wide_warps_case(int ctx, int splits, int cc) {
+  constexpr int kMost = 16, nh = 32, nkv = 2, hd = 128, G = nh / nkv;
+  const int qw = nh * hd, total = ctx + kMost;
+  const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
+  seed("attention rows nvfp4 g16 wide warps", ctx, splits);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  Vec q = randv(size_t(kMost) * qw);
+  for (double& x : q) x = double(float(x));
+  TreeRows t{};
+  t.n = kMost;
+  for (int r = 1; r < kMost; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+  // Pack NVFP4 cache with ops::kv_nvfp4_pack, including wider V scale swings across positions to exercise ve rescaling.
+  std::vector<uint8_t> K4(size_t(total) * pr, 0), V4(size_t(total) * pr, 0);
+  std::vector<float> Ks(size_t(total) * nkv, 0.f), Vs(size_t(total) * nkv, 0.f);
+  std::vector<float> kf(size_t(nkv) * hd), vf(size_t(nkv) * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    const double vmul = (pos % 17 == 0) ? 8.0 : (pos % 29 == 0) ? 0.125 : 1.0;
+    for (int j = 0; j < nkv; ++j) {
+      const Vec xk = randv(hd), xv = randv(hd, vmul);
+      for (int d = 0; d < hd; ++d) {
+        kf[size_t(j) * hd + d] = float(xk[d]);
+        vf[size_t(j) * hd + d] = float(xv[d]);
+      }
+    }
+    ops::kv_nvfp4_pack(kf.data(), nkv, hd, K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv);
+    ops::kv_nvfp4_pack(vf.data(), nkv, hd, V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv);
+  }
+  // Unpack exact NVFP4 values for the float64 reference (ops/attention/ref.h).
+  Vec Kr(size_t(total) * nkv * hd), Vr(size_t(total) * nkv * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    ops::kv_nvfp4_unpack(K4.data() + size_t(pos) * pr, Ks.data() + size_t(pos) * nkv, nkv, hd,
+                         Kr.data() + size_t(pos) * nkv * hd);
+    ops::kv_nvfp4_unpack(V4.data() + size_t(pos) * pr, Vs.data() + size_t(pos) * nkv, nkv, hd,
+                         Vr.data() + size_t(pos) * nkv * hd);
+  }
+  Vec want(size_t(kMost) * qw), want_tree(size_t(kMost) * qw);
+  for (int r = 0; r < kMost; ++r)
+    for (int h = 0; h < nh; ++h)
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, ctx + r + 1, nkv, hd, h / G, scale,
+                        &want[(size_t(r) * nh + h) * hd]);
+  const size_t kv_row = size_t(nkv) * hd;
+  for (int r = 0; r < kMost; ++r) {
+    const int n = ctx + t.depth[r] + 1;
+    Vec Kt(size_t(n) * kv_row), Vt(Kt.size());
+    for (int j = 0; j < n; ++j) {
+      const int s = j < ctx ? j : ctx + t.path[r][j - ctx];
+      std::copy_n(&Kr[size_t(s) * kv_row], kv_row, &Kt[size_t(j) * kv_row]);
+      std::copy_n(&Vr[size_t(s) * kv_row], kv_row, &Vt[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h)
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kt.data(), Vt.data(), 0, n, nkv, hd, h / G, scale,
+                        &want_tree[(size_t(r) * nh + h) * hd]);
+  }
+  uint8_t *dK = up_plane(K4), *dV = up_plane(V4);
+  float *dKs = up_plane(Ks), *dVs = up_plane(Vs);
+  KvRef kv{dK, dV, dKs, dVs};
+  kv.fmt = kv_storage::KvFormat::nvfp4;
+  float *dq = up(q), *dout = dev<float>(size_t(kMost) * qw);
+  const size_t part_n = attention_partial_floats(kMost, nh, hd, splits);
+  float* part = dev<float>(part_n);
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  DevParams* P = params(ctx);
+
+  std::vector<int> wide_cfgs;
+  for (int i = 1; i <= kAttentionRowsConfigCount; ++i)
+    if (kAttentionRowsConfigs[i - 1].max_warps == 16 &&
+        attention_rows_cfg_compiled(i, kv_storage::KvFormat::nvfp4, hd))
+      wide_cfgs.push_back(i);
+
+  const std::string shape = "nvfp4 hd 128 G 16 (32 over 2) ctx " + std::to_string(ctx) + " splits " +
+                            std::to_string(splits);
+  if (wide_cfgs.empty()) {
+    std::printf("  skip no max_warps=16 configuration compiled for %s on sm_%d\n", shape.c_str(), cc);
+  } else {
+    for (const int parts : {0, 3}) {
+      KernelOptions o = opts(TL);
+      o.rows_mma = true;
+      o.rows_mma_from = 0;
+      o.rows_mma_parts = parts;
+      Launch L = TL;
+      L.opt = &o;
+      const double tol = rows_tolerance(true, parts, hd, total);
+      const std::string ptag = parts == 0 ? "" : " parts 3";
+      auto run_chain = [&](int cfg, int rows, int r0) {
+        o.rows_mma_cfg = cfg;
+        CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+        attention_split(dq + size_t(r0) * qw, kv, nh, nkv, hd, rows, true, 0, scale, P, nullptr, 0,
+                        dout + size_t(r0) * qw, qw, part, splits, L, r0);
+      };
+      // Baseline max_warps = 8 (default, rows_per_block = 4): row-by-row and 16-row chain + tree.
+      for (int r = 0; r < kMost; ++r) run_chain(0, 1, r);
+      const Vec alone = down(dout, want.size());
+      expect("rows kernel, max_warps=8 alone " + shape + ptag, alone, want, tol);
+      run_chain(0, kMost, 0);
+      const Vec base16 = down(dout, want.size());
+      expect_same_bits("rows kernel, max_warps=8 16 rows == alone " + shape + ptag, base16, alone);
+      o.rows_mma_cfg = 0;
+      CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+      attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, 0,
+                      dtree);
+      const Vec base_tree = down(dout, want_tree.size());
+      expect("rows kernel, max_warps=8 16-row tree " + shape + ptag, base_tree, want_tree, tol);
+
+      // Every compiled max_warps = 16 configuration (rows_per_block = 8).
+      for (const int cfg : wide_cfgs) {
+        const std::string ctag = std::string(attention_rows_cfg_name(cfg)) + " " + shape + ptag;
+        for (const int R : {1, 4, 5, 8, 12, 16}) {
+          run_chain(cfg, R, 0);
+          const size_t n = size_t(R) * qw;
+          const Vec got = down(dout, n);
+          expect("rows kernel, " + ctag + " rows " + std::to_string(R) + " vs f64", got,
+                 Vec(want.begin(), want.begin() + ptrdiff_t(n)), tol);
+          expect_same_bits("rows kernel, " + ctag + " rows " + std::to_string(R) + " == max_warps=8", got,
+                           Vec(base16.begin(), base16.begin() + ptrdiff_t(n)));
+        }
+        // After rows = 16 above, partials past each row's used splits stay untouched (0xFFFFFFFFu).
+        {
+          std::vector<uint32_t> bits(part_n);
+          CK(cuda_copy(bits.data(), part, part_n * sizeof(float), cudaMemcpyDeviceToHost));
+          bool untouched = true;
+          for (int r = 0; r < kMost; ++r) {
+            const int used = attn_split_used(ctx + r + 1, splits);
+            for (int h = 0; h < nh; ++h)
+              for (int sp = used; sp < splits; ++sp)
+                for (int e = 0; e < hd + 2; ++e)
+                  untouched &= bits[((size_t(r) * nh + h) * splits + sp) * (hd + 2) + e] == 0xFFFFFFFFu;
+          }
+          std::printf("  %-4s rows kernel, %s: splits past each row's own left unwritten\n",
+                      untouched ? "ok" : "FAIL", ctag.c_str());
+          g_fail += !untouched;
+        }
+        // 16-row random tree: Gate 1 + Gate 4 vs max_warps = 8.
+        o.rows_mma_cfg = cfg;
+        CK(cudaMemset(part, 0xFF, part_n * sizeof(float)));
+        attention_split(dq, kv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L, 0, 0,
+                        dtree);
+        const Vec got_tree = down(dout, want_tree.size());
+        expect("rows kernel, " + ctag + " 16-row tree vs f64", got_tree, want_tree, tol);
+        expect_same_bits("rows kernel, " + ctag + " 16-row tree == max_warps=8", got_tree, base_tree);
+      }
+    }
+  }
+  // FP8 G = 16 at max_warps = 16 (q in binary16 and in e4m3): 0-ULP bit-identical to max_warps = 8.
+  const int fp8_cfg = attention_rows_cfg_index("16w0b2s");
+  if (fp8_cfg > 0 && attention_rows_cfg_compiled(fp8_cfg, kv_storage::KvFormat::fp8, hd)) {
+    const RowsCache fp8_cache(total, nkv, hd, true);
+    std::vector<void*> fbufs;
+    const KvRef fkv = fp8_cache.up(1, total, fbufs);
+    for (const bool q8 : {false, true}) {
+      KernelOptions o = opts(TL);
+      o.rows_mma = true;
+      o.rows_mma_from = 0;
+      o.rows_mma_q8 = q8;
+      o.fp8_mma = q8 && cc >= 90;
+      Launch L = TL;
+      L.opt = &o;
+      o.rows_mma_cfg = 0;
+      attention_split(dq, fkv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L);
+      const Vec base = down(dout, want.size());
+      o.rows_mma_cfg = fp8_cfg;
+      attention_split(dq, fkv, nh, nkv, hd, kMost, true, 0, scale, P, nullptr, 0, dout, qw, part, splits, L);
+      expect_same_bits(std::string("rows kernel, 16w0b2s fp8 hd 128 G 16") + (q8 ? " q in e4m3" : "") +
+                           " 16 rows == max_warps=8",
+                       down(dout, want.size()), base);
+    }
+    for (void* p : fbufs) CK(cudaFree(p));
+  }
+  for (void* p : std::initializer_list<void*>{dK, dV, dKs, dVs, dq, dout, part, dtree, P}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 // k_attention_rows_mma with its (row, query head) pairs packed in its warps' columns, every row on it
@@ -4223,6 +4404,10 @@ void test_attention_rows_configs() {
     rows_configs_case(128, 4, 8, 2000, 0, naming, cc);    // two rows a warp
     rows_configs_case(256, 6, 4, 3000, 900, naming, cc);  // a sliding window
   }
+  // Muse Glimmer 1.5 global shape (nh=32, nkv=2, G=16, hd=128, NVFP4 & FP8): max_warps=16 (rows_per_block=8) vs
+  // default max_warps=8 (rows_per_block=4) and float64 ops::attend_range (Gate 1 + Gate 4).
+  rows_nvfp4_g16_wide_warps_case(1020, kRoundSplits, cc);  // crosses 1024 keys (8 vs 9 splits in one 8-row block)
+  rows_nvfp4_g16_wide_warps_case(300, 3, cc);              // tens of 16-key tiles per split (2- and 3-stage pipeline)
   int counts = 0;
   for (int i = 0; i < tables::kRoundSplitsRuleCount; ++i) {
     const auto& r = tables::kRoundSplitsRules[i];
