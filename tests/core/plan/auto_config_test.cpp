@@ -1,14 +1,17 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: which K/V formats a
-// level allows, the order they are tried in, which one a machine's quotes take, and where block drafters nobody named
-// stay.
+// --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: the model a record
+// is of, which K/V formats a level allows, the order they are tried in, which one a machine's quotes take, and where
+// block drafters nobody named stay.
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "core/interfaces/model.h"
 #include "core/plan/auto_config.h"
 #include "tests/common/check.h"
 
 using namespace flyx::plan;
+using flyx::interfaces::LayerBlocks;
 using flyx::kv_storage::KvFormat;
 using flyx::test::check;
 
@@ -16,7 +19,71 @@ namespace {
 
 constexpr int kFull = 262144;
 constexpr uint64_t kMiB = 1 << 20;
-constexpr ModelShape kModel{"arch", 5120}, kKin{"arch", 2560}, kOther{"other", 5120};
+constexpr ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}, kOther{"other", 5120};
+// The models measured, as model_shape reads them.
+constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+
+// A model as model_shape reads it: its blocks, and each layer's mixer and FFN among them.
+class Described final : public flyx::interfaces::Model {
+ public:
+  Described(int hidden, std::vector<flyx_block> blocks, std::vector<LayerBlocks> layers)
+      : blocks_(std::move(blocks)), layers_(std::move(layers)) {
+    desc_.hidden = hidden;
+    desc_.n_blocks = int32_t(blocks_.size());
+    desc_.blocks = blocks_.data();
+  }
+  Described(const Described&) = delete;
+  Described& operator=(const Described&) = delete;
+  const flyx_model_desc& desc() const override { return desc_; }
+  int target_layers() const override { return int(layers_.size()); }
+  LayerBlocks layer_blocks(int layer) const override { return layers_[size_t(layer)]; }
+  int drafters() const override { return 0; }
+  const char* drafter_name(int) const override { return "none"; }
+  const char* drafter() const override { return "none"; }
+  std::vector<int> draft_widths(int) const override { return {}; }
+  int block_drafts(int) const override { return 0; }
+  int trained_ctx() const override { return 0; }
+  KvFormat default_kv_format() const override { return KvFormat::fp8; }
+  std::vector<flyx_node> prefill_program() const override { return {}; }
+  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+
+ private:
+  flyx_model_desc desc_{};
+  std::vector<flyx_block> blocks_;
+  std::vector<LayerBlocks> layers_;
+};
+
+flyx_block block_of(int32_t kind) {
+  flyx_block b{};
+  b.kind = kind;
+  return b;
+}
+
+// window 0: over the whole context
+flyx_block attention(int heads, int kv_heads, int head_dim, int window = 0) {
+  flyx_block b = block_of(FLYX_BLOCK_ATTN);
+  b.attn.n_heads = heads;
+  b.attn.n_kv = kv_heads;
+  b.attn.head_dim = head_dim;
+  b.attn.window = window;
+  return b;
+}
+
+flyx_block relative_attention(int heads, int kv_heads, int head_dim, int window = 0) {
+  flyx_block b = block_of(FLYX_BLOCK_REL_ATTN);
+  b.rel_attn.n_heads = heads;
+  b.rel_attn.n_kv = kv_heads;
+  b.rel_attn.head_dim = head_dim;
+  b.rel_attn.window = window;
+  return b;
+}
+
+// `layers` layers, every fourth of mixer 1 and the others of mixer 0, each with FFN 2.
+std::vector<LayerBlocks> every_fourth(int layers) {
+  std::vector<LayerBlocks> out;
+  for (int l = 0; l < layers; ++l) out.push_back({l % 4 == 3 ? 1 : 0, 2});
+  return out;
+}
 
 // Measured and checked to the full context; the other model of the architecture not checked, and worse.
 constexpr KvSetup kFp8{KvFormat::fp8, false}, kCopy{KvFormat::fp8, true}, kNvfp4{KvFormat::nvfp4, false};
@@ -46,6 +113,40 @@ SetupQuote quote(int ctx, double start_ms, double end_ms, bool all_on_gpu, uint6
   return {ctx, ctx, start_ms, end_ms, off_start, off_end, all_on_gpu};
 }
 
+// A model's shape from its description: the measured models take their records, another model of the architecture
+// as wide but of other layers or attention does not.
+void test_model_shape() {
+  const flyx_block gdn = block_of(FLYX_BLOCK_GDN), mlp = block_of(FLYX_BLOCK_MLP);
+  // Qwen3.8-27B: gated delta nets, every fourth layer of attention.
+  const Described qwen38(5120, {gdn, attention(24, 4, 256), mlp}, every_fourth(64));
+  const ModelShape qwen38_shape = model_shape("qwen35", qwen38);
+  check(qwen38_shape == kQwen38, "Qwen3.8-27B's shape: its layers, and its attention's heads and head dim");
+  check(kv_precision(AutoLevel::kDefault, qwen38_shape, kNvfp4, kFp8, kFull).verified,
+        "Qwen3.8-27B's records, verified to its full context");
+  const Described shallower(5120, {gdn, attention(24, 4, 256), mlp}, every_fourth(48));
+  const ModelShape kin = model_shape("qwen35", shallower);
+  check(!kv_precision(AutoLevel::kDefault, kin, kNvfp4, kFp8, kFull).allowed &&
+            kv_precision(AutoLevel::kAggressive, kin, kNvfp4, kFp8, kFull).allowed,
+        "another Qwen3.5 as wide, of fewer layers: its architecture's records, aggressive alone");
+  // Muse-Glimmer-1.5-30B: sliding layers, every fourth over the whole context (the sliding ones given other heads here,
+  // which the shape passes over).
+  const flyx_block sliding = attention(16, 8, 64, 2048), global = attention(32, 2, 128);
+  const Described muse(6656, {sliding, global, mlp}, every_fourth(52));
+  const ModelShape muse_shape = model_shape("muse-glimmer", muse);
+  check(muse_shape == kMuse && draft_tokens(muse_shape, "dflash2") > 0,
+        "Muse-Glimmer-1.5-30B's shape, past its sliding layers: its DFlash2 rounds");
+  const Described muse_kin(6656, {sliding, global, mlp}, every_fourth(40));
+  check(draft_tokens(model_shape("muse-glimmer", muse_kin), "dflash2") == 0, "another Muse Glimmer's rounds: none");
+  // The heads of the first layer over the whole context, past a sliding one of other heads; the most experts of any.
+  flyx_block few = block_of(FLYX_BLOCK_MOE), many = block_of(FLYX_BLOCK_MOE);
+  few.moe.n_experts = 16;
+  many.moe.n_experts = 64;
+  const Described relative(2048, {relative_attention(16, 8, 128, 1024), relative_attention(32, 4, 64), few, many, gdn},
+                           {{0, 2}, {4, 3}, {1, 2}, {1, 3}});
+  check(model_shape("arch", relative) == ModelShape{"arch", 2048, 4, 32, 4, 64, 64},
+        "relative attention past a sliding layer and a gated delta net, two MoE layers");
+}
+
 void test_levels() {
   AutoLevel level = AutoLevel::kDefault;
   check(parse_auto_level("aggressive", &level) && level == AutoLevel::kAggressive && !parse_auto_level("fast", &level),
@@ -61,6 +162,13 @@ void test_levels() {
         "a model measured but not verified: aggressive alone");
   check(!allowed(kD, {"arch", 64}, 1024, kVerified) && allowed(kA, {"arch", 64}, 1024, kVerified),
         "another model of the architecture: aggressive alone");
+  for (int ModelShape::*field : {&ModelShape::layers, &ModelShape::heads, &ModelShape::kv_heads,
+                                 &ModelShape::head_dim, &ModelShape::experts}) {
+    ModelShape kin = kModel;
+    kin.*field += 8;
+    check(!allowed(kD, kin, 1024, kVerified) && allowed(kA, kin, 1024, kVerified),
+          "as wide as the model verified, other layers, heads, K/V heads, head dim or experts: aggressive alone");
+  }
   check(!allowed(kA, kOther, 1024, kVerified), "an architecture never measured: at no level");
   const std::vector<PrecisionRecord> lossy = {{kModel, kNvfp4, 0.012, 0, kFull, kFull}};
   const std::vector<PrecisionRecord> noisy = {{kModel, kNvfp4, 0.012, 0.013, kFull, kFull}};
@@ -92,8 +200,14 @@ void test_levels() {
                                                  {kModel, kFp8, 0.001, 0, kFull, kFull}};
   check(kv_precision(kA, {"arch", 64}, kNvfp4, kFp8, 1024, kin_base).why.find("0.0060 more") != std::string::npos,
         "another model's record: the base of its own runs");
+  const auto whole = [](const ModelShape& m) {
+    return !m.arch.empty() && m.hidden > 0 && m.layers > 0 && m.heads > 0 && m.kv_heads > 0 && m.head_dim > 0;
+  };
   for (const PrecisionRecord& r : precision_records())
-    check(r.kl > 0 && r.measured_ctx > 0 && r.verified_ctx >= 0 && !r.model.arch.empty(), "a record is a measurement");
+    check(r.kl > 0 && r.measured_ctx > 0 && r.verified_ctx >= 0 && whole(r.model),
+          "a record is a measurement, of a model's whole shape");
+  for (const DraftRecord& r : draft_records())
+    check(r.tokens_per_round >= 1 && whole(r.model), "a drafter's record is a measurement, of a model's whole shape");
 }
 
 void test_setups() {
@@ -113,7 +227,7 @@ void test_setups() {
             "FP8 K/V | binary16 K/V? | FP8 K/V in host memory read through a 2-bit copy | NVFP4 K/V",
         "the lossy setups in order of their measured loss");
   SetupFacts qwen38 = facts(AutoLevel::kAggressive);
-  qwen38.model = {"qwen35", 5120};
+  qwen38.model = kQwen38;
   check(names(load_setups(qwen38)) ==
             "FP8 K/V | binary16 K/V? | NVFP4 K/V | FP8 K/V in host memory read through a 2-bit copy",
         "Qwen3.8-27B's records, aggressive: NVFP4 K/V adds 0.0024 to FP8's KL, the copy 0.0105");
@@ -265,6 +379,9 @@ void test_block_drafters() {
   check(draft_tokens(kModel, "dflash2", rounds) == 2.9 && draft_tokens(kModel, "mtp+dflash2", rounds) == 0 &&
             draft_tokens(kOther, "dflash2", rounds) == 0 && draft_tokens(kModel, "", rounds) == 1,
         "a round's tokens: the least measured on the model with those drafters, a token without one");
+  ModelShape as_wide = kModel;
+  as_wide.experts = 128;
+  check(draft_tokens(as_wide, "dflash2", rounds) == 0, "another model of the architecture as wide: none measured");
   const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false};
   SetupFacts f = facts();
   f.kv_given = true;
@@ -358,6 +475,7 @@ void test_block_drafters() {
 }  // namespace
 
 int main() {
+  test_model_shape();
   test_levels();
   test_setups();
   test_search();

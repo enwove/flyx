@@ -28,6 +28,10 @@
 
 #include "flyx/kv_storage.h"
 
+namespace flyx::interfaces {
+class Model;
+}
+
 namespace flyx::plan {
 
 // How much precision --auto may give for speed or context.
@@ -41,12 +45,20 @@ inline constexpr double kDefaultMostKl = 0.01, kAggressiveMostKl = 0.03;
 bool parse_auto_level(std::string_view word, AutoLevel* out);
 const char* auto_level_name(AutoLevel level);
 
-// The model a loss was measured on: its fine-tunes and its quantizations have the same shape and share the record.
+// The model a measurement was taken on (model_shape): its fine-tunes and its quantizations have the same shape and
+// share its records, as does another model of the architecture only where every field below is the same.
 struct ModelShape {
   std::string_view arch;  // ModelFile::arch
   int hidden = 0;         // flyx_model_desc::hidden
+  int layers = 0;         // interfaces::Model::target_layers
+  // Of its first layer that attends over the whole context (the caches a K/V format is measured on): the query heads,
+  // the K/V heads and the head dim
+  int heads = 0, kv_heads = 0, head_dim = 0;
+  int experts = 0;  // the routed experts of its MoE layers, the most of any (0: none)
   bool operator==(const ModelShape&) const = default;
 };
+// The shape of `model`, from its description and its layers' blocks; `arch` names its architecture.
+ModelShape model_shape(std::string_view arch, const interfaces::Model& model);
 
 // How a session's K/V is kept and read.  copy: the positions the GPU does not keep lie in host memory and are read
 // through a 2-bit copy of the caches on the GPU, each row's most attended pairs from the caches themselves

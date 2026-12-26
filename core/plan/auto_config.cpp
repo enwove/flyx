@@ -5,26 +5,34 @@
 #include <cstdio>
 #include <utility>
 
+#include "core/interfaces/model.h"
+
 namespace flyx::plan {
 namespace {
 
 using kv_storage::KvFormat;
 
+// The models measured.  Qwen3.8-27B: 64 layers (48 gated delta nets, 16 of attention), 24 query heads over 4 K/V heads
+// of 256, an MLP in each layer.  Muse-Glimmer-1.5-30B: 52 layers, 32 query heads over 2 K/V heads of 128, an MLP in
+// each layer.
+constexpr ModelShape kQwen38_27B{"qwen35", 5120, 64, 24, 4, 256, 0};
+constexpr ModelShape kMuseGlimmer30B{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+
 // Qwen3.8-27B: the 256K coding prompt and War and Peace, 8,192 positions from 236,000 tokens on.
 constexpr PrecisionRecord kRecords[] = {
-    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.01431, 0.00777, 244192, 262144, "code"},
-    {{"qwen35", 5120}, {KvFormat::fp8, false}, 0.00245, 0.00201, 244192, 262144, "prose"},
-    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.02476, 0.00777, 244192, 262144, "code"},
-    {{"qwen35", 5120}, {KvFormat::fp8, true}, 0.00442, 0.00201, 244192, 262144, "prose"},
-    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.01493, 0.00777, 244192, 262144, "code"},
-    {{"qwen35", 5120}, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
+    {kQwen38_27B, {KvFormat::fp8, false}, 0.01431, 0.00777, 244192, 262144, "code"},
+    {kQwen38_27B, {KvFormat::fp8, false}, 0.00245, 0.00201, 244192, 262144, "prose"},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.02476, 0.00777, 244192, 262144, "code"},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.00442, 0.00201, 244192, 262144, "prose"},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01493, 0.00777, 244192, 262144, "code"},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
 };
 
 // Muse-Glimmer-1.5-30B with its DFlash2 drafter: the 256K coding prompt, 512 tokens, the least of the runs (UD-IQ3_XXS
 // with the Q4_K_M drafter on an RTX 5080: 3.28 to 3.57 a round; INT4-Q4_K with its own drafter: RTX 3090 3.68, RTX 4090
 // 5.06, RTX 5090 4.06; NVFP4 on the RTX 5090 3.90).
 constexpr DraftRecord kDraftRecords[] = {
-    {{"muse-glimmer", 6656}, "dflash2", 3.28, "code"},
+    {kMuseGlimmer30B, "dflash2", 3.28, "code"},
 };
 
 std::string kv_name(const KvSetup& kv) {
@@ -51,6 +59,28 @@ bool parse_auto_level(std::string_view word, AutoLevel* out) {
 }
 
 const char* auto_level_name(AutoLevel level) { return level == AutoLevel::kAggressive ? "aggressive" : "default"; }
+
+ModelShape model_shape(std::string_view arch, const interfaces::Model& model) {
+  const flyx_model_desc& d = model.desc();
+  ModelShape shape{arch, d.hidden, model.target_layers()};
+  const auto block = [&](int32_t i) -> const flyx_block* { return i >= 0 && i < d.n_blocks ? &d.blocks[i] : nullptr; };
+  const auto attention = [&](int heads, int kv_heads, int head_dim, int window) {
+    if (window != 0 || shape.heads > 0) return;  // a sliding window, or a layer after the first over the whole context
+    shape.heads = heads;
+    shape.kv_heads = kv_heads;
+    shape.head_dim = head_dim;
+  };
+  for (int layer = 0; layer < shape.layers; ++layer) {
+    const interfaces::LayerBlocks blocks = model.layer_blocks(layer);
+    if (const flyx_block* m = block(blocks.mixer); m && m->kind == FLYX_BLOCK_ATTN)
+      attention(m->attn.n_heads, m->attn.n_kv, m->attn.head_dim, m->attn.window);
+    else if (m && m->kind == FLYX_BLOCK_REL_ATTN)
+      attention(m->rel_attn.n_heads, m->rel_attn.n_kv, m->rel_attn.head_dim, m->rel_attn.window);
+    if (const flyx_block* f = block(blocks.ffn); f && f->kind == FLYX_BLOCK_MOE)
+      shape.experts = std::max(shape.experts, int(f->moe.n_experts));
+  }
+  return shape;
+}
 
 std::span<const PrecisionRecord> precision_records() { return kRecords; }
 

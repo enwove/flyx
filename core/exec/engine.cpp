@@ -1204,7 +1204,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   plan::SetupFacts facts;
   facts.level = opt_.auto_level;
-  facts.model = {file_.arch(), model_->desc().hidden};
+  facts.model = plan::model_shape(file_.arch(), *model_);
   facts.ctx = asked_ctx();
   facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
   facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
