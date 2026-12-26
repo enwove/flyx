@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <vector>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
@@ -3230,11 +3231,15 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
-// The down projection's original tile where K <= 512 on Q8_0 and NVFP4 planes (moe_blocks_impl.cuh
-// k_moe_blocks_q8_dp4a_half: half a warp a column group, the tree 1, 2, 4, 8 then + 0.f), K = 512 (Qwen4-35B-A3B's I),
-// 256 and 128, over H of 2048, 27 and 131 (a warp's two column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows
-// each pair's down row the bits it has alone (R = 1), those of every forced full-warp configuration and those of the
-// experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the 8-bit inputs.
+// The down projection's half-warp tile where K <= 512 (moe_blocks_impl.cuh k_moe_blocks_q8_dp4a_half: half a warp a
+// column group of C in {1, 2, 4} outputs, 2*C/warp, the tree 1, 2, 4, 8 then + 0.f) across default 32-value
+// tables-free types (Q8_0, NVFP4, IQ4_NL, Q4_0, Q5_0) and, with FLYX_TUNE_CANDIDATES=1, 256-value kMoeDp4aTypes
+// (IQ3_XXS, Q4_K, IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS): K = 512 (Qwen4-35B-A3B's I), 256 (and 128 for 32-value types),
+// over H of 2048, 27 and 131 (a warp's column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows each pair's down
+// row the bits it has alone (R = 1), those of full-warp (moe_down_half=off and every forced moe_dp4a config), those of
+// every compiled half-warp C in {1, 2, 4} with both PDL_PRELOAD=false (grouped=0) and PDL_PRELOAD=true (grouped=4),
+// and those of experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the
+// 8-bit inputs.
 void test_moe_down_half_warp() {
   constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 512, kPad = 64;
   constexpr int M = R * top_k;
@@ -3262,13 +3267,37 @@ void test_moe_down_half_warp() {
   sc.q8_s = dev<float>(sc.stage_elems / 16);
   auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
 
-  for (const bool nvfp4 : {false, true}) {
-    const int dtype = nvfp4 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_GGML_Q8_0;
-    const char* name = nvfp4 ? "NVFP4" : "Q8_0";
+  struct HalfCase {
+    int dtype;
+    std::vector<int> ks;
+    std::vector<int> hs;
+  };
+  const HalfCase cases[] = {
+      {FLYX_DT_GGML_Q8_0, {512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_NVFP4, {512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_IQ4_NL, {512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q4_0, {512, 128}, {27, 131}},
+      {FLYX_DT_GGML_Q5_0, {512, 128}, {27, 131}},
+      {FLYX_DT_GGML_IQ3_XXS, {512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q4_K, {512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_IQ3_S, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_S, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_XXS, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_XS, {512, 256}, {27, 131}},
+  };
+
+  for (const HalfCase& hc : cases) {
+    const int dtype = hc.dtype;
+    bool any_half = false;
+    for (int c : {1, 2, 4})
+      if (moe_down_half_compiled(dtype, c)) any_half = true;
+    if (!any_half) continue;
+    const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+    const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
     KernelOptions base_opts = opts(TL);
     if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
-    for (const int K : {512, 256, 128}) {
-      for (const int H : {2048, 27, 131}) {
+    for (const int K : hc.ks) {
+      for (const int H : hc.hs) {
         seed("moe_down_half_warp_weights", dtype, K, H);
         const int ld_act = K + 3;
         const size_t n_w = size_t(E) * H * K;
@@ -3300,11 +3329,11 @@ void test_moe_down_half_warp() {
           scales_stride = size_t(H) * K / 16;
         } else {
           const BlockType& bt = block_type(dtype);
-          const std::vector<uint8_t> raw = random_blocks(bt, n_w / 32);
+          const BlockLayout l = blocks_layout(dtype);
+          const std::vector<uint8_t> raw = random_blocks(bt, n_w / size_t(l.values));
           for (size_t i = 0; i < n_w; ++i) w_f64[i] = ops::ggml::value(dtype, raw.data(), i);
           dn.blk = up_blocks(dtype, raw, E * H);
           dn.blk.q8 = true;
-          const BlockLayout l = blocks_layout(dtype);
           data_stride = size_t(H) * K / l.values * l.stride;
           scales_stride = size_t(H) * K / l.values * l.scales * sizeof(uint16_t);
         }
@@ -3317,8 +3346,9 @@ void test_moe_down_half_warp() {
         for (int g = 0; g < E / G; ++g) {
           uint8_t* b = dev<uint8_t>(group_bytes);
           CK(cuda_copy(b, w_data + size_t(g) * G * data_stride, G * data_stride, cudaMemcpyDeviceToDevice));
-          CK(cuda_copy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
-                       cudaMemcpyDeviceToDevice));
+          if (scales_stride > 0)
+            CK(cuda_copy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
+                         cudaMemcpyDeviceToDevice));
           CK(cuda_copy(b + rs_off, rs + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
           bases[size_t(g)] = b;
         }
@@ -3332,9 +3362,10 @@ void test_moe_down_half_warp() {
         float* pairs_out = dev<float>(words + kPad);
         float* sum_out = dev<float>(size_t(R) * H);
         // Each pair's down row (down_buf) from rows [r0, r0 + rows), the weighted sum aside; kPad words past them.
-        auto run = [&](int r0, int rows, int cfg, bool grouped) {
+        auto run = [&](int r0, int rows, int cfg, int half_cfg, bool grouped, int grouped_in = 0) {
           KernelOptions o = base_opts;
           o.moe_dp4a = cfg;
+          o.moe_down_half = half_cfg;
           Launch l = TL;
           l.opt = &o;
           MoeScratch s = sc;
@@ -3345,14 +3376,24 @@ void test_moe_down_half_warp() {
           if (grouped) {
             if (!moe_grouped_dp4a_takes(dn, rows, top_k, K, &s, l)) return Vec{};
             moe_bank_down_grouped(act + p0 * ld_act, ld_act, dn, gt, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H,
-                                  false, &s, l);
+                                  false, &s, l, nullptr, grouped_in);
           } else {
-            moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l);
+            moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l,
+                     nullptr, grouped_in);
           }
           return down(pairs_out, n + kPad);
         };
+        auto check_tail = [&](const Vec& got, size_t n, const std::string& label) {
+          bool tail = got.size() == n + kPad;
+          for (size_t i = n; tail && i < got.size(); ++i) tail = std::isnan(got[i]);
+          if (!tail) {
+            std::printf("  FAIL %-48s\n", (label + ": wrote past the rows").c_str());
+            ++g_fail;
+          }
+          return tail;
+        };
         std::vector<Vec> alone(R);
-        for (int r = 0; r < R; ++r) alone[size_t(r)] = run(r, 1, -1, false);
+        for (int r = 0; r < R; ++r) alone[size_t(r)] = run(r, 1, -1, -1, false);
         // float64 on the 8-bit inputs: rs[e] sum_k w[e, n, k] x8[k].
         Vec want(words);
         for (int p = 0; p < M; ++p) {
@@ -3374,30 +3415,55 @@ void test_moe_down_half_warp() {
           Vec each;
           for (int r = 0; r < rows; ++r)
             each.insert(each.end(), alone[size_t(r)].begin(), alone[size_t(r)].begin() + ptrdiff_t(top_k) * H);
-          const Vec got = run(0, rows, -1, false);
+          const Vec got = run(0, rows, -1, -1, false);
           const std::string rt = tag + " R=" + std::to_string(rows);
-          // Nothing past the pairs' rows: the padding keeps its 0xff bytes.
-          bool tail = got.size() == n + kPad;
-          for (size_t i = n; tail && i < got.size(); ++i) tail = std::isnan(got[i]);
+          const bool tail = check_tail(got, n, rt);
           std::printf("  %-4s %-48s\n", tail ? "ok" : "FAIL", (rt + ": nothing past the rows").c_str());
-          if (!tail) ++g_fail;
           const Vec rows_got(got.begin(), got.begin() + ptrdiff_t(n));
           expect_bits(rt + " == each row alone", rows_got, each);
           expect(rt + " vs float64", rows_got, Vec(want.begin(), want.begin() + ptrdiff_t(n)), 5e-5);
-          // The forced configurations keep the full-warp tile (moe_dp4a_tile): the same bits.
-          for (int v = 0; v < kMoeDp4aConfigCount; ++v) {
-            if (v == tables::kMoeDp4aOriginal || !moe_dp4a_compiled(dtype, v, false, rows, true)) continue;
-            const Vec forced = run(0, rows, v, false);
-            expect_bits(rt + " == full warp " + moe_dp4a_name(v), rows_got,
-                        Vec(forced.begin(), forced.begin() + ptrdiff_t(n)));
-          }
-          const Vec grp = run(0, rows, -1, true);
+          // Full-warp explicit off switch (moe_down_half=off).
+          const Vec off_got = run(0, rows, 0, 0, false);
+          expect_bits(rt + " == full warp off", rows_got, Vec(off_got.begin(), off_got.begin() + ptrdiff_t(n)));
+          // Default grouped (ExpertGroupTable, grouped_in=0 -> PDL_PRELOAD=false for rows > 1).
+          const Vec grp = run(0, rows, -1, -1, true, 0);
           if (grp.empty()) {
             std::printf("  FAIL %-48s\n", (rt + ": grouped experts not taken").c_str());
             ++g_fail;
           } else {
+            check_tail(grp, n, rt + " grouped");
             expect_bits(rt + " grouped (G=" + std::to_string(G) + ") == unified",
                         Vec(grp.begin(), grp.begin() + ptrdiff_t(n)), rows_got);
+          }
+          // Every compiled half-warp C in {1, 2, 4}: unified (grouped_in=0 -> PDL_PRELOAD=false for R>1;
+          // grouped_in=4 -> PDL_PRELOAD=true reusing sc.tasks) and grouped (ExpertGroupTable + PDL_PRELOAD=true).
+          for (const int c : {1, 2, 4}) {
+            if (!moe_down_half_compiled(dtype, c)) continue;
+            const std::string ct = rt + " half=" + moe_down_half_name(c);
+            const Vec h0 = run(0, rows, -1, c, false, 0);
+            check_tail(h0, n, ct);
+            expect_bits(ct + " == default", Vec(h0.begin(), h0.begin() + ptrdiff_t(n)), rows_got);
+            if (rows > 1) {
+              const Vec h_pdl = run(0, rows, -1, c, false, 4);
+              check_tail(h_pdl, n, ct + " pdl");
+              expect_bits(ct + " pdl == default", Vec(h_pdl.begin(), h_pdl.begin() + ptrdiff_t(n)), rows_got);
+            }
+            const Vec h_grp = run(0, rows, -1, c, true, rows > 1 ? 4 : 0);
+            if (h_grp.empty()) {
+              std::printf("  FAIL %-48s\n", (ct + ": grouped experts not taken").c_str());
+              ++g_fail;
+            } else {
+              check_tail(h_grp, n, ct + " grouped");
+              expect_bits(ct + " grouped (G=" + std::to_string(G) + ") == default",
+                          Vec(h_grp.begin(), h_grp.begin() + ptrdiff_t(n)), rows_got);
+            }
+          }
+          // The forced configurations keep the full-warp tile (moe_dp4a_tile): the same bits.
+          for (int v = 0; v < kMoeDp4aConfigCount; ++v) {
+            if (v == tables::kMoeDp4aOriginal || !moe_dp4a_compiled(dtype, v, false, rows, true)) continue;
+            const Vec forced = run(0, rows, v, -1, false);
+            expect_bits(rt + " == full warp " + moe_dp4a_name(v), rows_got,
+                        Vec(forced.begin(), forced.begin() + ptrdiff_t(n)));
           }
         }
         for (const uint8_t* b : bases) CK(cudaFree(const_cast<uint8_t*>(b)));
@@ -3407,7 +3473,7 @@ void test_moe_down_half_warp() {
           CK(cudaFree(const_cast<uint8_t*>(dn.s)));
         } else {
           CK(cudaFree(const_cast<uint8_t*>(dn.blk.data)));
-          CK(cudaFree(const_cast<uint16_t*>(dn.blk.scales)));
+          if (dn.blk.scales) CK(cudaFree(const_cast<uint16_t*>(dn.blk.scales)));
         }
       }
     }

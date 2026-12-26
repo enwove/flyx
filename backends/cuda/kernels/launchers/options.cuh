@@ -62,6 +62,10 @@ struct KernelOptions {
                               // numbers; -1: moe_bf16_pass's default, the GPU table's: gemm_tuning_moe_bf16_k64)
   int moe_dp4a = -1;          // measurement: every packed expert dp4a GEMM of a type that compiles it in this
                               // configuration (moe_dp4a_name); -1: the tables' rules (moe_gate_up_dp4a)
+  int moe_down_half = -1;     // measurement: half-warp packed expert dp4a down tile (k_moe_blocks_q8_dp4a_half,
+                              // K <= 512): -1 default (C = 2 on original 32-value tables-free types, full-warp
+                              // elsewhere), 0 off (force full-warp), or 1/2/4 columns per half-warp (2/4/8 outputs
+                              // per warp; requires FLYX_TUNE_CANDIDATES=ON)
   bool side_stream = true;    // a round's narrow GEMMs of a stack on the launch's side stream (gemm_blocks_staged_runs)
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and/or up's adapter products, for ranks <= 32 (LoraGlu)

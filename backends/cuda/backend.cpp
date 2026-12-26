@@ -656,6 +656,33 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.moe_dp4a == def.kernels.moe_dp4a) return "";
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
+      {"moe_down_half",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == moe_down_half_name(-1)) {
+           o->kernels.moe_down_half = -1;
+           return true;
+         }
+         if (val == moe_down_half_name(0)) {
+           o->kernels.moe_down_half = 0;
+           return true;
+         }
+         for (int c : {1, 2, 4}) {
+           if (val != moe_down_half_name(c)) continue;
+           for (int dtype : kMoeDp4aTypes)
+             if (!moe_down_half_compiled(dtype, c)) {
+               *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+               return false;
+             }
+           o->kernels.moe_down_half = c;
+           return true;
+         }
+         *err = "bad value \"" + val + "\" for " + key;
+         return false;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.moe_down_half == def.kernels.moe_down_half) return "";
+         return std::string("moe_down_half=") + moe_down_half_name(o.kernels.moe_down_half);
+       }},
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
       {"side_ahead",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

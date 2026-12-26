@@ -134,6 +134,7 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
     auto run_wide = [&](int rounds_kind, const char* label) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
       options.moe_dp4a = -1;
+      options.moe_down_half = -1;
       Launch on = launch;
       on.round_rows = true;
       const float* in = nvfp4 ? act_f32 : x;
@@ -175,9 +176,10 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
       continue;
     }
     std::optional<uint64_t> ref_hash;
-    auto run_case = [&](int rounds_kind, int dp4a_cfg, const char* label, bool check_ref) {
+    auto run_case = [&](int rounds_kind, int dp4a_cfg, int down_half, const char* label, bool check_ref) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
       options.moe_dp4a = dp4a_cfg;
+      options.moe_down_half = down_half;
       const bool q8 = nvfp4 && rounds_kind == kNvfp4RoundsQ8;
       // q8 gate|up reads rows the norm staged (as rounds do); its down stages the activation itself.
       if (!down) {
@@ -225,17 +227,38 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
           status);
     };
     if (nvfp4) {
-      run_case(kNvfp4RoundsMma, -1, "mma", false);
-      run_case(kNvfp4RoundsVec, -1, "vec", false);
+      run_case(kNvfp4RoundsMma, -1, -1, "mma", false);
+      run_case(kNvfp4RoundsVec, -1, -1, "vec", false);
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
         const std::string name = c < 0 ? "q8" : (std::string("q8:") + moe_dp4a_name(c));
-        run_case(kNvfp4RoundsQ8, c, name.c_str(), true);
+        run_case(kNvfp4RoundsQ8, c, -1, name.c_str(), true);
+      }
+      if (down && K <= 32 * 16) {
+        run_case(kNvfp4RoundsQ8, 0, 0, "q8:full", true);
+        for (int hc : {1, 2, 4}) {
+          if (!moe_down_half_compiled(dtype, hc)) continue;
+          const std::string name = std::string("q8:half") + moe_down_half_name(hc);
+          run_case(kNvfp4RoundsQ8, -1, hc, name.c_str(), true);
+        }
       }
     } else {
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
-        run_case(kNvfp4RoundsMma, c, moe_dp4a_name(c), true);
+        run_case(kNvfp4RoundsMma, c, -1, moe_dp4a_name(c), true);
+      }
+      if (down && K <= 32 * 16) {
+        bool any_half = false;
+        for (int hc : {1, 2, 4})
+          if (moe_down_half_compiled(dtype, hc)) any_half = true;
+        if (any_half) {
+          run_case(kNvfp4RoundsMma, 0, 0, "full", true);
+          for (int hc : {1, 2, 4}) {
+            if (!moe_down_half_compiled(dtype, hc)) continue;
+            const std::string name = std::string("half") + moe_down_half_name(hc);
+            run_case(kNvfp4RoundsMma, -1, hc, name.c_str(), true);
+          }
+        }
       }
     }
     std::fflush(stdout);
@@ -315,7 +338,9 @@ void bench_moe(int argc, char** argv) {
               "SiTU apart), every call staging its rows: `wide` 8-bit inputs (NVFP4: moe_nvfp4_rounds=q8), `mma` "
               "NVFP4 on bf16 inputs (moe_nvfp4_rounds=mma).\n"
               "K rounds up to each format's block alignment (256-weight blocks: next multiple of 256; Q4_1/Q5_1: 128; "
-              "NVFP4: 64; 32-weight blocks: 32). Every dp4a variant is verified bit-identical on route set 0.\n"
+              "NVFP4: 64; 32-weight blocks: 32). For down with K <= 512, full and compiled half1/half2/half4 sweep "
+              "k_moe_blocks_q8_dp4a_half (C in {1, 2, 4} outputs/half-warp). Every dp4a variant is verified "
+              "bit-identical on route set 0.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s  checksum          "
               "check\n",
               shape.label, shape.E, shape.top, shape.H, shape.I, driver);

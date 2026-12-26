@@ -269,6 +269,8 @@ const char* moe_dp4a_name(int cfg);
 bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, bool is_down = false);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 int moe_down_dp4a(int tuning, int dtype, int rows);
+const char* moe_down_half_name(int cfg);
+bool moe_down_half_compiled(int dtype, int c);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
