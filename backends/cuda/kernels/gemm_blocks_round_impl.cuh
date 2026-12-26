@@ -205,13 +205,20 @@ struct RoundColumns {
           }
 #pragma unroll
           for (int c = 0; c < C; ++c) {
-            // the first 16 values; the last 16 go on in the same sum, or, sub-groups of 16, in a sum of their own
-            int s0 = kMagicBits;
+            // the first 16 values; the last 16 go on in the same sum, or, sub-groups of 16, in a sum of their own.
+            // |s| <= 32 * 128 * 127 = 520,192 < 2^22: sm_86+ native I2FP (__int2float_rn via mma_sum_float) is
+            // bit-identical to __int_as_float(s + kMagicBits) - kMagic (including +0.0f for s == 0).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+            constexpr int kSumInit = 0;
+#else
+            constexpr int kSumInit = kMagicBits;
+#endif
+            int s0 = kSumInit;
             s0 = __dp4a(int(w[c][0]), int(x0.x), s0);
             s0 = __dp4a(int(w[c][1]), int(x0.y), s0);
             s0 = __dp4a(int(w[c][2]), int(x0.z), s0);
             s0 = __dp4a(int(w[c][3]), int(x0.w), s0);
-            int s1 = SUB == 32 ? s0 : kMagicBits;
+            int s1 = SUB == 32 ? s0 : kSumInit;
             s1 = __dp4a(int(w[c][4]), int(x1.x), s1);
             s1 = __dp4a(int(w[c][5]), int(x1.y), s1);
             s1 = __dp4a(int(w[c][6]), int(x1.z), s1);
@@ -220,12 +227,12 @@ struct RoundColumns {
               s0 = s1;
             }
             float& ac = acc[r][c];
-            ac = fmaf(__int_as_float(s0) - kMagic, dx * f[c][0], ac);
+            ac = fmaf(mma_sum_float(s0), dx * f[c][0], ac);
             if constexpr (MINS) {
               ac = fmaf(SUB == 16 ? ds.x : ds.x + ds.y, m[c][0], ac);
             }
             if constexpr (SUB == 16) {
-              ac = fmaf(__int_as_float(s1) - kMagic, dx * f[c][1], ac);
+              ac = fmaf(mma_sum_float(s1), dx * f[c][1], ac);
               if constexpr (MINS) ac = fmaf(ds.y, m[c][1], ac);
             }
           }
@@ -1609,14 +1616,14 @@ struct WarpsType<FIQ4_XS> {
 };
 // Q4_K and Q5_K (FIVE: the fifth code bits): the nibbles of the group pair c (low: group 2 c) at QS + 32 c, a lane's
 // 8 bytes of each pair it needs; Q5_K's fifth bits (bit G of byte j: value j of group G) at 16, a lane's 8 bytes; the
-// block's first 16 bytes: d, dmin and the packed scales and minimums.
+// block's first 16 bytes: raw d, dmin and packed scales/minimums (decoded in factors() so load() never stalls on head
+// before the remaining W loads issue).
 template <class F, bool FIVE, int QS>
 struct WarpsTypeK4 {
   static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = false;
   template <int Q>
   struct Raw {
-    uint32_t q[Q], high[2], groups[Q / 2];
-    float d0, d1;
+    uint32_t q[Q], high[2], head[4];
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t*, size_t at, int G0, int t) {
@@ -1624,17 +1631,14 @@ struct WarpsTypeK4 {
     static_assert(kScalesInBlock<F> && F::kS0 == 0 && F::kS1 == 2, "d and dmin lead the block");
     Raw<Q> r;
     const uint8_t* p = W + at * F::kStride;
-    uint32_t head[4];
-    put(head, ld128(p));
+    put(r.head, ld128(p));
 #pragma unroll
     for (int k = 0; k < Q / 2; ++k) {
       const int c = G0 / 2 + k;
       put(r.q + 2 * k, ld64(p + QS + 32 * c + 8 * t));
-      r.groups[k] = k_groups(head, c);
     }
     if constexpr (FIVE) put(r.high, ld64(p + 16 + 8 * t));
     else r.high[0] = r.high[1] = 0u;
-    r.d0 = half_of(head[0] & 0xFFFFu), r.d1 = half_of(head[0] >> 16);
     return r;
   }
   template <int Q, class L>
@@ -1646,9 +1650,11 @@ struct WarpsTypeK4 {
     }
   }
   template <int Q>
-  static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int G, float* f, float* m) {  // F's
-    const uint32_t g = r.groups[i >> 1];
-    f[0] = r.d0 * float(byte_of(g, G & 1)), m[0] = -r.d1 * float(byte_of(g, 2 + (G & 1)));
+  static __device__ __forceinline__ void factors(const Raw<Q>& r, int, int G, float* f, float* m) {  // F's
+    uint32_t scale, minimum;
+    k_scale_min(r.head + 1, G, &scale, &minimum);
+    const float d0 = scale_bits<F>(r.head[0] & 0xFFFFu), d1 = scale_bits<F>(r.head[0] >> 16);
+    f[0] = d0 * float(scale), m[0] = -d1 * float(minimum);
   }
 };
 template <>
@@ -1657,14 +1663,15 @@ template <>
 struct WarpsType<FQ5_K> : WarpsTypeK4<FQ5_K, true, 48> {};
 // Q6_K: the groups of a half block h (4 of them: Q 4) take its low nibbles' rows 2 h and 2 h + 1 (groups c and c + 2
 // in one byte, groups c & 1 in the two rows; pair-major: a lane's 8 bytes of each in one load), its high bits at
-// 128 + 32 h (two a group), the signed scales of their 8 sub-groups of 16 at 192 + 8 h; d in the scales plane.
+// 128 + 32 h (two a group), the signed scales of their 8 sub-groups of 16 at 192 + 8 h; raw d in the scales plane
+// (converted in factors() so load() issues all global loads without stalling on D).
 template <>
 struct WarpsType<FQ6_K> {
   static constexpr bool kTakes = true, kRows8t = true, kUsesLocal = false;
   template <int Q>
   struct Raw {
     uint32_t low[4], high[2], scales[2];
-    float d0;
+    uint16_t d0_raw;
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
@@ -1675,7 +1682,7 @@ struct WarpsType<FQ6_K> {
     put(r.low, ld128(p + 64 * h + 16 * t));
     put(r.high, ld64(p + 128 + 32 * h + 8 * t));
     put(r.scales, ld64(p + 192 + 8 * h));
-    r.d0 = scale_at(D, at * FQ6_K::kScales);
+    r.d0_raw = D[at * FQ6_K::kScales];
     return r;
   }
   template <int Q, class L>
@@ -1689,10 +1696,11 @@ struct WarpsType<FQ6_K> {
   }
   template <int Q>
   static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {  // FQ6_K's
+    const float d0 = scale_bits<FQ6_K>(r.d0_raw);
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
       const int s = 2 * i + k;  // of the half block's
-      f[k] = r.d0 * float(int(int8_t(byte_of(r.scales[s >> 2], s & 3)))), m[k] = 0.f;
+      f[k] = d0 * float(int(int8_t(byte_of(r.scales[s >> 2], s & 3)))), m[k] = 0.f;
     }
   }
 };
@@ -1704,7 +1712,7 @@ struct WarpsType<FIQ2_S> {
   template <int Q>
   struct Raw {
     uint32_t rows[Q / 4], signs[Q / 4], qh[Q / 4], scales[Q / 4];
-    float d0;
+    uint16_t d0_raw;
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
@@ -1724,7 +1732,7 @@ struct WarpsType<FIQ2_S> {
       const uint4 tail = ld128(p + 64);
       r.qh[0] = tail.x, r.qh[1] = tail.y, r.scales[0] = tail.z, r.scales[1] = tail.w;
     }
-    r.d0 = 0.125f * scale_at(D, at * FIQ2_S::kScales);
+    r.d0_raw = D[at * FIQ2_S::kScales];
     return r;
   }
   template <int Q>
@@ -1740,9 +1748,10 @@ struct WarpsType<FIQ2_S> {
   }
   template <int Q>
   static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
+    const float d0 = 0.125f * scale_bits<FIQ2_S>(r.d0_raw);
     const uint32_t sc = byte_of(r.scales[i >> 2], i & 3);
-    f[0] = r.d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
-    f[1] = r.d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
+    f[0] = d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
+    f[1] = d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
   }
 };
 // IQ2_XS: quad-cooperative 64-bit loads per group (8-byte-aligned payload, 2.5 KB Q8Local, 0 row SMEM).
@@ -1752,7 +1761,7 @@ struct WarpsType<FIQ2_XS> {
   template <int Q>
   struct Raw {
     uint32_t q[Q / 2], scales[Q / 4];
-    float d0;
+    uint16_t d0_raw;
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
@@ -1767,7 +1776,7 @@ struct WarpsType<FIQ2_XS> {
       put(r.q + 2, ld64(p + 32 + 8 * t));
       put(r.scales, ld64(p + 64));
     }
-    r.d0 = 0.125f * scale_at(D, at * FIQ2_XS::kScales);
+    r.d0_raw = D[at * FIQ2_XS::kScales];
     return r;
   }
   template <int Q>
@@ -1783,9 +1792,10 @@ struct WarpsType<FIQ2_XS> {
   }
   template <int Q>
   static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
+    const float d0 = 0.125f * scale_bits<FIQ2_XS>(r.d0_raw);
     const uint32_t sc = byte_of(r.scales[i >> 2], i & 3);
-    f[0] = r.d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
-    f[1] = r.d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
+    f[0] = d0 * float(2 * (sc & 15u) + 1), m[0] = 0.f;
+    f[1] = d0 * float(2 * (sc >> 4) + 1), m[1] = 0.f;
   }
 };
 // IQ3_XXS: quad-cooperative row loads + 128-bit aux broadcast, decoded with 1 KB UnitLocal + negate_bits4.
@@ -1795,7 +1805,7 @@ struct WarpsType<FIQ3_XXS> {
   template <int Q>
   struct Raw {
     uint32_t rows[Q / 2], aux[Q];
-    float d0;
+    uint16_t d0_raw;
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
@@ -1811,7 +1821,7 @@ struct WarpsType<FIQ3_XXS> {
       put(r.aux, ld128(p + 64));
       put(r.aux + 4, ld128(p + 80));
     }
-    r.d0 = 0.25f * scale_at(D, at * FIQ3_XXS::kScales);
+    r.d0_raw = D[at * FIQ3_XXS::kScales];
     return r;
   }
   template <int Q>
@@ -1828,7 +1838,8 @@ struct WarpsType<FIQ3_XXS> {
   }
   template <int Q>
   static __device__ __forceinline__ void factors(const Raw<Q>& r, int i, int, float* f, float* m) {
-    f[0] = r.d0 * float(2 * (r.aux[i] >> 28) + 1), m[0] = 0.f;
+    const float d0 = 0.25f * scale_bits<FIQ3_XXS>(r.d0_raw);
+    f[0] = d0 * float(2 * (r.aux[i] >> 28) + 1), m[0] = 0.f;
   }
 };
 // IQ3_S: quad-cooperative row and sign loads, decoded with 2 KB Q8Local u32_rows + negate_bits4 (0 row SMEM).
@@ -1838,7 +1849,7 @@ struct WarpsType<FIQ3_S> {
   template <int Q>
   struct Raw {
     uint32_t rows[Q / 2], signs[Q / 4], ninth[Q / 4], scales;
-    float d0;
+    uint16_t d0_raw;
   };
   template <int Q>
   static __device__ __forceinline__ Raw<Q> load(const uint8_t* W, const uint16_t* D, size_t at, int G0, int t) {
@@ -1857,7 +1868,7 @@ struct WarpsType<FIQ3_S> {
       put(r.ninth, ld64(p + 64));
     }
     r.scales = ld32(p + 104);
-    r.d0 = scale_at(D, at * FIQ3_S::kScales);
+    r.d0_raw = D[at * FIQ3_S::kScales];
     return r;
   }
   template <int Q>
@@ -1875,7 +1886,7 @@ struct WarpsType<FIQ3_S> {
   }
   template <int Q>
   static __device__ __forceinline__ void factors(const Raw<Q>& r, int, int G, float* f, float* m) {
-    f[0] = r.d0 * float(2 * ((r.scales >> (4 * G)) & 15u) + 1), m[0] = 0.f;
+    f[0] = scale_bits<FIQ3_S>(r.d0_raw) * float(2 * ((r.scales >> (4 * G)) & 15u) + 1), m[0] = 0.f;
   }
 };
 

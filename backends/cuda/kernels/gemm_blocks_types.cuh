@@ -234,11 +234,6 @@ __device__ __forceinline__ void two_bit_codes(const uint4* q, int shift, uint32_
 #pragma unroll
   for (int i = 0; i < 8; ++i) w[i] = (word(q[i >> 2], i & 3) >> shift) & 0x03030303u;
 }
-// 32 bytes of two nibbles (weight j in byte j), the nibble at bit `shift`.
-__device__ __forceinline__ void nibble_half_codes(const uint4* q, int shift, uint32_t* w) {
-#pragma unroll
-  for (int i = 0; i < 8; ++i) w[i] = (word(q[i >> 2], i & 3) >> shift) & 0x0F0F0F0Fu;
-}
 // Q6_K's low bits, pair-major: four rows of 32 bytes (row c: groups c & 1 of half block c / 2), held so that a lane's
 // 8 bytes of rows 2 h and 2 h + 1 (bytes 8 t .. 8 t + 7 of each) are 16 bytes together: byte j of row c at
 // 64 (c / 2) + 16 (j / 8) + 8 (c % 2) + j % 8 (blocks_pack).  A lane of the tensor-core kernels loads a half block's
@@ -1215,28 +1210,55 @@ struct FQ5_K {
     const uint32_t g = n.groups[G >> 1];
     *f = d0 * float(byte_of(g, G & 1)), *m = -d1 * float(byte_of(g, 2 + (G & 1)));
   }
+  // Coalesced 8-lane unit load across a 176 B block_q5_K (zero load amplification: 172 B vs 640 B, 24 B Unit vs 80 B):
+  // lane G loads 16 contiguous bytes of qs (p + 48 + 16*G), 4 contiguous bytes of qh (p + 16 + 4*G), and for G < 3
+  // 4 bytes of the 12 scale bytes (p + 4 + 4*G). Within each 8-lane group (mask = 0xFFu << base, matching FQ4_K /
+  // FIQ2_S), unit_codes exchanges the partner qs half with lane ^ 1 and gathers qh words, and unit_factors broadcasts
+  // scales[0..2].
   struct Unit {
-    uint4 q[2], high[2];  // the 32 bytes of the group's nibbles; the 32 bytes of the fifth bits
-    uint32_t s[3];        // the 12 scale bytes
+    uint32_t q[4];
+    uint32_t h;
+    uint32_t s;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
-    const uint8_t* q = p + 48 + 32 * (G >> 1);
-    const uint4 head = ld128(p);
-    return {{ld128(q), ld128(q + 16)}, {ld128(p + 16), ld128(p + 32)}, {head.y, head.z, head.w}};
+    const uint4 v = ld128(p + 48 + 16 * G);
+    const uint32_t hw = ld32(p + 16 + 4 * G);
+    const uint32_t sw = G < 3 ? ld32(p + 4 + 4 * G) : 0u;
+    return {{v.x, v.y, v.z, v.w}, hw, sw};
   }
   template <class L>
   static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
-    nibble_half_codes(u.q, 4 * (G & 1), w);
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const int shift = 4 * (G & 1);
 #pragma unroll
-    for (int i = 0; i < 8; ++i) w[i] |= ((word(u.high[i >> 2], i & 3) >> G) & 0x01010101u) << 4;
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t mine = u.q[i];
+      const uint32_t peer = __shfl_xor_sync(mask, mine, 1);
+      const uint32_t lo = (G & 1) ? peer : mine;
+      const uint32_t hi = (G & 1) ? mine : peer;
+      const uint32_t h0 = __shfl_sync(mask, u.h, base + i);
+      const uint32_t h1 = __shfl_sync(mask, u.h, base + 4 + i);
+      w[i] = ((lo >> shift) & 0x0F0F0F0Fu) | (((h0 >> G) & 0x01010101u) << 4);
+      w[4 + i] = ((hi >> shift) & 0x0F0F0F0Fu) | (((h1 >> G) & 0x01010101u) << 4);
+    }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float d1, float* f, float* m) {
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    uint32_t s[3];
+    s[0] = __shfl_sync(mask, u.s, base);
+    s[1] = __shfl_sync(mask, u.s, base + 1);
+    s[2] = __shfl_sync(mask, u.s, base + 2);
     uint32_t scale, minimum;
-    k_scale_min(u.s, G, &scale, &minimum);
+    k_scale_min(s, G, &scale, &minimum);
     f[0] = d0 * float(scale), m[0] = -d1 * float(minimum);
   }
 };
-static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, qh) == 16 && offsetof(block_q5_K, qs) == 48, "block_q5_K");
+static_assert(sizeof(FQ5_K::Unit) == 24, "FQ5_K::Unit");
+static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, scales) == 4 && offsetof(block_q5_K, qh) == 16 &&
+                  offsetof(block_q5_K, qs) == 48,
+              "block_q5_K");
 
 // Q6_K: a signed 8-bit scale per 16 weights; 6-bit codes (4 low bits, 2 high bits), q = code - 32.  The low bits'
 // four 32-byte rows are held pair-major (k_pair_major, as Q4_K's chunks).
@@ -1315,25 +1337,45 @@ struct FQ6_K {
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     *f = d0 * float(sub_scale(n, G)), *m = 0.f;
   }
+  // Coalesced 8-lane unit load across a 208 B block_q6_K payload (zero load amplification: 208 B vs 528 B, 28 B Unit
+  // vs 80 B): lane G loads 16 contiguous bytes of pair-major ql (p + 16*G), 8 contiguous bytes of qh (p + 128 + 8*G),
+  // and 2 contiguous bytes of scales (p + 192 + 2*G). Within each 4-lane half (h_base = base + (G & 4)), two xor-1
+  // shuffles swap opposite pair-major rows and four xor-2 shuffles complete each lane's 8-word ql row (6 shuffles
+  // total), while 8 indexed shuffles gather the half's qh words.
   struct Unit {
-    uint4 low[2], high[2];  // the 32 bytes of the group's low bits (a nibble), of its high bits (two)
-    uint32_t scales;        // the signed scales of sub-groups 2 G and 2 G + 1
+    uint32_t low[4];
+    uint32_t high[2];
+    uint32_t scales;
   };
-  static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {  // low row 2 (G >> 2) + (G & 1), pair-major
-    const uint8_t* lo = p + 64 * (G >> 2) + 8 * (G & 1);
-    const uint8_t* hi = p + 128 + 32 * (G >> 2);
-    const uint2 a = ld64(lo), b = ld64(lo + 16), c = ld64(lo + 32), d = ld64(lo + 48);
-    return {{make_uint4(a.x, a.y, b.x, b.y), make_uint4(c.x, c.y, d.x, d.y)},
-            {ld128(hi), ld128(hi + 16)},
-            ld16(p + 192 + 2 * G)};
+  static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
+    const uint4 lo = ld128(p + 16 * G);
+    const uint2 hi = ld64(p + 128 + 8 * G);
+    return {{lo.x, lo.y, lo.z, lo.w}, {hi.x, hi.y}, ld16(p + 192 + 2 * G)};
   }
   template <class L>
   static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
-    const int c = G & 3;
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const int c = G & 3, h_base = base + (G & 4);
+    const int lshift = 4 * (c >> 1), hshift = 2 * c;
+    const uint32_t r0 = __shfl_xor_sync(mask, (c & 1) ? u.low[0] : u.low[2], 1);
+    const uint32_t r1 = __shfl_xor_sync(mask, (c & 1) ? u.low[1] : u.low[3], 1);
+    const uint32_t a0 = (c & 1) ? r0 : u.low[0], a1 = (c & 1) ? r1 : u.low[1];
+    const uint32_t b0 = (c & 1) ? u.low[2] : r0, b1 = (c & 1) ? u.low[3] : r1;
+    const uint32_t pa0 = __shfl_xor_sync(mask, a0, 2), pa1 = __shfl_xor_sync(mask, a1, 2);
+    const uint32_t pb0 = __shfl_xor_sync(mask, b0, 2), pb1 = __shfl_xor_sync(mask, b1, 2);
+    const uint32_t ql[8] = {
+        (c & 2) ? pa0 : a0, (c & 2) ? pa1 : a1, (c & 2) ? pb0 : b0, (c & 2) ? pb1 : b1,
+        (c & 2) ? a0 : pa0, (c & 2) ? a1 : pa1, (c & 2) ? b0 : pb0, (c & 2) ? b1 : pb1,
+    };
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const uint32_t x = (word(u.low[i >> 2], i & 3) >> (4 * (c >> 1))) & 0x0F0F0F0Fu;
-      w[i] = __vsub4(x | ((word(u.high[i >> 2], i & 3) >> (2 * c)) & 0x03030303u) << 4, 0x20202020u);
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t h0 = __shfl_sync(mask, u.high[0], h_base + k);
+      const uint32_t h1 = __shfl_sync(mask, u.high[1], h_base + k);
+      const uint32_t x0 = (ql[2 * k] >> lshift) & 0x0F0F0F0Fu;
+      const uint32_t x1 = (ql[2 * k + 1] >> lshift) & 0x0F0F0F0Fu;
+      w[2 * k] = __vsub4(x0 | (((h0 >> hshift) & 0x03030303u) << 4), 0x20202020u);
+      w[2 * k + 1] = __vsub4(x1 | (((h1 >> hshift) & 0x03030303u) << 4), 0x20202020u);
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int, float d0, float, float* f, float* m) {
@@ -1341,6 +1383,7 @@ struct FQ6_K {
     for (int h = 0; h < 2; ++h) f[h] = d0 * float(int(int8_t((u.scales >> (8 * h)) & 0xFFu))), m[h] = 0.f;
   }
 };
+static_assert(sizeof(FQ6_K::Unit) == 28, "FQ6_K::Unit");
 static_assert(sizeof(block_q6_K) == 210 && offsetof(block_q6_K, qh) == 128 && offsetof(block_q6_K, scales) == 192,
               "block_q6_K");
 
@@ -1873,37 +1916,53 @@ struct FIQ3_S {
   static __device__ __forceinline__ void factors(const Lane& n, int G, float d0, float, float* f, float* m) {
     *f = d0 * float(2 * ((n.scales >> (4 * G)) & 15u) + 1), *m = 0.f;
   }
+  // Coalesced 8-lane unit load across a 112 B block_iq3_s payload (16 B Unit vs 20 B; replaces 2 byte loads/lane with
+  // 1 aligned 32-bit load on lanes 0..2): lane G loads rows (p + 8*G) and signs (p + 72 + 4*G); lanes 0..1 load the
+  // 8 qh bytes (p + 64, p + 68) and lane 2 loads the 4 scale bytes (p + 104), exchanged within the 8-lane group.
   struct Unit {
     uint32_t rows[2], signs;  // the group's eight row bytes, four sign bytes
-    uint32_t ninth, scales;   // its qh byte (a ninth row bit per 4 weights); the scale byte of its pair of groups
+    uint32_t meta;            // lanes 0..1: qh[0..3], qh[4..7]; lane 2: scales[0..3]; lanes 3..7: 0
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
     const uint2 v = ld64(p + 8 * G);
-    return {{v.x, v.y}, ld32(p + 72 + 4 * G), ld8(p + 64 + G), ld8(p + 104 + (G >> 1))};
+    const uint32_t meta = G < 3 ? ld32(p + (G < 2 ? 64 + 4 * G : 104)) : 0u;
+    return {{v.x, v.y}, ld32(p + 72 + 4 * G), meta};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int, uint32_t* w) {
+  static __device__ __forceinline__ void unit_codes(const Tables& T, const Local& L, const Unit& u, int G,
+                                                    uint32_t* w) {
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const uint32_t ninth_b = byte_of(__shfl_sync(mask, u.meta, base + (G >> 2)), G & 3);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1)), ninth = u.ninth >> (2 * j);
+      const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1)), ninth = ninth_b >> (2 * j);
       const uint2 signs = L.signs[(u.signs >> (8 * j)) & 255u];
       w[2 * j] = negate_where(pick(T.iq3_s8[1][0], T.iq3_s8[1][1], L.rows[(rows & 0xFFu) | (ninth & 1u) << 8]), signs.x);
       w[2 * j + 1] =
           negate_where(pick(T.iq3_s8[1][0], T.iq3_s8[1][1], L.rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7]), signs.y);
     }
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Q8Local& L, const Unit& u, int, uint32_t* w) {
+  static __device__ __forceinline__ void unit_codes(const Tables&, const Q8Local& L, const Unit& u, int G,
+                                                    uint32_t* w) {
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const uint32_t ninth_b = byte_of(__shfl_sync(mask, u.meta, base + (G >> 2)), G & 3);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1)), ninth = u.ninth >> (2 * j);
+      const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1)), ninth = ninth_b >> (2 * j);
       const uint32_t signs = (u.signs >> (8 * j)) & 255u;
       w[2 * j] = negate_bits4(L.u32_rows[(rows & 0xFFu) | (ninth & 1u) << 8], signs & 15u);
       w[2 * j + 1] = negate_bits4(L.u32_rows[((rows >> 8) & 0xFFu) | (ninth & 2u) << 7], signs >> 4);
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float, float* f, float* m) {
-    f[0] = d0 * float(2 * ((u.scales >> (4 * (G & 1))) & 15u) + 1), m[0] = 0.f;
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
+    const uint32_t scales = __shfl_sync(mask, u.meta, base + 2);
+    f[0] = d0 * float(2 * ((scales >> (4 * G)) & 15u) + 1), m[0] = 0.f;
   }
 };
+static_assert(sizeof(FIQ3_S::Unit) == 16, "FIQ3_S::Unit");
 static_assert(sizeof(block_iq3_s) == 110 && offsetof(block_iq3_s, qs) == 2 && offsetof(block_iq3_s, qh) == 66 &&
                   offsetof(block_iq3_s, signs) == 74 && offsetof(block_iq3_s, scales) == 106,
               "block_iq3_s");

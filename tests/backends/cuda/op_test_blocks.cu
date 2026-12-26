@@ -1274,6 +1274,128 @@ void test_blocks() {
     CK(cudaFree(dy));
     CK(cudaFree(sc_mem));
   }
+
+  // SM86+ I2FP (RoundColumns::sums), coalesced 8-lane Q5_K/Q6_K/IQ3_S units (including C=4 via columns=0 and
+  // partial-warp 8-lane tails K=256 / K=1280 / K=6656), and deferred WarpsType FP16 scale conversion:
+  // verify Gate 1 vs float64 linear_a8 and Gate 4 exact 0-ULP bit parity across R in {1, 4, 8, 16}, dp4a, warps,
+  // warps8, and split (including an all-zero row for s == 0 +0.0f parity).
+  {
+    std::printf("GGML block weights, round microarch pack (Q5_K/Q6_K/IQ3_S/IQ2_S/Q8_0, K=256/1280/6656)\n");
+    seed("blocks_round_microarch_pack");
+    constexpr int kMaxK = 6656, N = 103, R = 16;
+    const size_t sc_bytes = scratch_bytes(R, kMaxK, true, false, true, true, 0);
+    unsigned char* sc_mem = dev<unsigned char>(sc_bytes);
+    Scratch sc = scratch_in(sc_mem, sc_bytes, R, kMaxK, true, false, 0);
+    Launch L = TL;
+    L.scratch = &sc;
+    const int micro_types[] = {FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ2_S,
+                               FLYX_DT_GGML_Q8_0};
+    const int micro_ks[] = {256, 1280, 6656};
+    const Vec y0 = randv(size_t(R) * N);
+    const std::vector<float> y0f = as_f32(y0);
+    float* dy = dev<float>(size_t(R) * N);
+    auto down_f32 = [&](int rows) {
+      CK(cudaDeviceSynchronize());
+      std::vector<float> out(size_t(rows) * N);
+      CK(cuda_copy(out.data(), dy, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      return out;
+    };
+    for (int K : micro_ks) {
+      Vec x = randv(size_t(R) * K);
+      for (int k = 0; k < K; ++k) x[size_t(k)] = 0.0;  // row 0 all zeros: verifies I2FP s == 0 (+0.0f) bit parity
+      float* dx = up(x);
+      for (int dt : micro_types) {
+        const BlockType& bt = block_type(dt);
+        const int per = flyx_block_values(bt.dtype);
+        const std::string tag = std::string(bt.name) + " K=" + std::to_string(K) + " ";
+        const auto file = random_blocks(bt, size_t(N) * size_t(K / per));
+        flyx_tensor_view view{};
+        view.dtype = bt.dtype, view.ndim = 2, view.shape[0] = N, view.shape[1] = K;
+        view.data = file.data(), view.nbytes = file.size();
+        BlockMat W = up_blocks(bt.dtype, file, N);
+        W.q8 = true;
+        Vec want(size_t(R) * N);
+        ops::linear_a8(x.data(), R, K, &view, N, want.data());
+
+        // Reference at R=16 via default staged round dispatch (plus accumulate baseline).
+        blocks_stage(dx, K, K, R, L, true);
+        CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+        gemm_blocks_staged(W, K, dy, N, R, false, L);
+        CK(cudaGetLastError());
+        const std::vector<float> ref16_f = down_f32(R);
+        const Vec ref16(ref16_f.begin(), ref16_f.end());
+        expect(tag + "16 rows vs float64 linear_a8", ref16, want, 2e-5);
+
+        CK(cuda_copy(dy, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        gemm_blocks_staged(W, K, dy, N, R, true, L);
+        CK(cudaGetLastError());
+        const std::vector<float> ref16_acc = down_f32(R);
+
+        bool rows_ok = true, cfgs_ok = true, kernels_ok = true, acc_ok = true;
+        int cfg_launches = 0, kernel_launches = 0;
+        for (int rows : {1, 4, 8, 16}) {
+          blocks_stage(dx, K, K, rows, L, true);
+          // Gate 4 row-invariance on default dispatch (R=1 vs R=4 vs R=8 vs R=16).
+          CK(cudaMemset(dy, 0xFF, size_t(rows) * N * sizeof(float)));
+          gemm_blocks_staged(W, K, dy, N, rows, false, L);
+          CK(cudaGetLastError());
+          const std::vector<float> got_def = down_f32(rows);
+          const bool eq_def = std::memcmp(got_def.data(), ref16_f.data(), got_def.size() * sizeof(float)) == 0;
+          if (!eq_def && rows_ok) std::printf("    first diff: %sdefault dispatch at rows=%d\n", tag.c_str(), rows);
+          rows_ok = rows_ok && eq_def;
+
+          for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
+            if (rows > kBlocksRoundConfigs[c].rows || !gemm_blocks_round_cfg_compiled(W.dtype, c)) continue;
+            CK(cudaMemset(dy, 0xFF, size_t(rows) * N * sizeof(float)));
+            gemm_blocks_round_q8_cfg(c, W, K, dy, N, rows, false, L);
+            CK(cudaGetLastError());
+            const std::vector<float> got = down_f32(rows);
+            const bool eq = std::memcmp(got.data(), ref16_f.data(), got.size() * sizeof(float)) == 0;
+            if (!eq && cfgs_ok)
+              std::printf("    first diff: %scfg=%d (R=%d C=%d U=%d S=%d P=%d) at rows=%d\n", tag.c_str(), c,
+                          kBlocksRoundConfigs[c].rows, kBlocksRoundConfigs[c].columns, kBlocksRoundConfigs[c].ahead,
+                          kBlocksRoundConfigs[c].staged, kBlocksRoundConfigs[c].parts, rows);
+            cfgs_ok = cfgs_ok && eq;
+            ++cfg_launches;
+          }
+          for (int kernel : {0, 3, 4, 5, 6, 7}) {
+            if (!gemm_blocks_round_kernel_compiled(W.dtype, kernel, rows)) continue;
+            CK(cudaMemset(dy, 0xFF, size_t(rows) * N * sizeof(float)));
+            gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, rows, false, L);
+            CK(cudaGetLastError());
+            const std::vector<float> got = down_f32(rows);
+            const bool eq = std::memcmp(got.data(), ref16_f.data(), got.size() * sizeof(float)) == 0;
+            if (!eq && kernels_ok)
+              std::printf("    first diff: %skernel=%d at rows=%d\n", tag.c_str(), kernel, rows);
+            kernels_ok = kernels_ok && eq;
+            ++kernel_launches;
+          }
+          if (rows == 1 || rows == 8 || rows == 16) {
+            for (int kernel : {0, 3, 5, 7}) {
+              if (!gemm_blocks_round_kernel_compiled(W.dtype, kernel, rows)) continue;
+              CK(cuda_copy(dy, y0f.data(), size_t(rows) * N * sizeof(float), cudaMemcpyHostToDevice));
+              gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, rows, true, L);
+              CK(cudaGetLastError());
+              const std::vector<float> got = down_f32(rows);
+              const bool eq = std::memcmp(got.data(), ref16_acc.data(), got.size() * sizeof(float)) == 0;
+              if (!eq && acc_ok)
+                std::printf("    first diff: %sacc kernel=%d at rows=%d\n", tag.c_str(), kernel, rows);
+              acc_ok = acc_ok && eq;
+            }
+          }
+        }
+        const bool all_ok = rows_ok && cfgs_ok && kernels_ok && acc_ok;
+        std::printf("  %-4s %s0-ULP Gate 4 (R=1/4/8/16, %d dp4a cfgs, %d dp4a/split/warps kernels, acc=%s)\n",
+                    all_ok ? "ok" : "FAIL", tag.c_str(), cfg_launches, kernel_launches, acc_ok ? "ok" : "FAIL");
+        g_fail += !all_ok;
+        CK(cudaFree(const_cast<uint8_t*>(W.data)));
+        CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+      }
+      CK(cudaFree(dx));
+    }
+    CK(cudaFree(dy));
+    CK(cudaFree(sc_mem));
+  }
 }
 
 // The DFlash2 drafter's Q8_0 copy of its bf16 projections (quantize_q8_0): every code and scale as the
