@@ -1275,7 +1275,7 @@ void test_blocks() {
     CK(cudaFree(sc_mem));
   }
 
-  // SM86+ I2FP (RoundColumns::sums), coalesced 8-lane Q5_K/Q6_K/IQ3_S units (including C=4 via columns=0 and
+  // SM86+ I2FP (RoundColumns::sums), coalesced 8-lane IQ3_S unit (including C=4 via columns=0, U=2 at C=2, and
   // partial-warp 8-lane tails K=256 / K=1280 / K=6656), and deferred WarpsType FP16 scale conversion:
   // verify Gate 1 vs float64 linear_a8 and Gate 4 exact 0-ULP bit parity across R in {1, 4, 8, 16}, dp4a, warps,
   // warps8, and split (including an all-zero row for s == 0 +0.0f parity).
