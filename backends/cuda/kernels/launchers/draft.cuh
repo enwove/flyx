@@ -266,12 +266,14 @@ struct DraftCtxCache {
 // v -> dst.v[layer][slot] in dst.fmt (binary16 saturating at +-65504, FP8 e4m3 + per-head scale, or NVFP4 e2m1 +
 // block-16 e4m3 scale + per-head row inv matching k_attn_prep).  ring > 0: slot = pos % ring (sliding-window DFlash2
 // context ring; rotary still uses logical pos).  kPosKept: the rows at positions below P->context_end write nothing.
+// L (optional): launched as a programmatic dependent under KernelOptions::pdl (preloading static k_norms and rotary
+// inverse frequencies before pdl_wait(), then calling pdl_trigger()).
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, const DraftCtxCache& dst,
-                  cudaStream_t st);
+                  cudaStream_t st, const Launch* L = nullptr);
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
-                  size_t layer_stride, cudaStream_t st, int ring = 0);
+                  size_t layer_stride, cudaStream_t st, int ring = 0, const Launch* L = nullptr);
 // draft_ctx_kv of several sequences' rows in one launch (a round of several sequences, regions/batch_rel.cpp): an
 // entry a sequence, which a launch takes by value: its parameters, its rows [first, first + rows) of kv, its caches
 // with their layer stride and ring; the other operands are draft_ctx_kv's.  Each sequence's cache rows what
@@ -287,7 +289,8 @@ struct CtxKvSeqs {
   CtxKvSeq e[kRoundSeqs];
 };
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
-                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st);
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st,
+                       const Launch* L = nullptr);
 
 // ---- MTP drafter ------------------------------------------------------------------
 constexpr int kHring = 64;  // target hidden kept for the last kHring positions (MTP input after a rollback)

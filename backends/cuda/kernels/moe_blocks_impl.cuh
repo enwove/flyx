@@ -7,10 +7,10 @@
 //   then combines the 32 streams via the fixed balanced binary tree (xor 1, 2, 4, 8, 16):
 //     * k_moe_blocks_q8_dp4a: 8 warps/block, C=1,2,4 columns/warp, U=1,2 prefetched units, pre-staged q8.
 //     * k_moe_blocks_q8_dp4a_half: half-warp down tile where K <= 512 (default C=2 on original 32-value blocks
-//       without shared tables: Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4; tunable C=1,2,4 across those and 256-value
-//       kMoeDp4aTypes under FLYX_TUNE_CANDIDATES=1 via moe_down_half): a half-warp a column group, lane l of a half
-//       the full tile's lane l (unit l, block l / GROUPS, group l % GROUPS); the tree 1, 2, 4, 8 within the half,
-//       then + 0.f for the xor-16 step whose other lanes hold no unit (+0.f sums).
+//       without shared tables: Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4; table-selectable C=1,2,4 via [rules] moe_down
+//       `half = 1|2|4` and tunable via moe_down_half across those and 256-value kMoeDp4aTypes): a half-warp a column
+//       group, lane l of a half the full tile's lane l (unit l, block l / GROUPS, group l % GROUPS); the tree
+//       1, 2, 4, 8 within the half, then + 0.f for the xor-16 step whose other lanes hold no unit (+0.f sums).
 //     * k_moe_blocks_q8_mma:  INT8 tensor cores (mma.m16n8k32), 16 rows x 8 cols per 4-warp tile, 2-buffer
 //       cp.async span pipeline, compacted per-expert 16-row work tiles in sufficiently dense prefill.
 //     * k_moe_blocks_q8_wide: the same MMAs, FMAs and tree from a task's 16 or 32 rows staged over all of K once.
@@ -748,8 +748,9 @@ __global__ void __launch_bounds__(32 * 16)
 // of every warp idles and its xor-16 step adds a tree of +0.f to lanes 0..15's sums.  Here a warp takes 2 C columns,
 // C a half: lane l of a half takes unit l (block l / GROUPS, group l % GROUPS) with moe_dp4a_tile's codes, factors,
 // dp4a and fmaf (the same order, a row's sum alone as in every tile), then half_warp_tree_sum, the full tree's bits.
-// Default (original config, release builds): C = 2 on 32-value blocks without shared tables (Q4_0, Q5_0, Q8_0, IQ4_NL,
-// NVFP4).  With FLYX_TUNE_CANDIDATES=1 and moe_down_half in {1, 2, 4}: also tunable C in {1, 2, 4} and 256-value
+// Default (original config): C = 2 on 32-value blocks without shared tables (Q4_0, Q5_0, Q8_0, IQ4_NL, NVFP4).
+// Also supports C in {1, 2, 4} via per-SKU [rules] moe_down `half = 1|2|4` (compiled per arch/band reachability
+// in release builds, tables::kReachMoeDownHalf) or moe_down_half in {1, 2, 4} across those types and 256-value
 // kMoeDp4aTypes (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S) whose block/shuffle groups (<= 8 lanes) stay inside
 // each 16-lane half-warp.
 template <class F, int C, int BT, int WARPS, bool PDL_PRELOAD = false, class Local = EmptyLocal>
@@ -940,6 +941,11 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                               const float* __restrict__ RS, int N_exp, int K, const int* eidx, const MoeTask* tasks,
                               const int* n_tasks, const int* pairs, float* __restrict__ out, int ld_out,
                               int bank_first, int bank_count, ExpertGroupTable gt) {
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  if constexpr (!moe_dp4a_half_kernel_active<F, C, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
+    __trap();
+  } else {
+#endif
   if constexpr (!PDL_PRELOAD) {
     pdl_wait();
     pdl_trigger();
@@ -987,6 +993,9 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
     moe_dp4a_half_body<F, DIRECT_R1, C, PDL_PRELOAD>(T, local, q8_a, q8_d, q8_s, W, D, RS, N_exp, K, e, tk, pid_r1,
                                                      pairs, out, ld_out);
   }
+#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
+  }
+#endif
 }
 
 // ---- INT8 Tensor Core mma.m16n8k32 grouped MoE kernel (BM = 16 rows/task, CT sets of 8 cols/block: kMoeMmaCT) ----
@@ -2661,19 +2670,36 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
   static_assert(is_moe_dp4a_half_default_type(F::kDtype) == (F::kValues == 32 && kNoLocalTable<F>),
                 "is_moe_dp4a_half_default_type must match F::kValues == 32 && kNoLocalTable<F>");
   // Half-warp down tile where K <= 512 (k_moe_blocks_q8_dp4a_half, 0-ULP bit-identical to full-warp moe_dp4a_tile):
-  // default (moe_down_half == -1) keeps C = 2 on original 32-value tables-free types and full-warp elsewhere;
+  // default (moe_down_half == -1) consults the SKU [rules] moe_down table (keeping C = 2 on original 32-value
+  // tables-free types and full-warp elsewhere, unless an explicit moe_dp4a override forced a full-warp config);
   // moe_down_half == 0 forces full-warp; moe_down_half in {1, 2, 4} runs half-warp C outputs/half-warp (2*C/warp)
-  // whenever this build compiles it (FLYX_TUNE_CANDIDATES=1: all kMoeDp4aTypes and 32-value tables-free types).
+  // whenever compiled for this type, row band, and loaded architecture.
   if constexpr (!FUSE_ACT && IS_DOWN && !MACT) {
-    const int half_opt = opts(L).moe_down_half;
-    if (K > 0 && K <= 32 * 16 && half_opt != 0) {
-      const int half_c =
-          half_opt > 0 ? half_opt
-                       : (cfg == tables::kMoeDp4aOriginal && is_moe_dp4a_half_default_type(F::kDtype) ? 2 : 0);
+    const KernelOptions& o = opts(L);
+    if (K > 0 && K <= tables::kMoeDownHalfMaxK && o.moe_down_half != 0) {
+      bool dp4a_forced = false;
+      if (o.moe_dp4a >= 0) {
+#if FLYX_TUNE_CANDIDATES
+        dp4a_forced = moe_dp4a_cfg_compiled(F::kDtype, o.moe_dp4a, false, rows, 0, true);
+#else
+        dp4a_forced = o.moe_dp4a == tables::kMoeDp4aOriginal ||
+                      (compiled_arch() > 0 &&
+                       moe_dp4a_cfg_compiled(F::kDtype, o.moe_dp4a, false, rows, compiled_arch(), true));
+#endif
+      }
+      const int half_c = moe_down_resolve_half(tables::kMoeDown, static_cast<size_t>(tables::kMoeDownCount),
+                                               tables::rules_sku(o.tuning, tables::kFamilyMoeDown), F::kDtype, rows, K,
+                                               o.moe_down_half, dp4a_forced, cfg);
       auto launch_half = [&](auto c_tag, auto direct_tag) {
         constexpr int C = decltype(c_tag)::value;
         constexpr bool DIRECT_R1 = decltype(direct_tag)::value;
-        if constexpr (moe_dp4a_half_cfg_compiled(F::kDtype, C)) {
+        if constexpr (moe_dp4a_half_cfg_compiled(F::kDtype, C, DIRECT_R1 ? 1 : 2, 0)) {
+#if !FLYX_TUNE_CANDIDATES
+          if constexpr (!(C == 2 && is_moe_dp4a_half_default_type(F::kDtype))) {
+            const int arch = compiled_arch();
+            if (arch <= 0 || !moe_dp4a_half_cfg_compiled(F::kDtype, C, DIRECT_R1 ? 1 : 2, arch)) return false;
+          }
+#endif
           constexpr int WARPS = kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps;
           const int nx = ceil_div(N_exp, WARPS * 2 * C), ny = DIRECT_R1 ? top_k : max_tiles;
           if (pdl_preload)

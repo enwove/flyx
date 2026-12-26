@@ -3060,13 +3060,23 @@ void test_inkling2_moe_norm() {
 
 namespace {
 
-// The rules of a fused gate|up GEMM's configuration (variants: moe_gate_up) give every block type, at every row count
-// a pass may have on dp4a, a configuration reachable on every architecture whose cubin runs that table, and compiled
-// in this build for every table this build's cubin runs.
+// The rules of a fused gate|up and down GEMM's configuration (variants: moe_gate_up, moe_down) give every block type,
+// at every row count and K a pass may have on dp4a, a configuration (full-warp or half-warp) reachable on every
+// architecture whose cubin runs that table, and compiled in this build for every table this build's cubin runs.
 void test_moe_gate_up_rules() {
   namespace t = tables;
   auto runs = [&](int bucket, int arch) { return t::bucket_runs(bucket, arch); };  // whether its cubin runs the table
   const int arch = compiled_arch();
+  std::vector<int> k_probes = {128, 256, t::kMoeDownHalfMaxK, t::kMoeDownHalfMaxK + 1, 1152};
+  for (int i = 0; i < t::kMoeDownCount; ++i) {
+    const int km = t::kMoeDown[i].k_max;
+    if (km > 0 && km < std::numeric_limits<int>::max()) {
+      k_probes.push_back(km);
+      k_probes.push_back(km + 1);
+    }
+  }
+  std::sort(k_probes.begin(), k_probes.end());
+  k_probes.erase(std::unique(k_probes.begin(), k_probes.end()), k_probes.end());
   int bad = 0;
   for (int tuning = -1; tuning < t::kSkuCount; ++tuning) {
     const int tbl_arch = tuning < 0 ? 0 : t::kSkuArch[tuning];
@@ -3075,30 +3085,48 @@ void test_moe_gate_up_rules() {
       const int di = t::ggml_type_index(dtype);
       for (int rows = 1; rows <= 64; ++rows) {
         const int cfg = moe_gate_up_dp4a(tuning, dtype, rows);
-        const int cfg_dn = moe_down_dp4a(tuning, dtype, rows);
         const int band = rows == 1 ? 0 : 1;
         for (int b = 0; b < t::kArchBucketCount; ++b) {
           if (!runs(b, tbl_arch)) continue;
           if ((di < 0 || cfg < 0 || cfg >= 32 || !(t::kReachMoeDp4a[b][band][di] & (1u << cfg))) && bad++ < 4)
             std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_dp4a configuration %d not reachable\n",
                         tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg);
-          if ((di < 0 || cfg_dn < 0 || cfg_dn >= 32 || !(t::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn))) &&
-              bad++ < 4)
-            std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_down configuration %d not reachable\n",
-                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg_dn);
         }
         if (live && !moe_dp4a_compiled(dtype, cfg, true, rows, false) && bad++ < 4)
           std::printf("  FAIL table %s, %s, %d rows: moe_dp4a configuration %d not compiled on sm_%d\n",
                       tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg, arch);
-        if (live && !moe_dp4a_compiled(dtype, cfg_dn, false, rows, true) && bad++ < 4)
-          std::printf("  FAIL table %s, %s, %d rows: moe_down configuration %d not compiled on sm_%d\n",
-                      tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg_dn, arch);
+        for (int K : k_probes) {
+          const int cfg_dn = moe_down_dp4a(tuning, dtype, rows, K);
+          const int half_c = moe_down_half(tuning, dtype, rows, K);
+          if (K > t::kMoeDownHalfMaxK && half_c != 0 && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down_half returned %d above max K\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, half_c);
+          for (int b = 0; b < t::kArchBucketCount; ++b) {
+            if (!runs(b, tbl_arch)) continue;
+            if ((di < 0 || cfg_dn < 0 || cfg_dn >= 32 || !(t::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn))) &&
+                bad++ < 4)
+              std::printf("  FAIL table %s, bucket %d, %s, %d rows, K=%d: moe_down configuration %d not reachable\n",
+                          tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, K, cfg_dn);
+            if (half_c > 0 &&
+                (di < 0 || (half_c != 1 && half_c != 2 && half_c != 4) ||
+                 !(t::kReachMoeDownHalf[b][band][di] & (1u << half_c))) &&
+                bad++ < 4)
+              std::printf("  FAIL table %s, bucket %d, %s, %d rows, K=%d: moe_down half C=%d not reachable\n",
+                          tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, K, half_c);
+          }
+          if (live && !moe_dp4a_compiled(dtype, cfg_dn, false, rows, true) && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down configuration %d not compiled on sm_%d\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, cfg_dn, arch);
+          if (live && half_c > 0 && !moe_down_half_compiled(dtype, half_c, rows) && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down half C=%d not compiled on sm_%d\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, half_c, arch);
+        }
       }
     };
     for (const BlockType& bt : kBlockTypes) check_type(bt.dtype, bt.name);
     check_type(FLYX_DT_GGML_NVFP4, "NVFP4");
   }
-  std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", "MoE gate|up rules: compiled configurations");
+  std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", "MoE gate|up and down rules: compiled configurations");
   if (bad) ++g_fail;
 }
 
@@ -3241,7 +3269,7 @@ void test_moe_dp4a_variants() {
 // and those of experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the
 // 8-bit inputs.
 void test_moe_down_half_warp() {
-  constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 512, kPad = 64;
+  constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 768, kPad = 64;
   constexpr int M = R * top_k;
   seed("moe_down_half_warp");
   std::vector<int> ids(M);
@@ -3273,13 +3301,13 @@ void test_moe_down_half_warp() {
     std::vector<int> hs;
   };
   const HalfCase cases[] = {
-      {FLYX_DT_GGML_Q8_0, {512, 256, 128}, {2048, 27, 131}},
-      {FLYX_DT_GGML_NVFP4, {512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q8_0, {768, 512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_NVFP4, {768, 512, 256, 128}, {2048, 27, 131}},
       {FLYX_DT_GGML_IQ4_NL, {512, 256, 128}, {2048, 27, 131}},
       {FLYX_DT_GGML_Q4_0, {512, 128}, {27, 131}},
       {FLYX_DT_GGML_Q5_0, {512, 128}, {27, 131}},
-      {FLYX_DT_GGML_IQ3_XXS, {512, 256}, {2048, 27, 131}},
-      {FLYX_DT_GGML_Q4_K, {512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_IQ3_XXS, {768, 512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q4_K, {768, 512, 256}, {2048, 27, 131}},
       {FLYX_DT_GGML_IQ3_S, {512, 256}, {27, 131}},
       {FLYX_DT_GGML_IQ2_S, {512, 256}, {27, 131}},
       {FLYX_DT_GGML_IQ2_XXS, {512, 256}, {27, 131}},
@@ -3290,7 +3318,8 @@ void test_moe_down_half_warp() {
     const int dtype = hc.dtype;
     bool any_half = false;
     for (int c : {1, 2, 4})
-      if (moe_down_half_compiled(dtype, c)) any_half = true;
+      for (int r : {1, 2})
+        if (moe_down_half_compiled(dtype, c, r)) any_half = true;
     if (!any_half) continue;
     const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
     const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
@@ -3298,6 +3327,7 @@ void test_moe_down_half_warp() {
     if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     for (const int K : hc.ks) {
       for (const int H : hc.hs) {
+        if (K > tables::kMoeDownHalfMaxK && H != 131) continue;  // K > 512 fallback check on odd H = 131
         seed("moe_down_half_warp_weights", dtype, K, H);
         const int ld_act = K + 3;
         const size_t n_w = size_t(E) * H * K;
@@ -3437,8 +3467,9 @@ void test_moe_down_half_warp() {
           }
           // Every compiled half-warp C in {1, 2, 4}: unified (grouped_in=0 -> PDL_PRELOAD=false for R>1;
           // grouped_in=4 -> PDL_PRELOAD=true reusing sc.tasks) and grouped (ExpertGroupTable + PDL_PRELOAD=true).
+          // When K > 512, moe_down_half=1|2|4 cleanly falls back to full-warp with identical bits.
           for (const int c : {1, 2, 4}) {
-            if (!moe_down_half_compiled(dtype, c)) continue;
+            if (!moe_down_half_compiled(dtype, c, rows)) continue;
             const std::string ct = rt + " half=" + moe_down_half_name(c);
             const Vec h0 = run(0, rows, -1, c, false, 0);
             check_tail(h0, n, ct);

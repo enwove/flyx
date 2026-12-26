@@ -1062,6 +1062,20 @@ void test_gemm_tables_compiled() {
         for (int rows = 17; rows <= 64; ++rows)
           has(t::kReachBf16Mt[b], gemm_config(tuning, 3, N, K, rows), "bf16 round", tuning, b, s, rows);
       }
+      for (int dtype : kMoeDp4aHalfTypes) {
+        const int di = t::ggml_type_index(dtype);
+        for (int rows : {1, 2, 8, 16}) {
+          const int band = rows == 1 ? 0 : 1;
+          for (int K : {128, 256, t::kMoeDownHalfMaxK, t::kMoeDownHalfMaxK + 1, 1152}) {
+            has(di >= 0 ? t::kReachMoeDownDp4a[b][band][di] : 0u, moe_down_dp4a(tuning, dtype, rows, K),
+                "moe_down full", tuning, b, {dtype, K}, rows);
+            const int half_c = moe_down_half(tuning, dtype, rows, K);
+            if (half_c > 0)
+              has(di >= 0 ? t::kReachMoeDownHalf[b][band][di] : 0u, half_c, "moe_down half", tuning, b, {dtype, K},
+                  rows);
+          }
+        }
+      }
     }
   std::printf("  %-4s %d tables and the defaults, %zu shapes, rows 1..64: %ld configurations given, %ld not "
               "compiled\n", missing == 0 ? "ok" : "FAIL", t::kSkuCount, shapes.size(), checked, missing);

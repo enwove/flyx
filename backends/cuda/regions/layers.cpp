@@ -638,7 +638,8 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
     gemm(df.dh, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
   }
   attn_prep(df.dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
-            l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, df.dq, kvr, st);
+            l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, df.dq, kvr, st, 0, nullptr, 0,
+            MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
   if (context_join) CK(cudaStreamWaitEvent(st, context_join, 0));  // the context's K and V (kept_context_rows)
   const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
   const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
@@ -962,7 +963,7 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
   const float* gate = a.gate ? proj + a.gate_off() : nullptr;
   attn_prep(proj, ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
             a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, q, kv.ref(), L.st, pos_offset,
-            nullptr, 0, a.mrope());
+            nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
   s->stage_before(kv, pos_offset, 1, L.st);
   if (a.dsa()) {
     mtp_draft_dsa(s, a, kv, pos_offset, L, split_q8);
@@ -1160,7 +1161,7 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
     gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
     attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta,
               a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
-              a.mrope());
+              a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
     s->stage_before(kv, i - 1, 1, st);
     attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
               nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
@@ -1211,7 +1212,7 @@ static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, 
   gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, rows, false, L);
   attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot,
             nh, nkv, hd, rows, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, f0 - 1, prep, 0,
-            a.mrope());
+            a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
   attention(own.qbuf, kv.ref(), nh, nkv, hd, rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
             nh * hd, own.part, kRoundSplits, L, att ? -1 : f0 - 1, b.window, att);
   gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, rows, true, L);
@@ -1275,7 +1276,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
       attn_norm_staged = false;
       attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, nullptr, a.q_norm.offset,
                 a.q_norm.eps, a.theta, a.rot, nh, 0, hd, 1, s->P, kPosPosition, false, own.qbuf, KvRef{}, st, 0,
-                nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, a.rope);
+                nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, a.rope, &L);
       s->stage_before(kb, -1, 1, st);
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
                 own.part, round_splits(opts(L), nh, a.nkv, hd), L, -1, a.window > 0 ? a.window - 1 : 0);
@@ -1369,7 +1370,8 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
   attn_prep(rv.b.act, n_in, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh,
-            nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0, a.mrope());
+            nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0, a.mrope(), nullptr, nullptr, 0.f,
+            nullptr, &L);
 }
 
 // After a pass: keep the rows' normalised target hidden and write the MTP K/V
@@ -1472,12 +1474,12 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
           attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(),
                     a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt,
                     s->P_shift, sel, ps.round, rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0,
-                    a.mrope(mpos));
+                    a.mrope(mpos), nullptr, nullptr, 0.f, nullptr, &L);
         }
       } else {
         attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w,
                   a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf,
-                  kv.ref(), st, -1, nullptr, 0, a.mrope(ps.mtp_pos_3d));
+                  kv.ref(), st, -1, nullptr, 0, a.mrope(ps.mtp_pos_3d), nullptr, nullptr, 0.f, nullptr, &L);
       }
     };
     mtp_attn_prep();
@@ -1505,12 +1507,13 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
       attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w,
                 a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, s->P_shift, sel, ps.round,
-                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos));
+                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos), nullptr, nullptr, 0.f,
+                nullptr, &L);
     }
   } else {
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
-              a.mrope(ps.mtp_pos_3d));
+              a.mrope(ps.mtp_pos_3d), nullptr, nullptr, 0.f, nullptr, &L);
   }
   if (a.dsa()) {  // the entries' index keys at their positions too, none before position 0 or after a no-op round
     params_at(s->P, s->P_shift, -1, st, sel, ps.round);
@@ -2288,13 +2291,13 @@ void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool
 // with.  A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer
 // wrote this pass: no K/V heads and no cache to write.
 static const KvBuf& attn_round_prep(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q,
-                                    cudaStream_t st) {
+                                    const Launch& L) {
   flyx_seq* s = ps.s;
   const KvBuf& kb = s->kv[size_t(a.kv)];
   const KvRef kv_write = a.kv_shared ? KvRef{} : kb.ref();
   attn_prep(proj, ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta,
-            a.rot, a.nh, a.kv_shared ? 0 : a.nkv, a.hd, ps.rows, s->P, kPosPosition, false, q, kv_write, st, 0,
-            nullptr, 0, a.mrope(ps.pos_3d), a.qkv_b, nullptr, a.v_eps, a.rope);
+            a.rot, a.nh, a.kv_shared ? 0 : a.nkv, a.hd, ps.rows, s->P, kPosPosition, false, q, kv_write, L.st, 0,
+            nullptr, 0, a.mrope(ps.pos_3d), a.qkv_b, nullptr, a.v_eps, a.rope, &L);
   return kb;
 }
 
@@ -2303,7 +2306,7 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
   flyx_seq* s = ps.s;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd, R = ps.rows;
   cudaStream_t st = L.st;
-  const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, st);
+  const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, L);
   const float* gate = a.gate ? proj + a.gate_off() : nullptr;
   if (ps.reads_cache(kb)) {
     const bool direct = s->reads_direct(kb, R, true);
@@ -2379,7 +2382,7 @@ bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld
                    float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside) {
   flyx_seq* s = ps.s;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd, R = ps.rows;
-  const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, L.st);
+  const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, L);
   const SparseIndex ix = sparse_index(a, ps.pos_3d, index_proj, proj, ld_proj);
   const int splits = part ? qsa_decode_splits(ix.keep, ix.group, kQsaDecodeSplits) : 1;
   const bool stage_q8 = may_stage_q8 && splits > 1;
@@ -2613,7 +2616,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
                 a.q_norm.eps, a.theta, a.rot, nh, a.kv_shared ? 0 : nkv, hd, R, s->P, kPosPosition, false, rv.b.qbuf,
                 kv, st, 0, tree, use_stage ? s->position : 0, a.mrope(ps.pos_3d), a.qkv_b,
-                forms_take && !a.kv_shared ? rv.b.qbuf : nullptr, a.v_eps, a.rope)) {
+                forms_take && !a.kv_shared ? rv.b.qbuf : nullptr, a.v_eps, a.rope, &L)) {
     forms.cs = rv.b.qbuf;
     forms.q_bias = a.qkv_b;
     forms.ld_q = rv.ld_proj;
@@ -6598,11 +6601,11 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
         const int cnt = std::min(kv.ring, R - r0);
         shift_params(s->P, s->P_shift, r0, st);
         draft_ctx_kv(rv.b.ckv + size_t(r0) * rv.ld_ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv,
-                     hd, cnt, s->P_shift, sel, ps.round, kv.draft_ctx_cache(), st);
+                     hd, cnt, s->P_shift, sel, ps.round, kv.draft_ctx_cache(), st, &rv.L);
       }
     } else {
       draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
-                   kv.draft_ctx_cache(), st);
+                   kv.draft_ctx_cache(), st, &rv.L);
     }
   };
   dspark_context_layers(m, b, rv, R, feats, tap_ptrs, put_ring, put_cache);
@@ -6670,7 +6673,8 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
       const KvBuf& kv = s->kv[size_t(l.kv)];
       const int eff_win = l.window > 0 ? l.window : kv.window;
       attn_prep(dk.proj, dk.ld_proj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
-                l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, dk.q, kv.draft_ref(0), st);
+                l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, dk.q, kv.draft_ref(0), st, 0,
+                nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
       dspark_block_attention(dk.q, kv.k16(0), kv.v16(0), nh, nkv, hd, B, eff_win, scale, s->P, dk.act, nh * hd,
                              s->own.part, kRoundSplits, L, kv.ring);
     });
@@ -6903,7 +6907,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
     P = s->P_shift;
   }
   draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, P,
-               ps.round ? kPosStart : kPosPosition, ps.round, kv.draft_ctx_cache(), st);
+               ps.round ? kPosStart : kPosPosition, ps.round, kv.draft_ctx_cache(), st, &L);
 }
 
 
@@ -6956,7 +6960,7 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
     norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
     shift_params(s->P, s->P_shift, -back, st);
     draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, s->P_shift,
-                 kPosKept, false, kv.draft_ctx_cache(), st);
+                 kPosKept, false, kv.draft_ctx_cache(), st, &L);
   }
   kept_context_end(s->P, leave, st);
   if (beside) CK(cudaEventRecord(rv.L.side->join, st));

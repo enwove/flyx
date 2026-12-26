@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/launchers/attention.cuh"
@@ -1084,27 +1085,34 @@ __global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, 
 
 // A block's head of row r of kv (layer and head by blockIdx.x) into a sequence's caches: k_draft_ctx_kv's, and
 // k_draft_ctx_kv_seqs' for its sequence (the same code in both kernels).  FP8 and NVFP4 match k_attn_prep bit-for-bit.
+// Preloads static k_norms and rotary inverse frequencies ahead of pdl_wait(); kv and P are never const __restrict__
+// and never read before pdl_wait() (numerics.md rule 5).
 template <kv_storage::KvFormat F>
-__device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, const float* k_norms, float eps,
-                                                   double theta, int nkv, int hd, const DevParams* P, int pos_sel,
-                                                   int skip_if_noop, void* dK, void* dV, float* dKs, float* dVs,
-                                                   size_t layer_bytes, size_t scale_layer_stride, const double* rope,
-                                                   int ring, bool host_writes, int r) {
+__device__ __forceinline__ void draft_ctx_kv_block(bool active, const float* kv, int ld,
+                                                   const float* __restrict__ k_norms, float eps, double theta, int nkv,
+                                                   int hd, const DevParams* P, int pos_sel, int skip_if_noop, void* dK,
+                                                   void* dV, float* dKs, float* dVs, size_t layer_bytes,
+                                                   size_t scale_layer_stride, const double* __restrict__ rope, int ring,
+                                                   bool host_writes, int r) {
   extern __shared__ float sh[];
-  if (skip_if_noop && P->noop) return;
   const int layer = blockIdx.x / nkv, kh = blockIdx.x - layer * nkv, d = threadIdx.x;
+  const int half = hd / 2, i = d < half ? d : d - half;
+  const float knw = (active && k_norms) ? k_norms[layer * hd + d] : 0.f;
+  const double freq = active ? (rope ? rope[i] : rope_inv(i, hd, theta)) : 0.0;
+  pdl_wait();
+  pdl_trigger();
+  if (!active) return;
+  if (skip_if_noop && P->noop) return;
   const int pos = (pos_sel == kPosStart ? P->start : P->position) + r;
   if (pos_sel == kPosKept && pos < P->context_end) return;  // (the whole block: pos is the row's)
   const float* row = kv + size_t(r) * ld + size_t(layer) * 2 * nkv * hd;
   const float v = row[kh * hd + d];
   const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-  const float nv = v * inv * k_norms[layer * hd + d];
+  const float nv = v * inv * knw;
   sh[d] = nv;
   __syncthreads();
-  const int half = hd / 2, i = d < half ? d : d - half;
   float c, s;
-  if (rope) rope_cs_inv(pos, rope[i], &c, &s);  // rope_table's factor, or its pow
-  else rope_cs(pos, i, hd, theta, &c, &s);
+  rope_cs_inv(pos, freq, &c, &s);
   const float out = d < half ? nv * c - sh[d + half] * s : nv * c + sh[d - half] * s;
   const float vv = row[nkv * hd + kh * hd + d];
   const int cell = ring > 0 ? pos % ring : pos;
@@ -1122,48 +1130,12 @@ __device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, cons
       dKs[sat] = ksc;
       dVs[sat] = vsc;
     }
-  } else if constexpr (F == kv_storage::KvFormat::nvfp4) {  // e2m1 codes + e4m3 per-16 scale + fp32 row inv
-    float amax[2] = {fabsf(out), fabsf(vv)};
-    block_max_n(amax);
-    const float kg = nvfp4_row_scale(amax[0]), vg = nvfp4_row_scale(amax[1]);
-    float kb = fabsf(out), vb = fabsf(vv);
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) {
-      kb = fmaxf(kb, __shfl_xor_sync(0xffffffffu, kb, o));
-      vb = fmaxf(vb, __shfl_xor_sync(0xffffffffu, vb, o));
-    }
-    const Nvfp4Block kblk = nvfp4_block(kb, kg), vblk = nvfp4_block(vb, vg);
-    const uint8_t ck = e2m1_nearest(__fmul_rn(out, kblk.fac));
-    const uint8_t cv = e2m1_nearest(__fmul_rn(vv, vblk.fac));
-    const uint32_t ck1 = __shfl_xor_sync(0xffffffffu, uint32_t(ck), 1);
-    const uint32_t cv1 = __shfl_xor_sync(0xffffffffu, uint32_t(cv), 1);
+  } else if constexpr (F == kv_storage::KvFormat::nvfp4) {  // packed 32-bit e2m1 codes + e4m3 per-16 scale + row inv
     const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, kv_storage::KvFormat::nvfp4));
-    const size_t code_bytes = size_t(nkv) * size_t(hd >> 1);
     uint8_t* const krow = k_layer + size_t(cell) * pr;
     uint8_t* const vrow = v_layer + size_t(cell) * pr;
-    if ((d & 1) == 0) {
-      const size_t coff = size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
-      krow[coff] = uint8_t(ck | (ck1 << 4));
-      vrow[coff] = uint8_t(cv | (cv1 << 4));
-    }
-    if ((d & 15) == 0) {
-      const size_t soff = code_bytes + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
-      krow[soff] = kblk.sc;
-      vrow[soff] = vblk.sc;
-    }
-    if (d == 0) {
-      const size_t sat = size_t(layer) * scale_layer_stride + size_t(cell) * nkv + kh;
-      dKs[sat] = nvfp4_row_inv(kg);
-      dVs[sat] = nvfp4_row_inv(vg);
-    }
-    if (kh == nkv - 1) {
-      const size_t used = code_bytes + size_t(nkv) * size_t(hd >> 4);
-      const int pad = int(pr - used);
-      if (d < pad) {
-        krow[used + size_t(d)] = 0;
-        vrow[used + size_t(d)] = 0;
-      }
-    }
+    const size_t sat = size_t(layer) * scale_layer_stride + size_t(cell) * nkv + kh;
+    attn_prep_kv_nvfp4(krow, vrow, dKs + sat, dVs + sat, nkv, hd, kh, d, out, vv);
   } else {
     const size_t at = (size_t(cell) * nkv + kh) * hd + d;
     reinterpret_cast<kv16*>(k_layer)[at] = kv16_of(out);
@@ -1174,25 +1146,23 @@ __device__ __forceinline__ void draft_ctx_kv_block(const float* kv, int ld, cons
 
 // grid (layers * nkv, rows); block hd.
 template <kv_storage::KvFormat F>
-__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int nkv, int hd,
-                               const DevParams* P, int pos_sel, int skip_if_noop, void* dK, void* dV, float* dKs,
-                               float* dVs, size_t layer_bytes, size_t scale_layer_stride, const double* rope, int ring,
-                               bool host_writes) {
-  pdl_trigger();
-  draft_ctx_kv_block<F>(kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, dKs, dVs, layer_bytes,
-                        scale_layer_stride, rope, ring, host_writes, blockIdx.y);
+__global__ void k_draft_ctx_kv(const float* kv, int ld, const float* __restrict__ k_norms, float eps, double theta,
+                               int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop, void* dK, void* dV,
+                               float* dKs, float* dVs, size_t layer_bytes, size_t scale_layer_stride,
+                               const double* __restrict__ rope, int ring, bool host_writes) {
+  draft_ctx_kv_block<F>(true, kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dK, dV, dKs, dVs,
+                        layer_bytes, scale_layer_stride, rope, ring, host_writes, blockIdx.y);
 }
 
 // grid (layers * nkv, a sequence's rows at most, sequences); block hd.  Row blockIdx.y of sequence blockIdx.z.
 __global__ void k_draft_ctx_kv_seqs(const __grid_constant__ CtxKvSeqs t, const float* kv, int ld,
-                                    const float* k_norms, float eps, double theta, int nkv, int hd, int pos_sel,
-                                    int skip_if_noop, const double* rope) {
-  pdl_trigger();
+                                    const float* __restrict__ k_norms, float eps, double theta, int nkv, int hd,
+                                    int pos_sel, int skip_if_noop, const double* __restrict__ rope) {
   const CtxKvSeq& q = t.e[blockIdx.z];
-  if (int(blockIdx.y) >= q.rows) return;
+  const bool active = int(blockIdx.y) < q.rows;
   draft_ctx_kv_block<kv_storage::KvFormat::binary16>(
-      kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK, q.dV, nullptr,
-      nullptr, q.layer_stride * sizeof(kv16), 0, rope, q.ring, false, blockIdx.y);
+      active, kv + size_t(q.first) * ld, ld, k_norms, eps, theta, nkv, hd, q.P, pos_sel, skip_if_noop, q.dK, q.dV,
+      nullptr, nullptr, q.layer_stride * sizeof(kv16), 0, rope, q.ring, false, blockIdx.y);
 }
 
 constexpr int kMtpThreads = 512;
@@ -1638,11 +1608,12 @@ void kept_context_below(DevParams* P, int pos, cudaStream_t st) { k_kept_context
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, const DraftCtxCache& dst,
-                  cudaStream_t st) {
+                  cudaStream_t st, const Launch* L) {
   if (rows <= 0 || layers <= 0 || nkv <= 0) return;
   const dim3 grid(layers * nkv, rows);
   const size_t smem = size_t(hd) * sizeof(float);
   const double* rope = rope_table(theta, hd);
+  const bool dep = L && pdl_on(*L);
   if (dst.fmt != kv_storage::KvFormat::binary16) {
     if (!dst.ks || !dst.vs)
       throw std::invalid_argument("draft_ctx_kv: scaled KV cache requires k and v scale planes");
@@ -1651,19 +1622,20 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
   }
   switch (dst.fmt) {
     case kv_storage::KvFormat::binary16:
-      k_draft_ctx_kv<kv_storage::KvFormat::binary16><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, nullptr, nullptr,
-          dst.layer_bytes, 0, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::binary16>, grid, dim3(hd), smem, -1, st, kv, ld,
+                          k_norms, eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v,
+                          static_cast<float*>(nullptr), static_cast<float*>(nullptr), dst.layer_bytes, size_t(0), rope,
+                          dst.ring, dst.host_writes);
       break;
     case kv_storage::KvFormat::fp8:
-      k_draft_ctx_kv<kv_storage::KvFormat::fp8><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, dst.ks, dst.vs,
-          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::fp8>, grid, dim3(hd), smem, -1, st, kv, ld, k_norms,
+                          eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v, dst.ks, dst.vs,
+                          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
       break;
     case kv_storage::KvFormat::nvfp4:
-      k_draft_ctx_kv<kv_storage::KvFormat::nvfp4><<<grid, hd, smem, st>>>(
-          kv, ld, k_norms, eps, theta, nkv, hd, P, pos_sel, skip_if_noop, dst.k, dst.v, dst.ks, dst.vs,
-          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
+      launch_dependent_if(dep, k_draft_ctx_kv<kv_storage::KvFormat::nvfp4>, grid, dim3(hd), smem, -1, st, kv, ld,
+                          k_norms, eps, theta, nkv, hd, P, pos_sel, int(skip_if_noop), dst.k, dst.v, dst.ks, dst.vs,
+                          dst.layer_bytes, dst.scale_layer_stride, rope, dst.ring, dst.host_writes);
       break;
     default: throw std::invalid_argument("draft_ctx_kv: unsupported KV format");
   }
@@ -1671,18 +1643,19 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
-                  size_t layer_stride, cudaStream_t st, int ring) {
+                  size_t layer_stride, cudaStream_t st, int ring, const Launch* L) {
   DraftCtxCache dst;
   dst.k = dK;
   dst.v = dV;
   dst.layer_bytes = layer_stride * sizeof(kv16);
   dst.ring = ring;
   dst.fmt = kv_storage::KvFormat::binary16;
-  draft_ctx_kv(kv, ld, k_norms, eps, theta, layers, nkv, hd, rows, P, pos_sel, skip_if_noop, dst, st);
+  draft_ctx_kv(kv, ld, k_norms, eps, theta, layers, nkv, hd, rows, P, pos_sel, skip_if_noop, dst, st, L);
 }
 
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
-                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st) {
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st,
+                       const Launch* L) {
   if (n < 1) return;
   if (n > kRoundSeqs)
     throw std::invalid_argument("draft_ctx_kv_seqs: " + std::to_string(kRoundSeqs) + " sequences a launch at most");
@@ -1691,8 +1664,9 @@ void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, con
   int rows = 0;
   for (int i = 0; i < n; ++i) rows = std::max(rows, t.e[i].rows);
   if (rows > 0)
-    k_draft_ctx_kv_seqs<<<dim3(layers * nkv, rows, n), hd, hd * sizeof(float), st>>>(
-        t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel, skip_if_noop, rope_table(theta, hd));
+    launch_dependent_if(L && pdl_on(*L), k_draft_ctx_kv_seqs, dim3(layers * nkv, rows, n), dim3(hd),
+                        size_t(hd) * sizeof(float), -1, st, t, kv, ld, k_norms, eps, theta, nkv, hd, pos_sel,
+                        int(skip_if_noop), rope_table(theta, hd));
 }
 
 }  // namespace flyx::cuda
