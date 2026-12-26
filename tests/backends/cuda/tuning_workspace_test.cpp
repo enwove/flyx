@@ -95,11 +95,11 @@ void test_non_target_gpu_isolation() {
         "attention_rows_warps_per_row computes WR = ceil(G / 8)");
   for (int sku : {s_5070ti, s_5090}) {
     for (int r = 1; r <= 16; ++r) {
-      check(attention_rows_config(sku, r, kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
             "FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
-      check(attention_rows_config(sku, r, kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
             "FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
-      check(attention_rows_config(sku, r, kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
+      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
             "FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
     }
   }
@@ -122,13 +122,13 @@ void test_non_target_gpu_isolation() {
     check(attention_rows_cfg_compiled_all(i, 120, true),
           "FLYX_TUNE_CANDIDATES=ON accepts every named rows_attention_cfg across applicable (kv, hd)");
   }
-  check(attention_rows_cfg_compiled_for(4, kv_storage::KvFormat::fp8, 128, 120, false) &&
-            attention_rows_cfg_compiled_for(4, kv_storage::KvFormat::fp8, 32, 120, false) &&
-            !attention_rows_cfg_compiled_for(4, kv_storage::KvFormat::nvfp4, 128, 120, false),
+  check(attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 32, 120, false) &&
+            !attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
         "rtx5090 8w0b3s compiles on sm_120 for FP8 (wildcard hd) but not NVFP4");
-  check(attention_rows_cfg_compiled_for(6, kv_storage::KvFormat::nvfp4, 128, 120, true) &&
-            !attention_rows_cfg_compiled_for(6, kv_storage::KvFormat::nvfp4, 256, 120, true) &&
-            !attention_rows_cfg_compiled_for(6, kv_storage::KvFormat::nvfp4, 128, 120, false),
+  check(attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 256, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
         "16w0b2s requires FLYX_TUNE_CANDIDATES=ON and hd <= 128");
   for (int cfg : {-1, 0}) {
     check(attention_rows_cfg_compiled_all(cfg, 120, false) && attention_rows_cfg_compiled_all(cfg, 120, true),
