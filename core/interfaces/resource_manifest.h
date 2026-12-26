@@ -119,7 +119,7 @@ struct ResourceObject {
   bool read_by_context = false;
   // ... unless a round's context step of them may wait for a later round that drafts (WeightBlock::context_may_wait):
   // where the backend keeps a round's taps for it (flyx_backend_abilities::context_kept_rows), the rounds that draft
-  // read them, and a round of no drafts once in so many rows.
+  // read them, and the rounds of no drafts once in so many of their rows (flyx_backend_abilities::context_read_rows).
   bool context_may_wait = false;
 };
 

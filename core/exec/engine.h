@@ -673,11 +673,13 @@ class Engine {
                              double ahead);
   // `timed`: of `mix`, what generations decoded alone in the current layout, and the time its rounds took.
   bool weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead);
-  // The drafts a decode layout's round verifies on average (WorkBatch::round_width), what it is solved for: the
-  // drafters' rounds' where it holds their weights, none where it leaves them in host memory (draft_share 0), read by
-  // the rounds that draft alone, which run where the acceptance pays for that read: plain decoding's layout.
+  // The drafts a decode layout's round verifies (WorkBatch::round_width), what it is solved for: where it holds the
+  // drafters' weights, the drafters' rounds'; where it leaves them in host memory (draft_share 0), the rounds that
+  // verify drafts no drafter drafted, the widest lookup a launch holds (what a summary copied from its document decodes
+  // there), plain decoding's one row where the engine looks none up.
   int layout_round_width(double draft_share) const {
-    return int(std::lround(draft_share * double(decode_shape_.round_width)));
+    return int(std::lround(draft_share * double(decode_shape_.round_width) +
+                           (1.0 - draft_share) * double(decode_shape_.lookup_width)));
   }
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;
@@ -807,8 +809,9 @@ class Engine {
   flyx_bmodel* bm_ = nullptr;
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
   mutable int cached_prefill_launch_rows_ = 0;
-  // The rows of taps a sequence keeps for its drafter's context step to wait on (flyx_backend_abilities, 0: none).
-  int context_kept_rows_ = 0;
+  // The kept rows of taps one read of the drafter's waiting context weights serves (flyx_backend_abilities::
+  // context_read_rows; 0: the backend keeps none, every round runs the step).
+  int context_read_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
@@ -886,6 +889,7 @@ class Engine {
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
     int round_width = 0;
+    int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;

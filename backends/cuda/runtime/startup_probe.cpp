@@ -52,6 +52,8 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) {
   *out = {};
   out->prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
   out->context_kept_rows = m->kept_tap_rows;
+  // settle_kept runs the step on the kept rows FLYX_MAX_ROWS at a time, each chunk a read of the block's weights.
+  out->context_read_rows = std::min(m->kept_tap_rows, FLYX_MAX_ROWS);
   return 0;
 }
 

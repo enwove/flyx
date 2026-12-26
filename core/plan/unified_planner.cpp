@@ -929,7 +929,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.draft_steps)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.context_kept_rows)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.context_read_rows)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.bound_pass_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
@@ -1116,7 +1116,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.speculation = req.work.speculation;
   ckey.draft_share = req.work.draft_share;
   ckey.draft_steps = req.work.draft_steps;
-  ckey.context_kept_rows = req.work.context_kept_rows;
+  ckey.context_read_rows = req.work.context_read_rows;
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
@@ -1894,12 +1894,12 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
         const double spec_reads = 1.0 + draft_reads;
         // A context part's reads a round: every round's, but a part whose context may wait for a round that drafts
-        // where the backend keeps the taps: the rounds that draft, and a flush of the others' rows once in kept rows
-        // (a round of no drafts takes a row or a few).
+        // where the backend keeps the taps: the rounds that draft, and the others' rows once in context_read_rows of
+        // them (a plain round's one row, a lookup round's many).
         const double context_reads = [&] {
-          if (!req.work.speculation || req.work.context_kept_rows == 0) return 1.0;
+          if (!req.work.speculation || req.work.context_read_rows == 0) return 1.0;
           const double share = req.work.draft_share;
-          return share + (1.0 - share) / double(req.work.context_kept_rows);
+          return share + (1.0 - share) * double(dec_rows) / double(req.work.context_read_rows);
         }();
         // The routed experts a layer's row picks: the model's top_k (its layer step's work, else the model tree's MoE
         // node of it: a drafter's own routed layer's), else what the in-place reads of the first step that reads its

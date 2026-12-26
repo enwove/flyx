@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 147u
+#define FLYX_BACKEND_ABI_VERSION 149u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1667,6 +1667,9 @@ typedef struct {
    * (a DFlash2 or DSpine block): a round that does not draft keeps its rows' taps, and the next round that drafts, or
    * a round whose rows would overrun the kept ones, runs the context step of every row kept.  0: every round runs it. */
   int32_t context_kept_rows;
+  /* > 0 (with context_kept_rows): the kept rows that step reads the block's weights once for, at most
+   * context_kept_rows; a round that does not draft reads them once in so many of its rows. */
+  int32_t context_read_rows;
 } flyx_backend_abilities;
 
 /* manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */
