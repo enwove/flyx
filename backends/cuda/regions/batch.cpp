@@ -601,7 +601,7 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
   for (const Pass& ps : bp.seq) {
     const KvBuf& kv = ps.s->kv[size_t(b.kv)];
     draft_ctx_kv(ps.v.b.ckv, ps.v.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, ps.rows,
-                 ps.s->P, kPosStart, true, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+                 ps.s->P, kPosStart, true, kv.draft_ctx_cache(), st);
     if (ps.s->kept_taps.taps) kept_context_end(ps.s->P, 0, st);
   }
 }

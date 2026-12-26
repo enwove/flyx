@@ -196,15 +196,20 @@ inline bool kv_plane_live(size_t logical_bytes, size_t slots, size_t plane_row, 
 
 // The (offset, bytes) spans of one plane object its cache's first `slots` positions take: their rows in each of its
 // `layers` stacked caches (a drafter's layers, `layer_bytes` apart from byte 0), then, where the object has a scale
-// plane (scale_off and scale_row nonzero: an fp8 cache, one layer), their scales there.  Every mapping, commit, trim
-// and snapshot prefix of a cache's planes takes these spans, so a stacked cache's layers past the first are never left
-// out.
+// plane (scale_off and scale_row nonzero: a scaled cache, one layer or stacked), their scales per layer from
+// `scale_off` (`scale_layer_bytes` apart; 0 derives `(layer_bytes / plane_row) * scale_row`).  Every mapping, commit,
+// trim and snapshot prefix of a cache's planes takes these spans, so a stacked cache's layers (data and scales) past
+// the first are never left out.
 inline void kv_plane_spans(int layers, size_t layer_bytes, size_t slots, size_t plane_row, size_t scale_off,
-                           size_t scale_row, std::vector<std::pair<size_t, size_t>>& out) {
+                           size_t scale_row, std::vector<std::pair<size_t, size_t>>& out,
+                           size_t scale_layer_bytes = 0) {
   out.clear();
   if (slots == 0 || plane_row == 0) return;
   for (int l = 0; l < layers; ++l) out.push_back({size_t(l) * layer_bytes, slots * plane_row});
-  if (scale_off > 0 && scale_row > 0) out.push_back({scale_off, slots * scale_row});
+  if (scale_off > 0 && scale_row > 0) {
+    const size_t slb = scale_layer_bytes > 0 ? scale_layer_bytes : (layer_bytes / plane_row) * scale_row;
+    for (int l = 0; l < layers; ++l) out.push_back({scale_off + size_t(l) * slb, slots * scale_row});
+  }
 }
 
 // What a use of a plane in its own layout needs of the live record, when kv_plane_live refuses it (reads after "the

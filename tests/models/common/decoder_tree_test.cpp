@@ -525,9 +525,10 @@ void check_session_drafter_kv_unplanned(const ResourceManifest& m, int planes, c
 }
 
 // A drafter cache the session binds to the paged slots (its draft_home paged): the drafter's own K and V planes, each
-// the cache's two layers stacked, a use of each layer's rows in every step that reads them, and the rows before a
-// prompt valid in host memory layer by layer; the walk commits each layer's rows in use alone, and the planner keeps
-// the planes on the card in a round's layout and a prompt's plan.
+// the cache's two layers stacked (binary16, FP8, and NVFP4), a use of each layer's rows (and per-layer scales when
+// scaled) in every step that reads them, and the rows before a prompt valid in host memory layer by layer; the walk
+// commits each layer's rows in use alone, and the planner keeps the planes on the card in a round's layout and a
+// prompt's plan.
 void check_paged_drafter_kv() {
   Model m;
   make(&m, 0, true);
@@ -539,8 +540,6 @@ void check_paged_drafter_kv() {
     }
   const ModuleNode t = tree(m);
   constexpr int64_t kCap = 16384;
-  constexpr uint64_t kRow = uint64_t(kKv) * kHd * 2;  // a slot of one plane, binary16
-  constexpr uint64_t kLayerBytes = uint64_t(kCap) * kRow;
   auto g = std::make_shared<SessionKvGeometry>();
   g->kv_cap = kCap, g->rows_cap = 4096, g->wide_rows = 32;
   g->cache_home = {KvHome::paged, KvHome::paged};
@@ -548,116 +547,147 @@ void check_paged_drafter_kv() {
   const int64_t lead = std::max(FLYX_MAX_ROWS, g->wide_rows);
   ManifestGenOptions opts;
   opts.drafter_context_before_head = true;
-  const auto build = [&](ManifestRequest r) {
-    r.kv_geometry = g;
-    return models::common::generate_tree_manifest(t, r, opts).manifest;
-  };
   const auto planes = [](const ResourceManifest& rm) {
     std::vector<int> ids;
     for (const auto& o : rm.objects)
       if (plan::always_resident(o.kind, o.owner.kind)) ids.push_back(o.id);
     return ids;
   };
-  // Every step of `kind`: one use a layer of each plane, the layer's slots [0, end) read and the step's own rows (and
-  // the lead rows a round's block writes past them) written.
-  const auto layer_uses = [&](const ResourceManifest& rm, StepKind kind, int64_t lead_rows) {
-    int steps = 0;
-    bool ok = true;
-    for (const auto& st : rm.steps) {
-      if (st.kind != kind) continue;
-      ++steps;
-      const uint64_t end = uint64_t(std::min<int64_t>(kCap, st.pos_begin + st.rows + lead_rows)) * kRow;
-      const uint64_t written = std::min<uint64_t>(end, uint64_t(st.rows + lead_rows) * kRow);
-      std::set<std::pair<int, uint64_t>> seen;
-      for (const auto& u : st.uses) {
-        if (rm.objects[size_t(u.object)].owner.kind != OwnerKind::drafter) continue;
-        ok = ok && u.offset % kLayerBytes == 0 && u.offset / kLayerBytes < 2 && u.bytes == end &&
-             u.access == Access::read_write && u.write_bytes == written && u.write_offset == u.offset + end - written &&
-             seen.insert({u.object, u.offset}).second;
+  for (const kv_storage::KvFormat fmt :
+       {kv_storage::KvFormat::binary16, kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    const std::string tag = fmt == kv_storage::KvFormat::nvfp4 ? "nvfp4: "
+                            : fmt == kv_storage::KvFormat::fp8 ? "fp8: "
+                                                               : "binary16: ";
+    const uint64_t kRow = kv_storage::row_bytes(kKv, kHd, fmt);
+    const uint64_t kScaleRow = kv_storage::scale_row_bytes(kKv, fmt);
+    const uint64_t kDataLayer = uint64_t(kCap) * kRow;
+    const uint64_t kScaleLayer = uint64_t(kCap) * kScaleRow;
+    const uint64_t kScaleOff = 2 * kDataLayer;
+    const uint64_t kPlaneBytes = 2 * (kDataLayer + kScaleLayer);
+    const size_t want_spans = kScaleRow > 0 ? 8 : 4;
+    const auto build = [&](ManifestRequest r) {
+      r.kv_format = fmt;
+      r.kv_geometry = g;
+      return models::common::generate_tree_manifest(t, r, opts).manifest;
+    };
+    // Every step of `kind`: one data use (and, when scaled, one scale use) a layer of each plane, the layer's slots
+    // [0, end) read and the step's own rows (and the lead rows a round's block writes past them) written.
+    const auto layer_uses = [&](const ResourceManifest& rm, StepKind kind, int64_t lead_rows) {
+      int steps = 0;
+      bool ok = true;
+      for (const auto& st : rm.steps) {
+        if (st.kind != kind) continue;
+        ++steps;
+        const uint64_t end_slots = uint64_t(std::min<int64_t>(kCap, st.pos_begin + st.rows + lead_rows));
+        const uint64_t w_slots = std::min<uint64_t>(end_slots, uint64_t(st.rows + lead_rows));
+        std::set<std::pair<int, uint64_t>> seen;
+        for (const auto& u : st.uses) {
+          if (rm.objects[size_t(u.object)].owner.kind != OwnerKind::drafter) continue;
+          const bool is_scale = kScaleRow > 0 && u.offset >= kScaleOff;
+          const uint64_t row = is_scale ? kScaleRow : kRow;
+          const uint64_t layer_b = is_scale ? kScaleLayer : kDataLayer;
+          const uint64_t rel = is_scale ? (u.offset - kScaleOff) : u.offset;
+          const uint64_t end = end_slots * row;
+          const uint64_t written = w_slots * row;
+          ok = ok && rel % layer_b == 0 && rel / layer_b < 2 && u.bytes == end && u.access == Access::read_write &&
+               u.write_bytes == written && u.write_offset == u.offset + end - written &&
+               seen.insert({u.object, u.offset}).second;
+        }
+        ok = ok && seen.size() == want_spans;
       }
-      ok = ok && seen.size() == 4;
+      return ok && steps > 0;
+    };
+
+    ManifestRequest round;
+    round.phase = ManifestPhase::decode, round.round_rows = 8, round.context = 4000, round.speculation = true;
+    const ResourceManifest dm = build(round);
+    const std::vector<int> dp = planes(dm);
+    bool shaped = dm.refusal.empty() && dp.size() == 2;
+    for (size_t side = 0; shaped && side < dp.size(); ++side) {
+      const ResourceObject& o = dm.objects[size_t(dp[side])];
+      shaped = o.name == std::string("drafter K/V 0 ") + (side == 0 ? "K" : "V") && o.owner.index == 0 &&
+               o.part == interfaces::drafter_kv_part(0, int(side)) && o.bytes == kPlaneBytes && o.persistent &&
+               !plan::held_by_session(o.kind, o.owner.kind);
     }
-    return ok && steps > 0;
-  };
+    check(shaped, tag + "a paged drafter cache: the drafter's K and V planes, part 2 x ordinal + side, both layers stacked");
+    check(layer_uses(dm, StepKind::drafter_round, lead),
+          tag + "a round: each layer's slots up to its block's last row, its rows and the block written");
 
-  ManifestRequest round;
-  round.phase = ManifestPhase::decode, round.round_rows = 8, round.context = 4000, round.speculation = true;
-  const ResourceManifest dm = build(round);
-  const std::vector<int> dp = planes(dm);
-  bool shaped = dm.refusal.empty() && dp.size() == 2;
-  for (size_t side = 0; shaped && side < dp.size(); ++side) {
-    const ResourceObject& o = dm.objects[size_t(dp[side])];
-    shaped = o.name == std::string("drafter K/V 0 ") + (side == 0 ? "K" : "V") && o.owner.index == 0 &&
-             o.part == interfaces::drafter_kv_part(0, int(side)) && o.bytes == 2 * kLayerBytes && o.persistent &&
-             !plan::held_by_session(o.kind, o.owner.kind);
+    // Kept resident, each plane commits its two layers' rows in use (data and scales), never the slots between them.
+    plan::WalkPlan wp = plan::floor_plan(dm);
+    bool floor_resident = true;
+    for (const int id : dp) floor_resident = floor_resident && wp.keep[size_t(id)] == plan::Keep::resident;
+    check(floor_resident, tag + "the floor plan keeps a drafter cache's paged planes on the card");
+    const plan::WalkResult wr = plan::walk(dm, wp);
+    uint64_t read_data = 0, read_scale = 0;
+    for (const auto& st : dm.steps)
+      for (const auto& u : st.uses)
+        if (dm.objects[size_t(u.object)].owner.kind == OwnerKind::drafter) {
+          if (kScaleRow > 0 && u.offset >= kScaleOff) read_scale = std::max(read_scale, u.bytes);
+          else read_data = std::max(read_data, u.bytes);
+        }
+    std::set<std::pair<int, uint64_t>> spans;
+    bool span_ok = wr.valid && read_data > 0 && read_data < kDataLayer &&
+                   (kScaleRow == 0 || (read_scale > 0 && read_scale < kScaleLayer));
+    for (const auto& p : wr.resident_spans) {
+      if (dm.objects[size_t(p.object)].owner.kind != OwnerKind::drafter) continue;
+      if (kScaleRow > 0 && p.offset >= kScaleOff)
+        span_ok = span_ok && p.bytes == read_scale && (p.offset - kScaleOff) % kScaleLayer == 0;
+      else
+        span_ok = span_ok && p.bytes == read_data && p.offset % kDataLayer == 0;
+      spans.insert({p.object, p.offset});
+    }
+    check(span_ok && spans.size() == want_spans,
+          tag + "resident: one span a layer (and per-layer scale when scaled) of each plane, the rows the steps read");
+
+    ManifestRequest prompt;
+    prompt.rows = 5000, prompt.pass_rows = 4096, prompt.pos_begin = 6000, prompt.context = 11000;
+    prompt.speculation = true;
+    const ResourceManifest pm = build(prompt);
+    const std::vector<int> pp = planes(pm);
+    std::vector<std::pair<uint64_t, uint64_t>> want_prior{{0, 6000 * kRow}, {kDataLayer, kDataLayer + 6000 * kRow}};
+    if (kScaleRow > 0) {
+      want_prior.push_back({kScaleOff, kScaleOff + 6000 * kScaleRow});
+      want_prior.push_back({kScaleOff + kScaleLayer, kScaleOff + kScaleLayer + 6000 * kScaleRow});
+    }
+    bool prior = pm.refusal.empty() && pp.size() == 2;
+    for (const int id : pp) prior = prior && pm.objects[size_t(id)].prior_host_valid == want_prior;
+    check(prior, tag + "a prompt after 6000 rows: each layer's first 6000 rows of each plane valid in host memory");
+    check(layer_uses(pm, StepKind::drafter_context, 0),
+          tag + "a prompt's context steps: each layer's rows up to their last");
+
+    // The planner: a round's layout and a prompt's plan both keep the planes on the card.
+    const plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
+    SessionBinding sb;
+    sb.context_cap = kCap - 2 * FLYX_MAX_ROWS, sb.speculation = true, sb.kv_geometry = g;  // kv_cap: a round past it
+    const BoundModelTree bm{&t, sb};
+    auto request = [&](int rows, int64_t pos, bool decode) {
+      plan::PlanRequest r;
+      r.bound_model = &bm;
+      r.speeds = &speeds;
+      r.build_manifest = build;
+      r.work.rows = rows, r.work.pos_begin = pos, r.work.max_ctx = sb.context_cap, r.work.is_decode_round = decode;
+      r.work.speculation = true;
+      r.state.budgets = plan::PrefillBudgets{8ull << 30, 8ull << 30, 16ull << 30};
+      r.state.active_classes_mask = ~0u;
+      return r;
+    };
+    const auto kept = [&](const plan::UnifiedPlan& p) {
+      if (!p.ok || !p.manifest) return false;
+      const std::vector<int> ids = planes(*p.manifest);
+      bool ok = ids.size() == 2;
+      for (const int id : ids) ok = ok && p.walk_plan.keep[size_t(id)] == plan::Keep::resident;
+      return ok;
+    };
+    plan::UnifiedPlanner planner;
+    const plan::UnifiedPlan dl = planner.solve_decode_layout(request(8, 4000, true), 4008, false);
+    bool located = kept(dl);
+    for (const int id : dl.manifest ? planes(*dl.manifest) : std::vector<int>{})
+      located = located && dl.object_locations.at(size_t(id)) == ObjectLocation::resident;
+    check(located, tag + "a round's layout keeps a drafter cache's paged planes resident");
+    check(kept(planner.plan(request(5000, 6000, false))),
+          tag + "a prompt's plan keeps a drafter cache's paged planes resident");
   }
-  check(shaped, "a paged drafter cache: the drafter's K and V planes, part 2 x ordinal + side, both layers stacked");
-  check(layer_uses(dm, StepKind::drafter_round, lead),
-        "a round: each layer's slots up to its block's last row, its rows and the block written");
-
-  // Kept resident, each plane commits its two layers' rows in use, never the slots between them.
-  plan::WalkPlan wp = plan::floor_plan(dm);
-  bool floor_resident = true;
-  for (const int id : dp) floor_resident = floor_resident && wp.keep[size_t(id)] == plan::Keep::resident;
-  check(floor_resident, "the floor plan keeps a drafter cache's paged planes on the card");
-  const plan::WalkResult wr = plan::walk(dm, wp);
-  uint64_t read = 0;  // the most rows of a layer any step reads
-  for (const auto& st : dm.steps)
-    for (const auto& u : st.uses)
-      if (dm.objects[size_t(u.object)].owner.kind == OwnerKind::drafter) read = std::max(read, u.bytes);
-  std::set<std::pair<int, uint64_t>> spans;
-  bool span_ok = wr.valid && read > 0 && read < kLayerBytes;
-  for (const auto& p : wr.resident_spans) {
-    if (dm.objects[size_t(p.object)].owner.kind != OwnerKind::drafter) continue;
-    span_ok = span_ok && p.bytes == read && p.offset % kLayerBytes == 0;
-    spans.insert({p.object, p.offset});
-  }
-  check(span_ok && spans.size() == 4, "resident: one span a layer of each plane, the rows the steps read");
-
-  ManifestRequest prompt;
-  prompt.rows = 5000, prompt.pass_rows = 4096, prompt.pos_begin = 6000, prompt.context = 11000;
-  prompt.speculation = true;
-  const ResourceManifest pm = build(prompt);
-  const std::vector<int> pp = planes(pm);
-  bool prior = pm.refusal.empty() && pp.size() == 2;
-  for (const int id : pp)
-    prior = prior && pm.objects[size_t(id)].prior_host_valid ==
-                         std::vector<std::pair<uint64_t, uint64_t>>{{0, 6000 * kRow},
-                                                                    {kLayerBytes, kLayerBytes + 6000 * kRow}};
-  check(prior, "a prompt after 6000 rows: each layer's first 6000 rows of each plane valid in host memory");
-  check(layer_uses(pm, StepKind::drafter_context, 0), "a prompt's context steps: each layer's rows up to their last");
-
-  // The planner: a round's layout and a prompt's plan both keep the planes on the card.
-  const plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
-  SessionBinding sb;
-  sb.context_cap = kCap - 2 * FLYX_MAX_ROWS, sb.speculation = true, sb.kv_geometry = g;  // kv_cap: a round past it
-  const BoundModelTree bm{&t, sb};
-  auto request = [&](int rows, int64_t pos, bool decode) {
-    plan::PlanRequest r;
-    r.bound_model = &bm;
-    r.speeds = &speeds;
-    r.build_manifest = build;
-    r.work.rows = rows, r.work.pos_begin = pos, r.work.max_ctx = sb.context_cap, r.work.is_decode_round = decode;
-    r.work.speculation = true;
-    r.state.budgets = plan::PrefillBudgets{8ull << 30, 8ull << 30, 16ull << 30};
-    r.state.active_classes_mask = ~0u;
-    return r;
-  };
-  const auto kept = [&](const plan::UnifiedPlan& p) {
-    if (!p.ok || !p.manifest) return false;
-    const std::vector<int> ids = planes(*p.manifest);
-    bool ok = ids.size() == 2;
-    for (const int id : ids) ok = ok && p.walk_plan.keep[size_t(id)] == plan::Keep::resident;
-    return ok;
-  };
-  plan::UnifiedPlanner planner;
-  const plan::UnifiedPlan dl = planner.solve_decode_layout(request(8, 4000, true), 4008, false);
-  bool located = kept(dl);
-  for (const int id : dl.manifest ? planes(*dl.manifest) : std::vector<int>{})
-    located = located && dl.object_locations.at(size_t(id)) == ObjectLocation::resident;
-  check(located, "a round's layout keeps a drafter cache's paged planes resident");
-  check(kept(planner.plan(request(5000, 6000, false))),
-        "a prompt's plan keeps a drafter cache's paged planes resident");
 }
 
 void preorder(const ModuleNode& n, std::vector<const ModuleNode*>* out) {
@@ -731,9 +761,9 @@ int main() {
         "a window layer: exact K/V at its window alone");
   const auto& dstates = td.children[2].states;
   check(dstates.size() == 1 && dstates[0].name == "drafter K/V 0" && dstates[0].part == 0 &&
-            std::get<KvCache>(dstates[0].data).layers == 2 && !std::get<KvCache>(dstates[0].data).allow_scaled &&
+            std::get<KvCache>(dstates[0].data).layers == 2 && std::get<KvCache>(dstates[0].data).allow_scaled &&
             std::get<KvCache>(dstates[0].data).window == 64,
-        "the drafter's one K/V state, its two layers stacked, binary16 at the drafter's window");
+        "the drafter's one K/V state, its two layers stacked, honoring req.kv_format at the drafter's window");
 
   // Workspaces.
   const ModuleNode& leaf = layers[0].children[0];

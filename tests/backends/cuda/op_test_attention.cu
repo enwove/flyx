@@ -259,6 +259,394 @@ void test_kv16_saturation() {
   for (void* p : std::initializer_list<void*>{dqkv, dq, dout, dK, dV, tK, tV, part, dckv, dkn, cK, cV}) CK(cudaFree(p));
 }
 
+// Quantized (FP8 and NVFP4) stacked drafter context K/V (draft_ctx_kv + KvBuf::draft_ctx_cache() + KvBuf::draft_ref):
+// verifies multi-layer V packing bit-for-bit against host reference (ops::kv_nvfp4_pack and E4M3 quantization,
+// including zeroed NVFP4 pad bytes for odd nkv), multi-layer K scales and unpacked values against float64
+// ops::prep_head, R=1 vs batch bit-exactness, ring wrapping, kPosStart / kPosKept / skip_if_noop, invalid-argument
+// checks, and end-to-end non-causal DFlash2 attention (full-context GQA + rows_mma and sliding-window ring rows_mma)
+// against float64 ops::attend_range.
+void test_draft_ctx_kv_quantized() {
+  std::printf("draft_ctx_kv quantized (FP8 & NVFP4 stacked drafter K/V)\n");
+  using kv_storage::KvFormat;
+  const double theta = 1e6;
+  const float eps = 1e-6f;
+
+  // 1) Multi-layer writer checks across all supported head dims (odd nkv=3 exercises NVFP4 row-end pad zeroing).
+  for (const KvFormat fmt : {KvFormat::fp8, KvFormat::nvfp4}) {
+    const bool nv = fmt == KvFormat::nvfp4;
+    const char* fname = nv ? "nvfp4" : "fp8";
+    for (const int hd : {32, 64, 128, 256}) {
+      seed("draft_ctx_kv_quantized", int(fmt), hd);
+      const int layers = 3, nkv = 3, ctx = 17, rows = 9, cap = ctx + rows + 16;
+      const int ld = layers * 2 * nkv * hd + 13;  // non-tight stride
+      const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, fmt));
+      const size_t layer_bytes = size_t(cap) * pr;
+      const size_t scale_layer_stride = size_t(cap) * size_t(nkv);
+      const size_t total_bytes = size_t(layers) * layer_bytes;
+      const size_t total_scales = size_t(layers) * scale_layer_stride;
+
+      Vec ckv = randv(size_t(rows) * size_t(ld));
+      Vec kn = randv(size_t(layers) * size_t(hd), 0.3);
+      // Edge cases in row 0: zero/-0 K head, outlier V head, tiny K head across different layers.
+      for (int d = 0; d < hd; ++d) {
+        ckv[size_t(0) * ld + size_t(0) * 2 * nkv * hd + d] = (d & 1) ? -0.0 : 0.0;
+        ckv[size_t(0) * ld + size_t(1) * 2 * nkv * hd + size_t(nkv + 1) * hd + d] = (d == 0) ? 500.0 : 1e-5;
+        ckv[size_t(0) * ld + size_t(2) * 2 * nkv * hd + size_t(2) * hd + d] *= 1e-6;
+      }
+
+      float *dckv = up(ckv), *dkn = up(kn);
+      uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+      float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+      CK(cudaMemset(dK, 0xA5, total_bytes));
+      CK(cudaMemset(dV, 0x5A, total_bytes));
+      DevParams* P = params(ctx);
+
+      KvBuf buf;
+      buf.k = dK;
+      buf.v = dV;
+      buf.ks = dKs;
+      buf.vs = dVs;
+      buf.layers = layers;
+      buf.layer_slots = size_t(cap);
+      buf.nkv = nkv;
+      buf.row = pr;
+      buf.fmt = fmt;
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosPosition, false, buf.draft_ctx_cache(), 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<uint8_t> hK(total_bytes), hV(total_bytes);
+      std::vector<float> hKs(total_scales), hVs(total_scales);
+      CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+
+      // Row-by-row (rows = 1) must be bit-identical to batched rows (Gate 4).
+      uint8_t *dK1 = dev<uint8_t>(total_bytes), *dV1 = dev<uint8_t>(total_bytes);
+      float *dKs1 = dev<float>(total_scales), *dVs1 = dev<float>(total_scales);
+      CK(cudaMemset(dK1, 0xA5, total_bytes));
+      CK(cudaMemset(dV1, 0x5A, total_bytes));
+      KvBuf buf1 = buf;
+      buf1.k = dK1;
+      buf1.v = dV1;
+      buf1.ks = dKs1;
+      buf1.vs = dVs1;
+      DevParams* P1 = dev<DevParams>(1);
+      for (int r = 0; r < rows; ++r) {
+        DevParams hp{};
+        hp.position = ctx + r;
+        CK(cuda_copy(P1, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        draft_ctx_kv(dckv + size_t(r) * ld, ld, dkn, eps, theta, layers, nkv, hd, 1, P1, kPosPosition, false,
+                     buf1.draft_ctx_cache(), 0);
+      }
+      CK(cudaDeviceSynchronize());
+      std::vector<uint8_t> hK1(total_bytes), hV1(total_bytes);
+      std::vector<float> hKs1(total_scales), hVs1(total_scales);
+      CK(cuda_copy(hK1.data(), dK1, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV1.data(), dV1, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs1.data(), dKs1, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs1.data(), dVs1, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      const bool row_exact = std::memcmp(hK.data(), hK1.data(), total_bytes) == 0 &&
+                             std::memcmp(hV.data(), hV1.data(), total_bytes) == 0 &&
+                             std::memcmp(hKs.data(), hKs1.data(), total_scales * sizeof(float)) == 0 &&
+                             std::memcmp(hVs.data(), hVs1.data(), total_scales * sizeof(float)) == 0;
+
+      // V bit-exactness against host packing; K scale continuity and unpacked K closeness against float64 prep_head.
+      bool v_exact = true, k_scales_ok = true, k_vals_ok = true;
+      std::vector<uint8_t> ref_row(pr);
+      std::vector<float> ref_sc(size_t(nkv)), vf(size_t(nkv) * hd);
+      Vec k_unpacked(size_t(nkv) * hd), k_ref(size_t(nkv) * hd);
+      for (int l = 0; l < layers; ++l) {
+        for (int r = 0; r < rows; ++r) {
+          const int pos = ctx + r;
+          const size_t row_off = size_t(l) * layer_bytes + size_t(pos) * pr;
+          const size_t sc_off = size_t(l) * scale_layer_stride + size_t(pos) * size_t(nkv);
+          for (int h = 0; h < nkv; ++h) {
+            const double* ksrc = &ckv[size_t(r) * ld + size_t(l) * 2 * nkv * hd + size_t(h) * hd];
+            const double* vsrc = &ckv[size_t(r) * ld + size_t(l) * 2 * nkv * hd + size_t(nkv + h) * hd];
+            ops::prep_head(ksrc, &kn[size_t(l) * hd], hd, double(eps), 0.0, pos, theta, hd, &k_ref[size_t(h) * hd]);
+            for (int d = 0; d < hd; ++d) vf[size_t(h) * hd + d] = float(vsrc[d]);
+          }
+          if (nv) {
+            ops::kv_nvfp4_pack(vf.data(), nkv, hd, ref_row.data(), ref_sc.data());
+            v_exact &= std::memcmp(ref_row.data(), hV.data() + row_off, pr) == 0 &&
+                       std::memcmp(ref_sc.data(), hVs.data() + sc_off, size_t(nkv) * sizeof(float)) == 0;
+            ops::kv_nvfp4_unpack(hK.data() + row_off, hKs.data() + sc_off, nkv, hd, k_unpacked.data());
+          } else {
+            for (int h = 0; h < nkv; ++h) {
+              float amax = 0.f;
+              for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(vf[size_t(h) * hd + d]));
+              const float vsc = amax / 448.f;
+              ref_sc[size_t(h)] = vsc;
+              for (int d = 0; d < hd; ++d)
+                ref_row[size_t(h) * hd + d] =
+                    vsc > 0.f ? uint8_t(__nv_cvt_float_to_fp8(vf[size_t(h) * hd + d] / vsc, __NV_SATFINITE, __NV_E4M3))
+                              : 0u;
+              const double ksc = double(hKs[sc_off + size_t(h)]);
+              for (int d = 0; d < hd; ++d)
+                k_unpacked[size_t(h) * hd + d] = ops::e4m3_to_double(hK[row_off + size_t(h) * hd + d]) * ksc;
+            }
+            v_exact &= std::memcmp(ref_row.data(), hV.data() + row_off, pr) == 0 &&
+                       std::memcmp(ref_sc.data(), hVs.data() + sc_off, size_t(nkv) * sizeof(float)) == 0;
+          }
+          for (int h = 0; h < nkv; ++h) {
+            double amax = 0.0;
+            for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(k_ref[size_t(h) * hd + d]));
+            const double want_sc = nv ? (amax > 0.0 ? amax / (6.0 * 448.0) : 1.0) : (amax / 448.0);
+            const double got_sc = double(hKs[sc_off + size_t(h)]);
+            if (!std::isfinite(got_sc) || std::fabs(got_sc - want_sc) > 1e-4 * std::max(want_sc, 1e-6))
+              k_scales_ok = false;
+            double max_diff = 0.0;
+            for (int d = 0; d < hd; ++d) {
+              const double got = k_unpacked[size_t(h) * hd + d];
+              if (!std::isfinite(got)) k_vals_ok = false;
+              max_diff = std::max(max_diff, std::fabs(got - k_ref[size_t(h) * hd + d]));
+            }
+            if (amax > 0.0 && max_diff > (nv ? 0.25 : 0.07) * amax + 1e-5) k_vals_ok = false;
+            if (amax == 0.0 && max_diff > 0.0) k_vals_ok = false;
+          }
+        }
+      }
+      const std::string tag = std::string(fname) + " hd " + std::to_string(hd);
+      const bool ok = row_exact && v_exact && k_scales_ok && k_vals_ok;
+      std::printf("  %-4s draft_ctx_kv %s (r1=%d v_exact=%d k_sc=%d k_val=%d)\n", ok ? "ok" : "FAIL", tag.c_str(),
+                  int(row_exact), int(v_exact), int(k_scales_ok), int(k_vals_ok));
+      if (!ok) ++g_fail;
+      for (void* p : std::initializer_list<void*>{dckv, dkn, dK, dV, dKs, dVs, P, dK1, dV1, dKs1, dVs1, P1})
+        CK(cudaFree(p));
+    }
+  }
+
+  // 2) Ring wrapping, kPosStart, kPosKept (context_end), skip_if_noop, and argument validation.
+  for (const KvFormat fmt : {KvFormat::fp8, KvFormat::nvfp4}) {
+    seed("draft_ctx_kv_quantized_modes", int(fmt));
+    const int layers = 2, nkv = 2, hd = 64, ring = 12, start = 9, rows = 7;
+    const int ld = layers * 2 * nkv * hd;
+    const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, fmt));
+    const size_t layer_bytes = size_t(ring) * pr;
+    const size_t scale_layer_stride = size_t(ring) * size_t(nkv);
+    const size_t total_bytes = size_t(layers) * layer_bytes;
+    const size_t total_scales = size_t(layers) * scale_layer_stride;
+    Vec ckv = randv(size_t(rows) * ld), kn = randv(size_t(layers) * hd, 0.3);
+    float *dckv = up(ckv), *dkn = up(kn);
+    uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+    float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+    DevParams* P = dev<DevParams>(1);
+    DraftCtxCache dst;
+    dst.k = dK;
+    dst.v = dV;
+    dst.ks = dKs;
+    dst.vs = dVs;
+    dst.layer_bytes = layer_bytes;
+    dst.scale_layer_stride = scale_layer_stride;
+    dst.ring = ring;
+    dst.fmt = fmt;
+
+    // skip_if_noop: nothing written when P->noop != 0.
+    CK(cudaMemset(dK, 0xCC, total_bytes));
+    CK(cudaMemset(dV, 0xCC, total_bytes));
+    std::vector<float> sentinel_sc(total_scales, -99.f);
+    CK(cuda_copy(dKs, sentinel_sc.data(), total_scales * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dVs, sentinel_sc.data(), total_scales * sizeof(float), cudaMemcpyHostToDevice));
+    DevParams hp{};
+    hp.start = start;
+    hp.position = start;
+    hp.noop = 1;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosStart, true, dst, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hK(total_bytes), hV(total_bytes);
+    std::vector<float> hKs(total_scales), hVs(total_scales);
+    CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    bool noop_ok = true;
+    for (uint8_t b : hK) noop_ok &= b == 0xCCu;
+    for (uint8_t b : hV) noop_ok &= b == 0xCCu;
+    for (float s : hKs) noop_ok &= s == -99.f;
+    for (float s : hVs) noop_ok &= s == -99.f;
+
+    // kPosKept with context_end = 12: positions 9,10,11 untouched; positions 12..15 written to wrapped slots 0..3.
+    hp.noop = 0;
+    hp.position = start;
+    hp.context_end = 12;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosKept, false, dst, 0);
+    CK(cudaDeviceSynchronize());
+    CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    bool kept_ok = true;
+    for (int l = 0; l < layers; ++l) {
+      for (int slot = 0; slot < ring; ++slot) {
+        const bool written = slot < 4;  // logical 12..15 -> slots 0..3
+        const size_t ro = size_t(l) * layer_bytes + size_t(slot) * pr;
+        const size_t so = size_t(l) * scale_layer_stride + size_t(slot) * size_t(nkv);
+        if (!written) {
+          for (size_t i = 0; i < pr; ++i) kept_ok &= hK[ro + i] == 0xCCu && hV[ro + i] == 0xCCu;
+          for (int h = 0; h < nkv; ++h) kept_ok &= hKs[so + size_t(h)] == -99.f && hVs[so + size_t(h)] == -99.f;
+        } else {
+          for (int h = 0; h < nkv; ++h)
+            kept_ok &= hKs[so + size_t(h)] != -99.f && hVs[so + size_t(h)] != -99.f &&
+                       std::isfinite(hKs[so + size_t(h)]) && std::isfinite(hVs[so + size_t(h)]);
+        }
+      }
+    }
+
+    // Argument validation: null scale planes or bad hd refused.
+    bool val_ok = false;
+    try {
+      DraftCtxCache bad = dst;
+      bad.ks = nullptr;
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, 1, P, kPosPosition, false, bad, 0);
+    } catch (const std::invalid_argument&) {
+      val_ok = true;
+    }
+    bool hd_ok = false;
+    try {
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, 48, 1, P, kPosPosition, false, dst, 0);
+    } catch (const std::invalid_argument&) {
+      hd_ok = true;
+    }
+    const bool ok = noop_ok && kept_ok && val_ok && hd_ok;
+    std::printf("  %-4s draft_ctx_kv %s ring/kPosKept/noop/validation\n", ok ? "ok" : "FAIL",
+                fmt == KvFormat::nvfp4 ? "nvfp4" : "fp8");
+    if (!ok) ++g_fail;
+    for (void* p : std::initializer_list<void*>{dckv, dkn, dK, dV, dKs, dVs, P}) CK(cudaFree(p));
+  }
+
+  // 3) End-to-end DFlash2 write + read: draft_ctx_kv + KvBuf::draft_ref(l) + attn_prep + attention_split
+  //    (full-context GQA & rows_mma, and sliding-window ring rows_mma wrapping around the ring) vs ops::attend_range.
+  struct E2eCase {
+    const char* name;
+    KvFormat fmt;
+    int layers, nh, nkv, hd, ctx, B, window, ring;
+  };
+  const E2eCase cases[] = {
+      {"fp8 full", KvFormat::fp8, 2, 8, 2, 128, 40, 6, 0, 0},
+      {"nvfp4 full", KvFormat::nvfp4, 2, 8, 2, 128, 40, 6, 0, 0},
+      {"fp8 ring window", KvFormat::fp8, 2, 16, 2, 64, 42, 6, 16, 32},
+      {"nvfp4 ring window", KvFormat::nvfp4, 2, 16, 2, 64, 42, 6, 16, 32},
+  };
+  for (const E2eCase& tc : cases) {
+    seed("draft_ctx_kv_e2e", int(tc.fmt), tc.hd, tc.window);
+    const int slots = tc.ring > 0 ? tc.ring : tc.ctx + tc.B + 8;
+    const size_t pr = size_t(kv_storage::row_bytes(tc.nkv, tc.hd, tc.fmt));
+    const size_t layer_bytes = size_t(slots) * pr;
+    const size_t scale_layer_stride = size_t(slots) * size_t(tc.nkv);
+    const size_t total_bytes = size_t(tc.layers) * layer_bytes;
+    const size_t total_scales = size_t(tc.layers) * scale_layer_stride;
+    const int ld_ctx = tc.layers * 2 * tc.nkv * tc.hd;
+    const int ld_qkv = (tc.nh + 2 * tc.nkv) * tc.hd;
+    Vec ckv = randv(size_t(tc.ctx) * ld_ctx), kn = randv(size_t(tc.layers) * tc.hd, 0.3);
+    Vec qkv = randv(size_t(tc.B) * ld_qkv), qn = randv(tc.hd, 0.2), bkn = randv(tc.hd, 0.2);
+
+    float *dckv = up(ckv), *dkn = up(kn), *dqkv = up(qkv), *dqn = up(qn), *dbkn = up(bkn);
+    uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+    float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+    float *dq = dev<float>(size_t(tc.B) * tc.nh * tc.hd), *dout = dev<float>(size_t(tc.B) * tc.nh * tc.hd);
+    const int splits = 4;
+    float* part = dev<float>(attention_partial_floats(tc.B, tc.nh, tc.hd, splits));
+    DevParams* P = dev<DevParams>(1);
+
+    KvBuf buf;
+    buf.k = dK;
+    buf.v = dV;
+    buf.ks = dKs;
+    buf.vs = dVs;
+    buf.layers = tc.layers;
+    buf.layer_slots = size_t(slots);
+    buf.nkv = tc.nkv;
+    buf.row = pr;
+    buf.fmt = tc.fmt;
+    buf.ring = tc.ring;
+    buf.sink = 0;
+
+    // Write context rows [0, ctx), chunked by ring size when wrapping so no concurrent threads collide on one slot.
+    const int step = tc.ring > 0 ? tc.ring : tc.ctx;
+    for (int p0 = 0; p0 < tc.ctx; p0 += step) {
+      const int cnt = std::min(step, tc.ctx - p0);
+      DevParams hp{};
+      hp.position = p0;
+      CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      draft_ctx_kv(dckv + size_t(p0) * ld_ctx, ld_ctx, dkn, eps, theta, tc.layers, tc.nkv, tc.hd, cnt, P, kPosPosition,
+                   false, buf.draft_ctx_cache(), 0);
+    }
+    DevParams hp{};
+    hp.position = tc.ctx;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+
+    // Prep block rows for every layer, then unpack logical positions from the device cache and check attention_split.
+    for (int l = 0; l < tc.layers; ++l) {
+      const KvRef kvr = buf.draft_ref(l);
+      attn_prep(dqkv, ld_qkv, 0, tc.nh * tc.hd, (tc.nh + tc.nkv) * tc.hd, dqn, dbkn, 1.0f, eps, theta, tc.hd, tc.nh,
+                tc.nkv, tc.hd, tc.B, P, kPosPosition, false, dq, kvr, 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<uint8_t> hK(layer_bytes), hV(layer_bytes);
+      std::vector<float> hKs(scale_layer_stride), hVs(scale_layer_stride);
+      CK(cuda_copy(hK.data(), static_cast<uint8_t*>(kvr.k), layer_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV.data(), static_cast<uint8_t*>(kvr.v), layer_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), kvr.ks, scale_layer_stride * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs.data(), kvr.vs, scale_layer_stride * sizeof(float), cudaMemcpyDeviceToHost));
+
+      const int total_pos = tc.ctx + tc.B;
+      const int min_pos = tc.window > 0 ? std::max(0, tc.ctx - tc.window + 1) : 0;
+      Vec Kr(size_t(total_pos) * tc.nkv * tc.hd, 0.0), Vr(size_t(total_pos) * tc.nkv * tc.hd, 0.0);
+      for (int pos = min_pos; pos < total_pos; ++pos) {
+        const int cell = tc.ring > 0 ? pos % tc.ring : pos;
+        if (tc.fmt == KvFormat::nvfp4) {
+          ops::kv_nvfp4_unpack(hK.data() + size_t(cell) * pr, hKs.data() + size_t(cell) * tc.nkv, tc.nkv, tc.hd,
+                               Kr.data() + size_t(pos) * tc.nkv * tc.hd);
+          ops::kv_nvfp4_unpack(hV.data() + size_t(cell) * pr, hVs.data() + size_t(cell) * tc.nkv, tc.nkv, tc.hd,
+                               Vr.data() + size_t(pos) * tc.nkv * tc.hd);
+        } else {
+          for (int h = 0; h < tc.nkv; ++h) {
+            const double ks = double(hKs[size_t(cell) * tc.nkv + h]);
+            const double vs = double(hVs[size_t(cell) * tc.nkv + h]);
+            for (int d = 0; d < tc.hd; ++d) {
+              const size_t src_i = (size_t(cell) * tc.nkv + h) * tc.hd + d;
+              const size_t dst_i = (size_t(pos) * tc.nkv + h) * tc.hd + d;
+              Kr[dst_i] = ops::e4m3_to_double(hK[src_i]) * ks;
+              Vr[dst_i] = ops::e4m3_to_double(hV[src_i]) * vs;
+            }
+          }
+        }
+      }
+
+      const Vec q_host = down(dq, size_t(tc.B) * tc.nh * tc.hd);
+      Vec want(size_t(tc.B) * tc.nh * tc.hd, 0.0);
+      const double scale = 1.0 / std::sqrt(double(tc.hd));
+      for (int r = 0; r < tc.B; ++r) {
+        const int p = tc.ctx + r;
+        const int first = tc.window > 0 ? std::max(0, p - tc.window + 1) : 0;
+        const int end = tc.window > 0 ? std::min(total_pos, p + tc.window) : total_pos;
+        for (int h = 0; h < tc.nh; ++h)
+          ops::attend_range(&q_host[(size_t(r) * tc.nh + h) * tc.hd], Kr.data(), Vr.data(), first, end, tc.nkv, tc.hd,
+                            h / (tc.nh / tc.nkv), scale, &want[(size_t(r) * tc.nh + h) * tc.hd]);
+      }
+
+      for (const bool mma : {false, true}) {
+        if (!mma && tc.window > 0) continue;  // scaled sliding-window drafter KV runs on attention_rows_mma
+        KernelOptions o = *TL.opt;
+        o.rows_mma = mma;
+        o.rows_mma_from = 0;
+        Launch LC = TL;
+        LC.opt = &o;
+        attention_split(dq, kvr, tc.nh, tc.nkv, tc.hd, tc.B, false, tc.B, float(scale), P, nullptr, 0, dout,
+                        tc.nh * tc.hd, part, splits, LC, 0, tc.window);
+        expect(std::string("draft_ctx_kv + attn ") + tc.name + " L" + std::to_string(l) +
+                   (mma ? " rows_mma" : " gqa"),
+               down(dout, want.size()), want, mma ? 3e-3 : 2e-5);
+      }
+    }
+    for (void* p : std::initializer_list<void*>{dckv, dkn, dqkv, dqn, dbkn, dK, dV, dKs, dVs, dq, dout, part, P})
+      CK(cudaFree(p));
+  }
+}
+
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window,
                     bool qk_norm) {
   // the inputs of the cases with norms as before the switch

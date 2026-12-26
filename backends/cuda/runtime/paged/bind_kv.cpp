@@ -205,13 +205,13 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
                         scale_row, ring, own_layout);
 }
 
-PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row,
-                                      uint64_t session_id) {
+PagedKvPlanes paged_drafter_kv_planes(const flyx_bmodel* m, int drafter, int64_t slots, size_t plane_row, bool scaled,
+                                      size_t scale_row, uint64_t session_id) {
   if (!m || !m->paged || slots <= 0) return {};
   const int k_id = find_drafter_plane(m, drafter, 0, session_id);
   if (k_id < 0) return {};
-  return bind_kv_planes(m, k_id, find_drafter_plane(m, drafter, 1, session_id), slots, plane_row, /*fp8=*/false,
-                        /*scale_row=*/0, /*ring=*/false, /*own_layout=*/true);
+  return bind_kv_planes(m, k_id, find_drafter_plane(m, drafter, 1, session_id), slots, plane_row, scaled, scale_row,
+                        /*ring=*/false, /*own_layout=*/true);
 }
 
 bool has_paged_kv_draft(const flyx_bmodel* m) {
@@ -715,12 +715,12 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
 
 namespace {
 
-// The first `active_slots` slots of one of kb's planes (kv_plane_fit.h kv_plane_spans: each stacked cache's, and the
-// scale plane's at scale_off).
+// The first `active_slots` slots of one of kb's planes (kv_plane_fit.h kv_plane_spans: each stacked cache's data and
+// per-layer scale spans from scale_off).
 void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, size_t scale_off,
                             std::vector<std::pair<size_t, size_t>>& out) {
   kv_plane_spans(kb.layers, kb.layer_bytes(), size_t(std::max<int64_t>(active_slots, 0)), kb.row, scale_off,
-                 size_t(std::max(kb.nkv, 0)) * sizeof(float), out);
+                 size_t(std::max(kb.nkv, 0)) * sizeof(float), out, kb.scale_layer_bytes());
 }
 
 void append_draft_active_spans(const KvBuf& kb, int64_t active_slots, std::vector<std::pair<size_t, size_t>>& out) {
@@ -1154,13 +1154,17 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     const struct {
       const void* ptr;
       int layers;
+      size_t layer_bytes;
       size_t row;
-    } planes[] = {{kb.k, kb.layers, kb.row}, {kb.v, kb.layers, kb.row}, {kb.ks, 1, scale_row}, {kb.vs, 1, scale_row}};
+    } planes[] = {{kb.k, kb.layers, kb.layer_bytes(), kb.row},
+                  {kb.v, kb.layers, kb.layer_bytes(), kb.row},
+                  {kb.ks, kb.layers, kb.scale_layer_bytes(), scale_row},
+                  {kb.vs, kb.layers, kb.scale_layer_bytes(), scale_row}};
     for (const auto& plane : planes) {
       size_t off = 0;
       const int tid = find_containing(table, plane.ptr, &off);
       if (tid < 0) continue;
-      kv_plane_spans(plane.layers, kb.layer_bytes(), size_t(positions), plane.row, 0, 0, spans);
+      kv_plane_spans(plane.layers, plane.layer_bytes, size_t(positions), plane.row, 0, 0, spans);
       if (spans.empty()) continue;
       for (const auto& [at, bytes] : spans) rt.ensure_direct_span(tid, off + at, bytes, stream, /*zero=*/false);
       any = true;

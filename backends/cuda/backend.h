@@ -43,6 +43,7 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/alloc_audit.h"
@@ -187,7 +188,8 @@ inline void destroy_side(SideStream& s) {
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
 //   draft_weights=auto|nvfp4|q8|exact  drafter weight precision (auto: target-matched when roomy, NVFP4 when VRAM is
 //                         tight; nvfp4: 4-bit; q8: Q8_0; exact: file precision and uncompacted draft head)
-//   draft_kv=16           the MTP layer's K/V cache in binary16, not FP8 with the target's (when they are FP8)
+//   draft_kv=16           MTP, DFlash2 and DSpine drafter K/V caches in binary16, not the target's scaled format
+//                         (FP8 or NVFP4)
 //   draft_experts=auto|exact|q4_k|iq4_xs  the block type an MTP layer's routed experts (read only by drafts) are held
 //                         in (loader/draft_experts.h): exact as stored; auto the measured one where the load sheds
 //                         target experts, else as stored
@@ -323,7 +325,7 @@ struct BackendOptions {
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
   int eagle4_beam = 4, eagle4_steps = 0;
-  bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
+  bool draft_kv16 = false;       // draft_kv=16: MTP, DFlash2 and DSpine caches in binary16 beside a scaled target
   bool expert_gather = true;
   // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
   // copies beside its projections (else right before its experts' GEMMs).
@@ -440,6 +442,22 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
 // the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
+
+// Whether DFlash2 / DSpine's stacked context K/V cache supports a scaled format (FP8 or NVFP4):
+// block_layer and draft_block_rows run attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
+// attention_rows_mma supports FP8 and NVFP4 across head_dim in {32, 64, 128, 256}, G <= 8 * max_warps (64),
+// causal/non-causal, and full-context or sliding-window rings (sink == 0, ring_pad == 0); when window == 0 and
+// rows_mma is off (rows_attention=cores), k_attention_gqa covers kv_fp8_supported / kv_nvfp4_supported shapes.
+inline bool dflash_kv_scaled_supported(const KernelOptions& opt, int nh, int nkv, int hd, int window,
+                                       kv_storage::KvFormat fmt) {
+  if (fmt == kv_storage::KvFormat::binary16 || opt.attention == kAttnPerHead) return false;
+  if (nkv <= 0 || nh < nkv || nh % nkv != 0 || !attention_head_dim(hd)) return false;
+  const bool rows_ok = opt.rows_mma && (nh / nkv) <= 8 * kAttentionRowsDefault.max_warps;
+  if (window > 0) return rows_ok;
+  const bool gqa_ok =
+      fmt == kv_storage::KvFormat::nvfp4 ? kv_nvfp4_supported(opt, nh, nkv, hd) : kv_fp8_supported(opt, nh, nkv, hd);
+  return gqa_ok || rows_ok;
+}
 
 // The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
 inline constexpr int kBackendDevice = 0;

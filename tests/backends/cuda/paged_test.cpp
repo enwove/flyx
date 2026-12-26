@@ -12656,103 +12656,200 @@ void test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind() {
   EXPECT(seq.n_tree_kv == -1);
 }
 
-// A drafter cache's planes (FLYX_RES_OWNER_DRAFTER, parts 2 x ordinal + side, its two layers stacked in each) beside a
-// visit's: paged_drafter_kv_planes binds them by owner in the session's own layout (unbound for a drafter the manifest
-// declares none of, refused where their VA cannot hold the cache), a visit's steps rebind the visit's cache alone and a
-// drafter's steps the drafter's alone, each to its objects' bases.
+// A drafter cache's planes (FLYX_RES_OWNER_DRAFTER, parts 2 x ordinal + side, its two layers stacked in each —
+// binary16, FP8, and NVFP4) beside a visit's: paged_drafter_kv_planes binds them by owner in the session's own layout
+// (unbound for a drafter the manifest declares none of, refused where their VA cannot hold the cache), a visit's steps
+// rebind the visit's cache alone and a drafter's steps the drafter's alone (data and scales), draft_ref /
+// draft_ctx_cache address every layer's data and scales, and ensure_direct_kv_mapped / paged_round_backed /
+// ensure_active_paged_kv / trim_paged_kv_tail cover every stacked layer's data and scale granules.
 void test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps() {
   using namespace flyx::interfaces;
-  flyx_bmodel bm;
-  bm.opened_epoch.store(1, std::memory_order_relaxed);
-  bm.wide_rows = 8;
-  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
-  PagedRuntime& rt = *bm.paged;
+  using flyx::kv_storage::KvFormat;
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    flyx_bmodel bm;
+    bm.opened_epoch.store(1, std::memory_order_relaxed);
+    bm.wide_rows = 8;
+    bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+    PagedRuntime& rt = *bm.paged;
 
-  constexpr int kCap = 1024, kLayers = 2, kNkv = 2, kHd = 64;
-  const size_t row = size_t(kNkv) * kHd * sizeof(uint16_t);  // binary16
-  const size_t plane = size_t(kLayers) * kCap * row;
-  ResourceManifest m;
-  auto add = [&](const char* name, OwnerKind owner, int part, uint64_t bytes) {
-    ResourceObject o;
-    o.name = name;
-    o.kind = ObjectKind::kv_exact;
-    o.owner = {owner, 0};
-    o.part = part;
-    o.bytes = bytes;
-    o.persistent = true;
-    return m.add_object(o);
-  };
-  const int vk = add("visit K", OwnerKind::visit, 0, size_t(kCap) * row);
-  const int vv = add("visit V", OwnerKind::visit, 1, size_t(kCap) * row);
-  const int dk = add("drafter K/V 0 K", OwnerKind::drafter, drafter_kv_part(0, 0), plane);
-  const int dv = add("drafter K/V 0 V", OwnerKind::drafter, drafter_kv_part(0, 1), plane);
-  m.visits = 1;
-  ResourceStep layer;
-  layer.kind = StepKind::layer;
-  layer.visit = 0;
-  layer.physical_layer = 0;
-  layer.rows = 1;
-  layer.uses = {{vk, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0},
-                {vv, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0}};
-  ResourceStep round;
-  round.kind = StepKind::drafter_round;
-  round.rows = 1;
-  for (const int id : {dk, dv})
-    for (int l = 0; l < kLayers; ++l)
-      round.uses.push_back({id, 0, size_t(kCap) * row, Access::read_write, 0, 0, l * size_t(kCap) * row, 0});
-  m.steps = {layer, round};
-  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
-  wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
-  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
-  EXPECT(wr.valid);
-  ManifestRequest req;
-  req.phase = ManifestPhase::decode;
-  req.rows = req.pass_rows = 1;
-  place_flat(rt, flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp));
+    constexpr int kLayers = 2, kNkv = 32, kHd = 32, kActive = 64;
+    const bool scaled = fmt != KvFormat::binary16;
+    const size_t row = size_t(flyx::kv_storage::row_bytes(kNkv, kHd, fmt));
+    const size_t scale_row = size_t(flyx::kv_storage::scale_row_bytes(kNkv, fmt));
+    const size_t row_all = row + scale_row;
+    const size_t gran = rt.device_pool().granule();
+    // For scaled formats pick kCap = 2 * gran / scale_row (so data_layer, scale_layer = 2 * gran, and scale_off are
+    // all exact multiples of gran, placing each layer's data/scales and each scale layer's tail in distinct granules).
+    const int kCap = scaled ? int(std::max<size_t>(1024, (2 * gran) / scale_row)) : 1024;
+    const size_t data_layer = size_t(kCap) * row;
+    const size_t scale_layer = size_t(kCap) * scale_row;
+    const size_t scale_off = size_t(kLayers) * data_layer;
+    const size_t plane = size_t(kLayers) * size_t(kCap) * row_all;
+    const size_t visit_plane = size_t(kCap) * row_all;
 
-  const PagedKvPlanes planes = paged_drafter_kv_planes(&bm, 0, int64_t(kLayers) * kCap, row, 0);
-  EXPECT(planes.bound && planes.k_id >= 0 && planes.v_id >= 0 && planes.k_id != planes.v_id);
-  EXPECT(planes.bound && rt.objects().get(planes.k_id).owner_kind == FLYX_RES_OWNER_DRAFTER &&
-         rt.objects().get(planes.k_id).part == 0 && rt.objects().get(planes.v_id).part == 1);
-  EXPECT(planes.k == rt.objects().current_device_base_ptr(planes.k_id) && planes.ks == nullptr);
-  EXPECT(!paged_drafter_kv_planes(&bm, 1, int64_t(kLayers) * kCap, row, 0).bound);
-  const size_t va = rt.objects().get(planes.k_id).va_bytes;
-  EXPECT(throws_type<std::runtime_error>(
-      [&] { (void)paged_drafter_kv_planes(&bm, 0, int64_t(va / row) + 1, row, 0); }));
-  const PagedKvPlanes visit = paged_kv_planes(&bm, 0, kCap, row, false, 0, false, /*own_layout=*/true, 0);
-  EXPECT(visit.bound);
+    ResourceManifest m;
+    auto add = [&](const char* name, OwnerKind owner, int part, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = ObjectKind::kv_exact;
+      o.owner = {owner, 0};
+      o.part = part;
+      o.bytes = bytes;
+      o.persistent = true;
+      return m.add_object(o);
+    };
+    const int vk = add("visit K", OwnerKind::visit, 0, visit_plane);
+    const int vv = add("visit V", OwnerKind::visit, 1, visit_plane);
+    const int dk = add("drafter K/V 0 K", OwnerKind::drafter, drafter_kv_part(0, 0), plane);
+    const int dv = add("drafter K/V 0 V", OwnerKind::drafter, drafter_kv_part(0, 1), plane);
+    m.visits = 1;
+    ResourceStep layer;
+    layer.kind = StepKind::layer;
+    layer.visit = 0;
+    layer.physical_layer = 0;
+    layer.rows = 1;
+    for (const int id : {vk, vv}) {
+      layer.uses.push_back({id, 0, size_t(kActive) * row, Access::read_write, 0, 0, 0, 0});
+      if (scaled)
+        layer.uses.push_back({id, 0, size_t(kActive) * scale_row, Access::read_write, 0, 0, data_layer, 0});
+    }
+    ResourceStep round;
+    round.kind = StepKind::drafter_round;
+    round.rows = 1;
+    for (const int id : {dk, dv}) {
+      for (int l = 0; l < kLayers; ++l)
+        round.uses.push_back({id, 0, size_t(kActive) * row, Access::read_write, 0, 0, size_t(l) * data_layer, 0});
+      if (scaled)
+        for (int l = 0; l < kLayers; ++l)
+          round.uses.push_back({id, 0, size_t(kActive) * scale_row, Access::read_write, 0, 0,
+                                scale_off + size_t(l) * scale_layer, 0});
+    }
+    m.steps = {layer, round};
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
+    const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = req.pass_rows = 1;
+    req.kv_format = fmt;
+    const flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    place_flat(rt, flat);
 
-  flyx_seq seq;
-  seq.m = &bm;
-  seq.cap = kCap;
-  seq.paged_kv_mode = FLYX_PAGED_KV_OWNER;
-  auto cache = [&](const PagedKvPlanes& p, int layers) {
-    KvBuf kb;
-    kb.paged_k_id = p.k_id;
-    kb.paged_v_id = p.v_id;
-    kb.layers = layers;
-    kb.layer_stride = size_t(kCap) * kNkv * kHd;
-    kb.nkv = kNkv;
-    kb.row = row;
-    kb.cap = kCap;
-    kb.paged_kv_hd = kHd;
-    return kb;
-  };
-  KvBuf target = cache(visit, 1);
-  target.paged_visit = 0;
-  KvBuf draft = cache(planes, kLayers);
-  draft.paged_drafter = 0;
-  draft.lead_rows = bm.wide_rows;
-  seq.kv = {target, draft};
+    const PagedKvPlanes planes =
+        paged_drafter_kv_planes(&bm, 0, int64_t(kLayers) * kCap, row, scaled, scale_row, 0);
+    EXPECT(planes.bound && planes.k_id >= 0 && planes.v_id >= 0 && planes.k_id != planes.v_id);
+    EXPECT(planes.bound && rt.objects().get(planes.k_id).owner_kind == FLYX_RES_OWNER_DRAFTER &&
+           rt.objects().get(planes.k_id).part == 0 && rt.objects().get(planes.v_id).part == 1);
+    EXPECT(planes.k == rt.objects().current_device_base_ptr(planes.k_id));
+    if (scaled) {
+      EXPECT(planes.k_scale_off == scale_off && planes.v_scale_off == scale_off);
+      EXPECT(planes.ks == reinterpret_cast<float*>(planes.k + scale_off));
+      EXPECT(planes.vs == reinterpret_cast<float*>(planes.v + scale_off));
+    } else {
+      EXPECT(planes.k_scale_off == 0 && planes.v_scale_off == 0 && planes.ks == nullptr && planes.vs == nullptr);
+    }
+    EXPECT(!paged_drafter_kv_planes(&bm, 1, int64_t(kLayers) * kCap, row, scaled, scale_row, 0).bound);
+    const size_t va = rt.objects().get(planes.k_id).va_bytes;
+    EXPECT(throws_type<std::runtime_error>(
+        [&] { (void)paged_drafter_kv_planes(&bm, 0, int64_t(va / row_all) + 1, row, scaled, scale_row, 0); }));
+    const PagedKvPlanes visit =
+        paged_kv_planes(&bm, 0, kCap, row, scaled, scale_row, false, /*own_layout=*/true, 0);
+    EXPECT(visit.bound);
 
-  rebind_step_kv_pointers(&bm, &seq, 0);
-  EXPECT(seq.kv[0].k == visit.k && seq.kv[0].v == visit.v);
-  EXPECT(seq.kv[1].k == nullptr && seq.kv[1].v == nullptr);  // a visit's step leaves the drafter's cache
-  seq.kv[0].k = seq.kv[0].v = nullptr;
-  rebind_step_drafter_kv_pointers(&bm, &seq);
-  EXPECT(seq.kv[1].k == planes.k && seq.kv[1].v == planes.v);
-  EXPECT(seq.kv[0].k == nullptr && seq.kv[0].v == nullptr);  // a drafter's step leaves the visit's cache
-  EXPECT(seq.binds_paged_slots());
+    flyx_seq seq;
+    seq.m = &bm;
+    seq.cap = kCap;
+    seq.paged_kv_mode = FLYX_PAGED_KV_OWNER;
+    auto cache = [&](const PagedKvPlanes& p, int layers) {
+      KvBuf kb;
+      kb.paged_k_id = p.k_id;
+      kb.paged_v_id = p.v_id;
+      kb.paged_k_scale_off = p.k_scale_off;
+      kb.paged_v_scale_off = p.v_scale_off;
+      kb.layers = layers;
+      kb.layer_slots = size_t(kCap);
+      kb.nkv = kNkv;
+      kb.row = row;
+      kb.fmt = fmt;
+      kb.cap = kCap;
+      kb.paged_kv_hd = kHd;
+      return kb;
+    };
+    KvBuf target = cache(visit, 1);
+    target.paged_visit = 0;
+    KvBuf draft = cache(planes, kLayers);
+    draft.paged_drafter = 0;
+    draft.lead_rows = bm.wide_rows;
+    seq.kv = {target, draft};
+
+    rebind_step_kv_pointers(&bm, &seq, 0);
+    EXPECT(seq.kv[0].k == visit.k && seq.kv[0].v == visit.v && seq.kv[0].ks == visit.ks && seq.kv[0].vs == visit.vs);
+    EXPECT(seq.kv[1].k == nullptr && seq.kv[1].v == nullptr && seq.kv[1].ks == nullptr && seq.kv[1].vs == nullptr);
+    seq.kv[0].k = seq.kv[0].v = nullptr;
+    seq.kv[0].ks = seq.kv[0].vs = nullptr;
+    rebind_step_drafter_kv_pointers(&bm, &seq);
+    EXPECT(seq.kv[1].k == planes.k && seq.kv[1].v == planes.v && seq.kv[1].ks == planes.ks &&
+           seq.kv[1].vs == planes.vs);
+    EXPECT(seq.kv[0].k == nullptr && seq.kv[0].v == nullptr && seq.kv[0].ks == nullptr && seq.kv[0].vs == nullptr);
+    EXPECT(seq.binds_paged_slots());
+
+    // Per-layer views (draft_ref, draft_ctx_cache) match stacked data & scale offsets.
+    const DraftCtxCache dcc = seq.kv[1].draft_ctx_cache();
+    EXPECT(dcc.k == planes.k && dcc.v == planes.v && dcc.ks == planes.ks && dcc.vs == planes.vs &&
+           dcc.layer_bytes == data_layer && dcc.scale_layer_stride == size_t(kCap) * kNkv && dcc.fmt == fmt);
+    for (int l = 0; l < kLayers; ++l) {
+      const KvRef r = seq.kv[1].draft_ref(l);
+      EXPECT(r.fmt == fmt && r.k == planes.k + size_t(l) * data_layer && r.v == planes.v + size_t(l) * data_layer);
+      if (scaled) {
+        EXPECT(r.scaled() && r.ks == planes.ks + size_t(l) * size_t(kCap) * kNkv &&
+               r.vs == planes.vs + size_t(l) * size_t(kCap) * kNkv);
+      } else {
+        EXPECT(!r.scaled() && r.ks == nullptr && r.vs == nullptr && r.saturate);
+      }
+    }
+
+    // Direct mapping (ensure_direct_kv_mapped) maps every stacked layer's data AND scale spans (distinct granules).
+    rebind_step_kv_pointers(&bm, &seq, 0);
+    EXPECT(ensure_direct_kv_mapped(&bm, &seq, nullptr, /*active_end=*/32));
+    const size_t direct_slots = 32 + size_t(draft.lead_rows);
+    for (const int tid : {planes.k_id, planes.v_id}) {
+      for (int l = 0; l < kLayers; ++l) {
+        EXPECT(rt.objects().device_range_resident_or_bound(tid, size_t(l) * data_layer, direct_slots * row));
+        if (scaled)
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer,
+                                                             direct_slots * scale_row));
+      }
+      if (scaled) EXPECT(!rt.objects().device_range_resident_or_bound(tid, scale_off + gran, scale_row));
+    }
+    rt.release_direct_kv_holds();
+
+    // Published decode plan: paged_round_backed, ensure_active_paged_kv, and trim_paged_kv_tail cover all layers'
+    // data and scale spans.
+    publish_flat(rt, flat);
+    sync_paged_kv_pointers(&bm, &seq);
+    std::string why;
+    seq.position = 0;
+    EXPECT(paged_round_backed(&bm, &seq, &why, 8));
+    if (scaled) {
+      const int mid_pos = kCap / 2 + 16;
+      seq.position = mid_pos;
+      seq.paged_backed_epoch = 0;
+      EXPECT(!paged_round_backed(&bm, &seq, &why, 8));
+      EXPECT(ensure_active_paged_kv(&bm, &seq, mid_pos + 16, nullptr));
+      EXPECT(paged_round_backed(&bm, &seq, &why, 8));
+      EXPECT(trim_paged_kv_tail(&bm, &seq, 1));
+      for (const int tid : {planes.k_id, planes.v_id}) {
+        for (int l = 0; l < kLayers; ++l) {
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, size_t(l) * data_layer, row));
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer, scale_row));
+          EXPECT(!rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer + gran,
+                                                              scale_row));
+        }
+      }
+    }
+    rt.clear();
+  }
 }
 
 // Reclaiming single-copy host spans freed after bind_active_class_objects() releases dead load-staging
