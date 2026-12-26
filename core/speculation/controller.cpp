@@ -33,7 +33,7 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   reach_sum_.assign(rounds, {});
   reach_n_.assign(rounds, {});
   since_.assign(rounds, kWiderProbe);
-  wider_probe_gap_.assign(rounds, kWiderProbe);
+  wider_probe_gap_.assign(rounds, 0);
   if (!shared) {
     own_ = std::make_unique<SharedTokens>();
     own_->resize(rounds);
@@ -234,7 +234,9 @@ int SpecController::wider_probe(size_t best, int max_width) const {
     if ((*drafters_)[i] == d && !tree(i) && (*widths_)[i] > w && (*widths_)[i] <= max_width &&
         (wider < 0 || (*widths_)[i] < (*widths_)[size_t(wider)]))
       wider = static_cast<int>(i);
-  if (wider < 0 || costs_->learned(size_t(wider)) || since_[size_t(wider)] < wider_probe_gap_[size_t(wider)]) return -1;
+  if (wider < 0 || costs_->learned(size_t(wider)) ||
+      since_[size_t(wider)] < std::max(kWiderProbe, wider_probe_gap_[size_t(wider)]))
+    return -1;
   const int deepest = std::min(w, kPositions) - 1;
   if (rounds_[size_t(d)][size_t(deepest)] < kWiderSeen || accept_[size_t(d)][size_t(deepest)] < kWiderAccept)
     return -1;
@@ -329,12 +331,19 @@ void SpecController::commit(size_t round, int context) {
   }
   if (costs_ && drafter >= 0 && !tree(round)) {
     if (costs_->learned(round)) {
-      wider_probe_gap_[round] = kWiderProbe;
-    } else if (since_[round] >= wider_probe_gap_[round]) {
+      wider_probe_gap_[round] = 0;
+    } else {
       const int best = best_round(drafter, false, false, context, kAnyWidth, false);
-      wider_probe_gap_[round] = best >= 0 && (*widths_)[size_t(best)] < (*widths_)[round]
-                                    ? std::min(kWiderProbeMax, wider_probe_gap_[round] * 2)
-                                    : kWiderProbe;
+      if (best >= 0 && (*widths_)[size_t(best)] < (*widths_)[round]) {
+        const int gap = std::max(kWiderProbe, wider_probe_gap_[round]);
+        if (since_[round] >= gap) {
+          wider_probe_gap_[round] = wider_probe_gap_[round] == 0
+                                        ? kWiderProbe
+                                        : std::min(kWiderProbeMax, wider_probe_gap_[round] * 2);
+        }
+      } else {
+        wider_probe_gap_[round] = 0;
+      }
     }
   }
   for (size_t i = 0; i < widths_->size(); ++i) {
@@ -369,6 +378,7 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted, int
   }
   const size_t d = size_t(drafter);
   if (d < in_flight_.size() && in_flight_[d] > 0) --in_flight_[d];
+  if (costs_ && !tree(round) && costs_->learned(round)) wider_probe_gap_[round] = 0;
   double keep = kAcceptKeep;
   if (plain_seen_ > 0) {
     // The EWMA retains keep/(1-keep) observations before incorporating the

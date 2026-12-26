@@ -235,7 +235,7 @@ void wider_probe_backs_off_while_unlearned() {
   std::vector<int> gaps;
   int between = 0;
   bool seen_first = false;
-  for (int k = 0; k < 420 && gaps.size() < 4; ++k) {
+  for (int k = 0; k < 420 && gaps.size() < 5; ++k) {
     const int r = spec.preview(100);
     spec.commit(static_cast<size_t>(r), 100);
     if (r == 2) {
@@ -251,12 +251,13 @@ void wider_probe_backs_off_while_unlearned() {
       }
     }
   }
-  const std::vector<int> want = {2 * SpecController::kWiderProbe, 4 * SpecController::kWiderProbe,
-                                 SpecController::kWiderProbeMax, SpecController::kWiderProbeMax};
-  check(seen_first && gaps == want, "unlearned wider_probe backs off exponentially (32 -> 64 -> 128 -> 128)");
+  const std::vector<int> want = {SpecController::kWiderProbe, 2 * SpecController::kWiderProbe,
+                                 4 * SpecController::kWiderProbe, SpecController::kWiderProbeMax,
+                                 SpecController::kWiderProbeMax};
+  check(seen_first && gaps == want, "unlearned wider_probe backs off exponentially (16 -> 32 -> 64 -> 128 -> 128)");
   // Once learned and later invalidated by layout_changed(), backoff resets to kWiderProbe.
   for (int k = 0; k < 20; ++k) costs.observe(2, 100, 12.0);
-  spec.commit(2, 100);  // learned(2) == true -> resets wider_probe_gap_[2] to kWiderProbe
+  spec.commit(2, 100);  // learned(2) == true -> resets wider_probe_gap_[2]
   costs.layout_changed();
   int after_reset = 0;
   bool reprobed = false;

@@ -316,7 +316,8 @@ class SpecController {
   SharedTokens* shared_ = nullptr;             // the engine's sessions' trees' branches
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
   std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
-  std::vector<int> wider_probe_gap_;         // per round: rounds before next wider_probe (kWiderProbe..kWiderProbeMax)
+  // per round: wider_probe backoff in rounds (0: unprobed; else kWiderProbe..kWiderProbeMax)
+  std::vector<int> wider_probe_gap_;
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                   // per drafter: rounds chosen since it last drafted

@@ -421,6 +421,7 @@ RoundChoice RoundChooser::next(const std::vector<int32_t>& tokens, int in_flight
 
 RoundChoice RoundChooser::next_drafted(int context) {
   spec_.clear_in_flight();
+  clear_run_in_flight();
   const size_t i = cycle_.empty() ? static_cast<size_t>(spec_.preview(context)) : cycle_[cycled_++ % cycle_.size()];
   const RoundChoice choice{false, i, (*widths_)[i], (*drafters_)[i]};
   if (trace_) trace_choice(choice, context, 0);
