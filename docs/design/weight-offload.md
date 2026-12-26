@@ -112,9 +112,9 @@ sixteenth of it, a lookup round of 15 drafts all of it, and neither reads the dr
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
 differ: with the draft parts held (share 1), solved for the drafters' rounds, the model's layers or experts give up the
 room, and every round, a plain one too, reads them from host memory; with the draft parts in host memory (share 0),
-solved for plain decoding's rounds of one row (`Engine::layout_round_width`), plain rounds run as plain decoding's do (a
-dense layer left off the device on the CPU where one row runs faster there than read over the link) and a drafted round
-reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
+solved for the rounds that verify drafts no drafter drafted, lookups of 15 (`Engine::layout_round_width`; plain
+decoding's one row where the engine looks none up), whose rows the context part is read for once a round, and a drafted
+round reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
 (`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
@@ -130,7 +130,7 @@ load publishes either, each is priced on the layers its solve gave the [expert c
 so what the two differ by is where the drafter's weights are. A summary
 copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs,
 which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
-57 ms with the drafter's weights in host memory, 98 ms with them held); a chat reply is drafted by the drafter, which
+32 ms with the drafter's weights in host memory, 43 ms with them held); a chat reply is drafted by the drafter, which
 the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
 there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
 in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves

@@ -2343,6 +2343,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
   decode_shape_.round_width = compute_unified_decode_round_width();
+  decode_shape_.lookup_width = 0;
+  for (const int k : plans_.given_widths)
+    if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
 
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
