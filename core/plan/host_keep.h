@@ -33,7 +33,6 @@ struct HostKeepProfile {
 struct SessionObservation {
   uint64_t extra = 0;
   uint64_t pin_overhead_ppm = 0;
-  bool pin_overhead_measured = false;
 };
 
 // Physical floor derived solely from OS and process counters (zero hardcoded GiB or RAM fractions):
