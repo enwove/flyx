@@ -2471,6 +2471,7 @@ void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t*
 
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes) {
+  std::shared_lock residency(m->residency_mu);
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;

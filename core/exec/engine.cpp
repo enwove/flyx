@@ -1689,13 +1689,15 @@ void Engine::note_graph_sessions() {
 }
 
 plan::RuntimeStateSnapshot::GraphRoom Engine::graph_room_state(size_t sessions) const {
-  const flyx_seq_size& size = full_session_.size;
+  const exec::CommittedSessionBills bills = committed_session_bills();
+  const uint64_t graph_device = bills.known ? bills.graph_device : full_session_.size.graph_device;
+  const uint64_t graph_batch_device = bills.known ? bills.graph_batch_device : full_session_.size.graph_batch_device;
   const uint64_t n = std::max<uint64_t>(sessions, uint64_t(std::max(1, sessions_.committed())));
   plan::RuntimeStateSnapshot::GraphRoom room;
-  room.own = n * size.graph_device;
-  room.batch = n * size.graph_batch_device;
-  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * size.graph_device;
-  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * size.graph_batch_device;
+  room.own = n * graph_device;
+  room.batch = n * graph_batch_device;
+  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * graph_device;
+  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * graph_batch_device;
   return room;
 }
 

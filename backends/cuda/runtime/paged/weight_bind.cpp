@@ -483,9 +483,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
     obj.currently_resident = resident;
     obj.baseline_base = target_base;
-    if (target_base != obj.last_bound_base) {
+    if (target_base != obj.last_bound_base || obj.last_bound_split) {
       for (const auto& fix : obj.fixups) fix.set(target_base + fix.offset);
       obj.last_bound_base = target_base;
+      obj.last_bound_split = false;
       any_ptr_changed = true;
     }
     // DFlash2's selector codebooks: whether the block's drafts read them in host memory (DFlashBlock::sel_host),
@@ -986,14 +987,28 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       st.last_decode_expert_bases = std::move(cur_exp_bases);
       m->expert_base_epoch.fetch_add(1, std::memory_order_relaxed);
     }
+    const DecodeDenseRing& dr = st.dense_ring;
+    uint8_t* const cur_ring_base = dr.base;
+    const size_t cur_ring_stride = dr.base ? dr.slot_stride() : 0;
+    std::vector<std::pair<size_t, uint8_t>> cur_ring_objs;
+    cur_ring_objs.reserve(dr.objs.size());
+    for (size_t idx : dr.objs) {
+      cur_ring_objs.emplace_back(idx, st.dense_objs[idx].cpu_split ? uint8_t(1) : uint8_t(0));
+    }
+    const bool ring_sig_changed = cur_ring_base != st.last_decode_ring_base ||
+                                  cur_ring_stride != st.last_decode_ring_stride ||
+                                  cur_ring_objs != st.last_decode_ring_objs;
     const bool decode_sig_changed = split_changed || !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
                                     cur_dense_cpu != st.last_decode_dense_cpu ||
-                                    cur_exp_gather != st.last_decode_expert_gather;
+                                    cur_exp_gather != st.last_decode_expert_gather || ring_sig_changed;
     if (decode_sig_changed) {
       st.has_decode_sig = true;
       st.last_decode_dense_bases = std::move(cur_dense_sig);
       st.last_decode_dense_cpu = std::move(cur_dense_cpu);
       st.last_decode_expert_gather = std::move(cur_exp_gather);
+      st.last_decode_ring_base = cur_ring_base;
+      st.last_decode_ring_stride = cur_ring_stride;
+      st.last_decode_ring_objs = std::move(cur_ring_objs);
       m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
       if (m->verbose && !st.expert_layers.empty()) {
         std::fprintf(stderr, "flyx-cuda: paged decode gather: r1=%d/%zu multi=%d/%zu all_resident=%d/%zu\n", n_r1,
@@ -1095,6 +1110,12 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   }
 
   if (rt.has_shared_phase_pool() && phase != rt.plan_phase()) return true;
+  if (phase == 1u && !st.from_test) {
+    uint8_t* const pool = tbl.stream_arena_ptr();
+    uint8_t* const next_ring_base =
+        (pool && plan->stream_arena_bytes > 0) ? (pool + plan->stream_arena_offset) : nullptr;
+    if (next_ring_base != st.dense_ring.base) return true;
+  }
   // Where a resident will be bound: its shared-pool slot (the pool's VA is fixed once mapped) or its own fixed VA, as
   // bind_weights takes it from current_device_base_ptr. Comparing a pool resident with its fixed VA read every publish
   // on a shared-pool model as a change. nullptr (no pool VA yet) never matches a bound base.
@@ -1307,6 +1328,8 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_any_cpu_dense_decode = false;
   for (auto& obj : m->paged_weights->dense_objs) {
     obj.currently_cpu_mlp = false;
+    obj.cpu_split = false;
+    obj.last_bound_split = false;
     for (int blk : obj.blocks) {
       if (blk >= 0 && size_t(blk) < m->blocks.size()) {
         if (auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)])) {
@@ -1325,6 +1348,9 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->last_decode_dense_cpu.clear();
   m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
+  m->paged_weights->last_decode_ring_base = nullptr;
+  m->paged_weights->last_decode_ring_stride = 0;
+  m->paged_weights->last_decode_ring_objs.clear();
 }
 
 void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const int* moe_idx_dev, int n_pairs,
