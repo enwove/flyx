@@ -4507,8 +4507,9 @@ void test_moe_gu_units2() {
       for (void* p : std::initializer_list<void*>{d_logits, r_w, r_hist}) CK(cudaFree(p));
     }
 
-    // Gate 4 row invariance (R = 1 == R in {2, 4, 8, 12, 16}) for both U = 1 and U = 2 across tied and half-tied
-    // routes (covering BT = 1, 2, 4) with half-group sums enabled.
+    // Gate 4 row invariance (R = 1 == R in {2, 3, 4, 8, 12, 16}) for both U = 1 and U = 2 across tied and half-tied
+    // routes with half-group sums enabled: directly cross-checks PING_PONG == false (BT = 1, 2 for U = 1 & U = 2),
+    // PING_PONG == true (BT = 4 partial nb = 3 and full nb = 4), and gateless R = 1 (U_R1 = 2) vs BT = 1, 2, 4.
     {
       float* q8_r1 = dev<float>(size_t(top_k) * I);
       const Case inv_cases[] = {
@@ -4536,7 +4537,7 @@ void test_moe_gu_units2() {
           }
           for (const bool u2 : {false, true}) {
             ko.moe_gu_units2 = u2;
-            for (const int rows : {1, 2, 4, 8, 12, 16}) {
+            for (const int rows : {1, 2, 3, 4, 8, 12, 16}) {
               const int M = rows * top_k;
               CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
               const MoeQ8Out got_q = moe_q8_out_in(q8_two, M, I, true);
@@ -4747,37 +4748,54 @@ void test_moe_gu_units2() {
     if (H == 2048 || H == 512 || H == 2304) {
       Vec x_q8 = x_h;
       for (int r = 0; r < Rmax; ++r) round_q8_inplace(&x_q8[size_t(r) * H], H);
-      CK(cuda_copy(d_ids, ids_h[0].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
-      for (int wi : {0, 3}) {
-        const Weights& wt = gated[wi];
-        const MoeAct mact = wi == 0 ? swiglu : situ;
+      struct F64Case {
+        const Weights* wt;
+        MoeAct mact;
+        const char* label;
+        bool u2;
+        int ri;
+      };
+      const F64Case f64_cases[] = {
+          {&gated[0], swiglu, "SwiGLU", false, 0},
+          {&gated[3], situ, "SiTU", true, 0},
+          {&gateless[1], relu2, "ReLU2", true, 1},
+      };
+      for (const F64Case& fc : f64_cases) {
+        CK(cuda_copy(d_ids, ids_h[fc.ri].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
         ko.moe_situ = kSituExact;
-        ko.moe_gu_units2 = (wi == 3);
+        ko.moe_gu_units2 = fc.u2;
+        CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
         const MoeQ8Out b = moe_q8_out_in(q8_two, Mmax, I, false);
-        moe_bank_gate_up_q8out(x, H, *wt.w, d_ids, Rmax, top_k, I, H, mact, b, &sc, L, false, BankRange{}, wt.w_up,
-                               wt.gt, wt.gt_up);
+        moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, Rmax, top_k, I, H, fc.mact, b, &sc, L, false, BankRange{},
+                               fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
         CK(cudaDeviceSynchronize());
         std::vector<int8_t> qa(size_t(Mmax) * I);
         std::vector<float> qd(size_t(Mmax) * (I / 32));
         CK(cuda_copy(qa.data(), b.q8_a, qa.size(), cudaMemcpyDeviceToHost));
         CK(cuda_copy(qd.data(), b.q8_d, qd.size() * sizeof(float), cudaMemcpyDeviceToHost));
         Vec got(size_t(Mmax) * I), want(size_t(Mmax) * I);
-        Vec gv(I), uv(I);
+        Vec gv(static_cast<size_t>(I)), uv(static_cast<size_t>(I));
         for (int p = 0; p < Mmax; ++p) {
-          const int r = p / top_k, e = ids_h[0][size_t(p)];
+          const int r = p / top_k, e = ids_h[fc.ri][size_t(p)];
           ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
-          ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
-          const double rs_u = wt.w_up ? rsu_h[e] : rsg_h[e];
+          if (fc.mact.kind != FLYX_MOE_RELU2)
+            ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
+          const double rs_u = fc.wt->w_up ? rsu_h[e] : rsg_h[e];
           for (int i = 0; i < I; ++i) {
-            const double gval = gv[i] * rsg_h[e], uval = uv[i] * rs_u;
-            want[size_t(p) * I + i] =
-                mact.kind == FLYX_MOE_SITU
-                    ? ops::situ(gval, uval, double(moe_situ_beta(mact)), double(moe_situ_linear_beta(mact)))
-                    : ops::silu(gval) * uval;
+            const double gval = gv[i] * rsg_h[e];
+            if (fc.mact.kind == FLYX_MOE_RELU2) {
+              want[size_t(p) * I + i] = ops::relu2(gval);
+            } else {
+              const double uval = uv[i] * rs_u;
+              want[size_t(p) * I + i] =
+                  fc.mact.kind == FLYX_MOE_SITU
+                      ? ops::situ(gval, uval, double(moe_situ_beta(fc.mact)), double(moe_situ_linear_beta(fc.mact)))
+                      : ops::silu(gval) * uval;
+            }
             got[size_t(p) * I + i] = double(qa[size_t(p) * I + i]) * double(qd[size_t(p) * (I / 32) + i / 32]);
           }
         }
-        expect(stag + " R=16 " + wt.name + (wi == 0 ? " SwiGLU" : " SiTU") + " vs float64", got, want, 5e-3);
+        expect(stag + " R=16 " + fc.wt->name + " " + fc.label + " vs float64", got, want, 5e-3);
       }
     }
 

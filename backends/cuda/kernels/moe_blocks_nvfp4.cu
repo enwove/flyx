@@ -34,11 +34,13 @@ struct FNvfp4Planes {
   struct Local {};
   static __device__ __forceinline__ void tables(const Tables&, Local&) {}
   struct Unit {
-    uint4 q;
+    uint32_t q[4];
     uint32_t s;
   };
+  static_assert(sizeof(Unit) == 20, "FNvfp4Planes::Unit");
   static __device__ __forceinline__ Unit unit(const uint8_t* p, const uint16_t* d, int) {
-    return {ldg_stream(p), ldg_stream_u16(d)};
+    const uint4 v = ldg_stream(p);
+    return {{v.x, v.y, v.z, v.w}, ldg_stream_u16(d)};
   }
   // Four e2m1 nibbles in sel[15:0] -> four doubled signed int8s (kvalues_mxfp4).  prmt.b32 sign-extends bit 7 of the
   // selected byte when bit 3 of its selector nibble is 1; since every byte of both LUT pairs has bit 7 == 0, `p`
@@ -54,7 +56,7 @@ struct FNvfp4Planes {
   static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const uint32_t v = word(u.q, j);
+      const uint32_t v = u.q[j];
       const uint32_t vx = v ^ 0x88888888u;
       w[2 * j] = decode4_e2m1_s8(v, vx);
       w[2 * j + 1] = decode4_e2m1_s8(v >> 16, vx >> 16);

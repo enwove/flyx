@@ -550,9 +550,13 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
   static constexpr bool MINS = F::kFlatRun != 0;
   static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
   static constexpr int NC = GATELESS ? C : 2 * C;
-  // Cap gated BT == 4 to U_EFF = 1 (with 2-slot column ping-pong) to keep register pressure bounded on rare
-  // 3..4-row tasks; every lane sums the exact same units in ascending K order (0 ULP).
-  static constexpr int U_EFF = (!GATELESS && BT == 4) ? 1 : U;
+  // Cap BT == 4 to U_EFF = 1 for both gated (2-slot column ping-pong) and gateless (raw[1][2]): four rows already
+  // amortize each weight load, and dropping gateless BT == 4 from raw[2][2] (20 regs; ~67 peak live regs with
+  // acc[2][4], rids/pids[4], wn/dn, w[8], x -> spills under 2 CTAs/SM) to raw[1][2] (10 regs; ~55 peak live regs,
+  // matching gated BT == 4's 2-slot weight footprint with half the accumulators and pointers) keeps multi-row
+  // gateless U = 2 at 2 CTAs/SM with zero spills instead of dropping to 1 CTA/SM.  Every lane sums the exact same
+  // units in ascending K order (0 ULP).
+  static constexpr int U_EFF = (BT == 4) ? 1 : U;
   static constexpr int kUnitRegs = (int(sizeof(typename F::Unit)) + 3) / 4 + (EXT_SCALE ? F::kScales : 0);
   static constexpr bool PING_PONG = !GATELESS && (U_EFF == 1) && (BT == 4 || kUnitRegs > 6);
 
@@ -742,7 +746,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
 // the immediately preceding route kernel (which waits before triggering), so preload row 0's first unit before
 // pdl_wait(); pdl_wait() always precedes pdl_trigger() so the downstream half-warp down kernel never reads stale eidx.
 template <class F, bool DIRECT_R1, int U = 1, bool GATELESS = false, bool PDL_PRELOAD = false>
-__global__ void __launch_bounds__(32 * 16, (U == 1 || GATELESS) ? 2 : 1)
+__global__ void __launch_bounds__(32 * 16, (U == 1 || (GATELESS && sizeof(typename F::Unit) <= 20)) ? 2 : 1)
     k_moe_blocks_q8_dp4a_q8out(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
                                const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
                                const float* __restrict__ RS, const uint8_t* __restrict__ W_up,
