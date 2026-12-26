@@ -762,6 +762,15 @@ void test_block_drafters() {
   }
   {
     SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off_at_end}, {fp8, quote(kFull, 8, 10, false, 0, 200 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.opened() == 3 &&
+              s.reason().find("block drafters left out: with them 200 MiB more") != std::string::npos,
+          "chains with them faster than the trees, both leaving something off: the chains weighed against the caches "
+          "without them");
+  }
+  {
+    SetupSearch s = search(with_trees);
     check(walk(s, {{trees, trees_off_at_end}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp && s.opened() == 3 &&
               s.reason().find("block drafters left out: with them 500 MiB more") != std::string::npos,
           "chains with them that do not load: the trees weighed against the caches without them");

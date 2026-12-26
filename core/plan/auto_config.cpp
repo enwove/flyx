@@ -348,9 +348,9 @@ bool SetupSearch::settle(Tried tried) {
   }
   // Block drafters that leave anything off the GPU, or that stand beside the model's MTP layer: the same caches are
   // quoted without them, the next of them (beside draft trees nobody asked for that leave something off the GPU, the
-  // same caches with them in chains first).
+  // same caches with them in chains first, and the better of the two is weighed against the caches without them).
   if (option.drafters_offered && (!holds || tokens_.mtp_layer)) {
-    if (!drafted_) drafted_ = std::move(tried);
+    if (!drafted_ || beats(tried, *drafted_)) drafted_ = std::move(tried);
     do ++at_;
     while (at_ < options_.size() && options_[at_].drafters_offered &&
            (holds || options_[at_].needs_weights || !option.needs_weights));
