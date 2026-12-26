@@ -1,12 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared split-KV reachability, partial-workspace sizing, and linear upper-envelope quoting
-// helpers shared across execution (layers.cpp), allocation (state.cpp), and load quoting (bind.cpp).
+// Shared split-KV reachability and partial-workspace sizing helpers shared across execution (layers.cpp)
+// and allocation (state.cpp).
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 #include "flyx/gemm_tables.inc"
 
@@ -85,86 +84,6 @@ inline constexpr size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv,
     }
   }
   return need;
-}
-
-// Append band boundary widths in [1, max_rows] where split-KV partials have a slope change or cap.
-inline void flash_gqa_split_append_critical_widths(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx,
-                                                   std::vector<int>& out) {
-  if (sku < 0 || max_rows <= 0) return;
-  for (const auto& rule : tables::kFlashGqaSplit) {
-    if (rule.sku != sku || rule.nh != nh || rule.nkv != nkv || rule.hd != hd) continue;
-    const int hi = flash_gqa_split_reachable_rows(rule, max_rows, max_ctx);
-    if (hi <= 0) continue;
-    out.push_back(rule.row_min);
-    out.push_back(hi);
-    if (hi + 1 <= max_rows) out.push_back(hi + 1);
-  }
-}
-
-// Compute a linear upper envelope `fixed + w * per_row` over [1, w_max] that provably satisfies:
-//   fixed + w * per_row >= align_up(raw_set_bytes(w), vmm_gran) + extra_bytes(w)
-// for every integer width w in [1, w_max], including VMM granularity alignment, with exact fit at
-// w_max and at the tightest concave band boundary.
-// `unaligned_bytes_at(w)` returns prefill_set_bytes(w) + qsa_stage_cap (a vision model's multimodal inputs are in
-// the set's carried buffers),
-// and `aligned_bytes_at(w)` returns prefill_rows_bytes(w) (which aligns prefill_set_bytes to vmm_gran).
-template <class UnalignedFn, class AlignedFn>
-inline void prefill_linear_upper_envelope(std::vector<int> widths, int w_max, uint64_t vmm_gran,
-                                          UnalignedFn&& unaligned_bytes_at, AlignedFn&& aligned_bytes_at,
-                                          uint64_t* out_fixed, uint64_t* out_row) {
-  widths.push_back(w_max);
-  std::sort(widths.begin(), widths.end());
-  widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
-  widths.erase(std::remove_if(widths.begin(), widths.end(), [&](int w) { return w < 1 || w > w_max; }), widths.end());
-
-  const uint64_t pad = vmm_gran > 1 ? vmm_gran - 1 : 0;
-  // Upper-bound continuous curve u(w) = unaligned(w) + pad >= aligned(w) everywhere (where `vmm_gran`
-  // is the total granule rounding budget across the independent VMM slabs summed into `aligned`).
-  // Compute both slope `per_row` and `fixed` on the smooth upper curve (capped up to `aligned` if ever
-  // tighter) so VMM granule staircases cannot distort per-row slope or break monotonicity across models.
-  std::vector<uint64_t> raw(widths.size());
-  std::vector<uint64_t> vals(widths.size());
-  for (size_t i = 0; i < widths.size(); ++i) {
-    const uint64_t r = unaligned_bytes_at(widths[i]);
-    const uint64_t a = aligned_bytes_at(widths[i]);
-    raw[i] = r;
-    const uint64_t u = r + pad;
-    vals[i] = u > a ? u : a;
-  }
-
-  const uint64_t r_max = raw.back();
-  const int min_span = std::min(w_max, std::max(1, std::min(1024, w_max / 2)));
-  uint64_t per_row = UINT64_MAX;
-  for (size_t i = 0; i + 1 < widths.size(); ++i) {
-    const uint64_t dw = uint64_t(w_max - widths[i]);
-    if (dw < uint64_t(min_span)) continue;
-    if (r_max <= raw[i]) {
-      per_row = 0;
-      break;
-    }
-    const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
-    if (slope < per_row) per_row = slope;
-  }
-  if (per_row == UINT64_MAX) {  // narrower than min_span: fall back to every pair
-    for (size_t i = 0; i + 1 < widths.size(); ++i) {
-      const uint64_t dw = uint64_t(w_max - widths[i]);
-      if (r_max <= raw[i]) {
-        per_row = 0;
-        break;
-      }
-      const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
-      if (slope < per_row) per_row = slope;
-    }
-  }
-  if (per_row == UINT64_MAX) per_row = 0;
-
-  uint64_t fixed = 0;
-  for (size_t i = 0; i < widths.size(); ++i) {
-    const uint64_t lin = uint64_t(widths[i]) * per_row;
-    if (vals[i] > lin) fixed = std::max(fixed, vals[i] - lin);
-  }
-  *out_fixed = fixed;
-  *out_row = per_row;
 }
 
 }  // namespace flyx::cuda

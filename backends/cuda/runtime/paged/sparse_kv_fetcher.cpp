@@ -121,9 +121,7 @@ void SparseKvFetcher::release() noexcept {
   rings_total_bytes_ = 0;
   rings_.clear();
   miss_map_dev_ = nullptr;
-  miss_map_cap_ = 0;
   drain_dev_ = nullptr;
-  drain_dev_cap_ = 0;
   if (mat_vmm_) mat_vmm_->release();
   set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, 0);
   if (mat_raw_) {
@@ -193,12 +191,6 @@ size_t SparseKvFetcher::estimate_vram_bytes(int n_global_layers, int nkv_most, i
   if (n_global_layers <= 0 || nkv_most <= 0 || hd_most <= 0 || elem_most <= 0) return 0;
   const size_t row = size_t(nkv_most) * size_t(hd_most) * size_t(elem_most);
   return estimate_vram_bytes_row(n_global_layers, nkv_most, row, fp8, max_rows, sel_stride);
-}
-
-size_t SparseKvFetcher::estimate_materialize_bytes(int cap, int nkv_most, int hd_most, int elem_most, bool fp8) {
-  if (cap <= 0 || nkv_most <= 0 || hd_most <= 0 || elem_most <= 0) return 0;
-  const size_t row = size_t(nkv_most) * size_t(hd_most) * size_t(elem_most);
-  return estimate_materialize_bytes_row(cap, nkv_most, row, fp8);
 }
 
 size_t SparseKvFetcher::estimate_pinned_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
@@ -436,9 +428,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
   }
   rings_total_bytes_ = rings_bytes;
   drain_dev_ = reinterpret_cast<PageDrainLayer*>(dev_base + rings_bytes);
-  drain_dev_cap_ = n_layers;
   miss_map_dev_ = reinterpret_cast<int32_t*>(dev_base + rings_bytes + drain_bytes);
-  miss_map_cap_ = miss_cap;
   rings_.assign(s->kv.size(), TailRing{});
   for (size_t li = 0; li < n_layers; ++li) {
     const int idx = want_layers[li];

@@ -85,7 +85,6 @@ class PagedRuntime {
   // A decode plan's streamed dense weights (dense_weights kept streamed in phase 1): the decode rounds copy each into
   // the dense decode ring a layer ahead (bind_weights.h decode_dense_*), outside the step lists.
   bool is_decode_streamed_object(int tid) const { return decode_streamed_tids_.count(tid) != 0; }
-  bool has_decode_streamed_weights() const { return plan_phase_ == 1u && !decode_streamed_tids_.empty(); }
   uint64_t kv_draft_epoch(int tid) const {
     const auto it = kv_draft_epoch_.find(tid);
     return it != kv_draft_epoch_.end() ? it->second : 0;
@@ -459,7 +458,6 @@ class PagedRuntime {
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
-  bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;

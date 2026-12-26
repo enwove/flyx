@@ -107,7 +107,6 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.last_promoted_tids_.clear();
   rt.runtime_populated_.clear();
   rt.shared_phase_pool_enabled_ = false;
-  rt.has_seen_phase2_ = false;
   rt.table_.free_transient_host_spans();
   (void)rt.table_.trim_host_span_pool(HostTier::pinned, 0, nullptr);
   (void)rt.table_.trim_host_span_pool(HostTier::pageable, 0);

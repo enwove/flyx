@@ -276,15 +276,6 @@ void ggml_nvfp4_planes_with(
 
 }  // namespace
 
-// GGML's NVFP4 as the NVFP4 planes the kernels read: per row the e2m1 codes two a byte in order
-// (a GGML block keeps a group of 16 as the low nibbles of 8 bytes, then their high nibbles) and an e4m3 scale per 16,
-// read as GGML reads it: the sign bit ignored, 0x7F (e4m3's NaN) zero. 0xFF, which GGML reads as 480, is no e4m3:
-// refused (GGML's quantizer writes at most 0x7E). The values are GGML's exactly, with a row scale of 1.
-void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
-                       uint8_t* s) {
-  ggml_nvfp4_planes_with(v, order, q, s, parallel_rows);
-}
-
 // ---- WeightLoader --------------------------------------------------------------------------
 WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
     : m_(model),
@@ -780,7 +771,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     if (!any_order) dense_.lins[ws] = L;
     return L;
   }
-  // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes).
+  // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes_with).
   const bool fp4 = major == kFp4;
   if (!fp4) {
     if (K0 <= 0 || K0 % 8 != 0)

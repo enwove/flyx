@@ -101,10 +101,6 @@ uint64_t expert_path_machine_key(const BackendOptions& o);
 // are.  why: what auto chose, for the verbose report ("" where nothing was left to auto).
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
-// Test hook: when non-null, expert_path_rates returns *rates without probing or touching disk.  Pass nullptr to
-// restore normal behavior.
-void expert_path_rates_override_for_test(const PathRates* rates);
-bool expert_path_rates_overridden();
 // Test hook: optional callback invoked inside probe worker threads (stage: 0 = best_pass; worker: 0-based worker
 // index).  Pass nullptr to clear.
 using ProbeWorkerHook = void (*)(int stage, int worker, void* ctx);
