@@ -354,7 +354,7 @@ void test_draft_ctx_kv_quantized() {
       // V bit-exactness against host packing; K scale continuity and unpacked K closeness against float64 prep_head.
       bool v_exact = true, k_scales_ok = true, k_vals_ok = true;
       std::vector<uint8_t> ref_row(pr);
-      std::vector<float> ref_sc(size_t(nkv)), vf(size_t(nkv) * hd);
+      std::vector<float> ref_sc(static_cast<size_t>(nkv)), vf(static_cast<size_t>(nkv) * hd);
       Vec k_unpacked(size_t(nkv) * hd), k_ref(size_t(nkv) * hd);
       for (int l = 0; l < layers; ++l) {
         for (int r = 0; r < rows; ++r) {
@@ -510,7 +510,13 @@ void test_draft_ctx_kv_quantized() {
     } catch (const std::invalid_argument&) {
       hd_ok = true;
     }
-    const bool ok = noop_ok && kept_ok && val_ok && hd_ok;
+    bool hd_hi_ok = false;
+    try {
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, 1056, 1, P, kPosPosition, false, dst, 0);
+    } catch (const std::invalid_argument&) {
+      hd_hi_ok = true;
+    }
+    const bool ok = noop_ok && kept_ok && val_ok && hd_ok && hd_hi_ok;
     std::printf("  %-4s draft_ctx_kv %s ring/kPosKept/noop/validation\n", ok ? "ok" : "FAIL",
                 fmt == KvFormat::nvfp4 ? "nvfp4" : "fp8");
     if (!ok) ++g_fail;

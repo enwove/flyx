@@ -1398,10 +1398,46 @@ void drafter_dimensions() {
   b.dspine.code = 256;
   b.dspine.rank = kDSpineMaxRank;
   std::string why;
-  require(supported(&m, b, &why), "the widest portable DSpine rank opens");
+  require(b.kv == -1 && m.states.kv.empty() && supported(&m, b, &why),
+          "the widest portable DSpine rank opens (default kv=-1 with empty states.kv)");
   b.dspine.rank += 8;
   require(!supported(&m, b, &why), "a rank beyond portable shared memory is refused");
   b.dspine.rank = 128;
+
+  // supported(DFlashBlock) with populated scaled KvSpec: accepts supported shapes/options and refuses incompatible ones.
+  for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    DFlashBlock df;
+    df.hidden = df.target_hidden = 64;
+    df.nh = 8, df.nkv = 2, df.hd = 64;
+    df.n_taps = 1, df.block = 4, df.sel_topk = 4, df.kv = 0, df.window = 0;
+    flyx_bmodel m_ok;
+    m_ok.hidden = 64;
+    m_ok.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 full-context cache accepted");
+    df.window = 1024;
+    m_ok.states.kv[0].window = 1024;
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 sliding-window cache accepted with rows_mma");
+
+    BackendOptions cores;
+    cores.kernels.rows_mma = false;
+    flyx_bmodel m_cores(cores);
+    m_cores.hidden = 64;
+    m_cores.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 1024});
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 sliding-window cache refused without rows_mma");
+    df.window = 0;
+    m_cores.states.kv[0].window = 0;
+    require(supported(&m_cores, df, &why), "supported: scaled DFlash2 full-context GQA shape accepted without rows_mma");
+    df.nh = 24;  // G = 12: not in gqa_compiled
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 G=12 refused without rows_mma");
+    df.nh = 8;
+
+    BackendOptions per_head;
+    per_head.kernels.attention = kAttnPerHead;
+    flyx_bmodel m_ph(per_head);
+    m_ph.hidden = 64;
+    m_ph.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(!supported(&m_ph, df, &why), "supported: scaled DFlash2 cache refused under attention=head");
+  }
   DFlashLayer l;
   l.attn_proj.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, 1, true}};
   m.blocks = {b, l};

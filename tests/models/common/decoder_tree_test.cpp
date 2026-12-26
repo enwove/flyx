@@ -4,7 +4,7 @@
 //    the paged drafter before the head; ids in visiting order, the drafter's taken whether or not one is there;
 //  * weights as a backend packs them (each tensor 256-aligned, a norm as float32, two pads), an adapter's added;
 //  * K/V: a global attention layer's exact and 2-bit draft, a window layer's exact alone (binary16), a drafter's
-//    exact (DFlash2's layers stacked in one state) without FP8 at its window; none of the paged runtime's drafts where
+//    exact (DFlash2's layers stacked in one state, honoring req.kv_format) at its window; none of the paged runtime's drafts where
 //    the model's sessions keep their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
 //  * routed experts (gpt-oss's: separate gate and up, biases): the layer's own weights and one expert group a
 //    expert, their bytes the banks'; the workspace widened by the routed pairs;

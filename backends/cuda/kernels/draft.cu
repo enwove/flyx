@@ -1435,8 +1435,8 @@ void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, doub
   if (dst.fmt != kv_storage::KvFormat::binary16) {
     if (!dst.ks || !dst.vs)
       throw std::invalid_argument("draft_ctx_kv: scaled KV cache requires k and v scale planes");
-    if (hd < 32 || (hd % 32) != 0)
-      throw std::invalid_argument("draft_ctx_kv: scaled KV cache requires head_dim a multiple of 32");
+    if (hd < 32 || hd > 1024 || (hd % 32) != 0)
+      throw std::invalid_argument("draft_ctx_kv: scaled KV cache requires head_dim in [32, 1024] and a multiple of 32");
   }
   switch (dst.fmt) {
     case kv_storage::KvFormat::binary16:
