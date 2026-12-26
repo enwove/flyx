@@ -252,6 +252,57 @@ bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces
          plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
 }
 
+bool layers_match(const std::vector<plan::LayerResidency2D>& a, const std::vector<plan::LayerResidency2D>& b,
+                  bool compare_expert_ids) noexcept {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].physical_layer != b[i].physical_layer || a[i].dense_on_device != b[i].dense_on_device ||
+        a[i].cold_on_cpu != b[i].cold_on_cpu || a[i].resident_experts != b[i].resident_experts ||
+        a[i].total_experts != b[i].total_experts) {
+      return false;
+    }
+    if (compare_expert_ids &&
+        (a[i].resident_expert_ids != b[i].resident_expert_ids || a[i].host_expert_ids != b[i].host_expert_ids)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reconciles allocator-owned pinned/pageable weight key sets against backend-reported live host tiers
+// (0 = pinned, 1 = pageable, 2 = no host backing, 0xFF = unreported). Copies a base set into its optional
+// staging copy only on first mutation, returning whether either set changed relative to the base.
+// `promote_host_read`: true on a successful publish (adds live-pinned host_read weights to pinned keys);
+// false on a failed/OOM publish (records only demotions/reclaims).
+bool reconcile_host_tiers(std::span<const flyx_res_object> objects, std::span<const uint8_t> live_host_tier,
+                          bool has_fixed_host_tiers, bool promote_host_read, const plan::KeySet& base_pinned,
+                          const plan::KeySet& base_pageable, std::optional<plan::KeySet>* next_pinned,
+                          std::optional<plan::KeySet>* next_pageable) {
+  auto mutate = [](const plan::KeySet& base, std::optional<plan::KeySet>& staged, uint64_t k, bool add) {
+    const plan::KeySet& cur = staged ? *staged : base;
+    if ((cur.count(k) != 0) == add) return;
+    if (!staged) staged = base;
+    if (add) staged->insert(k);
+    else staged->erase(k);
+  };
+  const size_t n = std::min(objects.size(), live_host_tier.size());
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t live = live_host_tier[i];
+    if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
+    const flyx_res_object& fo = objects[i];
+    if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+    const uint64_t k = fo.key;
+    if (live == 1u) {
+      mutate(base_pinned, *next_pinned, k, false);
+      if (has_fixed_host_tiers) mutate(base_pageable, *next_pageable, k, true);
+    } else {
+      if (has_fixed_host_tiers) mutate(base_pageable, *next_pageable, k, false);
+      if (promote_host_read && fo.keep == FLYX_RES_KEEP_HOST_READ) mutate(base_pinned, *next_pinned, k, true);
+    }
+  }
+  return (*next_pinned && **next_pinned != base_pinned) || (*next_pageable && **next_pageable != base_pageable);
+}
+
 }  // namespace
 
 std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api& api, flyx_bmodel* m) {
@@ -1057,20 +1108,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // copying unchanged sets/maps/vectors on steady cache-hit transitions.
   std::shared_ptr<const plan::ActiveWeightLayout> next_weights =
       restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
-  const auto layers_identical = [](const std::vector<plan::LayerResidency2D>& a,
-                                   const std::vector<plan::LayerResidency2D>& b) -> bool {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (a[i].physical_layer != b[i].physical_layer || a[i].dense_on_device != b[i].dense_on_device ||
-          a[i].resident_experts != b[i].resident_experts || a[i].total_experts != b[i].total_experts ||
-          a[i].cold_on_cpu != b[i].cold_on_cpu || a[i].resident_expert_ids != b[i].resident_expert_ids ||
-          a[i].host_expert_ids != b[i].host_expert_ids) {
-        return false;
-      }
-    }
-    return true;
-  };
-  const bool layers_same = layers_identical(active_layers_, p.layers);
+  const bool layers_same = layers_match(active_layers_, p.layers, /*compare_expert_ids=*/true);
   std::vector<plan::LayerResidency2D> next_layers;
   if (!layers_same) next_layers = p.layers;
 
@@ -1161,21 +1199,13 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // If the backend reclaimed pinned weights on OOM and reported updated live host tiers, reconcile
     // host_pageable_keys_ so a retry immediately plans against the true post-reclaim host layout.
     if (!live_host_tier.empty()) {
-      bool changed = false;
-      for (uint32_t i = 0; i < cplan.n_objects; ++i) {
-        const uint8_t live = live_host_tier[i];
-        if (live > 1u) continue;
-        const flyx_res_object& fo = entry->flat.objects[i];
-        if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
-        const uint64_t k = fo.key;
-        if (live == 1u) {
-          changed |= session_pinned_keys_.erase(k) > 0;
-          if (has_fixed_host_tiers_) changed |= host_pageable_keys_.insert(k).second;
-        } else if (has_fixed_host_tiers_) {
-          changed |= host_pageable_keys_.erase(k) > 0;
-        }
+      std::optional<plan::KeySet> oom_pinned, oom_pageable;
+      if (reconcile_host_tiers(entry->flat.objects, live_host_tier, has_fixed_host_tiers_, /*promote_host_read=*/false,
+                               session_pinned_keys_, host_pageable_keys_, &oom_pinned, &oom_pageable)) {
+        if (oom_pinned) session_pinned_keys_.swap(*oom_pinned);
+        if (oom_pageable) host_pageable_keys_.swap(*oom_pageable);
+        mark_inputs_changed();
       }
-      if (changed) mark_inputs_changed();
     }
     out.backend_rc = rc;
     if (rc == FLYX_ERR_OOM) out.failure = PrepareFailure::backend_oom;
@@ -1193,77 +1223,37 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
-  if (!live_host_tier.empty()) {
-    bool reported_any = false;
-    for (uint8_t v : live_host_tier) {
-      if (v != uint8_t(0xFFu)) {
-        reported_any = true;
-        break;
+  if (std::any_of(live_host_tier.begin(), live_host_tier.end(), [](uint8_t v) { return v != uint8_t(0xFFu); })) {
+    next_pinned_opt.reset();
+    next_pageable_opt.reset();
+    // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
+    // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
+    // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
+    if (next_weights) {
+      next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
+                                      live_host_tier);
+    }
+    if (sets_last_decode) {
+      std::shared_ptr<DecodePool> reconciled_pool;
+      ObjectsByKey by_key(entry->flat.objects);
+      for (size_t i = 0; i < next_decode_pool->slots.size(); ++i) {
+        const DecodePool::Slot& s = next_decode_pool->slots[i];
+        const int id = by_key.find(s.key, s.object);
+        if (id < 0 || live_host_tier[size_t(id)] > 2u) continue;
+        const bool live_dual = live_host_tier[size_t(id)] <= 1u;
+        if (s.dual_copy == live_dual) continue;
+        if (!reconciled_pool) reconciled_pool = std::make_shared<DecodePool>(*next_decode_pool);
+        reconciled_pool->slots[i].dual_copy = live_dual;
+      }
+      if (reconciled_pool) {
+        reconciled_pool->seal();
+        next_decode_pool = std::move(reconciled_pool);
+        if (decode_pool_ && *decode_pool_ == *next_decode_pool) next_decode_pool = decode_pool_;
       }
     }
-    if (reported_any) {
-      next_pinned_opt.reset();
-      next_pageable_opt.reset();
-      auto ensure_pinned = [&]() -> plan::KeySet& {
-        if (!next_pinned_opt) next_pinned_opt = session_pinned_keys_;
-        return *next_pinned_opt;
-      };
-      auto ensure_pageable = [&]() -> plan::KeySet& {
-        if (!next_pageable_opt) next_pageable_opt = host_pageable_keys_;
-        return *next_pageable_opt;
-      };
-      // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
-      // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
-      // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
-      if (next_weights) {
-        next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
-                                        live_host_tier);
-      }
-      if (sets_last_decode) {
-        std::shared_ptr<DecodePool> reconciled_pool;
-        ObjectsByKey by_key(entry->flat.objects);
-        for (size_t i = 0; i < next_decode_pool->slots.size(); ++i) {
-          const DecodePool::Slot& s = next_decode_pool->slots[i];
-          const int id = by_key.find(s.key, s.object);
-          if (id < 0 || live_host_tier[size_t(id)] > 2u) continue;
-          const bool live_dual = live_host_tier[size_t(id)] <= 1u;
-          if (s.dual_copy == live_dual) continue;
-          if (!reconciled_pool) reconciled_pool = std::make_shared<DecodePool>(*next_decode_pool);
-          reconciled_pool->slots[i].dual_copy = live_dual;
-        }
-        if (reconciled_pool) {
-          reconciled_pool->seal();
-          next_decode_pool = std::move(reconciled_pool);
-          if (decode_pool_ && *decode_pool_ == *next_decode_pool) next_decode_pool = decode_pool_;
-        }
-      }
-      for (uint32_t i = 0; i < cplan.n_objects; ++i) {
-        const uint8_t live = live_host_tier[i];
-        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
-        const flyx_res_object& fo = entry->flat.objects[i];
-        if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
-        const uint64_t k = fo.key;
-        if (live == 1u) {
-          const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
-          if (cur_p.count(k) != 0) ensure_pinned().erase(k);
-          if (has_fixed_host_tiers_) {
-            const auto& cur_pg = next_pageable_opt ? *next_pageable_opt : host_pageable_keys_;
-            if (cur_pg.count(k) == 0) ensure_pageable().insert(k);
-          }
-        } else {
-          if (has_fixed_host_tiers_) {
-            const auto& cur_pg = next_pageable_opt ? *next_pageable_opt : host_pageable_keys_;
-            if (cur_pg.count(k) != 0) ensure_pageable().erase(k);
-          }
-          if (fo.keep == FLYX_RES_KEEP_HOST_READ) {
-            const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
-            if (cur_p.count(k) == 0) ensure_pinned().insert(k);
-          }
-        }
-      }
-      inputs_changed = (next_pinned_opt && *next_pinned_opt != session_pinned_keys_) ||
-                       (next_pageable_opt && *next_pageable_opt != host_pageable_keys_);
-    }
+    inputs_changed = reconcile_host_tiers(entry->flat.objects, live_host_tier, has_fixed_host_tiers_,
+                                          /*promote_host_read=*/true, session_pinned_keys_, host_pageable_keys_,
+                                          &next_pinned_opt, &next_pageable_opt);
   }
 
   // Commit (no allocation below).
@@ -1294,17 +1284,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
            a.vmm_unmap_bits == b.vmm_unmap_bits && a.vmm_access_bits == b.vmm_access_bits &&
            a.inputs_version == b.inputs_version;
   };
-  auto same_layers = [](const std::vector<plan::LayerResidency2D>& a,
-                        const std::vector<plan::LayerResidency2D>& b) noexcept -> bool {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-      if (a[i].physical_layer != b[i].physical_layer || a[i].dense_on_device != b[i].dense_on_device ||
-          a[i].cold_on_cpu != b[i].cold_on_cpu || a[i].resident_experts != b[i].resident_experts ||
-          a[i].total_experts != b[i].total_experts)
-        return false;
-    }
-    return true;
-  };
   if (p.phase == 1) {
     // Session-scoped KV keys make p.layout_hash differ across concurrent sessions even when the shared decode weights
     // layout is identical. Preserve earlier sessions' active entries whenever the shared decode pool, active weights,
@@ -1314,7 +1293,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         active_valid_ && active_phase_ == 1 && !inputs_changed && !decode_pool_changed &&
         same_shared_decode_base(active_.key, next_active_key) &&
         plan::same_weight_layout(active_weights_, next_weights) &&
-        (layers_same || same_layers(active_layers_, committed_layers));
+        (layers_same || layers_match(active_layers_, committed_layers, /*compare_expert_ids=*/false));
     if (!keep_other_sessions) {
       active_decode_keys_.clear();
     } else {

@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -353,6 +354,10 @@ class Generation {
   // undo the rest and choose it again under the mask.
   bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
   // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
+  bool require_decode_home(const char* fallback_err = nullptr);
+  bool prepare_score_chunk(int begin, int end, const char* unified_err,
+                           std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
+                           int* chunk_rows);
   bool run_score();
   bool run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp);
   bool run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,

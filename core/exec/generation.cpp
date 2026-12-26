@@ -301,10 +301,7 @@ bool Generation::admit(bool wait) {
     // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
     if ((no_decode || api_->replay_head) && e_->unified_loop_available()) {
       unified_bind_session(n_);
-      std::string home_err;
-      bool home_oom = false;
-      if (!ensure_decode_home(&home_err, &home_oom))
-        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false, home_oom);
+      if (!require_decode_home("the replayed prompt's decode resource plan failed")) return false;
     }
     if (req_.score) {
       const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), req_.score->continuations[0][0],
@@ -749,6 +746,51 @@ bool Generation::checkpoint_prompt_end(bool* oom) {
   return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()), oom);
 }
 
+bool Generation::require_decode_home(const char* fallback_err) {
+  std::string dec_err;
+  bool dec_oom = false;
+  if (ensure_decode_home(&dec_err, &dec_oom)) return true;
+  if (dec_err.empty() && fallback_err) dec_err = fallback_err;
+  return fail(std::move(dec_err), false, dec_oom);
+}
+
+bool Generation::prepare_score_chunk(int begin, int end, const char* unified_err,
+                                     std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
+                                     int* chunk_rows) {
+  const int remaining = end - begin;
+  if (!unified_active_) {
+    int max_w = std::max(1, std::min(s_->pass_rows(), prefill_limits().max_rows));
+    if (const int ec = explicit_chunk(); ec > 0) max_w = std::min(max_w, ec);
+    const int align = e_->prefill_align();
+    if (align > 1 && max_w > align) max_w = max_w / align * align;
+    *chunk_rows = std::min(remaining, max_w);
+    *pass_plan = e_->prefill_plan();
+    if (!*pass_plan) return fail("score refused: no lowered prefill plan handle", true);
+    return true;
+  }
+  resource_lock->lock();
+  plan::PrefillPassInputs ppi;
+  ppi.begin = begin;
+  ppi.end = end;
+  ppi.align = e_->prefill_align();
+  ppi.explicit_chunk = explicit_chunk();
+  ppi.base_chunk = e_->prefill_base();
+  ppi.prefill_snapshot = false;
+  ppi.keeps_any = false;
+  plan::WorkBatch work = unified_work_batch(remaining, begin, false);
+  work.prefill_passes = ppi;
+  const exec::PreparedStep prep = unified_loop_.prepare_step(work, pass_limits_reader());
+  if (!prep.ok || !prep.passes)
+    return fail(prep.error.empty() ? unified_err : prep.error, true, exec::is_backend_oom(prep.failure));
+  e_->note_resource_phase(prep.allocated.phase);
+  std::string low_err;
+  bool low_oom = false;
+  *pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
+  if (!*pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
+  *chunk_rows = std::min(remaining, prep.passes->first().rows);
+  return true;
+}
+
 bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp) {
   int cur = start_pos;
   while (cur < n_) {
@@ -762,37 +804,9 @@ bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top
     std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
     flyx_plan* pass_plan = nullptr;
     int chunk_rows = 0;
-    if (!unified_active_) {
-      int max_w = std::max(1, std::min(s_->pass_rows(), prefill_limits().max_rows));
-      if (const int ec = explicit_chunk(); ec > 0) max_w = std::min(max_w, ec);
-      const int align = e_->prefill_align();
-      if (align > 1 && max_w > align) max_w = max_w / align * align;
-      chunk_rows = std::min(n_ - cur, max_w);
-      pass_plan = e_->prefill_plan();
-      if (!pass_plan) return fail("score refused: no lowered prefill plan handle", true);
-    } else {
-      resource_lock.lock();
-      plan::PrefillPassInputs ppi;
-      ppi.begin = cur;
-      ppi.end = n_;
-      ppi.align = e_->prefill_align();
-      ppi.explicit_chunk = explicit_chunk();
-      ppi.base_chunk = e_->prefill_base();
-      ppi.prefill_snapshot = false;
-      ppi.keeps_any = false;
-      plan::WorkBatch work = unified_work_batch(n_ - cur, cur, false);
-      work.prefill_passes = ppi;
-      const exec::PreparedStep prep = unified_loop_.prepare_step(work, pass_limits_reader());
-      if (!prep.ok || !prep.passes)
-        return fail(prep.error.empty() ? "unified score prompt-tail plan failed" : prep.error, true,
-                    exec::is_backend_oom(prep.failure));
-      e_->note_resource_phase(prep.allocated.phase);
-      std::string low_err;
-      bool low_oom = false;
-      pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
-      if (!pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
-      chunk_rows = std::min(n_ - cur, prep.passes->first().rows);
-    }
+    if (!prepare_score_chunk(cur, n_, "unified score prompt-tail plan failed", &resource_lock, &pass_plan,
+                             &chunk_rows))
+      return false;
     plan::PrefillPass pass;
     pass.pos = cur;
     pass.rows = chunk_rows;
@@ -838,37 +852,9 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
     flyx_plan* pass_plan = nullptr;
     int chunk_rows = 0;
     const int seq_pos = n_ + off;
-    if (!unified_active_) {
-      int max_w = std::max(1, std::min(s_->pass_rows(), prefill_limits().max_rows));
-      if (const int ec = explicit_chunk(); ec > 0) max_w = std::min(max_w, ec);
-      const int align = e_->prefill_align();
-      if (align > 1 && max_w > align) max_w = max_w / align * align;
-      chunk_rows = std::min(total - off, max_w);
-      pass_plan = e_->prefill_plan();
-      if (!pass_plan) return fail("score refused: no lowered prefill plan handle", true);
-    } else {
-      resource_lock.lock();
-      plan::PrefillPassInputs ppi;
-      ppi.begin = seq_pos;
-      ppi.end = n_ + total;
-      ppi.align = e_->prefill_align();
-      ppi.explicit_chunk = explicit_chunk();
-      ppi.base_chunk = e_->prefill_base();
-      ppi.prefill_snapshot = false;
-      ppi.keeps_any = false;
-      plan::WorkBatch work = unified_work_batch(total - off, seq_pos, false);
-      work.prefill_passes = ppi;
-      const exec::PreparedStep prep = unified_loop_.prepare_step(work, pass_limits_reader());
-      if (!prep.ok || !prep.passes)
-        return fail(prep.error.empty() ? "unified score continuation plan failed" : prep.error, true,
-                    exec::is_backend_oom(prep.failure));
-      e_->note_resource_phase(prep.allocated.phase);
-      std::string low_err;
-      bool low_oom = false;
-      pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
-      if (!pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
-      chunk_rows = std::min(total - off, prep.passes->first().rows);
-    }
+    if (!prepare_score_chunk(seq_pos, n_ + total, "unified score continuation plan failed", &resource_lock,
+                             &pass_plan, &chunk_rows))
+      return false;
     flyx_prefill_input in{};
     in.tokens = cont.data() + off;
     in.n = chunk_rows;
@@ -914,16 +900,32 @@ bool Generation::run_score() {
     phase_ = Phase::kDone;
     return false;
   };
-
   const ScoreSpec& spec = *req_.score;
   const int top_k = spec.top_logprobs;
+  // Returns true if scored (rc == 0), false if missed (rc > 0) or failed (failed_ == true).
+  auto try_score_head = [&](int32_t target, flyx_token_logprob* out_lp) -> bool {
+    if (!require_decode_home()) return false;
+    const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), target, top_k, out_lp);
+    if (rc < 0) {
+      const char* detail = api_->last_error();
+      return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
+    }
+    return rc == 0;
+  };
+  auto rewind_prompt = [&](bool allow_replay, int* out_pos) -> bool {
+    std::string how, err;
+    const int rpos = s_->prepare(req_.prompt, &how, &err, media(), allow_replay, fresh_, /*allow_reuse=*/true,
+                                 /*allow_divergence=*/false, INT_MAX);
+    if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
+    if (out_pos) *out_pos = rpos;
+    return true;
+  };
+
   if (result_.usage.reused_tokens < n_) {
     const int new_rows = n_ - result_.usage.reused_tokens;
     if (unified_active_ && new_rows > 0)
       e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-    std::string dec_err;
-    bool dec_oom = false;
-    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+    if (!require_decode_home()) return false;
   }
   bool ckpt_oom = false;
   if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
@@ -945,58 +947,26 @@ bool Generation::run_score() {
     } else {
       bool first_done = false;
       if (s_->state_pos() == n_) {
-        std::string dec_err;
-        bool dec_oom = false;
-        if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
-        const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), cont[0], top_k, &lps[0]);
-        if (rc < 0) {
-          const char* detail = api_->last_error();
-          return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
-        }
-        first_done = (rc == 0);
+        first_done = try_score_head(cont[0], &lps[0]);
+        if (failed_) return false;
       }
       if (!first_done) {
-        if (unified_active_) {
-          std::string dec_err;
-          bool dec_oom = false;
-          if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
-        }
-        std::string how, err;
-        int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
-                               /*allow_divergence=*/false, INT_MAX);
-        if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
+        if (!require_decode_home()) return false;
+        int rpos = 0;
+        if (!rewind_prompt(/*allow_replay=*/true, &rpos)) return false;
         if (rpos == n_) {
-          std::string dec_err;
-          bool dec_oom = false;
-          if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
-          const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), cont[0], top_k, &lps[0]);
-          if (rc < 0) {
-            const char* detail = api_->last_error();
-            return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, is_oom_rc(rc));
-          }
-          if (rc == 0) {
-            first_done = true;
-          } else {
-            rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/false, fresh_, /*allow_reuse=*/true,
-                               /*allow_divergence=*/false, INT_MAX);
-            if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
-          }
+          first_done = try_score_head(cont[0], &lps[0]);
+          if (failed_) return false;
+          if (!first_done && !rewind_prompt(/*allow_replay=*/false, &rpos)) return false;
         }
         if (!first_done) {
           if (!encode_held(rpos)) return false;
-          if (!run_score_prompt_tail(rpos, cont[0], top_k, &lps[0])) {
-            if (failed_) return false;
-            return cancel_score();
-          }
+          if (!run_score_prompt_tail(rpos, cont[0], top_k, &lps[0])) return failed_ ? false : cancel_score();
         }
       }
     }
-    if (C > 1) {
-      if (!run_score_continuation(cont, top_k, lps.data(), /*return_to_decode=*/k + 1 == M)) {
-        if (failed_) return false;
-        return cancel_score();
-      }
-    }
+    if (C > 1 && !run_score_continuation(cont, top_k, lps.data(), /*return_to_decode=*/k + 1 == M))
+      return failed_ ? false : cancel_score();
     ScoreContinuationResult cr;
     cr.tokens.reserve(C);
     double sum = 0.0;
@@ -1013,18 +983,9 @@ bool Generation::run_score() {
   }
 
   // Ensure decode KV/ShortConv pins are resident BEFORE restoring to prompt end on paged backends.
-  if (unified_active_) {
-    std::string dec_err;
-    bool dec_oom = false;
-    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
-  }
+  if (!require_decode_home()) return false;
   // Leave the session cleanly positioned at prompt end so follow-up score requests reuse 100% of the prompt.
-  if (s_->state_pos() > n_) {
-    std::string how, err;
-    const int rpos = s_->prepare(req_.prompt, &how, &err, media(), /*allow_replay=*/true, fresh_, /*allow_reuse=*/true,
-                                 /*allow_divergence=*/false, INT_MAX);
-    if (rpos < 0) return fail(err, true, is_oom_rc(rpos));
-  }
+  if (s_->state_pos() > n_ && !rewind_prompt(/*allow_replay=*/true, nullptr)) return false;
   result_.score = std::move(out);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_STOP;
@@ -1047,11 +1008,7 @@ bool Generation::finish_prefill() {
     // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released
     // per visit: publish the decode plan (resident pins filled from the write-backs) first. A fully
     // reused prompt ran no prefill (its pins are already resident with the live state).
-    if (result_.usage.reused_tokens < n_) {
-      std::string dec_err;
-      bool dec_oom = false;
-      if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
-    }
+    if (result_.usage.reused_tokens < n_ && !require_decode_home()) return false;
     bool ckpt_oom = false;
     if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
@@ -1075,8 +1032,6 @@ bool Generation::finish_prefill() {
   // host memory, ~30 ms on the 27B) stay off the time to the first token.
   const bool more = deliver(r, req_.logprobs ? lps : nullptr);
   {
-    std::string dec_err;
-    bool dec_oom = false;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
     // prefill_ms (off the unified loop there is no resource plan to publish).
@@ -1084,7 +1039,7 @@ bool Generation::finish_prefill() {
     const int new_rows = n_ - result_.usage.reused_tokens;
     if (unified_active_ && new_rows > 0)
       e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+    if (!require_decode_home()) return false;
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
@@ -1319,9 +1274,7 @@ bool Generation::round(bool wait, bool* busy) {
         pending_rebalance_transfer_ms_.reset();
     }
     previous_routes_ = {};
-    std::string dec_err;
-    bool dec_oom = false;
-    if (!ensure_decode_home(&dec_err, &dec_oom)) return fail(dec_err, false, dec_oom);
+    if (!require_decode_home()) return false;
   }
   // Rounds in flight (up to in_flight_limit()): the device runs round k + 1 while the host handles round k.
   bool launched = false;
