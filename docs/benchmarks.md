@@ -359,7 +359,8 @@ middle of the prompt.
 | RTX 5080 | 580.178.04 | 350 W | AMD EPYC 7663 (24) | Qwen3.8-27B: flyx; Qwen4-35B-A3B: flyx, Basalt |
 | RTX 5080 | 620.70.06 | 360 W | AMD EPYC 7532 (13) | Mistral 5 Nano |
 
-- **flyx**: built as its release package is, with CUDA 13.5.79 on Ubuntu 24.04. A model named by its Hugging Face
+- **flyx**: built as its release package is, with CUDA 13.5.79 on Ubuntu 24.04, from this page's change as it stood on
+  the day each cell ran (2026-12-21 to 2026-12-25; no single commit holds every cell). A model named by its Hugging Face
   repository brings its drafter along; the runs named both files, except Qwen3.8-27B on the RTX 4090, RTX 3090 and RTX
   5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
 - **llama.cpp**: commit `ca717f3`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
