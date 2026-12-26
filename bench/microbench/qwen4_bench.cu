@@ -10,8 +10,12 @@
 //               on each kernel that can run them: blocks_q8 (k_gemm_blocks_q8 in the table's configuration, q8_tma
 //               off: the reference bits), q8_pass (gemm_q8_0_pass, called directly wherever K % 64 == 0, also under
 //               the 1,024 columns gemm_q8_0_pass_takes asks for), q8_tma (gemm_q8_0_tma, called directly),
-//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU), and
-//               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks).  Rows > 16.
+//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU),
+//               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks), and the per-row
+//               INT8 GEMM (other bits by design): i8_row (the staged rows and the weights repacked a pass,
+//               gemm_i8_row_tma), i8_row_q8w (the staged rows repacked, the weights' codes converted in the GEMM's
+//               registers, gemm_i8_row_tma_q8w), i8_row_f32 (the float32 rows quantized a row, the weights repacked),
+//               and each GEMM alone on operands repacked once (i8_row_gemm, i8_row_q8w_gemm).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_moe_scatter_rmsnorm (the same after a MoE: its 8 experts' rows
 //               weighted and the gated shared expert's added on the way), hc_down_silu_q8 (the stacked 260 x 8192
@@ -57,6 +61,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "bench/microbench/bench.cuh"
 
 using namespace flyx::cuda;
@@ -258,6 +263,18 @@ void bench_q8_prefill(const Args& a) {
     float* x = b.mem.floats(size_t(most) * sh.K, 31u, -1.f, 2.f);
     float* y = b.mem.zeroed<float>(size_t(most) * sh.N);
     const int runs = gemm_blocks_q8_runs(b.opt.tuning, sh.N, sh.K);
+    // The per-row INT8 GEMM's operands: a pass's rows and the weights in per-row codes and scales.
+    const bool i8_ok = gemm_i8_row_tma_supported() && sh.K % 64 == 0;
+    auto* a_row = b.mem.alloc<int8_t>(size_t(most) * sh.K);
+    auto* a_rs = b.mem.alloc<float>(size_t(most));
+    auto* w_row = b.mem.alloc<int8_t>(size_t(sh.N) * sh.K);
+    auto* w_rs = b.mem.alloc<float>(size_t(sh.N));
+    I8RowSplit q8w_split;
+    q8w_split.parts_bytes = size_t(16) << 20;
+    q8w_split.parts = b.mem.alloc<uint8_t>(q8w_split.parts_bytes);
+    q8w_split.count_n = 4096;
+    q8w_split.counts = b.mem.alloc<int>(size_t(q8w_split.count_n));
+    CK(cudaMemset(q8w_split.counts, 0, size_t(q8w_split.count_n) * sizeof(int)));
     CK(cudaDeviceSynchronize());
 
     struct Path {
@@ -300,6 +317,33 @@ void bench_q8_prefill(const Args& a) {
          [&](const BlockMat& W, int R) {
            return tma_ok && gemm_q8_0_tma(b.scratch.q8, b.scratch.q8_scale, W.data, W.scales, sh.N, sh.K, y, sh.N, R,
                                           false, runs, b.st, 128);
+         }},
+        {"i8_row",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
+                  i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st) &&
+                  gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_f32",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_quant_f32(x, R, sh.K, a_row, a_rs, b.st) &&
+                  i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st) &&
+                  gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_q8w",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
+                  gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                      q8w_split, b.st);
+         }},
+        {"i8_row_q8w_gemm",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st);
+         }},
+        {"i8_row_gemm",
+         [&](const BlockMat&, int R) {
+           return i8_ok && gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
          }},
     };
     size_t at = 0;
@@ -984,8 +1028,8 @@ void bench_experts(const Args& a) {
 
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
-    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128)\n",
-                s.name, s.N, s.K, s.count);
+    std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128, "
+                "i8_row, i8_row_f32, i8_row_q8w, i8_row_q8w_gemm, i8_row_gemm)\n", s.name, s.N, s.K, s.count);
   std::printf("hc_decode  %-20s scatter + per-stream RMSNorm, staged in 8 bits, 4 x 2048\n", "hc_scatter_rmsnorm");
   std::printf("hc_decode  %-20s the same after a MoE: 8 experts' rows weighted + the gated shared expert's\n",
               "hc_moe_scatter_rmsnorm");

@@ -8167,3 +8167,123 @@ void test_hc_prefill_tma_mix() {
 }
 
 }  // namespace flyx::optest
+
+// gemm_i8_row_tma_q8w (W's Q8_0 codes converted in the GEMM's registers) gives i8_row_repack_w_q8_0 then
+// gemm_i8_row_tma's bits, float32 (= and +=) and bf16, on every K split (one run, the launcher's choice, 2, 3, 7),
+// and leaves the split's counts zero.  The repack's codes are checked against the host's float32 steps first: random
+// blocks have scales of both signs and every code, so rows whose largest |scale| is negative take q = -128 past 127
+// (the clamp).
+void test_i8_row_q8w() {
+  if (!gemm_i8_row_tma_supported()) return;
+  auto check_flag = [](bool ok, const std::string& label) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", label.c_str());
+    g_fail += !ok;
+  };
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const BlockLayout bl = blocks_layout(bt.dtype);
+  I8RowSplit split;
+  split.parts_bytes = size_t(4) << 20;
+  split.parts = dev<uint8_t>(split.parts_bytes);
+  split.count_n = 4096;
+  split.counts = dev<int>(size_t(split.count_n));
+  CK(cudaMemset(split.counts, 0, size_t(split.count_n) * sizeof(int)));
+  struct Shape {
+    int M, N, K;
+  };
+  for (const Shape sh : {Shape{131, 263, 192}, Shape{1, 130, 64}, Shape{32, 1024, 4096}, Shape{64, 520, 1024},
+                         Shape{200, 300, 1024}}) {
+    const int M = sh.M, N = sh.N, K = sh.K;
+    const std::string tag = "M=" + std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+    seed("i8_row_q8w", M, N, K);
+    const size_t nb = size_t(N) * (K / 32);
+    const std::vector<uint8_t> raw = random_blocks(bt, nb);
+    std::vector<uint8_t> codes(nb * bl.stride);
+    std::vector<uint16_t> scales(nb * bl.scales);
+    blocks_pack(bt.dtype, raw.data(), nb, codes.data(), scales.data());
+    uint8_t* d_wq = dev<uint8_t>(codes.size());
+    uint16_t* d_wsc = dev<uint16_t>(scales.size());
+    CK(cuda_copy(d_wq, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CK(cuda_copy(d_wsc, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    int8_t* d_w = dev<int8_t>(size_t(N) * K);
+    float* d_ws = dev<float>(size_t(N));
+    check_flag(i8_row_repack_w_q8_0(d_wq, d_wsc, N, K, d_w, d_ws, 0), tag + " i8_row_repack_w_q8_0 takes it");
+    CK(cudaDeviceSynchronize());
+    {
+      std::vector<int8_t> got(size_t(N) * K);
+      CK(cuda_copy(got.data(), d_w, got.size(), cudaMemcpyDeviceToHost));
+      size_t wrong = 0, clamped = 0;
+      for (int n = 0; n < N; ++n) {
+        const uint16_t* sb = scales.data() + size_t(n) * (K / 32);
+        float d = 0.f;
+        for (int b = 0; b < K / 32; ++b) d = std::max(d, std::fabs(float(from_f16(sb[b]))));
+        const float inv = d > 0.f ? 1.f / d : 0.f;
+        for (int k = 0; k < K; ++k) {
+          const float v = float(int8_t(codes[size_t(n) * K + k])) * (float(from_f16(sb[k / 32])) * inv);
+          const int want = std::clamp(int(std::nearbyint(v)), -128, 127);
+          clamped += int(std::nearbyint(v)) > 127;
+          wrong += got[size_t(n) * K + k] != int8_t(want);
+        }
+      }
+      check_flag(wrong == 0, tag + " repacked codes == the host's float32 steps (" + std::to_string(clamped) +
+                                 " clamped to 127)");
+    }
+    const Vec xf = randv(size_t(M) * K), y0 = randv(size_t(M) * N);
+    float* d_xf = up(xf);
+    int8_t* d_a = dev<int8_t>(size_t(M) * K);
+    float* d_as = dev<float>(size_t(M));
+    check_flag(i8_row_quant_f32(d_xf, M, K, d_a, d_as, 0), tag + " i8_row_quant_f32 takes it");
+    const std::vector<float> y0f(y0.begin(), y0.end());
+    float* d_ref = dev<float>(size_t(M) * N);
+    float* d_got = dev<float>(size_t(M) * N);
+    bf16* d_ref16 = dev<bf16>(size_t(M) * N);
+    bf16* d_got16 = dev<bf16>(size_t(M) * N);
+    const auto host = [&](const float* d) {
+      std::vector<float> h(size_t(M) * N);
+      CK(cuda_copy(h.data(), d, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      return h;
+    };
+    const auto host16 = [&](const bf16* d) {
+      std::vector<uint16_t> h(size_t(M) * N);
+      CK(cuda_copy(h.data(), d, h.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+      return h;
+    };
+    for (const bool acc : {false, true}) {
+      CK(cuda_copy(d_ref, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+      check_flag(gemm_i8_row_tma(d_a, d_as, d_w, d_ws, N, K, d_ref, N, M, acc, 0), tag + " gemm_i8_row_tma takes it");
+      CK(cudaDeviceSynchronize());
+      const std::vector<float> want = host(d_ref);
+      for (const int splits : {1, 0, 2, 3, 7}) {
+        CK(cuda_copy(d_got, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        const bool ran =
+            gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, d_got, nullptr, N, M, acc, split, 0, splits);
+        CK(cudaDeviceSynchronize());
+        const std::vector<float> got = host(d_got);
+        check_flag(ran && std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+                   tag + " q8w == repack + gemm (acc=" + std::to_string(acc) +
+                                                   ", splits=" + std::to_string(splits) + ")");
+      }
+    }
+    check_flag(gemm_i8_row_tma_bf16(d_a, d_as, d_w, d_ws, d_ref16, N, M, N, K, 0), tag + " bf16 reference takes it");
+    for (const int splits : {1, 0, 3}) {
+      CK(cudaMemset(d_got16, 0xFF, size_t(M) * N * sizeof(bf16)));
+      const bool ran = gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, nullptr, d_got16, N, M, false, split, 0,
+                                           splits);
+      CK(cudaDeviceSynchronize());
+      check_flag(ran && host16(d_got16) == host16(d_ref16),
+                 tag + " q8w bf16 == gemm_i8_row_tma_bf16 (splits=" + std::to_string(splits) + ")");
+    }
+    std::vector<int> counts(size_t(split.count_n));
+    CK(cuda_copy(counts.data(), split.counts, counts.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    check_flag(std::all_of(counts.begin(), counts.end(), [](int c) { return c == 0; }),
+               tag + " every split's counts back at zero");
+    for (void* p : {static_cast<void*>(d_wq), static_cast<void*>(d_wsc), static_cast<void*>(d_w),
+                    static_cast<void*>(d_ws), static_cast<void*>(d_xf), static_cast<void*>(d_a),
+                    static_cast<void*>(d_as), static_cast<void*>(d_ref), static_cast<void*>(d_got),
+                    static_cast<void*>(d_ref16), static_cast<void*>(d_got16)})
+      CK(cudaFree(p));
+  }
+  CK(cudaFree(split.parts));
+  CK(cudaFree(split.counts));
+}
+
+}  // namespace flyx::optest

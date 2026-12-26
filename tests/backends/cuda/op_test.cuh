@@ -558,6 +558,7 @@ void test_quantize_rows_nvfp4_widths();
 void test_rmsnorm_nvfp4();
 void test_hc();
 void test_hc_prefill_tma_mix();
+void test_i8_row_q8w();
 void test_sparse_index();
 void test_sparse_index_wide(kv_storage::KvFormat fmt, bool rotary, bool yarn = false);
 void test_sparse_index_indirection();

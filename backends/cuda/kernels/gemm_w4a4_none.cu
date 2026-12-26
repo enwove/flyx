@@ -79,6 +79,10 @@ bool gemm_i8_row_tma_bf16(const int8_t*, const float*, const int8_t*, const floa
                           cudaStream_t, int) {
   return false;
 }
+bool gemm_i8_row_tma_q8w(const int8_t*, const float*, const uint8_t*, const uint16_t*, int, int, float*, bf16*, int,
+                         int, bool, const I8RowSplit&, cudaStream_t, int) {
+  return false;
+}
 bool gemm_i8_row_tma_hc_down_split(const int8_t*, const float*, const int8_t*, const float*, int, int, int, float*,
                                    int8_t*, float*, float*, int, cudaStream_t) {
   return false;
