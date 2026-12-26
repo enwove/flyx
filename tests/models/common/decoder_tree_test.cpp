@@ -1532,6 +1532,15 @@ int main() {
     const ResourceManifest tiered_read = gen(tiered_indexed, geo({KvHome::tiered, KvHome::paged}, PagedKvMode::unknown));
     check(tiered_read.refusal.empty() && uses_legal(tiered_read) && state_count(tiered_read) == state_count(tiered),
           "tiered home: a round reading through the copy states no object of it either");
+    // A copy stated by hand on a visit that holds no cache of its own (layer 0's GDN) has no home to look up.
+    ModuleNode stray_copy = td;
+    stray_copy.children[1].children[0].children[0].states.push_back(td.children[1].children[1].children[0].states[1]);
+    ManifestRequest tiered_req = round_req;
+    tiered_req.kv_geometry = geo({KvHome::tiered, KvHome::paged}, PagedKvMode::unknown);
+    const ResourceManifest stray = models::common::generate_tree_manifest(stray_copy, tiered_req, opts).manifest;
+    check(stray.refusal.empty() && uses_legal(stray) &&
+              count_kind_owner(stray, ObjectKind::kv_draft, OwnerKind::visit) == 1,
+          "tiered home: a copy on a visit holding no cache looks up no home, and is stated in the slots");
     const ResourceManifest hosted_off = gen(round_req, geo({KvHome::hosted_qsa, KvHome::arena}, PagedKvMode::off));
     check(hosted_off.refusal.empty() && state_count(hosted_off) == 0,
           "OFF builder: a hosted QSA home under OFF is legal and excluded like the arena's");

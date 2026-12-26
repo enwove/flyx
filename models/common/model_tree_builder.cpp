@@ -644,8 +644,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state), but those the session
   // keeps in its own memory (see above); the model-owned drafter K/V of section 2 and every other object stand.
   const auto kv_in_slots = [&](const UnfoldedVisit& uv) {
-    return !paged_off &&
-           !(req.kv_geometry && req.kv_geometry->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered);
+    const bool tiered = req.kv_geometry && uv.kv_cache >= 0 &&
+                        req.kv_geometry->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered;
+    return !paged_off && !tiered;
   };
   std::vector<int> kv_obj(size_t(V), -1), kv_obj_v(size_t(V), -1), kv_draft_obj(size_t(V), -1), sc_obj(size_t(V), -1);
   std::vector<KvCache> kv_draft_specs(static_cast<size_t>(V));
