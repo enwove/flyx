@@ -376,17 +376,17 @@ The request, for each model:
 ```sh
 python bench/prompts/make_coding_prompt.py --flyx bin/flyx --model MODEL.gguf --tokens 260000 -o prompt.txt
 python -c 'import json; print(json.dumps({"messages": [{"role": "user", "content": open("prompt.txt").read()}]}))' > prompt.jsonl
-flyx bench MODEL.gguf --drafter-file DRAFTER.gguf --prompts prompt.jsonl -n 512 --ignore-eos --no-think \
-  --ctx 262144 --no-vision --json flyx.json
-flyx bench MODEL.gguf --drafter-file DRAFTER.gguf --prompts prompt.jsonl -n 512 --ignore-eos --no-think \
-  --ctx 262144 --no-vision --auto aggressive --json flyx-aggressive.json
+flyx bench MODEL.gguf --shard PLE.gguf --drafter-file DRAFTER.gguf --prompts prompt.jsonl -n 512 --ignore-eos \
+  --no-think --ctx 262144 --no-vision --json flyx.json
+flyx bench MODEL.gguf --shard PLE.gguf --drafter-file DRAFTER.gguf --prompts prompt.jsonl -n 512 --ignore-eos \
+  --no-think --ctx 262144 --no-vision --auto aggressive --json flyx-aggressive.json
 python bench/ab/server_bench.py flyx.json --api llamacpp --url http://127.0.0.1:8080 --json llamacpp.json
 ```
 
 `DRAFTER.gguf` is the drafter the [model files](#model-files) below name (for Inkling-2-Mini and Gemma 4, the one
-llama.cpp drafts with), left out where a cell ran from its model file alone; where the table names a `ple-` file, the
-runs named it with `--shard`. The last line sends the same tokens to a running llama.cpp server, or to SGLang's with
-`--api sglang`. The prompt is cut from this repository's own source as of commit `0bed322f7`.
+llama.cpp drafts with), left out where a cell ran from its model file alone, and `PLE.gguf` the `ple-` file that table
+names, left out where it names none. The last line sends the same tokens to a running llama.cpp server, or to SGLang's
+with `--api sglang`. The prompt is cut from this repository's own source as of commit `0bed322f7`.
 
 ### Model files
 
