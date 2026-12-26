@@ -4508,8 +4508,9 @@ void test_moe_gu_units2() {
     }
 
     // Gate 4 row invariance (R = 1 == R in {2, 3, 4, 8, 12, 16}) for both U = 1 and U = 2 across tied and half-tied
-    // routes with half-group sums enabled: directly cross-checks PING_PONG == false (BT = 1, 2 for U = 1 & U = 2),
-    // PING_PONG == true (BT = 4 partial nb = 3 and full nb = 4), and gateless R = 1 (U_R1 = 2) vs BT = 1, 2, 4.
+    // routes with half-group sums enabled: directly cross-checks BT = 1 (C = 1, 2-pass cached-act, DIRECT_R1 U = 2
+    // and multi-row nb = 1 U = 1 & U = 2) against BT = 2 (C = 2, 1-pass, PING_PONG == false) and BT = 4 (C = 2,
+    // 1-pass, PING_PONG == true for partial nb = 3 and full nb = 4), for both gated and gateless experts.
     {
       float* q8_r1 = dev<float>(size_t(top_k) * I);
       const Case inv_cases[] = {
@@ -4684,8 +4685,9 @@ void test_moe_gu_units2() {
         CK(cudaFree(p));
     }
 
-    // Gate 1: 16-row groups, dequantized, against float64 (gate and up on the inputs rounded to 8 bits, the
-    // gains, the activation); a group's 8 bits round each value by at most half a step of its largest / 127.
+    // Gate 1: R = 1 (BT = 1, C = 1 2-pass cached-act), tied R = 2 (BT = 2, C = 2 1-pass), and 16-row groups
+    // (BT = 1, 2, 4), dequantized, against float64 (gate and up on the inputs rounded to 8 bits, the gains, the
+    // activation); a group's 8 bits round each value by at most half a step of its largest / 127.
     if (H == 2048 || H == 512 || H == 2304) {
       Vec x_q8 = x_h;
       for (int r = 0; r < Rmax; ++r) round_q8_inplace(&x_q8[size_t(r) * H], H);
@@ -4695,28 +4697,33 @@ void test_moe_gu_units2() {
         const char* label;
         bool u2;
         int ri;
+        int rows;
       };
       const F64Case f64_cases[] = {
-          {&gated[0], swiglu, "SwiGLU", false, 0},
-          {&gated[3], situ, "SiTU", true, 0},
-          {&gateless[1], relu2, "ReLU2", true, 1},
+          {&gated[0], swiglu, "SwiGLU", false, 0, 1},
+          {&gateless[1], relu2, "ReLU2", false, 1, 1},
+          {&gated[0], swiglu, "SwiGLU", false, 1, 2},
+          {&gated[0], swiglu, "SwiGLU", false, 0, Rmax},
+          {&gated[3], situ, "SiTU", true, 0, Rmax},
+          {&gateless[1], relu2, "ReLU2", true, 1, Rmax},
       };
       for (const F64Case& fc : f64_cases) {
-        CK(cuda_copy(d_ids, ids_h[fc.ri].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+        const int M = fc.rows * top_k;
+        CK(cuda_copy(d_ids, ids_h[fc.ri].data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
         ko.moe_situ = kSituExact;
         ko.moe_gu_units2 = fc.u2;
         CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
-        const MoeQ8Out b = moe_q8_out_in(q8_two, Mmax, I, false);
-        moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, Rmax, top_k, I, H, fc.mact, b, &sc, L, false, BankRange{},
+        const MoeQ8Out b = moe_q8_out_in(q8_two, M, I, false);
+        moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, b, &sc, L, false, BankRange{},
                                fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
         CK(cudaDeviceSynchronize());
-        std::vector<int8_t> qa(size_t(Mmax) * I);
-        std::vector<float> qd(size_t(Mmax) * (I / 32));
+        std::vector<int8_t> qa(size_t(M) * I);
+        std::vector<float> qd(size_t(M) * (I / 32));
         CK(cuda_copy(qa.data(), b.q8_a, qa.size(), cudaMemcpyDeviceToHost));
         CK(cuda_copy(qd.data(), b.q8_d, qd.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        Vec got(size_t(Mmax) * I), want(size_t(Mmax) * I);
+        Vec got(size_t(M) * I), want(size_t(M) * I);
         Vec gv(static_cast<size_t>(I)), uv(static_cast<size_t>(I));
-        for (int p = 0; p < Mmax; ++p) {
+        for (int p = 0; p < M; ++p) {
           const int r = p / top_k, e = ids_h[fc.ri][size_t(p)];
           ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
           if (fc.mact.kind != FLYX_MOE_RELU2)
@@ -4736,7 +4743,8 @@ void test_moe_gu_units2() {
             got[size_t(p) * I + i] = double(qa[size_t(p) * I + i]) * double(qd[size_t(p) * (I / 32) + i / 32]);
           }
         }
-        expect(stag + " R=16 " + fc.wt->name + " " + fc.label + " vs float64", got, want, 5e-3);
+        expect(stag + " R=" + std::to_string(fc.rows) + " " + fc.wt->name + " " + fc.label + " vs float64", got, want,
+               5e-3);
       }
     }
 
