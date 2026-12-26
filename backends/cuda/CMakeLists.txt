@@ -50,6 +50,7 @@ set(FLYX_CUDA_TABLE_SOURCES
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe.cu kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
+    kernels/attention.cu kernels/attention_rows.cu
     kernels/rel_attention_pass.cu)
 set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu

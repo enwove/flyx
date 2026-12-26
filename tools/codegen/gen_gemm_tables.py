@@ -38,10 +38,12 @@ own, else as it inherits it, else the defaults') with each list of types the GPU
 gives (consecutive rules naming the same types) in place of that table's list of
 those types; a list of types that table's has none of goes before its rules for
 every other type.  The result is checked as any table's.
-[[attention_rows]] entries select launch bounds by row range for FP8 attention
-with one warp per row and no split-window state, and may name the key tiles'
-copy stages (stages) and the rows a block (rows_a_block): the same bits as the
-default configuration's. Only the named SKU uses them.
+[[attention_rows]] entries select launch bounds by row range for FP8 or NVFP4
+attention with one or two warps per row (warps_a_row = 1 or 2, default 1; kv =
+"fp8" or "nvfp4", default "fp8"; optional head dim hd) and no split-window
+state, and may name the key tiles' copy stages (stages) and the rows a block
+(rows_a_block): the same bits as the default configuration's. Only the named
+SKU uses them.
 [[round_splits]] names for a head shape (nh, nkv, hd) the key splits of a
 round's attention (round_splits): other bits than the default count's, the same
 for every round of the shape whatever its rows; at head dims up to 256 no fewer
@@ -405,12 +407,19 @@ MT_ROWS = (17, 64)
 # moe_q8_l1, the carveout of moe_q8_fast's kernel.
 LAUNCH_FLAGS = ("pdl", "skinny_l1", "moe_bf16_k64", "moe_q8_l1")
 MAX_PREFILL_ROWS = 16384  # a pass's rows at most (the CUDA backend's kMaxPrefillRows)
-# The rows kernel's configurations a table may name for FP8 attention (kernels/attention_rows.cu compiles each where a
-# table's GPU runs the code): (max_warps, min_blocks, stages, rows_a_block) -- a block's warps, the blocks an SM its
-# launch bounds ask, the cp.async stages of key tiles in flight and the rows a block at most; a rule that does not say
-# takes two stages and max_warps rows.
-ATTENTION_ROWS_FIELDS = ("rows", "max_warps", "min_blocks", "stages", "rows_a_block")
-ATTENTION_ROWS_CONFIGS = ((8, 1, 2, 8), (6, 2, 2, 6), (8, 2, 2, 8), (8, 0, 3, 8), (6, 2, 2, 8))
+# The rows kernel's configurations a table may name for FP8 or NVFP4 attention (kernels/attention_rows.cu compiles each
+# where a table's GPU runs the code): (max_warps, min_blocks, stages, rows_a_block) -- a block's warps, the blocks an
+# SM its launch bounds ask, the cp.async stages of key tiles in flight and the rows a block at most; a rule that does
+# not say takes two stages, min(8, max_warps) rows, kv = "fp8", warps_a_row = 1 and any head dim (hd = 0).
+# Configurations with max_warps > 8 (512 threads/block, e.g. 8 rows/block at G = 16) require hd <= 128 so the
+# 128-register-per-thread cap fits without heavy spilling.
+ATTENTION_ROWS_FIELDS = ("rows", "max_warps", "min_blocks", "stages", "rows_a_block", "kv", "warps_a_row", "hd")
+ATTENTION_ROWS_CONFIGS = (
+    (8, 1, 2, 8), (6, 2, 2, 6), (8, 2, 2, 8), (8, 0, 3, 8), (6, 2, 2, 8),
+    (16, 0, 2, 8), (16, 1, 2, 8), (16, 0, 3, 8), (16, 1, 3, 8),
+)
+# Matches flyx::kv_storage::KvFormat (0 binary16, 1 fp8, 2 nvfp4).
+ATTENTION_ROWS_KV = {"fp8": 1, "nvfp4": 2}
 # A round's key splits at head dims up to 256 where no table names a count (the backend's kRoundSplits): the partials
 # strata's rounds and EAGLE-4's steps write into a round's, so a table names no fewer there.
 ROUND_SPLITS = 64
@@ -973,19 +982,38 @@ def attention_rows_rules(path, table, sid):
     rules = []
     for rule in entries:
         if not isinstance(rule, dict) or not {"rows", "max_warps", "min_blocks"} <= set(rule) <= set(ATTENTION_ROWS_FIELDS):
-            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks, and may take stages and "
-                             "rows_a_block")
+            raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks, and may take stages, "
+                             "rows_a_block, kv, warps_a_row and hd")
         rows = rule["rows"]
         if not _int_pair(rows, 1, 16):
             raise SystemExit(f"{path}: attention_rows takes a row range within 1..16")
         lo, hi = rows
-        config = (rule["max_warps"], rule["min_blocks"], rule.get("stages", 2),
-                  rule.get("rows_a_block", rule["max_warps"]))
+        kv_name = rule.get("kv", "fp8")
+        if not isinstance(kv_name, str) or kv_name not in ATTENTION_ROWS_KV:
+            raise SystemExit(f"{path}: attention_rows kv takes \"fp8\" or \"nvfp4\", not {kv_name!r}")
+        kv = ATTENTION_ROWS_KV[kv_name]
+        warps_a_row = rule.get("warps_a_row", 1)
+        if type(warps_a_row) is not int or warps_a_row not in (1, 2):
+            raise SystemExit(f"{path}: attention_rows warps_a_row takes 1 or 2, not {warps_a_row!r}")
+        if "hd" in rule:
+            hd = rule["hd"]
+            if type(hd) is not int or hd not in (32, 64, 128, 256):
+                raise SystemExit(f"{path}: attention_rows hd takes 32, 64, 128 or 256 (or omitted for any), not {hd!r}")
+        else:
+            hd = 0
+        max_warps = rule["max_warps"]
+        default_rows = min(8, max_warps) if type(max_warps) is int else max_warps
+        config = (max_warps, rule["min_blocks"], rule.get("stages", 2),
+                  rule.get("rows_a_block", default_rows))
         if any(type(v) is not int for v in config) or config not in ATTENTION_ROWS_CONFIGS:
             raise SystemExit(f"{path}: attention_rows configuration {config} is not compiled")
-        if any(r[1] <= hi and lo <= r[2] for r in rules):
+        if config[0] > 8 and hd not in (32, 64, 128):
+            raise SystemExit(f"{path}: attention_rows with max_warps > 8 requires hd = 32, 64 or 128 "
+                             "(register cap at 512 threads/block)")
+        if any(r[7] == kv and r[8] == warps_a_row and (r[9] == 0 or hd == 0 or r[9] == hd) and
+               r[1] <= hi and lo <= r[2] for r in rules):
             raise SystemExit(f"{path}: overlapping attention_rows range {rows}")
-        rules.append((sid, lo, hi, *config))
+        rules.append((sid, lo, hi, *config, kv, warps_a_row, hd))
     return rules
 
 
@@ -1506,8 +1534,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                "kGdnRules", gdn, empty="-1, 0, 0, 0, 0, 0", count="kGdnRuleCount")
     emit_table("GdnRoundRule", "int sku, nv, round_max_rows", "kGdnRoundRules", gdn_round,
                empty="-1, 0, 0", count="kGdnRoundRuleCount")
-    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks, stages, rows_a_block", "kAttentionRows",
-               attention_rows, empty="-1, 0, 0, 0, 0, 0, 0", count="kAttentionRowsCount")
+    emit_table("AttentionRowsRule",
+               "int sku, lo, hi, max_warps, min_blocks, stages, rows_a_block, kv, warps_a_row, hd",
+               "kAttentionRows", attention_rows, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0, 0",
+               count="kAttentionRowsCount")
     out.append("// A GPU's own key splits of a round's attention for one head shape (variants/attention_rows.h:")
     out.append("// round_splits_rule).")
     emit_table("RoundSplitsRule", "int sku, nh, nkv, hd, splits", "kRoundSplitsRules", round_splits,
