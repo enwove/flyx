@@ -259,6 +259,400 @@ void test_kv16_saturation() {
   for (void* p : std::initializer_list<void*>{dqkv, dq, dout, dK, dV, tK, tV, part, dckv, dkn, cK, cV}) CK(cudaFree(p));
 }
 
+// Quantized (FP8 and NVFP4) stacked drafter context K/V (draft_ctx_kv + KvBuf::draft_ctx_cache() + KvBuf::draft_ref):
+// verifies multi-layer V packing bit-for-bit against host reference (ops::kv_nvfp4_pack and E4M3 quantization,
+// including zeroed NVFP4 pad bytes for odd nkv), multi-layer K scales and unpacked values against float64
+// ops::prep_head, R=1 vs batch bit-exactness, ring wrapping, kPosStart / kPosKept / skip_if_noop, invalid-argument
+// checks, and end-to-end non-causal DFlash2 attention (full-context GQA + rows_mma and sliding-window ring rows_mma)
+// against float64 ops::attend_range.
+void test_draft_ctx_kv_quantized() {
+  std::printf("draft_ctx_kv quantized (FP8 & NVFP4 stacked drafter K/V)\n");
+  using kv_storage::KvFormat;
+  const double theta = 1e6;
+  const float eps = 1e-6f;
+
+  // 1) Multi-layer writer checks across all supported head dims (odd nkv=3 exercises NVFP4 row-end pad zeroing).
+  for (const KvFormat fmt : {KvFormat::fp8, KvFormat::nvfp4}) {
+    const bool nv = fmt == KvFormat::nvfp4;
+    const char* fname = nv ? "nvfp4" : "fp8";
+    for (const int hd : {32, 64, 128, 256}) {
+      seed("draft_ctx_kv_quantized", int(fmt), hd);
+      const int layers = 3, nkv = 3, ctx = 17, rows = 9, cap = ctx + rows + 16;
+      const int ld = layers * 2 * nkv * hd + 13;  // non-tight stride
+      const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, fmt));
+      const size_t layer_bytes = size_t(cap) * pr;
+      const size_t scale_layer_stride = size_t(cap) * size_t(nkv);
+      const size_t total_bytes = size_t(layers) * layer_bytes;
+      const size_t total_scales = size_t(layers) * scale_layer_stride;
+
+      Vec ckv = randv(size_t(rows) * size_t(ld));
+      Vec kn = randv(size_t(layers) * size_t(hd), 0.3);
+      // Edge cases in row 0: zero/-0 K head, outlier V head, tiny K head across different layers.
+      for (int d = 0; d < hd; ++d) {
+        ckv[size_t(0) * ld + size_t(0) * 2 * nkv * hd + d] = (d & 1) ? -0.0 : 0.0;
+        ckv[size_t(0) * ld + size_t(1) * 2 * nkv * hd + size_t(nkv + 1) * hd + d] = (d == 0) ? 500.0 : 1e-5;
+        ckv[size_t(0) * ld + size_t(2) * 2 * nkv * hd + size_t(2) * hd + d] *= 1e-6;
+      }
+
+      float *dckv = up(ckv), *dkn = up(kn);
+      uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+      float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+      CK(cudaMemset(dK, 0xA5, total_bytes));
+      CK(cudaMemset(dV, 0x5A, total_bytes));
+      DevParams* P = params(ctx);
+
+      KvBuf buf;
+      buf.k = dK;
+      buf.v = dV;
+      buf.ks = dKs;
+      buf.vs = dVs;
+      buf.layers = layers;
+      buf.layer_slots = size_t(cap);
+      buf.nkv = nkv;
+      buf.row = pr;
+      buf.fmt = fmt;
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosPosition, false, buf.draft_ctx_cache(), 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<uint8_t> hK(total_bytes), hV(total_bytes);
+      std::vector<float> hKs(total_scales), hVs(total_scales);
+      CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+
+      // Row-by-row (rows = 1) must be bit-identical to batched rows (Gate 4).
+      uint8_t *dK1 = dev<uint8_t>(total_bytes), *dV1 = dev<uint8_t>(total_bytes);
+      float *dKs1 = dev<float>(total_scales), *dVs1 = dev<float>(total_scales);
+      CK(cudaMemset(dK1, 0xA5, total_bytes));
+      CK(cudaMemset(dV1, 0x5A, total_bytes));
+      KvBuf buf1 = buf;
+      buf1.k = dK1;
+      buf1.v = dV1;
+      buf1.ks = dKs1;
+      buf1.vs = dVs1;
+      DevParams* P1 = dev<DevParams>(1);
+      for (int r = 0; r < rows; ++r) {
+        DevParams hp{};
+        hp.position = ctx + r;
+        CK(cuda_copy(P1, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        draft_ctx_kv(dckv + size_t(r) * ld, ld, dkn, eps, theta, layers, nkv, hd, 1, P1, kPosPosition, false,
+                     buf1.draft_ctx_cache(), 0);
+      }
+      CK(cudaDeviceSynchronize());
+      std::vector<uint8_t> hK1(total_bytes), hV1(total_bytes);
+      std::vector<float> hKs1(total_scales), hVs1(total_scales);
+      CK(cuda_copy(hK1.data(), dK1, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV1.data(), dV1, total_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs1.data(), dKs1, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs1.data(), dVs1, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+      const bool row_exact = std::memcmp(hK.data(), hK1.data(), total_bytes) == 0 &&
+                             std::memcmp(hV.data(), hV1.data(), total_bytes) == 0 &&
+                             std::memcmp(hKs.data(), hKs1.data(), total_scales * sizeof(float)) == 0 &&
+                             std::memcmp(hVs.data(), hVs1.data(), total_scales * sizeof(float)) == 0;
+
+      // V bit-exactness against host packing; K scale continuity and unpacked K closeness against float64 prep_head.
+      bool v_exact = true, k_scales_ok = true, k_vals_ok = true;
+      std::vector<uint8_t> ref_row(pr);
+      std::vector<float> ref_sc(static_cast<size_t>(nkv)), vf(static_cast<size_t>(nkv) * hd);
+      Vec k_unpacked(size_t(nkv) * hd), k_ref(size_t(nkv) * hd);
+      for (int l = 0; l < layers; ++l) {
+        for (int r = 0; r < rows; ++r) {
+          const int pos = ctx + r;
+          const size_t row_off = size_t(l) * layer_bytes + size_t(pos) * pr;
+          const size_t sc_off = size_t(l) * scale_layer_stride + size_t(pos) * size_t(nkv);
+          for (int h = 0; h < nkv; ++h) {
+            const double* ksrc = &ckv[size_t(r) * ld + size_t(l) * 2 * nkv * hd + size_t(h) * hd];
+            const double* vsrc = &ckv[size_t(r) * ld + size_t(l) * 2 * nkv * hd + size_t(nkv + h) * hd];
+            ops::prep_head(ksrc, &kn[size_t(l) * hd], hd, double(eps), 0.0, pos, theta, hd, &k_ref[size_t(h) * hd]);
+            for (int d = 0; d < hd; ++d) vf[size_t(h) * hd + d] = float(vsrc[d]);
+          }
+          if (nv) {
+            ops::kv_nvfp4_pack(vf.data(), nkv, hd, ref_row.data(), ref_sc.data());
+            v_exact &= std::memcmp(ref_row.data(), hV.data() + row_off, pr) == 0 &&
+                       std::memcmp(ref_sc.data(), hVs.data() + sc_off, size_t(nkv) * sizeof(float)) == 0;
+            ops::kv_nvfp4_unpack(hK.data() + row_off, hKs.data() + sc_off, nkv, hd, k_unpacked.data());
+          } else {
+            for (int h = 0; h < nkv; ++h) {
+              float amax = 0.f;
+              for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(vf[size_t(h) * hd + d]));
+              const float vsc = amax / 448.f;
+              ref_sc[size_t(h)] = vsc;
+              for (int d = 0; d < hd; ++d)
+                ref_row[size_t(h) * hd + d] =
+                    vsc > 0.f ? uint8_t(__nv_cvt_float_to_fp8(vf[size_t(h) * hd + d] / vsc, __NV_SATFINITE, __NV_E4M3))
+                              : 0u;
+              const double ksc = double(hKs[sc_off + size_t(h)]);
+              for (int d = 0; d < hd; ++d)
+                k_unpacked[size_t(h) * hd + d] = ops::e4m3_to_double(hK[row_off + size_t(h) * hd + d]) * ksc;
+            }
+            v_exact &= std::memcmp(ref_row.data(), hV.data() + row_off, pr) == 0 &&
+                       std::memcmp(ref_sc.data(), hVs.data() + sc_off, size_t(nkv) * sizeof(float)) == 0;
+          }
+          for (int h = 0; h < nkv; ++h) {
+            double amax = 0.0;
+            for (int d = 0; d < hd; ++d) amax = std::max(amax, std::fabs(k_ref[size_t(h) * hd + d]));
+            const double want_sc = nv ? (amax > 0.0 ? amax / (6.0 * 448.0) : 1.0) : (amax / 448.0);
+            const double got_sc = double(hKs[sc_off + size_t(h)]);
+            if (!std::isfinite(got_sc) || std::fabs(got_sc - want_sc) > 1e-4 * std::max(want_sc, 1e-6))
+              k_scales_ok = false;
+            double max_diff = 0.0;
+            for (int d = 0; d < hd; ++d) {
+              const double got = k_unpacked[size_t(h) * hd + d];
+              if (!std::isfinite(got)) k_vals_ok = false;
+              max_diff = std::max(max_diff, std::fabs(got - k_ref[size_t(h) * hd + d]));
+            }
+            if (amax > 0.0 && max_diff > (nv ? 0.25 : 0.07) * amax + 1e-5) k_vals_ok = false;
+            if (amax == 0.0 && max_diff > 0.0) k_vals_ok = false;
+          }
+        }
+      }
+      const std::string tag = std::string(fname) + " hd " + std::to_string(hd);
+      const bool ok = row_exact && v_exact && k_scales_ok && k_vals_ok;
+      std::printf("  %-4s draft_ctx_kv %s (r1=%d v_exact=%d k_sc=%d k_val=%d)\n", ok ? "ok" : "FAIL", tag.c_str(),
+                  int(row_exact), int(v_exact), int(k_scales_ok), int(k_vals_ok));
+      if (!ok) ++g_fail;
+      for (void* p : std::initializer_list<void*>{dckv, dkn, dK, dV, dKs, dVs, P, dK1, dV1, dKs1, dVs1, P1})
+        CK(cudaFree(p));
+    }
+  }
+
+  // 2) Ring wrapping, kPosStart, kPosKept (context_end), skip_if_noop, and argument validation.
+  for (const KvFormat fmt : {KvFormat::fp8, KvFormat::nvfp4}) {
+    seed("draft_ctx_kv_quantized_modes", int(fmt));
+    const int layers = 2, nkv = 2, hd = 64, ring = 12, start = 9, rows = 7;
+    const int ld = layers * 2 * nkv * hd;
+    const size_t pr = size_t(kv_storage::row_bytes(nkv, hd, fmt));
+    const size_t layer_bytes = size_t(ring) * pr;
+    const size_t scale_layer_stride = size_t(ring) * size_t(nkv);
+    const size_t total_bytes = size_t(layers) * layer_bytes;
+    const size_t total_scales = size_t(layers) * scale_layer_stride;
+    Vec ckv = randv(size_t(rows) * ld), kn = randv(size_t(layers) * hd, 0.3);
+    float *dckv = up(ckv), *dkn = up(kn);
+    uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+    float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+    DevParams* P = dev<DevParams>(1);
+    DraftCtxCache dst;
+    dst.k = dK;
+    dst.v = dV;
+    dst.ks = dKs;
+    dst.vs = dVs;
+    dst.layer_bytes = layer_bytes;
+    dst.scale_layer_stride = scale_layer_stride;
+    dst.ring = ring;
+    dst.fmt = fmt;
+
+    // skip_if_noop: nothing written when P->noop != 0.
+    CK(cudaMemset(dK, 0xCC, total_bytes));
+    CK(cudaMemset(dV, 0xCC, total_bytes));
+    std::vector<float> sentinel_sc(total_scales, -99.f);
+    CK(cuda_copy(dKs, sentinel_sc.data(), total_scales * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cuda_copy(dVs, sentinel_sc.data(), total_scales * sizeof(float), cudaMemcpyHostToDevice));
+    DevParams hp{};
+    hp.start = start;
+    hp.position = start;
+    hp.noop = 1;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosStart, true, dst, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> hK(total_bytes), hV(total_bytes);
+    std::vector<float> hKs(total_scales), hVs(total_scales);
+    CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    bool noop_ok = true;
+    for (uint8_t b : hK) noop_ok &= b == 0xCCu;
+    for (uint8_t b : hV) noop_ok &= b == 0xCCu;
+    for (float s : hKs) noop_ok &= s == -99.f;
+    for (float s : hVs) noop_ok &= s == -99.f;
+
+    // kPosKept with context_end = 12: positions 9,10,11 untouched; positions 12..15 written to wrapped slots 0..3.
+    hp.noop = 0;
+    hp.position = start;
+    hp.context_end = 12;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, rows, P, kPosKept, false, dst, 0);
+    CK(cudaDeviceSynchronize());
+    CK(cuda_copy(hK.data(), dK, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hV.data(), dV, total_bytes, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hKs.data(), dKs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hVs.data(), dVs, total_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    bool kept_ok = true;
+    for (int l = 0; l < layers; ++l) {
+      for (int slot = 0; slot < ring; ++slot) {
+        const bool written = slot < 4;  // logical 12..15 -> slots 0..3
+        const size_t ro = size_t(l) * layer_bytes + size_t(slot) * pr;
+        const size_t so = size_t(l) * scale_layer_stride + size_t(slot) * size_t(nkv);
+        if (!written) {
+          for (size_t i = 0; i < pr; ++i) kept_ok &= hK[ro + i] == 0xCCu && hV[ro + i] == 0xCCu;
+          for (int h = 0; h < nkv; ++h) kept_ok &= hKs[so + size_t(h)] == -99.f && hVs[so + size_t(h)] == -99.f;
+        } else {
+          for (int h = 0; h < nkv; ++h)
+            kept_ok &= hKs[so + size_t(h)] != -99.f && hVs[so + size_t(h)] != -99.f &&
+                       std::isfinite(hKs[so + size_t(h)]) && std::isfinite(hVs[so + size_t(h)]);
+        }
+      }
+    }
+
+    // Argument validation: null scale planes or bad hd refused.
+    bool val_ok = false;
+    try {
+      DraftCtxCache bad = dst;
+      bad.ks = nullptr;
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, hd, 1, P, kPosPosition, false, bad, 0);
+    } catch (const std::invalid_argument&) {
+      val_ok = true;
+    }
+    bool hd_ok = false;
+    try {
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, 48, 1, P, kPosPosition, false, dst, 0);
+    } catch (const std::invalid_argument&) {
+      hd_ok = true;
+    }
+    bool hd_hi_ok = false;
+    try {
+      draft_ctx_kv(dckv, ld, dkn, eps, theta, layers, nkv, 1056, 1, P, kPosPosition, false, dst, 0);
+    } catch (const std::invalid_argument&) {
+      hd_hi_ok = true;
+    }
+    const bool ok = noop_ok && kept_ok && val_ok && hd_ok && hd_hi_ok;
+    std::printf("  %-4s draft_ctx_kv %s ring/kPosKept/noop/validation\n", ok ? "ok" : "FAIL",
+                fmt == KvFormat::nvfp4 ? "nvfp4" : "fp8");
+    if (!ok) ++g_fail;
+    for (void* p : std::initializer_list<void*>{dckv, dkn, dK, dV, dKs, dVs, P}) CK(cudaFree(p));
+  }
+
+  // 3) End-to-end DFlash2 write + read: draft_ctx_kv + KvBuf::draft_ref(l) + attn_prep + attention_split
+  //    (full-context GQA & rows_mma, and sliding-window ring rows_mma wrapping around the ring) vs ops::attend_range.
+  struct E2eCase {
+    const char* name;
+    KvFormat fmt;
+    int layers, nh, nkv, hd, ctx, B, window, ring;
+  };
+  const E2eCase cases[] = {
+      {"fp8 full", KvFormat::fp8, 2, 8, 2, 128, 40, 6, 0, 0},
+      {"nvfp4 full", KvFormat::nvfp4, 2, 8, 2, 128, 40, 6, 0, 0},
+      {"fp8 ring window", KvFormat::fp8, 2, 16, 2, 64, 42, 6, 16, 32},
+      {"nvfp4 ring window", KvFormat::nvfp4, 2, 16, 2, 64, 42, 6, 16, 32},
+  };
+  for (const E2eCase& tc : cases) {
+    seed("draft_ctx_kv_e2e", int(tc.fmt), tc.hd, tc.window);
+    const int slots = tc.ring > 0 ? tc.ring : tc.ctx + tc.B + 8;
+    const size_t pr = size_t(kv_storage::row_bytes(tc.nkv, tc.hd, tc.fmt));
+    const size_t layer_bytes = size_t(slots) * pr;
+    const size_t scale_layer_stride = size_t(slots) * size_t(tc.nkv);
+    const size_t total_bytes = size_t(tc.layers) * layer_bytes;
+    const size_t total_scales = size_t(tc.layers) * scale_layer_stride;
+    const int ld_ctx = tc.layers * 2 * tc.nkv * tc.hd;
+    const int ld_qkv = (tc.nh + 2 * tc.nkv) * tc.hd;
+    Vec ckv = randv(size_t(tc.ctx) * ld_ctx), kn = randv(size_t(tc.layers) * tc.hd, 0.3);
+    Vec qkv = randv(size_t(tc.B) * ld_qkv), qn = randv(tc.hd, 0.2), bkn = randv(tc.hd, 0.2);
+
+    float *dckv = up(ckv), *dkn = up(kn), *dqkv = up(qkv), *dqn = up(qn), *dbkn = up(bkn);
+    uint8_t *dK = dev<uint8_t>(total_bytes), *dV = dev<uint8_t>(total_bytes);
+    float *dKs = dev<float>(total_scales), *dVs = dev<float>(total_scales);
+    float *dq = dev<float>(size_t(tc.B) * tc.nh * tc.hd), *dout = dev<float>(size_t(tc.B) * tc.nh * tc.hd);
+    const int splits = 4;
+    float* part = dev<float>(attention_partial_floats(tc.B, tc.nh, tc.hd, splits));
+    DevParams* P = dev<DevParams>(1);
+
+    KvBuf buf;
+    buf.k = dK;
+    buf.v = dV;
+    buf.ks = dKs;
+    buf.vs = dVs;
+    buf.layers = tc.layers;
+    buf.layer_slots = size_t(slots);
+    buf.nkv = tc.nkv;
+    buf.row = pr;
+    buf.fmt = tc.fmt;
+    buf.ring = tc.ring;
+    buf.sink = 0;
+
+    // Write context rows [0, ctx), chunked by ring size when wrapping so no concurrent threads collide on one slot.
+    const int step = tc.ring > 0 ? tc.ring : tc.ctx;
+    for (int p0 = 0; p0 < tc.ctx; p0 += step) {
+      const int cnt = std::min(step, tc.ctx - p0);
+      DevParams hp{};
+      hp.position = p0;
+      CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+      draft_ctx_kv(dckv + size_t(p0) * ld_ctx, ld_ctx, dkn, eps, theta, tc.layers, tc.nkv, tc.hd, cnt, P, kPosPosition,
+                   false, buf.draft_ctx_cache(), 0);
+    }
+    DevParams hp{};
+    hp.position = tc.ctx;
+    CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+
+    // Prep block rows for every layer, then unpack logical positions from the device cache and check attention_split.
+    for (int l = 0; l < tc.layers; ++l) {
+      const KvRef kvr = buf.draft_ref(l);
+      attn_prep(dqkv, ld_qkv, 0, tc.nh * tc.hd, (tc.nh + tc.nkv) * tc.hd, dqn, dbkn, 1.0f, eps, theta, tc.hd, tc.nh,
+                tc.nkv, tc.hd, tc.B, P, kPosPosition, false, dq, kvr, 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<uint8_t> hK(layer_bytes), hV(layer_bytes);
+      std::vector<float> hKs(scale_layer_stride), hVs(scale_layer_stride);
+      CK(cuda_copy(hK.data(), static_cast<uint8_t*>(kvr.k), layer_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hV.data(), static_cast<uint8_t*>(kvr.v), layer_bytes, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hKs.data(), kvr.ks, scale_layer_stride * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(hVs.data(), kvr.vs, scale_layer_stride * sizeof(float), cudaMemcpyDeviceToHost));
+
+      const int total_pos = tc.ctx + tc.B;
+      const int min_pos = tc.window > 0 ? std::max(0, tc.ctx - tc.window + 1) : 0;
+      Vec Kr(size_t(total_pos) * tc.nkv * tc.hd, 0.0), Vr(size_t(total_pos) * tc.nkv * tc.hd, 0.0);
+      for (int pos = min_pos; pos < total_pos; ++pos) {
+        const int cell = tc.ring > 0 ? pos % tc.ring : pos;
+        if (tc.fmt == KvFormat::nvfp4) {
+          ops::kv_nvfp4_unpack(hK.data() + size_t(cell) * pr, hKs.data() + size_t(cell) * tc.nkv, tc.nkv, tc.hd,
+                               Kr.data() + size_t(pos) * tc.nkv * tc.hd);
+          ops::kv_nvfp4_unpack(hV.data() + size_t(cell) * pr, hVs.data() + size_t(cell) * tc.nkv, tc.nkv, tc.hd,
+                               Vr.data() + size_t(pos) * tc.nkv * tc.hd);
+        } else {
+          for (int h = 0; h < tc.nkv; ++h) {
+            const double ks = double(hKs[size_t(cell) * tc.nkv + h]);
+            const double vs = double(hVs[size_t(cell) * tc.nkv + h]);
+            for (int d = 0; d < tc.hd; ++d) {
+              const size_t src_i = (size_t(cell) * tc.nkv + h) * tc.hd + d;
+              const size_t dst_i = (size_t(pos) * tc.nkv + h) * tc.hd + d;
+              Kr[dst_i] = ops::e4m3_to_double(hK[src_i]) * ks;
+              Vr[dst_i] = ops::e4m3_to_double(hV[src_i]) * vs;
+            }
+          }
+        }
+      }
+
+      const Vec q_host = down(dq, size_t(tc.B) * tc.nh * tc.hd);
+      Vec want(size_t(tc.B) * tc.nh * tc.hd, 0.0);
+      const double scale = 1.0 / std::sqrt(double(tc.hd));
+      for (int r = 0; r < tc.B; ++r) {
+        const int p = tc.ctx + r;
+        const int first = tc.window > 0 ? std::max(0, p - tc.window + 1) : 0;
+        const int end = tc.window > 0 ? std::min(total_pos, p + tc.window) : total_pos;
+        for (int h = 0; h < tc.nh; ++h)
+          ops::attend_range(&q_host[(size_t(r) * tc.nh + h) * tc.hd], Kr.data(), Vr.data(), first, end, tc.nkv, tc.hd,
+                            h / (tc.nh / tc.nkv), scale, &want[(size_t(r) * tc.nh + h) * tc.hd]);
+      }
+
+      for (const bool mma : {false, true}) {
+        if (!mma && tc.window > 0) continue;  // scaled sliding-window drafter KV runs on attention_rows_mma
+        KernelOptions o = *TL.opt;
+        o.rows_mma = mma;
+        o.rows_mma_from = 0;
+        Launch LC = TL;
+        LC.opt = &o;
+        attention_split(dq, kvr, tc.nh, tc.nkv, tc.hd, tc.B, false, tc.B, float(scale), P, nullptr, 0, dout,
+                        tc.nh * tc.hd, part, splits, LC, 0, tc.window);
+        expect(std::string("draft_ctx_kv + attn ") + tc.name + " L" + std::to_string(l) +
+                   (mma ? " rows_mma" : " gqa"),
+               down(dout, want.size()), want, mma ? 3e-3 : 2e-5);
+      }
+    }
+    for (void* p : std::initializer_list<void*>{dckv, dkn, dqkv, dqn, dbkn, dK, dV, dKs, dVs, dq, dout, part, P})
+      CK(cudaFree(p));
+  }
+}
+
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window,
                     bool qk_norm) {
   // the inputs of the cases with norms as before the switch
@@ -346,12 +740,13 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
   }
   // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (one binary16 part of q and p
   // by default at every head dim; at head dim 512 from min(rows_mma_from, 16384 / nh) keys; sliding-window layers at
-  // head dim <= 256 from min(rows_mma_from, 512) active keys per row), the others float32 sums over the keys
-  const int swa_from = std::min(opts(TL).rows_mma_from, 512);
+  // head dim <= 256 from min(attention_rows_mma_from(...), 512) active keys per row), the others float32 sums over the
+  // keys
+  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  const int swa_from = std::min(base_from, 512);
   const int max_active = window > 0 ? std::min(ctx + rows, causal ? window : 2 * window - 1) : ctx + rows;
   const bool tc_rows =
-      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= attention_rows_mma_from(opts(TL), nh, nkv, hd))
-                 : ctx + rows >= attention_rows_mma_from(opts(TL), nh, nkv, hd);
+      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= base_from) : ctx + rows >= base_from;
   expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
@@ -3085,10 +3480,10 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "");
   const int max_active = std::min(pos + R_round, window);
-  // attention_split's switch to the tensor-core rows kernel: a window's at head dim 256 or less, else (head dim 512)
-  // attention_rows_mma_from's
-  const int mma_from =
-      hd <= 256 ? std::min(opts(TL).rows_mma_from, 512) : attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  // attention_split's switch to the tensor-core rows kernel: min(attention_rows_mma_from(...), 512) for sliding
+  // windows at head dim <= 256 (0 for G > 8 shapes such as G = 16, hd = 128), else attention_rows_mma_from's
+  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
+  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
   const bool any_mma = max_active >= mma_from;
   const double round_tol = rows_tolerance(any_mma, 0, hd, max_active);
 
@@ -3297,7 +3692,9 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "") + (force_mma ? " mma" : "");
   const int max_active = std::min(pos + max_depth + 1, window);
-  const bool any_mma = hd <= 256 && max_active >= std::min(o.rows_mma_from, 512);
+  const int base_from = attention_rows_mma_from(o, nh, nkv, hd);
+  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
+  const bool any_mma = max_active >= mma_from;
   expect("swa tree 32 rows vs f64 " + tag, all, want, rows_tolerance(any_mma, 0, hd, max_active));
 
   bool same = true;
@@ -3324,17 +3721,265 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
     if (p) CK(cudaFree(p));
 }
 
+// Muse Glimmer 1.5 sliding-window target shape (G = 16, nh = 32, nkv = 2, hd = 128, binary16 KV, gate != nullptr):
+// attention_rows_mma_from == 0 -> from == 0 skips k_attention completely at every context (short < 512 and wrapped >
+// window) and launches k_attention_combine directly as k_attention_rows_mma's programmatic dependent.
+// Verifies Gate 1 vs float64 ops::attend_range * sigmoid(gate), ring == flat (0 ULP), Gate 4 R in {4, 16} == R = 1
+// (0 ULP), and end-to-end PDL (write_late -> plain attn_prep -> launch_dependent rows_mma -> launch_dependent combine
+// reading gate before pdl_wait) == non-PDL (0 ULP).
+void swa_gated_g16_case(int window, int pos, bool check_pdl) {
+  constexpr int nh = 32, nkv = 2, hd = 128, G = nh / nkv, R_round = 16;
+  const int ring = window + 128;
+  const int T = pos + R_round;
+  const int qw = nh * hd;
+  const size_t kv_row = size_t(nkv) * hd;
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa_gated_g16", window, pos);
+
+  Vec q = randv(size_t(R_round) * qw, 1.0);
+  Vec gate = randv(size_t(R_round) * qw, 1.0);
+  Vec K = randv(size_t(T) * kv_row, 1.0), V = randv(size_t(T) * kv_row, 1.0);
+  for (double& x : q) x = double(float(x));
+  for (double& x : gate) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  Vec want(size_t(R_round) * qw);
+  for (int r = 0; r < R_round; ++r) {
+    const int qpos = pos + r;
+    const int from = std::max(0, qpos + 1 - window);
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  }
+
+  kv16 *dK_flat = up_f16(K), *dV_flat = up_f16(V);
+  kv16 *dK_ring = up_f16(Kring), *dV_ring = up_f16(Vring);
+  float *dq = up(q), *dgate = up(gate);
+  float *dout_r1 = dev<float>(size_t(R_round) * qw);
+  float *dout_flat = dev<float>(size_t(R_round) * qw), *dout_ring = dev<float>(size_t(R_round) * qw);
+  float *dpart = dev<float>(attention_partial_floats(R_round, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  const KvRef kv_flat{dK_flat, dV_flat, nullptr, nullptr};
+  KvRef kv_ring{dK_ring, dV_ring, nullptr, nullptr};
+  kv_ring.ring = ring;
+
+  const std::string tag = "G=16 hd=128 gated win=" + std::to_string(window) + " pos=" + std::to_string(pos);
+  const int max_active = std::min(pos + R_round, window);
+  const double tol = rows_tolerance(true, 0, hd, max_active);
+
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_flat, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window);
+  }
+  const Vec r1_flat = down(dout_r1, size_t(R_round) * qw);
+  for (int r = 0; r < R_round; ++r) {
+    attention_split(dq + size_t(r) * qw, kv_ring, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw,
+                    dout_r1 + size_t(r) * qw, qw, dpart, kRoundSplits, TL, r, window);
+  }
+  const Vec r1_ring = down(dout_r1, size_t(R_round) * qw);
+  expect("swa gated R=1 flat vs f64 " + tag, r1_flat, want, tol);
+  expect("swa gated R=1 ring == flat " + tag, r1_ring, r1_flat, 0.0);
+
+  for (int R : {4, 16}) {
+    const size_t n = size_t(R) * qw;
+    const Vec r1_slice(r1_flat.begin(), r1_flat.begin() + ptrdiff_t(n));
+    attention_split(dq, kv_flat, nh, nkv, hd, R, true, 0, float(scale), P, dgate, qw, dout_flat, qw, dpart,
+                    kRoundSplits, TL, 0, window);
+    attention_split(dq, kv_ring, nh, nkv, hd, R, true, 0, float(scale), P, dgate, qw, dout_ring, qw, dpart,
+                    kRoundSplits, TL, 0, window);
+    expect("swa gated R=" + std::to_string(R) + " flat == R=1 " + tag, down(dout_flat, n), r1_slice, 0.0);
+    expect("swa gated R=" + std::to_string(R) + " ring == R=1 " + tag, down(dout_ring, n), r1_slice, 0.0);
+  }
+
+  // PDL chain: write_late (simulating w_in) -> plain attn_prep -> dependent k_attention_rows_mma (from == 0) ->
+  // dependent k_attention_combine (reading gate before pdl_wait) == non-PDL bit-for-bit.
+  if (check_pdl) {
+    const int ld = 2 * qw + 2 * int(kv_row);  // [q | gate | k | v]
+    Vec qkv = randv(size_t(R_round) * ld, 1.0);
+    for (double& x : qkv) x = double(float(x));
+    Vec Kpre(size_t(ring) * kv_row, 0.0), Vpre(size_t(ring) * kv_row, 0.0);
+    for (int p = std::max(0, T - ring); p < pos; ++p) {
+      const int cell = p % ring;
+      std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kpre[size_t(cell) * kv_row]);
+      std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vpre[size_t(cell) * kv_row]);
+    }
+    float *dqkv_src = up(qkv), *dqkv_live = dev<float>(qkv.size());
+    float *dq_a = dev<float>(size_t(R_round) * qw), *dq_b = dev<float>(size_t(R_round) * qw);
+    kv16 *dKa = up_f16(Kpre), *dVa = up_f16(Vpre), *dKb = up_f16(Kpre), *dVb = up_f16(Vpre);
+    KvRef kva{dKa, dVa, nullptr, nullptr}, kvb{dKb, dVb, nullptr, nullptr};
+    kva.ring = ring;
+    kvb.ring = ring;
+
+    KernelOptions o_plain = opts(TL), o_pdl = opts(TL);
+    o_plain.pdl = false;
+    o_pdl.pdl = true;
+    Launch L_plain = TL, L_pdl = TL;
+    L_plain.opt = &o_plain;
+    L_pdl.opt = &o_pdl;
+    L_pdl.st = late_stream();
+
+    attn_prep(dqkv_src, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
+              R_round, P, kPosPosition, false, dq_a, kva, L_plain.st);
+    attention_split(dq_a, kva, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_src + qw, ld, dout_flat, qw, dpart,
+                    kRoundSplits, L_plain, 0, window);
+    const Vec plain_out = down(dout_flat, size_t(R_round) * qw);
+
+    const LateSpan span{dqkv_live, dqkv_src, qkv.size() * sizeof(float)};
+    write_late(&span, 1, L_pdl.st);
+    attn_prep(dqkv_live, ld, 0, 2 * qw, 2 * qw + int(kv_row), nullptr, nullptr, 0.f, 1e-6f, 1e6, hd, nh, nkv, hd,
+              R_round, P, kPosPosition, false, dq_b, kvb, L_pdl.st);
+    attention_split(dq_b, kvb, nh, nkv, hd, R_round, true, 0, float(scale), P, dqkv_live + qw, ld, dout_ring, qw, dpart,
+                    kRoundSplits, L_pdl, 0, window);
+    expect("swa gated PDL (from=0) == non-PDL " + tag, down(dout_ring, size_t(R_round) * qw), plain_out, 0.0);
+
+    for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dq_a, dq_b, dKa, dVa, dKb, dVb}) CK(cudaFree(p));
+  }
+
+  for (void* p : std::initializer_list<void*>{dK_flat, dV_flat, dK_ring, dV_ring, dq, dgate, dout_r1, dout_flat,
+                                              dout_ring, dpart, P})
+    CK(cudaFree(p));
+}
+
+// Gated G = 16, hd = 128 TreeRows verification with binary16 KV + sliding window + ring wrap-around at short and
+// wrapped contexts: Gate 1 vs float64, Gate 4 (tree == path alone R = 1), and PDL == non-PDL.
+void swa_gated_g16_tree_case(int window, int pos) {
+  constexpr int nh = 32, nkv = 2, hd = 128, G = nh / nkv, rows = 32;
+  const int ring = window + 128;
+  const int T = pos + rows;
+  const int qw = nh * hd;
+  const size_t kv_row = size_t(nkv) * hd;
+  const size_t slot_bytes = kv_row * sizeof(kv16);
+  const double scale = 1.0 / std::sqrt(double(hd));
+  seed("attention_swa_gated_g16_tree", window, pos);
+
+  TreeRows t{};
+  t.n = rows;
+  int max_depth = 0;
+  for (int r = 1; r < rows; ++r) {
+    const int p = int(rng() % uint32_t(r));
+    t.depth[r] = t.depth[p] + 1;
+    max_depth = std::max(max_depth, int(t.depth[r]));
+    for (int d = 0; d < t.depth[r]; ++d) t.path[r][d] = t.path[p][d];
+    t.path[r][t.depth[r]] = static_cast<unsigned char>(r);
+  }
+
+  Vec q = randv(size_t(rows) * qw, 1.0);
+  Vec gate = randv(size_t(rows) * qw, 1.0);
+  Vec K = randv(size_t(T) * kv_row, 1.0), V = randv(size_t(T) * kv_row, 1.0);
+  for (double& x : q) x = double(float(x));
+  for (double& x : gate) x = double(float(x));
+  round_f16(K);
+  round_f16(V);
+
+  Vec Kring(size_t(ring) * kv_row, 0.0), Vring(size_t(ring) * kv_row, 0.0);
+  for (int p = std::max(0, T - ring); p < T; ++p) {
+    const int cell = p % ring;
+    std::copy_n(&K[size_t(p) * kv_row], kv_row, &Kring[size_t(cell) * kv_row]);
+    std::copy_n(&V[size_t(p) * kv_row], kv_row, &Vring[size_t(cell) * kv_row]);
+  }
+
+  Vec want(size_t(rows) * qw);
+  for (int r = 0; r < rows; ++r) {
+    const int qpos = pos + t.depth[r];
+    const int from = std::max(0, qpos + 1 - window);
+    const int len = qpos + 1 - from;
+    Vec Kr(size_t(len) * kv_row), Vr(size_t(len) * kv_row);
+    for (int j = 0; j < len; ++j) {
+      const int kpos = from + j;
+      const int src = kpos < pos ? kpos : pos + int(t.path[r][kpos - pos]);
+      std::copy_n(&K[size_t(src) * kv_row], kv_row, &Kr[size_t(j) * kv_row]);
+      std::copy_n(&V[size_t(src) * kv_row], kv_row, &Vr[size_t(j) * kv_row]);
+    }
+    for (int h = 0; h < nh; ++h) {
+      double* o = &want[(size_t(r) * nh + h) * hd];
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o);
+      for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
+    }
+  }
+
+  kv16 *dK = up_f16(Kring), *dV = up_f16(Vring), *dKr = up_f16(Kring), *dVr = up_f16(Vring);
+  float *dq = up(q), *dgate = up(gate);
+  float *dout = dev<float>(size_t(rows) * qw), *dout_pdl = dev<float>(size_t(rows) * qw), *d1 = dev<float>(qw);
+  float *part = dev<float>(attention_partial_floats(rows, nh, hd, kRoundSplits));
+  float *part1 = dev<float>(attention_partial_floats(1, nh, hd, kRoundSplits));
+  DevParams* P = params(pos);
+  TreeRows* dtree = dev<TreeRows>(1);
+  CK(cuda_copy(dtree, &t, sizeof(t), cudaMemcpyHostToDevice));
+  KvRef kv{dK, dV, nullptr, nullptr}, kvr{dKr, dVr, nullptr, nullptr};
+  kv.ring = ring;
+  kvr.ring = ring;
+
+  KernelOptions o = opts(TL), o_pdl = opts(TL);
+  o.pdl = false;
+  o_pdl.pdl = true;
+  Launch LR = TL, LR_pdl = TL;
+  LR.opt = &o;
+  LR.round_rows = true;
+  LR_pdl.opt = &o_pdl;
+  LR_pdl.round_rows = true;
+
+  attention(dq, kv, nh, nkv, hd, rows, true, 0, float(scale), P, dgate, qw, dout, qw, part, kRoundSplits, LR, 0,
+            window, dtree, nullptr);
+  const Vec all = down(dout, size_t(rows) * qw);
+  const std::string tag = "G=16 hd=128 gated win=" + std::to_string(window) + " pos=" + std::to_string(pos);
+  const int max_active = std::min(pos + max_depth + 1, window);
+  expect("swa gated tree 32 rows vs f64 " + tag, all, want, rows_tolerance(true, 0, hd, max_active));
+
+  attention(dq, kv, nh, nkv, hd, rows, true, 0, float(scale), P, dgate, qw, dout_pdl, qw, part, kRoundSplits, LR_pdl, 0,
+            window, dtree, nullptr);
+  expect("swa gated tree 32 rows PDL == non-PDL " + tag, down(dout_pdl, size_t(rows) * qw), all, 0.0);
+
+  bool same = true;
+  for (int r = 0; r < rows; ++r) {
+    CK(cuda_copy(dKr, dK, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    CK(cuda_copy(dVr, dV, size_t(ring) * slot_bytes, cudaMemcpyDeviceToDevice));
+    for (int d = 0; d <= t.depth[r]; ++d) {
+      const int dst_slot = (pos + d) % ring;
+      const int src_slot = (pos + int(t.path[r][d])) % ring;
+      CK(cuda_copy(reinterpret_cast<char*>(dKr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dK) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(reinterpret_cast<char*>(dVr) + size_t(dst_slot) * slot_bytes,
+                   reinterpret_cast<char*>(dV) + size_t(src_slot) * slot_bytes, slot_bytes, cudaMemcpyDeviceToDevice));
+    }
+    attention(dq + size_t(r) * qw, kvr, nh, nkv, hd, 1, true, 0, float(scale), P, dgate + size_t(r) * qw, qw, d1, qw,
+              part1, kRoundSplits, LR, t.depth[r], window, nullptr, nullptr);
+    const Vec one = down(d1, qw);
+    same &= std::equal(one.begin(), one.end(), all.begin() + ptrdiff_t(size_t(r) * qw));
+  }
+  std::printf("  %-4s swa gated tree 32 rows == path alone R=1 %s\n", same ? "ok" : "FAIL", tag.c_str());
+  g_fail += !same;
+
+  for (void* p : std::initializer_list<void*>{dK, dV, dKr, dVr, dq, dgate, dout, dout_pdl, d1, part, part1, P, dtree})
+    CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_attention_swa() {
   std::printf("sliding-window attention (grouped MMA + flash GQA EXT + flash 512)\n");
   // Muse Glimmer 1.5 SWA: hd=128, G=16 (32/2), window=128 and window=2048 across pos=0, window-10, ring+77,
-  // plus pos=504 (len=505..520 for R=16) straddling the 512-key k_attention / k_attention_rows_mma crossover.
+  // plus pos=504 (len=505..520 for R=16); base_from == 0 runs k_attention_rows_mma directly at every active key count.
   for (int window : {128, 2048}) {
     const int ring = window + 128;
     for (int pos : {0, window - 10, ring + 77}) swa_case(32, 2, 128, window, pos, false);
   }
   swa_case(32, 2, 128, 2048, 504, false);
+  // Explicit Gate 1 + Gate 4 + PDL coverage for Muse Glimmer 1.5 SWA (binary16 KV, window=512, ring=640, G=16, hd=128,
+  // gate != nullptr) across short (< 512) and wrapped (> window) contexts, R in {1, 4, 16}, and 32-row TreeRows.
+  expect_dependents_start_early();
+  for (int pos : {0, 1, 15, 17, 64, 200, 511, 600, 1100})
+    swa_gated_g16_case(512, pos, pos == 17 || pos == 600);
+  for (int pos : {17, 200, 600, 1100}) swa_gated_g16_tree_case(512, pos);
   // Gemma 4 SWA: hd=256, G=4 (16/4) and G=8 (16/2), window=128 and window=2048 (including pos=504 crossover).
   for (int nkv : {4, 2}) {
     for (int pos : {0, 128 - 10, 128 + 128 + 77}) swa_case(16, nkv, 256, 128, pos, false);

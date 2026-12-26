@@ -125,8 +125,8 @@ bool stage_pass_block(const MoeBlock& f) {
 }
 
 // Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
-// staging could be asked for: the one place that lists them, so the workspace of a width and the widths the
-// quote must bound (decode_once_critical_widths) are of the same matrices.
+// staging could be asked for: the one place that lists them, so the workspace of a width and the first crossover width
+// (decode_once_first_width) are of the same matrices.
 template <class Fn>
 void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
   auto consider_mat = [&](const BlockMat& w, int K) {
@@ -171,18 +171,6 @@ void decode_once_stage_need(const flyx_bmodel* m, int rows, size_t* codes_bytes,
     if (rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
     *codes_bytes = std::max(*codes_bytes, gemm_blocks_decode_once_codes_bytes(w.dtype, w.rows, K));
     *scales_bytes = std::max(*scales_bytes, gemm_blocks_decode_once_scales_bytes(w.dtype, w.rows, K));
-  });
-}
-
-// The widths where decode-once's staging steps in (a matrix's min_rows, the width before it), up to w_max: the
-// workspace is a step there, which a line through 256 and 1,024 rows (or any two widths) does not follow.
-void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<int>& out) {
-  const int tuning = m->opt.kernels.tuning;
-  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
-    const int at = gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K);
-    if (at <= FLYX_MAX_ROWS || at > w_max) return;
-    out.push_back(at - 1);
-    out.push_back(at);
   });
 }
 
@@ -1826,51 +1814,6 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows) {
   return size_add(workspace_bytes(m, rows, 0), m->qsa_stage_cap_bytes);
 }
 
-void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row) {
-  const bool flash = m->opt.kernels.attention != kAttnSplit;
-  const int w_max = m->max_ctx > 0 ? std::min(kMaxPrefillRows, std::max(4096, m->max_ctx)) : kMaxPrefillRows;
-  std::vector<int> widths;
-  if (flash) {
-    for (const Block& blk : m->blocks) {
-      if (const auto* a = std::get_if<AttnBlock>(&blk);
-          a && !a->window && !a->sinks && a->index_state < 0 && a->kv >= 0 &&
-          size_t(a->kv) < m->states.kv.size() && m->states.kv[a->kv].fp8()) {
-        flash_gqa_split_append_critical_widths(m->opt.kernels.tuning, a->nh, a->nkv, a->hd, w_max, m->max_ctx,
-                                               widths);
-      }
-    }
-  }
-  decode_once_critical_widths(m, w_max, widths);
-  // Granule rounding of the steep per-row buffers steps at arbitrary widths; between sparse samples the aligned
-  // curve can bulge above the chord (measured short at 416 and at 4095 rows after the class-1 workspace carve),
-  // and a step can land between any two sampled widths. w_max is capped by kMaxPrefillRows, so sample every width:
-  // the envelope then bounds each width by construction. (Dry sizing only; this runs once at load.)
-  for (int w = 1; w <= w_max; ++w) widths.push_back(w);
-  if (widths.empty()) {
-    const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
-    *out_row = wide > narrow ? (wide - narrow) / 768 : 0;
-    *out_fixed = narrow - std::min<uint64_t>(narrow, 256 * *out_row);
-    return;
-  }
-  for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
-  const size_t gran = vmm_granularity();
-  // Prefill buffers span two independently VMM-granule-rounded slabs: persistent carried buffers
-  // (`prefill_vmm`) and on-demand paged transient workspace (`PagedRuntime`), so rounding adds up to 2 granules.
-  prefill_linear_upper_envelope(
-      std::move(widths), w_max, uint64_t(gran) * 2u,
-      [&](int w) -> uint64_t {
-        const LayerMajor lm = prefill_layout(m, w, 0, m->layer_major);
-        const size_t raw_set =
-            size_add(prefill_carried_bytes(m, w, lm, nullptr), prefill_max_workspace_bytes(m, w, 0));
-        // The inputs end the carried slab. Its granule rounding absorbs the last allocation's
-        // padding, so the smooth curve uses the exact input size, as it did for standalone inputs.
-        const size_t tail = has_vision_stem(m) ? pass_input_bytes(m, w) : 0;
-        const size_t pad = (256 - tail % 256) % 256;
-        return uint64_t(raw_set - pad + m->qsa_stage_cap_bytes);
-      },
-      [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
-}
-
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
 // wider plan replaces them; sessions only borrow them during a pass.  Allocated
 // from one VMM slab when the driver supports VMM so tiered strata pools can
@@ -3393,10 +3336,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         s->dring.init(ring, dflash->window);
         // Only the window, independent of the prefill width, reply length and number of checkpoints.
         // Charge it to the session's pageable host budget, with no additional pinned allocation.
-        if (!s->capture_only && !k.scaled()) {
-          const size_t row = size_mul(size_mul(k.nkv, k.hd), sizeof(kv16));
-          const size_t plane = size_mul(size_mul(k.layers, dflash->window), row);
-          s->draft_replay = static_cast<uint8_t*>(s->pageable_alloc_raw(size_mul(2, plane)));
+        if (!s->capture_only) {
+          const size_t data_plane = size_mul(size_mul(k.layers, dflash->window), kv_row_bytes(k));
+          const size_t scale_plane =
+              k.scaled() ? size_mul(size_mul(k.layers, dflash->window), size_mul(k.nkv, sizeof(float))) : 0;
+          s->draft_replay =
+              static_cast<uint8_t*>(s->pageable_alloc_raw(size_mul(2, size_add(data_plane, scale_plane))));
         }
         s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
@@ -3501,7 +3446,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fmt);
       positions = b.qsa_cells();
     }
-    b.layer_stride = size_t(positions) * k.nkv * k.hd;
+    b.layer_slots = size_t(positions);
     b.layers = k.layers;
     if (k.draft) b.lead_rows = interfaces::drafter_kv_lead_rows(m->wide_rows);  // runner.cpp round_end
     const size_t plane_row = kv_row_bytes(k);
@@ -3521,15 +3466,24 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
     // A target cache binds its visit's.  A drafter cache binds its drafter's planes, the cache's layers stacked in
     // each, where the model tree declares them (KvSpec::drafter) and they hold it as its kernels lay it out: an OWNER
-    // session's, binary16, a slot a position (no ring) and no draft tree's nodes past the positions (tree_pad).
+    // session's, matching the format the model tree declares for that drafter (m->kv_format for DFlash2 / DSpine,
+    // binary16 for DSpark — so draft_kv=16 or an unsupported-shape binary16 fallback keeps it in the session arena
+    // with no layout disagreement), a slot a position (no ring) and no draft tree's nodes past the positions (tree_pad).
+    const bool is_dflash_kv = [&] {
+      for (const Block& blk : m->blocks)
+        if (const auto* df = std::get_if<DFlashBlock>(&blk); df && df->kv == kv_idx) return true;
+      return false;
+    }();
+    const kv_storage::KvFormat drafter_manifest_fmt = is_dflash_kv ? m->kv_format : kv_storage::KvFormat::binary16;
     const bool drafter_planes = k.drafter >= 0;
     const bool slot_eligible =
-        drafter_planes ? s->allow_paged_kv && own_layout && !k.scaled() && b.ring == 0 && tree_pad == 0
+        drafter_planes ? s->allow_paged_kv && own_layout && k.fmt == drafter_manifest_fmt && b.ring == 0 && tree_pad == 0
                        : s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
                              !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
     paged::PagedKvPlanes planes;
     if (slot_eligible && drafter_planes)
-      planes = paged::paged_drafter_kv_planes(m, k.drafter, int64_t(k.layers) * positions, plane_row, s->session_id);
+      planes = paged::paged_drafter_kv_planes(m, k.drafter, int64_t(k.layers) * positions, plane_row, k.scaled(),
+                                              k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, s->session_id);
     else if (slot_eligible)
       planes = paged::paged_kv_planes(m, paged_v, positions, plane_row, k.scaled(),
                                       k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout,
@@ -3679,7 +3633,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.ks = planes.ks;
       b.vs = planes.vs;
       if (s->dry) {
-        const size_t scale_bytes = size_t(positions) * size_t(k.nkv) * sizeof(float);
+        const size_t scale_bytes = size_t(k.layers) * size_t(positions) * size_t(k.nkv) * sizeof(float);
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
       }
@@ -4421,6 +4375,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cz = reinterpret_cast<float*>(pool + logits_b);
     s->ci = reinterpret_cast<int*>(pool + logits_b + cz_b);
   }
+  s->logits_bytes = s->logits ? logits_b : 0;
   if (fp4_parts_floats > 0) {
     s->own.scratch.fp4_parts_cap = fp4_parts_floats;
     s->own.scratch.fp4_parts = fp4_shares_cz ? s->cz : s->alloc<float>(fp4_parts_floats);

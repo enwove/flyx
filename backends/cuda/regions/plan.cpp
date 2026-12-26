@@ -194,6 +194,12 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
       return no("drafter dimensions outside what the CUDA kernels support");
+    if (d->kv >= 0 && size_t(d->kv) < m->states.kv.size()) {
+      const KvSpec& kv_spec = m->states.kv[size_t(d->kv)];
+      if (kv_spec.scaled() &&
+          !dflash_kv_scaled_supported(m->opt.kernels, d->nh, d->nkv, d->hd, d->window, kv_spec.fmt))
+        return no("drafter scaled K/V cache shape or options not supported by the CUDA kernels");
+    }
     // DSpine's GEMMs take K % 8 (gemm()); its walk's scores one warp a candidate, a sender's message in shared memory
     if (d->dspine && (d->dspine.code % 8 || d->dspine.rank % 8 || d->dspine.rank > kDSpineMaxRank ||
                       d->sel_topk < 2 || d->sel_topk > FLYX_DSPINE_MAX_TOPK || d->hidden % 8))
@@ -1859,6 +1865,52 @@ void draft_step_range(const Pass& ps, int start, int end) {
   kept_context_join(ps);
 }
 
+void run_tap(const flyx_bmodel* m, const RowView& rv, const flyx_node& n, const Block* b, int skip, int count,
+             float* paged_dst, bool hc_wide16, bool res16) {
+  int head_idx = -1, feats_off = 0;
+  if (const auto* df = std::get_if<DFlashBlock>(b)) {
+    head_idx = df->head;
+    feats_off = df->feats_offset;
+  } else if (const auto* e = std::get_if<Eagle4Block>(b)) {
+    feats_off = e->feats_offset;  // residual rows only (block_of: no normed tap)
+  } else {
+    const auto& ds = std::get<DSparkBlock>(*b);
+    head_idx = ds.head;
+    feats_off = ds.feats_offset;
+  }
+  const int H = m->hidden;
+  const size_t row0 = size_t(skip) * size_t(H);
+  float* tap_dst = paged_dst ? paged_dst : (rv.b.feats + feats_off);
+  const int tap_ld = paged_dst ? H : rv.ld_feats;
+  const int tap_slot = paged_dst ? 0 : n.arg0;
+  cudaStream_t st = rv.L.st;
+  if (n.arg1 == FLYX_TAP_HC_MEAN) {
+    const int streams = m->need.hc_streams;
+    if (hc_wide16)  // the pass's streams in bf16 (hc_wide16_pass)
+      tap_hc_mean_bf16(reinterpret_cast<const bf16*>(rv.b.hc_wide) + row0 * size_t(std::max(streams, 1)), H, streams,
+                       tap_dst, tap_ld, tap_slot, count, st);
+    else
+      tap_copy(rv.b.hc_wide + row0 * size_t(std::max(streams, 1)), H, tap_dst, tap_ld, tap_slot, count, st, streams);
+  } else if (n.arg1 == FLYX_TAP_NORMED) {
+    const auto& hb = block<HeadBlock>(m, head_idx);
+    if (hb.norm.w) {
+      if (res16)
+        rmsnorm(x16_of(rv) + row0, H, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h + row0, H, count, H, st);
+      else
+        rmsnorm(rv.b.x + row0, H, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h + row0, H, count, H, st);
+      tap_copy(rv.b.h + row0, H, tap_dst, tap_ld, tap_slot, count, st);
+    } else if (res16) {
+      tap_copy(x16_of(rv) + row0, H, tap_dst, tap_ld, tap_slot, count, st);
+    } else {
+      tap_copy(rv.b.x + row0, H, tap_dst, tap_ld, tap_slot, count, st);
+    }
+  } else if (res16) {
+    tap_copy(x16_of(rv) + row0, H, tap_dst, tap_ld, tap_slot, count, st);
+  } else {
+    tap_copy(rv.b.x + row0, H, tap_dst, tap_ld, tap_slot, count, st);
+  }
+}
+
 void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
   auto* s = ps.s;
   const RowView& rv = ps.v;
@@ -1918,54 +1970,14 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       }
       break;
     case FLYX_NODE_TAP: {
-      int head_idx = -1, feats_off = 0;
-      if (const auto* df = std::get_if<DFlashBlock>(b)) {
-        head_idx = df->head;
-        feats_off = df->feats_offset;
-      } else if (const auto* e = std::get_if<Eagle4Block>(b)) {
-        feats_off = e->feats_offset;  // residual rows only (block_of: no normed tap)
-      } else {
-        const auto& ds = std::get<DSparkBlock>(*b);
-        head_idx = ds.head;
-        feats_off = ds.feats_offset;
-      }
       // A paged tap holds the slice's rows from its tap window's start on (PagedTapWindow): rows [skip, skip + count)
       // of the pass's buffers, none where the slice ends before them.
       const PagedTapWrite paged_tap = resolve_paged_tap_write(s->m, ps, n.block, n.arg0);
       if (paged_tap.paged && paged_tap.rows <= 0) break;
-      const int H = s->m->hidden;
       const int skip = paged_tap.paged ? paged_tap.skip_rows : 0;
       const int count = paged_tap.paged ? paged_tap.rows : ps.rows;
-      const size_t row0 = size_t(skip) * size_t(H);
-      float* tap_dst = paged_tap.paged ? paged_tap.dst : (rv.b.feats + feats_off);
-      const int tap_ld = paged_tap.paged ? H : rv.ld_feats;
-      const int tap_slot = paged_tap.paged ? 0 : n.arg0;
-      if (n.arg1 == FLYX_TAP_HC_MEAN) {
-        const int streams = s->m->need.hc_streams;
-        if (ps.res && ps.res->hc_wide16)  // the pass's streams in bf16 (hc_wide16_pass)
-          tap_hc_mean_bf16(reinterpret_cast<const bf16*>(rv.b.hc_wide) + row0 * size_t(std::max(streams, 1)), H,
-                           streams, tap_dst, tap_ld, tap_slot, count, st);
-        else
-          tap_copy(rv.b.hc_wide + row0 * size_t(std::max(streams, 1)), H, tap_dst, tap_ld, tap_slot, count, st,
-                   streams);
-      } else if (n.arg1 == FLYX_TAP_NORMED) {
-        const auto& hb = block<HeadBlock>(s->m, head_idx);
-        if (hb.norm.w) {
-          if (residual16(ps))
-            rmsnorm(x16_of(rv) + row0, H, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h + row0, H, count, H, st);
-          else
-            rmsnorm(rv.b.x + row0, H, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h + row0, H, count, H, st);
-          tap_copy(rv.b.h + row0, H, tap_dst, tap_ld, tap_slot, count, st);
-        } else if (residual16(ps)) {
-          tap_copy(x16_of(rv) + row0, H, tap_dst, tap_ld, tap_slot, count, st);
-        } else {
-          tap_copy(rv.b.x + row0, H, tap_dst, tap_ld, tap_slot, count, st);
-        }
-      } else if (residual16(ps)) {
-        tap_copy(x16_of(rv) + row0, H, tap_dst, tap_ld, tap_slot, count, st);
-      } else {
-        tap_copy(rv.b.x + row0, H, tap_dst, tap_ld, tap_slot, count, st);
-      }
+      run_tap(s->m, rv, n, b, skip, count, paged_tap.paged ? paged_tap.dst : nullptr, ps.res && ps.res->hc_wide16,
+              residual16(ps));
       break;
     }
     case FLYX_NODE_DRAFT:

@@ -257,19 +257,22 @@ void attention_separate_gate() {
   mb.attn.lora[FLYX_LIN_O] = {dd.w({5, Q}), dd.w({H, 5}), 5, 1.0f, -1, -1, 0, 0};
   const int mixed = dd.add(mb);
   const flyx_model_desc d = dd.view();
-  const uint64_t expected_full = round128(4 * R * H)  // q | gate | k | v a's stacked
+  const uint64_t expected_full = round128(4 * R * H)  // q | k | v | gate a's stacked
                                  + round128(R * Q)    // o's a
-                                 + round128(Q * R) + round128(Q * R) + round128(KV * R) + round128(KV * R) +
+                                 + round128(Q * R) + round128(KV * R) + round128(KV * R) + round128(Q * R) +
                                  round128(H * R);
   const uint64_t expected_gate_only = round128(R * H) + round128(Q * R);
-  const uint64_t expected_mixed = round128((8ull + 16ull + 8ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
-                                  round128(16ull * Q) + round128(8ull * KV) + round128(8ull * H);
+  const uint64_t expected_mixed = round128((8ull + 8ull + 16ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
+                                  round128(8ull * KV) + round128(16ull * Q) + round128(8ull * H);
   flyx_lora ml[5];
   int min_d[5], mout_d[5];
   const int mn = as::attn_loras(d.blocks[size_t(mixed)].attn, ml, min_d, mout_d);
   check(mn == 5 && as::in_padded_rank(ml, 4) == 32 && as::out_padded_rank(ml[4]) == 8 &&
             as::max_padded_rank(ml, 5) == 16,
         "separate gate mixed: attn_loras(5), in_padded_rank=32, out_padded_rank=8, max_padded_rank=16");
+  check(ml[0].rank == 3 && mout_d[0] == Q && ml[1].rank == 0 && mout_d[1] == KV && ml[2].rank == 4 &&
+            mout_d[2] == KV && ml[3].rank == 12 && mout_d[3] == Q && ml[4].rank == 5 && mout_d[4] == H,
+        "separate gate upload order matches w_in: q, k, v, gate, o");
   check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected_full,
         "separate gate: 5 active linears (a_in stacks 4, a_out, 5 b's)");
   check(as::block_pieces(d, gate_only).size() == 2 && as::block_elems(d, gate_only) == expected_gate_only &&

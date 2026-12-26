@@ -261,7 +261,6 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->moe_n_experts = ne;
         cur->moe_top_k = tk;
         cur->moe_total_weight_bytes = all_exp;
-        cur->moe_one_expert_bytes = all_exp / double(ne);
         cur->moe_flops_per_route = 2.0 * expert_mats * expert_width * double(f.inter);
         cur->moe_router_and_shared_bytes += router_w + shared_w;
         cur->moe_router_and_shared_flops_per_row +=

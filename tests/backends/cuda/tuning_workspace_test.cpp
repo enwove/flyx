@@ -1,12 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for GPU-scoped GDN/FlashGQA tuning isolation and prefix-reachable
-// split-KV workspace sizing + VMM-aligned linear upper-envelope quoting.
-#include <algorithm>
+// split-KV workspace sizing.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
-#include <vector>
 
 #include "backends/cuda/variants/attention_rows.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
@@ -32,8 +29,6 @@ int find_sku(const char* name) {
   }
   return -1;
 }
-
-uint64_t align_up(uint64_t v, uint64_t g) { return (v + g - 1) / g * g; }
 
 void test_non_target_gpu_isolation() {
   using namespace flyx::cuda;
@@ -170,50 +165,6 @@ void test_split_kv_reachability_and_quote() {
         "max_ctx=6200 allows 56 rows at prefix 6144");
   check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 57, 6144, 6200).splits == 0,
         "max_ctx=6200 rejects 57 rows at prefix 6144 (exceeds max_ctx)");
-
-  // 3. Linear upper-envelope quoting across realistic Qwen3.8-27B prefill workspace with 2 MiB VMM alignment.
-  constexpr uint64_t kVmmGran = 2ull * 1024 * 1024;  // 2 MiB CUDA VMM granularity
-  constexpr uint64_t kBaseFixed = 4ull * 1024 * 1024;
-  constexpr uint64_t kBasePerRow = 52ull * 1024;     // ~52 KiB/row non-partial prefill buffers
-  constexpr uint64_t kInputsPerRow = 1024;
-
-  for (int max_ctx : {6200, 8192, 16384, 32784}) {
-    const int w_max = std::min(16384, std::max(4096, max_ctx));
-    auto raw_set = [&](int w) -> uint64_t {
-      const size_t base_part = flash_gqa_split_floats(std::min(w, 16), nh, hd, 8);
-      const size_t split_part = flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, w, max_ctx);
-      const uint64_t part_bytes = uint64_t(std::max(base_part, split_part)) * sizeof(float);
-      return kBaseFixed + uint64_t(w) * kBasePerRow + part_bytes;
-    };
-    auto unaligned = [&](int w) -> uint64_t { return raw_set(w) + uint64_t(w) * kInputsPerRow; };
-    auto aligned = [&](int w) -> uint64_t { return align_up(raw_set(w), kVmmGran) + uint64_t(w) * kInputsPerRow; };
-
-    std::vector<int> crit{16, 17, 256, 512, 1024, 2048, 4096};
-    flash_gqa_split_append_critical_widths(s_5070ti, nh, nkv, hd, w_max, max_ctx, crit);
-    uint64_t fixed = 0, per_row = 0;
-    prefill_linear_upper_envelope(crit, w_max, kVmmGran, unaligned, aligned, &fixed, &per_row);
-
-    // Must never under-quote ANY integer width in [1, w_max], including VMM alignment and band boundaries.
-    bool all_ok = true;
-    for (int w = 1; w <= w_max; ++w) {
-      const uint64_t quoted = fixed + uint64_t(w) * per_row;
-      const uint64_t actual = aligned(w);
-      if (quoted < actual) {
-        std::fprintf(stderr, "FAIL: under-quoted at max_ctx=%d w=%d: quoted=%llu < actual=%llu\n", max_ctx, w,
-                     static_cast<unsigned long long>(quoted), static_cast<unsigned long long>(actual));
-        all_ok = false;
-        break;
-      }
-    }
-    check(all_ok, "linear envelope upper-bounds VMM-aligned actual workspace at every width 1..w_max");
-
-    // Verify specific required band boundaries explicitly.
-    for (int w : {16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
-      if (w <= w_max) {
-        check(fixed + uint64_t(w) * per_row >= aligned(w), "band boundary upper-bounded");
-      }
-    }
-  }
 }
 
 }  // namespace

@@ -87,7 +87,7 @@ RAW_PAGED_OPS = (
 RAW_PAGED_PATTERN = re.compile(r"\b(" + "|".join(sorted(RAW_PAGED_OPS, key=len, reverse=True)) + r")\b")
 RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemcpyAsync"): 4,
-    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemsetAsync"): 7,
+    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemsetAsync"): 4,
     ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaStreamSynchronize"): 3,
     ("backends/cuda/runtime/paged/cuda_transfer_backend.cpp", "cudaMemcpyAsync"): 1,
     ("backends/cuda/runtime/paged/cuda_transfer_backend.cpp", "cudaStreamSynchronize"): 3,
@@ -108,7 +108,7 @@ RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/paged_weights_state.h", "cudaStreamSynchronize"): 1,
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaMemsetAsync"): 2,
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaStreamSynchronize"): 2,
-    ("backends/cuda/runtime/paged/phase_switch.cpp", "cudaMemcpyAsync"): 10,
+    ("backends/cuda/runtime/paged/phase_switch.cpp", "cudaMemcpyAsync"): 7,
     ("backends/cuda/runtime/paged/pool_buf.h", "cudaMemsetAsync"): 1,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaFree"): 4,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaFreeHost"): 2,

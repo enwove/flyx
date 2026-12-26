@@ -89,7 +89,7 @@ uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& p
 }
 
 uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile) {
-  const uint64_t growth = profile.has_measurement ? profile.measured_extra : profile.load_runtime_growth;
+  const uint64_t growth = profile.has_measurement ? profile.measured_extra : 0;
   return sat_add(physical_host_floor(mem, profile), growth);
 }
 
@@ -154,63 +154,6 @@ HostBudget kv_host_budget(const os::HostMemory& mem, int64_t kv_ram, uint64_t re
 uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve,
                        const HostKeepProfile& profile) {
   return kv_host_budget(mem, -1, reserved, ram_reserve, profile).pageable;
-}
-
-bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
-                  uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes) {
-  if (!profile) return false;
-  bool persisted_changed = false;
-  if (after_open.cgroup_v2 && offloaded_pinned_bytes >= kKernelDetectMinBytes) {
-    const uint64_t dk = sat_sub(cgroup_live_kernel(after_open), cgroup_live_kernel(before_open));
-    const uint64_t cg_held_delta = sat_sub(cgroup_non_file(after_open), cgroup_non_file(before_open));
-    const uint64_t cg_anon_shmem_delta = sat_add(sat_sub(after_open.cgroup_anon, before_open.cgroup_anon),
-                                                 sat_sub(after_open.cgroup_shmem, before_open.cgroup_shmem));
-    const uint64_t d_unattributed_held = sat_sub(cg_held_delta, cg_anon_shmem_delta);
-    const uint64_t threshold = std::min<uint64_t>(offloaded_pinned_bytes / 2, 64ull << 20);
-    if (std::max(dk, d_unattributed_held) >= threshold && !profile->cgroup_kernel_accounted) {
-      profile->cgroup_kernel_accounted = true;
-      persisted_changed = true;
-    }
-  }
-  // Measure non-weight runtime growth during backend open (CUDA context, host metadata) for cold-start floor.
-  // On Linux, pinned weights appear in RssShmem or cgroup kernel; on Windows, pinned allocations raise
-  // PrivateWorkingSetSize (process_anon) while process_shmem stays near 0. Test against offloaded_pinned_bytes / 2
-  // directly (not offloaded_pageable_bytes + offloaded_pinned_bytes / 2) so partially-faulted pageable weights can
-  // never hide pinned weights in proc_delta and falsely charge up to offloaded_pinned_bytes / 2 to load_runtime_growth.
-  const uint64_t anon_delta = sat_sub(after_open.process_anon, before_open.process_anon);
-  const uint64_t shmem_delta = sat_sub(after_open.process_shmem, before_open.process_shmem);
-  const uint64_t proc_delta = sat_add(anon_delta, shmem_delta);
-  const bool proc_includes_pinned = offloaded_pinned_bytes > 0 && proc_delta >= offloaded_pinned_bytes / 2;
-  const uint64_t planned_open_in_proc =
-      sat_add(offloaded_pageable_bytes, proc_includes_pinned ? offloaded_pinned_bytes : 0);
-  const uint64_t open_runtime = sat_sub(proc_delta, planned_open_in_proc);
-  profile->attempt_open_growth = open_runtime;
-  profile->attempt_lower_growth = 0;
-  profile->load_runtime_growth = std::max(profile->load_runtime_growth, open_runtime);
-
-  // If open() pinned substantial offloaded weights, we can already measure proportional pinning overhead on Load #1.
-  if (offloaded_pinned_bytes >= kOverheadMinBytes && before_open.host_available > 0 && after_open.host_available > 0) {
-    const uint64_t avail_drop = sat_sub(before_open.host_available, after_open.host_available);
-    const uint64_t accounted = sat_add(sat_add(offloaded_pinned_bytes, offloaded_pageable_bytes), open_runtime);
-    const uint64_t ppm = measure_pin_ppm(avail_drop, accounted, offloaded_pinned_bytes);
-    if (ppm > profile->pin_overhead_ppm) {
-      if (ppm - profile->pin_overhead_ppm >= kReportPpmDelta || !profile->has_measurement) persisted_changed = true;
-      profile->pin_overhead_ppm = ppm;
-    }
-  }
-  return persisted_changed;
-}
-
-void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower, const os::HostMemory& after_lower) {
-  if (!profile) return;
-  const uint64_t proc_growth = sat_add(sat_sub(after_lower.process_anon, before_lower.process_anon),
-                                       sat_sub(after_lower.process_shmem, before_lower.process_shmem));
-  uint64_t cg_growth = 0;
-  if (after_lower.cgroup_v2) cg_growth = sat_sub(cgroup_non_file(after_lower), cgroup_non_file(before_lower));
-  const uint64_t growth = std::max(proc_growth, cg_growth);
-  profile->attempt_lower_growth = std::max(profile->attempt_lower_growth, growth);
-  profile->load_runtime_growth =
-      std::max(profile->load_runtime_growth, sat_add(profile->attempt_open_growth, profile->attempt_lower_growth));
 }
 
 bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& before_alloc,

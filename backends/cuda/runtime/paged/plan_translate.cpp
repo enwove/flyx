@@ -634,7 +634,6 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
 
   if (plan.phase == 2u) {
-    rt.has_seen_phase2_ = true;
     rt.shared_phase_pool_enabled_ = true;
     rt.session_resident_tids_ = std::move(tp.session_resident);
     rt.first_pack_candidates_ = std::move(tp.first_pack_cands);
