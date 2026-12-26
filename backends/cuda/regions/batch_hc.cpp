@@ -73,17 +73,18 @@ void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projec
   attn_out_project(v, a, R, bp.seq[0].s->m->need.lora, false);
 }
 
-void ple_hash_seqs(const Pass& ps, const PleBlock& b) {
+void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L) {
   const BatchPass& bp = *ps.batch;
   const RowBufs& buf = ps.v.b;
+  const Launch& on = L ? *L : ps.v.L;
   const int heads = b.heads();
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
     const auto& sc = q.s->sconv.at(size_t(b.state));
     const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
     const size_t first = size_t(bp.first[i]);
-    ple_hash(b.dims, window, buf.tokens + first, buf.ple_ids + first * size_t(heads), q.rows, q.s->P, nullptr,
-             ps.v.L.st);
+    ple_hash(b.dims, window, buf.tokens + first, buf.ple_ids + first * size_t(heads), q.rows, q.s->P, nullptr, on.st,
+             &on);
   }
 }
 
@@ -98,7 +99,8 @@ void ple_convolve_seqs(const Pass& ps, const PleBlock& b) {
     const size_t first = size_t(bp.first[i]);
     const int next = q.p->width == 0 ? kSlotNext : -1;  // plain decoding writes the next window in the pass
     ple_convolve(b.dims, window, b.conv, buf.proj + first * W, buf.ple_input + first * (W + 1),
-                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L.st);
+                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L.st,
+                 &ps.v.L);
   }
 }
 

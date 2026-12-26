@@ -188,13 +188,13 @@ void ModelTreeBuilder::add_dense_weights(ModuleNode& node, std::string name, uin
 }
 
 void ModelTreeBuilder::add_drafter_kv_state(ModuleNode& drafter, int n_kv, int head_dim, int window, int layers,
-                                            int ordinal) {
+                                            int ordinal, bool allow_scaled) {
   KvCache kv;
   kv.n_kv = n_kv;
   kv.head_dim = head_dim;
   kv.window = window;
   kv.layers = layers;
-  kv.allow_scaled = false;  // drafter K/V stays binary16
+  kv.allow_scaled = allow_scaled;
   drafter.states.push_back({"drafter K/V " + std::to_string(ordinal), kv, ObjectKind::kv_exact, true, ordinal});
 }
 
@@ -431,12 +431,14 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
-  // A drafter cache's K and V plane objects, each its layers stacked: layer l's slots from l x slots x row.
+  // A drafter cache's K and V plane objects, each its layers stacked: layer l's data slots from l x slots x row, and
+  // when scaled (scale_row > 0) layer l's scales from layers x slots x row + l x slots x scale_row.
   struct DrafterKv {
     int k = -1, v = -1;
     int layers = 1;
-    uint64_t slots = 0, row = 0;  // a layer's slots, and a slot's bytes in one plane
+    uint64_t slots = 0, row = 0, scale_row = 0;  // a layer's slots, and a slot's data and scale bytes in one plane
     uint64_t layer_base(int l) const { return uint64_t(l) * slots * row; }
+    uint64_t scale_base(int l) const { return uint64_t(layers) * slots * row + uint64_t(l) * slots * scale_row; }
   };
   std::vector<DrafterKv> drafter_kv;
   int drafter_lead_rows = 0;  // rows past a round's own its block writes (drafter_kv_lead_rows)
@@ -480,21 +482,29 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       c.layers = dkv.layers;
       c.slots = g ? uint64_t(g->draft_ring_slots ? g->draft_ring_slots : g->kv_cap)
                   : uint64_t(std::max<int64_t>(dkv.total_slots(req), 0));
-      c.row = kv_plane_rows(dkv.n_kv, dkv.head_dim, dkv.format(req)).data;
+      const auto [prow, srow] = kv_plane_rows(dkv.n_kv, dkv.head_dim, dkv.format(req));
+      c.row = prow;
+      c.scale_row = srow;
       const bool paged = bound && size_t(ordinal) < bound->draft_home.size() &&
                          bound->draft_home[size_t(ordinal)] == interfaces::KvHome::paged;
       const ObjectOwner owner = paged ? ObjectOwner{OwnerKind::drafter, ordinal} : ObjectOwner{OwnerKind::model, 0};
-      const uint64_t plane_bytes = uint64_t(c.layers) * c.slots * c.row;
+      const uint64_t plane_bytes = uint64_t(c.layers) * c.slots * (c.row + c.scale_row);
       c.k = add_obj(st.name + " K", ObjectKind::kv_exact, owner, plane_bytes, 1, true,
                     interfaces::drafter_kv_part(ordinal, 0));
       c.v = add_obj(st.name + " V", ObjectKind::kv_exact, owner, plane_bytes, 1, true,
                     interfaces::drafter_kv_part(ordinal, 1));
       if (prefill && req.pos_begin > 0 && c.slots > 0) {
-        // Each layer's rows before the pass, written back by the chunks and rounds before it.
-        const uint64_t prior = std::min<uint64_t>(uint64_t(req.pos_begin), c.slots) * c.row;
-        for (const int obj : {c.k, c.v})
+        // Each layer's rows before the pass (data, then scales when scaled), written back by chunks/rounds before it.
+        const uint64_t prior_slots = std::min<uint64_t>(uint64_t(req.pos_begin), c.slots);
+        const uint64_t prior = prior_slots * c.row;
+        const uint64_t prior_scale = prior_slots * c.scale_row;
+        for (const int obj : {c.k, c.v}) {
           for (int l = 0; l < c.layers; ++l)
             m.objects[size_t(obj)].prior_host_valid.push_back({c.layer_base(l), c.layer_base(l) + prior});
+          if (prior_scale > 0)
+            for (int l = 0; l < c.layers; ++l)
+              m.objects[size_t(obj)].prior_host_valid.push_back({c.scale_base(l), c.scale_base(l) + prior_scale});
+        }
       }
       drafter_kv.push_back(c);
     }
@@ -827,17 +837,22 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.phase = ctx.phase;
     };
     // A drafter cache in a step that reads its positions [0, end) and writes [begin, end): one use a layer of each
-    // plane, so the walk and the paged slots hold each layer's rows in use alone.  A ring's slots wrap: it reads at
-    // most its slots, and its written rows are the last it reads.
+    // plane (plus one scale use a layer when scaled), so the walk and the paged slots hold each layer's rows in use
+    // alone.  A ring's slots wrap: it reads at most its slots, and its written rows are the last it reads.
     auto add_drafter_kv_uses = [&](ResourceStep& st, const DrafterKv& c, int64_t begin, int64_t end) {
       const uint64_t seen = std::min<uint64_t>(c.slots, uint64_t(std::max<int64_t>(end, 0)));
       const int64_t rows = end - std::max<int64_t>(begin, 0);
       const uint64_t written = std::min<uint64_t>(seen, uint64_t(std::max<int64_t>(rows, 0)));
       const Access acc = written > 0 ? Access::read_write : Access::read;
-      for (const int obj : {c.k, c.v})
+      for (const int obj : {c.k, c.v}) {
         for (int l = 0; l < c.layers; ++l)
           st.uses.push_back({obj, 0, seen * c.row, acc, written * c.row, 0, c.layer_base(l),
                              c.layer_base(l) + (seen - written) * c.row});
+        if (c.scale_row > 0)
+          for (int l = 0; l < c.layers; ++l)
+            st.uses.push_back({obj, 0, seen * c.scale_row, acc, written * c.scale_row, 0, c.scale_base(l),
+                               c.scale_base(l) + (seen - written) * c.scale_row});
+      }
     };
     auto add_hv_use = [&](ResourceStep& st, int obj, const HiddenVector& hv, const StepContext& ctx, Access acc) {
       const auto spans = hv.valid_spans(req, ctx, acc != Access::read);

@@ -305,29 +305,39 @@ bool ensure_checkpoint_slot(flyx_seq* s, int c, CkpPart which, int pos, bool may
   return true;
 }
 
-// Pack just [low, pos) across all stacked layers. At a wrap each plane takes two pitched copies.
-// The checkpoint and the resume both order their other state on this stream.
+// Pack just [low, pos) across all stacked layers (data planes, and scale planes when scaled). At a wrap each plane
+// takes two pitched copies. The checkpoint and the resume both order their other state on this stream.
 void copy_draft_window(flyx_seq* s, int pos, bool save) {
   const auto& d = block<DFlashBlock>(s->m, s->m->drafters.dflash_block());
   const auto& b = s->kv[size_t(d.kv)];
   const auto& k = s->m->states.kv[size_t(d.kv)];
-  const size_t row = size_t(k.nkv) * k.hd * sizeof(kv16);
-  const size_t stride = b.layer_stride * sizeof(kv16);
+  const size_t row = b.row;
+  const size_t stride = b.layer_bytes();
   const size_t pitch = size_t(d.window) * row;
   const int lo = s->dring.low(pos);
-  auto plane = [&](void* device, uint8_t* host) {
+  auto plane = [&](void* device, size_t dev_stride, uint8_t* host, size_t row_bytes, size_t host_pitch) {
     for (int i = lo; i < pos;) {
       const int slot = i % b.ring;
       const int rows = std::min(pos - i, b.ring - slot);
-      auto* dev = static_cast<uint8_t*>(device) + size_t(slot) * row;
-      auto* mem = host + size_t(i - lo) * row;
-      CK(cudaMemcpy2DAsync(save ? mem : dev, save ? pitch : stride, save ? dev : mem, save ? stride : pitch,
-                           size_t(rows) * row, k.layers, cudaMemcpyDefault, s->st));
+      auto* dev = static_cast<uint8_t*>(device) + size_t(slot) * row_bytes;
+      auto* mem = host + size_t(i - lo) * row_bytes;
+      CK(cudaMemcpy2DAsync(save ? mem : dev, save ? host_pitch : dev_stride, save ? dev : mem,
+                           save ? dev_stride : host_pitch, size_t(rows) * row_bytes, k.layers, cudaMemcpyDefault,
+                           s->st));
       i += rows;
     }
   };
-  plane(b.k, s->draft_replay);
-  plane(b.v, s->draft_replay + size_t(k.layers) * pitch);
+  const size_t data_plane = size_t(k.layers) * pitch;
+  plane(b.k, stride, s->draft_replay, row, pitch);
+  plane(b.v, stride, s->draft_replay + data_plane, row, pitch);
+  if (k.scaled()) {
+    const size_t srow = size_t(k.nkv) * sizeof(float);
+    const size_t sstride = b.scale_layer_bytes();
+    const size_t spitch = size_t(d.window) * srow;
+    const size_t scale_plane = size_t(k.layers) * spitch;
+    plane(b.ks, sstride, s->draft_replay + 2 * data_plane, srow, spitch);
+    plane(b.vs, sstride, s->draft_replay + 2 * data_plane + scale_plane, srow, spitch);
+  }
 }
 
 // A cache kept as a ring of slots (KvBuf::swa_ring), cache i of the state table: its sink and the window before pos
@@ -4570,7 +4580,8 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
           std::vector<std::pair<size_t, size_t>> prefix;  // each stacked cache's, then the scales'
           for (const auto& [tid, scale_off] : {std::pair{b.paged_k_id, b.paged_k_scale_off},
                                                std::pair{b.paged_v_id, b.paged_v_scale_off}}) {
-            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix);
+            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix,
+                                  b.scale_layer_bytes());
             for (const auto& [offset, bytes] : prefix)
               if (paged::paged_range_home(s->m, tid, offset, bytes) == paged::PagedHome::none)
                 return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +

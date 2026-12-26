@@ -108,6 +108,7 @@ void test_qsa_all() {
 void test_attention_family() {
   std::printf("attention\n");
   test_kv16_saturation();
+  test_draft_ctx_kv_quantized();
   test_attention(256, 64, 16, 4, 16, 300, true, 1e7);   // target layer shape, verify rows
   test_attention(256, 64, 16, 4, 1, 1000, true, 1e7);   // plain decode
   test_attention(256, 64, 16, 4, 37, 50, true, 1e7);    // prefill chunk

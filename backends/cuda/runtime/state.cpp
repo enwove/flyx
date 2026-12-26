@@ -3336,10 +3336,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         s->dring.init(ring, dflash->window);
         // Only the window, independent of the prefill width, reply length and number of checkpoints.
         // Charge it to the session's pageable host budget, with no additional pinned allocation.
-        if (!s->capture_only && !k.scaled()) {
-          const size_t row = size_mul(size_mul(k.nkv, k.hd), sizeof(kv16));
-          const size_t plane = size_mul(size_mul(k.layers, dflash->window), row);
-          s->draft_replay = static_cast<uint8_t*>(s->pageable_alloc_raw(size_mul(2, plane)));
+        if (!s->capture_only) {
+          const size_t data_plane = size_mul(size_mul(k.layers, dflash->window), kv_row_bytes(k));
+          const size_t scale_plane =
+              k.scaled() ? size_mul(size_mul(k.layers, dflash->window), size_mul(k.nkv, sizeof(float))) : 0;
+          s->draft_replay =
+              static_cast<uint8_t*>(s->pageable_alloc_raw(size_mul(2, size_add(data_plane, scale_plane))));
         }
         s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
@@ -3444,7 +3446,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       c.host_v_row = qsa_host_v_row(c.host_store, k.nkv, k.hd, k.fmt);
       positions = b.qsa_cells();
     }
-    b.layer_stride = size_t(positions) * k.nkv * k.hd;
+    b.layer_slots = size_t(positions);
     b.layers = k.layers;
     if (k.draft) b.lead_rows = interfaces::drafter_kv_lead_rows(m->wide_rows);  // runner.cpp round_end
     const size_t plane_row = kv_row_bytes(k);
@@ -3464,15 +3466,24 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
     // A target cache binds its visit's.  A drafter cache binds its drafter's planes, the cache's layers stacked in
     // each, where the model tree declares them (KvSpec::drafter) and they hold it as its kernels lay it out: an OWNER
-    // session's, binary16, a slot a position (no ring) and no draft tree's nodes past the positions (tree_pad).
+    // session's, matching the format the model tree declares for that drafter (m->kv_format for DFlash2 / DSpine,
+    // binary16 for DSpark — so draft_kv=16 or an unsupported-shape binary16 fallback keeps it in the session arena
+    // with no layout disagreement), a slot a position (no ring) and no draft tree's nodes past the positions (tree_pad).
+    const bool is_dflash_kv = [&] {
+      for (const Block& blk : m->blocks)
+        if (const auto* df = std::get_if<DFlashBlock>(&blk); df && df->kv == kv_idx) return true;
+      return false;
+    }();
+    const kv_storage::KvFormat drafter_manifest_fmt = is_dflash_kv ? m->kv_format : kv_storage::KvFormat::binary16;
     const bool drafter_planes = k.drafter >= 0;
     const bool slot_eligible =
-        drafter_planes ? s->allow_paged_kv && own_layout && !k.scaled() && b.ring == 0 && tree_pad == 0
+        drafter_planes ? s->allow_paged_kv && own_layout && k.fmt == drafter_manifest_fmt && b.ring == 0 && tree_pad == 0
                        : s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
                              !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
     paged::PagedKvPlanes planes;
     if (slot_eligible && drafter_planes)
-      planes = paged::paged_drafter_kv_planes(m, k.drafter, int64_t(k.layers) * positions, plane_row, s->session_id);
+      planes = paged::paged_drafter_kv_planes(m, k.drafter, int64_t(k.layers) * positions, plane_row, k.scaled(),
+                                              k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, s->session_id);
     else if (slot_eligible)
       planes = paged::paged_kv_planes(m, paged_v, positions, plane_row, k.scaled(),
                                       k.scaled() ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout,
@@ -3622,7 +3633,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.ks = planes.ks;
       b.vs = planes.vs;
       if (s->dry) {
-        const size_t scale_bytes = size_t(positions) * size_t(k.nkv) * sizeof(float);
+        const size_t scale_bytes = size_t(k.layers) * size_t(positions) * size_t(k.nkv) * sizeof(float);
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
       }
