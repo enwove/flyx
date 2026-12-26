@@ -672,7 +672,7 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
     CK(cudaMemcpyAsync(slot.device, slot.host, n * stride, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(slot.copied, st));
     ple_decode(slot.device, stride, b.dtype, D, nullptr, int(n), ps.v.b.ple_embed + size_t(dst_row_off + r) * Z, st,
-               b.scale);
+               b.scale, &ps.v.L);
   }
 }
 
@@ -741,7 +741,8 @@ void PlePrefetcher::materialize_round(const Pass& ps, const PleBlock& b) {
   CK(cudaEventRecord(lane.ready, side_));
   CK(cudaStreamWaitEvent(st, lane.ready, 0));
   lane.round_open = false;
-  ple_decode(slot.device, lane.stride, b.dtype, b.dims.row_width, nullptr, int(n), ps.v.b.ple_embed, st, b.scale);
+  ple_decode(slot.device, lane.stride, b.dtype, b.dims.row_width, nullptr, int(n), ps.v.b.ple_embed, st, b.scale,
+             &ps.v.L);
 }
 
 void PlePrefetcher::end_pass(const Pass& ps) {
@@ -814,7 +815,7 @@ void PlePrefetcher::decode_preloaded(const Pass& ps, const PleBlock& b) {
   const int R = ps.rows;
   if (R < 1 || R > kPleRoundRows) throw std::logic_error("cuda: a round of " + std::to_string(R) + " PLE rows");
   ple_decode(lane.slots[0].device, lane.stride, b.dtype, b.dims.row_width, nullptr, R * lane.heads, ps.v.b.ple_embed,
-             ps.v.L.st, b.scale);
+             ps.v.L.st, b.scale, &ps.v.L);
 }
 
 }  // namespace flyx::cuda

@@ -248,7 +248,7 @@ inline bool post_conv_pends(const RowBufs& b, int H) { return b.post_out && H <=
 // its rows of the wide residual, through its own token window (plain decoding writes the next window).
 void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected);
-void ple_hash_seqs(const Pass& ps, const PleBlock& b);
+void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L = nullptr);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
 // The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a
 // relative attention block's visit: its K/V cache too): written for this round's sequences and sent to the device on

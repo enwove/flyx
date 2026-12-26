@@ -16,13 +16,17 @@ struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;
 };
-void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st);
-void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out, cudaStream_t st, float scale = 1.f);
-void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y, cudaStream_t st);
+void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
+              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr);
+void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
+                cudaStream_t st, float scale = 1.f, const Launch* L = nullptr);
+void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y,
+               cudaStream_t st, const Launch* L = nullptr);
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
-                  int snap, int snap_rows, cudaStream_t st);
-void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st);
+                  int snap, int snap_rows, cudaStream_t st, const Launch* L = nullptr);
+void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                 const Launch* L = nullptr);
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
              int rows, int streams, int hidden, cudaStream_t st, float* wide_copy = nullptr);
 void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st);
@@ -31,8 +35,9 @@ void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st);
 void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject, int rows, int rank, int streams,
                         cudaStream_t st);
 // Per-stream RMSNorm over [rows, streams, hidden] in one launch (bit-identical to `streams` rmsnorm calls).
+// L: launched as a programmatic dependent under pdl (preloading static norm weights before pdl_wait), else plainly on st.
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                int streams, int hidden, cudaStream_t st);
+                int streams, int hidden, cudaStream_t st, const Launch* L = nullptr);
 // Optional HC scatter (wide += (2 / (1 + exp(-inject / streams))) * x_scat; wide_copy if non-null) fused with
 // per-stream RMSNorm -> hc_norm [rows, streams * hidden], optionally staging into L.scratch (stage, q8) beside it.
 // hc_norm may be null where stage is set (the staged rows alone).  inv_rms_out (or null): each (row, stream)'s
@@ -73,9 +78,12 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
 // Q8_0 variant of hc_up_mix (up_q8.dtype == FLYX_DT_GGML_Q8_0, rank % 32 == 0): quantizes act rows to Q8_0 in shared
 // memory and evaluates up-projection via dp4a before sigmoid stream mixing and optional next-layer input staging.
 // Rounds of 5 rows up to KernelOptions::hc_up_rows4 take 4 rows a block, not 8: the same bits.
+// When inv_rms is non-null (hc_norm may be null), recomputes each stream's normalized value in registers as
+// __fmul_rn(hc_wide[r, c, i] * inv_rms[r, c], norm_offset + norm_w[c, i]), bit-identical (0 ULP) to reading hc_norm.
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
-                  const MoeScratch* moe_sc = nullptr, bool moe_mins = false);
+                  const MoeScratch* moe_sc = nullptr, bool moe_mins = false, const float* hc_wide = nullptr,
+                  const float* norm_w = nullptr, float norm_offset = 0.f, const float* inv_rms = nullptr);
 // x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);

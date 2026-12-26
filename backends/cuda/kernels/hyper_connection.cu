@@ -59,17 +59,26 @@ __global__ void k_hc_down_split(const float* src, int ld_src, float* act, float*
 }
 
 __global__ void __launch_bounds__(512, 2)
-    k_hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int hidden) {
-  pdl_trigger();
+    k_hc_rmsnorm(const float* x, int ldx, const float* __restrict__ w, float offset, float eps, float* y, int ldy,
+                 int hidden) {
   const int c = blockIdx.x, r = blockIdx.y;
   const float* xr = x + size_t(r) * ldx + size_t(c) * hidden;
   const float* wr = w + size_t(c) * hidden;
   float* yr = y + size_t(r) * ldy + size_t(c) * hidden;
-  float xv[kNormCache], wv[kNormCache];
+  // Preload static norm weights while the previous kernel finishes (PDL overlap).
+  float wv[kNormCache];
 #pragma unroll
   for (int u = 0; u < kNormCache; ++u) {
     const int i = threadIdx.x + u * 512;
-    if (i < hidden) xv[u] = xr[i], wv[u] = wr[i];
+    if (i < hidden) wv[u] = wr[i];
+  }
+  pdl_wait();
+  pdl_trigger();
+  float xv[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) xv[u] = xr[i];
   }
   float ss = 0.f;
 #pragma unroll
@@ -869,10 +878,11 @@ __global__ void __launch_bounds__(256)
 // 4), sub-warps stage warp-reduced gains into padded shared memory (stride COLS + 1, bank-conflict-free) so warps
 // 0..nb-1 load hc_norm coalesced, evaluate the sigmoid mix in parallel, and write x plus linear/MoE Q8 staging
 // (strictly R-independent, Gate 4).
-template <int RB, bool SINGLE_C = false, int NW = 16, int COLS = 16, bool CLUSTER_Q8 = false>
+template <int RB, bool SINGLE_C = false, int NW = 16, int COLS = 16, bool CLUSTER_Q8 = false, bool SKIP_NORM = false>
 __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
     k_hc_up_mix_q8(const float* act, const uint8_t* __restrict__ up_data, const uint16_t* __restrict__ up_scales,
-                   const float* hc_norm, float* __restrict__ x, int rows, int streams, int hidden, int rank, Out o,
+                   const float* hc_norm, const float* hc_wide, const float* __restrict__ norm_w, float norm_offset,
+                   const float* inv_rms, float* __restrict__ x, int rows, int streams, int hidden, int rank, Out o,
                    Out moe_o) {
   static_assert(NW == 16 || NW == 32, "NW must be 16 or 32");
   static_assert(COLS == 16 || COLS == 32, "COLS must be 16 or 32");
@@ -927,18 +937,35 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   pdl_wait();
   pdl_trigger();
 
-  // SINGLE_C: the hc_norm values the mix reads (warp rb's lane: column i0 + lane of row r0 + rb in each stream), in
-  // flight with act's.
+  // SINGLE_C: the normalized stream values the mix reads (warp rb's lane: column i0 + lane of row r0 + rb in each
+  // stream), in flight with act's.  With SKIP_NORM, recompute __fmul_rn(hc_wide * inv_rms, norm_offset + norm_w) in
+  // registers (0-ULP bit-identical to k_hc_scatter_rmsnorm / k_hc_moe_scatter_rmsnorm / k_hc_rmsnorm_spread).
   const int W = streams * hidden;
   const int out_i = i0 + lane;
   const bool mixes = warp < nb && lane < COLS && out_i < hidden;
   float nrm[4] = {0.f, 0.f, 0.f, 0.f};
   if constexpr (SINGLE_C) {
     if (mixes) {
-      const float* nr = hc_norm + size_t(r0 + warp) * W + out_i;
+      if constexpr (SKIP_NORM) {
+        const float* wr = hc_wide + size_t(r0 + warp) * W + out_i;
+        const float* ir = inv_rms + size_t(r0 + warp) * streams;
+        float wv[4] = {0.f, 0.f, 0.f, 0.f}, iv[4] = {0.f, 0.f, 0.f, 0.f}, nw[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int c = 0; c < 4; ++c)
-        if (c < streams) nrm[c] = nr[size_t(c) * hidden];
+        for (int c = 0; c < 4; ++c)
+          if (c < streams) {
+            wv[c] = wr[size_t(c) * hidden];
+            iv[c] = ir[c];
+            nw[c] = __ldg(norm_w + size_t(c) * hidden + out_i);
+          }
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          if (c < streams) nrm[c] = __fmul_rn(wv[c] * iv[c], norm_offset + nw[c]);
+      } else {
+        const float* nr = hc_norm + size_t(r0 + warp) * W + out_i;
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+          if (c < streams) nrm[c] = nr[size_t(c) * hidden];
+      }
     }
   }
 
@@ -1093,8 +1120,18 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
       a += __shfl_xor_sync(0xffffffffu, a, 1);
       a += __shfl_xor_sync(0xffffffffu, a, 2);
       a += __shfl_xor_sync(0xffffffffu, a, 4);
-      if (sub == 0 && active)
-        part[rb] += hc_norm[size_t(r0 + rb) * W + size_t(c) * hidden + i] / (1.f + expf(-a));
+      if (sub == 0 && active) {
+        float nval;
+        if constexpr (SKIP_NORM) {
+          const float wv = hc_wide[size_t(r0 + rb) * W + size_t(c) * hidden + i];
+          const float iv = inv_rms[size_t(r0 + rb) * streams + c];
+          const float nw = __ldg(norm_w + size_t(c) * hidden + i);
+          nval = __fmul_rn(wv * iv, norm_offset + nw);
+        } else {
+          nval = hc_norm[size_t(r0 + rb) * W + size_t(c) * hidden + i];
+        }
+        part[rb] += nval / (1.f + expf(-a));
+      }
     }
   }
 #pragma unroll
@@ -1799,8 +1836,9 @@ void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject,
 }
 
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                int streams, int hidden, cudaStream_t st) {
-  k_hc_rmsnorm<<<dim3(streams, rows), 512, 0, st>>>(x, ldx, w, offset, eps, y, ldy, hidden);
+                int streams, int hidden, cudaStream_t st, const Launch* L) {
+  launch_dependent_if(L && pdl_on(*L), k_hc_rmsnorm, dim3(streams, rows), dim3(512), 0, -1, st, x, ldx, w, offset, eps,
+                      y, ldy, hidden);
 }
 
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
@@ -2003,7 +2041,7 @@ void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* 
 
 void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm, float* x, int rows, int streams,
                   int hidden, int rank, const Launch& L, bool stage_lin, bool stage_q8, const MoeScratch* moe_sc,
-                  bool moe_mins) {
+                  bool moe_mins, const float* hc_wide, const float* norm_w, float norm_offset, const float* inv_rms) {
   if (rank <= 0 || rank % 32 != 0)
     throw std::runtime_error("hc_up_mix_q8: rank must be a positive multiple of 32");
   if (((stage_lin && stage_q8) || (moe_sc && moe_sc->q8_a)) && hidden % 32 != 0)
@@ -2011,6 +2049,13 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
   if (up_q8.dtype != FLYX_DT_GGML_Q8_0 || !up_q8.q8 || !up_q8.data || !up_q8.scales ||
       (reinterpret_cast<uintptr_t>(up_q8.data) & 15u) != 0)
     throw std::runtime_error("hc_up_mix_q8: up weights must be 16-byte aligned Q8_0");
+  const bool skip_norm = inv_rms != nullptr;
+  if (skip_norm) {
+    if (!hc_wide || !norm_w)
+      throw std::runtime_error("hc_up_mix_q8: skip_norm (inv_rms non-null) requires hc_wide and norm_w");
+  } else if (!hc_norm) {
+    throw std::runtime_error("hc_up_mix_q8: requires hc_norm or inv_rms");
+  }
   Out o{};
   if (stage_lin) o = split_out(L, rows, hidden, stage_q8);
   Out moe_o{};
@@ -2026,12 +2071,13 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
   // 32-column path).  For rows >= 5, the 32-column NW = 32 RB = 8 path avoids doubling per-CTA act Q8 quantization and
   // cluster sync overhead while already filling SMs at R = 9..16 via grid.y = 2 with L2-resident up_q8 weights; up to
   // KernelOptions::hc_up_rows4 rows (the GPU's own table's) RB = 4 gives R = 5..8 two blocks in y as well.
-  auto run = [&](auto rb_tag, auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag, size_t rsm) {
+  auto run = [&](auto rb_tag, auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag, auto skip_tag, size_t rsm) {
     constexpr int RB = decltype(rb_tag)::value;
     constexpr bool SINGLE_C = decltype(sc_tag)::value;
     constexpr int NW = decltype(nw_tag)::value;
     constexpr int COLS = decltype(cols_tag)::value;
     constexpr bool CLUSTER_Q8 = decltype(cluster_tag)::value;
+    constexpr bool SKIP_NORM = decltype(skip_tag)::value;
     const dim3 grid(ceil_div(hidden, COLS), ceil_div(rows, RB));
     const size_t smem = size_t(RB) * rsm;
     if constexpr (CLUSTER_Q8) {
@@ -2053,15 +2099,17 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
       }
       cfg.attrs = at;
       cfg.numAttrs = n;
-      const auto err = cudaLaunchKernelEx(&cfg, k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, act, up_q8.data,
-                                          up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+      const auto err = cudaLaunchKernelEx(&cfg, k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8, SKIP_NORM>, act,
+                                          up_q8.data, up_q8.scales, hc_norm, hc_wide, norm_w, norm_offset, inv_rms, x,
+                                          rows, streams, hidden, rank, o, moe_o);
       if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
     } else {
-      launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, grid, dim3(NW * 32), smem, L, act,
-                            up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+      launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8, SKIP_NORM>, grid, dim3(NW * 32), smem, L,
+                            act, up_q8.data, up_q8.scales, hc_norm, hc_wide, norm_w, norm_offset, inv_rms, x, rows,
+                            streams, hidden, rank, o, moe_o);
     }
   };
-  auto dispatch = [&](auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag) {
+  auto dispatch_skip = [&](auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag, auto skip_tag) {
     constexpr bool SINGLE_C = decltype(sc_tag)::value;
     constexpr int NW = decltype(nw_tag)::value;
     constexpr int COLS = decltype(cols_tag)::value;
@@ -2070,36 +2118,40 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                                 : (size_t(rank) + (size_t(rank / 32) + size_t(COLS)) * sizeof(float));
     constexpr size_t kMaxStaticSmem = CLUSTER_Q8 ? (48u * 1024u - 256u) : (48u * 1024u);
     if (rows == 1) {
-      run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+      run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
       return;
     }
     if constexpr (COLS == 16 || NW == 32) {
       if constexpr (SINGLE_C) {
         if (rows == 2 && 2u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 2>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+          run(std::integral_constant<int, 2>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
           return;
         }
       }
       if (rows <= 4 && 4u * rsm <= kMaxStaticSmem) {
-        run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+        run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
         return;
       }
       if constexpr (COLS == 32) {
         if (rows <= opts(L).hc_up_rows4 && 4u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
           return;
         }
         if (8u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 8>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+          run(std::integral_constant<int, 8>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
           return;
         }
         if (4u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
           return;
         }
       }
     }
-    run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
+    run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, skip_tag, rsm);
+  };
+  auto dispatch = [&](auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag) {
+    if (skip_norm) dispatch_skip(sc_tag, nw_tag, cols_tag, cluster_tag, std::true_type{});
+    else dispatch_skip(sc_tag, nw_tag, cols_tag, cluster_tag, std::false_type{});
   };
   const bool need_q8 = (o.q8 != nullptr) || (moe_o.q8 != nullptr);
   const bool use_c16 = rows <= 4 && (!need_q8 || sm90_or_newer());
