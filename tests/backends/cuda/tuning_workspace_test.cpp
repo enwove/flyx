@@ -84,26 +84,49 @@ void test_non_target_gpu_isolation() {
                                                : AttentionRowsConfig{6, 2, 2, 8};
     check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
-  // Existing FP8 WR=1 rules on RTX 5070 Ti / RTX 5090 must stay isolated from NVFP4 and WR=2 (G=16) shapes.
+  // Existing FP8 WR=1 rules on RTX 5090 stay isolated from NVFP4 and WR=2 (G=16) shapes; RTX 5070 Ti takes its
+  // measured FP8/NVFP4 WR=1 (hd=256) and WR=2 (hd=128) rules while staying isolated on unmeasured shapes.
   check(attention_rows_warps_per_row(24, 4) == 1 && attention_rows_warps_per_row(16, 2) == 1 &&
             attention_rows_warps_per_row(32, 2) == 2 && attention_rows_warps_per_row(32, 0) == 0,
         "attention_rows_warps_per_row computes WR = ceil(G / 8)");
-  for (int sku : {s_5070ti, s_5090}) {
-    for (int r = 1; r <= 16; ++r) {
-      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
-            "FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
-      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
-            "FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
-      check(attention_rows_config(sku, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
-            "FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
-    }
+  for (int r = 1; r <= 16; ++r) {
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
+
+    const AttentionRowsConfig want_5070ti_wr1 = r <= 4    ? AttentionRowsConfig{8, 1, 2, 8}
+                                                : r <= 6  ? AttentionRowsConfig{6, 2, 2, 6}
+                                                : r <= 8  ? AttentionRowsConfig{8, 2, 2, 8}
+                                                : r <= 12 ? AttentionRowsConfig{6, 2, 2, 6}
+                                                          : AttentionRowsConfig{8, 2, 2, 8};
+    const AttentionRowsConfig want_5070ti_fp8_wr2 =
+        (r >= 5 && r <= 6) ? AttentionRowsConfig{6, 2, 2, 6} : kAttentionRowsDefault;
+    const AttentionRowsConfig want_5070ti_nvfp4_wr2 = r <= 4   ? kAttentionRowsDefault
+                                                      : r <= 6 ? AttentionRowsConfig{6, 2, 2, 6}
+                                                               : AttentionRowsConfig{8, 2, 2, 8};
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 1, 256) == want_5070ti_wr1,
+          "RTX 5070 Ti takes its measured FP8 WR=1 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == want_5070ti_wr1,
+          "RTX 5070 Ti takes its measured NVFP4 WR=1 hd=256 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == want_5070ti_fp8_wr2,
+          "RTX 5070 Ti takes its measured FP8 WR=2 hd=128 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == want_5070ti_nvfp4_wr2,
+          "RTX 5070 Ti takes its measured NVFP4 WR=2 hd=128 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 1, 128) == kAttentionRowsDefault &&
+              attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 2, 256) == kAttentionRowsDefault &&
+              attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 2, 256) == kAttentionRowsDefault,
+          "RTX 5070 Ti attention_rows rules do not leak to unmeasured (kv, wr, hd) shapes");
   }
   check(attention_rows_cfg_of(0) == kAttentionRowsDefault &&
             attention_rows_cfg_of(6) == AttentionRowsConfig{16, 0, 2, 8},
         "attention_rows_cfg_of maps index 0 to default and 6 to {16, 0, 2, 8}");
   // Compile-validation contract for rows_attention_cfg: release builds (tune_candidates=false) reject any non-default
-  // override that is not compiled across every applicable (kv, hd) pair (including FP8-table configs like 8w0b3s that
-  // lack NVFP4 rules), while FLYX_TUNE_CANDIDATES=ON accepts every named config (skipping hd > 128 for max_warps > 8).
+  // override that is not compiled across every applicable (kv, hd) pair (including FP8-table configs like 8w0b3s and
+  // head-dim-scoped NVFP4 configs that omit hd=32/64), while FLYX_TUNE_CANDIDATES=ON accepts every named config
+  // (skipping hd > 128 for max_warps > 8).
   for (int i = 1; i <= kAttentionRowsConfigCount; ++i) {
     const AttentionRowsConfig c = attention_rows_cfg_of(i);
     for (int hd : {32, 64, 128})
@@ -113,10 +136,19 @@ void test_non_target_gpu_isolation() {
     check(!attention_rows_cfg_takes_hd(c, 512) && !attention_rows_cfg_takes_hd(c, 0),
           "attention_rows_cfg_takes_hd rejects non-supported head dims");
     check(!attention_rows_cfg_compiled_all(i, 120, false),
-          "release build rejects non-default rows_attention_cfg when NVFP4 is not compiled");
+          "release build rejects non-default rows_attention_cfg when NVFP4 is not compiled across every hd");
     check(attention_rows_cfg_compiled_all(i, 120, true),
           "FLYX_TUNE_CANDIDATES=ON accepts every named rows_attention_cfg across applicable (kv, hd)");
   }
+  check(attention_rows_cfg_compiled_for(1, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(1, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 64, 120, false) &&
+            attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 64, 120, false),
+        "rtx5070ti NVFP4 attention_rows configs compile on sm_120 strictly for their named head dims");
   check(attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 128, 120, false) &&
             attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 32, 120, false) &&
             !attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
@@ -133,8 +165,11 @@ void test_non_target_gpu_isolation() {
             !attention_rows_cfg_compiled_all(kAttentionRowsConfigCount + 1, 120, true),
         "out-of-range rows_attention_cfg indices are rejected");
   check(round_splits_rule(s_5090, 24, 4, 256) == 85, "RTX 5090 splits Qwen3.8's attention rounds 85 ways");
+  check(round_splits_rule(s_5070ti, 32, 2, 128) == 70 && round_splits_rule(s_5070ti, 16, 2, 256) == 70,
+        "RTX 5070 Ti splits Muse (32:2 hd=128) and Qwen4 (16:2 hd=256) attention rounds 70 ways");
   check(round_splits_rule(s_5090, 16, 2, 256) == 0 && round_splits_rule(s_5090, 24, 4, 128) == 0 &&
-            round_splits_rule(s_5070ti, 24, 4, 256) == 0,
+            round_splits_rule(s_5090, 32, 2, 128) == 0 && round_splits_rule(s_5070ti, 24, 4, 256) == 0 &&
+            round_splits_rule(s_h100, 32, 2, 128) == 0,
         "round splits only for the shape and GPU a table names");
 }
 

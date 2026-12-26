@@ -12,6 +12,43 @@ pdl = true
 # driver 610.88, CUDA 13.0.88), where a fourth tile of 128 rows starts; at 384 rows and fewer it lost on the 2560- and
 # 5120-column layers (0.74-0.81x).  The same bits.
 w4a4_tma_rows = 385
+# Measured 2026-12-26, RTX 5070 Ti 16 GB (70 SMs, L2 48 MB), driver 610.88, CUDA 13.0.88: GPU-only 0-ULP / bit-identical
+# decode switches verified Gate 4 exact match via interleaved A/B/B/A on Qwen4-35B-A3B NVFP4 + DFlash2 (`--drafter
+# dflash2 --width 7`, `-n 128`, 8K ctx, warm P2) and Muse-Glimmer-1.5-30B UD-IQ2_M + DFlash2 NVFP4.
+#
+# Wide-round packed 8-bit GEMMs at 32 rows/launch instead of 16 (`cuda_bench round Q8_0 SHAPE ROWS`, bit-identical
+# FNV-1a): 12288x2048 r24 59.4 -> 43.1 us (1.38x), r32 64.4 -> 43.2 us (1.49x), r48 90.2 -> 70.5 us (1.28x); 8192x2048
+# r24 43.1 -> 32.8 us (1.31x), r32 47.1 -> 32.9 us (1.43x), r48 65.7 -> 51.5 us (1.28x); 2048x4096 r24 27.5 -> 21.5 us
+# (1.28x), r32 30.7 -> 22.0 us (1.40x), r48 42.9 -> 34.7 us (1.24x); `cuda_bench screen 248320x2048` r24 1374.1 ->
+# 921.9 us (1.49x), r32 1408.6 -> 928.6 us (1.52x), r48 2112.0 -> 1632.0 us (1.29x).
+blocks_round_wide = true
+# GDN output projection L2 prefetch (`gdn_ahead_blocks`): Qwen4 NVFP4 w7 A/B/B/A 0 -> 4: 315.55 -> 320.12 tok/s
+# (-0.180 ms/r, +1.45%); 0 -> 8: 315.75 -> 320.73 tok/s (-0.195 ms/r, +1.58%); 8 vs 6: 319.69 vs 319.23 (-0.018 ms/r);
+# 8 vs 12: tie (+0.11%).
+gdn_ahead_blocks = 8
+# Mixer input projection L2 prefetch after MoE (`mixer_ahead_blocks`): Qwen4 NVFP4 w7 A/B/B/A 0 -> 4: 315.72 -> 324.23
+# tok/s (-0.330 ms/r, +2.69%), peaking above 2 (319.57, -1.20%), 6 (322.10, -0.49%), and 8 (321.17, +1.70%); Muse
+# UD-IQ2_M neutral (-0.01%).
+mixer_ahead_blocks = 4
+# Target Q8_0 head planes + greedy screening (`head_screen`): `cuda_bench screen 248320x2048` greedy R1 654.5 -> 461.7 us
+# (-29.5%), R4 664.0 -> 468.7 us (-29.4%), R8 675.3 -> 510.5 us (-24.4%), R12 772.6 -> 716.7 us (-7.2%), R16 782.7 ->
+# 737.8 us (-5.7%), sampled -2.1%..-6.6% across R1..R16; 202048x6656 greedy R1 1698.8 -> 1309.2 us (-22.9%), R8 1715.7
+# -> 1464.3 us (-14.7%); end-to-end Qwen4 NVFP4 w7 A/B/B/A 314.73 -> 318.34 tok/s (-0.143 ms/r, +1.15%).
+head_screen = true
+# Hyper-Connection scatter input reads ahead of routed-expert wait (`scatter_ahead`): Qwen4 NVFP4 w7 A/B/B/A 315.85 ->
+# 316.88 tok/s (-0.041 ms/r, +0.33%).
+scatter_ahead = true
+# High-priority side stream + shared expert beside router (`side_ahead`): Qwen4 NVFP4 w7 A/B/B/A 315.78 -> 316.37 tok/s
+# (-0.023 ms/r, +0.19%); Muse UD-IQ2_M w7 +0.02%.
+side_ahead = true
+# DFlash2 kept-context projection beside drafter layer 0 (`context_beside`): Muse UD-IQ2_M w7 145.36 -> 145.87 tok/s
+# (-0.078 ms/r, +0.35%); Qwen4 NVFP4 w7 292.51 -> 292.92 tok/s (-0.018 ms/r, +0.14%).
+# Stacked (head_screen + scatter_ahead + side_ahead + context_beside + gdn_ahead_blocks=8 + mixer_ahead_blocks=4) on
+# Qwen4 NVFP4: w7 314.61 -> 330.67 tok/s (-0.613 ms/r, +5.11%), plain 177.41 -> 182.99 tok/s (-0.172 ms/r, +3.15%),
+# bit-identical Gate 4.
+# Omitted: `hc_down_slices`, `hc_up_rows4`, `moe_gu_units2`, and `select_loads16` measured slower or neutral on the
+# 70-SM RTX 5070 Ti.
+context_beside = true
 
 # A Q8_0 prompt pass of 8-bit inputs on the per-row INT8 TMA GEMM (its weights requantized per row each call) where a
 # rule below takes the layer, instead of from 512 rows on every layer.  `cuda_bench qwen4 --ops q8_prefill --rows
@@ -240,6 +277,22 @@ hd = 256
 min_capacity = 311296
 edge_host = 2
 
+# Round attention key splits (70 splits = 1 CTA/SM on the 70-SM RTX 5070 Ti; `cuda_bench attnround` across
+# ctx = 1024, 4096, 8192, 32768, FP8 & NVFP4, R = 1, 4, 8, 16; 2026-12-26, driver 610.88, CUDA 13.0.88):
+# - Muse (32:2 hd=128): FP8 -1.1%..-2.7% at 1K, -3.9%..-5.0% at 32K; NVFP4 -2.1%..-2.5% at 1K, -4.1%..-7.1% at 32K.
+# - Qwen4 (16:2 hd=256): FP8 tie at 1K..8K, -2.8%..-4.0% at 32K; NVFP4 tie at 1K..4K, -2.9%..-5.5% at 32K.
+[[round_splits]]
+nh = 32
+nkv = 2
+hd = 128
+splits = 70
+
+[[round_splits]]
+nh = 16
+nkv = 2
+hd = 256
+splits = 70
+
 # Qwen3.8-27B UD-IQ3_XXS FP8 decode.
 [[attention_rows]]
 rows = [1, 4]
@@ -263,6 +316,78 @@ min_blocks = 2
 
 [[attention_rows]]
 rows = [13, 16]
+max_warps = 8
+min_blocks = 2
+
+# Qwen4-35B-A3B NVFP4 KV decode (`cuda_bench attnround ... FLYX_BENCH_SPLITS=70 FLYX_BENCH_ATTN_CFG=sweep`,
+# ctx = 8192 & 32768, bit-identical FNV-1a; 2026-12-26, driver 610.88, CUDA 13.0.88):
+# r1..4 1.06x..1.07x at 32K; r5..6 1.18x..1.24x at 8K, 1.67x..1.72x at 32K; r7..8 1.10x at 8K, 1.27x at 32K;
+# r9..12 1.03x at 8K, 1.64x at 32K; r13..16 1.07x at 8K, 1.29x at 32K.
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 1
+hd = 256
+rows = [1, 4]
+max_warps = 8
+min_blocks = 1
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 1
+hd = 256
+rows = [5, 6]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 1
+hd = 256
+rows = [7, 8]
+max_warps = 8
+min_blocks = 2
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 1
+hd = 256
+rows = [9, 12]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 1
+hd = 256
+rows = [13, 16]
+max_warps = 8
+min_blocks = 2
+
+# Muse-Glimmer-1.5-30B FP8 KV decode (32:2, G=16 -> warps_a_row=2, hd=128; same sweep, bit-identical FNV-1a):
+# r5..6 1.04x..1.07x at 8K, 1.02x..1.04x at 32K (other row counts keep the default launch).
+[[attention_rows]]
+kv = "fp8"
+warps_a_row = 2
+hd = 128
+rows = [5, 6]
+max_warps = 6
+min_blocks = 2
+
+# Muse-Glimmer-1.5-30B NVFP4 KV decode (32:2, G=16 -> warps_a_row=2, hd=128; same sweep, bit-identical FNV-1a):
+# r5..6 1.05x..1.10x at 8K, 1.09x..1.10x at 32K; r7..16 1.01x..1.02x at 8K and 32K.
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [5, 6]
+max_warps = 6
+min_blocks = 2
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [7, 16]
 max_warps = 8
 min_blocks = 2
 
@@ -462,6 +587,29 @@ types = ["IQ3_S", "IQ2_S", "IQ3_XXS"]
 n = 6656
 k = 4096
 min_rows = 384
+
+# Muse-Glimmer-1.5-30B merged QKV 4608 x 6656 (`cuda_bench decode_once`, 2026-12-26, RTX 5070 Ti 16 GB,
+# driver 610.88, CUDA 13.0.88, 0 bit diffs at every row count):
+# - IQ3_XXS 1.108x..1.390x and IQ3_S 1.133x..1.444x from 384 rows.
+# - IQ2_S 1.012x at 768, 1.072x at 1024, 1.207x at 2048.
+# - Q4_K 1.021x..1.036x and Q5_K 1.018x..1.041x from 1536 rows.
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S"]
+n = 4608
+k = 6656
+min_rows = 384
+
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+n = 4608
+k = 6656
+min_rows = 768
+
+[[blocks_decode_once]]
+types = ["Q4_K", "Q5_K"]
+n = 4608
+k = 6656
+min_rows = 1536
 
 # Qwen4-35B-A3B dense shapes (`cuda_bench decode_once`, 2026-12-22, RTX 5070 Ti 16 GB, driver 610.88, CUDA 13.0.88,
 # median of 7 interleaved samples, 0 bit diffs at every row count, 4.5-30 MiB ws):
@@ -1341,24 +1489,44 @@ moe_gate_up = [
   { types = ["NVFP4"], columns = 2, units = 1 },
   { columns = 0, units = 0 },
 ]
-# `cuda_bench moe` down projection across Qwen4-35B-A3B, Inkling-2-Mini, and Nemotron-3-Nano, 2026-12-22, RTX 5070 Ti
-# 16 GB, driver 610.88, CUDA 13.0.88 (FNV-1a bit-identical across every dp4a variant):
-# - IQ3_S: original at 1 row (avoids +10..14% Inkling r1 regression), 4x1 from 2 rows (-8.6% to -13.1% Qwen4, -5.3% to -12.2% Inkling).
-# - IQ3_XXS: 2x2 at 1 row (-11.7% vs 1x2 on Qwen4, -8.5% vs 1x2 and -1.3% vs original on Inkling), 4x1 from 2 rows.
-# - IQ2_XXS: 4x1 everywhere (-13.5% to -28.1% Qwen4, -2.8% to -24.5% Inkling).
-# - IQ2_XS: 4x2 at 1 row (-6.8% Qwen4, -1.9% Inkling), 4x1 from 2 rows (-22.4% to -29.4% Qwen4, -17.3% to -24.7% Inkling).
-# - IQ2_S: 4x2 everywhere (-12.3% to -16.7% Qwen4, -0.8% to -19.2% Inkling).
-# - IQ4_NL keeps original (1x1/2x1 only gain 1.2..3.4% on Nemotron while regressing Qwen4 by +15..42%); Q8_0/NVFP4 keep original.
+# `cuda_bench moe` down projection across Qwen4-35B-A3B (E 256, top 8, H 2048, I 512), Inkling-2-Mini, and
+# Nemotron-3-Nano, RTX 5070 Ti 16 GB, driver 610.88, CUDA 13.0.88 (FNV-1a bit-identical across every dp4a variant):
+# - Half-warp down tiles for K <= 512 (2026-12-26, `cuda_bench moe ... down qwen4 1,2,4,8,16`), placed ahead of each
+#   type's full-warp fallback so K > 512 (Inkling/Nemotron) and moe_down_half=off keep the full-warp rules intact:
+#   * IQ2_S / IQ2_XS / IQ2_XXS: half=2 at r1 (1.30x..1.42x), half=4 at r2..16 (1.41x..2.21x).
+#   * IQ3_XXS / IQ3_S / Q4_K: half=1 at r1 (1.23x..1.43x), half=2 at r2..4 (1.21x..1.65x), half=4 at r5..16 (1.46x..2.02x).
+# - Full-warp fallbacks (2026-12-22):
+#   * IQ3_S: original at 1 row (avoids +10..14% Inkling r1 regression), 4x1 from 2 rows (-8.6% to -13.1% Qwen4, -5.3% to -12.2% Inkling).
+#   * IQ3_XXS: 2x2 at 1 row (-11.7% vs 1x2 on Qwen4, -8.5% vs 1x2 and -1.3% vs original on Inkling), 4x1 from 2 rows.
+#   * IQ2_XXS: 4x1 everywhere (-13.5% to -28.1% Qwen4, -2.8% to -24.5% Inkling).
+#   * IQ2_XS: 4x2 at 1 row (-6.8% Qwen4, -1.9% Inkling), 4x1 from 2 rows (-22.4% to -29.4% Qwen4, -17.3% to -24.7% Inkling).
+#   * IQ2_S: 4x2 everywhere (-12.3% to -16.7% Qwen4, -0.8% to -19.2% Inkling).
+#   * IQ4_NL keeps original (1x1/2x1 only gain 1.2..3.4% on Nemotron while regressing Qwen4 by +15..42%); Q8_0/NVFP4 keep original.
 moe_down = [
+  { types = ["Q4_K"], rows = [1, 1], k_max = 512, half = 1 },
+  { types = ["Q4_K"], rows = [2, 4], k_max = 512, half = 2 },
+  { types = ["Q4_K"], rows = [5, 16], k_max = 512, half = 4 },
   { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },
   { types = ["Q4_K"], columns = 4, units = 1 },
+  { types = ["IQ3_XXS"], rows = [1, 1], k_max = 512, half = 1 },
+  { types = ["IQ3_XXS"], rows = [2, 4], k_max = 512, half = 2 },
+  { types = ["IQ3_XXS"], rows = [5, 16], k_max = 512, half = 4 },
   { types = ["IQ3_XXS"], rows = [1, 1], columns = 2, units = 2 },
   { types = ["IQ3_XXS"], columns = 4, units = 1 },
+  { types = ["IQ3_S"], rows = [1, 1], k_max = 512, half = 1 },
+  { types = ["IQ3_S"], rows = [2, 4], k_max = 512, half = 2 },
+  { types = ["IQ3_S"], rows = [5, 16], k_max = 512, half = 4 },
   { types = ["IQ3_S"], rows = [1, 1], columns = 0, units = 0 },
   { types = ["IQ3_S"], columns = 4, units = 1 },
+  { types = ["IQ2_XXS"], rows = [1, 1], k_max = 512, half = 2 },
+  { types = ["IQ2_XXS"], rows = [2, 16], k_max = 512, half = 4 },
   { types = ["IQ2_XXS"], columns = 4, units = 1 },
+  { types = ["IQ2_XS"], rows = [1, 1], k_max = 512, half = 2 },
+  { types = ["IQ2_XS"], rows = [2, 16], k_max = 512, half = 4 },
   { types = ["IQ2_XS"], rows = [1, 1], columns = 4, units = 2 },
   { types = ["IQ2_XS"], columns = 4, units = 1 },
+  { types = ["IQ2_S"], rows = [1, 1], k_max = 512, half = 2 },
+  { types = ["IQ2_S"], rows = [2, 16], k_max = 512, half = 4 },
   { types = ["IQ2_S"], columns = 4, units = 2 },
   { columns = 0, units = 0 },
 ]
