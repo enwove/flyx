@@ -325,7 +325,7 @@ void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& q = bp.seq[i];
       const KvBuf& kv = q.s->kv[size_t(l.kv)];
-      caches[i] = {q.s->P, kv.k16(0), kv.v16(0), kv.layer_stride, bp.first[i], q.rows, kv.ring};
+      caches[i] = {q.s->P, kv.k16(0), kv.v16(0), kv.layer_bytes() / sizeof(kv16), bp.first[i], q.rows, kv.ring};
     }
     if (one_launch) {
       draft_ctx_kv_seqs(caches.data(), n, v.b.ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd,

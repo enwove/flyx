@@ -194,6 +194,12 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (!attention_head_dim(d->hd) || d->sel_topk > kWalkMax || d->block < 2 || d->block > FLYX_MAX_ROWS ||
         (d->conv() && (d->conv_group < 1 || d->hidden % d->conv_group)) || d->nkv < 1 || d->nh % d->nkv)
       return no("drafter dimensions outside what the CUDA kernels support");
+    if (d->kv >= 0 && size_t(d->kv) < m->states.kv.size()) {
+      const KvSpec& kv_spec = m->states.kv[size_t(d->kv)];
+      if (kv_spec.scaled() &&
+          !dflash_kv_scaled_supported(m->opt.kernels, d->nh, d->nkv, d->hd, d->window, kv_spec.fmt))
+        return no("drafter scaled K/V cache shape or options not supported by the CUDA kernels");
+    }
     // DSpine's GEMMs take K % 8 (gemm()); its walk's scores one warp a candidate, a sender's message in shared memory
     if (d->dspine && (d->dspine.code % 8 || d->dspine.rank % 8 || d->dspine.rank > kDSpineMaxRank ||
                       d->sel_topk < 2 || d->sel_topk > FLYX_DSPINE_MAX_TOPK || d->hidden % 8))
