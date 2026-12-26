@@ -143,10 +143,6 @@ bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
 }
 }  // namespace
 
-// Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
-// gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
-bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
-
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
   if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
@@ -1326,6 +1322,18 @@ void put_context_ring(const Pass& ps, const float* rows, int H) {
   }
   hring_put(s->P, ps.round ? kPosStart : kPosPosition, ps.round, rows, H, ps.rows, s->ring, H, st);
 }
+
+// Materializes token embeddings into rv.b.h when the table is packed or multimodal overrides exist, returning nullptr
+// so mtp_gather reads rv.b.h; otherwise returns E.table for direct table lookup.
+const bf16* context_embed_table(const Pass& ps, const EmbedBlock& E, int H) {
+  const RowView& rv = ps.v;
+  cudaStream_t st = rv.L.st;
+  if (E.blk.data) embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, ps.rows, st);
+  else if (ps.n_embeds > 0) embed(rv.b.tokens, E.table, H, rv.b.h, ps.rows, st);
+  else return E.table;
+  if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
+  return nullptr;
+}
 }  // namespace
 
 // After a pass: each row's final-normed hidden (the target's head's norm) into the ring.
@@ -1355,14 +1363,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
     rmsnorm(taps + size_t(t) * Ht, rv.ld_feats, b.fc_norm[t].w, b.fc_norm[t].offset, b.fc_norm[t].eps,
             taps + size_t(t) * Ht, rv.ld_feats, R, Ht, st);
   gemm(taps, rv.ld_feats, b.fc, H, b.n_taps * Ht, rv.b.mhn, H, R, false, L);
-  if (E.blk.data) {
-    embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free here
-    if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  } else if (ps.n_embeds > 0) {
-    embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-    embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  }
-  const bf16* table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+  const bf16* table = context_embed_table(ps, E, H);
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
   put_context_ring(ps, rv.b.mhn, H);
@@ -1383,7 +1384,6 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   auto* s = ps.s;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
-  const auto& head = block<HeadBlock>(m, b.head);
   const auto& a = block<AttnBlock>(m, b.attn);
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const int H = a.hidden, R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
@@ -1400,14 +1400,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
                          st));
       ps.res->hc_wide16 = false;
     }
-    if (E.blk.data) {
-      embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);
-      if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-    } else if (ps.n_embeds > 0) {
-      embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-      embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-    }
-    const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
+    const bf16* mtp_table = context_embed_table(ps, E, H);
     const int cap = ps.round ? m->wide_rows : std::max(R, C);
     const int chunk = std::max(1, cap / C);
     for (int r0 = 0; r0 < R; r0 += chunk) {
@@ -1416,13 +1409,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
                  b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, cnt, rv.b.mcat, st, C, r0);
       gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.hc_norm + size_t(r0) * W, H, cnt * C, false, L);
     }
-    if (!ps.round && s->pass_snap > 0 && s->ring_snap) {
-      const int snap_row = s->pass_snap - s->position;
-      const float* src = snap_row == 0 ? s->ring + size_t((s->pass_snap - 1) % kHring) * size_t(W)
-                                       : rv.b.hc_wide + size_t(snap_row - 1) * size_t(W);
-      CK(cudaMemcpyAsync(s->ring_snap, src, size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-    }
-    hring_put(s->P, sel, ps.round, rv.b.hc_wide, W, R, s->ring, W, st);
+    put_context_ring(ps, rv.b.hc_wide, W);
     // Ordering invariant: mtp_context runs after all target HC blocks, tap nodes (feats), and hring_put have finished
     // reading the target's rv.b.hc_wide, so rv.b.hc_wide is dead scratch here; mix output goes to rv.b.mx so rv.b.x
     // stays intact for any following head node in prefill.
@@ -1464,58 +1451,34 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       hc_rows(FLYX_HC_COLLAPSE, rv.b.mx, nullptr, rv.b.hc_wide, nullptr, rv.b.proj, R, C, H, st);
       gemm(rv.b.mx, H, a.w_in, a.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
     }
-    auto mtp_attn_prep = [&]() {
-      const int ring_span = kv.ring > 0 ? std::max(1, kv.ring - kv.sink) : R;
-      if (!ps.round && kv.ring > 0 && R > ring_span) {
-        for (int r0 = 0; r0 < R; r0 += ring_span) {
-          const int cnt = std::min(ring_span, R - r0);
-          shift_params(s->P, s->P_shift, r0, st);
-          const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
-          attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(),
-                    a.q_norm.w, a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt,
-                    s->P_shift, sel, ps.round, rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0,
-                    a.mrope(mpos), nullptr, nullptr, 0.f, nullptr, &L);
-        }
-      } else {
-        attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w,
-                  a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf,
-                  kv.ref(), st, -1, nullptr, 0, a.mrope(ps.mtp_pos_3d), nullptr, nullptr, 0.f, nullptr, &L);
-      }
-    };
-    mtp_attn_prep();
-    return;
+  } else {
+    const auto& head = block<HeadBlock>(m, b.head);
+    head_norm(head, rv, 0, R, rv.b.mhn, residual16(ps));
+    const bf16* mtp_table = context_embed_table(ps, E, H);
+    mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
+               b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, R, rv.b.mcat, st);
+    put_context_ring(ps, rv.b.mhn, H);
+    gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.mx, H, R, false, L);
+    norm_project(rv.b.mx, rv.b.h, rv.b.proj, rv.ld_proj, R, a.norm, a.w_in, a.n_in(), H, L, fused);
   }
-  head_norm(head, rv, 0, R, rv.b.mhn, residual16(ps));
-  if (E.blk.data) {
-    embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);  // rv.b.h is free until the layer's norm
-    if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  } else if (ps.n_embeds > 0) {
-    embed(rv.b.tokens, E.table, H, rv.b.h, R, st);
-    embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
-  }
-  const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
-  mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, mtp_table, rv.b.h, b.norm_emb.w,
-             b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, R, rv.b.mcat, st);
-  put_context_ring(ps, rv.b.mhn, H);
-  gemm(rv.b.mcat, 2 * H, b.fc, H, 2 * H, rv.b.mx, H, R, false, L);
-  norm_project(rv.b.mx, rv.b.h, rv.b.proj, rv.ld_proj, R, a.norm, a.w_in, a.n_in(), H, L, fused);
+  auto prep_chunk = [&](int r0, int cnt, const DevParams* P) {
+    const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
+    attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w,
+              a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, P, sel, ps.round,
+              rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos), nullptr, nullptr, 0.f,
+              nullptr, &L);
+  };
   const int ring_span = kv.ring > 0 ? std::max(1, kv.ring - kv.sink) : R;
   if (!ps.round && kv.ring > 0 && R > ring_span) {
     for (int r0 = 0; r0 < R; r0 += ring_span) {
       const int cnt = std::min(ring_span, R - r0);
       shift_params(s->P, s->P_shift, r0, st);
-      const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
-      attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w,
-                a.k_norm.w, a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, s->P_shift, sel, ps.round,
-                rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos), nullptr, nullptr, 0.f,
-                nullptr, &L);
+      prep_chunk(r0, cnt, s->P_shift);
     }
   } else {
-    attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, R, s->P, sel, ps.round, rv.b.qbuf, kv.ref(), st, -1, nullptr, 0,
-              a.mrope(ps.mtp_pos_3d), nullptr, nullptr, 0.f, nullptr, &L);
+    prep_chunk(0, R, s->P);
   }
-  if (a.dsa()) {  // the entries' index keys at their positions too, none before position 0 or after a no-op round
+  if (!b.has_hc && a.dsa()) {  // the entries' index keys at their positions too, none before position 0 or after a no-op round
     params_at(s->P, s->P_shift, -1, st, sel, ps.round);
     index_keys(sparse_index(a, nullptr, rv.b.index_proj, rv.b.proj, rv.ld_proj), rv.b.index_proj,
                s->index_bufs.at(a.index_state).ref(), R, s->P_shift, st);
@@ -1523,30 +1486,20 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
 }
 
 namespace {
-// Carve 256-byte aligned (w_row, w_rs) from the unused Scratch tail (strictly past sc.q8_scale, so safe even when the
-// kernel also writes sc.q8_scale).  Returns false if scratch (bounded by target-only dispatch cap) doesn't hold it.
-bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs) {
+// Carve 256-byte aligned (w_row, w_rs) from the unused Scratch tail.  With f32_tail = false, starts strictly past
+// sc.q8_scale (safe when the kernel also writes sc.q8_scale); with f32_tail = true, starts at sc.q8_scale for direct
+// float32 -> per-row INT8 launches that never touch sc.q8_scale (matching try_gemm_i8_row_tma_f32).
+bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs,
+                    bool f32_tail = false) {
   if (!sc.q8_scale || !sc.run_sums || sc.dispatch_abuf_cap() == 0) return false;
   auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t nw = up256(w_bytes), nws = up256(ws_bytes);
-  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
+  const size_t q8_skip = f32_tail ? 0 : (sc.abuf_cap / 32) * sizeof(float);
+  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + q8_skip);
   uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
   if (sc.glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
-  if (sc.dispatch_reg_b_bytes(tail_lo, tail_hi) < nw + nws) return false;
-  w_row = reinterpret_cast<int8_t*>(tail_lo);
-  w_rs = reinterpret_cast<float*>(tail_lo + nw);
-  return true;
-}
-
-// Same for direct float32 -> per-row INT8 launches that never touch sc.q8_scale (matching try_gemm_i8_row_tma_f32).
-bool carve_i8_row_w_f32(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs) {
-  if (!sc.q8_scale || !sc.run_sums || sc.dispatch_abuf_cap() == 0) return false;
-  auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
-  const size_t nw = up256(w_bytes), nws = up256(ws_bytes);
-  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale));
-  uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
-  if (sc.glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
-  if (sc.dispatch_f32_tail_bytes(tail_lo, tail_hi) < nw + nws) return false;
+  const size_t avail = f32_tail ? sc.dispatch_f32_tail_bytes(tail_lo, tail_hi) : sc.dispatch_reg_b_bytes(tail_lo, tail_hi);
+  if (avail < nw + nws) return false;
   w_row = reinterpret_cast<int8_t*>(tail_lo);
   w_rs = reinterpret_cast<float*>(tail_lo + nw);
   return true;
@@ -1661,7 +1614,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
         const Scratch& sc = *L.scratch;
         int8_t* w_row = nullptr;
         float* w_rs = nullptr;
-        if (carve_i8_row_w_f32(sc, size_t(H) * size_t(vd), size_t(H) * sizeof(float), w_row, w_rs)) {
+        if (carve_i8_row_w(sc, size_t(H) * size_t(vd), size_t(H) * sizeof(float), w_row, w_rs, /*f32_tail=*/true)) {
           gdn_gated_norm_split_o16_row_i8(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w,
                                           g.gated.eps, R, gd, L);
           if (!i8_row_repack_w_q8_0(g.w_out.blk[0].data, g.w_out.blk[0].scales, H, vd, w_row, w_rs, st) ||
@@ -1954,15 +1907,35 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
 // layers and the windows before it), the rows' softmax state carried between them.  The bits of one pass.
 namespace {
 
+// Runs a prefill attention kernel over the device prefix [0, from) (if any) followed by `windows` staged host windows,
+// updating the window's [k_lo, k_hi), first, and last flags across launches.
+template <class Window, class LaunchFn>
+void run_kv_windows(const Pass& ps, const KvBuf& kb, int windows, Window& w, LaunchFn&& launch) {
+  auto* s = ps.s;
+  const int R = ps.rows, from = s->window_from(kb), len = s->window_len(kb), end = s->position + R;
+  cudaStream_t st = ps.v.L.st;
+  auto step = [&](const KvRef& kv, int k_lo, int k_hi, bool last) {
+    w.k_lo = k_lo;
+    w.k_hi = k_hi;
+    w.last = last;
+    launch(kv, w);
+    w.first = false;
+  };
+  if (from > 0) step(kb.ref(), 0, from, false);
+  for (int i = 0; i < windows; ++i) {
+    const int w0 = from + i * len, w1 = std::min(end, w0 + len);
+    step(s->window_before(kb, w0, w1, R, st), w0, w1, i + 1 == windows);
+    s->stage_after(kb, st);
+  }
+}
+
 void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windows, const float* q, float* out,
                   int ld_out, FlashForms forms) {
   const RowView& rv = ps.v;
   auto* s = ps.s;
   const int R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd;
-  cudaStream_t st = rv.L.st;
   const float scale = a.scale;
   const float* gate = a.gate ? rv.b.proj + a.gate_off() : nullptr;
-  const int from = s->window_from(kb), len = s->window_len(kb), end = s->position + R;
   // A pass of a round's rows or fewer (pageable caches only: windows() gives the others none) takes a round's
   // kernels, as it does without windows; attention=split has no windows at all (alloc_state).
   if (R <= FLYX_MAX_ROWS) {
@@ -1972,43 +1945,23 @@ void attn_windows(const Pass& ps, const AttnBlock& a, const KvBuf& kb, int windo
     float* const planes[2] = {rv.b.split_state, rv.b.split_state + size_t(R) * s->m->need.split_state};
     SplitWindow sw;
     int launches = 0;
-    auto run = [&](const KvRef& kv, int k_lo, int k_hi, bool last) {
-      sw.k_lo = k_lo;
-      sw.k_hi = k_hi;
-      sw.last = last;
-      sw.state = planes[launches & 1];
-      sw.carry = planes[(launches + 1) & 1];
+    run_kv_windows(ps, kb, windows, sw, [&](const KvRef& kv, SplitWindow& w) {
+      w.state = planes[launches & 1];
+      w.carry = planes[(launches + 1) & 1];
       attention_split(q, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.b.part,
-                      kPrefillSplits, rv.L, 0, 0, nullptr, sw, a.sinks);
-      sw.first = false;
+                      kPrefillSplits, rv.L, 0, 0, nullptr, w, a.sinks);
       ++launches;
-    };
-    if (from > 0) run(kb.ref(), 0, from, false);
-    for (int i = 0; i < windows; ++i) {
-      const int w0 = from + i * len, w1 = std::min(end, w0 + len);
-      run(s->window_before(kb, w0, w1, R, st), w0, w1, i + 1 == windows);
-      s->stage_after(kb, st);
-    }
+    });
     return;
   }
   if (!rv.b.attn_state) throw std::logic_error("cuda: prefill window state buffer missing");
   FlashWindow w;
   w.state = rv.b.attn_state;
   w.sinks = a.sinks;
-  auto run = [&](const KvRef& kv, int k_lo, int k_hi, bool last) {
-    w.k_lo = k_lo;
-    w.k_hi = k_hi;
-    w.last = last;
-    if (!attention_flash(q, kv, nh, nkv, hd, R, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.L, 0, w, forms))
+  run_kv_windows(ps, kb, windows, w, [&](const KvRef& kv, const FlashWindow& fw) {
+    if (!attention_flash(q, kv, nh, nkv, hd, R, scale, s->P, gate, rv.ld_proj, out, ld_out, rv.L, 0, fw, forms))
       throw std::logic_error("cuda: windows of keys on a head dim the tensor-core prefill does not take");
-    w.first = false;
-  };
-  if (from > 0) run(kb.ref(), 0, from, false);
-  for (int i = 0; i < windows; ++i) {
-    const int w0 = from + i * len, w1 = std::min(end, w0 + len);
-    run(s->window_before(kb, w0, w1, R, st), w0, w1, i + 1 == windows);
-    s->stage_after(kb, st);
-  }
+  });
 }
 
 }  // namespace
@@ -2106,6 +2059,50 @@ StrataChunks wide_strip(const StrataChunks& all, bool first, bool last) {
   if (!first) c.before = [](int) {};
   if (!last) c.after = [](int) {};
   return c;
+}
+
+// Strata low-bit copy attention for a round (attn_round_seq, attn_layer, and rel_attn_layer): single launch up to
+// FLYX_MAX_ROWS, or 16-row strips for wide rounds (sharing a single-chunk host copy across strips via wide_strip).
+void strata_round_attention(const Pass& ps, const KvBuf& kb, int nh, int nkv, int hd, float scale, const float* q,
+                            const float* gate, int ld_gate, float* out, float* part, const Launch& L,
+                            const RelAttnBlock* rel_blk = nullptr) {
+  auto* s = ps.s;
+  const int R = ps.rows, q_dim = nh * hd;
+  cudaStream_t st = L.st;
+  s->check_strata_rows(R);
+  // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
+  const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
+  StrataChunks chunks;
+  const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
+  auto prep_rel = [&](int a0, int k) -> RelStrata {
+    if (!rel_blk) return {};
+    const RowView& rv = ps.v;
+    const size_t rq_row = size_t(nh) * rel_blk->d_rel;
+    rel_bias_table(rv.b.rel_q + size_t(a0) * rq_row, rel_blk->rel_bias, nh, rel_blk->d_rel, rel_blk->rel_extent, k,
+                   rv.b.rel_btab, st);
+    return {rv.b.rel_btab, rel_blk->rel_extent, rv.b.sink + size_t(a0) * nh, nh};
+  };
+  if (R <= FLYX_MAX_ROWS) {
+    const RelStrata rel = prep_rel(0, R);
+    if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
+    attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P, gate, ld_gate, out, q_dim, part, kRoundSplits,
+                     L, from, nullptr, nullptr, rel, chunked ? &chunks : nullptr);
+  } else {  // a wide round (generic: float32 out): 16 rows at a time, each as a round's rows at its own position
+    const size_t q_row = size_t(q_dim);
+    const bool once = chunked && s->copy_plan.n == 1;
+    if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
+    for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
+      const int k = std::min(FLYX_MAX_ROWS, R - a0);
+      shift_params(s->P, s->P_shift, a0, st);
+      const RelStrata rel = prep_rel(a0, k);
+      StrataChunks strip;
+      if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
+      else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
+      attention_strata(q + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
+                       gate ? gate + size_t(a0) * ld_gate : nullptr, ld_gate, out ? out + a0 * q_row : nullptr, q_dim,
+                       part, kRoundSplits, L, from, nullptr, s->P, rel, chunked ? &strip : nullptr);
+    }
+  }
 }
 }  // namespace
 
@@ -2322,14 +2319,7 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
       throw std::logic_error("cuda: the low-bit copy of an attention with sinks, a window or proportional rotary");
     if (split_q8 || also)
       throw std::logic_error("cuda: low-bit copy attention does not stage 8-bit inputs or write also");
-    s->check_strata_rows(R);
-    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
-    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
-    StrataChunks chunks;
-    const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
-    if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
-    attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, R, a.scale, s->P, gate, ld_proj, out, nh * hd, part,
-                     kRoundSplits, L, from, nullptr, nullptr, {}, chunked ? &chunks : nullptr);
+    strata_round_attention(ps, kb, nh, nkv, hd, a.scale, q, gate, ld_proj, out, part, L);
   }
 }
 
@@ -2515,11 +2505,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   } else {
     attn_in_project(rv, a, R, ldu, fused);
   }
-  if (ps.res) {
-    ps.res->normed = nullptr;
-    ps.res->x_staged = false;
-    ps.res->x_staged_moe_q8 = false;
-  }
+  if (ps.res) ps.res->clear_staged();
   if (capturing) {
     const float* in_src = a.body_only ? rv.b.x : rv.b.h;
     capture_gather(ps, FLYX_PROJ_ATTN_Q, false, in_src, H, 0, H);
@@ -2816,33 +2802,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     // the copy's attention takes none of these (alloc_state keeps such caches exact)
     if (a.sinks || a.window || a.rope)
       throw std::logic_error("cuda: the low-bit copy of an attention with sinks, a window or proportional rotary");
-    s->check_strata_rows(R);
-    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
-    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
-    StrataChunks chunks;
-    const float scale = a.scale;
-    const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
-    if (R <= FLYX_MAX_ROWS) {
-      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
-      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P,
-                       a.gate ? rv.b.proj + a.gate_off() : nullptr, rv.ld_proj, split ? nullptr : rv.b.act, nh * hd,
-                       rv.b.part, kRoundSplits, L, from, nullptr, nullptr, {}, chunked ? &chunks : nullptr);
-    } else {  // a wide round (generic: float32 out): 16 rows at a time, each as a round's rows at its own position
-      const size_t q_row = size_t(nh) * hd;
-      const bool once = chunked && s->copy_plan.n == 1;
-      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
-      for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
-        const int k = std::min(FLYX_MAX_ROWS, R - a0);
-        shift_params(s->P, s->P_shift, a0, st);
-        StrataChunks strip;
-        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
-        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
-                         a.gate ? rv.b.proj + size_t(a0) * rv.ld_proj + a.gate_off() : nullptr, rv.ld_proj,
-                         rv.b.act + a0 * q_row, nh * hd, rv.b.part, kRoundSplits, L, from, nullptr, s->P, {},
-                         chunked ? &strip : nullptr);
-      }
-    }
+    strata_round_attention(ps, kb, nh, nkv, hd, a.scale, rv.b.qbuf, a.gate ? rv.b.proj + a.gate_off() : nullptr,
+                           rv.ld_proj, split ? nullptr : rv.b.act, rv.b.part, L);
   }
   if (capturing) {
     const int w = nh * hd;
@@ -3406,27 +3367,14 @@ void sublayer_boundary(const Pass& ps, int sconv, const SublayerPostConv& sc, co
 
 void rel_attn_windows(const Pass& ps, const RelAttnBlock& a, const KvBuf& kb, int windows, float* out, int ld_out) {
   const RowView& rv = ps.v;
-  auto* s = ps.s;
-  const int R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, dr = a.d_rel;
-  cudaStream_t st = rv.L.st;
   if (!rv.b.attn_state) throw std::logic_error("cuda: prefill window state buffer missing");
-  const int from = s->window_from(kb), len = s->window_len(kb), end = s->position + R;
   RelWindow w;
   w.state = rv.b.attn_state;
-  auto run = [&](const KvRef& kv, int k_lo, int k_hi, bool last) {
-    w.k_lo = k_lo;
-    w.k_hi = k_hi;
-    w.last = last;
-    rel_attention(rv.b.qbuf, rv.b.rel_q, kv, a.rel_bias, rv.b.sink, nh, rv.b.proj + nh * hd, rv.ld_proj, nh, nkv, hd,
-                  dr, a.rel_extent, a.window, R, s->P, out, ld_out, rv.b.part, kPrefillSplits, rv.L, 0, w);
-    w.first = false;
-  };
-  if (from > 0) run(kb.ref(), 0, from, false);
-  for (int i = 0; i < windows; ++i) {
-    const int w0 = from + i * len, w1 = std::min(end, w0 + len);
-    run(s->window_before(kb, w0, w1, R, st), w0, w1, i + 1 == windows);
-    s->stage_after(kb, st);
-  }
+  run_kv_windows(ps, kb, windows, w, [&](const KvRef& kv, const RelWindow& rw) {
+    rel_attention(rv.b.qbuf, rv.b.rel_q, kv, a.rel_bias, rv.b.sink, a.nh, rv.b.proj + a.nh * a.hd, rv.ld_proj, a.nh,
+                  a.nkv, a.hd, a.d_rel, a.rel_extent, a.window, ps.rows, ps.s->P, out, ld_out, rv.b.part,
+                  kPrefillSplits, rv.L, 0, rw);
+  });
 }
 
 }  // namespace
@@ -4128,38 +4076,9 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       }
     }
   }
-  if (ps.reads_copy(kb)) {
-    s->check_strata_rows(R);
-    // A copy in host memory, in a round that reads only the copy: its chunks through the copy ring.
-    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
-    StrataChunks chunks;
-    const float scale = 1.f / std::sqrt(float(hd));
-    const int from = ps.strata == kStrataBoth ? s->strata_from : 0;
-    if (R <= FLYX_MAX_ROWS) {
-      rel_bias_table(rv.b.rel_q, a.rel_bias, nh, dr, a.rel_extent, R, rv.b.rel_btab, st);
-      const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink, nh};
-      if (chunked) s->copy_chunks(kb, s->P, R, st, &chunks);
-      attention_strata(rv.b.qbuf, kb.ref(), s->strata, nh, nkv, hd, R, scale, s->P, rv.b.proj + q_dim, rv.ld_proj,
-                       split ? nullptr : rv.b.act, q_dim, rv.b.part, kRoundSplits, L, from, nullptr, nullptr, rel,
-                       chunked ? &chunks : nullptr);
-    } else {
-      const size_t q_row = size_t(q_dim), rq_row = size_t(nh) * dr;
-      const bool once = chunked && s->copy_plan.n == 1;
-      if (once) s->copy_chunks(kb, s->P, R, st, &chunks);
-      for (int a0 = 0; a0 < R; a0 += FLYX_MAX_ROWS) {
-        const int k = std::min(FLYX_MAX_ROWS, R - a0);
-        shift_params(s->P, s->P_shift, a0, st);
-        rel_bias_table(rv.b.rel_q + a0 * rq_row, a.rel_bias, nh, dr, a.rel_extent, k, rv.b.rel_btab, st);
-        const RelStrata rel{rv.b.rel_btab, a.rel_extent, rv.b.sink + size_t(a0) * nh, nh};
-        StrataChunks strip;
-        if (once) strip = wide_strip(chunks, a0 == 0, a0 + k >= R);
-        else if (chunked) s->copy_chunks(kb, s->P_shift, k, st, &strip);
-        attention_strata(rv.b.qbuf + a0 * q_row, kb.ref(), s->strata, nh, nkv, hd, k, scale, s->P_shift,
-                         rv.b.proj + size_t(a0) * rv.ld_proj + q_dim, rv.ld_proj, rv.b.act + a0 * q_row, q_dim,
-                         rv.b.part, kRoundSplits, L, from, nullptr, s->P, rel, chunked ? &strip : nullptr);
-      }
-    }
-  }
+  if (ps.reads_copy(kb))
+    strata_round_attention(ps, kb, nh, nkv, hd, 1.f / std::sqrt(float(hd)), rv.b.qbuf, rv.b.proj + q_dim, rv.ld_proj,
+                           split ? nullptr : rv.b.act, rv.b.part, L, &a);
 
   ask_experts(false);
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);

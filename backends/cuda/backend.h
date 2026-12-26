@@ -2599,6 +2599,13 @@ struct ResState {
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
+  void clear_staged() {
+    x_staged = false;
+    x_staged_q8 = false;
+    x_staged_moe_q8 = false;
+    x_staged_moe_mins = false;
+    normed = nullptr;
+  }
   // A fused prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the fused HC and
   // PLE blocks and HC-mean taps (hc_wide16_pass, decided at its FLYX_HC_EXPAND): RowBufs::hc_wide holds them in bf16,
   // [rows][streams][hidden] from its first byte (half its floats), until the pass ends.
@@ -2877,8 +2884,9 @@ bool rows_node(const flyx_node& n);
 // stateless GPU-resident/mapped MoE blocks, and the head.  Stateful blocks (QSA, RelAttn, HC, PLE, post_conv/AttnRes/
 // loop MoE) and CPU/hybrid/pageable cold-expert MoE fall back to serial per-sequence rounds, but for the blocks of
 // a model's stack of a shared round (SharedStack: launch_batch asks this of a model without one).  Checked before
-// anything of the batch is queued.
-bool batch_takes(const flyx_plan* p);
+// anything of the batch is queued.  When check_residency is false (graph-room sizing in runtime/graphs.cpp), omits
+// dynamic residency / CPU cold-work checks and accepts null block pointers on synthetic test plans.
+bool batch_takes(const flyx_plan* p, bool check_residency = true);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);

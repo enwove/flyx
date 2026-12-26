@@ -1178,6 +1178,79 @@ const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused)
   return nullptr;
 }
 
+// Per-node CUDA event timing for forward_nodes and forward_layer_major when profiling is active (and not capturing).
+struct PassProfiler {
+  flyx_seq* s = nullptr;
+  const Pass* ps = nullptr;
+  size_t begin = 0, end = 0;
+  bool active = false;
+
+  PassProfiler(const Pass& p, size_t b, size_t e, bool allow = true) : s(p.s), ps(&p), begin(b), end(e) {
+    if (!allow || !s->profile) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(s->st, &cs));
+    active = cs == cudaStreamCaptureStatusNone;
+    if (!active) return;
+    const size_t nn = end - begin;
+    while (s->prof_ev.size() < nn + 1) {
+      cudaEvent_t ev;
+      CK(cudaEventCreate(&ev));
+      s->prof_ev.push_back(ev);
+    }
+    CK(cudaEventRecord(s->prof_ev[0], s->st));
+  }
+
+  void mark(size_t i) const {
+    if (active) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
+  }
+
+  void mark_range(size_t from, size_t to) const {
+    if (!active) return;
+    for (size_t k = from; k <= to; ++k) CK(cudaEventRecord(s->prof_ev[k - begin], s->st));
+  }
+
+  void finish() const {
+    if (!active) return;
+    CK(cudaEventSynchronize(s->prof_ev[end - begin]));
+    const std::string phase = ps->round ? "round " + std::to_string(ps->width()) + ": " : "prefill: ";
+    for (size_t i = begin; i < end; ++i) {
+      float ms = 0;
+      CK(cudaEventElapsedTime(&ms, s->prof_ev[i - begin], s->prof_ev[i - begin + 1]));
+      auto& entry = s->prof[phase + node_name(ps->p->nodes[i], ps->p->block[i])];
+      entry.ms += ms;
+      ++entry.calls;
+    }
+    ++s->prof[phase + "(passes)"].calls;
+  }
+};
+
+void flush_step_pending(const Pass& ps, bool rows_active) {
+  flush_pending_post_conv(ps, false);
+  flush_pending_hc_write(ps);  // its weights are the step's layer's
+  if (rows_active) {
+    flush_pending_hc_scatter(ps);
+    flush_pending_moe_sum(ps);
+  } else if (ps.res && ps.res->pending_moe.active) {
+    flush_pending_moe_sum(ps);  // prefill down16 pairs live in this step's workspace
+  }
+}
+
+void flush_all_pending(const Pass& ps) {
+  flush_pending_hc_scatter(ps);
+  flush_pending_moe_sum(ps);
+  flush_pending_hc_write(ps);
+  flush_pending_post_conv(ps, true);
+}
+
+void exec_node(Pass& at, size_t i) {
+  const flyx_node& nd = at.p->nodes[i];
+  const Block* blk = at.p->block[i];
+  at.cur_block = nd.block;
+  if (at.capture && residual16_pass(at)) run_node(at, nd, blk);
+  else at.p->impl[i]->fn(at, nd, blk);
+  at.cur_block = -1;
+}
+
 // carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
 // forward_target_head.  segmented: arbitrary-S decode-dense-ring segment (forward_segment), bounding lookahead to
 // `end`, disabling internal DecodeDenseRoundGuard, and saving flushed carry state into *carry.  Null: a pass of its own.
@@ -1187,10 +1260,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   const bool head = carry && !resume && !segmented;
   if ((carry || segmented) && (!ps.round || !carry || (head && end >= ps.p->nodes.size())))
     throw std::logic_error("cuda: a split pass is a round's, split before one of its nodes");
-  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-  cudaStreamIsCapturing(s->st, &cs);
-  const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
-  const size_t nn = end - begin;
   // The pass's steps, planned once for its nodes (a round runs in none) and admitted against the matching plan's before
   // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
   // starts nothing (PagedPassScope::admit).
@@ -1215,13 +1284,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto* bm = const_cast<flyx_bmodel*>(s->m);
   paged::PassAdmission admission = paged::PagedPassScope::admit(bm, ps.rows, 0, /*layer_major=*/false, !ps.round, s,
                                                                 /*aligned_slices=*/true, steps.needs, opens);
-  if (prof)
-    while (s->prof_ev.size() < nn + 1) {
-      cudaEvent_t e;
-      CK(cudaEventCreate(&e));
-      s->prof_ev.push_back(e);
-    }
-  if (prof) CK(cudaEventRecord(s->prof_ev[0], s->st));
+  const PassProfiler prof(ps, begin, end, begin == 0);
   // What the pass's attentions read through stagings, in order: the caches' views and the copies in
   // host memory (0073); their copies to the stagings start ahead.
   // A prefill's windows of keys past the stagings take the two parities in turn, a small pass past them none (0074).
@@ -1333,14 +1396,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   bool step_open = false;
   auto close_step = [&] {
     paged_pass.issue_next_pull();
-    flush_pending_post_conv(cur, false);
-    flush_pending_hc_write(cur);  // its weights are the step's layer's
-    if (row_scope.rows_active()) {
-      flush_pending_hc_scatter(cur);
-      flush_pending_moe_sum(cur);
-    } else if (res_state.pending_moe.active) {
-      flush_pending_moe_sum(cur);  // prefill down16 pairs live in this step's workspace
-    }
+    flush_step_pending(cur, row_scope.rows_active());
     paged_pass.end_step();
     row_scope.on_step_end(0);
     step_open = false;
@@ -1396,7 +1452,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     if (skipped_node(ps, i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
       skipped_any = true;
       if (closes_step) close_step();
-      if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
+      prof.mark(i);
       continue;
     }
     const bool lasts = on_last_rows(i);
@@ -1422,9 +1478,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
                            op.moe_experts, &at);
     }
     if (lasts != was_last) {
-      at.res->x_staged = false;
-      at.res->x_staged_moe_q8 = false;
-      at.res->normed = nullptr;
+      at.res->clear_staged();
       if (lasts) {
         params_at(pass_at.P, s->P_shift, last_first, cur.v.L.st);
         last.v.L.opt = &in_order;
@@ -1452,13 +1506,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
           CK(cudaStreamWaitEvent(cur.v.L.st, s->ahead_side.join, 0));
           res_state.ahead_work = false;
         }
-        flush_pending_hc_scatter(cur);
-        flush_pending_moe_sum(cur);
-        flush_pending_hc_write(cur);
-        flush_pending_post_conv(cur, true);
-        res_state.x_staged = false;
-        res_state.x_staged_moe_q8 = false;
-        res_state.normed = nullptr;
+        flush_all_pending(cur);
+        res_state.clear_staged();
       }
       paged::decode_dense_acquire(bm, nd.block, cur.v.L.st);
     }
@@ -1466,10 +1515,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
       s->position = pass_at.position + last_first;
       s->P = s->P_shift;
     }
-    at.cur_block = nd.block;
-    if (at.capture && residual16_pass(at)) run_node(at, nd, blk);
-    else ps.p->impl[i]->fn(at, nd, blk);
-    at.cur_block = -1;
+    exec_node(at, i);
     if (blk && at.routed_ahead == std::get_if<MoeBlock>(blk)) at.routed_ahead = nullptr;
     bool moe_fused = false;
     if (const MoeBlock* moe = side_rows_moe(at, i, end, &moe_fused))
@@ -1484,7 +1530,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {
       row_scope.on_step_end(0);
     }
-    if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
+    prof.mark(i);
   }
   if (head) before_node(cur, end, kNoNode);  // the pass's state as the loop leaves it before the tail's first node
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
@@ -1492,10 +1538,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
   kept_context_join(ps);
-  flush_pending_hc_scatter(cur);
-  flush_pending_moe_sum(cur);
-  flush_pending_hc_write(cur);
-  flush_pending_post_conv(cur, true);
+  flush_all_pending(cur);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
   dense_ring_guard.finish();
@@ -1506,28 +1549,12 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
     carry->ahead_work = false;   // (and the ahead stream where it asks)
     carry->fold_work = false;
-    if (segmented) {
-      carry->x_staged = false;
-      carry->x_staged_q8 = false;
-      carry->x_staged_moe_q8 = false;
-      carry->x_staged_moe_mins = false;
-      carry->normed = nullptr;
-    }
+    if (segmented) carry->clear_staged();
   }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
   if (skipped_any) s->head_captured = false;
-  if (!prof) return;
-  CK(cudaEventSynchronize(s->prof_ev[nn]));
-  const std::string phase = ps.round ? "round " + std::to_string(ps.width()) + ": " : "prefill: ";
-  for (size_t i = begin; i < end; ++i) {
-    float ms = 0;
-    CK(cudaEventElapsedTime(&ms, s->prof_ev[i - begin], s->prof_ev[i - begin + 1]));
-    auto& e = s->prof[phase + node_name(ps.p->nodes[i], ps.p->block[i])];
-    e.ms += ms;
-    ++e.calls;
-  }
-  ++s->prof[phase + "(passes)"].calls;
+  prof.finish();
 }
 
 // A layer-major pass (LayerMajor): every node over the sub-passes in turn, each sub-pass a pass of its own rows at its
@@ -1630,16 +1657,7 @@ void forward_layer_major(const Pass& ps) {
     if (const auto* r = std::get_if<RelAttnBlock>(ps.p->block[i])) return r->kv;
     return -1;
   };
-  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(s->st, &cs));
-  const bool prof = s->profile && cs == cudaStreamCaptureStatusNone;
-  if (prof)
-    while (s->prof_ev.size() < nodes + 1) {
-      cudaEvent_t e;
-      CK(cudaEventCreate(&e));
-      s->prof_ev.push_back(e);
-    }
-  if (prof) CK(cudaEventRecord(s->prof_ev[0], s->st));
+  const PassProfiler prof(ps, 0, nodes);
   // Earlier sub-passes write into the same cache a later one reads. A copy launched ahead on another
   // stream (including a different staging parity) could read that range before its producer writes it.
   s->stage_begin({}, st);
@@ -1705,18 +1723,13 @@ void forward_layer_major(const Pass& ps) {
       before(cur, i, j, /*allow_same_span=*/false);
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
-      cur.cur_block = nd.block;
-      if (cur.capture && residual16_pass(cur)) run_node(cur, nd, blk);
-      else ps.p->impl[i]->fn(cur, nd, blk);
-      cur.cur_block = -1;
+      exec_node(cur, i);
       flush_pending_hc_write(cur);  // the next sub-pass's rows run next
       if (row_scope.rows_active()) {
         flush_pending_hc_scatter(cur);
         flush_pending_moe_sum(cur);
       }
-      cur.res->x_staged = false;
-      cur.res->x_staged_moe_q8 = false;
-      cur.res->normed = nullptr;
+      cur.res->clear_staged();
       if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
       if (nd.kind == FLYX_NODE_LOOP_NEXT) row_scope.on_step_end(j);
     }
@@ -1750,24 +1763,12 @@ void forward_layer_major(const Pass& ps) {
           if (nd.kind == FLYX_NODE_TAP) audit::step("tap", nd.block, cur.rows);
           else if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         }
-        cur.cur_block = nd.block;
-        if (cur.capture && residual16_pass(cur)) run_node(cur, nd, blk);
-        else ps.p->impl[i]->fn(cur, nd, blk);
-        cur.cur_block = -1;
+        exec_node(cur, i);
         if (const int kv = pageable ? kv_of(i) : -1; kv >= 0) s->flush_page_layer(kv, s->position, cur.rows);
         if (i == pull_after) paged_pass.issue_next_pull();
       }
-      flush_pending_post_conv(cur, false);
-      flush_pending_hc_write(cur);
-      if (row_scope.rows_active()) {
-        flush_pending_hc_scatter(cur);
-        flush_pending_moe_sum(cur);
-      } else if (cur.res->pending_moe.active) {
-        flush_pending_moe_sum(cur);
-      }
-      cur.res->x_staged = false;
-      cur.res->x_staged_moe_q8 = false;
-      cur.res->normed = nullptr;
+      flush_step_pending(cur, row_scope.rows_active());
+      cur.res->clear_staged();
       paged_pass.end_step();
       row_scope.on_step_end(j);
     }
@@ -1783,8 +1784,7 @@ void forward_layer_major(const Pass& ps) {
     }
     s->position = pos0;
     s->P = P0;
-    if (prof)
-      for (size_t k = i + 1; k <= to; ++k) CK(cudaEventRecord(s->prof_ev[k], s->st));
+    prof.mark_range(i + 1, to);
     i = to;
   }
   bool expert_work = false, ahead_work = false;
@@ -1792,10 +1792,7 @@ void forward_layer_major(const Pass& ps) {
     at(j);
     expert_work = expert_work || res[size_t(j)].expert_work;
     ahead_work = ahead_work || res[size_t(j)].ahead_work;
-    flush_pending_hc_scatter(sub[size_t(j)]);
-    flush_pending_moe_sum(sub[size_t(j)]);
-    flush_pending_hc_write(sub[size_t(j)]);
-    flush_pending_post_conv(sub[size_t(j)], true);
+    flush_all_pending(sub[size_t(j)]);
   }
   s->position = pos0;
   s->P = P0;
@@ -1803,16 +1800,7 @@ void forward_layer_major(const Pass& ps) {
   if (ahead_work) CK(cudaStreamWaitEvent(st, s->ahead_side.join, 0));
   s->stage_end(st);
   if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
-  if (!prof) return;
-  CK(cudaEventSynchronize(s->prof_ev[nodes]));
-  for (size_t i = 0; i < nodes; ++i) {
-    float ms = 0;
-    CK(cudaEventElapsedTime(&ms, s->prof_ev[i], s->prof_ev[i + 1]));
-    auto& e = s->prof["prefill: " + node_name(ps.p->nodes[i], ps.p->block[i])];
-    e.ms += ms;
-    ++e.calls;
-  }
-  ++s->prof["prefill: (passes)"].calls;
+  prof.finish();
 }
 
 }  // namespace
