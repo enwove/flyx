@@ -2069,75 +2069,37 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     std::copy(win_bounds.begin(), win_bounds.end(), meta_host.begin() + (5 * N + n_segs + 1));
     CK(cudaMemcpyAsync(meta, meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, sg.st));
 
-    // Reconstruct device Lin pointers inside a GPU staging slot holding a single contiguous disk blob.
-    auto bind_disk_lin = [&](const VisionLin& vl, unsigned char* dst) -> Lin {
+    // Carve device Lin pointers inside GPU staging slot `dst`, optionally queueing async H2D copies from pinned host.
+    auto bind_staged_lin = [&](const VisionLin& vl, unsigned char* dst, bool copy_host) -> Lin {
       size_t off_s = 0;
-      auto carve = [&](size_t bytes) -> void* {
+      auto carve = [&](size_t bytes, const void* src) -> void* {
         void* q = dst + off_s;
         off_s += align256(bytes);
+        if (copy_host && bytes) CK(cudaMemcpyAsync(q, src, bytes, cudaMemcpyHostToDevice, dma_sg.st));
         return q;
       };
       const size_t ke = size_t(vl.eff_k());
       Lin out{};
-      if (vl.disk_kind == VisionLin::kDiskPacked) {
+      const bool is_packed = copy_host ? vl.w.packed() : (vl.disk_kind == VisionLin::kDiskPacked);
+      const bool is_nvfp4 = copy_host ? (vl.w.q != nullptr) : (vl.disk_kind == VisionLin::kDiskNvfp4);
+      const bool is_bf16 = copy_host ? (vl.w.w != nullptr) : (vl.disk_kind == VisionLin::kDiskBf16);
+      if (is_packed) {
         out.blk.reserve(vl.w.blk.size());
         for (const BlockMat& bm : vl.w.blk) {
           const BlockLayout lo = blocks_layout(bm.dtype);
           const size_t per_row = ke / size_t(lo.values);
           const size_t db = size_t(bm.rows) * per_row * size_t(lo.stride);
           const size_t sb = size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t);
-          auto* d_data = static_cast<uint8_t*>(carve(db));
-          auto* d_scales = static_cast<uint16_t*>(carve(sb));
+          auto* d_data = static_cast<uint8_t*>(carve(db, bm.data));
+          auto* d_scales = static_cast<uint16_t*>(carve(sb, bm.scales));
           out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
         }
-      } else if (vl.disk_kind == VisionLin::kDiskNvfp4) {
-        out.q = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 2));
-        out.s = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 16));
-        out.rs = static_cast<float*>(carve(size_t(vl.N) * sizeof(float)));
-      } else if (vl.disk_kind == VisionLin::kDiskBf16) {
-        out.w = static_cast<bf16*>(carve(size_t(vl.N) * ke * sizeof(bf16)));
-      }
-      return out;
-    };
-
-    // Double-buffered async H2D staging for pinned-host vision linears (0 bytes permanent VRAM).
-    auto stage_host_into = [&](const VisionLin& vl, int slot) -> Lin {
-      unsigned char* dst = stage_base + size_t(slot) * slot_stride;
-      size_t off_s = 0;
-      auto carve = [&](size_t bytes) -> void* {
-        void* q = dst + off_s;
-        off_s += align256(bytes);
-        return q;
-      };
-      const size_t ke = size_t(vl.eff_k());
-      Lin out{};
-      if (vl.w.packed()) {
-        out.blk.reserve(vl.w.blk.size());
-        for (const BlockMat& bm : vl.w.blk) {
-          const BlockLayout lo = blocks_layout(bm.dtype);
-          const size_t per_row = ke / size_t(lo.values);
-          const size_t db = size_t(bm.rows) * per_row * size_t(lo.stride);
-          const size_t sb = size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t);
-          auto* d_data = static_cast<uint8_t*>(carve(db));
-          auto* d_scales = static_cast<uint16_t*>(carve(sb));
-          CK(cudaMemcpyAsync(d_data, bm.data, db, cudaMemcpyHostToDevice, dma_sg.st));
-          if (sb) CK(cudaMemcpyAsync(d_scales, bm.scales, sb, cudaMemcpyHostToDevice, dma_sg.st));
-          out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
-        }
-      } else if (vl.w.q) {
-        const size_t qb = size_t(vl.N) * ke / 2;
-        const size_t sb = size_t(vl.N) * ke / 16;
-        const size_t rsb = size_t(vl.N) * sizeof(float);
-        out.q = static_cast<uint8_t*>(carve(qb));
-        out.s = static_cast<uint8_t*>(carve(sb));
-        out.rs = static_cast<float*>(carve(rsb));
-        CK(cudaMemcpyAsync(out.q, vl.w.q, qb, cudaMemcpyHostToDevice, dma_sg.st));
-        CK(cudaMemcpyAsync(out.s, vl.w.s, sb, cudaMemcpyHostToDevice, dma_sg.st));
-        CK(cudaMemcpyAsync(out.rs, vl.w.rs, rsb, cudaMemcpyHostToDevice, dma_sg.st));
-      } else if (vl.w.w) {
-        const size_t wb = size_t(vl.N) * ke * sizeof(bf16);
-        out.w = static_cast<bf16*>(carve(wb));
-        CK(cudaMemcpyAsync(out.w, vl.w.w, wb, cudaMemcpyHostToDevice, dma_sg.st));
+      } else if (is_nvfp4) {
+        out.q = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 2, vl.w.q));
+        out.s = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 16, vl.w.s));
+        out.rs = static_cast<float*>(carve(size_t(vl.N) * sizeof(float), vl.w.rs));
+      } else if (is_bf16) {
+        out.w = static_cast<bf16*>(carve(size_t(vl.N) * ke * sizeof(bf16), vl.w.w));
       }
       return out;
     };
@@ -2195,9 +2157,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     auto kick_dma = [&](size_t idx) {
       const int s = n_slots == 2 ? int(idx & 1) : 0;
       const VisionLin& vl = *host_lins[idx];
+      if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
+      unsigned char* gpu_dst = stage_base + size_t(s) * slot_stride;
       if (vl.on_disk) {
-        if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
-        unsigned char* gpu_dst = stage_base + size_t(s) * slot_stride;
         const auto [cb, ce] = lin_chunk_range[idx];
         for (size_t c = cb; c < ce; ++c) {
           const int hs = int(c & 1);
@@ -2216,13 +2178,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           }
           disk_io.cv.notify_all();
         }
-        staged[s] = bind_disk_lin(vl, gpu_dst);
-        CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
-      } else {
-        if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
-        staged[s] = stage_host_into(vl, s);
-        CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
       }
+      staged[s] = bind_staged_lin(vl, gpu_dst, /*copy_host=*/!vl.on_disk);
+      CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
     };
 
     size_t h_idx = 0;
@@ -2884,6 +2842,35 @@ std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   return plans;
 }
 
+bool capture_whole_round(flyx_plan* p, flyx_seq* s, const RoundPass& r, bool use_cond,
+                         cudaGraph_t* out_graph, GraphSize* out_size) {
+#if CUDART_VERSION >= 12040
+  if (use_cond) return adaptive_graph::capture(p, s, r, out_graph, out_size);
+#else
+  (void)p;
+  (void)use_cond;
+#endif
+  if (!capture_graph(s->st, [&] { forward(r.ps, r.prefix); copy_ring(s); }, out_graph)) return false;
+  *out_size = graph_size(*out_graph, s->m->graph_prices);
+  return true;
+}
+
+auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key, flyx_seq::RoundGraph rg,
+                       int prefix, const GraphSize& size, uint64_t ggen, uint64_t direct_expert_epoch,
+                       const char* what, int rows) {
+  rg.copy_prefix = prefix;
+  rg.bytes = size.bytes;
+  rg.gather_gen = ggen;
+  rg.expert_base_epoch = direct_expert_epoch;
+  rg.restart_gen = s->restart_gen;
+  rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
+  auto it = s->graph.emplace(key, std::move(rg)).first;
+  s->graph_held += size.bytes;
+  note_graph(s, size);
+  say_graph(s->m, what, rows, key.second, size);
+  return it;
+}
+
 }  // namespace
 
 bool prewarm_round_graph(flyx_seq* s) {
@@ -2916,39 +2903,16 @@ bool prewarm_round_graph(flyx_seq* s) {
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       Captured c;
       GraphSize size{};
-      bool captured = false;
       const bool use_cond = r.device_stops;
-#if CUDART_VERSION >= 12040
-      if (use_cond) {
-        captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
-      } else
-#endif
-      {
-        captured = capture_graph(s->st, [&] {
-          forward(r.ps, r.prefix);
-          copy_ring(s);
-        }, &c.graph);
-        if (captured) size = graph_size(c.graph, m->graph_prices);
-      }
-      if (!captured) continue;
+      if (!capture_whole_round(p, s, r, use_cond, &c.graph, &size)) continue;
       plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either,
                    size.extra_graph_segs, size.extra_fork_segs, size.forks);
       if (s->graph_held + size.bytes > active_graph_keep(*s)) return false;  // none gives way to one not run yet
-      cudaGraphExec_t exec = nullptr;
-      if (!instantiate(c, &exec, m)) continue;
-      if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
       flyx_seq::RoundGraph rg{};
-      rg.exec = exec;
-      rg.copy_prefix = r.prefix;
-      rg.bytes = size.bytes;
-      rg.gather_gen = ggen;
-      rg.expert_base_epoch = direct_expert_epoch;
-      rg.restart_gen = s->restart_gen;
-      rg.layout_gen = m->layout_gen.load(std::memory_order_relaxed);
-      s->graph.emplace(r.key, std::move(rg));
-      s->graph_held += size.bytes;
-      note_graph(s, size);
-      say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
+      if (!instantiate(c, &rg.exec, m)) continue;
+      if (cudaGraphUpload(rg.exec, s->st) != cudaSuccess) cudaGetLastError();
+      store_round_graph(s, r.key, std::move(rg), r.prefix, size, ggen, direct_expert_epoch,
+                        use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows);
       return true;
     }
   } catch (const std::exception&) {
@@ -3117,23 +3081,22 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       copy_ring(s);
     };
     uint64_t direct_expert_epoch = 0;
-    const bool missing = it == s->graph.end();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       bool failed = false;
-      GraphSize size{};
-      bool captured = false;
       // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
       // bodies: an adaptive round that cannot stop on the device (launched as that changed) runs whole, captured as
       // any round.
       const bool use_cond = device_stops && !segmented;
-      if (segmented) {
+      {
+        GraphSize size{};
         std::vector<CapturedSegment> captured_segs;
-        captured = capture_segmented_round(s, r, plan_segs, &captured_segs, &size);
-        if (!captured) {
+        Captured c;
+        if (!(segmented ? capture_segmented_round(s, r, plan_segs, &captured_segs, &size)
+                        : capture_whole_round(p, s, r, use_cond, &c.graph, &size))) {
           failed = true;
         } else {
           plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
@@ -3146,64 +3109,14 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                            double(s->graph_held) / 1048576.0, active_graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else {
-            std::vector<flyx_seq::RoundGraph::Segment> execs;
-            if (instantiate_segmented_round(captured_segs, &execs, s->m)) {
-              flyx_seq::RoundGraph rg{};
-              rg.segs = std::move(execs);
-              rg.copy_prefix = prefix;
-              rg.bytes = size.bytes;
-              rg.gather_gen = ggen;
-              rg.expert_base_epoch = direct_expert_epoch;
-              rg.restart_gen = s->restart_gen;
-              rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
-              it = s->graph.emplace(key, std::move(rg)).first;
-              s->graph_held += size.bytes;
-              note_graph(s, size);
-              say_graph(s->m, "segmented round", ps.rows, key.second, size);
+            flyx_seq::RoundGraph rg{};
+            if (segmented ? instantiate_segmented_round(captured_segs, &rg.segs, s->m)
+                          : instantiate(c, &rg.exec, s->m)) {
+              it = store_round_graph(s, key, std::move(rg), prefix, size, ggen, direct_expert_epoch,
+                                     segmented ? "segmented round" : (use_cond ? "adaptive round" : "round"), ps.rows);
             } else {
               failed = true;
             }
-          }
-        }
-      } else {
-        cudaGraphExec_t exec = nullptr;
-        Captured c;
-#if CUDART_VERSION >= 12040
-        if (use_cond) {
-          captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
-        } else
-#endif
-        {
-          captured = capture_graph(s->st, record, &c.graph);
-          if (captured) size = graph_size(c.graph, s->m->graph_prices);
-        }
-        if (!captured) {
-          failed = true;
-        } else {
-          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
-                       size.extra_graph_segs, size.extra_fork_segs, size.forks);
-          if (!make_graph_room(s, size.bytes)) {
-            s->graph_retry = s->seq_no + kGraphRecent;
-            if (s->m->verbose && !s->graph_short)
-              std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
-                                   "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
-                           double(s->graph_held) / 1048576.0, active_graph_keep(*s) / 1048576.0);
-            s->graph_short = true;
-          } else if (instantiate(c, &exec, s->m)) {
-            flyx_seq::RoundGraph rg{};
-            rg.exec = exec;
-            rg.copy_prefix = prefix;
-            rg.bytes = size.bytes;
-            rg.gather_gen = ggen;
-            rg.expert_base_epoch = direct_expert_epoch;
-            rg.restart_gen = s->restart_gen;
-            rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
-            it = s->graph.emplace(key, std::move(rg)).first;
-            s->graph_held += size.bytes;
-            note_graph(s, size);
-            say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
-          } else {
-            failed = true;
           }
         }
       }
