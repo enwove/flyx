@@ -127,8 +127,8 @@ int main() {
   check_request_plans();
   check_copy_words();
   // Measured host_keep: zero hardcoded RAM fractions (does not scale as total/16 across 16..256 GiB),
-  // physical cold-start floor (watermark_headroom + exec_ws + load_runtime_growth), Linux CmaFree exclusion,
-  // nested cgroup v2 cap, Windows accounting, lazy K/V non-double-count, retry-safe observe_lower,
+  // physical cold-start floor (watermark_headroom + exec_ws), Linux CmaFree exclusion,
+  // nested cgroup v2 cap, Windows accounting, lazy K/V non-double-count,
   // downward healing, v2 key validation, corrupt cache rejection, and concurrent atomic persistence.
   {
     os::HostMemory m32, m128, m256;
@@ -146,8 +146,7 @@ int main() {
 
     plan::HostKeepProfile cold;
     cold.exec_working_set = 300 * kMiB;
-    cold.load_runtime_growth = 420 * kMiB;
-    const uint64_t expected_cold = 64 * kMiB + 300 * kMiB + 420 * kMiB;
+    const uint64_t expected_cold = 64 * kMiB + 300 * kMiB;
     check(plan::physical_host_floor(m32, cold) == 64 * kMiB + 300 * kMiB &&
               plan::host_keep(m32, cold) == expected_cold &&
               plan::host_keep(m128, cold) == expected_cold &&
@@ -239,16 +238,6 @@ int main() {
             "an explicit zero reserve still leaves previously reserved bytes untouched");
       check(plan::ple_host_room({}, 0, -1) == 0, "unknown host memory cannot admit a PLE table");
 
-      // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup_kernel flat while reducing cgroup_kernel_reclaimable
-      // by 6 GiB (live kernel grows by 6 GiB); observe_open still detects cgroup_kernel_accounted.
-      os::HostMemory after_reuse = warm;
-      after_reuse.cgroup_kernel_reclaimable -= 6 * kGiB;
-      after_reuse.cgroup_pinnable_available -= 6 * kGiB;
-      after_reuse.host_available -= 6 * kGiB;
-      plan::HostKeepProfile cold_detect;
-      check(plan::observe_open(&cold_detect, warm, after_reuse, 6 * kGiB, 0) && cold_detect.cgroup_kernel_accounted,
-            "warm driver pool: observe_open detects cgroup_kernel_accounted when cuMemCreate reuses pool in place");
-
       const auto budget = plan::kv_host_budget(warm, -1, 0, -1, p_warm);
       const auto cpu = plan::kv_host_budget(warm, 0, 0, -1, p_warm);
       const auto fixed = plan::kv_host_budget(warm, 5 * kGiB, 0, -1, p_warm);
@@ -258,7 +247,7 @@ int main() {
       check(fixed.total == 5 * kGiB && fixed.pageable == fixed.total, "an explicit cap applies to both budgets");
     }
 
-    // Cgroup v2 kernel-accounted pinned memory detection (at open and first session) and cgroup ceiling.
+    // Cgroup v2 kernel-accounted pinned memory detection (at first session) and cgroup ceiling.
     os::HostMemory cg_before = m128;
     cg_before.cgroup_v2 = true;
     cg_before.cgroup_limit = 30 * kGiB;
@@ -302,40 +291,6 @@ int main() {
     check(cg_budget < raw_cg_spare && cg_budget > raw_cg_spare - 512 * kMiB && cg_budget < cg_before.cgroup_limit,
           "cgroup v2 kernel-accounted host caps K/V to cgroup pinnable room minus measured keep and pin overhead");
 
-    // observe_open detects cgroup v2 kernel accounting and pin overhead on Load #1 from offloaded weights,
-    // and observe_lower tracks per-attempt open + lower without summing across retries!
-    {
-      os::HostMemory bo = cg_before, ao = cg_before;
-      const uint64_t off_pin = 6 * kGiB;
-      ao.cgroup_kernel += off_pin;
-      ao.cgroup_current += off_pin + 128 * kMiB;
-      ao.process_anon += 128 * kMiB;
-      ao.host_available -= off_pin + 128 * kMiB + (off_pin * 10) / 1000;
-      plan::HostKeepProfile load1;
-      load1.exec_working_set = 300 * kMiB;
-      check(plan::observe_open(&load1, bo, ao, off_pin, 0) && load1.cgroup_kernel_accounted &&
-                load1.load_runtime_growth == 128 * kMiB &&
-                load1.pin_overhead_ppm >= 9000 && load1.pin_overhead_ppm <= 11000,
-            "observe_open detects cgroup v2 kernel accounting, open runtime growth, and pin overhead on Load #1");
-      os::HostMemory al = ao;
-      al.process_anon += 200 * kMiB;
-      al.cgroup_anon += 200 * kMiB;
-      al.cgroup_current += 200 * kMiB;
-      plan::observe_lower(&load1, ao, al);
-      check(load1.load_runtime_growth == 328 * kMiB,
-            "observe_lower combines current attempt open + lower growth (328 MiB)");
-      // Same-open re-lower (give_back / widen_prefill) and fresh retry open + lower must NOT sum across retries!
-      plan::observe_lower(&load1, ao, al);
-      check(load1.load_runtime_growth == 328 * kMiB,
-            "repeated observe_lower in same open does not accumulate via +=");
-      plan::observe_open(&load1, bo, ao, off_pin, 0);
-      plan::observe_lower(&load1, ao, al);
-      plan::observe_open(&load1, bo, ao, off_pin, 0);
-      plan::observe_lower(&load1, ao, al);
-      check(load1.load_runtime_growth == 328 * kMiB,
-            "multi-retry open + lower keeps peak single-attempt growth (328 MiB, not 928 MiB)");
-    }
-
     // Windows-shaped HostMemory: min_free=0, watermark_headroom=0, process_shmem=0, pinned allocations appear in
     // PrivateWorkingSetSize (process_anon), shared DLL/exe working set in process_file.
     {
@@ -350,23 +305,13 @@ int main() {
       check(win_prof.exec_working_set == 180 * kMiB && plan::physical_host_floor(win_before, win_prof) == 180 * kMiB,
             "Windows physical_host_floor preserves executable/DLL working set");
 
-      // observe_open with 6 GiB pinned offloaded weights raising PrivateWorkingSetSize (process_anon, shmem=0):
-      os::HostMemory win_after_open = win_before;
-      win_after_open.process_anon += 6 * kGiB + 140 * kMiB;
-      win_after_open.process_rss += 6 * kGiB + 140 * kMiB;
-      win_after_open.host_available -= 6 * kGiB + 140 * kMiB;
-      win_after_open.available = win_after_open.host_available;
-      plan::observe_open(&win_prof, win_before, win_after_open, 6 * kGiB, 0);
-      check(win_prof.load_runtime_growth == 140 * kMiB,
-            "Windows observe_open subtracts pinned weights from process_anon instead of inflating load_runtime_growth");
-
       // observe_first_session with 10 GiB mapped K/V raising PrivateWorkingSetSize (process_anon, shmem=0):
-      os::HostMemory win_after_sess = win_after_open;
+      os::HostMemory win_after_sess = win_before;
       win_after_sess.process_anon += 10 * kGiB + 210 * kMiB;
       win_after_sess.process_rss += 10 * kGiB + 210 * kMiB;
       win_after_sess.host_available -= 10 * kGiB + 210 * kMiB;
       win_after_sess.available = win_after_sess.host_available;
-      check(plan::observe_first_session(&win_prof, win_after_open, win_after_sess, 10 * kGiB, 10 * kGiB) &&
+      check(plan::observe_first_session(&win_prof, win_before, win_after_sess, 10 * kGiB, 10 * kGiB) &&
                 win_prof.has_measurement && win_prof.measured_extra == 210 * kMiB,
             "Windows observe_first_session subtracts mapped K/V from process_anon instead of recording 10.2 GiB extra");
     }
@@ -466,7 +411,7 @@ int main() {
     // Hybrid pinned + lazy pageable session where planned_in_proc > mapped (e.g. 2 GiB mapped + 6 GiB lazy pageable):
     // when mapped is counted in process counters and only part of the lazy pageable budget is faulted (e.g. 4.5 GiB,
     // so p_delta = 6.5 GiB lies in (planned_in_proc, planned_in_proc + mapped / 2)), measured_extra must stay 0 on
-    // both Linux and Windows (never miscounting up to mapped / 2 as extra). Same for observe_open with hybrid weights.
+    // both Linux and Windows (never miscounting up to mapped / 2 as extra).
     {
       constexpr uint64_t kMapped = 2 * kGiB;
       constexpr uint64_t kPageable = 6 * kGiB;
@@ -499,11 +444,6 @@ int main() {
       check(plan::observe_first_session(&p_hyb_extra, hyb_base, hyb_extra, kTotal, kMapped) &&
                 p_hyb_extra.measured_extra == 250 * kMiB,
             "hybrid planned_in_proc > mapped still measures real overshoot above total planned bytes");
-
-      plan::HostKeepProfile p_hyb_open;
-      plan::observe_open(&p_hyb_open, hyb_base, hyb_win, kMapped, kPageable);
-      check(p_hyb_open.load_runtime_growth == 0,
-            "hybrid observe_open with pageable > pinned does not miscount pinned/2 into load_runtime_growth");
 
       // GPU-only session (planned_host_bytes == 0) must not modify or heal down a cached profile.
       plan::HostKeepProfile p_gpu_only;

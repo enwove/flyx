@@ -115,7 +115,6 @@ constexpr auto kCharClass = make_char_class();
 constexpr auto kHexVal = make_hex_val();
 
 inline bool ws(uint8_t c) { return kCharClass[c] == 1; }
-inline bool delim(uint8_t c) { return kCharClass[c] == 2; }
 inline bool regular(uint8_t c) { return kCharClass[c] == 0; }
 inline int hexval(uint8_t c) { return kHexVal[c]; }
 

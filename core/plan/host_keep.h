@@ -21,8 +21,6 @@ namespace flyx::plan {
 // Transient per-load fields (ground the cold-start floor before a measurement exists):
 // - exec_working_set: file-backed executable/shared-library RSS sampled before mapping model weights, which
 //   MemAvailable and cgroup_available treat as reclaimable even though evicting it thrashes or OOMs the process.
-// - load_runtime_growth: peak non-weight anonymous + shared runtime growth observed across open() + lower_and_time()
-//   for any single load attempt (retries replace the attempt's counters instead of summing across attempts).
 struct HostKeepProfile {
   bool has_measurement = false;
   uint64_t measured_extra = 0;
@@ -30,9 +28,6 @@ struct HostKeepProfile {
   bool cgroup_kernel_accounted = false;
 
   uint64_t exec_working_set = 0;
-  uint64_t load_runtime_growth = 0;
-  uint64_t attempt_open_growth = 0;
-  uint64_t attempt_lower_growth = 0;
 };
 
 struct SessionObservation {
@@ -47,7 +42,7 @@ struct SessionObservation {
 uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& profile);
 
 // Host bytes kept free for the kernel, executable working set, and post-plan runtime/first-request growth:
-//   physical_host_floor(mem, profile) + (profile.has_measurement ? profile.measured_extra : profile.load_runtime_growth).
+//   physical_host_floor(mem, profile) + (profile.has_measurement ? profile.measured_extra : 0).
 uint64_t host_keep(const os::HostMemory& mem, const HostKeepProfile& profile);
 
 // The host bytes kept free: `ram_reserve` where it is given (>= 0), else host_keep().
@@ -77,16 +72,6 @@ uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram
 
 // Extract the process/cgroup file-backed executable working set from a snapshot taken before mapping model weights.
 uint64_t sample_exec_working_set(const os::HostMemory& before_model);
-
-// Update transient and cgroup-accounting signals across backend open() (with known offloaded weight bytes).
-// Resets per-attempt lower growth so retries never accumulate across attempts.
-// Returns true if observed fields (cgroup_kernel_accounted or pin_overhead_ppm) changed materially.
-bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
-                  uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes);
-
-// Update cold-start runtime growth across lower_and_time() (CUDA graphs, workspaces, driver init) for the current
-// attempt without summing across retries.
-void observe_lower(HostKeepProfile* profile, const os::HostMemory& before_lower, const os::HostMemory& after_lower);
 
 // Measure first-session + first-request host growth past `planned_host_bytes` (of which `planned_mapped_bytes` is
 // device-mapped) by comparing `after_peak` directly against `before_alloc` (so lazy checkpoints and pageable K/V

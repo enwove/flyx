@@ -871,9 +871,7 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
     out.device_bytes = usable_base > non_pool_need ? std::max<uint64_t>(1, usable_base - non_pool_need) : 1;
   }
   if (in.pinned_cap_bytes > 0) {
-    const uint64_t reusable = std::min(
-        in.pinned_usage_bytes,
-        saturating_add(in.live_paged_pinned_bytes, in.reclaimable_pinned_bytes));
+    const uint64_t reusable = std::min(in.pinned_usage_bytes, in.live_paged_pinned_bytes);
     const uint64_t non_weight_pinned =
         saturating_add(in.pinned_usage_bytes - reusable, in.pending_session_pinned_host_bytes);
     out.pinned_bytes = in.pinned_cap_bytes > non_weight_pinned
@@ -881,8 +879,7 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
                            : 1;
   }
   if (in.ram_available_bytes > 0) {
-    const uint64_t total_ram_pool = saturating_add(
-        saturating_add(in.ram_available_bytes, in.legacy_freed_host_bytes), in.live_paged_host_bytes);
+    const uint64_t total_ram_pool = saturating_add(in.ram_available_bytes, in.live_paged_host_bytes);
     // What the host keeps free (the kernel's watermark, the executable's pages, the runtime's growth past its plan,
     // or --ram-reserve) is no weight's, as the K/V tier and the PLE table leave it (host_room_for).
     const uint64_t ram_need = saturating_add(in.pending_session_pinned_host_bytes, in.ram_keep_bytes);
