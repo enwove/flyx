@@ -340,16 +340,19 @@ __global__ void __launch_bounds__(32 * kWarps)
 #endif
 }
 
+// False (nothing launched) where the device refuses the block's shared memory, which at both head dims is past the
+// 48 KB a block has without opting in.
 template <int HD>
-void launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
+bool launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
             const float* gate, int ld_gate, const Out& out, int ld_out, cudaStream_t st, const FlashWindow& win,
             const FlashSplit& split) {
   auto kernel = k_flash_gqa_fp8<HD>;
   constexpr size_t smem = kSmemFp8<HD>;
-  static const bool attr = set_dynamic_smem(kernel, smem);
-  (void)attr;
+  static const bool fits = set_dynamic_smem(kernel, smem);
+  if (!fits) return false;
   kernel<<<dim3(nkv, ceil_div(rows * (nh / nkv), kWarps * kQueries), split.count), 32 * kWarps, smem, st>>>(
       q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
+  return true;
 }
 }  // namespace
 
@@ -359,9 +362,9 @@ bool attention_flash_fp8(const float* q, KvRef kv, int nh, int nkv, int hd, int 
   if (!opts(L).flash_fp8 || !kv.fp8() || (hd != 128 && hd != 256) || nkv <= 0 || nh % nkv || win.sinks ||
       win.sliding || win.ring)
     return false;
-  if (hd == 256) launch<256>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, L.st, win, split);
-  else launch<128>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, L.st, win, split);
-  return true;
+  if (hd == 256)
+    return launch<256>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, L.st, win, split);
+  return launch<128>(q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, L.st, win, split);
 }
 
 }  // namespace flyx::cuda

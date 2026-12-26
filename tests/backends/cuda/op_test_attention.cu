@@ -1324,7 +1324,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
     LF.opt = &fo;
     const float sc = float(1.0 / std::sqrt(hd));
     const std::string what = "attention, fp8 cache, FP8 tensor cores " + tag;
-    if (!attention_flash(dq, kv, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dout, nh * hd, LF)) {
+    // k_flash_gqa_fp8 itself (attention_flash gives a pass it refuses to k_flash_gqa_scaled): every GPU of sm_89 and
+    // later lets its block have its shared memory.
+    if (!attention_flash_fp8(dq, kv, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, Out{dout, nullptr, nullptr},
+                             nh * hd, LF, 0, FlashWindow{}, FlashSplit{})) {
       std::printf("  FAIL %s: refused\n", what.c_str());
       ++g_fail;
       return;
