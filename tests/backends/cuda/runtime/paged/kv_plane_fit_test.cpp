@@ -345,7 +345,8 @@ void owner_degenerate() {
 }
 
 // The spans a cache's first positions take of one plane object (kv_plane_spans): each stacked cache's rows from its
-// layer's start (a drafter's layers, a layer's bytes apart), then an fp8 cache's scales from its scale plane.
+// layer's start (a drafter's layers, a layer's bytes apart), then a scaled cache's scales per layer from its scale
+// plane's start (explicit scale_layer_bytes or derived from layer_bytes / plane_row).
 void plane_spans() {
   using Spans = std::vector<std::pair<size_t, size_t>>;
   constexpr size_t kRow = 256, kSlots = 100, kUsed = 10;
@@ -356,6 +357,27 @@ void plane_spans() {
   kv_plane_spans(1, kSlots * kFp8.plane_row, kUsed, kFp8.plane_row, kSlots * kFp8.plane_row, kFp8.scale_row, out);
   check(out == Spans{{0, kUsed * kFp8.plane_row}, {kSlots * kFp8.plane_row, kUsed * kFp8.scale_row}},
         "spans: an fp8 cache's data, then its scales from the scale plane's start");
+  // Stacked scaled drafter caches (FP8 & NVFP4, 3 layers): 3 data spans followed by 3 scale spans, both with default
+  // derived scale_layer_bytes and explicit scale_layer_bytes.
+  for (const Layout& l : {kFp8, kNvfp4}) {
+    const size_t dlb = kSlots * l.plane_row, slb = kSlots * l.scale_row, soff = 3 * dlb;
+    const Spans want{{0, kUsed * l.plane_row},       {dlb, kUsed * l.plane_row},       {2 * dlb, kUsed * l.plane_row},
+                     {soff, kUsed * l.scale_row},    {soff + slb, kUsed * l.scale_row},
+                     {soff + 2 * slb, kUsed * l.scale_row}};
+    kv_plane_spans(3, dlb, kUsed, l.plane_row, soff, l.scale_row, out);
+    check(out == want, std::string(l.label()) + "spans: 3 stacked scaled layers emit 3 data + 3 scale spans (derived)");
+    kv_plane_spans(3, dlb, kUsed, l.plane_row, soff, l.scale_row, out, slb);
+    check(out == want, std::string(l.label()) + "spans: 3 stacked scaled layers emit 3 data + 3 scale spans (explicit)");
+    // Stacked own-layout fit & live check (slots = layers * cap, ring = true as own_planes checks stacked caches).
+    const size_t total_slots = 3 * kSlots;
+    const KvPlaneObject rec = object(l, total_slots, granules(total_slots * l.row_all()));
+    const KvPlanesFit fit = fit_kv_planes_own(&rec, &rec, int64_t(total_slots), l.plane_row, true, l.scale_row);
+    check(fit.bound && fit.k.slots == total_slots && fit.k.scale_off == soff,
+          std::string(l.label()) + "stacked own fit: scale plane sits after all 3 layers' data");
+    check(kv_plane_live(rec.logical_bytes, total_slots, l.plane_row, true, l.scale_row, true) &&
+              !kv_plane_live(rec.logical_bytes + l.row_all(), total_slots, l.plane_row, true, l.scale_row, true),
+          std::string(l.label()) + "stacked own live: requires exact total slots");
+  }
   kv_plane_spans(2, kSlots * kRow, kUsed, kRow, 0, kFp8.scale_row, out);
   check(out.size() == 2, "spans: no scale plane without its offset");
   kv_plane_spans(2, kSlots * kRow, 0, kRow, 0, 0, out);

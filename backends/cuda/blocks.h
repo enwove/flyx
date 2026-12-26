@@ -130,7 +130,7 @@ struct Adapters {
 // layers, written by one kernel).  Positional: rollback only moves the position.
 struct KvSpec {
   int layers = 1, nkv = 0, hd = 0;
-  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // binary16, FP8, or NVFP4 (one cache only)
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // binary16, FP8, or NVFP4
   bool draft = false;  // only drafting reads it (the MTP layer's): on the device, never in tiers
   int window = 0;      // >0: sliding-window ring cache kept on device (never tiered)
   bool sparse = false;
@@ -759,15 +759,17 @@ using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock,
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {
-  void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), or e4m3 (fp8)
+  void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), FP8 (e4m3), or NVFP4 (packed row)
   float *ks = nullptr, *vs = nullptr;
-  size_t layer_stride = 0;          // elements between stacked caches
+  size_t layer_slots = 0;           // positions per stacked cache (cap, or ring when ring > 0)
   int layers = 1;                   // stacked caches (a drafter's layers): KvSpec::layers
   // Rows past a round's own that its drafter's block writes (draft_ref; runner.cpp round_end): the positions a round's
   // planes must hold past its rows.  0 for a cache only the target's rows write.
   int lead_rows = 0;
-  // Bytes between stacked caches: a stacked cache is binary16 (loader/bind.cpp), its layers layer_stride kv16 apart.
-  size_t layer_bytes() const { return layer_stride * sizeof(kv16); }
+  // Bytes (data) and floats/bytes (scales) between stacked caches in k/v and ks/vs.
+  size_t layer_bytes() const { return layer_slots * row; }
+  size_t scale_layer_stride() const { return layer_slots * size_t(nkv); }
+  size_t scale_layer_bytes() const { return scale_layer_stride() * sizeof(float); }
   // In tiers: positions [device_positions, cap) of k and v are page-locked host memory. vk and vv
   // are views of them, the same device memory before device_positions and past it a device staging the sequence's
   // caches share; stage() copies the host part there for the attention that reads the views next (null: one tier).
@@ -885,8 +887,29 @@ struct KvBuf {
                               reinterpret_cast<float*>(to.kqs), reinterpret_cast<float*>(to.vqs), nkv};
     kv_stage(kq, to.kq, vq, to.vq, q_group, from, end, P, 0, span, part, blocks, st, 16, grids);
   }
-  kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
-  kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }
+  void* k_layer(int layer = 0) const {
+    return k ? static_cast<uint8_t*>(k) + size_t(layer) * layer_bytes() : nullptr;
+  }
+  void* v_layer(int layer = 0) const {
+    return v ? static_cast<uint8_t*>(v) + size_t(layer) * layer_bytes() : nullptr;
+  }
+  float* ks_layer(int layer = 0) const { return ks ? ks + size_t(layer) * scale_layer_stride() : nullptr; }
+  float* vs_layer(int layer = 0) const { return vs ? vs + size_t(layer) * scale_layer_stride() : nullptr; }
+  kv16* k16(int layer = 0) const { return static_cast<kv16*>(k_layer(layer)); }
+  kv16* v16(int layer = 0) const { return static_cast<kv16*>(v_layer(layer)); }
+  DraftCtxCache draft_ctx_cache() const {
+    DraftCtxCache c;
+    c.k = k;
+    c.v = v;
+    c.ks = ks;
+    c.vs = vs;
+    c.layer_bytes = layer_bytes();
+    c.scale_layer_stride = scale_layer_stride();
+    c.ring = ring;
+    c.fmt = fmt;
+    c.host_writes = paged_kv_host_read;
+    return c;
+  }
   // Class 2 (paged K/V & KV draft indexer): table ids, byte offsets, host-read flags, and lazy materialization
   // watermark for step-level pointer rebinding into the streaming arena / shared pool / pinned host backing.
   int paged_visit = -1;
@@ -913,11 +936,15 @@ struct KvBuf {
 
   KvRef draft_ref(int layer) const {
     KvRef r;
-    r.saturate = true;  // a block drafter's binary16 cache, including a sliding-window ring
-    r.k = k16(layer);
-    r.v = v16(layer);
+    r.fmt = fmt;
+    r.saturate = fmt == kv_storage::KvFormat::binary16;  // binary16 block drafter caches saturate at +-65504
+    r.k = k_layer(layer);
+    r.v = v_layer(layer);
+    r.ks = ks_layer(layer);
+    r.vs = vs_layer(layer);
     r.ring = ring;
     r.sink = sink;
+    r.host_writes = paged_kv_host_read;
     return r;
   }
 };

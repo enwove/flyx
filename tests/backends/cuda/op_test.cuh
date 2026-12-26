@@ -534,6 +534,7 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
 void test_flash_sums_range(int hd, bool nvfp4);
 void test_attention_tree(int hd, int nh, int nkv, int ctx);
 void test_kv16_saturation();
+void test_draft_ctx_kv_quantized();
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt);
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8);
 void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx);

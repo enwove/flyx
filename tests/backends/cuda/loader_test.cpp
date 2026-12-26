@@ -1398,10 +1398,46 @@ void drafter_dimensions() {
   b.dspine.code = 256;
   b.dspine.rank = kDSpineMaxRank;
   std::string why;
-  require(supported(&m, b, &why), "the widest portable DSpine rank opens");
+  require(b.kv == -1 && m.states.kv.empty() && supported(&m, b, &why),
+          "the widest portable DSpine rank opens (default kv=-1 with empty states.kv)");
   b.dspine.rank += 8;
   require(!supported(&m, b, &why), "a rank beyond portable shared memory is refused");
   b.dspine.rank = 128;
+
+  // supported(DFlashBlock) with populated scaled KvSpec: accepts supported shapes/options and refuses incompatible ones.
+  for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    DFlashBlock df;
+    df.hidden = df.target_hidden = 64;
+    df.nh = 8, df.nkv = 2, df.hd = 64;
+    df.n_taps = 1, df.block = 4, df.sel_topk = 4, df.kv = 0, df.window = 0;
+    flyx_bmodel m_ok;
+    m_ok.hidden = 64;
+    m_ok.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 full-context cache accepted");
+    df.window = 1024;
+    m_ok.states.kv[0].window = 1024;
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 sliding-window cache accepted with rows_mma");
+
+    BackendOptions cores;
+    cores.kernels.rows_mma = false;
+    flyx_bmodel m_cores(cores);
+    m_cores.hidden = 64;
+    m_cores.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 1024});
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 sliding-window cache refused without rows_mma");
+    df.window = 0;
+    m_cores.states.kv[0].window = 0;
+    require(supported(&m_cores, df, &why), "supported: scaled DFlash2 full-context GQA shape accepted without rows_mma");
+    df.nh = 24;  // G = 12: not in gqa_compiled
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 G=12 refused without rows_mma");
+    df.nh = 8;
+
+    BackendOptions per_head;
+    per_head.kernels.attention = kAttnPerHead;
+    flyx_bmodel m_ph(per_head);
+    m_ph.hidden = 64;
+    m_ph.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(!supported(&m_ph, df, &why), "supported: scaled DFlash2 cache refused under attention=head");
+  }
   DFlashLayer l;
   l.attn_proj.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, 1, true}};
   m.blocks = {b, l};
@@ -1746,39 +1782,90 @@ void nvfp4_cache_shapes_and_refusals() {
               (std::string("NVFP4 qsa_host_bytes_per_position refuses ") + bad + ": " + api->last_error()).c_str());
     }
   }
-  // bind_states: target global -> nvfp4, DFlash2/EAGLE-4 -> binary16, MTP -> nvfp4 unless draft_kv16.
+  // bind_states: target global, multi-layer DFlash2 / DSpine, and MTP follow FP8 / NVFP4 when supported (unless
+  // draft_kv16), while EAGLE-4, DSpark, unsupported shapes, and incompatible options fall back to binary16.
   {
-    flyx_state states[4]{};
+    flyx_state states[6]{};
     // 0: target global
     states[0].kind = FLYX_STATE_KV, states[0].layers = 1, states[0].n_kv = 2, states[0].head_dim = 128, states[0].draft = 0;
-    // 1: DFlash2 drafter
-    states[1].kind = FLYX_STATE_KV, states[1].layers = 1, states[1].n_kv = 2, states[1].head_dim = 128, states[1].draft = 1;
+    // 1: multi-layer DFlash2 drafter (full context)
+    states[1].kind = FLYX_STATE_KV, states[1].layers = 4, states[1].n_kv = 2, states[1].head_dim = 128, states[1].draft = 1;
     // 2: EAGLE-4 drafter
     states[2].kind = FLYX_STATE_KV, states[2].layers = 1, states[2].n_kv = 2, states[2].head_dim = 128, states[2].draft = 1;
     // 3: MTP draft layer
     states[3].kind = FLYX_STATE_KV, states[3].layers = 1, states[3].n_kv = 2, states[3].head_dim = 128, states[3].draft = 1;
-    flyx_block blks[3]{};
-    blks[0].kind = FLYX_BLOCK_DFLASH2, blks[0].dflash2.kv = 1;
+    // 4: multi-layer DSpine drafter
+    states[4].kind = FLYX_STATE_KV, states[4].layers = 3, states[4].n_kv = 2, states[4].head_dim = 64, states[4].draft = 1;
+    // 5: DSpark layer
+    states[5].kind = FLYX_STATE_KV, states[5].layers = 1, states[5].n_kv = 2, states[5].head_dim = 128, states[5].draft = 1;
+
+    flyx_block blks[5]{};
+    blks[0].kind = FLYX_BLOCK_DFLASH2, blks[0].dflash2.kv = 1, blks[0].dflash2.n_heads = 16, blks[0].dflash2.n_kv = 2,
+    blks[0].dflash2.head_dim = 128, blks[0].dflash2.window = 0;
     blks[1].kind = FLYX_BLOCK_EAGLE4, blks[1].eagle4.kv = 2;
     blks[2].kind = FLYX_BLOCK_ATTN, blks[2].attn.kv = 3, blks[2].attn.n_heads = 16, blks[2].attn.n_kv = 2,
     blks[2].attn.head_dim = 128;
+    blks[3].kind = FLYX_BLOCK_DSPINE, blks[3].dspine.kv = 4, blks[3].dspine.n_heads = 8, blks[3].dspine.n_kv = 2,
+    blks[3].dspine.head_dim = 64, blks[3].dspine.window = 0;
+    blks[4].kind = FLYX_BLOCK_DSPARK_LAYER, blks[4].dspark_layer.kv = 5;
     flyx_model_desc d{};
-    d.states = states, d.n_states = 4, d.blocks = blks, d.n_blocks = 3;
+    d.states = states, d.n_states = 6, d.blocks = blks, d.n_blocks = 5;
 
-    flyx_bmodel m;
-    m.kv_format = kv_storage::KvFormat::nvfp4;
-    bind_states(&m, d);
-    require(m.states.kv.size() == 4 && m.states.kv[0].nvfp4() && !m.states.kv[1].scaled() &&
-                !m.states.kv[2].scaled() && m.states.kv[3].nvfp4(),
-            "bind_states: target & MTP take NVFP4 while DFlash2/EAGLE-4 stay binary16");
+    for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+      flyx_bmodel m;
+      m.kv_format = fmt;
+      bind_states(&m, d);
+      require(m.states.kv.size() == 6 && m.states.kv[0].fmt == fmt && m.states.kv[1].fmt == fmt &&
+                  !m.states.kv[2].scaled() && m.states.kv[3].fmt == fmt && m.states.kv[4].fmt == fmt &&
+                  !m.states.kv[5].scaled(),
+              "bind_states: target, stacked DFlash2/DSpine & MTP take scaled KV while EAGLE-4/DSpark stay binary16");
 
-    BackendOptions d16;
-    d16.draft_kv16 = true;
-    flyx_bmodel m16(d16);
-    m16.kv_format = kv_storage::KvFormat::nvfp4;
-    bind_states(&m16, d);
-    require(m16.states.kv[0].nvfp4() && !m16.states.kv[3].scaled(),
-            "bind_states: draft_kv16 keeps MTP binary16 under NVFP4");
+      BackendOptions d16;
+      d16.draft_kv16 = true;
+      flyx_bmodel m16(d16);
+      m16.kv_format = fmt;
+      bind_states(&m16, d);
+      require(m16.states.kv[0].fmt == fmt && !m16.states.kv[1].scaled() && !m16.states.kv[3].scaled() &&
+                  !m16.states.kv[4].scaled(),
+              "bind_states: draft_kv16 keeps stacked DFlash2/DSpine and MTP binary16");
+
+      BackendOptions per_head;
+      per_head.kernels.attention = kAttnPerHead;
+      flyx_bmodel mph(per_head);
+      mph.kv_format = fmt;
+      bind_states(&mph, d);
+      require(!mph.states.kv[1].scaled() && !mph.states.kv[4].scaled(),
+              "bind_states: attention=head falls back stacked DFlash2/DSpine to binary16");
+    }
+
+    // Sliding-window DFlash2 and non-GQA-compiled G=12 DFlash2: scaled with rows_mma=true, binary16 with rows_mma=false.
+    blks[0].dflash2.window = 1024;
+    blks[3].dspine.n_heads = 24, blks[3].dspine.n_kv = 2, blks[3].dspine.head_dim = 128;  // G = 12 (not in gqa_compiled)
+    states[4].head_dim = 128;
+    for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+      flyx_bmodel m_mma;
+      m_mma.kv_format = fmt;
+      bind_states(&m_mma, d);
+      require(m_mma.states.kv[1].fmt == fmt && m_mma.states.kv[4].fmt == fmt,
+              "bind_states: sliding-window DFlash2 and G=12 DSpine take scaled KV when rows_mma is enabled");
+
+      BackendOptions cores;
+      cores.kernels.rows_mma = false;
+      flyx_bmodel m_cores(cores);
+      m_cores.kv_format = fmt;
+      bind_states(&m_cores, d);
+      require(!m_cores.states.kv[1].scaled() && !m_cores.states.kv[4].scaled(),
+              "bind_states: sliding-window DFlash2 and G=12 DSpine fall back to binary16 when rows_mma is off");
+    }
+
+    // Unsupported head_dim=512 DFlash2 falls back to binary16.
+    blks[0].dflash2.window = 0;
+    blks[0].dflash2.head_dim = 512;
+    states[1].head_dim = 512;
+    flyx_bmodel m512;
+    m512.kv_format = kv_storage::KvFormat::nvfp4;
+    bind_states(&m512, d);
+    require(!m512.states.kv[1].scaled(), "bind_states: head_dim=512 DFlash2 falls back to binary16");
   }
 }
 

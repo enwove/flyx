@@ -6594,11 +6594,11 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
         const int cnt = std::min(kv.ring, R - r0);
         shift_params(s->P, s->P_shift, r0, st);
         draft_ctx_kv(rv.b.ckv + size_t(r0) * rv.ld_ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv,
-                     hd, cnt, s->P_shift, sel, ps.round, kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+                     hd, cnt, s->P_shift, sel, ps.round, kv.draft_ctx_cache(), st);
       }
     } else {
       draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
-                   kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
+                   kv.draft_ctx_cache(), st);
     }
   };
   dspark_context_layers(m, b, rv, R, feats, tap_ptrs, put_ring, put_cache);
@@ -6899,7 +6899,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
     P = s->P_shift;
   }
   draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, P,
-               ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+               ps.round ? kPosStart : kPosPosition, ps.round, kv.draft_ctx_cache(), st);
 }
 
 
@@ -6949,7 +6949,7 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
     norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
     shift_params(s->P, s->P_shift, -back, st);
     draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, s->P_shift,
-                 kPosKept, false, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+                 kPosKept, false, kv.draft_ctx_cache(), st);
   }
   kept_context_end(s->P, leave, st);
   if (beside) CK(cudaEventRecord(rv.L.side->join, st));
