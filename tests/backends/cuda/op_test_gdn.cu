@@ -5639,8 +5639,9 @@ void test_hc() {
 
 void test_gdn(const GdnDims d, const int rows, const double tol) {
   const bool floored = d.g_min < 0.f;  // a decay floor (decay_min < 0) at one update
-  std::printf("gated delta net (dk %d, dv %d, %d rows%s)\n", d.dk, d.dv, rows, floored ? ", a decay floor" : "");
-  seed(floored ? "gated delta net, decay floor" : "gated delta net", d.nk, d.nv, d.dk, d.dv, rows);
+  std::printf("gated delta net (dk %d, dv %d, %d rows%s%s)\n", d.dk, d.dv, rows, d.tiled ? ", tiled" : "",
+              floored ? ", a decay floor" : "");
+  seed(floored ? "gated delta net, decay floor" : "gated delta net", d.nk, d.nv, d.dk, d.dv, rows, d.tiled);
   const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
   // proj rows: [mixed (C) | z (vd) | b (nv) | a (nv)]
   Vec proj = randv(size_t(rows) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5),
@@ -5649,7 +5650,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   for (auto& g : gw) g += 1.0;
   // reference: rows in order from (S0, W0)
   Vec S = S0, win = W0, y(size_t(rows) * vd);
-  const int kd = d.nk * d.dk, rep = d.nv / d.nk;
+  const int kd = d.nk * d.dk;
   int raised = 0;  // decays the floor raised
   for (int r = 0; r < rows; ++r) {
     const double* mixed = &proj[size_t(r) * ld];
@@ -5662,7 +5663,7 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
       for (int i = 0; i < d.dk; ++i) conv[kh * d.dk + i] /= std::sqrt(double(d.dk));
     }
     for (int h = 0; h < d.nv; ++h) {
-      const int kh = h / rep;
+      const int kh = d.key_head(h);
       double beta = ops::sigmoid(proj[size_t(r) * ld + C + vd + h]);
       double g = -std::exp(alog[h]) * ops::softplus(proj[size_t(r) * ld + C + vd + d.nv + h] + dtb[h]);
       if (floored && g < d.g_min) {
@@ -5897,6 +5898,219 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
          Vec(Sdev.begin() + s_stride, Sdev.begin() + 2 * s_stride), 0);
   expect("row by row: same window bits", Vec(W2.begin() + 2 * w_stride, W2.begin() + 3 * w_stride),
          Vec(Wdev.begin() + w_stride, Wdev.begin() + 2 * w_stride), 0);
+
+  // Extended k_gdn_round Gate 1 (float64) & Gate 4 (0-ULP bit-exact) matrix: cluster DSMEM Q/K/gate sharing
+  // (CS = 1 and CS = 2), non-cluster fallback, 4-kernel split, and R = 1..16 unlock (including next_sel >= 0
+  // multi-row advance vs sequential R = 1, FLYX_GDN_HEADS_TILED, FLYX_GDN_HEADS_GROUPED, and nv == nk).
+  static bool ran_dsmem_r16 = false;
+  if (!ran_dsmem_r16) {
+    ran_dsmem_r16 = true;
+    auto check_flag = [](bool ok, const std::string& what) {
+      std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+      g_fail += !ok;
+    };
+    auto copy_u32 = [](const float* ptr, size_t n) {
+      CK(cudaDeviceSynchronize());
+      std::vector<uint32_t> bits(n);
+      CK(cuda_copy(bits.data(), ptr, n * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      return bits;
+    };
+    auto run_case = [&](const GdnDims& cd, int cr, const char* tag) {
+      std::printf("gdn_round DSMEM/R16 (%s, nk=%d nv=%d dk=%d dv=%d ck=%d tiled=%d sig=%d R=%d)\n", tag, cd.nk, cd.nv,
+                  cd.dk, cd.dv, cd.ck, cd.tiled, cd.sigmoid_output, cr);
+      seed("gdn_round_dsmem_r16", cd.nk, cd.nv, cd.dk, cd.dv, cd.ck, cd.tiled, cd.sigmoid_output, cr);
+      const int cC = cd.C(), ckd = cd.nk * cd.dk, cvd = cd.nv * cd.dv, cld = cC + cvd + 2 * cd.nv;
+      Vec cproj = randv(size_t(cr) * cld), cconvw = randv(size_t(cC) * cd.ck, 0.5), calog = randv(cd.nv, 0.5),
+          cdtb = randv(cd.nv, 0.5), cgw = randv(cd.dv, 0.3), cS0 = randv(size_t(cd.nv) * cd.dv * cd.dk, 0.2),
+          cW0 = randv(size_t(cd.ck - 1) * cC);
+      for (auto& g : cgw) g += 1.0;
+
+      // Gate 1 float64 reference (ops/gdn/ref.h) using d.key_head(h) for both TILED and GROUPED head orders.
+      Vec cS = cS0, cwin = cW0, cy_ref(size_t(cr) * cvd);
+      for (int r = 0; r < cr; ++r) {
+        const double* mixed = &cproj[size_t(r) * cld];
+        Vec conv(cC);
+        ops::conv_row(cwin.data(), mixed, cconvw.data(), cC, cd.ck, conv.data());
+        ops::conv_push(cwin.data(), mixed, cC, cd.ck);
+        for (int kh = 0; kh < cd.nk; ++kh) {
+          ops::l2norm(&conv[kh * cd.dk], cd.dk, 1e-6);
+          ops::l2norm(&conv[ckd + kh * cd.dk], cd.dk, 1e-6);
+          for (int i = 0; i < cd.dk; ++i) conv[kh * cd.dk + i] /= std::sqrt(double(cd.dk));
+        }
+        for (int h = 0; h < cd.nv; ++h) {
+          const int kh = cd.key_head(h);
+          const double beta = ops::sigmoid(cproj[size_t(r) * cld + cC + cvd + h]);
+          const double g = -std::exp(calog[h]) * ops::softplus(cproj[size_t(r) * cld + cC + cvd + cd.nv + h] + cdtb[h]);
+          Vec o(cd.dv), on(cd.dv);
+          ops::gdn_row(&cS[size_t(h) * cd.dv * cd.dk], &conv[kh * cd.dk], &conv[ckd + kh * cd.dk],
+                       &conv[2 * ckd + h * cd.dv], beta, g, cd.dk, cd.dv, o.data());
+          ops::rmsnorm(o.data(), cgw.data(), cd.dv, 1e-6, 0.0, on.data());
+          for (int j = 0; j < cd.dv; ++j) {
+            const double z = cproj[size_t(r) * cld + cC + h * cd.dv + j];
+            cy_ref[size_t(r) * cvd + h * cd.dv + j] = on[j] * (cd.sigmoid_output ? ops::sigmoid(z) : ops::silu(z));
+          }
+        }
+      }
+
+      const size_t cs_stride = cS0.size(), cw_stride = cW0.size();
+      Vec cS4(4 * cs_stride, 0.0), cW4(4 * cw_stride, 0.0);
+      std::copy(cS0.begin(), cS0.end(), cS4.begin() + cs_stride);
+      std::copy(cW0.begin(), cW0.end(), cW4.begin() + cw_stride);
+      float *cdS = up(cS4), *cdW = up(cW4), *cdproj = up(cproj), *cdcw = up(cconvw), *cdal = up(calog),
+            *cddt = up(cdtb), *cdgw = up(cgw);
+      float *cdout = dev<float>(size_t(cr) * cvd), *cdy4 = dev<float>(size_t(cr) * cvd),
+            *cdy1 = dev<float>(size_t(cr) * cvd);
+      GdnBufs cbf = GdnBufs::round(std::max(16, cr), cd);
+      cbf.base = dev<float>(4 * cbf.slot_stride);
+      cbf.qn = dev<float>(size_t(cbf.rows_cap) * cd.nk * cd.dk);
+      DevParams* cP = params(0, 1);
+
+      // 4-kernel split reference
+      gdn_conv(cdproj, cld, cdcw, cdW, cw_stride, kSlotCur, -1, kSkipNever, cbf, kSlotCur, cP, cr, 0);
+      gdn_prep(cbf, kSlotCur, cdproj + cC + cvd, cdproj + cC + cvd + cd.nv, cld, cdal, cddt, cP, cr, 0);
+      gdn_recur(cdS, cs_stride, kSlotCur, -1, cbf, kSlotCur, cP, cdout, cr, nullptr, false, 0);
+      gdn_gated_norm(cdout, cdproj + cC, cld, cdgw, 1e-6f, cdy4, cr, cd, 0);
+      expect("4-kernel split vs float64", down(cdy4, cy_ref.size()), cy_ref, 1e-5);
+
+      const std::vector<uint32_t> y4_bits = copy_u32(cdy4, cy_ref.size());
+      const std::vector<uint32_t> bufs4_bits = copy_u32(cbf.base + cbf.slot_stride, cbf.floats());
+      const std::vector<uint32_t> S4_bits = copy_u32(cdS, 4 * cs_stride);
+      std::vector<uint32_t> cluster_bits;
+
+      for (const bool cluster : {true, false}) {
+        if (!cluster && cd.dv > 128) continue;
+        KernelOptions ko = opts(TL);
+        ko.gdn_round_cluster = cluster;
+        Launch RL = TL;
+        RL.opt = &ko;
+        const std::string form = cluster ? "cluster" : "nocluster";
+        check_flag(gdn_round_fits(cd, cr, cdS, cs_stride, RL), form + ": gdn_round_fits == true");
+        CK(cudaMemset(cbf.base + cbf.slot_stride, 0, cbf.floats() * sizeof(float)));
+        const bool ran =
+            gdn_round(cdproj, cld, cdcw, cdW, cw_stride, cdS, cs_stride, -1, cdal, cddt, cdgw, 1e-6f, cbf, cP, cr, cdy1,
+                      RL);
+        check_flag(ran, form + ": gdn_round launched");
+        const std::vector<uint32_t> y1_bits = copy_u32(cdy1, cy_ref.size());
+        const std::vector<uint32_t> bufs1_bits = copy_u32(cbf.base + cbf.slot_stride, cbf.floats());
+        const std::vector<uint32_t> S1_bits = copy_u32(cdS, 4 * cs_stride);
+        check_flag(y1_bits == y4_bits, form + ": output == 4-kernel split (0 ULP)");
+        check_flag(bufs1_bits == bufs4_bits, form + ": replay buffers == 4-kernel split (0 ULP)");
+        check_flag(S1_bits == S4_bits, form + ": state untouched (0 ULP)");
+        if (cluster) {
+          cluster_bits = y1_bits;
+        } else {
+          check_flag(y1_bits == cluster_bits, "cluster == nocluster output (0 ULP)");
+        }
+        if (cd.dv % 32 == 0) {
+          blocks_stage(cdy1, cvd, cvd, cr, TL, true);
+          const Q8Rows staged = q8_rows(cr, cvd);
+          poison_staged(cr, cvd, true);
+          gdn_round(cdproj, cld, cdcw, cdW, cw_stride, cdS, cs_stride, -1, cdal, cddt, cdgw, 1e-6f, cbf, cP, cr,
+                    nullptr, RL, true);
+          check_flag(q8_rows(cr, cvd) == staged, form + ": 8-bit q8 staging == blocks_stage (0 ULP)");
+        }
+
+        // Gate 4: multi-row gdn_round(next_sel = kSlotNext, cr) vs sequential R = 1 gdn_round(next_sel = kSlotNext, 1)
+        float *cdSa_m = up(cS4), *cdWa_m = up(cW4), *cdya_m = dev<float>(cy_ref.size());
+        float *cdSa_s = up(cS4), *cdWa_s = up(cW4), *cdya_s = dev<float>(cy_ref.size());
+        const bool ran_m = gdn_round(cdproj, cld, cdcw, cdWa_m, cw_stride, cdSa_m, cs_stride, kSlotNext, cdal, cddt,
+                                     cdgw, 1e-6f, cbf, cP, cr, cdya_m, RL);
+        bool ran_s = true;
+        for (int r = 0; r < cr; ++r) {
+          DevParams* cPr = params(0, 1 + r);
+          ran_s &= gdn_round(cdproj + size_t(r) * cld, cld, cdcw, cdWa_s, cw_stride, cdSa_s, cs_stride, kSlotNext, cdal,
+                             cddt, cdgw, 1e-6f, cbf, cPr, 1, cdya_s + size_t(r) * cvd, RL);
+          CK(cudaFree(cPr));
+        }
+        const int dst_m = flyx_round_slot(2);
+        const int dst_s = flyx_round_slot(1 + cr);
+        const std::vector<uint32_t> ym_bits = copy_u32(cdya_m, cy_ref.size());
+        const std::vector<uint32_t> ys_bits = copy_u32(cdya_s, cy_ref.size());
+        const std::vector<uint32_t> Sm_bits = copy_u32(cdSa_m + size_t(dst_m) * cs_stride, cs_stride);
+        const std::vector<uint32_t> Ss_bits = copy_u32(cdSa_s + size_t(dst_s) * cs_stride, cs_stride);
+        const std::vector<uint32_t> Wm_bits = copy_u32(cdWa_m + size_t(dst_m) * cw_stride, cw_stride);
+        const std::vector<uint32_t> Ws_bits = copy_u32(cdWa_s + size_t(dst_s) * cw_stride, cw_stride);
+        check_flag(ran_m && ran_s && ym_bits == y4_bits && ym_bits == ys_bits,
+                   form + ": Gate 4 multi-row == sequential R=1 output (0 ULP)");
+        check_flag(Sm_bits == Ss_bits, form + ": Gate 4 multi-row == sequential R=1 next state (0 ULP)");
+        check_flag(Wm_bits == Ws_bits, form + ": Gate 4 multi-row == sequential R=1 next window (0 ULP)");
+        expect(form + ": advanced state vs float64", down(cdSa_m + size_t(dst_m) * cs_stride, cs_stride), cS, 1e-5);
+        expect(form + ": advanced window vs float64", down(cdWa_m + size_t(dst_m) * cw_stride, cw_stride), cwin, 1e-6);
+
+        // Stopped round with next_sel >= 0 writes outputs only, leaving state/window/replay untouched.
+        DevParams hp{};
+        hp.round = 1;
+        hp.stopped = 1;
+        DevParams* cPs = dev<DevParams>(1);
+        CK(cuda_copy(cPs, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+        float *cdSs = up(cS4), *cdWs = up(cW4), *cdys = dev<float>(cy_ref.size());
+        const std::vector<uint32_t> S_up = copy_u32(cdSs, 4 * cs_stride);
+        const std::vector<uint32_t> W_up = copy_u32(cdWs, 4 * cw_stride);
+        CK(cudaMemset(cbf.base + cbf.slot_stride, 0x7f, cbf.floats() * sizeof(float)));
+        const std::vector<uint32_t> B_up = copy_u32(cbf.base + cbf.slot_stride, cbf.floats());
+        gdn_round(cdproj, cld, cdcw, cdWs, cw_stride, cdSs, cs_stride, kSlotNext, cdal, cddt, cdgw, 1e-6f, cbf, cPs, cr,
+                  cdys, RL);
+        check_flag(copy_u32(cdys, cy_ref.size()) == y4_bits && copy_u32(cdSs, 4 * cs_stride) == S_up &&
+                       copy_u32(cdWs, 4 * cw_stride) == W_up &&
+                       copy_u32(cbf.base + cbf.slot_stride, cbf.floats()) == B_up,
+                   form + ": stopped round outputs match and writes no state/window/replay (0 ULP)");
+        for (void* q :
+             std::initializer_list<void*>{cdSa_m, cdWa_m, cdya_m, cdSa_s, cdWa_s, cdya_s, cPs, cdSs, cdWs, cdys})
+          CK(cudaFree(q));
+      }
+
+      for (void* q : std::initializer_list<void*>{cdS, cdW, cdproj, cdcw, cdal, cddt, cdgw, cdout, cdy4, cdy1, cbf.base,
+                                                  cbf.qn, cP})
+        CK(cudaFree(q));
+    };
+
+    // 1. Qwen4-35B-A3B exact dims: nk=16, nv=32, dk=128, dv=128, ck=4, FLYX_GDN_HEADS_TILED (CS=2, (2,4,1) cluster)
+    const GdnDims qwen4_tiled{16, 32, 128, 128, 4, 1, 1};
+    for (const int r : {1, 2, 4, 6, 8, 9, 12, 15, 16}) run_case(qwen4_tiled, r, "Qwen4-35B-A3B TILED");
+
+    // 2. FLYX_GDN_HEADS_GROUPED (CS=2, (2,4,1) cluster) + rep=4 tiled (pairs_per_kh=2, sub=0 and sub=1)
+    const GdnDims qwen4_grouped{16, 32, 128, 128, 4, 0, 0};
+    for (const int r : {1, 2, 4, 6, 8, 12, 16}) run_case(qwen4_grouped, r, "GROUPED rep=2");
+    const GdnDims rep4_tiled{4, 16, 128, 128, 4, 1, 1};
+    for (const int r : {4, 12, 16}) run_case(rep4_tiled, r, "TILED rep=4");
+
+    // 3. nv == nk (CS=1, (1,4,1) cluster) and odd rep=3 (CS=1, (1,4,1) cluster)
+    const GdnDims nv_eq_nk{8, 8, 128, 128, 4, 0, 0};
+    for (const int r : {1, 2, 4, 6, 8, 12, 16}) run_case(nv_eq_nk, r, "nv==nk CS=1");
+    const GdnDims rep3_tiled{4, 12, 128, 128, 4, 1, 0};
+    for (const int r : {8, 12, 16}) run_case(rep3_tiled, r, "rep=3 CS=1");
+
+    // 4. Partial dv=48 (ny=2, gate_ry=1, both CS=2 and CS=1) and non-4 ck=3 (CK=0)
+    const GdnDims partial_cs2{2, 4, 64, 48, 4, 1, 1};
+    for (const int r : {1, 5, 12, 16}) run_case(partial_cs2, r, "dv=48 ny=2 CS=2");
+    const GdnDims partial_cs1{4, 4, 64, 48, 4, 0, 0};
+    for (const int r : {6, 16}) run_case(partial_cs1, r, "dv=48 ny=2 CS=1");
+    const GdnDims ck3_cs2{2, 4, 32, 64, 3, 1, 0};
+    for (const int r : {5, 12, 16}) run_case(ck3_cs2, r, "ck=3 CK=0 CS=2");
+
+    // 5. ny=5 (dv=160 > 128, forces CS=1 cluster when sm_90+)
+    if (sm90_or_newer()) {
+      const GdnDims wide_dv{2, 4, 64, 160, 4, 1, 0};
+      for (const int r : {4, 12, 16}) run_case(wide_dv, r, "dv=160 ny=5 CS=1");
+    }
+
+    // 6. gdn_round_fits row limits & tuning cap preservation
+    check_flag(gdn_round_fits(qwen4_tiled, 16, nullptr, 4, TL) && !gdn_round_fits(qwen4_tiled, 17, nullptr, 4, TL),
+               "gdn_round_fits accepts R=16 and rejects R=17");
+    const int sku_5070ti = gemm_tuning_named("rtx5070ti");
+    if (sku_5070ti >= 0) {
+      KernelOptions ko5070 = opts(TL);
+      ko5070.tuning = sku_5070ti;
+      Launch L5070 = TL;
+      L5070.opt = &ko5070;
+      const GdnDims nv48{16, 48, 128, 128, 4};
+      check_flag(gdn_round_fits(nv48, 3, nullptr, 4, L5070) && !gdn_round_fits(nv48, 4, nullptr, 4, L5070),
+                 "rtx5070ti preserves nv=48 round_max_rows=3 cap");
+      check_flag(gdn_round_fits(qwen4_tiled, 16, nullptr, 4, L5070) &&
+                     !gdn_round_fits(qwen4_tiled, 17, nullptr, 4, L5070),
+                 "rtx5070ti unlocks nv=32 up to R=16");
+    }
+  }
 }
 
 // gdn_fold_due's layers a launch (gdn_fold_piece) against its rule: at least one, and more only while their lanes
