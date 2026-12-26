@@ -1441,6 +1441,235 @@ k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __re
     put<true>(o, size_t(row) * n + i, size_t(row) * n + i, rms_value<true>(xr[i], inv2, next_offset, next_w[i]));
 }
 
+// Multi-CTA spread form of k_norm_add_rmsnorm for a round's few rows (rows <= FLYX_MAX_ROWS, n > spread_from,
+// 16-byte-aligned n % 4 == 0, provably disjoint x / y / Out / count): grid (rows, segs), block 128 (VEC == 4).
+// Every block of `row` owns a disjoint contiguous range [t0, t1) of 512-element output tiles (partitioning
+// [0, ceil(n / 512)) across `segs` blocks), preloads its first tile's static post_w and next_w ahead of pdl_wait()
+// (so all `segs` blocks warm post_w and next_w into L2 in parallel during the preceding GEMM's epilogue; PDL rule 5:
+// never x, y, scale, or count), fires pdl_trigger() right after pdl_wait(), computes inv1 and inv2 in exact
+// 512-lane block512_sum order (keeping xr strictly read-only across Pass 1 and Pass 2 while caching the first
+// CACHE * 512 elements of x_new in registers v[CACHE]), and stages its own disjoint [t0, t1) slice of Out o in
+// parallel across SMs via store_norm_vec4<STAGE> (one single call site).  Then each block publishes completion via
+// __syncthreads() + __threadfence() + atomicAdd(count + row, 1) (zero spin-wait, deadlock-free on every SM count,
+// zero Cluster DSMEM, zero extra VRAM: reuses Scratch::round_count); non-last blocks exit immediately, while the
+// last block of `row` fences, resets count[row] = 0 for stream-ordered calls and CUDA graph replays, and writes the
+// updated residual xr directly from v[CACHE] (plus L1/L2-warm tail past CACHE * 512) with zero data race and 0-ULP
+// bit identity to norm_add followed by rmsnorm_split.
+template <NormStage STAGE, int CACHE>
+__global__ void __launch_bounds__(128, 2)
+k_norm_add_rmsnorm_spread(float* x, int ldx, const float* y, int ldy, const float* __restrict__ post_w,
+                          float post_offset, float post_eps, const float* scale, const float* __restrict__ next_w,
+                          float next_offset, float next_eps, Out o, int n, int* count) {
+  __shared__ float sh1[16], sh2[16];
+  __shared__ int s_last;
+  const int row = int(blockIdx.x);
+  const int seg = int(blockIdx.y);
+  const int segs = int(gridDim.y);
+  const int tiles = (n + 511) >> 9;
+  const int t0 = (seg * tiles) / segs;
+  const int t1 = ((seg + 1) * tiles) / segs;
+  const int tid = int(threadIdx.x);
+  const int base_off = 4 * tid;
+
+  // Pre-pdl_wait(): preload only static weights for this block's first tile t0 (PDL rule 5).
+  const int i0 = t0 * 512 + base_off;
+  const bool act0 = i0 < n;
+  float4 pg0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 ng0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (act0) {
+    const float4 pw0 = *reinterpret_cast<const float4*>(post_w + i0);
+    const float4 nw0 = *reinterpret_cast<const float4*>(next_w + i0);
+    pg0 = make_float4(__fadd_rn(post_offset, pw0.x), __fadd_rn(post_offset, pw0.y), __fadd_rn(post_offset, pw0.z),
+                      __fadd_rn(post_offset, pw0.w));
+    ng0 = make_float4(__fadd_rn(next_offset, nw0.x), __fadd_rn(next_offset, nw0.y), __fadd_rn(next_offset, nw0.z),
+                      __fadd_rn(next_offset, nw0.w));
+  }
+  pdl_wait();
+  pdl_trigger();
+
+  const float* yr = y + size_t(row) * ldy;
+  float* xr = x + size_t(row) * ldx;
+
+  // Pass 1: read yr in exact 512-lane order, caching first CACHE * 512 elements in registers.
+  float4 v[CACHE];
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    const int i = base_off + u * 512;
+    if (i < n) v[u] = *reinterpret_cast<const float4*>(yr + i);
+  }
+  const bool has_scale = scale != nullptr;
+  const float s = has_scale ? *scale : 1.f;
+  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    if (base_off + u * 512 < n) {
+      const float4 a = v[u];
+      s0 = __fmaf_rn(a.x, a.x, s0);
+      s1 = __fmaf_rn(a.y, a.y, s1);
+      s2 = __fmaf_rn(a.z, a.z, s2);
+      s3 = __fmaf_rn(a.w, a.w, s3);
+    }
+  }
+  if constexpr (CACHE == kNormCache) {
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 a = *reinterpret_cast<const float4*>(yr + i);
+        s0 = __fmaf_rn(a.x, a.x, s0);
+        s1 = __fmaf_rn(a.y, a.y, s1);
+        s2 = __fmaf_rn(a.z, a.z, s2);
+        s3 = __fmaf_rn(a.w, a.w, s3);
+      }
+    }
+  }
+  const float inv1 = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh1) / n + post_eps);
+
+  // Pass 2: compute x_new without modifying xr (read-only across all blocks of `row`), overwrite v[u] = x_new in
+  // registers, and accumulate ss2 in exact 512-lane order.
+  float t0_sum = 0.f, t1_sum = 0.f, t2_sum = 0.f, t3_sum = 0.f;
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    const int i = base_off + u * 512;
+    if (i < n) {
+      const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+      float4 g;
+      if (u == t0) {
+        g = pg0;
+      } else {
+        const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
+        g = make_float4(__fadd_rn(post_offset, pw.x), __fadd_rn(post_offset, pw.y), __fadd_rn(post_offset, pw.z),
+                        __fadd_rn(post_offset, pw.w));
+      }
+      const float a0 = __fadd_rn(x0.x, rms_value_gain(v[u].x, inv1, g.x));
+      const float a1 = __fadd_rn(x0.y, rms_value_gain(v[u].y, inv1, g.y));
+      const float a2 = __fadd_rn(x0.z, rms_value_gain(v[u].z, inv1, g.z));
+      const float a3 = __fadd_rn(x0.w, rms_value_gain(v[u].w, inv1, g.w));
+      const float4 xn =
+          has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                    : make_float4(a0, a1, a2, a3);
+      v[u] = xn;
+      t0_sum = __fmaf_rn(xn.x, xn.x, t0_sum);
+      t1_sum = __fmaf_rn(xn.y, xn.y, t1_sum);
+      t2_sum = __fmaf_rn(xn.z, xn.z, t2_sum);
+      t3_sum = __fmaf_rn(xn.w, xn.w, t3_sum);
+    }
+  }
+  if constexpr (CACHE == kNormCache) {
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 yv = *reinterpret_cast<const float4*>(yr + i);
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+        float4 g;
+        if (base == t0 * 512) {
+          g = pg0;
+        } else {
+          const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
+          g = make_float4(__fadd_rn(post_offset, pw.x), __fadd_rn(post_offset, pw.y), __fadd_rn(post_offset, pw.z),
+                          __fadd_rn(post_offset, pw.w));
+        }
+        const float a0 = __fadd_rn(x0.x, rms_value_gain(yv.x, inv1, g.x));
+        const float a1 = __fadd_rn(x0.y, rms_value_gain(yv.y, inv1, g.y));
+        const float a2 = __fadd_rn(x0.z, rms_value_gain(yv.z, inv1, g.z));
+        const float a3 = __fadd_rn(x0.w, rms_value_gain(yv.w, inv1, g.w));
+        const float4 xn =
+            has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                      : make_float4(a0, a1, a2, a3);
+        t0_sum = __fmaf_rn(xn.x, xn.x, t0_sum);
+        t1_sum = __fmaf_rn(xn.y, xn.y, t1_sum);
+        t2_sum = __fmaf_rn(xn.z, xn.z, t2_sum);
+        t3_sum = __fmaf_rn(xn.w, xn.w, t3_sum);
+      }
+    }
+  }
+  const float inv2 = rsqrtf(block512_sum_from128(t0_sum, t1_sum, t2_sum, t3_sum, sh2) / n + next_eps);
+
+  // Pass 3: stage this block's disjoint tile range [t0, t1) into Out o in parallel across SMs.
+  auto get_v = [&](int idx) {
+    float4 res = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int u = 0; u < CACHE; ++u)
+      if (u == idx) res = v[u];
+    return res;
+  };
+  for (int u = t0; u < t1; ++u) {
+    const int i = base_off + u * 512;
+    const bool active = i < n;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    if (active) {
+      float4 xn;
+      if constexpr (CACHE < kNormCache) {
+        xn = get_v(u);
+      } else {
+        if (u < CACHE) {
+          xn = get_v(u);
+        } else {
+          const float4 yv = *reinterpret_cast<const float4*>(yr + i);
+          const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
+          const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+          const float s0_v = __fadd_rn(x0.x, rms_value_gain(yv.x, inv1, __fadd_rn(post_offset, pw.x)));
+          const float s1_v = __fadd_rn(x0.y, rms_value_gain(yv.y, inv1, __fadd_rn(post_offset, pw.y)));
+          const float s2_v = __fadd_rn(x0.z, rms_value_gain(yv.z, inv1, __fadd_rn(post_offset, pw.z)));
+          const float s3_v = __fadd_rn(x0.w, rms_value_gain(yv.w, inv1, __fadd_rn(post_offset, pw.w)));
+          xn = has_scale ? make_float4(__fmul_rn(s0_v, s), __fmul_rn(s1_v, s), __fmul_rn(s2_v, s), __fmul_rn(s3_v, s))
+                         : make_float4(s0_v, s1_v, s2_v, s3_v);
+        }
+      }
+      float4 g;
+      if (u == t0) {
+        g = ng0;
+      } else {
+        const float4 nw = *reinterpret_cast<const float4*>(next_w + i);
+        g = make_float4(__fadd_rn(next_offset, nw.x), __fadd_rn(next_offset, nw.y), __fadd_rn(next_offset, nw.z),
+                        __fadd_rn(next_offset, nw.w));
+      }
+      a0 = rms_value_gain(xn.x, inv2, g.x);
+      a1 = rms_value_gain(xn.y, inv2, g.y);
+      a2 = rms_value_gain(xn.z, inv2, g.z);
+      a3 = rms_value_gain(xn.w, inv2, g.w);
+    }
+    store_norm_vec4<STAGE>(o, row, n, n, i, a0, a1, a2, a3, active);
+  }
+
+  // Pass 4: zero-spin atomic arrive on Scratch::round_count[row].  Only the last block of `row` writes xr, after all
+  // other segs - 1 blocks have finished reading xr and exited.
+  __syncthreads();
+  if (tid == 0) {
+    __threadfence();
+    const bool is_last = atomicAdd(count + row, 1) + 1 == segs;
+    if (is_last) {
+      __threadfence();
+      count[row] = 0;  // zero between stream-ordered launches and CUDA graph replays
+    }
+    s_last = is_last ? 1 : 0;
+  }
+  __syncthreads();
+  if (!s_last) return;
+
+#pragma unroll
+  for (int u = 0; u < CACHE; ++u) {
+    const int i = base_off + u * 512;
+    if (i < n) *reinterpret_cast<float4*>(xr + i) = v[u];
+  }
+  if constexpr (CACHE == kNormCache) {
+    for (int base = CACHE * 512; base < n; base += 512) {
+      const int i = base + base_off;
+      if (i < n) {
+        const float4 yv = *reinterpret_cast<const float4*>(yr + i);
+        const float4 pw = *reinterpret_cast<const float4*>(post_w + i);
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + i);
+        const float a0 = __fadd_rn(x0.x, rms_value_gain(yv.x, inv1, __fadd_rn(post_offset, pw.x)));
+        const float a1 = __fadd_rn(x0.y, rms_value_gain(yv.y, inv1, __fadd_rn(post_offset, pw.y)));
+        const float a2 = __fadd_rn(x0.z, rms_value_gain(yv.z, inv1, __fadd_rn(post_offset, pw.z)));
+        const float a3 = __fadd_rn(x0.w, rms_value_gain(yv.w, inv1, __fadd_rn(post_offset, pw.w)));
+        *reinterpret_cast<float4*>(xr + i) =
+            has_scale ? make_float4(__fmul_rn(a0, s), __fmul_rn(a1, s), __fmul_rn(a2, s), __fmul_rn(a3, s))
+                      : make_float4(a0, a1, a2, a3);
+      }
+    }
+  }
+}
+
 // Gemma 4's per-layer inputs (E2B, E4B): pli = (rmsnorm(y) (offset + w) + pli * table_scale) * mix over each of a
 // row's dim-wide slices (blockIdx.y), y the scaled projection of the row, pli its table row.  A block of 512 a slice,
 // rms_inv's order: a row's bits whatever the rows.
@@ -1716,6 +1945,15 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, co
   launch_swiglu_plain(gu, ld, I, Out{out, nullptr, nullptr}, ld_out, rows, act, exact, limit, pdl_on(L), L.st);
 }
 
+namespace {
+bool spans_disjoint(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+  if (!a || !b || a_bytes == 0 || b_bytes == 0) return true;
+  const uintptr_t pa = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t pb = reinterpret_cast<uintptr_t>(b);
+  return (pa < pb && (pb - pa) >= a_bytes) || (pb < pa && (pa - pb) >= b_bytes);
+}
+}  // namespace
+
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st) {
   if (rows <= 0 || n <= 0) return;
@@ -1724,11 +1962,9 @@ void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float 
   if (rows <= 16 && n > 512) {
     const bool disjoint = [&]() {
       if (rows > 1 && (ldx < 0 || ldy < 0)) return false;
-      const uintptr_t px = reinterpret_cast<uintptr_t>(x);
-      const uintptr_t py = reinterpret_cast<uintptr_t>(y);
       const size_t x_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldx) + size_t(n) : size_t(n)) * sizeof(float);
       const size_t y_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldy) + size_t(n) : size_t(n)) * sizeof(float);
-      return (px < py && (py - px) >= x_bytes) || (py < px && (px - py) >= y_bytes);
+      return spans_disjoint(x, x_bytes, y, y_bytes);
     }();
     if (disjoint) {
       const dim3 grid(rows, ceil_div(n, 512));
@@ -1747,8 +1983,10 @@ void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float 
   }
 }
 
-bool sandwich_q8_takes(int n, int round_rows, int round_most) {
-  return n % 32 == 0 && (n <= kSandwichQ8 || (round_rows == 1 && n <= round_most));
+bool sandwich_q8_takes(int n, int round_rows, [[maybe_unused]] int round_most) {
+  if (n <= 0 || n % 32 != 0) return false;
+  if (n <= kSandwichQ8) return true;
+  return round_rows >= 1 && round_rows <= FLYX_MAX_ROWS;
 }
 
 void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
@@ -1763,6 +2001,74 @@ void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const fl
   }
   o.also = also;
   const NormStage stage = norm_stage_of(o);
+  const bool vec4 = (n & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) && norm_aligned(y, 16) &&
+                    norm_aligned(post_w, 16) && norm_aligned(next_w, 16) && norm_out_aligned_vec4(o, stage, n, n);
+  const int spread_from = (stage == NormStage::Q8) ? kSandwichQ8 : (8 * 512);
+  const Scratch& sc = scratch(L);
+  if (vec4 && rows <= FLYX_MAX_ROWS && n > spread_from && stage != NormStage::Plain && sc.round_count &&
+      sc.round_count_cap >= size_t(rows)) {
+    const int tiles = ceil_div(n, 512);
+    const int max_segs = std::min(tiles, device_sm_count() / rows);
+    if (max_segs >= 2) {
+      const bool disjoint = [&]() {
+        if (rows > 1 && (ldx < n || ldy < 0)) return false;
+        const size_t x_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldx) + size_t(n) : size_t(n)) * sizeof(float);
+        const size_t y_bytes = (rows > 1 ? size_t(rows - 1) * size_t(ldy) + size_t(n) : size_t(n)) * sizeof(float);
+        const size_t out_vals = size_t(rows) * size_t(n);
+        if (!spans_disjoint(x, x_bytes, y, y_bytes)) return false;
+        auto out_disjoint = [&](const void* p, size_t bytes) {
+          return spans_disjoint(x, x_bytes, p, bytes) && spans_disjoint(y, y_bytes, p, bytes);
+        };
+        if (o.also && !out_disjoint(o.also, out_vals * sizeof(float))) return false;
+        if (!out_disjoint(sc.round_count, size_t(rows) * sizeof(int))) return false;
+        switch (stage) {
+          case NormStage::Q8:
+            return out_disjoint(o.q8, out_vals) && out_disjoint(o.q8_d, (out_vals / 32) * sizeof(float)) &&
+                   (!o.q8_sums || out_disjoint(o.q8_sums, (out_vals / 16) * sizeof(float)));
+          case NormStage::HiOnly: return out_disjoint(o.hi, out_vals * sizeof(bf16));
+          case NormStage::Split3:
+            return out_disjoint(o.hi, out_vals * sizeof(bf16)) && out_disjoint(o.mid, out_vals * sizeof(bf16)) &&
+                   out_disjoint(o.lo, out_vals * sizeof(bf16));
+          case NormStage::F32: return out_disjoint(o.f32, out_vals * sizeof(float));
+          case NormStage::Plain: return false;
+        }
+        return false;
+      }();
+      if (disjoint) {
+        const int per_cta = ceil_div(tiles, max_segs);
+        const int segs = ceil_div(tiles, per_cta);
+        auto run_spread = [&](auto cache_tag) {
+          constexpr int C = decltype(cache_tag)::value;
+          const dim3 grid(rows, segs);
+          switch (stage) {
+            case NormStage::HiOnly:
+              launch_dependent(k_norm_add_rmsnorm_spread<NormStage::HiOnly, C>, grid, dim3(128), L, x, ldx, y, ldy,
+                               post_w, post_offset, post_eps, scale, next_w, next_offset, next_eps, o, n,
+                               sc.round_count);
+              break;
+            case NormStage::Split3:
+              launch_dependent(k_norm_add_rmsnorm_spread<NormStage::Split3, C>, grid, dim3(128), L, x, ldx, y, ldy,
+                               post_w, post_offset, post_eps, scale, next_w, next_offset, next_eps, o, n,
+                               sc.round_count);
+              break;
+            case NormStage::F32:
+              launch_dependent(k_norm_add_rmsnorm_spread<NormStage::F32, C>, grid, dim3(128), L, x, ldx, y, ldy,
+                               post_w, post_offset, post_eps, scale, next_w, next_offset, next_eps, o, n,
+                               sc.round_count);
+              break;
+            case NormStage::Q8:
+              launch_dependent(k_norm_add_rmsnorm_spread<NormStage::Q8, C>, grid, dim3(128), L, x, ldx, y, ldy, post_w,
+                               post_offset, post_eps, scale, next_w, next_offset, next_eps, o, n, sc.round_count);
+              break;
+            case NormStage::Plain: break;
+          }
+        };
+        if (n <= 8 * 512) run_spread(std::integral_constant<int, 8>{});
+        else run_spread(std::integral_constant<int, kNormCache>{});
+        return;
+      }
+    }
+  }
   auto dispatch = [&](auto vec_tag, auto cache_tag) {
     constexpr int V = decltype(vec_tag)::value;
     constexpr int C = decltype(cache_tag)::value;
@@ -1790,8 +2096,7 @@ void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const fl
         break;
     }
   };
-  if ((n & 3) == 0 && (ldx & 3) == 0 && (ldy & 3) == 0 && norm_aligned(x, 16) && norm_aligned(y, 16) &&
-      norm_aligned(post_w, 16) && norm_aligned(next_w, 16) && norm_out_aligned_vec4(o, stage, n, n)) {
+  if (vec4) {
     dispatch(std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{});
   } else if ((n & 1) == 0 && (ldx & 1) == 0 && (ldy & 1) == 0 && norm_aligned(x, 8) && norm_aligned(y, 8) &&
              norm_aligned(post_w, 8) && norm_aligned(next_w, 8) && norm_out_aligned_vec2(o, stage, n, n)) {

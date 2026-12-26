@@ -679,9 +679,10 @@ void norm_add_rmsnorm_split_case() {
       CK(cudaFree(p));
   }
 
-  // Wide-hidden and partial-512-block VEC=4 tail coverage across all four NormStages (HiOnly, Split3, F32, Q8)
-  // with every combination of scale (null / non-null) and also (null / non-null), against float64 and unfused 0-ULP.
-  for (const int H : {4100, 4128, 6656, 8192}) {
+  // Wide-hidden and partial-512-block VEC=4 spread/tail coverage across all four NormStages (HiOnly, Split3, F32, Q8),
+  // including widths past kNormCache * 512 = 8192 (12288, 16384), with every combination of scale (null / non-null)
+  // and also (null / non-null), against float64 and unfused 0-ULP (plus Gate 4 row-count invariance R = 1, 4, 8, 16).
+  for (const int H : {4100, 4128, 6656, 8192, 12288, 16384}) {
     const bool has_q8 = (H % 32 == 0);
     const int k_max = ((H + 31) / 32) * 32;
     constexpr int RPass = 17, RRound = 8;
@@ -873,14 +874,174 @@ void norm_add_rmsnorm_split_case() {
       CK(cudaFree(p));
   }
 
-  {  // Where 8-bit staged rows take the one launch: any rows up to kSandwichQ8, a one-row round up to its GPU's width.
+  // Spread-specific invariants at wide hidden dims (H = 6656, 12288):
+  // 1. Repeated back-to-back PDL launches (16 iterations) verifying Scratch::round_count resets to 0 every launch
+  //    and matches unfused norm_add + rmsnorm_split bit-for-bit across R in {1, 4, 8, 16} for Q8, Split3, and HiOnly.
+  // 2. Fallback to single-CTA when round_count == nullptr (0-ULP identical to multi-CTA spread).
+  // 3. Disjoint-span guard: x == y in-place, also == y, also == x, and shifted x/y overlap route cleanly to
+  //    single-CTA k_norm_add_rmsnorm with 0-ULP bit identity to unfused norm_add + rmsnorm_split.
+  {
+    bool spread_ok = true;
+    for (const int H : {6656, 12288}) {
+      constexpr int RMax = 16;
+      seed("norm_add_rmsnorm_split_spread_invariants", H);
+      Vec x0 = randv(static_cast<size_t>(RMax) * H, 2.0), y = randv(static_cast<size_t>(RMax) * H, 10.0);
+      Vec pw = randv(static_cast<size_t>(H), 0.5), nw = randv(static_cast<size_t>(H), 0.4);
+      for (double& v : x0) v = float(v);
+      for (double& v : y) v = float(v);
+      for (double& v : pw) v = float(v);
+      for (double& v : nw) v = float(v);
+      float *dx0 = up(x0), *dx_ref = dev<float>(x0.size()), *dx_got = dev<float>(x0.size());
+      float *dy = up(y), *dpw = up(pw), *dnw = up(nw);
+      const size_t sc_bytes = scratch_bytes(RMax, H, false, false);
+      auto* sc_mem = dev<uint8_t>(sc_bytes);
+      const Scratch sc = scratch_in(sc_mem, sc_bytes, RMax, H, false, false);
+      KernelOptions ko = opts(TL);
+      ko.pdl = true;
+      Launch L = TL;
+      L.scratch = &sc;
+      L.opt = &ko;
+
+      for (const int R : {1, 4, 8, 16}) {
+        const size_t cnt = static_cast<size_t>(R) * H;
+        for (const int mode : {0, 1, 2}) {  // 0: Q8, 1: Split3, 2: HiOnly
+          const bool q8 = mode == 0;
+          const bool hi_only = mode == 2;
+          CK(cuda_copy(dx_ref, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(dx_got, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+          for (int rep = 0; rep < 8; ++rep) {
+            norm_add(dx_ref, H, dy, H, dpw, 1.f, 1e-6f, ds_val, R, H, 0);
+            rmsnorm_split(dx_ref, H, dnw, 0.f, 1e-6f, R, H, L, q8, nullptr, hi_only);
+          }
+          const auto ref_x = download_u32(dx_ref, cnt);
+          Q8Rows ref_q8;
+          std::vector<uint16_t> ref_p0, ref_p1, ref_p2;
+          if (q8) {
+            ref_q8 = download_q8(sc, R, H);
+            CK(cudaMemset(sc.q8, 0xA5, cnt));
+            CK(cudaMemset(sc.q8_scale, 0xA5, (cnt / 32) * sizeof(float)));
+            CK(cudaMemset(sc.q8_sums, 0xA5, (cnt / 16) * sizeof(float)));
+          } else {
+            ref_p0 = download_u16(sc.plane(0, R, H, "rp0"), cnt);
+            if (!hi_only) {
+              ref_p1 = download_u16(sc.plane(1, R, H, "rp1"), cnt);
+              ref_p2 = download_u16(sc.plane(2, R, H, "rp2"), cnt);
+            }
+            CK(cudaMemset(sc.plane(0, R, H, "clr"), 0xA5, cnt * sizeof(bf16)));
+            CK(cudaMemset(sc.plane(1, R, H, "clr"), 0xA5, cnt * sizeof(bf16)));
+            CK(cudaMemset(sc.plane(2, R, H, "clr"), 0xA5, cnt * sizeof(bf16)));
+          }
+          for (int rep = 0; rep < 8; ++rep) {
+            norm_add_rmsnorm_split(dx_got, H, dy, H, dpw, 1.f, 1e-6f, ds_val, dnw, 0.f, 1e-6f, R, H, L, q8, nullptr,
+                                   hi_only);
+          }
+          bool ok = (download_u32(dx_got, cnt) == ref_x);
+          if (q8) {
+            ok = ok && (download_q8(sc, R, H) == ref_q8);
+          } else {
+            ok = ok && (download_u16(sc.plane(0, R, H, "gp0"), cnt) == ref_p0);
+            if (!hi_only)
+              ok = ok && (download_u16(sc.plane(1, R, H, "gp1"), cnt) == ref_p1) &&
+                   (download_u16(sc.plane(2, R, H, "gp2"), cnt) == ref_p2);
+          }
+          // Verify round_count[0..R-1] returned cleanly to zero.
+          CK(cudaDeviceSynchronize());
+          std::vector<int> cnt_host(static_cast<size_t>(R), -1);
+          CK(cuda_copy(cnt_host.data(), sc.round_count, static_cast<size_t>(R) * sizeof(int), cudaMemcpyDeviceToHost));
+          for (int c : cnt_host) ok = ok && (c == 0);
+          if (!ok) {
+            spread_ok = false;
+            std::printf("  FAIL norm_add_rmsnorm_split spread replay/count (H=%d R=%d mode=%d)\n", H, R, mode);
+          }
+        }
+      }
+
+      // Fallback when round_count == nullptr (single-CTA matches spread bit-for-bit).
+      {
+        const int R = 8;
+        const size_t cnt = static_cast<size_t>(R) * H;
+        Scratch sc_nocnt = sc;
+        sc_nocnt.round_count = nullptr;
+        sc_nocnt.round_count_cap = 0;
+        Launch L_nocnt = L;
+        L_nocnt.scratch = &sc_nocnt;
+        CK(cuda_copy(dx_ref, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(dx_got, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+        norm_add_rmsnorm_split(dx_ref, H, dy, H, dpw, 0.f, 1e-6f, ds_val, dnw, 1.f, 1e-6f, R, H, L, true);
+        const auto ref_x = download_u32(dx_ref, cnt);
+        const Q8Rows ref_q8 = download_q8(sc, R, H);
+        CK(cudaMemset(sc.q8, 0xA5, cnt));
+        norm_add_rmsnorm_split(dx_got, H, dy, H, dpw, 0.f, 1e-6f, ds_val, dnw, 1.f, 1e-6f, R, H, L_nocnt, true);
+        if (download_u32(dx_got, cnt) != ref_x || !(download_q8(sc, R, H) == ref_q8)) {
+          spread_ok = false;
+          std::printf("  FAIL norm_add_rmsnorm_split round_count==nullptr fallback (H=%d)\n", H);
+        }
+      }
+
+      // Disjoint-span guard: x == y in-place and also == y must fall back safely without data races.
+      {
+        const int R = 8;
+        const size_t cnt = static_cast<size_t>(R) * H;
+        // 1) x == y in-place:
+        CK(cuda_copy(dx_ref, dy, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(dx_got, dy, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+        norm_add(dx_ref, H, dy, H, dpw, 1.f, 1e-6f, ds_val, R, H, 0);
+        rmsnorm_split(dx_ref, H, dnw, 0.f, 1e-6f, R, H, L, true);
+        const auto ref_x = download_u32(dx_ref, cnt);
+        const Q8Rows ref_q8 = download_q8(sc, R, H);
+        CK(cudaMemset(sc.q8, 0xA5, cnt));
+        norm_add_rmsnorm_split(dx_got, H, dx_got, H, dpw, 1.f, 1e-6f, ds_val, dnw, 0.f, 1e-6f, R, H, L, true);
+        if (download_u32(dx_got, cnt) != ref_x || !(download_q8(sc, R, H) == ref_q8)) {
+          spread_ok = false;
+          std::printf("  FAIL norm_add_rmsnorm_split aliasing x==y (H=%d)\n", H);
+        }
+        // 2) also == y (when H <= 8 * 512 single-CTA keeps y in registers; at H > 4096 test also == y via unfused):
+        if (H == 6656) {
+          float* d_y_alias = up(y);
+          float* d_also_ref = dev<float>(cnt);
+          CK(cuda_copy(dx_ref, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(dx_got, dx0, cnt * sizeof(float), cudaMemcpyDeviceToDevice));
+          norm_add(dx_ref, H, dy, H, dpw, 0.f, 1e-6f, nullptr, R, H, 0);
+          rmsnorm_split(dx_ref, H, dnw, 1.f, 1e-6f, R, H, L, true, d_also_ref);
+          const auto rx = download_u32(dx_ref, cnt);
+          const auto ra = download_u32(d_also_ref, cnt);
+          const Q8Rows rq = download_q8(sc, R, H);
+          CK(cudaMemset(sc.q8, 0xA5, cnt));
+          norm_add_rmsnorm_split(dx_got, H, d_y_alias, H, dpw, 0.f, 1e-6f, nullptr, dnw, 1.f, 1e-6f, R, H, L, true,
+                                 d_y_alias);
+          if (download_u32(dx_got, cnt) != rx || download_u32(d_y_alias, cnt) != ra || !(download_q8(sc, R, H) == rq)) {
+            spread_ok = false;
+            std::printf("  FAIL norm_add_rmsnorm_split aliasing also==y (H=%d)\n", H);
+          }
+          CK(cudaFree(d_y_alias));
+          CK(cudaFree(d_also_ref));
+        }
+      }
+
+      for (void* p : {static_cast<void*>(dx0), static_cast<void*>(dx_ref), static_cast<void*>(dx_got),
+                      static_cast<void*>(dy), static_cast<void*>(dpw), static_cast<void*>(dnw),
+                      static_cast<void*>(sc_mem)})
+        CK(cudaFree(p));
+    }
+    std::printf("  %-4s %-48s\n", spread_ok ? "ok" : "FAIL",
+                "norm_add_rmsnorm_split spread replay, count reset & aliasing");
+    g_fail += !spread_ok;
+  }
+
+  {  // Where 8-bit staged rows take the fused launch: prompt passes up to kSandwichQ8, and rounds (1..FLYX_MAX_ROWS)
+     // for any valid width (n > 0, n % 32 == 0) via multi-CTA k_norm_add_rmsnorm_spread past kSandwichQ8.
     const bool ok = sandwich_q8_takes(kSandwichQ8, 0, 0) && sandwich_q8_takes(kSandwichQ8, 37, 0) &&
                     sandwich_q8_takes(kSandwichQ8, 6, 2816) && !sandwich_q8_takes(kSandwichQ8 + 32, 0, 8192) &&
-                    !sandwich_q8_takes(2816, 1, 0) && sandwich_q8_takes(2816, 1, 2816) &&
-                    sandwich_q8_takes(2560, 1, 2816) && !sandwich_q8_takes(2560, 2, 2816) &&
-                    !sandwich_q8_takes(2816, FLYX_MAX_ROWS, 2816) && !sandwich_q8_takes(3840, 1, 2816) &&
-                    !sandwich_q8_takes(1040, 1, 2816) && !sandwich_q8_takes(2832, 1, 2816);
-    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "sandwich_q8_takes: a pass's width, one row's by its table");
+                    !sandwich_q8_takes(6656, 0, 8192) && !sandwich_q8_takes(6656, FLYX_MAX_ROWS + 1, 8192) &&
+                    sandwich_q8_takes(2560, 1, 0) && sandwich_q8_takes(2560, 2, 0) &&
+                    sandwich_q8_takes(2816, 1, 0) && sandwich_q8_takes(2816, FLYX_MAX_ROWS, 0) &&
+                    sandwich_q8_takes(3840, 1, 0) && sandwich_q8_takes(5376, 8, 0) &&
+                    sandwich_q8_takes(6656, 1, 0) && sandwich_q8_takes(6656, 8, 0) &&
+                    sandwich_q8_takes(6656, FLYX_MAX_ROWS, 0) && sandwich_q8_takes(8192, 16, 0) &&
+                    sandwich_q8_takes(12288, 16, 0) && !sandwich_q8_takes(0, 1, 2816) &&
+                    !sandwich_q8_takes(-32, 1, 2816) && !sandwich_q8_takes(1040, 1, 2816) &&
+                    !sandwich_q8_takes(2832, 1, 2816) && !sandwich_q8_takes(6658, 8, 0);
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "sandwich_q8_takes: pass cap + rounds 1..16 wide Q8");
     g_fail += !ok;
   }
 

@@ -353,6 +353,118 @@ void bench_host_read() {
     }
 }
 
+// ---- sandwich norm: unfused norm_add + rmsnorm_split vs fused norm_add_rmsnorm_split --------
+// cuda_bench sandwich [H[,H ...] [ROWS[,ROWS ...] [REPS]]]: times graph replays of kVisits consecutive sandwich
+// boundaries (Q8 and HiOnly staging) and verifies 0-ULP bit identity on x and the staged output before timing.
+void bench_sandwich(int argc, char** argv) {
+  header();
+  const std::vector<int> hs = ints(arg_or(argc, argv, 2, "2048,2560,2816,3840,5376,6656,8192"));
+  const std::vector<int> row_counts = ints(arg_or(argc, argv, 3, "1,4,8,16"));
+  const int reps = argc > 4 ? std::atoi(argv[4]) : 400;
+  constexpr int kVisits = 16;
+  int max_h = 0;
+  if (hs.empty() || row_counts.empty() || reps <= 0) {
+    std::printf("usage: cuda_bench sandwich [H[,H ...] [ROWS[,ROWS ...] [REPS]]]  (H > 0, H %% 32 == 0, ROWS 1..16)\n");
+    std::exit(2);
+  }
+  for (int h : hs) {
+    if (h <= 0 || h % 32 != 0) {
+      std::printf("usage: cuda_bench sandwich [H[,H ...] [ROWS[,ROWS ...] [REPS]]]  (H > 0, H %% 32 == 0, ROWS 1..16)\n");
+      std::exit(2);
+    }
+    max_h = std::max(max_h, h);
+  }
+  for (int r : row_counts) {
+    if (r < 1 || r > FLYX_MAX_ROWS) {
+      std::printf("usage: cuda_bench sandwich [H[,H ...] [ROWS[,ROWS ...] [REPS]]]  (H > 0, H %% 32 == 0, ROWS 1..16)\n");
+      std::exit(2);
+    }
+  }
+  if (!bench_scratch_reserve(FLYX_MAX_ROWS, max_h)) std::exit(2);
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  Buffers mem;
+  std::vector<float*> x0(kVisits), x_u(kVisits), x_f(kVisits), y(kVisits), pw(kVisits), nw(kVisits);
+  const size_t max_elems = size_t(FLYX_MAX_ROWS) * size_t(max_h);
+  for (int v = 0; v < kVisits; ++v) {
+    const uint32_t sd = 1000u + 16u * uint32_t(v);
+    x0[size_t(v)] = mem.floats(max_elems, sd, -1.f, 2.f);
+    x_u[size_t(v)] = mem.alloc<float>(max_elems);
+    x_f[size_t(v)] = mem.alloc<float>(max_elems);
+    y[size_t(v)] = mem.floats(max_elems, sd + 1u, -1.f, 2.f);
+    pw[size_t(v)] = mem.floats(size_t(max_h), sd + 2u, 0.5f, 1.f);
+    nw[size_t(v)] = mem.floats(size_t(max_h), sd + 3u, 0.5f, 1.f);
+  }
+  CK(cudaDeviceSynchronize());
+
+  std::printf("sandwich norm (%d visits/graph, %d replays, pdl %d): us/visit (unfused vs fused)\n", kVisits, reps,
+              int(g_bench_opts.pdl));
+  std::printf("%6s %4s %6s %10s %10s %8s  %s\n", "H", "R", "stage", "unfused", "fused", "speedup", "bits");
+  for (const int h : hs) {
+    for (const int r : row_counts) {
+      const size_t cnt = size_t(r) * size_t(h);
+      for (const bool q8 : {true, false}) {
+        const bool hi_only = !q8;
+        auto hash_staged = [&]() {
+          if (q8) {
+            uint64_t hh = device_fnv1a(g_bench_scratch.q8, cnt);
+            hh = device_fnv1a(g_bench_scratch.q8_scale, cnt / 32, hh);
+            return device_fnv1a(g_bench_scratch.q8_sums, cnt / 16, hh);
+          }
+          return device_fnv1a(g_bench_scratch.plane(0, r, h, "bench_sandwich"), cnt);
+        };
+        CK(cudaMemcpyAsync(x_u[0], x0[0], cnt * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(x_f[0], x0[0], cnt * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        norm_add(x_u[0], h, y[0], h, pw[0], 0.f, 1e-6f, nullptr, r, h, st);
+        rmsnorm_split(x_u[0], h, nw[0], 0.f, 1e-6f, r, h, BL(st), q8, nullptr, hi_only);
+        const uint64_t hu_x = device_fnv1a(x_u[0], cnt);
+        const uint64_t hu_o = hash_staged();
+        if (q8) {
+          CK(cudaMemsetAsync(g_bench_scratch.q8, 0xA5, cnt, st));
+          CK(cudaMemsetAsync(g_bench_scratch.q8_scale, 0xA5, (cnt / 32) * sizeof(float), st));
+          CK(cudaMemsetAsync(g_bench_scratch.q8_sums, 0xA5, (cnt / 16) * sizeof(float), st));
+        } else {
+          CK(cudaMemsetAsync(g_bench_scratch.plane(0, r, h, "bench_sandwich"), 0xA5, cnt * sizeof(bf16), st));
+        }
+        norm_add_rmsnorm_split(x_f[0], h, y[0], h, pw[0], 0.f, 1e-6f, nullptr, nw[0], 0.f, 1e-6f, r, h, BL(st), q8,
+                               nullptr, hi_only);
+        const uint64_t hf_x = device_fnv1a(x_f[0], cnt);
+        const uint64_t hf_o = hash_staged();
+        const bool same = (hu_x == hf_x) && (hu_o == hf_o);
+
+        for (int v = 0; v < kVisits; ++v) {
+          CK(cudaMemcpyAsync(x_u[size_t(v)], x0[size_t(v)], cnt * sizeof(float), cudaMemcpyDeviceToDevice, st));
+          CK(cudaMemcpyAsync(x_f[size_t(v)], x0[size_t(v)], cnt * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        }
+        CK(cudaStreamSynchronize(st));
+        const double us_u = graph_us(
+            st,
+            [&] {
+              for (int v = 0; v < kVisits; ++v) {
+                norm_add(x_u[size_t(v)], h, y[size_t(v)], h, pw[size_t(v)], 0.f, 1e-6f, nullptr, r, h, st);
+                rmsnorm_split(x_u[size_t(v)], h, nw[size_t(v)], 0.f, 1e-6f, r, h, BL(st), q8, nullptr, hi_only);
+              }
+            },
+            reps) / kVisits;
+        const double us_f = graph_us(
+            st,
+            [&] {
+              for (int v = 0; v < kVisits; ++v) {
+                norm_add_rmsnorm_split(x_f[size_t(v)], h, y[size_t(v)], h, pw[size_t(v)], 0.f, 1e-6f, nullptr,
+                                       nw[size_t(v)], 0.f, 1e-6f, r, h, BL(st), q8, nullptr, hi_only);
+              }
+            },
+            reps) / kVisits;
+        std::printf("%6d %4d %6s %10.2f %10.2f %7.2fx  %s\n", h, r, q8 ? "Q8" : "HiOnly", us_u, us_f, us_u / us_f,
+                    same ? "0-ULP" : "MISMATCH");
+        std::fflush(stdout);
+      }
+    }
+  }
+  CK(cudaStreamDestroy(st));
+}
+
 }  // namespace
 
 std::vector<Benchmark> hardware_benchmarks() {
@@ -364,6 +476,9 @@ std::vector<Benchmark> hardware_benchmarks() {
       {"h2d", "", "copies from pinned host memory", kOwnMemory, [](int, char**) { return bench_h2d(), 0; }},
       {"host_read", "", "the GPU reading pinned host memory in place", kScratch,
        [](int, char**) { return bench_host_read(), 0; }},
+      {"sandwich", "[H[,H ...] [ROWS[,ROWS ...] [REPS]]]",
+       "unfused norm_add + rmsnorm_split vs fused norm_add_rmsnorm_split", kScratch,
+       [](int c, char** v) { return bench_sandwich(c, v), 0; }},
       {"graphs", "[K]", "the device memory an instantiated graph takes, by its nodes", kScratch,
        [](int c, char** v) { return bench_graphs(c, v), 0; }},
       {"paging", "malloc|pieces|one STEP [PIECE [FILL_TO]]", "where the driver pages allocations out to host memory",

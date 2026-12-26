@@ -242,9 +242,8 @@ bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool 
   }
   if (nf->body_only || nf->lora || nf->hidden != H || !nf->norm.w || (ps.round && nf->paged_cpu_mlp)) return false;
   const bool q8 = nf->w_gu.q8_inputs();
-  // Single-CTA norm_add_rmsnorm_split serializes put_q8 across ceil(H/512) chunks on 1 SM; for large-H Q8
-  // (H > kSandwichQ8), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs, but
-  // for a one-row round up to the width the GPU's table names (sandwich_q8_takes).
+  // For Q8 staged rows, prompt passes (round_rows == 0) take single-CTA norm_add_rmsnorm_split up to kSandwichQ8,
+  // while 1..FLYX_MAX_ROWS rounds unlock wider hidden dims (H > kSandwichQ8) via multi-CTA k_norm_add_rmsnorm_spread.
   if (q8 && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return false;
   if (lin_i8_row_f32_takes(nf->w_gu, H, R, L)) return false;  // its GEMM reads the norm's float32 rows
   *out_norm = &nf->norm;
@@ -1281,7 +1280,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
                 own.part, round_splits(opts(L), nh, a.nkv, hd), L, -1, a.window > 0 ? a.window - 1 : 0);
       gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
       const bool fuse_mlp = fused && L.scratch && a.post_norm.w && !f.body_only && !f.lora && f.hidden == H &&
-                            f.norm.w && !(f.w_gu.q8_inputs() && !sandwich_q8_takes(H, 0, 0));
+                            f.norm.w && !(f.w_gu.q8_inputs() && !sandwich_q8_takes(H, 1, opts(L).round_sandwich_q8));
       if (fuse_mlp)
         norm_add_rmsnorm_split(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
                                f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs(), nullptr,
@@ -1292,7 +1291,7 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
           (j + 1 < b.layers) ? &block<AttnBlock>(m, b.first_layer + 2 * (j + 1)) : nullptr;
       const bool fuse_next_a = fused && L.scratch && next_a && f.post_norm.w && f.per_layer < 0 && !next_a->body_only &&
                                !next_a->lora && next_a->hidden == H && next_a->norm.w &&
-                               !(next_a->w_in.q8_inputs() && !sandwich_q8_takes(H, 0, 0));
+                               !(next_a->w_in.q8_inputs() && !sandwich_q8_takes(H, 1, opts(L).round_sandwich_q8));
       mlp_body_impl(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused, false, nullptr, nullptr, 0,
                     fuse_mlp, fuse_next_a ? &next_a->norm : nullptr, fuse_next_a && next_a->w_in.q8_inputs(),
                     fuse_next_a && lin_hi_only(next_a->w_in));

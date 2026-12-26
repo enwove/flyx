@@ -186,7 +186,7 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* re
       }
     }
     if (nf && !nf->body_only && !nf->lora && !nf->paged_cpu_mlp && nf->hidden == H && nf->norm.w &&
-        !(nf->w_gu.q8_inputs() && !sandwich_q8_takes(H, 0, 0))) {
+        !(nf->w_gu.q8_inputs() && !sandwich_q8_takes(H, R, opts(v.L).round_sandwich_q8))) {
       const bool next_q8 = nf->w_gu.q8_inputs();
       const bool next_hi = nf->w_gu.q != nullptr && !nf->w_gu.packed() && !nf->w_gu.round.f32 && !nf->w_gu.round.b16;
       if (split) gemm_presplit(a.w_out, H, w, v.b.h, H, R, false, v.L, a.o_b);
