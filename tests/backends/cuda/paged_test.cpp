@@ -13063,7 +13063,7 @@ struct TinyDenseQ4KFixture {
     };
 
     auto add_norm = [&](std::string name, int n, float base) -> int32_t {
-      std::vector<float> buf(size_t(n));
+      std::vector<float> buf(static_cast<size_t>(n));
       for (int i = 0; i < n; ++i) buf[size_t(i)] = base + 0.01f * float(i % 13);
       f32_bufs.push_back(std::move(buf));
       names.push_back(std::move(name));
