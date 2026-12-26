@@ -1606,6 +1606,16 @@ __global__ void k_softcap_rows(float* logits, int ld, int V, float cap, float sc
 
 namespace {
 
+template <class TIn, int C>
+void launch_rmsnorm_block_vec4(const TIn* x, int ldx, const float* w, float offset, float eps, Out o, int ldy, int rows,
+                               int n, NormStage stage, bool dependent, cudaStream_t st) {
+  norm_stage_visit(stage, [&](auto s) {
+    constexpr NormStage S = decltype(s)::value;
+    launch_dependent_if(dependent, k_rmsnorm<TIn, S, 4, C>, dim3(rows), dim3(128), 0, -1, st, x, ldx, w, offset, eps, o,
+                        ldy, n);
+  });
+}
+
 template <class TIn>
 void launch_rmsnorm_block(const TIn* x, int ldx, const float* w, float offset, float eps, Out o, int ldy, int rows,
                           int n, bool dependent, cudaStream_t st) {
@@ -1615,15 +1625,8 @@ void launch_rmsnorm_block(const TIn* x, int ldx, const float* w, float offset, f
   const bool vec4 = (n & 3) == 0 && (ldx & 3) == 0 && norm_aligned(x, kInAlign) && norm_aligned(w, 16) &&
                     norm_out_aligned_vec4(o, stage, ldy, n);
   if (vec4) {
-    auto run = [&](auto cache_tag) {
-      constexpr int C = decltype(cache_tag)::value;
-      norm_stage_visit(stage, [&](auto s) {
-        launch_dependent_if(dependent, k_rmsnorm<TIn, decltype(s)::value, 4, C>, dim3(rows), dim3(128), 0, -1, st, x,
-                            ldx, w, offset, eps, o, ldy, n);
-      });
-    };
-    if (n <= 8 * 512) run(std::integral_constant<int, 8>{});
-    else run(std::integral_constant<int, kNormCache>{});
+    if (n <= 8 * 512) launch_rmsnorm_block_vec4<TIn, 8>(x, ldx, w, offset, eps, o, ldy, rows, n, stage, dependent, st);
+    else launch_rmsnorm_block_vec4<TIn, kNormCache>(x, ldx, w, offset, eps, o, ldy, rows, n, stage, dependent, st);
     return;
   }
   launch_dependent_if(dependent, k_rmsnorm<TIn, NormStage::Plain, 1, kNormCache>, dim3(rows), dim3(512), 0, -1, st, x,
