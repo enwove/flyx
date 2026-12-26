@@ -130,7 +130,7 @@ struct Adapters {
 // layers, written by one kernel).  Positional: rollback only moves the position.
 struct KvSpec {
   int layers = 1, nkv = 0, hd = 0;
-  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // binary16, FP8, or NVFP4 (one cache only)
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;  // binary16, FP8, or NVFP4
   bool draft = false;  // only drafting reads it (the MTP layer's): on the device, never in tiers
   int window = 0;      // >0: sliding-window ring cache kept on device (never tiered)
   bool sparse = false;
@@ -216,11 +216,11 @@ struct AttnBlock {
   int mrope_interleaved = 0;
   RopeYaRN yarn{};
   bool body_only = false;
-  bool gate = false;           // the q projection is [q (nh*hd) | gate (nh*hd)]
-  bool separate_gate = false;  // gate came from gate_w (FLYX_GATE_SEPARATE); w_in stacks q | gate | k | v
+  bool gate = false;           // has an output gate (fused [q | gate | k | v], or separate [q | k | v | gate])
+  bool separate_gate = false;  // gate came from gate_w (FLYX_GATE_SEPARATE); w_in stacks q | k | v | gate
   Norm norm, q_norm, k_norm;   // q_norm and k_norm share offset and eps; w null: none (Llama's heads as projected)
   Lin w_in, w_out;             // w_in: the projections stacked as above
-  Adapters lora;               // its own adapters on q, [gate if separate_gate], k, v and o
+  Adapters lora;               // its own adapters on q, k, v, [gate if separate_gate] and o
   int kv = -1;                 // its cache (StateTable::kv)
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
@@ -248,10 +248,14 @@ struct AttnBlock {
   Norm post_norm;
   bool dsa() const { return index_state >= 0 && index_mode == FLYX_INDEX_DSA; }
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
-  int in_lora_count() const { return separate_gate ? 4 : 3; }
+  int kv_width() const { return kv_shared ? 0 : (v_from_k ? 1 : 2) * nkv * hd; }
   int out_lora_index() const { return separate_gate ? 4 : int(FLYX_LIN_O); }
-  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
-  int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
+  int n_in() const { return q_width() + kv_width() + dsa_key; }
+  // Column offsets in w_in's output: fused gate keeps [q | gate | k | v]; separate gate packs [q | k | v | gate]
+  // so shared-quant q/k/v merge into one contiguous BlockMat run.
+  int k_off() const { return (gate && !separate_gate ? 2 : 1) * nh * hd; }
+  int v_off() const { return k_off() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
+  int gate_off() const { return separate_gate ? nh * hd + kv_width() : nh * hd; }
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};
   }
@@ -342,7 +346,6 @@ struct HeadBlock {
   Lin wn;                      // the head as the file's NVFP4 planes (q null: none; w null then; bind native_fp4_head)
   Lin draft;                   // NVFP4 rows draft logits read (wn's own where the head is NVFP4); empty: w
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
-  bool coarse_paged = false;   // true when coarse lives inside a paged drafter_weights object (not m->alloc)
   Adapters lora;               // its own adapter (ABI 92): a_out [rank, hidden], b[0] [vocab rows, rank]
 };
 
@@ -644,7 +647,6 @@ struct MoeBlock {
   // Between migration and the first binding, the matrices have metadata but no group addresses.
   std::shared_ptr<const PagedExpertLayer> described_experts;
   uint32_t* route_histogram = nullptr;
-  const int* route_slots = nullptr;
   int hidden = 0, inter = 0, n_experts = 0, top_k = 0, conv = 0;
   bool gating_sigmoid = true, norm_weights = true;
   float route_scale = 1.f, norm_eps = 1e-20f;
@@ -749,7 +751,6 @@ struct DSparkBlock {
   BlockMat markov_w1_blk{};         // packed GGML blocks for markov_w1 (data null: bf16)
   Lin markov_w2;                    // [vocab_out, markov_rank]
   SignHead markov_coarse;           // its 1-bit copy, read beside the head's (HeadBlock::coarse); bits null: none
-  bool markov_coarse_paged = false; // true when markov_coarse lives inside a paged drafter_weights object
   float* markov_w2_b = nullptr;     // [vocab_out] (nullable)
   Lin joint_proj;                   // [3 * markov_rank, 2 * hidden + 2 * markov_rank]
   float* joint_proj_b = nullptr;    // [3 * markov_rank]
@@ -763,15 +764,17 @@ using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock,
 
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {
-  void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), or e4m3 (fp8)
+  void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), FP8 (e4m3), or NVFP4 (packed row)
   float *ks = nullptr, *vs = nullptr;
-  size_t layer_stride = 0;          // elements between stacked caches
+  size_t layer_slots = 0;           // positions per stacked cache (cap, or ring when ring > 0)
   int layers = 1;                   // stacked caches (a drafter's layers): KvSpec::layers
   // Rows past a round's own that its drafter's block writes (draft_ref; runner.cpp round_end): the positions a round's
   // planes must hold past its rows.  0 for a cache only the target's rows write.
   int lead_rows = 0;
-  // Bytes between stacked caches: a stacked cache is binary16 (loader/bind.cpp), its layers layer_stride kv16 apart.
-  size_t layer_bytes() const { return layer_stride * sizeof(kv16); }
+  // Bytes (data) and floats/bytes (scales) between stacked caches in k/v and ks/vs.
+  size_t layer_bytes() const { return layer_slots * row; }
+  size_t scale_layer_stride() const { return layer_slots * size_t(nkv); }
+  size_t scale_layer_bytes() const { return scale_layer_stride() * sizeof(float); }
   // In tiers: positions [device_positions, cap) of k and v are page-locked host memory. vk and vv
   // are views of them, the same device memory before device_positions and past it a device staging the sequence's
   // caches share; stage() copies the host part there for the attention that reads the views next (null: one tier).
@@ -889,8 +892,29 @@ struct KvBuf {
                               reinterpret_cast<float*>(to.kqs), reinterpret_cast<float*>(to.vqs), nkv};
     kv_stage(kq, to.kq, vq, to.vq, q_group, from, end, P, 0, span, part, blocks, st, 16, grids);
   }
-  kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
-  kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }
+  void* k_layer(int layer = 0) const {
+    return k ? static_cast<uint8_t*>(k) + size_t(layer) * layer_bytes() : nullptr;
+  }
+  void* v_layer(int layer = 0) const {
+    return v ? static_cast<uint8_t*>(v) + size_t(layer) * layer_bytes() : nullptr;
+  }
+  float* ks_layer(int layer = 0) const { return ks ? ks + size_t(layer) * scale_layer_stride() : nullptr; }
+  float* vs_layer(int layer = 0) const { return vs ? vs + size_t(layer) * scale_layer_stride() : nullptr; }
+  kv16* k16(int layer = 0) const { return static_cast<kv16*>(k_layer(layer)); }
+  kv16* v16(int layer = 0) const { return static_cast<kv16*>(v_layer(layer)); }
+  DraftCtxCache draft_ctx_cache() const {
+    DraftCtxCache c;
+    c.k = k;
+    c.v = v;
+    c.ks = ks;
+    c.vs = vs;
+    c.layer_bytes = layer_bytes();
+    c.scale_layer_stride = scale_layer_stride();
+    c.ring = ring;
+    c.fmt = fmt;
+    c.host_writes = paged_kv_host_read;
+    return c;
+  }
   // Class 2 (paged K/V & KV draft indexer): table ids, byte offsets, host-read flags, and lazy materialization
   // watermark for step-level pointer rebinding into the streaming arena / shared pool / pinned host backing.
   int paged_visit = -1;
@@ -917,11 +941,15 @@ struct KvBuf {
 
   KvRef draft_ref(int layer) const {
     KvRef r;
-    r.saturate = true;  // a block drafter's binary16 cache, including a sliding-window ring
-    r.k = k16(layer);
-    r.v = v16(layer);
+    r.fmt = fmt;
+    r.saturate = fmt == kv_storage::KvFormat::binary16;  // binary16 block drafter caches saturate at +-65504
+    r.k = k_layer(layer);
+    r.v = v_layer(layer);
+    r.ks = ks_layer(layer);
+    r.vs = vs_layer(layer);
     r.ring = ring;
     r.sink = sink;
+    r.host_writes = paged_kv_host_read;
     return r;
   }
 };

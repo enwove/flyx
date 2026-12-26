@@ -162,8 +162,6 @@ PrefillTierResult HostTierAllocator::solve_prefill(const PrefillTierRequest& req
       out.estimated_ring_bytes = ring_bytes;
       out.pinned_assigned_bytes = pinned_b;
       out.pageable_assigned_bytes = pageable_b;
-      out.startup_pageable_bytes = startup_pg;
-      out.pageable_access_bytes = access_pg;
       out.total_pinned_benefit_ms = benefit_ms;
       out.is_pageable = std::move(cand_pg);
     }

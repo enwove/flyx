@@ -755,7 +755,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(bi)]);
       moe.described_experts = pe.layer;
       moe.route_histogram = shared_hist;
-      moe.route_slots = nullptr;
       moe.paged_group_bases_dev = pe.el.dev_bases;
       moe.paged_group_hosts_dev = pe.el.dev_hosts;
       moe.paged_resident_dev = pe.el.dev_resident;
@@ -840,7 +839,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
                                      h.wn.q ? &h.wn : nullptr)) {
               h.coarse.bits = reinterpret_cast<uint32_t*>(base + bits_off);
               h.coarse.scales = reinterpret_cast<bf16*>(base + scales_off);
-              h.coarse_paged = true;
               HeadBlock* hp = &h;
               target_obj->fixups.push_back(
                   {bits_off, [hp](uint8_t* p) { hp->coarse.bits = reinterpret_cast<uint32_t*>(p); }});
@@ -866,7 +864,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
                                      "paged DSpark Markov head")) {
               ds.markov_coarse.bits = reinterpret_cast<uint32_t*>(base + bits_off);
               ds.markov_coarse.scales = reinterpret_cast<bf16*>(base + scales_off);
-              ds.markov_coarse_paged = true;
               DSparkBlock* dp = &ds;
               target_obj->fixups.push_back(
                   {bits_off, [dp](uint8_t* p) { dp->markov_coarse.bits = reinterpret_cast<uint32_t*>(p); }});

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "apps/common/engine_flags.h"
 #include "apps/flyx-server/model_host.h"
@@ -21,6 +22,7 @@
 namespace flyx::server {
 
 struct Server;
+struct Collected;
 
 inline constexpr const char* kSupersededMessage = "A newer request took over this conversation.";
 inline constexpr const char* kCancelledMessage = "request cancelled";
@@ -46,6 +48,11 @@ inline std::string json_str(const ojson& j, const char* key) {
   if (!j.is_object()) return {};
   const auto it = j.find(key);
   return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
+inline bool json_has(const ojson& j, const char* key) {
+  if (!j.is_object()) return false;
+  const auto it = j.find(key);
+  return it != j.end() && !it->is_null();
 }
 inline ojson str_or_null(std::string_view s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 void send_json(httplib::Response& res, int status, const ojson& body);
@@ -76,6 +83,12 @@ struct ClassifiedJobError {
   const char* anthropic_type = "api_error";
 };
 ClassifiedJobError classify_job_error(const JobEvent& ev);
+
+// Format a terminal JobEvent error in OpenAI's wire envelope (`what` names the prompt field: "messages", "prompt",
+// or "prompt_tokens") and return its HTTP status code.
+int openai_job_error(const JobEvent& ev, const char* what, ojson* body);
+void send_openai_job_error(httplib::Response& res, const JobEvent& ev, const char* what);
+void send_openai_cancel_error(httplib::Response& res, bool superseded);
 
 bool sse_data(httplib::DataSink& sink, const ojson& payload);
 bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& payload);
@@ -162,6 +175,18 @@ uint64_t query_u64(const httplib::Request& req, const char* name, uint64_t dflt)
 // Leave the caller's default in place when the field is missing or null.
 bool read_optional_bool(const ojson& body, const char* key, bool* value, std::string* err);
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err);
+// Strict JSON 32-bit signed integer parser: rejects booleans, floats, strings, and out-of-range uint64/int64 values.
+bool parse_int32_value(const ojson& v, int32_t* out);
+// Parse a non-empty JSON array of non-negative 32-bit token IDs (enforces `max_len` when > 0).
+bool parse_token_array(const ojson& arr, const char* name, size_t max_len, std::vector<int32_t>* out, std::string* err);
+// Parse OpenAI chat prompt fields (`messages`, `tools`, `tool_choice`/`response_format`, `reasoning_effort`,
+// `enable_thinking`, `chat_template_kwargs`) into `in`.
+bool parse_openai_chat_prompt(Server* s, const ojson& body, Request* in, std::string* err);
+// Initialize a prefill-only Request (`label`, session key, `split_output = false`, `prefill_only = true`,
+// `max_new_tokens = 0`) and parse its mutually exclusive prompt input (`prompt_tokens`, `prompt`, or `messages`)
+// plus optional `prefix_reuse` (default true). On success, sets `*input_what` to the chosen field name.
+bool parse_prefill_prompt(Server* s, const httplib::Request& req, const ojson& body, const char* label, Request* in,
+                          const char** input_what, std::string* err);
 // OpenAI reasoning effort ("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"):
 // "none" and "off" disable thinking, other values enable it, and all reach the template as kwargs["reasoning_effort"].
 bool read_reasoning_effort(const ojson& v, const char* field, ojson* effort, ojson* request_kwargs, std::string* err);
@@ -219,5 +244,13 @@ struct AdmittedJob {
 bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, const char* id_prefix, bool stream,
                const ojson& body, RequestLog::Arrival arrival, bool anthropic, bool set_response_id,
                const std::function<void(httplib::Response&, const JobEvent&)>& on_refused, AdmittedJob* out);
+// Collect a non-streaming OpenAI-format job; returns false with the job or cancellation error already sent.
+bool collect_openai_reply(const AdmittedJob& ad, const httplib::Request& req, httplib::Response& res, const char* what,
+                          Collected* out);
+// Admit and collect a non-streaming OpenAI-format job (used by /v1/activations and /v1/score).
+// Returns false with the HTTP error already written to `res`.
+bool run_openai_job(Server* s, const httplib::Request& req, httplib::Response& res, Request in, const char* api,
+                    const char* id_prefix, const ojson& body, RequestLog::Arrival arrival, const char* input_what,
+                    AdmittedJob* ad_out, Collected* collected_out);
 
 }  // namespace flyx::server

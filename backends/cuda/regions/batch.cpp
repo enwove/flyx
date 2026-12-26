@@ -582,7 +582,7 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
   for (const Pass& ps : bp.seq) {
     const RowView& rv = ps.v;
     const KvBuf& kv = ps.s->kv[size_t(a.kv)];
-    attn_prep(rv.b.proj, rv.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+    attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
               a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, rv.b.qbuf, kv.ref(), st,
               -1, nullptr, 0, a.mrope());
   }
@@ -601,7 +601,7 @@ void draft_context_rows(const BatchPass& bp, const DFlashBlock& b, bool fused) {
   for (const Pass& ps : bp.seq) {
     const KvBuf& kv = ps.s->kv[size_t(b.kv)];
     draft_ctx_kv(ps.v.b.ckv, ps.v.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, ps.rows,
-                 ps.s->P, kPosStart, true, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+                 ps.s->P, kPosStart, true, kv.draft_ctx_cache(), st);
     if (ps.s->kept_taps.taps) kept_context_end(ps.s->P, 0, st);
   }
 }
@@ -633,7 +633,7 @@ bool batch_takes(const flyx_plan* p) {
       if (!e->paged_groups.empty() && !e->paged_all_resident && p->m) {
         if (const auto* cpu = p->m->cpu_dispatch()) {
           const ColdWorkPlan plan = cpu->plan_work(ColdWorkItem{CpuWorkKind::cold_expert, e, 1, false});
-          if (!plan.supported || plan.run_cpu_path || plan.hand_to_hybrid) return false;
+          if (!plan.supported || plan.hand_to_hybrid) return false;
         }
       }
     } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
@@ -786,33 +786,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     res_state.x_staged_moe_q8 = false;
     res_state.normed = nullptr;
     if (n.kind == FLYX_NODE_TAP) {  // row by row too
-      int head_idx = -1, feats_off = 0;
-      if (const auto* df = std::get_if<DFlashBlock>(b)) {
-        head_idx = df->head;
-        feats_off = df->feats_offset;
-      } else if (const auto* e = std::get_if<Eagle4Block>(b)) {
-        feats_off = e->feats_offset;  // residual rows only
-      } else {
-        const auto& ds = std::get<DSparkBlock>(*b);
-        head_idx = ds.head;
-        feats_off = ds.feats_offset;
-      }
-      const flyx_bmodel* m = bp.seq[0].s->m;
-      if (n.arg1 == FLYX_TAP_HC_MEAN) {
-        tap_copy(bp.v.b.hc_wide, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st,
-                 m->need.hc_streams);
-      } else if (n.arg1 == FLYX_TAP_NORMED) {
-        const auto& hb = block<HeadBlock>(m, head_idx);
-        if (hb.norm.w) {
-          rmsnorm(bp.v.b.x, m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, bp.v.b.h, m->hidden, bp.rows, m->hidden,
-                  bp.v.L.st);
-          tap_copy(bp.v.b.h, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-        } else {
-          tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-        }
-      } else {
-        tap_copy(bp.v.b.x, m->hidden, bp.v.b.feats + feats_off, bp.v.ld_feats, n.arg0, bp.rows, bp.v.L.st);
-      }
+      run_tap(bp.seq[0].s->m, bp.v, n, b, 0, bp.rows);
       continue;
     }
     if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)

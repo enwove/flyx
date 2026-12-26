@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +44,7 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/alloc_audit.h"
@@ -187,7 +189,8 @@ inline void destroy_side(SideStream& s) {
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
 //   draft_weights=auto|nvfp4|q8|exact  drafter weight precision (auto: target-matched when roomy, NVFP4 when VRAM is
 //                         tight; nvfp4: 4-bit; q8: Q8_0; exact: file precision and uncompacted draft head)
-//   draft_kv=16           the MTP layer's K/V cache in binary16, not FP8 with the target's (when they are FP8)
+//   draft_kv=16           MTP, DFlash2 and DSpine drafter K/V caches in binary16, not the target's scaled format
+//                         (FP8 or NVFP4)
 //   draft_experts=auto|exact|q4_k|iq4_xs  the block type an MTP layer's routed experts (read only by drafts) are held
 //                         in (loader/draft_experts.h): exact as stored; auto the measured one where the load sheds
 //                         target experts, else as stored
@@ -323,7 +326,7 @@ struct BackendOptions {
   // eagle4_tree=BEAMxSTEPS: EAGLE-4's draft trees, the nodes a step keeps and the steps a tree takes (0: as its width
   // asks, eagle4_tree_steps(): 2 width / 3)
   int eagle4_beam = 4, eagle4_steps = 0;
-  bool draft_kv16 = false;       // draft_kv=16: the MTP layer's cache in binary16 beside the target's FP8
+  bool draft_kv16 = false;       // draft_kv=16: MTP, DFlash2 and DSpine caches in binary16 beside a scaled target
   bool expert_gather = true;
   // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
   // copies beside its projections (else right before its experts' GEMMs).
@@ -384,9 +387,6 @@ struct BackendOptions {
   const volatile int32_t* cpu_cap = nullptr;
   std::string cpu_brand;
   int cpu_quota_milli = 0;
-  // Not an option: the host room the core gives the load (flyx_open_options::ple_host_room: available host memory less
-  // the core's reserves; 0: not given).
-  uint64_t host_room = 0;
   // Not an option: expected decode rows per round (flyx_open_options::round_rows; ABI 76; 1: plain decoding,
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
@@ -415,13 +415,12 @@ struct BackendOptions {
 };
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads less the lead's, at most HybridPool::kMaxThreads), a RowPool's (RowPool::default_threads, within the
-// ledger's under a quota), and the dense MLPs' ColdPool's (all of the ledger's: the round waits for the MLP, and the
-// pool's caller is one of its threads).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kMaxThreads), and the dense MLPs' ColdPool's (all of the
+// ledger's: the round waits for the MLP, and the pool's caller is one of its threads).
+// runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
 int effective_hybrid_threads(const BackendOptions& o);
 int dense_cpu_mlp_threads(const BackendOptions& o);
-size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
 // The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
@@ -440,6 +439,22 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
 // the block-scaled ones (moe_mxfp4_mxfp8.cu, sm_120) take; refused here otherwise rather than computed another way.
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
+
+// Whether DFlash2 / DSpine's stacked context K/V cache supports a scaled format (FP8 or NVFP4):
+// block_layer and draft_block_rows run attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
+// attention_rows_mma supports FP8 and NVFP4 across head_dim in {32, 64, 128, 256}, G <= 8 * max_warps (64),
+// causal/non-causal, and full-context or sliding-window rings (sink == 0, ring_pad == 0); when window == 0 and
+// rows_mma is off (rows_attention=cores), k_attention_gqa covers kv_fp8_supported / kv_nvfp4_supported shapes.
+inline bool dflash_kv_scaled_supported(const KernelOptions& opt, int nh, int nkv, int hd, int window,
+                                       kv_storage::KvFormat fmt) {
+  if (fmt == kv_storage::KvFormat::binary16 || opt.attention == kAttnPerHead) return false;
+  if (nkv <= 0 || nh < nkv || nh % nkv != 0 || !attention_head_dim(hd)) return false;
+  const bool rows_ok = opt.rows_mma && (nh / nkv) <= 8 * kAttentionRowsDefault.max_warps;
+  if (window > 0) return rows_ok;
+  const bool gqa_ok =
+      fmt == kv_storage::KvFormat::nvfp4 ? kv_nvfp4_supported(opt, nh, nkv, hd) : kv_fp8_supported(opt, nh, nkv, hd);
+  return gqa_ok || rows_ok;
+}
 
 // The backend currently opens on the first CUDA-visible device. Pre-open probes and model work share this selection.
 inline constexpr int kBackendDevice = 0;
@@ -507,10 +522,6 @@ std::string describe(const BackendOptions& o);
 
 // ---- weights ---------------------------------------------------------------------------------
 uint16_t float_to_bf16(float f);
-// A GGML NVFP4 tensor ([N, K], K % 64 == 0) as the NVFP4 planes: q [N][K / 2] (two e2m1 codes a byte, low nibble
-// first), s [N][K / 16] (an e4m3 scale per 16); its row scale is 1. order (optional): the stored row of row r.
-void ggml_nvfp4_planes(const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q,
-                       uint8_t* s);
 // y (+)= x W^T (+ bias: N values, or null) for a weight in either format; gemm_presplit: x is in the launch's scratch
 // already.  The bias is add_bias's add onto y after the GEMM (where a kernel adds it in its epilogue, the same add).
 void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
@@ -585,7 +596,7 @@ struct RowBufs {
   float *hc_wide = nullptr, *hc_norm = nullptr, *hc_inject = nullptr;
   float *res_bank = nullptr, *prelude_cur = nullptr, *prelude_blocks = nullptr;
   float *loop_bank = nullptr, *loop_bank_out = nullptr, *loop_msg = nullptr;
-  float *inp_saved = nullptr, *attn_in = nullptr;
+  float* attn_in = nullptr;
   float *ctrl_cat = nullptr, *ctrl_gate = nullptr, *ctrl_gf = nullptr;
   float* ctrl_scratch = nullptr;  // loop_control's (rounds, and passes of FLYX_MAX_ROWS rows or fewer)
   float *rel_q = nullptr, *rel_btab = nullptr, *sink = nullptr, *kv_conv = nullptr, *kv_dyn = nullptr;
@@ -1618,7 +1629,7 @@ struct flyx_seq {
   }
   bool failed_launch_due() const { return !failed_launch.empty() && read_no >= failed_launch_after; }
   int* route_error = nullptr;  // sticky invalid-ID flag for a streamed prefill
-  flyx_bmodel* m;
+  flyx_bmodel* m = nullptr;
   // rows_cap: the rows one pass writes to a ring at once (a layer-major pass's sub-pass: LayerMajor), which sizes the
   // window rings; pass_cap: the rows of a prefill pass of the model's shared buffers at most (a temporary plan's, a
   // prefill loan's, runs as one up to max_pass_rows).
@@ -1777,6 +1788,7 @@ struct flyx_seq {
   // scratch (head, sampling, DFlash2 drafter)
   int *drafts = nullptr, *dtok = nullptr, *cand = nullptr, *argi = nullptr;
   float *logits = nullptr, *argv = nullptr, *unary = nullptr, *hid = nullptr;
+  size_t logits_bytes = 0;  // capacity of `logits` in bytes (build_seq; disjoint from cz/ci/fp4_parts)
   float* topv = nullptr;  // topk_rows' slices' candidates: top_rows x kTopkParts x 16
   int* topi = nullptr;
   float* walk_pairs = nullptr;  // the DFlash2 selector walk's table (selector_walk's pairs; null: none)
@@ -2600,11 +2612,6 @@ struct CaptureRun {
     for (size_t idx : it->second)
       if (hooks[idx].proj == proj) fn(hooks[idx]);
   }
-  bool wants_in(int32_t blk, int32_t proj) const {
-    bool yes = false;
-    for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.in_dev != nullptr; });
-    return yes;
-  }
   bool wants_out(int32_t blk, int32_t proj) const {
     bool yes = false;
     for_each(blk, proj, [&](const CaptureHookDev& h) { yes = yes || h.out_dev != nullptr; });
@@ -2903,8 +2910,6 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
-// Linear upper-envelope quote `(fixed, per_row)` for prefill workspace across all supported pass widths.
-void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
 // architecture's (gemm_tuning_auto; kernels.tuning_arch says which).  open_model takes it, and with it a session's

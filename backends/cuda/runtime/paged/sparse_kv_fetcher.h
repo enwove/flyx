@@ -92,9 +92,6 @@ class SparseKvFetcher {
                                       int max_rows, int wide_rows, int sel_stride);
   // The missed pairs a gather of `rows` rows sizes for (dry: the round's rows; live: also the rows a bind asks for).
   static size_t gather_misses(int rows, int nkv_most, int sel_stride);
-  // The device staging materialize_from_pageable reuses (materialize_staging_bytes at the session's capacity): the dry
-  // quote's count at the widest layer's dims; the buffer takes the same count at each layer's own.
-  static size_t estimate_materialize_bytes(int cap, int nkv_most, int hd_most, int elem_most, bool fp8);
 
   // Synchronize all paged global KvBuf bindings with the current PagedRuntime plan.
   // Allocates/reuses cached tail rings and mapped pinned gather/drain buffers for any
@@ -112,7 +109,7 @@ class SparseKvFetcher {
   // HostTier::pageable exact-KV layer via HostTransferEngine::copy_pageable_h2d through the fetcher's device staging
   // (materialize_staging_bytes): one buffer, sized at the session's capacity on first use, reused by every layer and
   // every later materialization (stream-ordered on s->st), counted in device_bytes() and quoted in seq_size
-  // (estimate_materialize_bytes), freed with the fetcher.
+  // (estimate_materialize_bytes_row), freed with the fetcher.
   void materialize_from_pageable(const flyx_bmodel* m, flyx_seq* s, const KvBuf& kb, int start_pos, int end_pos);
 
   // Release all GPU and mapped-pinned allocations owned by this fetcher.
@@ -150,9 +147,7 @@ class SparseKvFetcher {
   size_t rings_total_bytes_ = 0;
   std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_vmm_ / fetcher_raw_)
   int32_t* miss_map_dev_ = nullptr;
-  size_t miss_map_cap_ = 0;
   PageDrainLayer* drain_dev_ = nullptr;
-  size_t drain_dev_cap_ = 0;
 
   std::unique_ptr<PoolVmmBuf, PoolBufDeleter> mat_vmm_;
   void* mat_raw_ = nullptr;

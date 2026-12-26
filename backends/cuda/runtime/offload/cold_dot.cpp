@@ -164,21 +164,17 @@ bool has_avx_vnni() {
 #endif
 
 namespace {
-template <bool Bytes>
-void round_groups(const float* input, ColdQ8* bytes, float* floats, int cols, CpuIsa limit) {
+void round_groups(const float* input, ColdQ8* bytes, int cols, CpuIsa limit) {
 #ifdef FLYX_COLD_X86
   if (cold_cpu().avx2 && limit >= CpuIsa::avx2 && cols % 32 == 0)
-    return cold_simd::round_groups_avx2(input, Bytes ? bytes : nullptr, Bytes ? nullptr : floats, cols);
+    return cold_simd::round_groups_avx2(input, bytes, cols);
 #endif
   (void)limit;
   for (int i = 0; i < cols; i += 32) {
     ColdQ8 packed{};
     const int count = std::min(32, cols - i);
     ops::round_q8_group(input + i, count, packed.q, packed.d);
-    if constexpr (Bytes)
-      bytes[i / 32] = packed;
-    else
-      for (int j = 0; j < count; ++j) floats[i + j] = packed.q[j] * packed.d;
+    bytes[i / 32] = packed;
   }
 }
 }  // namespace
@@ -207,9 +203,8 @@ const float* cold_half_values() {
 }
 
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
-  round_groups<true>(input, out, nullptr, cols, limit);
+  round_groups(input, out, cols, limit);
 }
-void round_cold_q8(float* input, int cols, CpuIsa limit) { round_groups<false>(input, nullptr, input, cols, limit); }
 
 QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa, ExpertKernel* shared) {
 #ifdef FLYX_COLD_X86
@@ -252,9 +247,6 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* sh
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa limit) {
   const auto dot = cold_float_kernel(dtype, cols, limit);
   return dot ? dot(row, input, cols) : cold_dot_scalar(dtype, row, input, cols);
-}
-float cold_dot(int dtype, const uint8_t* row, const float* input, int cols) {
-  return cold_dot_limited(dtype, row, input, cols, CpuIsa::avx512);
 }
 
 namespace {

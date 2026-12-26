@@ -76,8 +76,7 @@ struct TrunkLayer {
   // FFN.
   int n_experts = 0, top_k = 0, expert_inter = 0, shared_inter = 0, inter = 0;
   bool separate_gate_up = false;
-  flyx_dtype expert_dtype = FLYX_DT_F32;  // gate's (or gate_up's); down may differ (expert_dtypes)
-  std::vector<flyx_dtype> expert_dtypes;  // each routed tensor's
+  flyx_dtype expert_dtype = FLYX_DT_F32;  // gate's (or gate_up's)
   std::vector<uint16_t> expert_prior;     // [n_experts] or empty
   // PLE.
   int ple_state = -1, ple_heads = 0, ple_row_width = 0;

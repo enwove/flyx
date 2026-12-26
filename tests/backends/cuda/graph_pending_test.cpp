@@ -13,11 +13,12 @@
 //             in the room until the plan's next count takes its place; a count made since stays.  A capture begun
 //             before the flip and counted after it (a prewarm's, beside the publish) is a count made before it.
 //   cached:   a count made while a layer's decode rounds ran no expert cache keeps room for the cache's kernels (its plan
-//             and fill ahead of each MoE block's GEMMs, and a latent block's fork, its copies beside its projections) a
-//             later decode plan may give the layer, as long as that count stays: on a model whose gather flags do not
-//             change, the count made at load, before any decode plan.  No room for a layer no plan can give one: the
-//             options leave it fewer than top-k slots, or the last decode plan left its cold experts to other reads
-//             than the GPU's of pinned memory.
+//             and fill ahead of each MoE block's GEMMs, and a latent block's fork, its copies beside its projections,
+//             plus +1 moe_group_tasks kernel on R >= 2 / adaptive verify plans where routes_ahead() disables
+//             routes_grouped()) a later decode plan may give the layer, as long as that count stays: on a model whose
+//             gather flags do not change, the count made at load, before any decode plan.  No room for a layer no plan
+//             can give one: the options leave it fewer than top-k slots, or the last decode plan left its cold experts
+//             to other reads than the GPU's of pinned memory.
 //   subsumed: a drafter's chain no wider than its counted adaptive plan runs in that plan's graph (subsuming_drafter,
 //             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
@@ -308,6 +309,48 @@ void cached() {
   forget_graphs(&m, &round);
   for (auto& l : cache.layers) l.live = false;
   cache.live_layers = 0;
+
+  // Multi-row verify (R >= 2) and adaptive plans reserve +1 extra kernel per unbeside latent block because live
+  // routes_ahead() disables routes_grouped() (adding moe_group_tasks -> +4 kernels/block total past load-time count).
+  {
+    const size_t fork_multi = fork + m.graph_prices.kernel;
+    flyx_plan multi{};
+    make_round(multi, &m, 10);
+    multi.width = 3;  // R = 4 >= 2
+    plan_lowered(&m, &multi);
+    plan_counted(&m, &multi, first, m.gather_flips.load());
+    require(graph_keep(s, false) == first + heads + 2 * per_block + fork_multi,
+            "cached: R>=2 ungrouped routes_ahead reserves +1 kernel per unbeside latent block");
+    // Non-latent layer goes live and recounts: unbeside is still 1, so fork_multi remains reserved.
+    cache.layers[0].live = true;
+    cache.live_layers = 1;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &multi, first + per_block, m.gather_flips.load());
+    const size_t reported_multi = graph_keep(s, true);
+    require(reported_multi == first + per_block + heads + per_block + fork_multi,
+            "cached: R>=2 with non-latent live still reserves latent block + ungrouped kernel");
+    // Latent layer goes live and recounts: live graph adds per_block + fork_multi (+4 kernels) and fits within budget.
+    cache.layers[1].live = true;
+    cache.live_layers = 2;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &multi, first + 2 * per_block + fork_multi, m.gather_flips.load());
+    require(count_of(m, &multi) == first + 2 * per_block + fork_multi && graph_keep(s, false) <= reported_multi,
+            "cached: R>=2 live latent graph with ungrouped moe_group_tasks fits within seq_size budget");
+    forget_graphs(&m, &multi);
+    for (auto& l : cache.layers) l.live = false;
+    cache.live_layers = 0;
+
+    // Adaptive plan: each checkpoint verify branch gets the full +4 kernels/block reservation.
+    flyx_plan adaptive{};
+    make_round(adaptive, &m, 10);
+    adaptive.width = 7;
+    adaptive.checkpoints = {1, 3, 7};
+    plan_lowered(&m, &adaptive);
+    plan_counted(&m, &adaptive, first, m.gather_flips.load());
+    require(graph_keep(s, false) == first + 3 * (heads + 2 * per_block + fork_multi),
+            "cached: adaptive verify branches each reserve ungrouped latent block delta");
+    forget_graphs(&m, &adaptive);
+  }
   // Options that leave a layer fewer than top-k slots at its most residents (7 of 8): none of its room either.
   // (static 85: 7 - 7 * 85 / 100 = 2 slots, 86: 1; 6 MiB shared by the three layers with tables: 2 slots, 5 MiB: 1)
   for (const auto& [mb, fixed, layers] : {std::tuple{0, 85, 2}, std::tuple{0, 86, 0}, std::tuple{6, 0, 2},
