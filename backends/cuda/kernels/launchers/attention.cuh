@@ -236,6 +236,13 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
                         int window = 0);
+// Measurement override for attention_rows_mma's launch configuration (KernelOptions::rows_mma_cfg, option
+// rows_attention_cfg): -1 "auto" (the GPU table's [[attention_rows]] or default), 0 "default" ({8, 0, 2, 8}),
+// 1..N the named configurations of variants/attention_rows.h (kAttentionRowsConfigs[cfg - 1]).
+const char* attention_rows_cfg_name(int cfg);
+int attention_rows_cfg_index(const char* name);
+bool attention_rows_cfg_compiled(int cfg, kv_storage::KvFormat fmt, int hd);
+bool attention_rows_cfg_compiled(int cfg);
 // A prefill's attention a window of keys at a time: the keys [k_lo, k_hi) of each row's (k_lo a multiple
 // of kFlashWindowAlign; kv need hold only those), carrying each (row, head)'s softmax state (its maximum, its four
 // lanes' sums, k_flash_gqa_scaled's value-scale exponent bit-cast in slot 5 on FP8 and NVFP4 caches alike, and its
