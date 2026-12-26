@@ -7487,7 +7487,7 @@ TreeRows make_gdn_test_tree(int rows) {
 void gdn_step_f64(const GdnDims& d, const double* row, const Vec& convw, const Vec& alog, const Vec& dtb, const Vec& gw,
                   Vec& S, Vec& win, double* y_row) {
   const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk;
-  Vec conv(size_t(C));
+  Vec conv(static_cast<size_t>(C));
   ops::conv_row(win.data(), row, convw.data(), C, d.ck, conv.data());
   ops::conv_push(win.data(), row, C, d.ck);
   for (int kh = 0; kh < d.nk; ++kh) {
