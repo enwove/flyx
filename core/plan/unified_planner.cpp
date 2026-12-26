@@ -2636,9 +2636,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       dc.rows = dec_rows;
       dc.decode_sessions = std::max(1, req.state.decode_sessions);
       dc.streaming_allowed = req.state.decode_streamed_weights;
-      const bool no_round_graphs = any_pageable_expert_host_read || disable_own_graphs;
-      dc.graph_loss_ms = no_round_graphs ? round_graph_loss_ms : 0.0;
-      dc.segment_launch_ms = no_round_graphs ? 0.0 : segment_launch_ms;
+      dc.graph_loss_ms = (!disable_own_graphs && any_pageable_expert_host_read) ? round_graph_loss_ms : 0.0;
+      dc.segment_launch_ms = (any_pageable_expert_host_read || disable_own_graphs) ? 0.0 : segment_launch_ms;
       dc.allow_auto_cpu = req.work.allow_host_compute;
       dc.force_cpu = req.work.force_host_compute;
       dc.force_streamed = stream_all;
@@ -3487,7 +3486,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       const bool hosted_reads_more = req.speeds && req.speeds->valid() &&
                                      req.speeds->mapped_read_bytes_per_ms() <= hbm_rate && exact.plan.exec_ms > 0.0 &&
                                      hosted.plan.exec_ms >= exact.plan.exec_ms;
-      settles = !can_indexed && hosted.plan.ok && holds_every_weight(hosted.plan) &&
+      settles = !can_indexed && hosted.plan.ok && !hosted.plan.walk_plan.disable_own_graphs &&
+                hosted.plan.lent_graph_bytes == 0 && holds_every_weight(hosted.plan) &&
                 (!indexed_fits_host(hosted.plan) || hosted_reads_more);
       if (!exact.plan.ok && hosted.plan.ok && indexed_fits_host(hosted.plan)) {
         winner = std::move(hosted);
@@ -3569,7 +3569,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     store_decode_layout(ckey, cached);
     const auto& anchor = anchors_[0];
     if (settles && !plan.kv_indexed && !winner.native_kv_on_host && !winner.any_kv_demoted &&
-        holds_every_weight(plan) && anchor.manifest == plan.manifest && anchor.canonical_sessions) {
+        !plan.walk_plan.disable_own_graphs && plan.lent_graph_bytes == 0 && holds_every_weight(plan) &&
+        anchor.manifest == plan.manifest && anchor.canonical_sessions) {
       SettledLayout settled{anchor.tree, settled_key(ckey), ckey.device_budget, req.state.session_resident_keys,
                             req.state.fixed_host_pageable_keys, cached, {}, {}};
       std::unordered_set<int> native_visits;

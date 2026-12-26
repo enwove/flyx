@@ -602,7 +602,8 @@ size_t graph_keep(const flyx_seq& s, bool count) { return graph_keep_parts(s, co
 
 size_t active_graph_keep(const flyx_seq& s) {
   const GraphRoom parts = graph_keep_parts(s);
-  return parts.own + (s.m->rounds_capture(FLYX_ROUND_GRAPHS_BATCH) ? parts.batch : 0);
+  return (s.m->rounds_capture(FLYX_ROUND_GRAPHS_OWN) ? parts.own : 0) +
+         (s.m->rounds_capture(FLYX_ROUND_GRAPHS_BATCH) ? parts.batch : 0);
 }
 
 GraphRoom graph_room(const flyx_seq& s, bool count) {

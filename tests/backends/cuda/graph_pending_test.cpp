@@ -545,6 +545,10 @@ void dense_ring_headroom() {
   require(make_graph_room(&s, 1),
           "dense_ring_headroom: make_graph_room allows using batch share when BATCH bit is set");
   s.graph_held = 0;
+  m.capturing_graphs = 0;
+  require(active_graph_keep(s) == 0 && !make_graph_room(&s, 1),
+          "dense_ring_headroom: active_graph_keep is 0 and make_graph_room refuses when capturing_graphs == 0");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
 
   for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive, &sub1, &sub3}) forget_graphs(&m, p);
 

@@ -1648,6 +1648,126 @@ void test_graph_room_lent() {
         "pageable_stage_bytes > 0 clears both FLYX_ROUND_GRAPHS_OWN and FLYX_ROUND_GRAPHS_BATCH");
 }
 
+// A decode layout that holds every weight ONLY by lending graph_room.own (disable_own_graphs == true,
+// lent_graph_bytes > 0, round_graph_bits == 0) must never be cached in UnifiedPlanner::settled_, otherwise a later
+// solve on the same planner at a larger device budget where every weight fits natively with OWN | BATCH graphs would
+// hit settled_layout() and permanently return the ungraphed, graph-borrowing plan.
+void test_settled_cache_ignores_lent_own_graph_plan() {
+  DenseModel dm = shape30b(280 * kMiB);
+  dm.embed_bytes = 16 * kMiB;
+  HardwareSpeeds hw = machine(50.0, 20.0, 1.0, 1.0, /*bit_exact=*/false);
+  hw.dense_host_read_bytes_per_ms = 10.0e6;
+  DenseRig rig(dm, hw);
+  interfaces::BoundModelTree bound{&rig.tree, {}};
+  bound.session.session_id = rig.req.work.session_id;
+  bound.session.pos_begin = rig.req.work.pos_begin;
+  bound.session.context_cap = rig.req.work.max_ctx;
+  bound.session.kv_format = rig.req.work.kv_format;
+  rig.req.bound_model = &bound;
+  rig.req.reusable_tree_manifest = true;
+  rig.req.state.decode_streamed_weights = true;
+
+  // Measure the exact device need to hold every weight natively (52 x 280 MiB dense + 936 MiB head + 16 MiB embed).
+  rig.budgets(24 * kGiB, 20 * kGiB, 32 * kGiB);
+  UnifiedPlanner probe;
+  const UnifiedPlan full = probe.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  check(full.ok && holds_every_weight(full), "settled-cache guard: probe holds every weight natively: " + full.error);
+  const uint64_t full_need = walk_device_need(full.walk_result);
+  check(full_need > 1000 * kMiB, "settled-cache guard: full device need exceeds 1000 MiB");
+
+  RuntimeStateSnapshot::GraphRoom own_room;
+  own_room.own = 1100 * kMiB;
+  own_room.batch = 0;
+  rig.req.state.graph_room = own_room;
+
+  UnifiedPlanner planner;
+
+  // 1) Tight budget (full_need - 1000 MiB): lending graph_room.own promotes ALL weights to resident with
+  //    disable_own_graphs = true (saving ~19.2 ms over the 6-layer segmented-streamed layout).
+  const uint64_t tight_budget = full_need - 1000 * kMiB;
+  rig.budgets(tight_budget, 20 * kGiB, 32 * kGiB);
+  const UnifiedPlan plan1 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  check(plan1.ok && plan1.walk_plan.disable_own_graphs && holds_every_weight(plan1) &&
+            plan1.lent_graph_bytes > 0 && plan1.lent_graph_bytes <= own_room.own && round_graph_bits(plan1) == 0,
+        "settled-cache guard: tight budget lends own graph room to hold every weight ungraphed");
+
+  // 2) Larger budget (full_need + 1 GiB) on the SAME UnifiedPlanner: must NOT hit settled_ with plan1; must solve
+  //    natively with !disable_own_graphs, lent_graph_bytes == 0, and OWN | BATCH graphs.
+  rig.budgets(full_need + 1 * kGiB, 20 * kGiB, 32 * kGiB);
+  const UnifiedPlan plan2 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  std::printf("settled-cache guard: tight (lent %.0f MiB, disable_own=%d, bits=%u, %.2f ms) -> large (lent %.0f MiB, "
+              "disable_own=%d, bits=%u, %.2f ms, reuses=%llu)\n",
+              double(plan1.lent_graph_bytes) / double(kMiB), int(plan1.walk_plan.disable_own_graphs),
+              unsigned(round_graph_bits(plan1)), plan1.exec_ms, double(plan2.lent_graph_bytes) / double(kMiB),
+              int(plan2.walk_plan.disable_own_graphs), unsigned(round_graph_bits(plan2)), plan2.exec_ms,
+              static_cast<unsigned long long>(planner.decode_layout_reuses()));
+  check(plan2.ok && !plan2.walk_plan.disable_own_graphs && holds_every_weight(plan2) &&
+            plan2.lent_graph_bytes == 0 &&
+            round_graph_bits(plan2) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH) &&
+            plan2.exec_ms < plan1.exec_ms && planner.decode_layout_reuses() == 0,
+        "settled-cache guard: larger budget on same planner solves natively with OWN | BATCH graphs");
+
+  // 3) An even larger budget (full_need + 2 GiB) proves plan2 itself settled cleanly and is reused.
+  rig.budgets(full_need + 2 * kGiB, 20 * kGiB, 32 * kGiB);
+  const UnifiedPlan plan3 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  check(plan3.ok && !plan3.walk_plan.disable_own_graphs && plan3.lent_graph_bytes == 0 &&
+            round_graph_bits(plan3) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH) &&
+            planner.decode_layout_reuses() == 1,
+        "settled-cache guard: native graphed plan settles and is reused at an even larger budget");
+}
+
+// When disable_own_graphs == true (lending graph_room.own), step_sum charges round_graph_loss_ms unconditionally to
+// both host_read and streamed/cpu_split paths, so choose_dense_paths() must see differential graph_loss_ms == 0.
+// Here lending graph_room.own leaves 2 overflow dense layers whose CPU-MLP saving (~16.5 ms) is strictly positive
+// yet strictly smaller than round_graph_loss_ms (26.3 ms), while lending own still beats the 12-overflow segmented
+// plan by > 30 ms: the winning plan must keep those 2 remaining overflow layers on CPU-MLP (never falling back to
+// slower pure host_read).
+void test_ungraphed_lending_preserves_dense_offload_paths() {
+  DenseModel dm = shape30b(280 * kMiB);
+  dm.embed_bytes = 16 * kMiB;
+  const uint64_t mlp_bytes = dm.layer_bytes * dm.mlp_num / dm.mlp_den;
+  const double mlp_flops = 6.0 * double(dm.hidden) * double(dm.inter);
+  HardwareSpeeds hw = machine(25.0, 20.0, 45.0, 400.0, /*bit_exact=*/true);
+  hw.gpu_launch_overhead_ms = 0.050;  // 526 estimated launches * 0.050 ms = 26.30 ms round_graph_loss_ms
+  DenseRig rig(dm, hw);
+  rig.req.state.decode_streamed_weights = true;
+  rig.req.work.allow_host_compute = true;
+  for (int l = 0; l < dm.layers; ++l)
+    rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, dm.hidden, true, true});
+
+  rig.budgets(24 * kGiB, 20 * kGiB, 32 * kGiB);
+  const UnifiedPlan full = rig.solve();
+  check(full.ok && holds_every_weight(full), "ungraphed dense paths: probe holds every weight: " + full.error);
+  const uint64_t full_need = walk_device_need(full.walk_result);
+  check(full_need > 3060 * kMiB, "ungraphed dense paths: full device need exceeds 3060 MiB");
+
+  const uint64_t tight_budget = full_need - 3060 * kMiB;
+  rig.budgets(tight_budget, 20 * kGiB, 32 * kGiB);
+  rig.req.state.graph_room = {};
+  const UnifiedPlan graphed = rig.solve();
+  const Census cg = census(graphed);
+  check(graphed.ok && !graphed.walk_plan.disable_own_graphs && round_graph_bits(graphed) == FLYX_ROUND_GRAPHS_OWN &&
+            cg.cpu > 0,
+        "ungraphed dense paths: baseline without graph_room uses segmented CPU-MLP decode");
+
+  RuntimeStateSnapshot::GraphRoom own_room;
+  own_room.own = 2610 * kMiB;
+  own_room.batch = 0;
+  rig.req.state.graph_room = own_room;
+  const UnifiedPlan plan = rig.solve();
+  const Census cp = census(plan);
+  std::printf("ungraphed dense paths: graphed (cpu=%d, %.2f ms) -> lent own (lent %.0f MiB, cpu=%d, streamed=%d, "
+              "pure_hr=%d, %.2f ms)\n",
+              cg.cpu, graphed.exec_ms, double(plan.lent_graph_bytes) / double(kMiB), cp.cpu, cp.streamed,
+              cp.host_read - cp.cpu, plan.exec_ms);
+  check(plan.ok && plan.walk_plan.disable_own_graphs && round_graph_bits(plan) == 0 &&
+            plan.lent_graph_bytes > 0 && plan.lent_graph_bytes <= own_room.own && !holds_every_weight(plan) &&
+            plan.exec_ms < graphed.exec_ms,
+        "ungraphed dense paths: lending graph_room.own beats segmented plan while leaving overflow layers");
+  check((cp.cpu > 0 || cp.streamed > 0) && cp.host_read == cp.cpu && plan.decode_ring_bytes > 0,
+        "ungraphed dense paths: remaining overflow layers stay on CPU-MLP/streamed instead of falling back to host_read");
+}
+
 // What the decode dense ring carries of each object, and its two slots: a streamed dense object whole, a CPU-MLP
 // layer's rest (its bytes less its MLP's), nothing of a resident one, of a host-read layer without a fit, of another
 // kind or of a dense object no layer owns.
@@ -1717,5 +1837,7 @@ int main() {
   test_graph_loss_and_pure_stream_sweep();
   test_decode_ring_bytes_table();
   test_graph_room_lent();
+  test_settled_cache_ignores_lent_own_graph_plan();
+  test_ungraphed_lending_preserves_dense_offload_paths();
   return flyx::test::finish("dense_offload_test");
 }
