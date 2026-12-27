@@ -57,18 +57,18 @@ __global__ void __launch_bounds__(kLnThreads) k_layernorm(const float* x, int ld
   }
   const float inv = rsqrtf(block_sum(ss) / float(n) + eps);
 
+  // The bias added in one rounding with the product before it, as k_layernorm4 does: written out, since the compiler
+  // fuses the two on sm_120 but not on sm_89.
+  auto affine = [&](float d, int i) {
+    const float bias = b ? b[i] : 0.f;
+    return w ? __fmaf_rn(d * inv, w[i], bias) : __fmaf_rn(d, inv, bias);
+  };
 #pragma unroll
   for (int u = 0; u < kLnCache; ++u) {
     const int i = tid + u * kLnThreads;
-    if (i < n) {
-      const float norm = (xv[u] - mean) * inv;
-      yr[i] = norm * (w ? w[i] : 1.f) + (b ? b[i] : 0.f);
-    }
+    if (i < n) yr[i] = affine(xv[u] - mean, i);
   }
-  for (int i = tid + kLnCache * kLnThreads; i < n; i += kLnThreads) {
-    const float norm = (xr[i] - mean) * inv;
-    yr[i] = norm * (w ? w[i] : 1.f) + (b ? b[i] : 0.f);
-  }
+  for (int i = tid + kLnCache * kLnThreads; i < n; i += kLnThreads) yr[i] = affine(xr[i] - mean, i);
 }
 
 // k_layernorm's operations and sums (the same bits) on rows of n % 4 == 0 up to 512 kLn4Cache values, everything
