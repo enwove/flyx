@@ -130,10 +130,10 @@ fn value_parts_text(v: &Value) -> String {
             .filter_map(|item| match item {
                 Value::String(s) if !s.is_empty() => Some(s.clone()),
                 Value::Object(map) => {
-                    if let Some(txt) = map.get("text").and_then(Value::as_str) {
-                        if !txt.is_empty() {
-                            return Some(txt.to_owned());
-                        }
+                    if let Some(txt) = map.get("text").and_then(Value::as_str)
+                        && !txt.is_empty()
+                    {
+                        return Some(txt.to_owned());
                     }
                     let ty = map.get("type").and_then(Value::as_str).unwrap_or("");
                     if matches!(ty, "image" | "image_url" | "input_image") {
@@ -685,15 +685,14 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
             {
                 state.requests.selected_id = Some(state.requests.entries[next_idx].id.clone());
             }
-        } else if ui.key_pressed(Key::Up) {
-            if let Some(pos) = filtered_indices
+        } else if ui.key_pressed(Key::Up)
+            && let Some(pos) = filtered_indices
                 .iter()
                 .position(|&idx| state.requests.entries[idx].id == *open_id)
-                && pos > 0
-            {
-                let prev_idx = filtered_indices[pos - 1];
-                state.requests.selected_id = Some(state.requests.entries[prev_idx].id.clone());
-            }
+            && pos > 0
+        {
+            let prev_idx = filtered_indices[pos - 1];
+            state.requests.selected_id = Some(state.requests.entries[prev_idx].id.clone());
         }
     }
 
@@ -845,7 +844,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                 .rounded(6)
                 .items_center()
                 .children(|ui| {
-                    ui.canvas(8, 8).paint(move |p| {
+                    ui.canvas(8, 8).pointer_events_none().paint(move |p| {
                         p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, palette.jade);
                     });
                     let phase_str = match phase {
@@ -1091,7 +1090,7 @@ fn render_request_list_pane(
                                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                                         // Time + status dot
                                         ui.row().w(74).gap(6).items_center().children(|ui| {
-                                            ui.canvas(7, 7).paint(move |p| {
+                                            ui.canvas(7, 7).pointer_events_none().paint(move |p| {
                                                 p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot_col);
                                             });
                                             ui.text(clock_hms(e.finished_at))
@@ -1289,7 +1288,7 @@ fn render_telemetry_fallback_list(
                                 .items_center()
                                 .children(|ui| {
                                     ui.row().w(84).gap(6).items_center().children(|ui| {
-                                        ui.canvas(7, 7).paint(move |p| {
+                                        ui.canvas(7, 7).pointer_events_none().paint(move |p| {
                                             p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot_col);
                                         });
                                         ui.text(clock_hms(r.finished_at)).mono().text_sm();

@@ -295,6 +295,7 @@ pub fn render_system_strip(ui: &mut Ui<'_>, state: &mut AppState) {
             ui.grid_cols(cols).w_fill().gap(10).children(|ui| {
                 for tile in &tiles {
                     ui.key(("systile", tile.id), |ui| {
+                        let mut chart_clicked = false;
                         let (_, tile_resp) = ui
                             .column()
                             .w_fill()
@@ -346,6 +347,9 @@ pub fn render_system_strip(ui: &mut Ui<'_>, state: &mut AppState) {
                                     44.0,
                                     cur_hover,
                                 );
+                                if chart_resp.clicked() {
+                                    chart_clicked = true;
+                                }
                                 if chart_resp.hovered()
                                     && chart_resp.rect().w > 4.0
                                     && let Some((px, _)) = pointer
@@ -375,7 +379,7 @@ pub fn render_system_strip(ui: &mut Ui<'_>, state: &mut AppState) {
                                 ui.text(&tile.sub).text_sm().muted().truncate();
                             });
 
-                        if tile_resp.clicked()
+                        if (tile_resp.clicked() || chart_clicked)
                             && let Some(kind) = tile.clickable_mem
                         {
                             open_mem = Some(kind);

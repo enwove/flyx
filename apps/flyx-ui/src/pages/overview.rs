@@ -30,7 +30,6 @@ use crate::theme::FlyxPalette;
 use cpui::{Align, Color, IconName, Rect, Sizing, Ui};
 use std::cell::RefCell;
 
-const OVERVIEW_HINT_KEY: &str = "overview";
 const RECENT_ROW_LIMIT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,7 +89,6 @@ enum OverviewAction {
     LoadRemembered(Box<LoadWant>),
     RetryTelemetry,
     StartLocalServer,
-    DismissOverviewHint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,14 +175,11 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     });
 
     ui.column().w_fill().gap(14).children(|ui| {
-        // 1. First-visit Overview hint banner (dismissible & persisted in hints_closed).
-        if !state.hints_closed.contains(OVERVIEW_HINT_KEY) && state.notice.is_none() {
-            render_overview_hint_banner(ui, state, palette, &mut actions);
-        }
-
         // Snapshot cloned only via reference where safe; clone small derived views
         // so we can pass `&mut state.overview.*_hover_t` cleanly.
-        let snap = state.telemetry.clone().expect("checked is_some above");
+        let Some(snap) = state.telemetry.clone() else {
+            return;
+        };
         let phase = display_phase(Some(&snap));
         let served = served_recent(&snap);
         let mem_summary = memory_of(&snap);
@@ -283,7 +278,6 @@ fn apply_action(state: &mut AppState, action: OverviewAction) {
         }
         OverviewAction::RetryTelemetry => state.send_cmd(WorkerCommand::NudgeTelemetry),
         OverviewAction::StartLocalServer => state.start_local_server_requested = true,
-        OverviewAction::DismissOverviewHint => state.dismiss_hint(OVERVIEW_HINT_KEY.to_owned()),
     }
 }
 
@@ -422,82 +416,7 @@ fn render_empty_or_connecting(ui: &mut Ui<'_>, state: &mut AppState, palette: Fl
 }
 
 // ============================================================================
-// 1. First-Visit Overview Hint Banner
-// ============================================================================
-
-fn render_overview_hint_banner(
-    ui: &mut Ui<'_>,
-    state: &AppState,
-    palette: FlyxPalette,
-    actions: &mut Vec<OverviewAction>,
-) {
-    let lang = state.lang;
-    let model_loaded = state
-        .telemetry
-        .as_ref()
-        .is_some_and(|tm| tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty()));
-
-    ui.row()
-        .w_fill()
-        .px(14)
-        .py(10)
-        .gap(12)
-        .bg(palette.ok_bg())
-        .border(1, palette.hint_ok_border())
-        .rounded(8)
-        .items_center()
-        .children(|ui| {
-            ui.icon(IconName::Sparkle).size(18).text_color(palette.ok);
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.text(t(lang, "Live server overview"))
-                    .font_semibold()
-                    .w_fill();
-                ui.text(t(
-                    lang,
-                    "Track live decoding speed, speculative acceptance, GPU/CPU hardware, active sessions, and recent requests. Click VRAM or RAM to inspect apps, or click any request row to open its details.",
-                ))
-                .text_sm()
-                .muted()
-                .w_fill();
-            });
-            ui.row().gap(6).items_center().children(|ui| {
-                if model_loaded {
-                    if ui
-                        .button(t(lang, "Open Chat"))
-                        .outline()
-                        .small()
-                        .icon(IconName::MessageSquare)
-                        .clicked()
-                    {
-                        actions.push(OverviewAction::OpenChat);
-                    }
-                } else if ui
-                    .button(t(lang, "Browse models"))
-                    .primary()
-                    .small()
-                    .icon(IconName::Layers)
-                    .clicked()
-                {
-                    actions.push(OverviewAction::OpenModelLibrary);
-                }
-
-                if ui
-                    .button(t(lang, "Dismiss"))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .tooltip(t(lang, "Dismiss"))
-                    .clicked()
-                {
-                    actions.push(OverviewAction::DismissOverviewHint);
-                }
-            });
-        });
-}
-
-// ============================================================================
-// 2. Live Activity / Now Strip
+// 1. Live Activity / Now Strip
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -754,7 +673,7 @@ fn render_phase_pill(ui: &mut Ui<'_>, label: &str, bg: Color, fg: Color, dot: Co
         .rounded(4)
         .items_center()
         .children(|ui| {
-            ui.canvas(7, 7).paint(move |p| {
+            ui.canvas(7, 7).pointer_events_none().paint(move |p| {
                 let (w, h) = p.size();
                 if w <= 1.0 || h <= 1.0 {
                     return;
@@ -772,7 +691,9 @@ fn render_strip_progress_bar(ui: &mut Ui<'_>, palette: FlyxPalette, frac: f64, f
     } else {
         0.0
     };
-    ui.canvas(Sizing::FILL, 3.0).paint(move |p| {
+    ui.canvas(Sizing::FILL, 3.0)
+        .pointer_events_none()
+        .paint(move |p| {
         let (w, h) = p.size();
         if w <= 1.0 || h <= 1.0 {
             return;
@@ -1449,7 +1370,9 @@ fn render_level_mem_bar(
         MeterLevel::Hot => palette.bad,
     };
 
-    ui.canvas(Sizing::FILL, height).paint(move |p| {
+    ui.canvas(Sizing::FILL, height)
+        .pointer_events_none()
+        .paint(move |p| {
         let (w, h) = p.size();
         if w <= 1.0 || h <= 1.0 {
             return;
@@ -1759,7 +1682,7 @@ fn render_telemetry_charts(
 
 fn render_legend_swatch(ui: &mut Ui<'_>, color: Color, dashed: bool, label: &str) {
     ui.row().gap(5).items_center().children(|ui| {
-        ui.canvas(14, 8).paint(move |p| {
+        ui.canvas(14, 8).pointer_events_none().paint(move |p| {
             let (w, h) = p.size();
             if w <= 1.0 || h <= 1.0 {
                 return;

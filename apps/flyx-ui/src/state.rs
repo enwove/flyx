@@ -126,7 +126,7 @@ pub enum VramRowStatus {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    ReloadModel(LoadWant),
+    ReloadModel(Box<LoadWant>),
     UnloadModel(String),
     ForceQuitApp {
         id: String,
@@ -371,6 +371,7 @@ pub enum LogLevelFilter {
 pub struct LogsPageState {
     pub enabled: bool,
     pub entries: Vec<SystemLogLine>,
+    pub paused_buffer: Vec<SystemLogLine>,
     pub missed: u64,
     pub error: Option<(u16, String)>,
     pub level_filter: LogLevelFilter,
@@ -384,12 +385,27 @@ impl Default for LogsPageState {
         Self {
             enabled: true,
             entries: Vec::new(),
+            paused_buffer: Vec::new(),
             missed: 0,
             error: None,
             level_filter: LogLevelFilter::All,
             search: String::new(),
             paused: false,
             stick_to_end: true,
+        }
+    }
+}
+
+impl LogsPageState {
+    /// Resumes streaming and flushes any log lines buffered while paused.
+    pub fn resume(&mut self) {
+        self.paused = false;
+        if !self.paused_buffer.is_empty() {
+            self.entries.append(&mut self.paused_buffer);
+            if self.entries.len() > MAX_LOG_LINES {
+                let excess = self.entries.len() - MAX_LOG_LINES;
+                self.entries.drain(0..excess);
+            }
         }
     }
 }
@@ -579,7 +595,6 @@ impl AppState {
         let store = load_store();
         let server_url = normalize_base_url(url_override.as_deref().unwrap_or(&store.server_url));
         let api_key = env_api_key
-            .or_else(|| store.api_key.clone())
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -751,7 +766,6 @@ impl AppState {
         self.auth_required = false;
         self.settings.loaded_once = false;
         self.send_cmd(WorkerCommand::SetConnection(self.connection_config()));
-        self.persist_store();
     }
 
     pub fn apply_server_url(&mut self, url: String) {
@@ -813,14 +827,7 @@ impl AppState {
     }
 
     pub fn is_loopback_server(&self) -> bool {
-        let lower = self.server_url.to_ascii_lowercase();
-        let after_scheme = lower
-            .split_once("://")
-            .map_or(lower.as_str(), |(_, rest)| rest);
-        let host_port = after_scheme.split('/').next().unwrap_or("");
-        host_port.starts_with("localhost")
-            || host_port.starts_with("127.")
-            || host_port.starts_with("[::1]")
+        is_loopback_url(&self.server_url)
     }
 
     pub fn persist_store(&mut self) {
@@ -828,7 +835,6 @@ impl AppState {
         self.store.lang = Some(self.lang);
         self.store.theme = self.theme_mode;
         self.store.sidebar_collapsed = self.sidebar_collapsed;
-        self.store.api_key = self.api_key.clone();
         self.store.server_url = self.server_url.clone();
         self.store.models_tab = self.model.library_tab;
         self.store.folders = self.folders.clone();
@@ -924,15 +930,19 @@ impl AppState {
                     self.logs.error = None;
                     if reset {
                         self.logs.entries.clear();
+                        self.logs.paused_buffer.clear();
                         self.logs.missed = 0;
                     }
                     self.logs.missed = self.logs.missed.saturating_add(missed);
-                    if !self.logs.paused {
-                        self.logs.entries.extend(lines);
-                        if self.logs.entries.len() > MAX_LOG_LINES {
-                            let excess = self.logs.entries.len() - MAX_LOG_LINES;
-                            self.logs.entries.drain(0..excess);
-                        }
+                    let target = if self.logs.paused {
+                        &mut self.logs.paused_buffer
+                    } else {
+                        &mut self.logs.entries
+                    };
+                    target.extend(lines);
+                    if target.len() > MAX_LOG_LINES {
+                        let excess = target.len() - MAX_LOG_LINES;
+                        target.drain(0..excess);
                     }
                 }
 
@@ -952,7 +962,7 @@ impl AppState {
                     Ok(status) => {
                         self.model.action_error = None;
                         if let Some(tm) = &mut self.telemetry {
-                            tm.load = status;
+                            tm.load = *status;
                         }
                     }
                     Err(err) => {
@@ -995,7 +1005,7 @@ impl AppState {
                         match result {
                             Ok(files) => {
                                 self.model.repo_error = None;
-                                self.model.repo_files = Some(files);
+                                self.model.repo_files = Some(*files);
                             }
                             Err(err) => {
                                 self.model.repo_error = Some(err.message);
@@ -1414,5 +1424,69 @@ pub fn chat_to_saved_message(msg: &ChatMessage) -> SavedMessage {
             done: msg.done,
             stopped: msg.stopped || (!msg.done && msg.error.is_none()),
         }
+    }
+}
+
+/// Returns `true` only when `url`'s exact authority host is `localhost`, a loopback IPv4
+/// address (`127.0.0.0/8`), or a loopback IPv6 address (`[::1]`).
+pub fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6_str, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        return ipv6_str
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    let host = match host_port.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => host_port,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_exact_loopback_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:8080"));
+        assert!(is_loopback_url("http://127.0.1.5:9000/v1"));
+        assert!(is_loopback_url("http://localhost:8080"));
+        assert!(is_loopback_url("https://LOCALHOST"));
+        assert!(is_loopback_url("http://[::1]:8080"));
+        assert!(is_loopback_url("http://[::1]"));
+        assert!(!is_loopback_url("http://localhost.evil.com:8080"));
+        assert!(!is_loopback_url("http://127.evil.com:8080"));
+        assert!(!is_loopback_url("http://192.168.1.5:8080"));
+        assert!(!is_loopback_url("http://[::1].evil.com:8080"));
+        assert!(!is_loopback_url(""));
     }
 }

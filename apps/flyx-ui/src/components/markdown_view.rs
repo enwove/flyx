@@ -8,24 +8,70 @@ use crate::markdown::{Block, InlineRun, parse_assistant_message};
 use crate::theme::FlyxPalette;
 use cpui::{IconName, Ui};
 
-/// Safely opens an `http://` or `https://` URL in the user's default browser.
-pub fn open_external_url(url: &str) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return;
+/// Validates that an external URL is an `http://` or `https://` URL without ASCII control
+/// characters, double quotes, or whitespace.
+pub fn validate_external_url(url: &str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'"')
+        && !url.chars().any(char::is_whitespace)
+}
+
+/// Safely opens an `http://` or `https://` URL in the user's default browser without
+/// invoking a command shell (`ShellExecuteW` on Windows, `open` on macOS, `xdg-open` on Unix).
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !validate_external_url(url) {
+        return Err("Refused to open invalid URL; copied to clipboard instead.".to_owned());
     }
-    #[cfg(windows)]
+    #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `verb` and `target` are NUL-terminated UTF-16 buffers valid for this FFI call.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not launch browser (ShellExecuteW code {rc}); URL copied to clipboard."
+            ))
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))
     }
 }
 
@@ -90,7 +136,7 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                         .selectable()
                         .clicked_key();
                     if let Some(url) = clicked {
-                        open_external_url(&url);
+                        let _ = open_external_url(&url);
                     }
                 }
 
@@ -132,7 +178,7 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                                 .selectable()
                                 .clicked_key();
                             if let Some(url) = clicked {
-                                open_external_url(&url);
+                                let _ = open_external_url(&url);
                             }
                         });
                     });
@@ -240,7 +286,7 @@ fn render_inline_paragraph(ui: &mut Ui<'_>, runs: &[InlineRun]) {
         .selectable()
         .clicked_key();
     if let Some(url) = clicked {
-        open_external_url(&url);
+        let _ = open_external_url(&url);
     }
 }
 
@@ -273,5 +319,24 @@ fn push_inline_runs(rt: &mut cpui::RichTextUi<'_, '_, String>, runs: &[InlineRun
                 rt.text("\n");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_external_urls_strictly() {
+        assert!(validate_external_url("https://huggingface.co/Qwen/Qwen3-8B"));
+        assert!(validate_external_url("http://127.0.0.1:8080/v1/models?a=1#top"));
+        assert!(!validate_external_url("javascript:alert(1)"));
+        assert!(!validate_external_url("file:///C:/Windows/system32/calc.exe"));
+        assert!(!validate_external_url("https://example.com/a\"b"));
+        assert!(!validate_external_url("https://example.com/a b"));
+        assert!(!validate_external_url("https://example.com/\ncalc"));
+        assert!(!validate_external_url("https://example.com/\x00foo"));
+        assert!(!validate_external_url("https://example.com/\x7ffoo"));
+        assert!(open_external_url("javascript:alert(1)").is_err());
     }
 }

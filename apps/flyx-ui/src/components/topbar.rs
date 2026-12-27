@@ -14,6 +14,11 @@ use crate::telemetry::{DisplayPhase, PhaseTone, display_phase};
 use crate::theme::{FlyxPalette, ThemeMode};
 use cpui::{Align, IconName, Rect, Side, Ui};
 
+#[cfg(target_os = "macos")]
+const SIDEBAR_SHORTCUT_HINT: &str = "Cmd+[";
+#[cfg(not(target_os = "macos"))]
+const SIDEBAR_SHORTCUT_HINT: &str = "Ctrl+[";
+
 /// Renders the 48 px top application bar.
 pub fn render_topbar(ui: &mut Ui<'_>, state: &mut AppState) {
     let palette = FlyxPalette::from_ui(ui);
@@ -41,9 +46,9 @@ pub fn render_topbar(ui: &mut Ui<'_>, state: &mut AppState) {
                 .icon(collapse_icon)
                 .icon_only()
                 .tooltip(if state.sidebar_collapsed {
-                    t(lang, "Expand sidebar ([)")
+                    format!("{} ({SIDEBAR_SHORTCUT_HINT})", t(lang, "Expand sidebar"))
                 } else {
-                    t(lang, "Collapse sidebar ([)")
+                    format!("{} ({SIDEBAR_SHORTCUT_HINT})", t(lang, "Collapse sidebar"))
                 })
                 .clicked()
             {
@@ -98,11 +103,17 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
             DisplayPhase::Fetching => tm
                 .and_then(|t| t.load.progress.as_ref())
                 .filter(|p| p.total > 0)
-                .map(|p| format!(" {}%", (p.done * 100 / p.total).min(100)))
+                .map(|p| {
+                    let pct = ((u128::from(p.done) * 100) / u128::from(p.total)).min(100);
+                    format!(" {pct}%")
+                })
                 .unwrap_or_default(),
             DisplayPhase::Prefill => tm
                 .and_then(|t| match (t.state.prefilled, t.state.prompt_tokens) {
-                    (Some(pf), Some(pt)) if pt > 0 => Some(format!(" {}%", (pf * 100 / pt).min(100))),
+                    (Some(pf), Some(pt)) if pt > 0 => {
+                        let pct = ((u64::from(pf) * 100) / u64::from(pt)).min(100);
+                        Some(format!(" {pct}%"))
+                    }
                     _ => None,
                 })
                 .unwrap_or_default(),
@@ -130,7 +141,7 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
                 .text_size(13.0)
                 .truncate();
             if show_badge {
-                ui.canvas(8, 8).paint(move |p| {
+                ui.canvas(8, 8).pointer_events_none().paint(move |p| {
                     p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
                 });
                 ui.text(&badge_label).text_sm().muted();
@@ -242,7 +253,7 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
         state.send_cmd(WorkerCommand::CancelFetch);
     }
     if let Some(want) = confirm_reload {
-        state.confirm_action = Some(ConfirmAction::ReloadModel(want));
+        state.confirm_action = Some(ConfirmAction::ReloadModel(Box::new(want)));
     }
     if let Some(name) = confirm_unload {
         state.confirm_action = Some(ConfirmAction::UnloadModel(name));

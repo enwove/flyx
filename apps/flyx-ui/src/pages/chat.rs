@@ -588,7 +588,7 @@ fn render_center_pane(
                                 } else {
                                     palette.ok
                                 };
-                                ui.canvas(7, 7).paint(move |p| {
+                                ui.canvas(7, 7).pointer_events_none().paint(move |p| {
                                     p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot);
                                 });
                                 ui.text(mid).text_size(12.0).mono().truncate();
@@ -1351,7 +1351,7 @@ fn render_live_streaming_line(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.spinner().size(13);
-        ui.canvas(7, 7).paint(move |p| {
+        ui.canvas(7, 7).pointer_events_none().paint(move |p| {
             p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, palette.jade);
         });
         ui.text(live_text)

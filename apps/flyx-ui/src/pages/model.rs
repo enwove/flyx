@@ -13,7 +13,7 @@ use crate::api::worker::WorkerCommand;
 use crate::components::charts::render_mem_bar;
 use crate::components::vram_modal::render_vram_apps;
 use crate::format::{
-    ago, base_name, compact_count, context_limit_summary, fetch_eta_secs, fmt_num, fmt_u64, gb,
+    ago, base_name, context_limit_summary, fetch_eta_secs, fmt_num, fmt_u64, gb,
     gb_bytes, gib, gib_of, is_vram_error, mem, now_unix_s, parse_vram_needed_bytes, ps_arg,
     ps_quote, secs, sh_arg, short_device,
 };
@@ -30,7 +30,6 @@ use cpui::{FileDialog, FileDialogOutcome, IconName, Ui};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-const MODEL_HINT_KEY: &str = "model";
 const GEAR_DIALOG_KEY: &str = "flyx-model-gear";
 const FILE_DIALOG_MODEL: &str = "flyx-model-browse-file";
 const FILE_DIALOG_FOLDER: &str = "flyx-model-browse-folder";
@@ -134,7 +133,6 @@ struct ModelUiLocal {
     extra: ExtraCliOptions,
     confirm_delete_name: Option<String>,
     last_drafter_probed: String,
-    last_lora_query_key: String,
     dir_initialized: bool,
     gear_stash: Option<LoadFormState>,
 }
@@ -548,7 +546,7 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
     {
         Some(CtxSetting::Tokens(tokens))
     } else {
-        None
+        has_loaded.then_some(CtxSetting::Tokens(0))
     };
 
     let kv = match f.kv.trim() {
@@ -621,11 +619,11 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
 
     let draft_head = match f.draft_head.trim() {
         "full" => Some("full".to_owned()),
-        _ => None,
+        _ => has_loaded.then(|| "pick".to_owned()),
     };
 
     let draft_weights = match norm_draft_weights(Some(f.draft_weights.trim())) {
-        "" => None,
+        "" => has_loaded.then(|| "auto".to_owned()),
         valid => Some(valid.to_owned()),
     };
 
@@ -645,7 +643,8 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
         .trim()
         .parse::<u32>()
         .ok()
-        .filter(|&n| n >= 16);
+        .filter(|&n| n >= 16)
+        .or_else(|| has_loaded.then_some(0));
 
     let lora = {
         let l = f.lora.trim();
@@ -759,7 +758,13 @@ pub fn count_form_changes(base: Option<&LoadWant>, current: &LoadFormState) -> F
     let after = build_load_want(&before.model, current, base.is_some());
 
     let mut diff = FormDiffCounts::default();
-    if before.ctx != after.ctx {
+    fn norm_ctx(c: Option<&CtxSetting>) -> Option<&CtxSetting> {
+        match c {
+            Some(CtxSetting::Tokens(0)) => None,
+            other => other,
+        }
+    }
+    if norm_ctx(before.ctx.as_ref()) != norm_ctx(after.ctx.as_ref()) {
         diff.general += 1;
     }
     let norm_kv = |v: Option<&str>| match v {
@@ -806,7 +811,8 @@ pub fn count_form_changes(base: Option<&LoadWant>, current: &LoadFormState) -> F
     if before.width != after.width {
         diff.spec += 1;
     }
-    if before.draft_head.as_deref().unwrap_or("") != after.draft_head.as_deref().unwrap_or("") {
+    let norm_head = |v: Option<&str>| if v == Some("full") { "full" } else { "" };
+    if norm_head(before.draft_head.as_deref()) != norm_head(after.draft_head.as_deref()) {
         diff.spec += 1;
     }
     if norm_draft_weights(before.draft_weights.as_deref())
@@ -1040,11 +1046,13 @@ pub fn build_cli_command(
     }
     if let Some(head) = want.draft_head.as_deref()
         && !head.is_empty()
+        && head != "pick"
     {
         parts.push(format!("--backend-opt draft_head={head}"));
     }
     if let Some(weights) = want.draft_weights.as_deref()
         && !weights.is_empty()
+        && weights != "auto"
     {
         parts.push(format!("--backend-opt draft_weights={weights}"));
     }
@@ -1270,10 +1278,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     let palette = FlyxPalette::from_ui(ui);
 
     ui.column().w_fill().gap(14).children(|ui| {
-        // 1. First-visit dismissible hint banner
-        render_model_hint_banner(ui, state, palette);
-
-        // 2. Active / Served Model Card (always visible at top)
+        // 1. Active / Served Model Card (always visible at top)
         render_active_model_card(ui, state, &mut local, palette);
 
         // 3. Full Load Configuration Panel (expandable via Configure toggle)
@@ -1480,22 +1485,6 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
             .unwrap_or_default();
         open_dir_path(state, initial_dir);
     }
-
-    // 7. Auto-fetch HF LoRAs when LoRA library tab or LoRA settings sub-tab is active
-    let lora_visible = local.subtab == LibrarySubTab::Lora
-        || (local.configure_open && state.model.settings_tab == ModelSettingsTab::Lora);
-    if lora_visible && state.telemetry.is_some() {
-        let model_for_lora = active_or_staged_model(state, local);
-        let key = if !state.model.lora_base_input.trim().is_empty() {
-            format!("base:{}", state.model.lora_base_input.trim())
-        } else {
-            format!("model:{model_for_lora}")
-        };
-        if !model_for_lora.is_empty() && local.last_lora_query_key != key {
-            local.last_lora_query_key = key;
-            fetch_hub_loras(state, &model_for_lora);
-        }
-    }
 }
 
 fn sync_lora_entries_from_form(form: &LoadFormState, extra: &mut ExtraCliOptions) {
@@ -1584,27 +1573,6 @@ fn trigger_drafter_probe(state: &mut AppState, local: &mut ModelUiLocal, name: &
     });
 }
 
-fn fetch_hub_loras(state: &mut AppState, model_name: &str) {
-    let seq = state.next_request_seq();
-    state.model.lora_seq = seq;
-    state.model.lora_loading = true;
-    state.model.lora_error = None;
-    let base_trimmed = state.model.lora_base_input.trim();
-    let (base, model) = if !base_trimmed.is_empty() {
-        (Some(base_trimmed.to_owned()), None)
-    } else if !model_name.trim().is_empty() {
-        (None, Some(model_name.trim().to_owned()))
-    } else {
-        (None, None)
-    };
-    state.send_cmd(WorkerCommand::HubLoras {
-        seq,
-        base,
-        model,
-        cursor: String::new(),
-    });
-}
-
 fn dispatch_load_request(state: &mut AppState, want: LoadWant, confirm_if_served: bool) {
     if want.model.trim().is_empty() {
         state.model.action_error = Some("Choose a model first.".to_owned());
@@ -1619,7 +1587,7 @@ fn dispatch_load_request(state: &mut AppState, want: LoadWant, confirm_if_served
         .is_some_and(|tm| tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty()));
 
     if served && confirm_if_served {
-        state.confirm_action = Some(ConfirmAction::ReloadModel(want));
+        state.confirm_action = Some(ConfirmAction::ReloadModel(Box::new(want)));
     } else {
         state.send_cmd(WorkerCommand::LoadModel { want });
     }
@@ -1654,58 +1622,6 @@ fn apply_vision_pick(state: &mut AppState, local: &mut ModelUiLocal, path: Strin
     state.model.form.mmproj = path;
     state.model.settings_tab = ModelSettingsTab::Vision;
     local.configure_open = true;
-}
-
-// ============================================================================
-// 1. First-Visit Hint Banner
-// ============================================================================
-
-fn render_model_hint_banner(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
-    if state.hints_closed.contains(MODEL_HINT_KEY) {
-        return;
-    }
-    let lang = state.lang;
-    let mut dismiss = false;
-
-    ui.row()
-        .w_fill()
-        .px(14)
-        .py(10)
-        .gap(12)
-        .bg(palette.info_bg())
-        .border(1, palette.info.alpha(0.28))
-        .rounded(8)
-        .items_center()
-        .children(|ui| {
-            ui.icon(IconName::Info).size(18).text_color(palette.info);
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.text(t(lang, "Model management & local library"))
-                    .font_semibold()
-                    .w_fill();
-                ui.text(t(
-                    lang,
-                    "Monitor the active model at top, tune context/KV/speculative/vision/LoRA load options with a live CLI preview, and browse local folders, Hugging Face, or LoRA adapters below.",
-                ))
-                .text_sm()
-                .muted()
-                .w_fill();
-            });
-            if ui
-                .button(t(lang, "Dismiss"))
-                .ghost()
-                .small()
-                .icon(IconName::Close)
-                .icon_only()
-                .tooltip(t(lang, "Dismiss"))
-                .clicked()
-            {
-                dismiss = true;
-            }
-        });
-
-    if dismiss {
-        state.dismiss_hint(MODEL_HINT_KEY.to_owned());
-    }
 }
 
 // ============================================================================
@@ -3947,11 +3863,6 @@ fn render_gear_modal(
         ui.close_dialog(GEAR_DIALOG_KEY);
     }
 
-    if ui.dialog_dismissed(GEAR_DIALOG_KEY) {
-        close_gear_modal(state, local);
-        return;
-    }
-
     let Some(mode) = state.model.gear_modal else {
         return;
     };
@@ -4040,7 +3951,9 @@ fn render_gear_modal(
                 });
         });
 
-    if do_close {
+    if ui.dialog_dismissed(GEAR_DIALOG_KEY) {
+        close_gear_modal(state, local);
+    } else if do_close {
         close_gear_modal(state, local);
         ui.close_dialog(GEAR_DIALOG_KEY);
     } else if let Some(want) = do_load {
@@ -5410,12 +5323,9 @@ fn render_lora_tab(
 
     let mut do_browse_lora = false;
     let mut do_apply_reload = false;
-    let mut do_find_hf_loras = false;
-    let mut do_inspect_repo: Option<String> = None;
     let mut do_use_lora: Option<String> = None;
     let mut do_clear_lora = false;
     let mut do_delete_cached: Option<String> = None;
-    let mut do_jump_hub = false;
 
     ui.column().w_fill().gap(12).children(|ui| {
         // 1. Attached LoRA Editor Card
@@ -5627,253 +5537,8 @@ fn render_lora_tab(
                 }
             });
 
-        // 3. Hugging Face LoRA Discovery (`GET /v1/hub/loras` + `/v1/hub/lora?repo=...`)
-        ui.column()
-            .w_fill()
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .p(14)
-            .gap(10)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Globe)
-                                .size(16)
-                                .text_color(palette.accent);
-                            ui.text(t(lang, "LoRA adapters on Hugging Face"))
-                                .font_semibold();
-                            if state.model.lora_loading {
-                                ui.spinner().size(14);
-                            }
-                        });
-                        if ui
-                            .button(t(lang, "Browse Hugging Face Hub →"))
-                            .ghost()
-                            .small()
-                            .clicked()
-                        {
-                            do_jump_hub = true;
-                        }
-                    });
-
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    let inp = ui
-                        .text_input(&mut state.model.lora_base_input)
-                        .placeholder(t(lang, "Base model (org/name), or leave empty to auto-detect"))
-                        .mono()
-                        .small()
-                        .w_fill()
-                        .response();
-                    if inp.submitted() {
-                        do_find_hf_loras = true;
-                    }
-                    if ui
-                        .button(t(lang, "Find adapters"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Search)
-                        .loading(state.model.lora_loading)
-                        .clicked()
-                    {
-                        do_find_hf_loras = true;
-                    }
-                });
-
-                if let Some(ref err) = state.model.lora_error {
-                    ui.alert(t_err(lang, err)).danger();
-                }
-
-                if let Some(ref loras_resp) = state.model.loras {
-                    if let Some(ref base) = loras_resp.base
-                        && !base.is_empty()
-                    {
-                        let from_note = loras_resp
-                            .from
-                            .as_deref()
-                            .map(|f| format!(" ({f})"))
-                            .unwrap_or_default();
-                        ui.text(format!("Base model: {base}{from_note}"))
-                            .text_sm()
-                            .mono()
-                            .muted();
-                    }
-
-                    if loras_resp.models.is_empty() {
-                        let empty_txt = if loras_resp.base.as_deref().is_none_or(str::is_empty) {
-                            t(
-                                lang,
-                                "Base model not detected. Type a Hugging Face base model (org/name) above.",
-                            )
-                        } else {
-                            t(lang, "Hugging Face lists no LoRA adapters for this base model.")
-                        };
-                        ui.text(empty_txt).text_sm().muted();
-                    } else {
-                        let expanded = state.model.expanded_lora_repo.clone();
-                        let detail_loading = state.model.lora_detail_loading;
-                        let detail = state.model.lora_detail.clone();
-
-                        ui.column()
-                            .w_fill()
-                            .bg(palette.bg)
-                            .border(1, palette.border)
-                            .rounded(6)
-                            .children(|ui| {
-                                for (idx, repo) in loras_resp.models.iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.separator();
-                                    }
-                                    let is_open = expanded.as_deref() == Some(repo.id.as_str());
-                                    ui.key(("hf-lora-repo", &repo.id), |ui| {
-                                        ui.column().w_fill().children(|ui| {
-                                            ui.row()
-                                                .w_fill()
-                                                .px(12)
-                                                .py(8)
-                                                .gap(8)
-                                                .items_center()
-                                                .justify_between()
-                                                .children(|ui| {
-                                                    ui.row().gap(6).items_center().children(|ui| {
-                                                        if ui
-                                                            .button(&repo.id)
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(if is_open {
-                                                                IconName::ChevronDown
-                                                            } else {
-                                                                IconName::ChevronRight
-                                                            })
-                                                            .clicked()
-                                                        {
-                                                            do_inspect_repo = Some(repo.id.clone());
-                                                        }
-                                                        if repo.cached {
-                                                            ui.badge(t(lang, "downloaded")).success();
-                                                        }
-                                                        if repo.gated {
-                                                            ui.badge(t(lang, "gated")).warning();
-                                                        }
-                                                    });
-
-                                                    ui.text(format!(
-                                                        "♥ {}  ·  ↓ {}",
-                                                        compact_count(Some(repo.likes)),
-                                                        compact_count(Some(repo.downloads))
-                                                    ))
-                                                    .text_sm()
-                                                    .mono()
-                                                    .muted();
-                                                });
-
-                                            if is_open {
-                                                ui.column()
-                                                    .w_fill()
-                                                    .px(24)
-                                                    .pb(10)
-                                                    .gap(6)
-                                                    .children(|ui| {
-                                                        if detail_loading {
-                                                            ui.row().gap(6).items_center().children(|ui| {
-                                                                ui.spinner().size(13);
-                                                                ui.text(t(lang, "Inspecting adapters…"))
-                                                                    .text_sm()
-                                                                    .muted();
-                                                            });
-                                                        } else if let Some(ref det) = detail
-                                                            && det.repo == repo.id
-                                                        {
-                                                            if det.adapters.is_empty() {
-                                                                ui.text(t(
-                                                                    lang,
-                                                                    "No adapter_config.json found in this repository.",
-                                                                ))
-                                                                .text_sm()
-                                                                .muted();
-                                                            }
-                                                            for ad in &det.adapters {
-                                                                let chosen =
-                                                                    state.model.form.lora.trim()
-                                                                        == ad.name.trim();
-                                                                ui.row()
-                                                                    .w_fill()
-                                                                    .p(8)
-                                                                    .gap(8)
-                                                                    .bg(palette.surface)
-                                                                    .border(1, palette.border)
-                                                                    .rounded(5)
-                                                                    .items_center()
-                                                                    .justify_between()
-                                                                    .children(|ui| {
-                                                                        ui.column().w_fill().gap(2).children(|ui| {
-                                                                            ui.row().gap(6).items_center().children(|ui| {
-                                                                                ui.text(if ad.folder.is_empty() {
-                                                                                    "(top folder)"
-                                                                                } else {
-                                                                                    ad.folder.as_str()
-                                                                                })
-                                                                                .font_medium()
-                                                                                .text_sm();
-                                                                                if let Some(r) = ad.rank {
-                                                                                    ui.badge(format!("r{r}"));
-                                                                                }
-                                                                                if let Some(sz) = ad.size.filter(|&s| s > 0) {
-                                                                                    ui.badge(gb_bytes(sz));
-                                                                                }
-                                                                            });
-                                                                            let desc = if let Some(ref why) = ad.why {
-                                                                                format!("Cannot load: {why}")
-                                                                            } else {
-                                                                                let mut ps = Vec::new();
-                                                                                if ad.layers > 0 {
-                                                                                    ps.push(format!("{} layers", ad.layers));
-                                                                                }
-                                                                                if !ad.linears.is_empty() {
-                                                                                    ps.push(ad.linears.join(", "));
-                                                                                }
-                                                                                if let Some(ref b) = ad.base {
-                                                                                    ps.push(format!("trained on {b}"));
-                                                                                }
-                                                                                ps.join(" · ")
-                                                                            };
-                                                                            if !desc.is_empty() {
-                                                                                ui.text(desc)
-                                                                                    .text_size(11.5)
-                                                                                    .muted()
-                                                                                    .w_fill();
-                                                                            }
-                                                                        });
-
-                                                                        if ad.why.is_none() {
-                                                                            if chosen {
-                                                                                ui.badge(t(lang, "Chosen")).success();
-                                                                            } else if ui
-                                                                                .button(t(lang, "Use"))
-                                                                                .primary()
-                                                                                .small()
-                                                                                .clicked()
-                                                                            {
-                                                                                do_use_lora = Some(ad.name.clone());
-                                                                            }
-                                                                        }
-                                                                    });
-                                                            }
-                                                        }
-                                                    });
-                                            }
-                                        });
-                                    });
-                                }
-                            });
-                    }
-                }
-            });
+        // 3. Hugging Face LoRA Discovery (unified via `model_hub::render_lora_hub`)
+        model_hub::render_lora_hub(ui, state);
     });
 
     if do_browse_lora {
@@ -5901,41 +5566,9 @@ fn render_lora_tab(
         let want = build_load_want_for_target(&model_name, loaded_want, &state.model.form);
         dispatch_load_request(state, want, true);
     }
-    if do_find_hf_loras {
-        let model_name = active_or_staged_model(state, local);
-        local.last_lora_query_key = format!(
-            "manual:{}:{}",
-            state.model.lora_base_input.trim(),
-            model_name
-        );
-        state.model.expanded_lora_repo = None;
-        state.model.lora_detail = None;
-        fetch_hub_loras(state, &model_name);
-    }
-    if let Some(repo_id) = do_inspect_repo {
-        if state.model.expanded_lora_repo.as_deref() == Some(repo_id.as_str()) {
-            state.model.expanded_lora_repo = None;
-        } else {
-            state.model.expanded_lora_repo = Some(repo_id.clone());
-            let seq = state.next_request_seq();
-            state.model.lora_detail_seq = seq;
-            state.model.lora_detail_loading = true;
-            state.model.lora_detail = None;
-            state.send_cmd(WorkerCommand::HubLoraInspect {
-                seq,
-                repo_spec: repo_id,
-            });
-        }
-    }
     if let Some(name) = do_delete_cached {
         local.confirm_delete_name = None;
         state.send_cmd(WorkerCommand::DeleteCached { name });
-    }
-    if do_jump_hub {
-        state.model.library_tab = ModelsTab::Hub;
-        local.subtab = LibrarySubTab::Hub;
-        local.last_models_tab = Some(ModelsTab::Hub);
-        state.persist_store();
     }
 }
 
@@ -5966,9 +5599,13 @@ mod tests {
         assert_eq!(fresh.vision_quant.as_deref(), Some("q8"));
 
         let reload = build_load_want("org/qwen:Q4_K_M", &form, true);
+        assert_eq!(reload.ctx, Some(CtxSetting::Tokens(0)));
         assert_eq!(reload.kv_gpu, Some(AutoOrU32::Auto));
         assert_eq!(reload.vram_reserve, Some(AutoOrF64::Auto));
         assert_eq!(reload.ram_reserve, Some(AutoOrF64::Auto));
+        assert_eq!(reload.draft_head.as_deref(), Some("pick"));
+        assert_eq!(reload.draft_weights.as_deref(), Some("auto"));
+        assert_eq!(reload.vision_max_tokens, Some(0));
     }
 
     #[test]

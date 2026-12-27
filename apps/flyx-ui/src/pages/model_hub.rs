@@ -10,6 +10,7 @@ use crate::api::types::{
     LoadStateKind, LoadWant, TelemetrySnapshot,
 };
 use crate::api::worker::{RequestSeq, WorkerCommand};
+use crate::components::markdown_view::open_external_url;
 use crate::format::{
     ago_iso, base_name, compact_count, fetch_eta_secs, fmt_u64, gb, gb_bytes, gib_of, now_unix_s,
     rate_bytes_s, secs,
@@ -22,7 +23,6 @@ use crate::state::{
 use crate::theme::FlyxPalette;
 use cpui::{IconName, Tone, Ui};
 use std::cell::RefCell;
-use std::process::Command;
 
 const DEFAULT_HF_ORIGIN: &str = "https://huggingface.co";
 const HF_MIRROR_PRESET: &str = "https://hf-mirror.com";
@@ -1642,13 +1642,12 @@ fn render_repo_inspector(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPal
                                 .small()
                                 .icon(IconName::ExternalLink)
                                 .clicked()
+                                && let Err(e) = open_external_url(&hf_url)
                             {
-                                if let Err(e) = open_external_url(&hf_url) {
-                                    ui.copy_text(&hf_url);
-                                    ui.toast(t(lang, "Copied Hugging Face URL"))
-                                        .description(e)
-                                        .warning();
-                                }
+                                ui.copy_text(&hf_url);
+                                ui.toast(t(lang, "Copied Hugging Face URL"))
+                                    .description(e)
+                                    .warning();
                             }
                             if ui
                                 .button(t(lang, "Refresh"))
@@ -3088,7 +3087,7 @@ fn sync_hub_local_state(state: &mut AppState) {
             } else if state.model.selected_file.is_none() {
                 let total = files.ggufs.len() + files.flyx.len();
                 if total == 1 {
-                    if let Some(g) = files.ggufs.first().filter(|g| !(g.split && !g.complete)) {
+                    if let Some(g) = files.ggufs.first().filter(|g| !g.split || g.complete) {
                         state.model.selected_file = Some(g.name.clone());
                     } else if let Some(f) = files.flyx.first() {
                         state.model.selected_file = Some(f.name.clone());
@@ -3736,7 +3735,7 @@ pub fn build_load_want(
     {
         Some(CtxSetting::Tokens(n))
     } else {
-        None
+        has_loaded.then_some(CtxSetting::Tokens(0))
     };
 
     let kv = {
@@ -3827,7 +3826,8 @@ pub fn build_load_want(
         .trim()
         .parse::<u32>()
         .ok()
-        .filter(|&v| v >= 16);
+        .filter(|&v| v >= 16)
+        .or_else(|| has_loaded.then_some(0));
 
     let width = form.width.trim().parse::<u32>().ok().filter(|&v| v > 0);
     let draft_trees = match form.draft_trees.trim() {
@@ -3835,12 +3835,16 @@ pub fn build_load_want(
         "off" => Some(false),
         _ => None,
     };
-    let draft_head = (form.draft_head.trim() == "full").then(|| "full".to_owned());
+    let draft_head = if form.draft_head.trim() == "full" {
+        Some("full".to_owned())
+    } else {
+        has_loaded.then(|| "pick".to_owned())
+    };
     let draft_weights = match form.draft_weights.trim() {
         "nvfp4" | "fp4" => Some("nvfp4".to_owned()),
         "q8" | "q8_0" => Some("q8".to_owned()),
         "exact" | "bf16" => Some("exact".to_owned()),
-        _ => None,
+        _ => has_loaded.then(|| "auto".to_owned()),
     };
 
     let lora = {
@@ -3993,7 +3997,7 @@ fn match_repo_quant(files: &HubRepoFiles, want_quant: &str) -> Option<String> {
         return None;
     }
     // Check exact selector or filename first, then quant label.
-    for g in files.ggufs.iter().filter(|g| !(g.split && !g.complete)) {
+    for g in files.ggufs.iter().filter(|g| !g.split || g.complete) {
         let sel = format_quant_label("", &g.name).to_ascii_lowercase();
         if sel == wq || g.quant.to_ascii_lowercase() == wq {
             return Some(g.name.clone());
@@ -4011,31 +4015,6 @@ fn match_repo_quant(files: &HubRepoFiles, want_quant: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn open_external_url(url: &str) -> Result<(), String> {
-    let valid_scheme = url.starts_with("https://") || url.starts_with("http://");
-    let safe_chars = url.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b':' | b'/' | b'.' | b'-' | b'_' | b'~' | b'?' | b'#' | b'=' | b'&' | b'%' | b'+' | b'@'
-            )
-    });
-    if !valid_scheme || !safe_chars {
-        return Err("Refused to open invalid URL; copied to clipboard instead.".to_owned());
-    }
-
-    #[cfg(windows)]
-    let status = Command::new("explorer").arg(url).spawn();
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(url).spawn();
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let status = Command::new("xdg-open").arg(url).spawn();
-
-    status
-        .map(|_| ())
-        .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))
 }
 
 // ============================================================================

@@ -58,7 +58,8 @@ pub fn parse_sse_data(payload: &str) -> Result<ChatSseFrame, ApiError> {
     if trimmed == "[DONE]" {
         return Ok(ChatSseFrame::Done);
     }
-    if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(trimmed)
+    if trimmed.contains("\"error\"")
+        && let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(trimmed)
         && !env.error.message.is_empty()
     {
         return Ok(ChatSseFrame::Error(env.error));
@@ -143,6 +144,11 @@ pub fn run_chat_stream(
 
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        if cancel.is_cancelled() {
+            let _ = event_tx.send(UiEvent::ChatCancelled { stream_id });
+            repaint.request_repaint();
+            return;
+        }
         let retry_after = resp
             .headers()
             .get("retry-after")
@@ -152,10 +158,14 @@ pub fn run_chat_stream(
             .body_mut()
             .read_to_string()
             .unwrap_or_default();
-        let _ = event_tx.send(UiEvent::ChatError {
-            stream_id,
-            error: extract_error_from_response(status, retry_after, &text),
-        });
+        if cancel.is_cancelled() {
+            let _ = event_tx.send(UiEvent::ChatCancelled { stream_id });
+        } else {
+            let _ = event_tx.send(UiEvent::ChatError {
+                stream_id,
+                error: extract_error_from_response(status, retry_after, &text),
+            });
+        }
         repaint.request_repaint();
         return;
     }
@@ -165,6 +175,7 @@ pub fn run_chat_stream(
     let mut pending_content = String::new();
     let mut pending_reasoning = String::new();
     let mut response_id: Option<String> = None;
+    let mut response_id_emitted = false;
     let mut finish_reason: Option<String> = None;
     let mut usage: Option<ChatUsage> = None;
     let mut client_ttft_s: Option<f64> = None;
@@ -175,10 +186,15 @@ pub fn run_chat_stream(
                          reasoning: &mut String,
                          tool_calls: Vec<ToolCallDelta>,
                          response_id: &Option<String>,
+                         response_id_emitted: &mut bool,
                          client_ttft_s: Option<f64>,
                          last_flush: &mut Instant| {
-        if content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() {
+        let new_id = response_id.is_some() && !*response_id_emitted;
+        if content.is_empty() && reasoning.is_empty() && tool_calls.is_empty() && !new_id {
             return;
+        }
+        if response_id.is_some() {
+            *response_id_emitted = true;
         }
         let _ = event_tx.send(UiEvent::ChatDelta {
             stream_id,
@@ -199,6 +215,7 @@ pub fn run_chat_stream(
                 &mut pending_reasoning,
                 Vec::new(),
                 &response_id,
+                &mut response_id_emitted,
                 client_ttft_s,
                 &mut last_flush,
             );
@@ -218,6 +235,7 @@ pub fn run_chat_stream(
                         &mut pending_reasoning,
                         Vec::new(),
                         &response_id,
+                        &mut response_id_emitted,
                         client_ttft_s,
                         &mut last_flush,
                     );
@@ -228,6 +246,7 @@ pub fn run_chat_stream(
                         &mut pending_reasoning,
                         Vec::new(),
                         &response_id,
+                        &mut response_id_emitted,
                         client_ttft_s,
                         &mut last_flush,
                     );
@@ -261,24 +280,31 @@ pub fn run_chat_stream(
                     &mut pending_reasoning,
                     Vec::new(),
                     &response_id,
+                    &mut response_id_emitted,
                     client_ttft_s,
                     &mut last_flush,
                 );
-                let _ = event_tx.send(UiEvent::ChatError {
-                    stream_id,
-                    error: ApiError {
-                        status: 200,
-                        error_type: err_body.error_type,
-                        message: err_body.message,
-                        retry_after: None,
-                    },
-                });
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(UiEvent::ChatCancelled { stream_id });
+                } else {
+                    let _ = event_tx.send(UiEvent::ChatError {
+                        stream_id,
+                        error: ApiError {
+                            status: 200,
+                            error_type: err_body.error_type,
+                            message: err_body.message,
+                            retry_after: None,
+                        },
+                    });
+                }
                 repaint.request_repaint();
                 return;
             }
             Ok(ChatSseFrame::Chunk(chunk)) => {
+                let mut saw_new_response_id = false;
                 if !chunk.id.is_empty() && response_id.is_none() {
                     response_id = Some(chunk.id);
+                    saw_new_response_id = true;
                 }
                 if let Some(u) = chunk.usage {
                     usage = Some(u);
@@ -311,7 +337,8 @@ pub fn run_chat_stream(
                         tool_calls = choice.delta.tool_calls;
                     }
                 }
-                if saw_first_token
+                if saw_new_response_id
+                    || saw_first_token
                     || !tool_calls.is_empty()
                     || last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
                 {
@@ -320,16 +347,21 @@ pub fn run_chat_stream(
                         &mut pending_reasoning,
                         tool_calls,
                         &response_id,
+                        &mut response_id_emitted,
                         client_ttft_s,
                         &mut last_flush,
                     );
                 }
             }
             Err(err) => {
-                let _ = event_tx.send(UiEvent::ChatError {
-                    stream_id,
-                    error: err,
-                });
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(UiEvent::ChatCancelled { stream_id });
+                } else {
+                    let _ = event_tx.send(UiEvent::ChatError {
+                        stream_id,
+                        error: err,
+                    });
+                }
                 repaint.request_repaint();
                 return;
             }
@@ -341,6 +373,7 @@ pub fn run_chat_stream(
         &mut pending_reasoning,
         Vec::new(),
         &response_id,
+        &mut response_id_emitted,
         client_ttft_s,
         &mut last_flush,
     );

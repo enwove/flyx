@@ -124,8 +124,6 @@ pub struct UiStore {
     pub theme: ThemeMode,
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
     #[serde(default = "default_server_url")]
     pub server_url: String,
     #[serde(default)]
@@ -154,7 +152,6 @@ impl Default for UiStore {
             lang: None,
             theme: ThemeMode::System,
             sidebar_collapsed: false,
-            api_key: None,
             server_url: default_server_url(),
             models_tab: ModelsTab::Hub,
             folders: Vec::new(),
@@ -209,7 +206,7 @@ pub fn load_store_from(path: &Path) -> UiStore {
     let Ok(meta) = fs::metadata(path) else {
         return UiStore::default();
     };
-    if meta.len() as usize > MAX_STORE_READ_BYTES {
+    if meta.len() > MAX_STORE_READ_BYTES as u64 {
         backup_corrupt(path);
         return UiStore::default();
     }
@@ -250,12 +247,6 @@ fn normalize_store(store: &mut UiStore) {
     if store.server_url.trim().is_empty() {
         store.server_url = DEFAULT_SERVER_URL.to_owned();
     }
-    store.api_key = store
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
     if store.tab == "docs" || store.tab == "connect" {
         store.tab = "integration".to_owned();
     }
@@ -374,14 +365,13 @@ mod tests {
     }
 
     #[test]
-    fn roundtrips_atomic_save_and_load() {
+    fn roundtrips_atomic_save_and_load_without_api_key() {
         let path = temp_store_path("roundtrip");
         let mut store = UiStore {
             tab: "chat".into(),
             lang: Some(Lang::Zh),
             theme: ThemeMode::Dark,
             sidebar_collapsed: true,
-            api_key: Some("  secret-key  ".into()),
             server_url: "http://127.0.0.1:9090".into(),
             folders: vec![r"C:\models".into()],
             visited_hints: BTreeSet::from(["integration".into()]),
@@ -404,18 +394,32 @@ mod tests {
         };
 
         save_store_to(&path, &mut store).unwrap();
+        let raw_json = fs::read_to_string(&path).unwrap();
+        assert!(!raw_json.contains("api_key"), "ui.json must never contain api_key");
+
         let loaded = load_store_from(&path);
         assert_eq!(loaded.tab, "chat");
         assert_eq!(loaded.lang, Some(Lang::Zh));
         assert_eq!(loaded.theme, ThemeMode::Dark);
         assert!(loaded.sidebar_collapsed);
-        assert_eq!(loaded.api_key.as_deref(), Some("secret-key"));
         assert_eq!(loaded.server_url, "http://127.0.0.1:9090");
         assert_eq!(loaded.folders, vec![r"C:\models"]);
         assert!(loaded.visited_hints.contains("integration"));
         assert_eq!(loaded.chats.len(), 1);
         assert_eq!(loaded.active_chat_id.as_deref(), Some("c1"));
         assert_eq!(loaded.chat_params.system_prompt, "Be brief.");
+
+        // Legacy ui.json containing an api_key field still parses cleanly and resaving strips it.
+        fs::write(
+            &path,
+            r#"{"version":1,"tab":"overview","api_key":"super-secret-token","server_url":"http://127.0.0.1:8080"}"#,
+        )
+        .unwrap();
+        let mut migrated = load_store_from(&path);
+        save_store_to(&path, &mut migrated).unwrap();
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert!(!rewritten.contains("api_key"));
+        assert!(!rewritten.contains("super-secret-token"));
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }

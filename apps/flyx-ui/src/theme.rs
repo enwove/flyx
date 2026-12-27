@@ -286,7 +286,7 @@ pub fn light_theme() -> Theme {
         success: p.ok,
         success_foreground: p.on_primary,
         warning: p.warn,
-        warning_foreground: p.text,
+        warning_foreground: p.on_primary,
         ring: p.ring,
         shadow: Color::hex(0x12352a).alpha(0.08),
         scrim: p.scrim,

@@ -14,6 +14,7 @@ use cpui::{IconName, Ui};
 #[derive(Clone, Copy)]
 enum HintTone {
     Ok,
+    Info,
     Warn,
     Bad,
 }
@@ -22,6 +23,7 @@ enum HintAction {
     ManageMem(DeviceMemKind, u64),
     OpenModelCurrent,
     OpenModelLibrary,
+    OpenChat,
     ReloadRemembered,
     OpenLogs,
     OpenIntegration,
@@ -33,8 +35,7 @@ struct ActiveHint {
     closable: bool,
     title: String,
     body: String,
-    primary_label: String,
-    primary_action: HintAction,
+    primary: Option<(String, HintAction)>,
     secondary: Option<(String, HintAction)>,
 }
 
@@ -67,6 +68,12 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
             palette.hint_ok_border(),
             palette.ok,
             IconName::Sparkle,
+        ),
+        HintTone::Info => (
+            palette.info_bg(),
+            palette.info.alpha(0.28),
+            palette.info,
+            IconName::Info,
         ),
         HintTone::Warn => (
             palette.hint_warn_bg(),
@@ -108,8 +115,10 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
                 {
                     run_action = Some(sec_act);
                 }
-                if ui.button(hint.primary_label).primary().small().clicked() {
-                    run_action = Some(hint.primary_action);
+                if let Some((pri_label, pri_act)) = hint.primary
+                    && ui.button(pri_label).primary().small().clicked()
+                {
+                    run_action = Some(pri_act);
                 }
                 if hint.closable
                     && ui
@@ -157,11 +166,7 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                 HintTone::Bad
             };
             let title = if let Some(ref fb) = load.fallback {
-                format!(
-                    "{} ({})",
-                    t(lang, "Model load failed"),
-                    format!("reverted to {fb}")
-                )
+                format!("{} (reverted to {fb})", t(lang, "Model load failed"))
             } else {
                 t(lang, "Model load failed").into_owned()
             };
@@ -171,16 +176,18 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                 closable: true,
                 title,
                 body: t_err(lang, err),
-                primary_label: if vram {
-                    t(lang, "Manage VRAM").into_owned()
-                } else {
-                    t(lang, "View details").into_owned()
-                },
-                primary_action: if vram {
-                    HintAction::ManageMem(DeviceMemKind::Vram, need)
-                } else {
-                    HintAction::OpenModelCurrent
-                },
+                primary: Some((
+                    if vram {
+                        t(lang, "Manage VRAM").into_owned()
+                    } else {
+                        t(lang, "View details").into_owned()
+                    },
+                    if vram {
+                        HintAction::ManageMem(DeviceMemKind::Vram, need)
+                    } else {
+                        HintAction::OpenModelCurrent
+                    },
+                )),
                 secondary: Some((
                     t(lang, "View logs").into_owned(),
                     HintAction::OpenLogs,
@@ -202,8 +209,10 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                     t(lang, "Requests will fail until a model is loaded. Last served:"),
                     rem.model
                 ),
-                primary_label: t(lang, "Reload").into_owned(),
-                primary_action: HintAction::ReloadRemembered,
+                primary: Some((
+                    t(lang, "Reload").into_owned(),
+                    HintAction::ReloadRemembered,
+                )),
                 secondary: Some((
                     t(lang, "Browse models").into_owned(),
                     HintAction::OpenModelLibrary,
@@ -216,8 +225,10 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
             closable: false,
             title: t(lang, "No model loaded").into_owned(),
             body: t(lang, "Choose a model in the Model library to start serving.").into_owned(),
-            primary_label: t(lang, "Browse models").into_owned(),
-            primary_action: HintAction::OpenModelLibrary,
+            primary: Some((
+                t(lang, "Browse models").into_owned(),
+                HintAction::OpenModelLibrary,
+            )),
             secondary: None,
         });
     }
@@ -262,8 +273,7 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                     "Free memory or adjust KV cache settings for a longer context window.",
                 )
                 .into_owned(),
-                primary_label: btn_label,
-                primary_action: action,
+                primary: Some((btn_label, action)),
                 secondary: Some((
                     t(lang, "View details").into_owned(),
                     HintAction::OpenModelCurrent,
@@ -295,8 +305,10 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                 closable: true,
                 title: t(lang, "Adjusted to fit available VRAM").into_owned(),
                 body: detail,
-                primary_label: t(lang, "Manage VRAM").into_owned(),
-                primary_action: HintAction::ManageMem(DeviceMemKind::Vram, 0),
+                primary: Some((
+                    t(lang, "Manage VRAM").into_owned(),
+                    HintAction::ManageMem(DeviceMemKind::Vram, 0),
+                )),
                 secondary: Some((
                     t(lang, "View details").into_owned(),
                     HintAction::OpenModelCurrent,
@@ -317,8 +329,51 @@ fn evaluate_hint(state: &AppState) -> Option<ActiveHint> {
                 "Launch Claude Code, Codex CLI, OpenCode, or copy SDK snippets for this server.",
             )
             .into_owned(),
-            primary_label: format!("{} →", t(lang, "Set up a client")),
-            primary_action: HintAction::OpenIntegration,
+            primary: Some((
+                format!("{} →", t(lang, "Set up a client")),
+                HintAction::OpenIntegration,
+            )),
+            secondary: None,
+        });
+    }
+
+    // 6. First-visit page intro banners (only when no higher-priority diagnostic hint is active)
+    if tab == Tab::Overview && !state.hints_closed.contains("overview") {
+        let cta = if served {
+            Some((t(lang, "Open Chat").into_owned(), HintAction::OpenChat))
+        } else {
+            Some((
+                t(lang, "Browse models").into_owned(),
+                HintAction::OpenModelLibrary,
+            ))
+        };
+        return Some(ActiveHint {
+            key: "overview".to_owned(),
+            tone: HintTone::Ok,
+            closable: true,
+            title: t(lang, "Live server overview").into_owned(),
+            body: t(
+                lang,
+                "Track live decoding speed, speculative acceptance, GPU/CPU hardware, active sessions, and recent requests. Click VRAM or RAM to inspect apps, or click any request row to open its details.",
+            )
+            .into_owned(),
+            primary: cta,
+            secondary: None,
+        });
+    }
+
+    if tab == Tab::Model && !state.hints_closed.contains("model") {
+        return Some(ActiveHint {
+            key: "model".to_owned(),
+            tone: HintTone::Info,
+            closable: true,
+            title: t(lang, "Model management & local library").into_owned(),
+            body: t(
+                lang,
+                "Monitor the active model at top, tune context/KV/speculative/vision/LoRA load options with a live CLI preview, and browse local folders, Hugging Face, or LoRA adapters below.",
+            )
+            .into_owned(),
+            primary: None,
             secondary: None,
         });
     }
@@ -331,6 +386,7 @@ fn execute_action(state: &mut AppState, action: HintAction) {
         HintAction::ManageMem(kind, need) => state.open_vram_modal(kind, need),
         HintAction::OpenModelCurrent => state.open_model_current(),
         HintAction::OpenModelLibrary => state.open_model_library(),
+        HintAction::OpenChat => state.switch_tab(Tab::Chat),
         HintAction::OpenLogs => state.switch_tab(Tab::Logs),
         HintAction::OpenIntegration => state.switch_tab(Tab::Integration),
         HintAction::ReloadRemembered => {

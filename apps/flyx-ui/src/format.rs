@@ -227,12 +227,12 @@ pub fn fetch_eta_secs(p: &FetchProgress) -> Option<f64> {
 
 /// Local/UTC 24-hour `HH:MM:SS` clock string from Unix seconds (`format.js:19`).
 pub fn clock_hms(unix_s: f64) -> String {
-    if !unix_s.is_finite() || unix_s < 0.0 {
+    if !unix_s.is_finite() || unix_s < 0.0 || unix_s > (i64::MAX as f64 / 2.0) {
         return "-".to_owned();
     }
     let secs = unix_s.floor() as i64;
     let offset = local_utc_offset_secs();
-    let day_secs = (secs + offset).rem_euclid(86_400);
+    let day_secs = secs.saturating_add(offset).rem_euclid(86_400);
     let h = day_secs / 3600;
     let m = (day_secs % 3600) / 60;
     let s = day_secs % 60;
@@ -513,8 +513,10 @@ pub fn parse_vram_needed_bytes(err: Option<&str>) -> u64 {
     if let Some(idx) = s.find(" GB short") {
         let prefix = &s[..idx];
         let num_start = prefix
-            .rfind(|c: char| !(c.is_ascii_digit() || c == '.'))
-            .map(|p| p + 1)
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_digit() || c == '.'))
+            .map(|(p, c)| p + c.len_utf8())
             .unwrap_or(0);
         if let Ok(val) = prefix[num_start..].parse::<f64>()
             && val.is_finite()
@@ -702,6 +704,15 @@ mod tests {
             parse_vram_needed_bytes(Some("Not enough VRAM: 1.25 GB short.")),
             1_250_000_000
         );
+        assert_eq!(
+            parse_vram_needed_bytes(Some("显存不足：3.5 GB short")),
+            3_500_000_000
+        );
+        assert_eq!(
+            parse_vram_needed_bytes(Some("メモリ不足：1.25 GB short")),
+            1_250_000_000
+        );
+        assert_eq!(clock_hms(f64::MAX), "-");
 
         assert_eq!(sh_quote("a'b"), "'a'\\''b'");
         assert_eq!(ps_quote("a'b\u{2019}c"), "'a''b\u{2019}\u{2019}c'");

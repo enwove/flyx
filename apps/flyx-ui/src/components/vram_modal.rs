@@ -26,11 +26,6 @@ pub fn render_vram_modal(ui: &mut Ui<'_>, state: &mut AppState) {
         ui.close_dialog(VRAM_DIALOG_KEY);
     }
 
-    if ui.dialog_dismissed(VRAM_DIALOG_KEY) {
-        state.close_vram_modal();
-        return;
-    }
-
     let Some(kind) = state.vram_modal_kind else {
         return;
     };
@@ -45,6 +40,10 @@ pub fn render_vram_modal(ui: &mut Ui<'_>, state: &mut AppState) {
             render_vram_apps(ui, state, kind, true);
         });
     });
+
+    if ui.dialog_dismissed(VRAM_DIALOG_KEY) {
+        state.close_vram_modal();
+    }
 }
 
 /// Reusable VRAM/RAM process inspector body (used in both `VramModal` and inline on Model page).

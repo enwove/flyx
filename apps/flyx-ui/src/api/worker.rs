@@ -29,10 +29,19 @@ pub enum ActiveTab {
     Settings,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     pub base_url: String,
     pub api_key: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl ConnectionConfig {
@@ -182,7 +191,7 @@ pub enum UiEvent {
         action: &'static str,
         result: Result<(), ApiError>,
     },
-    LoadStatusUpdated(Result<LoadStatus, ApiError>),
+    LoadStatusUpdated(Result<Box<LoadStatus>, ApiError>),
     HubConfigLoaded(Result<HubConfig, ApiError>),
     HubSearchResult {
         seq: RequestSeq,
@@ -190,7 +199,7 @@ pub enum UiEvent {
     },
     HubFilesResult {
         seq: RequestSeq,
-        result: Result<HubRepoFiles, ApiError>,
+        result: Result<Box<HubRepoFiles>, ApiError>,
     },
     HubDrafterProbeResult {
         seq: RequestSeq,
@@ -261,9 +270,12 @@ struct SharedPollState {
     active_tab: ActiveTab,
     window_visible: bool,
     config_generation: u64,
+    reset_req_poll: bool,
     nudge: bool,
     shutdown: bool,
 }
+
+type LatestTelemetrySlot = Arc<Mutex<Option<(Box<TelemetrySnapshot>, TelemetryPollDelta)>>>;
 
 #[derive(Default)]
 struct PollDiffState {
@@ -361,6 +373,7 @@ impl PollDiffState {
 pub struct BackendWorker {
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<UiEvent>,
+    latest_telemetry: LatestTelemetrySlot,
     shared: Arc<(Mutex<SharedPollState>, Condvar)>,
     active_chats: Arc<Mutex<HashMap<u64, CancelHandle>>>,
     poller_handle: Option<JoinHandle<()>>,
@@ -371,6 +384,7 @@ impl BackendWorker {
     pub fn spawn(initial: ConnectionConfig, repaint: Arc<dyn RepaintSignal>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<UiEvent>();
+        let latest_telemetry: LatestTelemetrySlot = Arc::new(Mutex::new(None));
 
         let initial_client = ApiClient::new(&initial.base_url, initial.api_key.clone());
         let shared = Arc::new((
@@ -380,6 +394,7 @@ impl BackendWorker {
                 active_tab: ActiveTab::Overview,
                 window_visible: true,
                 config_generation: 0,
+                reset_req_poll: true,
                 nudge: true,
                 shutdown: false,
             }),
@@ -390,10 +405,11 @@ impl BackendWorker {
 
         let poller_shared = Arc::clone(&shared);
         let poller_tx = event_tx.clone();
+        let poller_latest = Arc::clone(&latest_telemetry);
         let poller_repaint = Arc::clone(&repaint);
         let poller_handle = thread::Builder::new()
             .name("flyx-poller".to_owned())
-            .spawn(move || poller_loop(poller_shared, poller_tx, poller_repaint))
+            .spawn(move || poller_loop(poller_shared, poller_tx, poller_latest, poller_repaint))
             .ok();
 
         let action_shared = Arc::clone(&shared);
@@ -406,6 +422,7 @@ impl BackendWorker {
         Self {
             cmd_tx,
             event_rx,
+            latest_telemetry,
             shared,
             active_chats,
             poller_handle,
@@ -414,30 +431,88 @@ impl BackendWorker {
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        match cmd {
+            WorkerCommand::CancelChat { stream_id } => {
+                if let Ok(mut map) = self.active_chats.lock()
+                    && let Some(handle) = map.remove(&stream_id)
+                {
+                    handle.cancel();
+                }
+            }
+            WorkerCommand::SetActiveTab(tab) => {
+                let (lock, cvar) = &*self.shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let changed = guard.active_tab != tab;
+                guard.active_tab = tab;
+                if changed {
+                    if tab == ActiveTab::Requests {
+                        guard.reset_req_poll = true;
+                    }
+                    if matches!(tab, ActiveTab::Requests | ActiveTab::Logs) {
+                        guard.nudge = true;
+                        cvar.notify_all();
+                    }
+                }
+            }
+            WorkerCommand::SetWindowVisible(visible) => {
+                let (lock, cvar) = &*self.shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let became_visible = !guard.window_visible && visible;
+                guard.window_visible = visible;
+                if became_visible {
+                    guard.nudge = true;
+                    cvar.notify_all();
+                }
+            }
+            WorkerCommand::NudgeTelemetry => wake_poller(&self.shared),
+            WorkerCommand::SetConnection(cfg) => {
+                apply_connection_change(&self.shared, cfg);
+            }
+            other => {
+                let _ = self.cmd_tx.send(other);
+            }
+        }
     }
 
     pub fn drain_events(&self) -> Vec<UiEvent> {
         let mut out = Vec::new();
+        if let Some((snapshot, derived)) = self
+            .latest_telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            out.push(UiEvent::Telemetry { snapshot, derived });
+        }
         while let Ok(ev) = self.event_rx.try_recv() {
             out.push(ev);
         }
         out
     }
 
-    pub fn shutdown(mut self) {
+    fn shutdown_inner(&mut self) {
         if let Ok(mut chats) = self.active_chats.lock() {
             for (_, handle) in chats.drain() {
                 handle.cancel();
             }
         }
-        {
+        let client_to_close = {
             let (lock, cvar) = &*self.shared;
             if let Ok(mut guard) = lock.lock() {
+                let already = guard.shutdown;
                 guard.shutdown = true;
-                guard.client.shutdown_connections();
                 cvar.notify_all();
+                if already {
+                    None
+                } else {
+                    Some(guard.client.clone())
+                }
+            } else {
+                None
             }
+        };
+        if let Some(client) = client_to_close {
+            client.shutdown_connections();
         }
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(h) = self.poller_handle.take() {
@@ -446,6 +521,39 @@ impl BackendWorker {
         if let Some(h) = self.action_handle.take() {
             let _ = h.join();
         }
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+}
+
+impl Drop for BackendWorker {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn apply_connection_change(shared: &(Mutex<SharedPollState>, Condvar), cfg: ConnectionConfig) {
+    let old_client = {
+        let (lock, cvar) = shared;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let old = if guard.config != cfg {
+            let next = ApiClient::new(&cfg.base_url, cfg.api_key.clone());
+            let prev = std::mem::replace(&mut guard.client, next);
+            guard.config = cfg;
+            guard.config_generation = guard.config_generation.wrapping_add(1);
+            guard.reset_req_poll = true;
+            Some(prev)
+        } else {
+            None
+        };
+        guard.nudge = true;
+        cvar.notify_all();
+        old
+    };
+    if let Some(old) = old_client {
+        old.shutdown_connections();
     }
 }
 
@@ -460,6 +568,7 @@ fn wake_poller(shared: &(Mutex<SharedPollState>, Condvar)) {
 fn poller_loop(
     shared: Arc<(Mutex<SharedPollState>, Condvar)>,
     event_tx: Sender<UiEvent>,
+    latest_telemetry: LatestTelemetrySlot,
     repaint: Arc<dyn RepaintSignal>,
 ) {
     let mut diff = PollDiffState::default();
@@ -472,20 +581,23 @@ fn poller_loop(
     let mut last_req_state: Option<RequestLogPollState> = None;
     let mut log_cursor: u64 = 0;
     let mut prev_logs_enabled: Option<bool> = None;
+    let mut last_logs_error: Option<(u16, String)> = None;
 
     loop {
-        let (client, active_tab, window_visible, config_gen) = {
+        let (client, active_tab, window_visible, config_gen, reset_req_poll) = {
             let (lock, _) = &*shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.shutdown {
                 return;
             }
             guard.nudge = false;
+            let reset_req = std::mem::take(&mut guard.reset_req_poll);
             (
                 guard.client.clone(),
                 guard.active_tab,
                 guard.window_visible,
                 guard.config_generation,
+                reset_req,
             )
         };
 
@@ -494,10 +606,14 @@ fn poller_loop(
             diff.reset();
             consecutive_failures = 0;
             last_req_etag = None;
+            last_req_poll = Instant::now() - Duration::from_secs(10);
             last_req_state = None;
             log_cursor = 0;
             prev_logs_enabled = None;
+            last_logs_error = None;
             last_started_at = None;
+        } else if reset_req_poll {
+            last_req_poll = Instant::now() - Duration::from_secs(10);
         }
 
         // 1. Telemetry poll
@@ -512,16 +628,20 @@ fn poller_loop(
 
                 if last_started_at.is_some_and(|prev| (prev - snap.server.started_at).abs() > 0.5) {
                     last_req_etag = None;
+                    last_req_poll = Instant::now() - Duration::from_secs(10);
+                    log_cursor = 0;
+                    last_logs_error = None;
                     diff.reset();
                 }
                 last_started_at = Some(snap.server.started_at);
 
                 let derived = diff.compute(&snap);
                 let should_repaint = window_visible || derived.state_changed;
-                let _ = event_tx.send(UiEvent::Telemetry {
-                    snapshot: Box::new(snap),
-                    derived,
-                });
+                // Overwrite latest telemetry slot so overnight minimization uses O(1) memory.
+                {
+                    let mut slot = latest_telemetry.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = Some((Box::new(snap), derived));
+                }
                 if should_repaint {
                     repaint.request_repaint();
                 }
@@ -567,6 +687,7 @@ fn poller_loop(
                 if active_tab == ActiveTab::Logs {
                     match client.logs(log_cursor, 2000) {
                         Ok(resp) => {
+                            last_logs_error = None;
                             let restarted = resp.next < log_cursor;
                             if restarted {
                                 log_cursor = 0;
@@ -597,11 +718,15 @@ fn poller_loop(
                             }
                         }
                         Err(err) if matches!(err.status, 401 | 403 | 404) => {
-                            let _ = event_tx.send(UiEvent::LogsError {
-                                status: err.status,
-                                message: err.message,
-                            });
-                            repaint.request_repaint();
+                            let pair = (err.status, err.message);
+                            if last_logs_error.as_ref() != Some(&pair) {
+                                last_logs_error = Some(pair.clone());
+                                let _ = event_tx.send(UiEvent::LogsError {
+                                    status: pair.0,
+                                    message: pair.1,
+                                });
+                                repaint.request_repaint();
+                            }
                         }
                         Err(_) => {}
                     }
@@ -630,6 +755,25 @@ fn poller_loop(
                 let notice = Some(ConnectionNotice {
                     message: "The server wants its API key.".to_owned(),
                     needs_api_key: true,
+                    offline: false,
+                });
+                if notice != last_notice {
+                    last_notice = notice.clone();
+                    let _ = event_tx.send(UiEvent::ConnectionNotice(notice));
+                    repaint.request_repaint();
+                }
+            }
+            Err(err) if err.status == 403 => {
+                consecutive_failures = 0;
+                let msg = if err.message.trim().is_empty() {
+                    "Access denied (HTTP 403). Enable LAN management or configure an API key."
+                        .to_owned()
+                } else {
+                    err.message
+                };
+                let notice = Some(ConnectionNotice {
+                    message: msg,
+                    needs_api_key: false,
                     offline: false,
                 });
                 if notice != last_notice {
@@ -701,15 +845,7 @@ fn action_loop(
             WorkerCommand::Shutdown => break,
 
             WorkerCommand::SetConnection(cfg) => {
-                let (lock, cvar) = &*shared;
-                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.config != cfg {
-                    guard.client = ApiClient::new(&cfg.base_url, cfg.api_key.clone());
-                    guard.config = cfg;
-                    guard.config_generation = guard.config_generation.wrapping_add(1);
-                }
-                guard.nudge = true;
-                cvar.notify_all();
+                apply_connection_change(&shared, cfg);
             }
 
             WorkerCommand::SetActiveTab(tab) => {
@@ -717,9 +853,14 @@ fn action_loop(
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let changed = guard.active_tab != tab;
                 guard.active_tab = tab;
-                if changed && matches!(tab, ActiveTab::Requests | ActiveTab::Logs) {
-                    guard.nudge = true;
-                    cvar.notify_all();
+                if changed {
+                    if tab == ActiveTab::Requests {
+                        guard.reset_req_poll = true;
+                    }
+                    if matches!(tab, ActiveTab::Requests | ActiveTab::Logs) {
+                        guard.nudge = true;
+                        cvar.notify_all();
+                    }
                 }
             }
 
@@ -737,21 +878,21 @@ fn action_loop(
             WorkerCommand::NudgeTelemetry => wake_poller(&shared),
 
             WorkerCommand::LoadModel { want } => {
-                let res = get_client(&shared).load_model(&want);
+                let res = get_client(&shared).load_model(&want).map(Box::new);
                 let _ = event_tx.send(UiEvent::LoadStatusUpdated(res));
                 repaint.request_repaint();
                 wake_poller(&shared);
             }
 
             WorkerCommand::CancelFetch => {
-                let res = get_client(&shared).cancel_fetch();
+                let res = get_client(&shared).cancel_fetch().map(Box::new);
                 let _ = event_tx.send(UiEvent::LoadStatusUpdated(res));
                 repaint.request_repaint();
                 wake_poller(&shared);
             }
 
             WorkerCommand::UnloadModel => {
-                let res = get_client(&shared).unload_model();
+                let res = get_client(&shared).unload_model().map(Box::new);
                 let _ = event_tx.send(UiEvent::LoadStatusUpdated(res));
                 repaint.request_repaint();
                 wake_poller(&shared);
@@ -783,7 +924,7 @@ fn action_loop(
             }
 
             WorkerCommand::HubFiles { seq, repo_spec } => {
-                let res = get_client(&shared).hub_files(&repo_spec);
+                let res = get_client(&shared).hub_files(&repo_spec).map(Box::new);
                 let _ = event_tx.send(UiEvent::HubFilesResult { seq, result: res });
                 repaint.request_repaint();
             }
@@ -962,5 +1103,19 @@ fn action_loop(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_config_debug_redacts_api_key() {
+        let cfg = ConnectionConfig::new("http://127.0.0.1:8080", Some("sk-super-secret".into()));
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("127.0.0.1:8080"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("sk-super-secret"));
     }
 }

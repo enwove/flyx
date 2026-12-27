@@ -17,7 +17,7 @@ use flyx_ui::state::{AppState, ConfirmAction, Tab};
 use flyx_ui::telemetry::display_phase;
 use flyx_ui::theme::{self, FlyxPalette, ThemeMode};
 use cpui::{
-    App, AppControl, Bitmap, IconName, Key, Locale, Options, Shortcut, Ui, Waker, Window,
+    App, AppControl, Bitmap, IconName, Locale, Options, Shortcut, Ui, Waker, Window,
 };
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -181,13 +181,130 @@ enum LocalServerMsg {
     Exited(String),
 }
 
+#[cfg(windows)]
+struct KillOnCloseJob(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl KillOnCloseJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *mut std::ffi::c_void,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                h_job: *mut std::ffi::c_void,
+                job_object_information_class: u32,
+                lp_job_object_information: *const std::ffi::c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                h_job: *mut std::ffi::c_void,
+                h_process: *mut std::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        // SAFETY: Creating an unnamed Win32 Job Object with default attributes.
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        // SAFETY: All-zero initialization is valid for Win32 POD limit structs.
+        let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` matches Win32 JOBOBJECT_EXTENDED_LIMIT_INFORMATION ABI and size.
+        let ok_set = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok_set == 0 {
+            // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        // SAFETY: `child.as_raw_handle()` is a valid live process HANDLE.
+        let ok_assign = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) };
+        if ok_assign == 0 {
+            // SAFETY: `job` is a valid handle returned by `CreateJobObjectW`.
+            unsafe { CloseHandle(job) };
+            return None;
+        }
+        Some(Self(job))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateJobObjectW` and is closed once here.
+            unsafe { CloseHandle(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 struct ManagedLocalServer {
     child: Child,
     rx: Receiver<LocalServerMsg>,
+    #[cfg(windows)]
+    job: Option<KillOnCloseJob>,
 }
 
 impl ManagedLocalServer {
     fn stop(&mut self) {
+        #[cfg(windows)]
+        {
+            self.job = None;
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -327,7 +444,15 @@ impl FlyxConsoleApp {
                         }
                     });
 
-                self.managed_server = Some(ManagedLocalServer { child, rx });
+                #[cfg(windows)]
+                let job = KillOnCloseJob::attach(&child);
+
+                self.managed_server = Some(ManagedLocalServer {
+                    child,
+                    rx,
+                    #[cfg(windows)]
+                    job,
+                });
                 self.state.local_server_running = true;
                 self.state.server_spawn_status =
                     Some(format!("Starting {} serve…", exe.display()));
@@ -379,19 +504,6 @@ impl FlyxConsoleApp {
         if ui.shortcut_pressed(Shortcut::command('[')) {
             self.state
                 .set_sidebar_collapsed(!self.state.sidebar_collapsed);
-        }
-
-        if ui.key_pressed(Key::Escape) {
-            if self.state.confirm_action.is_some() {
-                self.state.confirm_action = None;
-                ui.close_dialog(CONFIRM_DIALOG_KEY);
-            } else if self.state.vram_modal_kind.is_some() {
-                self.state.close_vram_modal();
-            } else if self.state.integration.launch_dialog_open
-                && !self.state.integration.picking_dir
-            {
-                self.state.integration.launch_dialog_open = false;
-            }
         }
     }
 }
@@ -569,10 +681,6 @@ fn render_confirm_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
     if !ui.is_dialog_open(CONFIRM_DIALOG_KEY) {
         ui.open_dialog(CONFIRM_DIALOG_KEY);
     }
-    if ui.dialog_dismissed(CONFIRM_DIALOG_KEY) {
-        state.confirm_action = None;
-        return;
-    }
 
     let lang = state.lang;
     let (title, desc, confirm_label, danger) = match &action {
@@ -633,11 +741,12 @@ fn render_confirm_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
         dlg = dlg.danger();
     }
 
-    if dlg.confirmed() {
+    let confirmed = dlg.confirmed();
+    if confirmed {
         state.confirm_action = None;
         match action {
             ConfirmAction::ReloadModel(want) => {
-                state.send_cmd(WorkerCommand::LoadModel { want });
+                state.send_cmd(WorkerCommand::LoadModel { want: *want });
             }
             ConfirmAction::UnloadModel(_) => {
                 state.send_cmd(WorkerCommand::UnloadModel);
@@ -655,12 +764,20 @@ fn render_confirm_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
                 state.send_cmd(WorkerCommand::DeleteCached { name });
             }
             ConfirmAction::ClearAllChats(_) => {
+                if state.chat.streaming && state.chat.active_stream_id > 0 {
+                    let stream_id = state.chat.active_stream_id;
+                    state.send_cmd(WorkerCommand::CancelChat { stream_id });
+                }
+                state.chat.streaming = false;
+                state.chat.active_stream_id = 0;
                 state.chat.chats.clear();
                 state.chat.messages.clear();
                 state.chat.active_chat_id = None;
                 state.persist_store();
             }
         }
+    } else if ui.dialog_dismissed(CONFIRM_DIALOG_KEY) {
+        state.confirm_action = None;
     }
 }
 

@@ -84,9 +84,14 @@ impl Lang {
         }
     }
 
-    /// Detect the user's preferred UI language from environment variables (`LC_ALL`,
-    /// `LC_MESSAGES`, `LANG`) or, on Windows, `GetUserDefaultUILanguage`, falling back to `En`.
+    /// Detect the user's preferred UI language via `cpui::preferred_languages()` first,
+    /// falling back to `LC_ALL`/`LC_MESSAGES`/`LANG` environment variables and finally `En`.
     pub fn detect_system() -> Lang {
+        for tag in cpui::preferred_languages() {
+            if let Some(lang) = Self::from_code(&tag) {
+                return lang;
+            }
+        }
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var) {
                 let trimmed = val.trim();
@@ -100,10 +105,6 @@ impl Lang {
                     return lang;
                 }
             }
-        }
-        #[cfg(windows)]
-        if let Some(lang) = detect_windows_ui_lang() {
-            return lang;
         }
         Lang::En
     }
@@ -119,26 +120,6 @@ impl Lang {
             Lang::Ja => Some(4),
             Lang::Ko => Some(5),
         }
-    }
-}
-
-#[cfg(windows)]
-fn detect_windows_ui_lang() -> Option<Lang> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
-    // SAFETY: GetUserDefaultUILanguage takes no parameters and returns a LANGID.
-    let lang_id = unsafe { GetUserDefaultUILanguage() };
-    match lang_id & 0x03FF {
-        0x09 => Some(Lang::En), // LANG_ENGLISH
-        0x04 => Some(Lang::Zh), // LANG_CHINESE
-        0x0A => Some(Lang::Es), // LANG_SPANISH
-        0x0C => Some(Lang::Fr), // LANG_FRENCH
-        0x07 => Some(Lang::De), // LANG_GERMAN
-        0x11 => Some(Lang::Ja), // LANG_JAPANESE
-        0x12 => Some(Lang::Ko), // LANG_KOREAN
-        _ => None,
     }
 }
 
@@ -440,11 +421,11 @@ fn expand_template(tpl: &str, caps: &[Option<&str>], num_caps: usize, out: &mut 
                     let mut matched_group: Option<(usize, usize)> = None;
                     if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
                         let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
-                        if d2 >= 1 && d2 <= num_caps {
+                        if (1..=num_caps).contains(&d2) {
                             matched_group = Some((d2, 3));
                         }
                     }
-                    if matched_group.is_none() && d1 >= 1 && d1 <= num_caps {
+                    if matched_group.is_none() && (1..=num_caps).contains(&d1) {
                         matched_group = Some((d1, 2));
                     }
                     if let Some((group, adv)) = matched_group {
@@ -521,7 +502,9 @@ fn strip_html_tags(s: Cow<'static, str>) -> Cow<'static, str> {
             i = i + 1 + rel_end + 1;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
+        let Some(ch) = s[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -541,7 +524,7 @@ fn match_class(class_id: u16, ch: char) -> bool {
     let end = start + cd.len as usize;
     let hit = CLASS_ITEMS[start..end]
         .iter()
-        .any(|&(lo, hi)| ch >= lo && ch <= hi);
+        .any(|&(lo, hi)| (lo..=hi).contains(&ch));
     if cd.negated { !hit } else { hit }
 }
 

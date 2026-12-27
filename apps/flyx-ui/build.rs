@@ -23,12 +23,23 @@ const EXPECTED_PARAS: &[&str] = &[
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
-    let i18n_dir = Path::new(&manifest_dir).join("../flyx-server/dashboard/i18n");
+    let i18n_dir = Path::new(&manifest_dir)
+        .parent()
+        .expect("apps dir")
+        .join("flyx-server")
+        .join("dashboard")
+        .join("i18n");
 
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../flyx-server/dashboard/i18n/rules.js");
+    println!("cargo::rerun-if-changed=build.rs");
+    println!(
+        "cargo::rerun-if-changed={}",
+        i18n_dir.join("rules.js").display()
+    );
     for &code in LANG_CODES {
-        println!("cargo:rerun-if-changed=../flyx-server/dashboard/i18n/{code}.js");
+        println!(
+            "cargo::rerun-if-changed={}",
+            i18n_dir.join(format!("{code}.js")).display()
+        );
     }
 
     let rules_path = i18n_dir.join("rules.js");
@@ -1023,7 +1034,7 @@ fn parse_primary_expr(cur: &mut Cursor<'_>, param: &str, num_caps: usize, rule_i
             };
             cur.expect(&Tok::RBracket);
             assert!(
-                idx >= 1 && idx <= num_caps,
+                (1..=num_caps).contains(&idx),
                 "{}:{}: capture m[{}] out of range 1..={} for rule {:?}",
                 cur.filename,
                 idx_off,
@@ -1199,13 +1210,13 @@ fn validate_template(tpl: &str, num_caps: usize, lang: &str, rule_id: &str) {
                 let d1 = (next - b'0') as usize;
                 if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
                     let d2 = d1 * 10 + (bytes[i + 2] - b'0') as usize;
-                    if d2 >= 1 && d2 <= num_caps {
+                    if (1..=num_caps).contains(&d2) {
                         i += 3;
                         continue;
                     }
                 }
                 assert!(
-                    d1 >= 1 && d1 <= num_caps,
+                    (1..=num_caps).contains(&d1),
                     "{lang}.js: rule {rule_id:?} template references ${d1} but pattern has only {num_caps} capture group(s)"
                 );
                 i += 2;

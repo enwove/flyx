@@ -149,7 +149,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         ui.toast(if cleared {
             t(lang, "Cleared API key")
         } else {
-            t(lang, "Saved API key")
+            t(lang, "Applied API key for this session")
         });
     }
     if let Some(mode) = chosen_theme {
@@ -581,7 +581,7 @@ fn render_console_preferences_card(
 
             ui.separator();
 
-            // Client API Key (stored in ui.json)
+            // Client API Key (session memory only; never written to ui.json)
             ui.column().w_fill().gap(6).children(|ui| {
                 ui.row()
                     .w_fill()
@@ -593,7 +593,7 @@ fn render_console_preferences_card(
                             .font_semibold();
                         ui.row().gap(6).items_center().children(|ui| {
                             if has_saved_key {
-                                ui.badge(t(lang, "Saved in ui.json")).success();
+                                ui.badge(t(lang, "Session only")).success();
                             } else {
                                 ui.badge(t(lang, "Not set"));
                             }
@@ -606,9 +606,9 @@ fn render_console_preferences_card(
                     let inp = ui
                         .text_input(&mut state.api_key_draft)
                         .placeholder(if has_saved_key {
-                            "Enter a new API key to replace the saved key"
+                            "Enter a new API key for this session"
                         } else {
-                            "Bearer API key (stored in ui.json)"
+                            "Bearer API key (session memory only, not saved to ui.json)"
                         })
                         .password()
                         .revealable()
@@ -638,6 +638,13 @@ fn render_console_preferences_card(
                         *apply_key = Some(String::new());
                     }
                 });
+                ui.text(t(
+                    lang,
+                    "Held in memory for this session only and never written to ui.json. Set FLYX_API_KEY or FLYX_UI_API_KEY in the environment to pass a key at startup.",
+                ))
+                .text_size(12.0)
+                .muted()
+                .w_fill();
             });
 
             ui.separator();

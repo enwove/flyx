@@ -207,7 +207,42 @@ impl ApiClient {
     }
 
     pub fn health(&self) -> Result<HealthResponse, ApiError> {
-        self.get_json(&self.fast_agent, "/health")
+        let mut req = self
+            .fast_agent
+            .get(self.url("/health"))
+            .header("Accept", "application/json")
+            .header("Cache-Control", "no-store");
+        if let Some(auth) = self.auth_header() {
+            req = req.header("Authorization", &auth);
+        }
+        let mut resp = req.call().map_err(map_transport_error)?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let body_text = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_string()
+            .map_err(map_transport_error)?;
+        if (200..300).contains(&status) || status == 503 {
+            if let Ok(parsed) = serde_json::from_str::<HealthResponse>(&body_text) {
+                return Ok(parsed);
+            }
+            if status == 503 {
+                return Err(extract_error_from_response(status, retry_after, &body_text));
+            }
+            return serde_json::from_str::<HealthResponse>(&body_text).map_err(|e| ApiError {
+                status,
+                error_type: Some("decode_error".to_owned()),
+                message: format!("Invalid JSON response: {e}"),
+                retry_after: None,
+            });
+        }
+        Err(extract_error_from_response(status, retry_after, &body_text))
     }
 
     pub fn list_models(&self) -> Result<OpenAiModelList, ApiError> {

@@ -330,9 +330,11 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                         .icon(IconName::Pause)
                 };
                 if pause_btn.clicked() {
-                    state.logs.paused = !state.logs.paused;
-                    if !state.logs.paused {
+                    if state.logs.paused {
+                        state.logs.resume();
                         refresh_requested = true;
+                    } else {
+                        state.logs.paused = true;
                     }
                 }
 
@@ -403,11 +405,25 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
             }
         }
         if state.logs.paused {
-            ui.alert(t(
-                lang,
-                "Log streaming is paused. Click Resume to append incoming server lines.",
-            ))
-            .primary();
+            let buffered = state.logs.paused_buffer.len();
+            let paused_msg = if buffered > 0 {
+                format!(
+                    "{} ({} {})",
+                    t(
+                        lang,
+                        "Log streaming is paused. Click Resume to append incoming server lines.",
+                    ),
+                    fmt_u64(buffered as u64),
+                    t(lang, "buffered")
+                )
+            } else {
+                t(
+                    lang,
+                    "Log streaming is paused. Click Resume to append incoming server lines.",
+                )
+                .into_owned()
+            };
+            ui.alert(paused_msg).primary();
         }
 
         // Full-height log console panel
@@ -569,6 +585,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     }
     if clear_requested {
         state.logs.entries.clear();
+        state.logs.paused_buffer.clear();
         state.logs.missed = 0;
         ui.toast(t(lang, "Cleared log view"));
     }

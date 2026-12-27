@@ -17,6 +17,10 @@ use cpui::{IconName, Rect, Sizing, Ui};
 
 const SIDEBAR_EXPANDED_W: f32 = 228.0;
 const SIDEBAR_COLLAPSED_W: f32 = 64.0;
+#[cfg(target_os = "macos")]
+const MOD_KEY_NAME: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD_KEY_NAME: &str = "Ctrl";
 
 pub fn render_sidebar(ui: &mut Ui<'_>, state: &mut AppState) {
     let palette = FlyxPalette::from_ui(ui);
@@ -82,7 +86,7 @@ fn render_nav_tabs(ui: &mut Ui<'_>, state: &mut AppState, collapsed: bool) {
     ui.column().w_fill().gap(2).children(|ui| {
         for (idx, &tab) in Tab::SIDEBAR_ORDER.iter().enumerate() {
             let label = t(lang, tab.title());
-            let tip = format!("{label}  (Ctrl+{})", idx + 1);
+            let tip = format!("{label}  ({MOD_KEY_NAME}+{})", idx + 1);
             if collapsed {
                 let is_active = selected == tab;
                 let btn = if is_active {
@@ -414,7 +418,7 @@ fn render_collapsed_rail(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPal
         .rounded(8)
         .items_center()
         .children(|ui| {
-            ui.canvas(10, 10).paint(move |p| {
+            ui.canvas(10, 10).pointer_events_none().paint(move |p| {
                 p.rounded(Rect::new(1.0, 1.0, 8.0, 8.0), 4.0, dot_col);
             });
             ui.text(short_num(decode))
@@ -496,7 +500,7 @@ fn render_sidebar_footer(
 
     if collapsed {
         ui.column().w_fill().items_center().gap(6).children(|ui| {
-            ui.canvas(8, 8).paint(move |p| {
+            ui.canvas(8, 8).pointer_events_none().paint(move |p| {
                 p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_col);
             });
             if ui
@@ -505,7 +509,7 @@ fn render_sidebar_footer(
                 .small()
                 .icon(IconName::ChevronRight)
                 .icon_only()
-                .tooltip(t(lang, "Expand sidebar ([)"))
+                .tooltip(format!("{} ({MOD_KEY_NAME}+[)", t(lang, "Expand sidebar")))
                 .clicked()
             {
                 state.set_sidebar_collapsed(false);
@@ -522,7 +526,7 @@ fn render_sidebar_footer(
             .rounded(6)
             .items_center()
             .children(|ui| {
-                ui.canvas(8, 8).paint(move |p| {
+                ui.canvas(8, 8).pointer_events_none().paint(move |p| {
                     p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_col);
                 });
                 let short_url = state
@@ -541,7 +545,7 @@ fn render_sidebar_footer(
                     .small()
                     .icon(IconName::ChevronLeft)
                     .icon_only()
-                    .tooltip(t(lang, "Collapse sidebar ([)"))
+                    .tooltip(format!("{} ({MOD_KEY_NAME}+[)", t(lang, "Collapse sidebar")))
                     .clicked()
                 {
                     state.set_sidebar_collapsed(true);

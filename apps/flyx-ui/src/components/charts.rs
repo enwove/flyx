@@ -53,7 +53,7 @@ pub fn render_sparkline(
     fill_color: Color,
 ) -> Response {
     let data: Vec<f32> = values.iter().map(|&v| v as f32).collect();
-    ui.canvas(width, height).paint(move |p| {
+    ui.canvas(width, height).pointer_events_none().paint(move |p| {
         let (w, h) = p.size();
         if w <= 2.0 || h <= 2.0 || data.is_empty() {
             return;
@@ -275,8 +275,10 @@ pub fn render_time_chart(
                                 fill_p.line_to(x, y);
                             }
                         }
-                        if let Some(fill_c) = s.fill {
-                            let last_x = x_of(run.last().unwrap().0);
+                        if let Some(fill_c) = s.fill
+                            && let Some(last) = run.last()
+                        {
+                            let last_x = x_of(last.0);
                             fill_p.line_to(last_x, base_y);
                             fill_p.close();
                             p.fill_path(&fill_p, FillRule::NonZero, fill_c);
@@ -508,8 +510,10 @@ fn draw_tile_runs(
                     fp.line_to(x, y);
                 }
             }
-            if let Some(ref fm) = fill {
-                let lx = x_of(run.last().unwrap().0);
+            if let Some(ref fm) = fill
+                && let Some(last) = run.last()
+            {
+                let lx = x_of(last.0);
                 fp.line_to(lx, h);
                 fp.close();
                 match *fm {
@@ -552,7 +556,9 @@ pub fn render_mem_bar(
     let own_frac = (split.own as f32 / total).clamp(0.0, 1.0);
     let oth_frac = (split.others as f32 / total).clamp(0.0, (1.0 - own_frac).max(0.0));
 
-    ui.canvas(Sizing::FILL, height).paint(move |p| {
+    ui.canvas(Sizing::FILL, height)
+        .pointer_events_none()
+        .paint(move |p| {
         let (w, h) = p.size();
         if w <= 1.0 || h <= 1.0 {
             return;
@@ -596,7 +602,9 @@ pub fn render_meter(
         MeterLevel::Hot => palette.bad,
     };
 
-    ui.canvas(Sizing::FILL, height).paint(move |p| {
+    ui.canvas(Sizing::FILL, height)
+        .pointer_events_none()
+        .paint(move |p| {
         let (w, h) = p.size();
         if w <= 1.0 || h <= 1.0 {
             return;

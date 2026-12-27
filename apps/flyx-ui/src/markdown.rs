@@ -111,8 +111,53 @@ enum Segment {
     Think { text: String, closed: bool },
 }
 
-/// Splits `<think>...</think>` outside fenced code blocks so `<think>` inside
-/// ```xml ... ``` is never stripped.
+/// Finds `<think>` in `line` outside inline backtick code spans (e.g. ``Use `<think>` tags``).
+fn find_think_open_outside_code(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'`' {
+            let mut ticks = 0usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let after_open = i + ticks;
+            let mut j = after_open;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let mut run = 0usize;
+                    while j + run < len && bytes[j + run] == b'`' {
+                        run += 1;
+                    }
+                    if run == ticks {
+                        closed = Some(j + run);
+                        break;
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = closed {
+                i = end;
+            } else {
+                i = after_open;
+            }
+            continue;
+        }
+        if line[i..].starts_with("<think>") {
+            return Some(i);
+        }
+        let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
+}
+
+/// Splits `<think>...</think>` outside fenced code blocks and inline backtick code spans
+/// so `<think>` inside `` ```xml ... ``` `` or `` `<think>` `` is never stripped.
 fn split_think_segments(src: &str) -> Vec<Segment> {
     if !src.contains("<think>") {
         return vec![Segment::Markdown(src.to_owned())];
@@ -142,7 +187,7 @@ fn split_think_segments(src: &str) -> Vec<Segment> {
         let mut rest = chunk;
         while !rest.is_empty() {
             if !in_think {
-                if let Some(pos) = rest.find("<think>") {
+                if let Some(pos) = find_think_open_outside_code(rest) {
                     md_buf.push_str(&rest[..pos]);
                     if !md_buf.is_empty() {
                         out.push(Segment::Markdown(std::mem::take(&mut md_buf)));
@@ -676,5 +721,20 @@ fn main() {
             runs,
             vec![InlineRun::Text("foo_bar*baz*qux [bad](javascript:alert(1))".into())]
         );
+    }
+
+    #[test]
+    fn ignores_think_tags_inside_inline_code_spans() {
+        let blocks = parse_assistant_message("Use `<think>` tags or ``<think>`` safely.", None, false);
+        assert!(
+            !blocks.iter().any(|b| matches!(b, Block::Think { .. })),
+            "inline code `<think>` must not create a Think block: {blocks:?}"
+        );
+        assert_eq!(blocks.len(), 1);
+        if let Block::Paragraph(ref runs) = blocks[0] {
+            assert!(runs.contains(&InlineRun::Code("<think>".into())));
+        } else {
+            panic!("expected paragraph block");
+        }
     }
 }

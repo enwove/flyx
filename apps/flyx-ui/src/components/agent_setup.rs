@@ -212,13 +212,6 @@ fn render_launch_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
         ui.close_dialog(LAUNCH_DIALOG_KEY);
     }
 
-    if ui.dialog_dismissed(LAUNCH_DIALOG_KEY) {
-        if !state.integration.picking_dir {
-            state.integration.launch_dialog_open = false;
-        }
-        return;
-    }
-
     if !want_open {
         return;
     }
@@ -281,7 +274,11 @@ fn render_launch_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
             });
         });
 
-    if cancel {
+    if ui.dialog_dismissed(LAUNCH_DIALOG_KEY) {
+        if !state.integration.picking_dir {
+            state.integration.launch_dialog_open = false;
+        }
+    } else if cancel {
         state.integration.launch_dialog_open = false;
         ui.close_dialog(LAUNCH_DIALOG_KEY);
     } else if pick_folder {
