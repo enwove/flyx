@@ -589,11 +589,20 @@ plan::RouterHits Engine::read_router_hits(bool commit) {
   return hits;
 }
 
-exec::DecodeRoutes Engine::sample_decode_routes(int rounds) {
+plan::DecodeRoutes Engine::sample_decode_routes(int rounds) {
   // The caller holds resource_plan_mu_ through the preview solve. Counters are per model.
   const uint64_t epoch = generation_epoch();
   if (generations() != 1) return {};
   return {read_router_hits(/*commit=*/false), rounds, epoch, plan_allocator_.epoch()};
+}
+
+plan::HeatCheckChoice Engine::check_heat_rebalance(plan::HeatCheckLedger* ledger, const plan::HeatCheckAt& at,
+                                                   const exec::UnifiedExecutionLoop& loop,
+                                                   const plan::WorkBatch& work) {
+  plan::HeatCheckSource source = loop.heat_check_source(work);
+  source.keeps_every_expert = plan_allocator_.keeps_every_expert();
+  source.sample_routes = [this](int rounds) { return sample_decode_routes(rounds); };
+  return unified_planner_.check_heat_rebalance(ledger, at, source);
 }
 
 void Engine::clear_active_decode_heat() {

@@ -34,16 +34,6 @@
 
 namespace flyx::exec {
 
-// Cumulative since the last ingest. A different session mix or placement starts a new observation.
-struct DecodeRoutes {
-  plan::RouterHits hits;
-  int rounds = 0;
-  uint64_t generation_epoch = 0, layout_epoch = 0;
-  double validated_ms = 0.0;  // savings through this cutoff, discarded with its counters
-
-  plan::RouterHits since(const DecodeRoutes& prefix) const;
-};
-
 // What a decode layout's publish costs past the transfers it was priced for (plan, bind, the backend's mappings): the
 // first swap's solve until a swap has run, then the mean residual of the swaps run.  Each request's loop binds anew,
 // so the engine keeps it for every request after the swaps that measured it.
@@ -190,9 +180,10 @@ class UnifiedExecutionLoop {
   // Observe only actual expert swaps, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
 
-  // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
-  plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work, const DecodeRoutes& prefix,
-                                                    const DecodeRoutes& current, double remaining_rounds_cap) const;
+  // What the mid-decode heat check reads of the bound layout for decode round `work` (UnifiedPlanner::
+  // check_heat_rebalance), but what the engine alone knows (keeps_every_expert, sample_routes).  Read before the routes
+  // are sampled, which write none of it.  Under the engine's resource plan lock.
+  plan::HeatCheckSource heat_check_source(const plan::WorkBatch& work) const;
   // Whether the bound decode plan leaves experts off the device only in layers with a live expert cache, whose rounds
   // bring in the experts they route to: a rebalance has nothing to move, and its routes nothing to tell.
   bool expert_cache_takes_every_miss() const;

@@ -456,10 +456,10 @@ void test_treeless_requests_carry_geometry() {
   CHECK(h.log.count() > 0 && h.log.refused == 0 && h.log.all_since(0, off.get()));
 }
 
-void preview_rebalance(UnifiedExecutionLoop& loop, const WorkBatch& work) {
+void preview_rebalance(Harness& h, const UnifiedExecutionLoop& loop, const WorkBatch& work) {
   const DecodeRoutes prefix{{{0, {2048, 0}}}, 32};
   const DecodeRoutes now{{{0, {4096, 0}}}, 64};
-  (void)loop.evaluate_mid_decode_rebalance(work, prefix, now, 64.0);
+  (void)h.planner.quote_mid_decode_rebalance(prefix, now, 64.0, loop.heat_check_source(work));
 }
 
 // The mid-decode rebalance evaluation builds its manifests on the session's geometry too (its own decode request).
@@ -470,7 +470,7 @@ void test_rebalance_carries_session_geometry() {
   loop.bind(h.ctx(), binding(owner));
   CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
   const size_t from = h.log.count();
-  preview_rebalance(loop, round_at(kPrompt + 1));
+  preview_rebalance(h, loop, round_at(kPrompt + 1));
   CHECK(h.log.count() > from && h.log.all_since(from, owner.get()) && h.log.refused == 0);
 }
 
@@ -953,7 +953,7 @@ void test_short_session_loop_prefill_decode_rebalance() {
   // The mid-decode rebalance evaluation builds on the session's geometry at its capacity (no refusal).
   const size_t builds = h.log.count();
   refused0 = h.log.refused;
-  preview_rebalance(loop, short_batch(1, at + kPrompt + 1, true, geo, kShortCtx));
+  preview_rebalance(h, loop, short_batch(1, at + kPrompt + 1, true, geo, kShortCtx));
   CHECK(h.log.count() > builds && h.log.all_since(builds, geo.get()) && h.log.refused == refused0);
 
   // Past the session's capacity: refused by the geometry, never truncated to fit.

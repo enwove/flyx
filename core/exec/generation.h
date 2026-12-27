@@ -523,9 +523,7 @@ class Generation {
   // This prompt's pass ran on the bound decode layout (unified_bound_prefill_pass): nothing was solved or published for
   // it, and the decode home after it keeps that layout where it still serves the rounds (ensure_decode_home).
   bool unified_prefill_on_bound_ = false;
-  std::optional<double> pending_rebalance_transfer_ms_;
-  int unified_next_heat_check_tok_ = 96;
-  exec::DecodeRoutes previous_routes_;
+  plan::HeatCheckLedger heat_ledger_;  // the mid-decode heat check's (UnifiedPlanner::heat_check_due)
   // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
   // through here, so the session's layout is the one place its manifests are sized for.
@@ -535,7 +533,7 @@ class Generation {
   // the backend's bound plan may be another session's, even when its geometry and capacity are identical.
   void unified_bind_session(int pos_begin);
   void forget_round_times();  // the rounds' costs learned so far, where no other generation learns them
-  void unified_check_mid_decode_heat_rebalance();
+  void check_heat_rebalance();
   // The pass from pos_ and the plan it runs on.  With resource plans (unified_active_) the remaining prompt is solved
   // once, each pass published before it runs, and solved again only where another session's publish came between or
   // the allocator refused the pass; without, its passes have the session's own width and run on the load's plan.

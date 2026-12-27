@@ -534,24 +534,16 @@ plan::ContextFit Engine::context_fits_after_weights() {
 bool Engine::split_load_kv(std::string* err) {
   if (!kv_config_.split_open) return true;
   const int ctx = opt_.max_ctx;
-  const auto split = [&](int positions) -> std::optional<bool> {
+  const auto quote = [&](int positions) -> std::optional<plan::ContextQuote> {
     kv_config_.split_at(positions);
     if (!take_context(ctx, err)) return std::nullopt;
     plan::ContextFit fit = context_fits_before_weights();
     if (fit.state == plan::ContextFit::State::unknown) return *err = std::move(fit.why), std::nullopt;
-    return fit.fits();
+    return plan::ContextQuote{.fits = fit.fits(), .end_ms = load_quote_.end_ms};
   };
-  int kept = std::min(kLeastExactKv, ctx);
-  const auto least = split(kept);
-  if (!least) return false;
-  const double least_ms = load_quote_.end_ms;
-  for (int over = ctx; *least && over - kept > kLeastExactKv / 4;) {
-    const int mid = kept + (over - kept) / 2;
-    const auto ok = split(mid);
-    if (!ok) return false;
-    (*ok && load_quote_.end_ms <= least_ms * 1.001 ? kept : over) = mid;
-  }
-  kv_config_.split_at(kept);
+  const std::optional<int> kept = unified_planner_.exact_kv_positions(ctx, quote);
+  if (!kept) return false;
+  kv_config_.split_at(*kept);
   return take_context(ctx, err);
 }
 

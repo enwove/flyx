@@ -430,7 +430,7 @@ using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const 
 //   bound_pass_tokens: keep room in every session for a prompt pass of a width on the bound decode layout (what the
 //     room adds to every decoded token against what such a prompt saves, once a conversation: its first prompt, the
 //     later ones reading the replies back; four replies of 256 tokens, a drafter's round giving more than one.
-//     Engine::priced_bound_pass_rows, no solve reads it).
+//     UnifiedPlanner::bound_pass_room, no solve reads it).
 // The defaults are the planner's long-standing values.  Any value < 1 is refused (UnifiedPlan::error), never clamped.
 // decode layout and wide plans are cached per policy: one priced under a policy is never served under another.
 struct DecodeLayoutAmortization {
@@ -1120,6 +1120,17 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from,
                                       std::shared_ptr<const interfaces::ResourceManifest> target,
                                       const interfaces::ManifestRequest& target_req, const RuntimeStateSnapshot& state);
 
+// The routes a layout's decode rounds counted.  Cumulative since the last ingest.  A different session mix or placement
+// starts a new observation.
+struct DecodeRoutes {
+  RouterHits hits;
+  int rounds = 0;
+  uint64_t generation_epoch = 0, layout_epoch = 0;
+  double validated_ms = 0.0;  // savings through this cutoff, discarded with its counters
+
+  RouterHits since(const DecodeRoutes& prefix) const;
+};
+
 // Price a proposed exchange on routes observed after choosing its experts.
 struct RebalanceEval {
   int added_experts = 0;
@@ -1135,6 +1146,13 @@ struct RebalanceEval {
   bool worth_swapping = false;
 };
 
+// evaluate_mid_decode_rebalance's bars.  A move is worth making where it brings in kRebalanceLeastExperts experts or
+// more, saves more than kRebalanceLeastSavingMs ms a round and, where the rounds left are bounded, saves over them
+// kRebalanceRoundsLeftMoves times what it costs.
+inline constexpr int kRebalanceLeastExperts = 8;
+inline constexpr double kRebalanceLeastSavingMs = 0.05;
+inline constexpr double kRebalanceRoundsLeftMoves = 1.5;
+
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
     const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
@@ -1143,6 +1161,55 @@ RebalanceEval evaluate_mid_decode_rebalance(
     double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0,
     // Physical layers whose rounds bring in the experts they route to (a live expert cache): not priced.
     const std::vector<int>& cache_layers = {});
+
+// The mid-decode heat check of a reply decoding alone, in its tokens: the first after kFirstHeatCheckTokens, each next
+// kHeatCheckSpacingFifths fifths of the tokens so far later, kHeatCheckLeastTokens to kHeatCheckMostTokens; none with
+// fewer than kLeastRebalanceTokens of its limit left.
+inline constexpr int kFirstHeatCheckTokens = 96;
+inline constexpr int kHeatCheckSpacingFifths = 2;
+inline constexpr int kHeatCheckLeastTokens = 64, kHeatCheckMostTokens = 256;
+inline constexpr int kLeastRebalanceTokens = 64;
+// The tokens the check after one at `emitted` tokens waits for.
+int next_heat_check_tokens(int emitted);
+// Whether a reply of at most `max_new` tokens (<= 0: no limit) has enough left at `emitted` for a move to pay.
+bool rebalance_may_pay(int64_t max_new, int64_t emitted);
+// The most rounds it has left, at the tokens a round its `rounds` gave so far (one at least); 0: no limit.
+double rebalance_rounds_left(int64_t max_new, int64_t emitted, int rounds);
+// A reply's own: the routes its last check read, the transfer a move it chose was priced at until the move's publish is
+// observed, and the tokens its next check waits for.  A bind clears the routes and the transfer.  A replan clears the
+// routes, and the transfer where the routes' epochs no longer hold; otherwise the publish is observed against the
+// transfer, which is then cleared.  Neither moves the next check's tokens.
+struct HeatCheckLedger {
+  DecodeRoutes routes;
+  std::optional<double> pending_transfer_ms;
+  int next_check_tokens = kFirstHeatCheckTokens;
+};
+// A reply at a round's end.
+struct HeatCheckAt {
+  int emitted = 0, max_new = 0, rounds = 0;  // max_new <= 0: no limit
+  bool batched = false, replan_due = false;
+};
+// What a check reads of the bound decode layout, gathered by its caller under the resource plan lock before the routes
+// are sampled (sampling writes none of it).  The callables read, build or sample; none weighs.
+struct HeatCheckSource {
+  bool cache_takes_every_miss = false;  // every layer short of experts has a live expert cache
+  bool keeps_every_expert = false;      // every expert is on the device
+  bool decode_bound = false;            // a decode layout is bound; false: nothing below is given but sample_routes
+  const HardwareSpeeds* speeds = nullptr;
+  const ExpertHeatTable* heat = nullptr;
+  std::vector<int> cache_layers;     // the physical layers with a live expert cache
+  double publish_overhead_ms = 0.0;  // what a publish costs past its copies, as measured
+  EstimateWorkForStepFn estimate_step_work;
+  int64_t post_ctx = 0;                                   // the decode round's context after it
+  std::function<DecodeRoutes(int rounds)> sample_routes;  // the routes after `rounds` rounds ({}: none read)
+  std::function<PlanRequest()> request;                   // the decode round's request, its runtime state in it
+};
+// A check's choice, with what its log line prints.
+struct HeatCheckChoice {
+  RebalanceEval eval;           // {}: stopped before a move was quoted
+  double elapsed_rounds = 0.0;  // the rounds the routes priced on span
+  double rounds_left = 0.0;     // rebalance_rounds_left
+};
 
 // Decode layout `plan` against the layout of the same expert counts a layer whose experts are those `heat` ranks first,
 // priced on the heat's own shares (evaluate_mid_decode_rebalance): saving_per_round_ms is what a round on `plan` costs
@@ -1243,6 +1310,17 @@ inline DecodedTokenPrice decoded_token_price(std::span<const double> round_ms, s
   }
   return p;
 }
+// The tokens each of `rounds.plans` gives, as decoded_token_price takes them (LayoutRoundPlan::tokens; a tree is not
+// rated: 0); none where no plan drafts.
+std::vector<double> layout_round_tokens(const LayoutRounds& rounds);
+// What a decoded token costs on `layout`.  Where no round plan drafts, the round the solve prices (exec_ms).  A
+// drafter's rounds run at the width the speculation chooser picks and give more than a token each, where the solve
+// prices one round at the expected width (WorkBatch::round_width's verify rows and draft steps): the round plans priced
+// as the chooser starts from them (price_layout_rounds at `context` tokens) over layout_round_tokens
+// (decoded_token_price).  On the layout's residents, without the expert cache: a cache layer without heat is priced
+// blind to how many experts it holds (cache_serves), and what the room for prompt passes costs is the residents it
+// takes.
+DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, const UnifiedPlan& layout, int context);
 
 // How wide a prompt pass every session keeps room for on its bound decode layout (flyx_seq_layout::bound_pass_rows):
 // a width, what keeping it costs decoding and what a prompt of that many rows saves running on that layout.
@@ -1384,14 +1462,79 @@ std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanReque
 
 struct PrefillAnswer;  // prefill_layout.h
 
+// What prices the room for prompt passes (UnifiedPlanner::bound_pass_room).
+//
+// Where no publish has been measured, solving a prompt's own layout from nothing is timed kPublishSolves times and the
+// median taken (publish_from_solves_ms), so that the same load keeps the same width.
+inline constexpr int kPublishSolves = 3;
+// The prompt that fills the served context is solved for its last kFullPromptRows rows, in so many walks and so many
+// passes on the decode layout at most (PrefillSearchPolicy).
+inline constexpr int kFullPromptRows = 262144;
+inline constexpr size_t kFullPromptWalks = 1024, kFullPromptStayPasses = 256;
+// The sessions that decode together, each keeping the room, where the load's session limit is automatic.
+inline constexpr int kAutomaticDecodeSessions = 2;
+// A session's device bytes at full context, those it is billed of them (session_device_bill), and those it maps outside
+// the manifest as it grows, which no bill holds (flyx_seq_size::demand_device: the MTP layer's K/V).
+struct SessionBytes {
+  uint64_t device = 0, bill = 0, demand = 0;
+};
+// What the caller knows of the load.
+struct BoundPassFacts {
+  PrefillBudgets decode_budgets;  // the decode layouts' without the room
+  int committed_sessions = 0;     // the sessions the load commits
+  int session_limit = 0;          // the sessions the load is asked to serve at most (0: automatic)
+  int default_sessions = 0;       // the most it serves where that is automatic
+  int widest_rows = 0;            // no pass is wider (the options', the backend's, the context's, a hosted ring's)
+  int max_ctx = 0;                // the served context
+  int prefill_chunk = 0;          // an explicit prefill_chunk (0: none): no pass and no sub-batch is wider
+  std::optional<VmmCostModel> vmm;  // what mapping costs, as measured
+  bool publish_observed = false;  // a publish has been measured: none is timed here, the request's cost stands
+};
+// What the caller builds, reads or times when asked, on the calling thread; none weighs.
+struct BoundPassBuilders {
+  // A session that keeps room for passes of `rows` rows (0: none); nullopt: the backend refused.
+  std::function<std::optional<SessionBytes>(int rows)> session_bytes;
+  std::function<WorkBatch(int rows, int64_t pos, bool decode)> work;  // a batch of `rows` rows from position `pos`
+  std::function<PlanRequest(const WorkBatch& work)> request;        // its request, the runtime state in it
+  std::function<double(const std::function<void()>& run)> time_ms;  // runs `run`: how long it took, in ms
+};
+// The room chosen, with what its log line prints.
+struct BoundPassRoom {
+  bool priced = false;    // a session's bytes were read
+  int rows = 0;           // the widest pass every session keeps room for (0: none)
+  int full_sessions = 0;  // the full-context sessions the load holds without it (BoundPassSessionPromise)
+  uint64_t sessions = 0;  // the sessions its bytes are counted for: those, or the decode layouts', the more
+  int tokens = 0;         // the decoded tokens it was weighed over
+  DecodedTokenPrice base;                   // a decoded token without it
+  std::vector<double> round_tokens;         // layout_round_tokens
+  std::vector<BoundPassWidthQuote> quotes;  // each width priced, the narrowest first
+  std::vector<double> publish_ms;           // of each, a publish past its copies (0: not timed)
+  std::vector<OwnLayoutExtras> extras;      // of each, what else its prompt's own layout costs
+};
+
+// Where --auto reads K/V in host memory through its low-bit copy (UnifiedPlanner::exact_kv_positions): the positions
+// the GPU keeps at least, read exactly; how near the most that pay is found; and how much longer than the least split's
+// a round may take to be no slower.
+inline constexpr int kLeastExactKv = 4096;
+inline constexpr int kExactKvStep = kLeastExactKv / 4;
+inline constexpr double kNoSlowerRound = 1.001;
+// A context with so many positions kept exact: whether the load holds it, and where it does, its last round's time.
+struct ContextQuote {
+  bool fits = false;
+  double end_ms = 0.0;
+};
+
 // The one decider of a load.  Its solves (solve_decode_layout, plan: cached, searching) say which ways of running exist
 // on this machine for this workload and what each costs; a launch reads and keeps what they solved (active_decode,
 // count_kept_round, bound_decode, bound_decode_pass, join_bound_decode, keep_decode_layout).  Its choices pick among
-// what the solves prepared, by those prices, searching nothing themselves; where measurements depart from what the
-// solves assumed (the sessions decoding together), a choice asks for the solves again.  The choices: the layouts a load
-// decodes in and when decoding moves between them (start_workload, prepare_load_layouts, price_published_layouts,
-// weigh_decode_layouts); the rounds a reply keeps in flight (in_flight_limit); the conversations at rest that leave the
-// device for a request (idle_states_to_park).
+// what the solves prepared and what the callers quote, by those prices.  Those of every launch or round end
+// (in_flight_limit, heat_check_due) solve nothing and take no lock.  Those of a load, a heat check or a lone decode
+// home solve again where an option is not solved yet or a measurement departs from what the solves assumed.  The
+// choices: the layouts a load decodes in and when decoding moves between them (start_workload, prepare_load_layouts,
+// price_published_layouts, weigh_decode_layouts); the experts moved within a reply (heat_check_due,
+// check_heat_rebalance); the prompt pass every session keeps room for (bound_pass_room); the K/V positions --auto keeps
+// exact (exact_kv_positions); the rounds a reply keeps in flight (in_flight_limit); the conversations at rest that
+// leave the device for a request (idle_states_to_park).
 //
 // Threads.  Every member function runs at load or close with no generation running, or under the engine's resource plan
 // lock, one call at a time, except:
@@ -1399,9 +1542,11 @@ struct PrefillAnswer;  // prefill_layout.h
 //    layout;
 //  * generation_decoded(), sessions_decoding(): any thread; they write only the measurements, under measured_mu_, a
 //    leaf: nothing is taken and no caller's function runs while it is held;
-//  * in_flight_limit(), idle_states_to_park(): any thread; they read none of the planner's state.
-// No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, idle_states_to_park's
-// callables) runs on the calling thread with measured_mu_ released, and may call the planner as this contract allows.
+//  * in_flight_limit(), idle_states_to_park(): any thread; they read none of the planner's state;
+//  * heat_check_due(): any thread; it reads none of the planner's state and writes only the caller's ledger.
+// No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, HeatCheckSource's,
+// BoundPassBuilders', idle_states_to_park's callables, exact_kv_positions' quote) runs on the calling thread with
+// measured_mu_ released, and may call the planner as this contract allows: exact_kv_positions' quote solves on it.
 // plan() may price a quote's passes on threads of its own (PlanRequest::quote_threads), joined before it returns; they
 // read what that call built for its quote (its pass manifests, budgets and the plan quoted) and none of the planner's
 // state.
@@ -1518,6 +1663,38 @@ class UnifiedPlanner {
   const Workload& workload() const { return choices_.workload; }
   const std::vector<PreparedLayout>& prepared_layouts() const { return choices_.prepared; }
   int entered_layout() const { return choices_.entered; }
+
+  // Whether a reply's round end runs the heat check: it decodes alone, no replan is due, its next check's tokens are
+  // reached (the one after them is then set) and enough of its limit is left (rebalance_may_pay).
+  bool heat_check_due(HeatCheckLedger* ledger, const HeatCheckAt& at) const;
+  // The check: the routes are sampled into the ledger, none where no expert is to be brought in; with routes before
+  // and after, a move is quoted over the rounds left (quote_mid_decode_rebalance).  One that pays leaves its transfer
+  // in the ledger, and the caller replans; else the routes keep what the quote validated.
+  HeatCheckChoice check_heat_rebalance(HeatCheckLedger* ledger, const HeatCheckAt& at, const HeatCheckSource& source);
+  // The move from the bound layout to the one solved for the heat after `prefix`'s routes, priced on the routes since
+  // (evaluate_mid_decode_rebalance) over at most `rounds_left` rounds (0: no limit).  {}: none, the layers short of
+  // experts all bringing them in themselves, the heat unmoved or the same layout solved.  The candidate's solve leaves
+  // the caches as they are.
+  RebalanceEval quote_mid_decode_rebalance(const DecodeRoutes& prefix, const DecodeRoutes& current,
+                                           double rounds_left, const HeatCheckSource& source);
+
+  // The widest prompt pass every session keeps room for on its bound decode layout, from `decode` (solved at `post_ctx`
+  // without the room): each width from two rounds' rows, doubling, its sessions' bytes, the decode layout solved with
+  // that much less device memory, never with less than the full-context sessions the load holds without it need
+  // (BoundPassSessionPromise), what a decoded token costs there (layout_token_price) and what a prompt of that width
+  // saves on it (bound_pass_saving_ms, OwnLayoutExtras); the widest whose prompt pays for its room over a
+  // conversation's decoded tokens (DecodeLayoutAmortization::bound_pass_tokens), a token at the dearer of a session's
+  // start and the end of the served context, a width whose room narrows the passes of a prompt that fills the context
+  // not kept (settle_bound_pass_rows).  A prompt's own layout is timed, and one that fills the context solved, on
+  // planners of their own, so that the caches keep only what the load's rounds solve.
+  BoundPassRoom bound_pass_room(const UnifiedPlan& decode, int64_t post_ctx, const LayoutRounds& rounds,
+                                const BoundPassFacts& facts, const BoundPassBuilders& build);
+  // The positions of a context of `ctx` tokens the GPU keeps exact where --auto reads the others through the low-bit
+  // copy: from kLeastExactKv up to the context, the most whose last round is no slower than the least split's
+  // (kNoSlowerRound), to within kExactKvStep.  `quote(positions)`: that split's context; nullopt: it failed, and so
+  // does this.  A least split that does not fit stays.
+  std::optional<int> exact_kv_positions(
+      int ctx, const std::function<std::optional<ContextQuote>(int positions)>& quote) const;
 
   // The rounds a reply may keep in flight (plan::in_flight_limit), asked at every launch.
   int in_flight_limit(const LaunchState& at) const { return plan::in_flight_limit(at); }

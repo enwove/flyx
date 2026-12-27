@@ -122,7 +122,7 @@ struct EngineOptions {
   int prefill_chunk = 0;
   // The widest prompt pass every session keeps room for on its bound decode layout, so that a prompt no wider runs
   // there with nothing published (flyx_seq_layout::bound_pass_rows): -1 the load prices it
-  // (Engine::priced_bound_pass_rows), 0 none (every prompt publishes its own layout), N that many rows.
+  // (UnifiedPlanner::bound_pass_room), 0 none (every prompt publishes its own layout), N that many rows.
   int bound_pass_rows = -1;
   // Who reads the replies, and what the time until a reply's first output weighs beside its whole time (--workload,
   // --first-output-weight; POST /v1/load's and flyx_load_options' fields of the same names): the load's choice of what
@@ -500,7 +500,11 @@ class Engine {
                                           bool* oom = nullptr);
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
-  exec::DecodeRoutes sample_decode_routes(int rounds);
+  plan::DecodeRoutes sample_decode_routes(int rounds);
+  // The mid-decode heat check of the reply decoding alone on `loop`, `work` its decode round
+  // (UnifiedPlanner::check_heat_rebalance).  Under resource_plan_mu().
+  plan::HeatCheckChoice check_heat_rebalance(plan::HeatCheckLedger* ledger, const plan::HeatCheckAt& at,
+                                             const exec::UnifiedExecutionLoop& loop, const plan::WorkBatch& work);
   // A prompt's routes (is_decode false) also measure the share of experts one pass of `pass_rows` rows touched, where
   // the prompt ran as that one pass (0: no pass's touch is known).
   bool ingest_router_hits(bool is_decode, bool mid_decode = false, int pass_rows = 0);
@@ -712,25 +716,18 @@ class Engine {
   plan::ContextFit context_fits_before_weights();
   plan::ContextFit context_fits_after_weights();
   interfaces::BoundModelTree full_context_binding() const;  // a session of the load's own geometry and context
-  // Reads through the copy (KvReadConfig::split_open): beside the context taken, the GPU keeps the most positions that
-  // make a round no slower.  The context stays.
+  // Reads through the copy (KvReadConfig::split_open): beside the context taken, the GPU keeps the positions
+  // UnifiedPlanner::exact_kv_positions chooses among the splits taken and quoted for it here.  The context stays.
   bool split_load_kv(std::string* err);
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
                                        const SessionChange& change = {});
   // The widest prompt pass every session keeps room for on its bound decode layout, from the load's decode layout
-  // `decode` (solved with none kept) and its rates: each width from two rounds' rows doubled up to one pass of the
-  // load, its sessions' bytes (seq_size), the decode layout solved with that much less device memory, never with less
-  // than the full-context sessions the load holds without it need (plan::BoundPassSessionPromise), and what a prompt of
-  // that width saves on it (plan::bound_pass_saving_ms, its own layout's publishes at the time solving it takes before
-  // any has run, the median of three: plan::publish_from_solves_ms, with the granules that layout maps past the decode
-  // layout's: plan::own_layout_vmm_ms); the widest whose prompt pays for its room over a conversation's decoded tokens,
-  // a token priced at the round decoding runs (plan::decoded_token_price, DecodeLayoutAmortization::bound_pass_tokens),
-  // at the dearer of a session's start and the end of the served context, a width whose room narrows the passes of a
-  // prompt that fills the context not kept (plan::settle_bound_pass_rows).  0: none.  Under resource_plan_mu().
+  // `decode` (solved with none kept): UnifiedPlanner::bound_pass_room, which reads the sessions' bytes, has the
+  // requests built and its solves timed through here.  0: none.  Under resource_plan_mu().
   int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
                              int64_t post_ctx);
-  class BoundPassPricer;  // bound_pass_rows.cpp
+  void log_bound_pass_room(const plan::BoundPassRoom& room) const;
   // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded
   // layout and its bills, bound_pass_rows_), the plan of passes wider than the shared buffers lowered; none where the
   // backend's sessions keep no room for such passes (seq_size bills none).  False: refused, the width kept before
@@ -780,11 +777,6 @@ class Engine {
   // of the waiting context weights serves, the drafters' bytes by the model's description, the step work and the
   // measured rates.
   plan::LayoutRounds layout_rounds() const;
-  // A decode layout's round prices for one session at a context of `context` tokens (plan::price_layout_rounds of
-  // layout_rounds()): plans_.rounds' in order, then each lookup width's.
-  plan::LayoutRoundPrices price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                              const interfaces::ResourceManifest& manifest, int context,
-                                              const std::vector<int>& cache_layers) const;
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
   void install_round_prices(const plan::LayoutRoundPrices& p);
   // The same of a layout solved for a quote (plan::SetupQuote), by the acceptance a session starts from; 0: not solved.

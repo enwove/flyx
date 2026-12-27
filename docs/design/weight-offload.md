@@ -134,14 +134,17 @@ shows it where its line has room.
 
 `plan::UnifiedPlanner` makes the run-time choices among the layouts it solves, and holds what those choices go by. Its
 solves (`solve_decode_layout`, `plan`) say which ways of running exist on this machine and what each costs. Its choices
-pick among what the solves prepared, by those prices, and search nothing themselves: the layouts a load decodes in and
-when decoding moves between them (`prepare_load_layouts`, `price_published_layouts`, `weigh_decode_layouts`), the rounds
-a reply keeps in flight (`in_flight_limit`), the conversations at rest that leave the device for a request
-(`idle_states_to_park`). Where the sessions decoding together are not those the layouts were solved for, a choice asks
-for the solves again. Generations and the scheduler hand it what they measured (`generation_decoded`,
-`sessions_decoding`). The engine carries a choice out: it publishes the layout, installs the round prices the choice
-names and writes the log lines from the numbers it returns. What every round asks, the round a work batch is stamped
-with (`decode_round`) and the rounds in flight, takes no lock.
+pick among what the solves prepared and what the callers quote, by those prices: the layouts a load decodes in and when
+decoding moves between them (`prepare_load_layouts`, `price_published_layouts`, `weigh_decode_layouts`), the experts
+moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass every session keeps room for
+(`bound_pass_room`), the K/V positions `--auto` keeps exact (`exact_kv_positions`), the rounds a reply keeps in flight
+(`in_flight_limit`), the conversations at rest that leave the device for a request (`idle_states_to_park`). Those of a
+load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement departs from
+what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it what they
+measured (`generation_decoded`, `sessions_decoding`). The engine carries a choice out: it publishes the layout, installs
+the round prices the choice names and writes the log lines from the numbers it returns. What every round asks, the round
+a work batch is stamped with (`decode_round`), the rounds in flight and whether a heat check is due (`heat_check_due`),
+solves nothing and takes no lock.
 
 ## The workload
 
@@ -452,13 +455,16 @@ round on it pays what it reads more than the layout of the heat as it now is wou
 resident count of the experts the heat ranks first, priced on the heat's own shares, past what the layout's own choice
 cost at the heat it was solved for), and once the rounds have paid what the move to that layout costs (its copies, a
 publish and the graphs' recapture), the next prompt solves its own layout and the decode layout of the heat after it.
-So short replies and batched rounds, which the mid-decode heat check does not see (it runs solo, with 64 tokens or
-more to go and the cache off), keep a stale layout no longer than one move's worth of rounds. The mid-decode check
-still moves experts within a reply where its own price says the move pays: the move's copies at the measured rates,
-plus what the publishes of the moves before it cost past their copies (`exec::PublishOverhead`, the engine's, so a
-reply's first move is priced on the replies before it: a publish that unmaps and maps granules costs seconds on a
-large model where its copies cost a fraction of one). The layers the layout gives the decode expert cache pay no rent
-(their rounds bring in the experts they route to), in the rent and in the layout's own choice alike. A longer prompt
+So short replies and batched rounds, which the mid-decode heat check does not see (`UnifiedPlanner::heat_check_due`: a
+reply decoding alone, after 96 tokens and then every two fifths of its tokens so far, 64 to 256, with no token limit or
+64 tokens or more of it left; `UnifiedPlanner::check_heat_rebalance` reads no routes where every layer short of experts
+has a live expert cache or every expert is on the device), keep a stale layout no longer than one move's worth of
+rounds. The mid-decode check still moves experts within a reply where its own price says the move pays: the move's
+copies at the measured rates, plus what the publishes of the moves before it cost past their copies
+(`exec::PublishOverhead`, the engine's, so a reply's first move is priced on the replies before it: a publish that
+unmaps and maps granules costs seconds on a large model where its copies cost a fraction of one). The layers the layout
+gives the decode expert cache pay no rent (their rounds bring in the experts they route to), in the rent and in the
+layout's own choice alike. A longer prompt
 or a position past the layout's K/V bucket solves and publishes its own layout (a session the layout was not walked
 for joins it, below). So does a prompt on a decode layout that leaves a weight where a pass would not read it as the
 rounds do: experts or dense layers the CPU computes, dense layers streamed through the decode dense ring, which serves
@@ -506,13 +512,15 @@ window caches take (`flyx_seq::bound_bufs`). A pass that wide runs the bound pla
 `Plans::bound`), which allocates no buffers of its own and runs each pass in its sequence's. Without the room the pass
 would map its workspace from the pool, outside what the decode layout and the sequences report.
 
-The engine chooses the rows at load, once the decode layout is solved (`Engine::priced_bound_pass_rows`). For each width
-from two rounds' rows (32), doubling, up to one pass of the load (the backend's widest, the context, a hosted ring's
-bound), it quotes what the room costs and what it saves: its bytes on the device for every session the decode layouts
-are solved for (`seq_size` with and without it); the decode layout solved again with that much less device memory and
-with its pageable stage sized for passes of those rows (`WorkBatch::bound_pass_rows`), whose decoded token is what the
-room costs decoding; and what one pass of those rows saves on that layout (`plan::bound_pass_saving_ms`): the prompt's
-own layout streams every pageable group and publishes twice where the pass stages the groups its rows route to
+The planner chooses the rows at load, once the decode layout is solved (`UnifiedPlanner::bound_pass_room`; the engine
+reads the sessions' sizes, builds the requests and times the solves it hands back). For each width from two rounds' rows
+(32), doubling, up to one pass of the load (the backend's widest, the context, a hosted ring's bound), it quotes what
+the room costs and what it saves: its bytes on the device for the full-context sessions the load holds without it or the
+sessions the decode layouts are solved for, whichever are more (`seq_size` with and without it); the decode layout
+solved again with that much less device memory and with its pageable stage sized for passes of those rows
+(`WorkBatch::bound_pass_rows`), whose decoded token is what the room costs decoding; and what one pass of those rows
+saves on that layout (`plan::bound_pass_saving_ms`): the prompt's own layout streams every pageable group and publishes
+twice where the pass stages the groups its rows route to
 (`plan::price_bound_pass_stage`; with no pageable groups, the two publishes), a publish at what one has cost past its
 copies (`exec::PublishOverhead`; before any has run, half the median of three solves of the prompt's own layout under
 the whole budget and the decode layout it returns to, each from nothing, timed at load on a planner of its own

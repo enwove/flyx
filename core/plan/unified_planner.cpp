@@ -19,6 +19,7 @@
 #include <numeric>
 #include <tuple>
 #include <unordered_set>
+#include <utility>
 
 namespace flyx::plan {
 namespace {
@@ -1197,6 +1198,23 @@ static uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const Ha
   return (bytes + gran - 1) / gran;
 }
 
+RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
+  if (prefix.rounds <= 0 || rounds <= prefix.rounds || generation_epoch != prefix.generation_epoch ||
+      layout_epoch != prefix.layout_epoch || hits.size() != prefix.hits.size()) return {};
+  RouterHits tail;
+  for (const auto& [layer, counts] : hits) {
+    const auto old = prefix.hits.find(layer);
+    if (old == prefix.hits.end() || old->second.size() != counts.size()) return {};
+    auto& delta = tail[layer];
+    delta.reserve(counts.size());
+    for (size_t i = 0; i < counts.size(); ++i) {
+      if (counts[i] < old->second[i]) return {};  // counter reset
+      delta.push_back(counts[i] - old->second[i]);
+    }
+  }
+  return tail;
+}
+
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
     const RouterHits& held_out, const HardwareSpeeds& speeds, const KeySet& pageable_keys,
@@ -1340,14 +1358,82 @@ RebalanceEval evaluate_mid_decode_rebalance(
 
   // Accumulate only on disjoint validation windows. Reversals pay down earlier savings.
   // The remaining token budget can rule out a move but cannot predict the output length.
-  const bool enough_swaps = (ev.added_experts >= 8);
-  const bool enough_saving = (ev.saving_per_round_ms > 0.05);
+  const bool enough_swaps = (ev.added_experts >= kRebalanceLeastExperts);
+  const bool enough_saving = (ev.saving_per_round_ms > kRebalanceLeastSavingMs);
   ev.validated_ms = std::max(0.0, previous_savings_ms + std::max(0.0, elapsed_rounds) * ev.saving_per_round_ms);
   const bool rent_paid = ev.validated_ms >= ev.swap_cost_ms;
   const bool remaining_ok =
-      (remaining_rounds_cap <= 0.0) || (remaining_rounds_cap * ev.saving_per_round_ms >= 1.5 * ev.swap_cost_ms);
+      (remaining_rounds_cap <= 0.0) ||
+      (remaining_rounds_cap * ev.saving_per_round_ms >= kRebalanceRoundsLeftMoves * ev.swap_cost_ms);
   ev.worth_swapping = enough_swaps && enough_saving && rent_paid && remaining_ok;
   return ev;
+}
+
+int next_heat_check_tokens(int emitted) {
+  return emitted + std::clamp((emitted * kHeatCheckSpacingFifths) / 5, kHeatCheckLeastTokens, kHeatCheckMostTokens);
+}
+
+bool rebalance_may_pay(int64_t max_new, int64_t emitted) {
+  return max_new <= 0 || std::max<int64_t>(0, max_new - emitted) >= kLeastRebalanceTokens;
+}
+
+double rebalance_rounds_left(int64_t max_new, int64_t emitted, int rounds) {
+  if (max_new <= 0) return 0.0;
+  const double tokens_a_round = std::max(1.0, double(emitted) / double(rounds));
+  return double(std::max<int64_t>(0, max_new - emitted)) / tokens_a_round;
+}
+
+bool UnifiedPlanner::heat_check_due(HeatCheckLedger* ledger, const HeatCheckAt& at) const {
+  if (at.batched || at.replan_due || at.emitted < ledger->next_check_tokens) return false;
+  ledger->next_check_tokens = next_heat_check_tokens(at.emitted);
+  return rebalance_may_pay(at.max_new, at.emitted);
+}
+
+HeatCheckChoice UnifiedPlanner::check_heat_rebalance(HeatCheckLedger* ledger, const HeatCheckAt& at,
+                                                     const HeatCheckSource& source) {
+  HeatCheckChoice choice;
+  // No expert to bring in: no route counts read (a copy and a wait each layer) and no candidate layout solved (some
+  // 20 ms of host time on a 40-layer MoE) between the reply's rounds.
+  if (source.cache_takes_every_miss || source.keeps_every_expert) return choice;
+  const DecodeRoutes prefix = std::exchange(ledger->routes, source.sample_routes(at.rounds));
+  if (prefix.hits.empty() || ledger->routes.hits.empty()) return choice;
+  choice.elapsed_rounds = double(at.rounds - prefix.rounds);
+  choice.rounds_left = rebalance_rounds_left(at.max_new, at.emitted, at.rounds);
+  choice.eval = quote_mid_decode_rebalance(prefix, ledger->routes, choice.rounds_left, source);
+  if (choice.eval.worth_swapping)
+    ledger->pending_transfer_ms = choice.eval.transfer_ms;
+  else
+    ledger->routes.validated_ms = choice.eval.validated_ms;
+  return choice;
+}
+
+RebalanceEval UnifiedPlanner::quote_mid_decode_rebalance(const DecodeRoutes& prefix, const DecodeRoutes& current,
+                                                         double rounds_left, const HeatCheckSource& source) {
+  if (!source.decode_bound || !source.speeds || !source.heat) return {};
+  const RouterHits held_out = current.since(prefix);
+  // A layer with a live expert cache: its rounds bring in the experts they route to.
+  const std::vector<int>& cache_layers = source.cache_layers;
+  if (std::all_of(held_out.begin(), held_out.end(), [&](const auto& hits) {
+        return std::find(cache_layers.begin(), cache_layers.end(), hits.first) != cache_layers.end();
+      }))
+    return {};
+  ExpertHeatTable preview_heat = *source.heat;
+  const auto version = preview_heat.version();
+  for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
+  if (preview_heat.version() == version) return {};
+
+  PlanRequest preq = source.request();
+  const RuntimeStateSnapshot& state = preq.state;
+  preq.expert_heat = &preview_heat;
+  const UnifiedPlan cand = solve_decode_layout(preq, source.post_ctx, /*use_cache=*/false);
+  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return {};
+
+  // The solved layout owns its manifest, including the actual index mode and session binding.
+  const int64_t active_ctx = std::max<int64_t>(source.post_ctx, 1);
+  return evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *source.speeds,
+                                       state.fixed_host_pageable_keys, active_ctx, source.estimate_step_work,
+                                       current.rounds - prefix.rounds, rounds_left, source.publish_overhead_ms,
+                                       prefix.validated_ms, cache_layers);
 }
 
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
@@ -1514,6 +1600,201 @@ double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, 
     chain = std::max(chain, rounds.plans[i].tokens / prices.ms[i]);
   }
   return mixed_rate(mix, double(sessions) * chain, prices.ms, prices.lookup_ms, sessions);
+}
+
+std::vector<double> layout_round_tokens(const LayoutRounds& rounds) {
+  std::vector<double> tokens;
+  if (std::any_of(rounds.plans.begin(), rounds.plans.end(), [](const LayoutRoundPlan& p) { return p.drafter >= 0; }))
+    for (const LayoutRoundPlan& p : rounds.plans) tokens.push_back(p.draft_tree ? 0.0 : p.tokens);
+  return tokens;
+}
+
+DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, const UnifiedPlan& layout, int context) {
+  DecodedTokenPrice p;
+  const std::vector<double> tokens = layout_round_tokens(rounds);
+  if (!tokens.empty() && layout.manifest)
+    p = decoded_token_price(price_layout_rounds(rounds, layout, *layout.manifest, context, /*cache_layers=*/{}).ms,
+                            tokens);
+  if (p.round < 0) p.ms = layout.exec_ms;
+  return p;
+}
+
+BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t post_ctx, const LayoutRounds& rounds,
+                                              const BoundPassFacts& facts, const BoundPassBuilders& build) {
+  BoundPassRoom room;
+  if (!decode.ok) return room;
+  const std::optional<SessionBytes> none = build.session_bytes(0);
+  if (!none) return room;
+  room.priced = true;
+  // Every session keeps the room, and it never takes what the full-context sessions the load holds without it need:
+  // priced for those sessions or the ones the decode layouts are solved for, the more.
+  BoundPassSessionPromise promise;
+  promise.decode_budget = facts.decode_budgets.device_bytes;
+  promise.held_bytes = decode.held_peak_bytes;
+  promise.holds_every_weight = holds_every_weight(decode);
+  promise.session_bytes = none->device;
+  promise.bill_bytes = none->bill;
+  promise.committed_sessions = std::max(1, facts.committed_sessions);
+  promise.decode_sessions = facts.session_limit == 0 ? kAutomaticDecodeSessions : std::max(1, facts.session_limit);
+  promise.ceiling = facts.session_limit > 0 ? facts.session_limit : facts.default_sessions;
+  room.full_sessions = promise.full_sessions();
+  room.sessions = uint64_t(std::max(room.full_sessions, promise.decode_sessions));
+  // Before any publish has run, what one costs past its copies is timed here: solving a prompt's own layout, with the
+  // decode layout it returns to, is what the two publishes solve.  On a planner of its own, its manifests built first
+  // by a narrower pass; the prompt's own layout solved as without the room (the whole budget, no bound layout
+  // borrowed).  A publish timed so leaves out its mapping: what the prompt's own layout maps past the decode layout is
+  // priced beside it (own_layout_vmm_ms).  Its move back to the decode layout is the planner's price of that layout.
+  std::optional<UnifiedPlanner> own_planner;
+  if (!facts.publish_observed) own_planner.emplace();
+  const uint64_t decode_need = walk_device_need(decode.walk_result);
+  room.round_tokens = layout_round_tokens(rounds);
+  room.base = layout_token_price(rounds, decode, kLayoutPriceContext);
+  std::vector<PlanRequest> kept_rounds;
+  // Widths from two rounds' rows, doubling.
+  for (int rows = 2 * FLYX_MAX_ROWS; rows <= facts.widest_rows; rows *= 2) {
+    const std::optional<SessionBytes> size = build.session_bytes(rows);
+    if (!size) break;
+    const uint64_t each = size->bill - std::min(size->bill, none->bill);
+    if (each == 0) break;  // the backend keeps no room for such passes (no paged runtime, or no such passes at all)
+    BoundPassWidthQuote q;
+    q.rows = rows;
+    q.device_bytes = each * room.sessions;
+    PrefillBudgets budgets = facts.decode_budgets;
+    const std::optional<uint64_t> room_budget = promise.budget_with_room(each);
+    if (!room_budget) break;
+    budgets.device_bytes = *room_budget;
+    // The rounds' pageable expert stage covers such a pass's routed groups (WorkBatch::bound_pass_rows).
+    WorkBatch round = build.work(1, 0, /*decode=*/true);
+    round.bound_pass_rows = rows;
+    PlanRequest req = build.request(round);
+    req.state.budgets = budgets;
+    req.state.decode_budgets = budgets;
+    const UnifiedPlan kept_layout = solve_decode_layout(req, post_ctx, /*use_cache=*/false);
+    if (!kept_layout.ok) break;
+    q.token_ms = layout_token_price(rounds, kept_layout, kLayoutPriceContext).ms;
+    PlanRequest pass = req;
+    pass.work = build.work(rows, 0, /*decode=*/false);
+    pass.work.bound_pass_rows = rows;
+    OwnLayoutExtras extras;
+    if (own_planner) {
+      PlanRequest own = pass;
+      own.work.bound_pass_rows = 0;
+      own.state.active_phase = 0;
+      own.state.budgets = facts.decode_budgets;
+      own.state.decode_budgets = own.state.budgets;
+      if (room.quotes.empty()) {
+        PlanRequest first = own;
+        first.work = build.work(FLYX_MAX_ROWS, 0, /*decode=*/false);
+        (void)own_planner->plan(first);
+      }
+      // Solved from nothing each time (the solved layouts dropped, the manifests kept), as a prompt's two publishes
+      // solve the two layouts.
+      std::vector<double> solves_ms;
+      UnifiedPlan own_layout;
+      for (int i = 0; i < kPublishSolves; ++i) {
+        own_planner->clear_cache();
+        const double ms = build.time_ms([&] { own_layout = own_planner->plan(own); });
+        if (!own_layout.ok) break;
+        solves_ms.push_back(ms);
+      }
+      if (own_layout.ok) {
+        pass.publish_overhead_ms = publish_from_solves_ms(std::move(solves_ms));
+        if (facts.vmm && facts.vmm->granule_bytes > 0)
+          extras.maps_ms = own_layout_vmm_ms(walk_device_need(own_layout.walk_result), decode_need,
+                                             facts.vmm->granule_bytes,
+                                             facts.vmm->map_ms_per_granule + facts.vmm->access_ms_per_granule +
+                                                 facts.vmm->unmap_ms_per_granule);
+        extras.move_back_ms = own_layout.move_to_decode_ms;
+      }
+    }
+    room.publish_ms.push_back(pass.publish_overhead_ms);
+    room.extras.push_back(extras);
+    kept_rounds.push_back(std::move(req));
+    if (const auto saved = bound_pass_saving_ms(kept_layout, pass, rows)) q.saved_ms = *saved + extras.ms();
+    room.quotes.push_back(q);
+  }
+  room.tokens = DecodeLayoutAmortization{}.bound_pass_tokens;
+  // The end of the served context, with a width's room and without any: a decoded token on the decode layout there, and
+  // the passes of a prompt that fills it.  That prompt is solved as the loop solves one, on a planner of its own (the
+  // caches keep only what the load's rounds solve), the room of the sessions its budgets bill taken off them.  Its last
+  // kFullPromptRows rows are solved, where the K/V is largest, and each solve is bounded: a longer prompt has a manifest
+  // and a walk more for every pass, and where the host's RAM holds it at no width, the search goes on to ever narrower
+  // passes.  A prompt unsolved within the bound counts as one that fits at no width.
+  // The K/V a session maps outside the manifest as it grows (the MTP layer's) comes off them too: at the start of a
+  // session it is empty, and no session is open here to report it.
+  const int full_ctx = std::max(facts.max_ctx, 1);
+  const int full_rows = std::min(full_ctx, kFullPromptRows);
+  const auto less = [](PrefillBudgets b, uint64_t bytes) {
+    if (b.device_bytes > 0) b.device_bytes = b.device_bytes > bytes ? b.device_bytes - bytes : 1;  // 0: unbounded
+    return b;
+  };
+  const auto full_token_ms = [&](PlanRequest round) {
+    round.state.budgets = less(round.state.budgets, none->demand);
+    round.state.decode_budgets = round.state.budgets;
+    const UnifiedPlan layout = solve_decode_layout(round, full_ctx, /*use_cache=*/false);
+    return layout.ok ? layout_token_price(rounds, layout, full_ctx).ms : std::numeric_limits<double>::infinity();
+  };
+  UnifiedPlanner full_planner;
+  const auto full_prompt = [&](int rows, uint64_t room_bytes, const PrefillBudgets& decode_budgets) {
+    WorkBatch work = build.work(full_rows, full_ctx - full_rows, /*decode=*/false);
+    work.bound_pass_rows = rows;
+    PlanRequest req = build.request(work);
+    req.state.active_phase = 0;
+    req.prefill_policy.max_walks = kFullPromptWalks;
+    req.prefill_policy.max_stay_passes = kFullPromptStayPasses;
+    // No sub-batch is wider than an explicit prefill_chunk.
+    if (facts.prefill_chunk > 0) req.state.max_prefill_rows = std::min(req.state.max_prefill_rows, facts.prefill_chunk);
+    const uint64_t taken = room_bytes + none->demand;
+    req.state.budgets = less(req.state.budgets, taken);
+    req.state.decode_budgets = less(decode_budgets, none->demand);
+    if (req.budget_for_shape)
+      req.budget_for_shape = [live = req.budget_for_shape, less,
+                              taken](const HandPlanShape& shape) -> std::optional<PrefillBudgets> {
+        const auto b = live(shape);
+        return b ? std::optional(less(*b, taken)) : std::nullopt;
+      };
+    const UnifiedPlan prompt = full_planner.plan(req);
+    std::optional<HandPlanShape> shape;
+    if (prompt.ok) shape = prompt.shape;
+    if (shape && facts.prefill_chunk > 0)
+      shape->pass_rows = std::min(shape->pass_rows > 0 ? shape->pass_rows : full_rows, facts.prefill_chunk);
+    return shape;
+  };
+  std::optional<double> bare_token_ms;
+  const auto full_token_extra_ms = [&](size_t i) {
+    if (!bare_token_ms) {
+      PlanRequest bare = kept_rounds[i];
+      bare.work.bound_pass_rows = 0;
+      bare.state.budgets = facts.decode_budgets;
+      bare_token_ms = full_token_ms(bare);
+    }
+    return std::isfinite(*bare_token_ms) ? full_token_ms(kept_rounds[i]) - *bare_token_ms : 0.0;
+  };
+  std::optional<HandPlanShape> bare_prompt;
+  const auto narrows_full_prompt = [&](size_t i) {
+    if (!bare_prompt) bare_prompt = full_prompt(0, 0, facts.decode_budgets);
+    if (!bare_prompt) return false;
+    const uint64_t each = room.quotes[i].device_bytes / room.sessions;
+    const auto prompt = full_prompt(room.quotes[i].rows, each * uint64_t(promise.committed_sessions),
+                                    kept_rounds[i].state.budgets);
+    return !prompt || narrower_prompt_passes(*prompt, *bare_prompt, full_rows);
+  };
+  room.rows = settle_bound_pass_rows(room.quotes, room.base.ms, room.tokens, full_token_extra_ms, narrows_full_prompt);
+  return room;
+}
+
+std::optional<int> UnifiedPlanner::exact_kv_positions(
+    int ctx, const std::function<std::optional<ContextQuote>(int positions)>& quote) const {
+  int kept = std::min(kLeastExactKv, ctx);
+  const std::optional<ContextQuote> least = quote(kept);
+  if (!least) return std::nullopt;
+  for (int over = ctx; least->fits && over - kept > kExactKvStep;) {
+    const int mid = kept + (over - kept) / 2;
+    const std::optional<ContextQuote> at = quote(mid);
+    if (!at) return std::nullopt;
+    (at->fits && at->end_ms <= least->end_ms * kNoSlowerRound ? kept : over) = mid;
+  }
+  return kept;
 }
 
 Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths,

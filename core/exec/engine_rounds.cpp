@@ -131,12 +131,6 @@ plan::LayoutRounds Engine::layout_rounds() const {
   return rounds;
 }
 
-plan::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& decode_plan,
-                                                    const interfaces::ResourceManifest& manifest, int context,
-                                                    const std::vector<int>& cache_layers) const {
-  return plan::price_layout_rounds(layout_rounds(), decode_plan, manifest, context, cache_layers);
-}
-
 void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
   prices_.ms = p.ms;
   prices_.timed.assign(p.ms.size(), true);
@@ -147,7 +141,9 @@ void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
 
 double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
   if (!layout.ok || !layout.manifest) return 0.0;
-  return plan::layout_rate(layout_rounds(), price_layout_rounds(layout, *layout.manifest, context, layout.expert_cache_layers), {}, 1);
+  const plan::LayoutRounds rounds = layout_rounds();
+  const auto prices = plan::price_layout_rounds(rounds, layout, *layout.manifest, context, layout.expert_cache_layers);
+  return plan::layout_rate(rounds, prices, {});
 }
 
 plan::ReplyObjective Engine::reply_objective(const GenerateRequest& req) const {

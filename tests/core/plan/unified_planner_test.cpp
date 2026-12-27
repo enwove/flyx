@@ -25,7 +25,8 @@
 //     round, a block drafter's and a sequential drafter's, lookup rounds, the waiting context weights by the rows a
 //     read serves, the draft part in host memory, a drafter's own experts, the target's share by the expert heat,
 //     the CPU's MLP fits and the cache layers, the least prices, sessions together with and without a shared launch
-//     and in rounds wider than a launch, no rounds, and a mix of decoded rounds at a layout's prices;
+//     and in rounds wider than a launch, no rounds, and a mix of decoded rounds at a layout's prices; a decoded
+//     token's price on the layout's round plans (layout_token_price);
 //   - the rounds a load's decode layouts are solved for (workload_prior, class_round), each draft share's against its
 //     round written out, and their stamp; the decode layouts prepared for a workload
 //     (UnifiedPlanner::prepare_decode_layouts) against the two-layout rule written out: the solves and the planner's
@@ -42,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -3284,7 +3286,7 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
 
 }  // namespace
 
-// The room every session keeps for prompt passes on its bound decode layout (Engine::priced_bound_pass_rows), on a
+// The room every session keeps for prompt passes on its bound decode layout (UnifiedPlanner::bound_pass_room), on a
 // MoE whose decode layout keeps the experts it leaves off the device in pageable host memory, a publish costing half a
 // second past its copies.  A width's quote: the decode layout solved with what that room takes for three sessions off
 // the device, and what a pass of its rows saves on it (bound_pass_saving_ms: the groups its rows route to staged, where
@@ -3776,6 +3778,49 @@ void test_layout_round_prices() {
   const LayoutRoundPrices no_prices = price(no_rounds, held);
   check(no_prices.ms.empty() && no_prices.lookup_ms.empty() && layout_rate(no_rounds, no_prices, decoded) == 0.0,
         "round prices and layout rate: no rounds, no prices and no rate");
+
+  // layout_token_price: a decoded token at the round that gives the most a millisecond, a tree's round not rated; at
+  // the solve's round where no plan drafts, none is rated or the layout has no manifest.
+  const auto bits = [](double v) { return std::bit_cast<uint64_t>(v); };
+  const auto token = [&](const LayoutRounds& r, const UnifiedPlan& p) {
+    const std::vector<double> tokens = layout_round_tokens(r);
+    int best = -1;
+    double best_rate = 0.0, ms = p.exec_ms;
+    if (!tokens.empty() && p.manifest) {
+      const std::vector<double> prices = price(r, p).ms;
+      for (size_t i = 0; i < prices.size(); ++i) {
+        const double gives = r.plans[i].draft_tree ? 0.0 : r.plans[i].tokens;
+        if (gives > 0.0 && gives / prices[i] > best_rate)
+          best_rate = gives / prices[i], best = int(i), ms = prices[i] / gives;
+      }
+    }
+    const DecodedTokenPrice got = layout_token_price(r, p, kLayoutPriceContext);
+    check(got.round == best && bits(got.ms) == bits(ms),
+          "token price: round " + std::to_string(got.round) + " at " + std::to_string(got.ms) + " ms, written out " +
+              std::to_string(best) + " at " + std::to_string(ms));
+    return got;
+  };
+  UnifiedPlan solved = held;
+  solved.exec_ms = 7.25;
+  static_assert(kLayoutPriceContext == kContext);
+  LayoutRounds fast_tree = rated;  // (its 9 tokens would make it the best)
+  LayoutRounds trees = fast_tree;
+  for (LayoutRoundPlan& p : trees.plans) p.drafter = 0, p.draft_tree = true;
+  LayoutRounds plain = rounds;
+  for (LayoutRoundPlan& p : plain.plans) p.drafter = -1;
+  UnifiedPlan no_manifest = solved;
+  no_manifest.manifest = nullptr;
+  check(layout_round_tokens(fast_tree) == std::vector<double>{1.0, 4.0, 2.5, 0.0} &&
+            layout_round_tokens(plain).empty() && layout_round_tokens(no_rounds).empty(),
+        "token price: each round's tokens, a tree's 0, none where no plan drafts");
+  check(token(rounds, solved).round == 1 && token(fast_tree, solved).round == 1, "token price: the block's chain");
+  LayoutRounds poor = fast_tree;
+  poor.plans[1].tokens = 1.05, poor.plans[2].tokens = 1.05;
+  check(token(poor, solved).round == 0, "token price: plain decoding where a chain gives little");
+  for (const DecodedTokenPrice& p : {token(trees, solved), token(plain, solved), token(rounds, no_manifest)})
+    check(p.round == -1 && p.ms == 7.25, "token price: the solve's round where none is rated");
+  token(rounds, in_place);
+  token(fast_tree, own);
 }
 
 // plan::workload_prior and plan::class_round: the rounds a load's decode layouts are solved for.  A drafted round

@@ -58,8 +58,8 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
   unified_prefill_on_bound_ = false;
-  previous_routes_ = {};
-  pending_rebalance_transfer_ms_.reset();
+  heat_ledger_.routes = {};
+  heat_ledger_.pending_transfer_ms.reset();
 }
 
 bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
@@ -68,7 +68,7 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  if (unified_decode_bucket_pos_ > 0 && !unified_replan_due_ && !pending_rebalance_transfer_ms_ &&
+  if (unified_decode_bucket_pos_ > 0 && !unified_replan_due_ && !heat_ledger_.pending_transfer_ms &&
       unified_decode_replan_at_ > 0 && live_pos < unified_decode_replan_at_ &&
       e_->plan_allocator().active_phase() == 1 &&
       e_->plan_allocator().has_active_decode_session(s_->plan_session_id())) {
@@ -126,9 +126,9 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
-  if (pending_rebalance_transfer_ms_) {
-    unified_loop_.observe_rebalance(*pending_rebalance_transfer_ms_, prep);
-    pending_rebalance_transfer_ms_.reset();
+  if (heat_ledger_.pending_transfer_ms) {
+    unified_loop_.observe_rebalance(*heat_ledger_.pending_transfer_ms, prep);
+    heat_ledger_.pending_transfer_ms.reset();
   }
   if (!prep.allocated.already_active) {
     // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
@@ -164,15 +164,15 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
 
 bool Generation::settle_next_home() {
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
-  if (pending_rebalance_transfer_ms_) {
+  if (heat_ledger_.pending_transfer_ms) {
     // Refit on all completed routes only after the policy has paid for itself out of sample.
-    if (previous_routes_.generation_epoch == e_->generation_epoch() &&
-        previous_routes_.layout_epoch == e_->plan_allocator().epoch())
+    if (heat_ledger_.routes.generation_epoch == e_->generation_epoch() &&
+        heat_ledger_.routes.layout_epoch == e_->plan_allocator().epoch())
       (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
     else
-      pending_rebalance_transfer_ms_.reset();
+      heat_ledger_.pending_transfer_ms.reset();
   }
-  previous_routes_ = {};
+  heat_ledger_.routes = {};
   return require_decode_home();
 }
 
@@ -182,45 +182,31 @@ void Generation::check_home() {
     unified_replan_due_ = true;
   } else if (e_->follow_device_memory()) {
     memory_moved_ = unified_replan_due_ = true;
-  } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
-    unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
-    unified_check_mid_decode_heat_rebalance();
+  } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,
+                                                                  .max_new = max_new_,
+                                                                  .rounds = result_.usage.rounds,
+                                                                  .batched = batched_,
+                                                                  .replan_due = unified_replan_due_})) {
+    check_heat_rebalance();
   }
 }
 
-void Generation::unified_check_mid_decode_heat_rebalance() {
-  if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
-  const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
-  if (max_new_ > 0 && remaining_tok < 64) return;
+void Generation::check_heat_rebalance() {
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
-  if (unified_loop_.expert_cache_takes_every_miss()) return;  // (no router reads)
-  // A layout with every expert on the device has none to bring in: no route counts read (a copy and a wait each layer)
-  // and no candidate layout solved (some 20 ms of host time on a 40-layer MoE) between its rounds.
-  if (e_->plan_allocator().keeps_every_expert()) return;
-  const int total_rounds = result_.usage.rounds;
-  const auto prefix = std::exchange(previous_routes_, e_->sample_decode_routes(total_rounds));
-  if (prefix.hits.empty() || previous_routes_.hits.empty()) return;
-  const double elapsed_rounds = double(total_rounds - prefix.rounds);
-  const double tok_per_round = std::max(1.0, double(emitted_) / double(total_rounds));
-  const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
+  const plan::HeatCheckAt at{.emitted = emitted_, .max_new = max_new_, .rounds = result_.usage.rounds};
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  const plan::RebalanceEval ev =
-      unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
-  if (ev.worth_swapping) {
-    unified_replan_due_ = true;
-    pending_rebalance_transfer_ms_ = ev.transfer_ms;
-  } else {
-    previous_routes_.validated_ms = ev.validated_ms;
-  }
-  if (e_->options().verbose && ev.added_experts >= 8) {
+  const plan::HeatCheckChoice check =
+      e_->check_heat_rebalance(&heat_ledger_, at, unified_loop_, unified_work_batch(1, live_pos, true));
+  const plan::RebalanceEval& ev = check.eval;
+  if (ev.worth_swapping) unified_replan_due_ = true;
+  if (e_->options().verbose && ev.added_experts >= plan::kRebalanceLeastExperts) {
     log::info("flyx: ski-rental mid-decode %s at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
               "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r, validated=%.1f ms)",
-              ev.worth_swapping ? "rebalance triggered" : "check skipped", emitted_, total_rounds,
+              ev.worth_swapping ? "rebalance triggered" : "check skipped", at.emitted, at.rounds,
               ev.added_experts, ev.evicted_experts, double(ev.added_bytes) / double(1ull << 20),
               100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate, ev.saving_per_round_ms,
-              ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap, ev.validated_ms);
+              ev.swap_cost_ms, check.elapsed_rounds, check.rounds_left, ev.validated_ms);
   }
 }
 

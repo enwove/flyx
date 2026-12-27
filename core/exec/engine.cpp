@@ -628,7 +628,7 @@ void Engine::set_kv_method(const LoadAsk& ask, bool copy) {
       option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
       option("strata_recent", 0)));
   kv_config_.split_open = copy;
-  if (copy) kv_config_.split_at(std::min(kLeastExactKv, asked_ctx()));
+  if (copy) kv_config_.split_at(std::min(plan::kLeastExactKv, asked_ctx()));
 }
 
 // What ends a reply and bounds it: the file's stop ids and the chat format's own (harmony's <|return|> and <|call|>),

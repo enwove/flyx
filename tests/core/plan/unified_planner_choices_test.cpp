@@ -11,11 +11,18 @@
 //   * what a weighing measures: the tokens and the sessions fed since the last, each builder asked only where needed;
 //   * the layouts for two counts of sessions weighed (plan::weigh_session_layouts);
 //   * both weighings, and the planner over a run of feeds and weighings, against the rules written out here;
-//   * feeds from several threads beside weighings: no token lost or counted twice.
+//   * feeds from several threads beside weighings: no token lost or counted twice;
+//   * the mid-decode heat check's schedule and the rounds a reply has left (plan::next_heat_check_tokens,
+//     rebalance_may_pay, rebalance_rounds_left), and the round ends that run it (UnifiedPlanner::heat_check_due),
+//     against the rules written out;
+//   * the K/V positions --auto keeps exact (UnifiedPlanner::exact_kv_positions), the splits asked and the one kept,
+//     against the search written out.
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <random>
 #include <string>
@@ -680,6 +687,154 @@ void test_feeds_from_threads() {
   check(tokens == double(kThreads * kEach + 1) && one_ahead && last.weighing.ahead == 1.0,
         "threads: every token weighed once (" + std::to_string(int64_t(tokens)) + "), a token a generation ahead");
 }
+
+bool same_bits(double a, double b) { return std::bit_cast<uint64_t>(a) == std::bit_cast<uint64_t>(b); }
+
+// The mid-decode heat check's schedule and what a reply has left for a move, the numbers and the rules written out.
+void test_heat_check_schedule() {
+  const std::pair<int, int> next[] = {{0, 64}, {96, 160}, {160, 224}, {224, 313}, {300, 420}, {700, 956}};
+  for (const auto& [emitted, want] : next)
+    check(next_heat_check_tokens(emitted) == want,
+          "heat check: after " + std::to_string(emitted) + " tokens the next at " + std::to_string(want));
+  check(rebalance_may_pay(0, 5000) && rebalance_may_pay(200, 136) && !rebalance_may_pay(200, 137) &&
+            !rebalance_may_pay(100, 200),
+        "heat check: with no limit, or 64 tokens or more of it left");
+  check(rebalance_rounds_left(1000, 800, 800) == 200.0 && rebalance_rounds_left(1000, 200, 100) == 400.0 &&
+            rebalance_rounds_left(1000, 0, 0) == 1000.0 && rebalance_rounds_left(1000, 200, 0) == 0.0 &&
+            rebalance_rounds_left(0, 10, 10) == 0.0,
+        "heat check: the rounds left, at the tokens a round gave, one at least");
+  int64_t compared = 0, wrong = 0;
+  for (int emitted = 0; emitted <= 4096; emitted += emitted < 700 ? 1 : 13) {
+    wrong += next_heat_check_tokens(emitted) != emitted + std::clamp((emitted * 2) / 5, 64, 256);
+    for (int max_new = -1; max_new <= 4096; max_new += max_new < 64 ? 13 : 61) {
+      const int64_t left = max_new > 0 ? std::max<int64_t>(0, max_new - int64_t(emitted)) : 0;
+      wrong += rebalance_may_pay(max_new, emitted) == (max_new > 0 && left < 64);
+      for (const int rounds : {0, 1, 2, 3, 7, 32, 95, 96, 200, 333, 512}) {
+        const double tokens_a_round = std::max(1.0, double(emitted) / double(rounds));
+        const double want = max_new > 0 ? double(left) / tokens_a_round : 0.0;
+        wrong += !same_bits(rebalance_rounds_left(max_new, emitted, rounds), want);
+        ++compared;
+      }
+    }
+  }
+  check(wrong == 0 && compared > 500000, "heat check: by the rules written out, " + std::to_string(wrong) + " of " +
+                                             std::to_string(compared) + " unlike them");
+}
+
+// UnifiedPlanner::heat_check_due: a reply alone with no replan due whose next check's tokens are reached, the one after
+// them set then, whatever its limit leaves.
+void test_heat_check_due() {
+  const UnifiedPlanner planner;
+  const auto due = [&planner](HeatCheckLedger* ledger, int emitted, int max_new, bool want, int next) {
+    const bool got = planner.heat_check_due(ledger, {.emitted = emitted, .max_new = max_new, .rounds = emitted});
+    check(got == want && ledger->next_check_tokens == next,
+          "heat check due: at " + std::to_string(emitted) + " of " + std::to_string(max_new) + " tokens, the next at " +
+              std::to_string(ledger->next_check_tokens));
+  };
+  HeatCheckLedger ledger;
+  due(&ledger, 95, 0, false, 96);
+  check(!planner.heat_check_due(&ledger, {.emitted = 96, .rounds = 96, .batched = true}) &&
+            !planner.heat_check_due(&ledger, {.emitted = 96, .rounds = 96, .replan_due = true}) &&
+            ledger.next_check_tokens == 96,
+        "heat check due: not in a batch nor with a replan due, the next check kept");
+  due(&ledger, 96, 0, true, 160);
+  due(&ledger, 160, 210, false, 224);
+  due(&ledger, 224, 1000, true, 313);
+
+  std::mt19937 rng(5);
+  HeatCheckLedger run;
+  int emitted = 0, next = 96, asked = 0, wrong = 0, ran = 0;
+  for (; asked < 2000; ++asked) {
+    if (rng() % 150 == 0) emitted = 0, next = 96, run = {};
+    emitted += int(rng() % 40);
+    const int max_new = rng() % 2 ? 0 : int(rng() % 4000);
+    const bool batched = rng() % 6 == 0, replan_due = rng() % 6 == 0;
+    bool want = false;
+    if (!batched && !replan_due && emitted >= next) {
+      next = emitted + std::clamp((emitted * 2) / 5, 64, 256);
+      want = !(max_new > 0 && std::max(0, max_new - emitted) < 64);
+    }
+    const bool got = planner.heat_check_due(&run, {.emitted = emitted, .max_new = max_new, .rounds = emitted,
+                                                   .batched = batched, .replan_due = replan_due});
+    wrong += got != want || run.next_check_tokens != next;
+    ran += want;
+  }
+  check(wrong == 0 && ran > 50, "heat check due: by the rule written out, " + std::to_string(wrong) + " of " +
+                                    std::to_string(asked) + " round ends unlike it, " + std::to_string(ran) + " due");
+}
+
+// UnifiedPlanner::exact_kv_positions: the splits it asks about and the one it keeps, then against the search written
+// out.
+void test_exact_kv_positions() {
+  const UnifiedPlanner planner;
+  std::vector<int> probed;
+  const auto positions = [&](int ctx, const std::function<std::optional<ContextQuote>(int)>& quote) {
+    probed.clear();
+    return planner.exact_kv_positions(ctx, [&](int at) { return probed.push_back(at), quote(at); });
+  };
+  const auto asked = [&](const std::vector<int>& want) { return probed == want; };
+  const auto even = [](int) { return ContextQuote{true, 10.0}; };
+  const auto slower = [](int at) { return ContextQuote{true, at <= 4096 ? 10.0 : 10.02}; };
+  check(positions(32768, even) == 31872 && asked({4096, 18432, 25600, 29184, 30976, 31872}),
+        "exact K/V: every split as fast, the most to within 1024 positions");
+  check(positions(32768, slower) == 4096 && asked({4096, 18432, 11264, 7680, 5888, 4992}),
+        "exact K/V: every other split 0.2% slower, the least");
+  check(positions(3000, even) == 3000 && asked({3000}), "exact K/V: a context under the least, whole");
+  check(positions(32768, [](int) { return ContextQuote{}; }) == 4096 && asked({4096}),
+        "exact K/V: the least split does not fit, no other asked");
+  for (const size_t fails : {1, 3}) {
+    const auto quote = [&](int) {
+      return probed.size() < fails ? std::optional(ContextQuote{true, 10.0}) : std::nullopt;
+    };
+    check(!positions(32768, quote) && probed.size() == fails, "exact K/V: a quote fails, none asked after it");
+  }
+
+  std::mt19937 rng(11);
+  int wrong = 0, probes = 0, failed = 0, above = 0;
+  constexpr int kCases = 1000;
+  for (int i = 0; i < kCases; ++i) {
+    const int ctx = 1 + int(rng() % 262144u);
+    const uint32_t seed = rng(), fail_in = rng() % 5 == 0 ? 8 : 0, slope = rng() % 3;
+    // A split's round: slower with more positions by `slope`, with a noise about the threshold.
+    const auto quote = [&](int at) -> std::optional<ContextQuote> {
+      const uint32_t noise = (seed ^ uint32_t(at)) * 2654435761u >> 16;
+      if (fail_in && noise % fail_in == 0) return std::nullopt;
+      return ContextQuote{noise % 11 != 0, 8.0 * (1.0 + slope * 2e-8 * double(at) + 1.5e-3 * double(noise) / 65536.0)};
+    };
+    const std::optional<int> got = positions(ctx, quote);
+    std::vector<int> want_probed;
+    double end_ms = 0.0;
+    const auto split = [&](int at) -> std::optional<bool> {
+      want_probed.push_back(at);
+      const std::optional<ContextQuote> q = quote(at);
+      if (!q) return std::nullopt;
+      if (q->fits) end_ms = q->end_ms;
+      return q->fits;
+    };
+    const auto written = [&]() -> std::optional<int> {
+      int kept = std::min(4096, ctx);
+      const auto least = split(kept);
+      if (!least) return std::nullopt;
+      const double least_ms = end_ms;
+      for (int over = ctx; *least && over - kept > 1024;) {
+        const int mid = kept + (over - kept) / 2;
+        const auto ok = split(mid);
+        if (!ok) return std::nullopt;
+        (*ok && end_ms <= least_ms * 1.001 ? kept : over) = mid;
+      }
+      return kept;
+    };
+    const std::optional<int> want = written();
+    wrong += got != want || probed != want_probed;
+    probes += int(want_probed.size());
+    failed += !want;
+    above += want && *want > 4096;
+  }
+  check(wrong == 0, "exact K/V: by the search written out, " + std::to_string(wrong) + " of " + std::to_string(kCases) +
+                        " contexts unlike it over " + std::to_string(probes) + " splits asked");
+  check(failed > 50 && above > 100, "exact K/V: " + std::to_string(failed) + " failed, " + std::to_string(above) +
+                                        " kept more than the least");
+}
 }  // namespace
 
 int main() {
@@ -697,5 +852,8 @@ int main() {
   test_weighings_by_the_rule();
   test_planner_by_the_rule();
   test_feeds_from_threads();
+  test_heat_check_schedule();
+  test_heat_check_due();
+  test_exact_kv_positions();
   return flyx::test::finish("unified_planner_choices_test");
 }
