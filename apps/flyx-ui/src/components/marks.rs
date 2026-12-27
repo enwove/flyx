@@ -110,7 +110,7 @@ fn rasterize(art: &Art, height: u32, text: Color, palette: &FlyxPalette) -> Bitm
             Ink::X => Some(palette.brand_x),
         };
         let coverage = fill(&edges(path, scale), width as usize, height as usize);
-        for (px, &cover) in out.chunks_exact_mut(4).zip(&coverage) {
+        for (px, &cover) in out.as_chunks_mut::<4>().0.iter_mut().zip(&coverage) {
             let under = f32::from(px[3]) / 255.0;
             let Some(color) = color else {
                 px[3] = (under * (1.0 - cover) * 255.0).round() as u8;
@@ -192,7 +192,7 @@ fn fill(edges: &[(Point, Point)], width: usize, height: usize) -> Vec<f32> {
         }));
         crossings.sort_by(f32::total_cmp);
         let line = &mut coverage[row / ROWS * width..][..width];
-        for span in crossings.chunks_exact(2) {
+        for span in crossings.as_chunks::<2>().0 {
             for (x, cover) in line.iter_mut().enumerate().skip(span[0] as usize) {
                 let part = span[1].min(x as f32 + 1.0) - span[0].max(x as f32);
                 if part <= 0.0 {
@@ -468,7 +468,7 @@ mod tests {
         ] {
             let bitmap = rasterize(mark.art(), 32, palette.text, &palette);
             let (w, h) = bitmap.size();
-            let inked = bitmap.rgba().chunks_exact(4).filter(|px| px[3] > 127).count();
+            let inked = bitmap.rgba().as_chunks::<4>().0.iter().filter(|px| px[3] > 127).count();
             let share = inked as f32 / (w * h) as f32;
             assert!((0.15..0.8).contains(&share), "{mark:?} covers {share}");
         }
