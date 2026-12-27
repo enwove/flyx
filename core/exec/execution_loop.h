@@ -70,6 +70,7 @@ struct LoopContext {
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
   std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
+  std::function<uint64_t(int64_t end)> kv_outside_manifest;  // PlanRequest::kv_outside_manifest, of the loop's session
   // Optional O(1) epoch of engine-owned decode snapshot inputs (steady_decode_budgets_, session reservations/count,
   // generation epoch). Non-zero and unchanged lets steady decode launches reuse the last verified lightweight decode
   // snapshot without calling snapshot_state() (avoiding kv_pool_usage() and ledger locks). Unset or 0 disables snapshot

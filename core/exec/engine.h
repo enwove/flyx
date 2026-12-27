@@ -686,7 +686,8 @@ class Engine {
   // The workload a load starts from (plan::workload_prior), no layout prepared, its expected class's round stamped.
   void reset_workload();
   // The decode layouts are `layouts` from now on, nothing timed in them, decoding in the one a load starts in
-  // (plan::start_layout); with two, the load's line about the drafters' weights.
+  // (plan::start_layout); with two, the load's line about the drafters' weights, and a line for each layout a prompt
+  // pass was quoted against.
   void take_decode_layouts(std::vector<plan::PreparedLayout> layouts, const plan::LayoutRounds& rounds);
   // Decoding is in prepared layout `i` from now on: every work batch and runtime snapshot is stamped with its round.
   void enter_decode_layout(int i);

@@ -30,7 +30,12 @@
 //     round written out, and their stamp; the decode layouts prepared for a workload
 //     (UnifiedPlanner::prepare_decode_layouts) against the two-layout rule written out: the solves and the planner's
 //     cache, the prices, the moves and the layout decoding starts in; prepared layouts' rates and the start
-//     (prepared_rates, fastest_layout, start_layout) on hand-made prices.
+//     (prepared_rates, fastest_layout, start_layout) on hand-made prices;
+//   - the room a decode layout leaves a prompt pass: the budget a stamped room leaves (decode_home_budgets), a round's
+//     launches, the pass's low zone (pass_footprint, low_zone_bytes), what its bytes cost a reply (pass_charge), the
+//     shed (pass_room_shed), a layout's quote (quote_pass_room) and the one-layout rule (serves_alone) against numbers
+//     written out; the layouts prepared for a workload that states a pass against the rule written out, those of the
+//     prior the same at every first-output weight, and a prompt planned against a cut home.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1775,6 +1780,20 @@ struct BlockDrafterRig : MoeRig {
     r.work.draft_share = share;
     return r;
   }
+  // The rounds a load decodes on the rig: plain decoding, a chain of 7 drafts, lookups of 3, 7 and 15 (`req` outlives
+  // them).
+  LayoutRounds rounds(const PlanRequest& r) const {
+    LayoutRounds out;
+    out.plans.resize(2);
+    out.plans[1] = {.width = 7, .drafter = 0, .tokens = 3.0};
+    out.lookup_widths = {3, 7, 15};
+    out.context_read_rows = r.work.context_read_rows;
+    out.estimate = req.estimate_step_work;
+    out.heat = r.expert_heat;
+    out.speeds = &hw;
+    out.dense_cpu = &r.dense_cpu_fits;
+    return out;
+  }
 };
 
 // A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part
@@ -2469,6 +2488,13 @@ void test_decode_layout_for_session() {
   std::sort(weights_from.begin(), weights_from.end());
   std::sort(weights_joined.begin(), weights_joined.end());
   check(!weights_from.empty() && weights_from == weights_joined, "join walk: the same weights on the device");
+  bool same_values = !from.resident_values.empty() && joined.resident_values.size() == from.resident_values.size();
+  for (size_t i = 0; same_values && i < from.resident_values.size(); ++i) {
+    const ResidentValue &a = from.resident_values[i], &b = joined.resident_values[i];
+    same_values = b.saves == a.saves && object_key_of(joined.manifest->objects[size_t(b.object)]) ==
+                                            object_key_of(from.manifest->objects[size_t(a.object)]);
+  }
+  check(same_values, "join walk: what each of them saves a round, by the session's own objects");
 
   const UnifiedPlan itself = decode_layout_for_session(from, from.manifest, from.manifest_req, state);
   check(itself.ok && itself.layout_hash == from.layout_hash &&
@@ -3756,10 +3782,10 @@ void test_layout_round_prices() {
 // session; no drafter, plain decoding's round.  A stamp writes the width and the share, on a request the sessions too.
 void test_workload_prior() {
   const std::vector<int> given = {3, 7, 15, 31, 47, 63};
-  check(workload_prior(true, 15, given) == Workload{.round_width = {15, 15}, .sessions = 1} &&
-            workload_prior(true, 7, {3, 7, 15}) == Workload{.round_width = {7, 15}, .sessions = 1} &&
-            workload_prior(true, 7, {}) == Workload{.round_width = {7, 0}, .sessions = 1} &&
-            workload_prior(false, 0, {3, 7, 15}) == Workload{.round_width = {0, 0}, .sessions = 1},
+  check(workload_prior(true, 15, given, 0.0) == Workload{.round_width = {15, 15}, .sessions = 1} &&
+            workload_prior(true, 7, {3, 7, 15}, 0.0) == Workload{.round_width = {7, 15}, .sessions = 1} &&
+            workload_prior(true, 7, {}, 0.0) == Workload{.round_width = {7, 0}, .sessions = 1} &&
+            workload_prior(false, 0, {3, 7, 15}, 0.0) == Workload{.round_width = {0, 0}, .sessions = 1},
         "workload prior: the drafters' width and the widest lookup a launch holds, one session; no drafter, plain "
         "decoding's");
   const std::vector<std::vector<int>> lookups = {{}, {3}, {3, 7}, {3, 7, 15}, given};
@@ -3771,7 +3797,7 @@ void test_workload_prior() {
         if (k < FLYX_MAX_ROWS) widest = std::max(widest, k);
       for (const double share : {0.0, 1.0}) {
         const ReplyClass cls = share > 0.0 ? ReplyClass::drafted : ReplyClass::undrafted;
-        const DecodeLayoutRound round = class_round(workload_prior(true, width, list), cls);
+        const DecodeLayoutRound round = class_round(workload_prior(true, width, list, 0.0), cls);
         ++cases;
         if (round.round_width == std::lround(share * double(width) + (1.0 - share) * double(widest)) &&
             round.draft_share() == share && round.sessions == 1 && round.cls == cls)
@@ -3782,20 +3808,33 @@ void test_workload_prior() {
   check(cases == 160 && written_out == cases,
         "class round: each share's round as written out, " + std::to_string(written_out) + " of " +
             std::to_string(cases));
+  const Workload weighed = workload_prior(true, 7, {3, 7, 15}, 10.0);
+  check(weighed.first_output_weight == 10.0 && weighed.prompt_rows == std::array<int, kReplyClasses>{0, 0} &&
+            weighed.reply_rounds == std::array<int, kReplyClasses>{0, 0} &&
+            class_round(weighed, ReplyClass::drafted).pass_room_mib == 0 &&
+            class_round(weighed, ReplyClass::undrafted).pass_room_mib == 0,
+        "workload prior: the weight given, no prompt pass stated and no room");
 
   WorkBatch work;
   work.round_width = 9;
   work.draft_share = 0.5;
   DecodeLayoutRound{}.stamp(&work);
   check(work.round_width == 0 && work.draft_share == 1.0, "stamp: a round not prepared, no drafts at share 1");
-  const DecodeLayoutRound plain = class_round(workload_prior(false, 0, {3, 7, 15}), expected_class(false));
+  const DecodeLayoutRound plain = class_round(workload_prior(false, 0, {3, 7, 15}, 0.0), expected_class(false));
   check(plain == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::undrafted} &&
             plain.draft_share() == 0.0,
         "class round: no drafter, plain decoding's round at share 0");
   PlanRequest req;
   DecodeLayoutRound{.sessions = 2, .round_width = 7, .cls = ReplyClass::undrafted}.stamp(&req);
-  check(req.work.round_width == 7 && req.work.draft_share == 0.0 && req.state.decode_sessions == 2,
-        "stamp: a request's width, share and sessions");
+  check(req.work.round_width == 7 && req.work.draft_share == 0.0 && req.state.decode_sessions == 2 &&
+            req.work.pass_room_bytes == 0,
+        "stamp: a request's width, share and sessions, no room");
+  DecodeLayoutRound{.sessions = 1, .round_width = 15, .cls = ReplyClass::undrafted, .pass_room_mib = 140}.stamp(&work);
+  check(work.round_width == 15 && work.draft_share == 0.0 && work.pass_room_bytes == 140 * kMiB,
+        "stamp: a room of 140 MiB");
+  DecodeLayoutRound{.sessions = 1, .round_width = 7}.stamp(&work);
+  check(work.round_width == 7 && work.draft_share == 1.0 && work.pass_room_bytes == 0,
+        "stamp: a round on the whole budget takes the room back");
   WorkBatch drafting;
   drafting.speculation = true;
   WorkBatch looking_up = drafting, alone;
@@ -3816,7 +3855,7 @@ void test_prepared_rates() {
   rounds.lookup_widths = {15};
   const auto layout = [](ReplyClass cls, std::vector<double> ms, double lookup_ms) {
     PreparedLayout l;
-    l.round = {.sessions = 1, .round_width = int16_t(cls == ReplyClass::drafted ? 7 : 15), .cls = cls};
+    l.round = {.sessions = 1, .round_width = int8_t(cls == ReplyClass::drafted ? 7 : 15), .cls = cls};
     l.prices = l.together = {.ms = std::move(ms), .lookup_ms = {lookup_ms}};
     l.move_ms = {0.0, 0.0};
     return l;
@@ -3884,20 +3923,8 @@ void test_prepared_rates() {
 void test_prepared_decode_layouts() {
   BlockDrafterRig rig;
   const std::vector<int> lookups = {3, 7, 15};
-  const Workload workload = workload_prior(true, 7, lookups);
-  // The rounds a load decodes on the rig: plain decoding, a chain of 7 drafts, lookups (`req` outlives them).
-  const auto rounds_for = [&](const PlanRequest& req) {
-    LayoutRounds r;
-    r.plans.resize(2);
-    r.plans[1] = {.width = 7, .drafter = 0, .tokens = 3.0};
-    r.lookup_widths = lookups;
-    r.context_read_rows = req.work.context_read_rows;
-    r.estimate = rig.req.estimate_step_work;
-    r.heat = req.expert_heat;
-    r.speeds = &rig.hw;
-    r.dense_cpu = &req.dense_cpu_fits;
-    return r;
-  };
+  const Workload workload = workload_prior(true, 7, lookups, 0.0);
+  const auto rounds_for = [&](const PlanRequest& req) { return rig.rounds(req); };
   struct ByRule {
     bool ok = false, apart = false;
     UnifiedPlan held, in_host;
@@ -4018,7 +4045,7 @@ void test_prepared_decode_layouts() {
 
   PlanRequest plain = rig.request(0.0, 0, budget);
   plain.work.speculation = false;
-  const Workload plain_workload = workload_prior(false, 0, lookups);
+  const Workload plain_workload = workload_prior(false, 0, lookups, 0.0);
   class_round(plain_workload, expected_class(false)).stamp(&plain);
   UnifiedPlanner plain_planner;
   const std::vector<PreparedLayout> alone = prepare(plain_planner, plain, rounds_for(plain), plain_workload, nullptr);
@@ -4078,6 +4105,748 @@ void test_prepared_decode_layouts() {
   check(as_by_rule(prepare(cached_planner, drafted, rounds, workload, &cached), by_rule(drafted, rounds, &cached),
                    rounds),
         "prepared layouts" + at + ", the published cache on layers 0 and 1: the rule's, priced on them");
+}
+
+bool near_to(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
+
+// plan::decode_home_budgets: the decode budgets (else the budgets), the device's less the stamped room.
+void test_decode_home_budgets() {
+  PlanRequest req;
+  req.state.budgets = {.device_bytes = 9000 * kMiB, .pinned_bytes = 5 * kGiB, .ram_bytes = 7 * kGiB};
+  req.work.pass_room_bytes = 140 * kMiB;
+  const PrefillBudgets without = decode_home_budgets(req);
+  check(without.device_bytes == 8860 * kMiB && without.pinned_bytes == 5 * kGiB && without.ram_bytes == 7 * kGiB,
+        "decode home budgets: no decode budgets, the budgets' device less the room");
+  req.state.decode_budgets =
+      PrefillBudgets{.device_bytes = 13284 * kMiB, .pinned_bytes = 6 * kGiB, .ram_bytes = 16 * kGiB};
+  const PrefillBudgets with = decode_home_budgets(req);
+  check(with.device_bytes == 13144 * kMiB && with.pinned_bytes == 6 * kGiB && with.ram_bytes == 16 * kGiB,
+        "decode home budgets: 13284 MiB less a room of 140 MiB, the host's untouched");
+  req.work.pass_room_bytes = 0;
+  check(decode_home_budgets(req).device_bytes == 13284 * kMiB, "decode home budgets: no room, the whole budget");
+  req.work.pass_room_bytes = 3 * kGiB;
+  req.state.decode_budgets->device_bytes = 0;
+  check(decode_home_budgets(req).device_bytes == 0, "decode home budgets: an unbounded device stays unbounded");
+  req.state.decode_budgets->device_bytes = 3 * kGiB;
+  check(decode_home_budgets(req).device_bytes == 3 * kGiB,
+        "decode home budgets: a device no larger than the room keeps its budget");
+}
+
+// A bound decode layout serves a prompt (UnifiedPlanner::bound_decode_pass) only where it fits the budget less the
+// room the request's layout leaves a prompt pass.
+void test_bound_layout_fits_beside_the_room() {
+  SettledCase c;
+  UnifiedPlanner planner;
+  const UnifiedPlan bound = c.solve(planner, 3, 1);
+  check(bound.ok && holds_every_weight(bound), "bound layout and room: solved: " + bound.error);
+  if (!bound.ok) return;
+  PlanRequest prompt = c.rig.req;
+  prompt.state.budgets.device_bytes = 8 * kGiB;
+  prompt.state.active_phase = 1;
+  prompt.state.active_layout_hash = bound.layout_hash;
+  prompt.state.active_kv_indexed = bound.kv_indexed;
+  prompt.state.prev_decode_resident_keys = bound.resident_keys;
+  prompt.work.rows = 2;
+  prompt.work.pos_begin = 0;
+  prompt.work.is_decode_round = false;
+  const uint64_t slack = 8 * kGiB - walk_device_need(bound.walk_result);
+  const auto served = [&](uint64_t room) {
+    PlanRequest r = prompt;
+    r.work.pass_room_bytes = room;
+    const auto by = planner.bound_decode_pass(r);
+    return by && by->layout_hash == bound.layout_hash;
+  };
+  check(served(0) && served(slack), "bound layout and room: served without a room and with one it fits beside");
+  check(!served(slack + 1), "bound layout and room: refused where the room is a byte more than it leaves free");
+}
+
+void test_round_launches() {
+  check(round_launches(1, 16, true) == 1 && round_launches(4, 4, true) == 1 && round_launches(5, 4, true) == 2 &&
+            round_launches(3, 16, true) == 3 && round_launches(3, 4, false) == 3,
+        "round launches: as many sessions as a launch of 16 rows holds, one each where rounds share none");
+}
+
+// plan::pass_charge over a link of 38e6 bytes a ms and a device of 1.8e9.
+void test_pass_charge() {
+  HardwareSpeeds sp = moe_speeds();
+  sp.pcie_h2d_bytes_per_ms = 38.0e6;
+  sp.gpu_hbm_bytes_per_ms = 1.8e9;
+  const double saved = 1.0 / 38.0e6 - 1.0 / 1.8e9;  // ms a byte read from the device rather than over the link
+  const PassCharge chat = pass_charge(1, 10.0, sp), two = pass_charge(2, 0.0, sp);
+  check(near_to(chat.back * 38.0e6, 1.0) && near_to(chat.read / saved, 11.0),
+        "pass charge: one session at weight 10, a copy back once and a read eleven times");
+  check(near_to(two.back * 38.0e6, 2.0) && near_to(two.read / saved, 2.0),
+        "pass charge: two sessions at weight 0, both held up by either");
+  sp.gpu_hbm_bytes_per_ms = 20.0e6;
+  check(pass_charge(1, 10.0, sp).read == 0.0, "pass charge: a device slower than the link, no read charged");
+}
+
+// plan::pass_room_shed in MiB: a copy back costs 0.0275 ms a MiB, a read 0.3025, a reply 10 rounds.
+void test_pass_room_shed() {
+  const PassCharge charge{.back = 0.0275 / double(kMiB), .read = 0.3025 / double(kMiB)};
+  const auto item = [](uint64_t mib, double ms_a_mib, bool read) {
+    return PassShedItem{mib * kMiB, ms_a_mib / double(kMiB), read};
+  };
+  const auto sheds = [&](std::vector<PassShedItem> items, uint64_t displaced, uint64_t past_room, uint64_t mib,
+                         double ms, int launches = 1) {
+    const PassShed s = pass_room_shed(std::move(items), displaced * kMiB, past_room * kMiB, charge, 10, launches);
+    return s.bytes == mib * kMiB && near_to(s.saves_ms, ms);
+  };
+  const PassShedItem x = item(260, 1.8 / 260.0, true), y = item(160, 0.0464, true), z = item(64, 0.002, true);
+  const PassShedItem v = item(100, 0.001, false), worthless = item(300, 0.0, true);
+  check(sheds({x, y}, 140, 140, 0, 0.0), "pass shed: residents that save a reply more than their copy back stay");
+  check(sheds({x, y, z}, 140, 140, 64, 0.48), "pass shed: the 64 MiB that save less go, 64 x (0.0275 - 0.02) ms");
+  check(sheds({x, y, z, v}, 140, 40, 140, 2.05),
+        "pass shed: a weight the pass does not read first, then the read bytes past the room");
+  check(sheds({z}, 140, 24, 24, 0.18), "pass shed: read bytes the room holds stay: shed, the pass would read them");
+  check(sheds({worthless, z}, 140, 140, 64, 0.48), "pass shed: a weight that saves nothing is no candidate");
+  check(sheds({x, y, z}, 0, 140, 0, 0.0), "pass shed: nothing displaced, nothing shed");
+  check(sheds({z}, 140, 140, 0, 0.0, /*launches=*/2), "pass shed: rounds of two launches, a weight worth twice");
+}
+
+// plan::quote_pass_room on a hand-made layout, in MiB: a dense layer of 260, a drafter's context part of 160, its draft
+// part of 256 (which the pass does not read) and an expert group of 100; the pass's low zone takes 1000 of 1500, a copy
+// back costs 0.0275 ms a MiB and a read 0.3025, a reply is 10 rounds of 34 ms.
+void test_quote_pass_room() {
+  auto manifest = std::make_shared<ResourceManifest>();
+  const auto add = [&](ObjectKind kind, int part, uint64_t mib) {
+    interfaces::ResourceObject o;
+    o.kind = kind;
+    o.owner = {interfaces::OwnerKind::layer, 0};
+    o.part = part;
+    o.bytes = mib * kMiB;
+    return manifest->add_object(std::move(o));
+  };
+  const int dense = add(ObjectKind::dense_weights, 0, 260), context = add(ObjectKind::drafter_weights, 0, 160);
+  const int draft = add(ObjectKind::drafter_weights, 1, 256), experts = add(ObjectKind::expert_group, 0, 100);
+  add(ObjectKind::kv_exact, 0, 64);
+  const auto key = [&](int id) { return object_key_of(manifest->objects[size_t(id)]); };
+  UnifiedPlan all;
+  all.ok = true;
+  all.manifest = manifest;
+  all.walk_plan.keep.assign(manifest->objects.size(), Keep::resident);
+  all.exec_ms = 34.0;
+  const auto without = [&](int id) {
+    UnifiedPlan p = all;
+    p.walk_plan.keep[size_t(id)] = Keep::host_read;
+    return p;
+  };
+  const flyx::plan::KeySet read = {key(dense), key(context), key(experts)};
+  const PassCharge charge{.back = 0.0275 / double(kMiB), .read = 0.3025 / double(kMiB)};
+  const auto quote = [&](const UnifiedPlan& p, const flyx::plan::KeySet& session, uint64_t pass_read, uint64_t budget,
+                         int reply_rounds = 10, int launches = 1) {
+    return quote_pass_room(p, session, read, pass_read * kMiB, 1000.0 * double(kMiB), budget * kMiB, charge,
+                           reply_rounds, launches);
+  };
+  const auto is = [](const PassRoomQuote& q, uint64_t weights, uint64_t reads, uint64_t displaced, uint64_t link,
+                     double pass_ms, double reply_ms) {
+    return q.quoted && q.weight_bytes == weights * kMiB && q.read_bytes == reads * kMiB &&
+           q.weight_room_bytes == 500 * kMiB && q.displaced_bytes == displaced * kMiB &&
+           q.link_read_bytes == link * kMiB && near_to(q.pass_ms, pass_ms) && near_to(q.reply_ms, reply_ms);
+  };
+  check(is(quote(all, {}, 520, 1500), 776, 520, 276, 20, 13.64, 353.64),
+        "pass quote: 776 MiB held, 500 left: 276 copied back, 20 of the 520 read over the link");
+  check(is(quote(without(draft), {}, 520, 1500), 520, 520, 20, 20, 6.60, 346.60),
+        "pass quote: without the draft part the pass does not read, less to copy back, the reads the same");
+  check(is(quote(without(dense), {}, 520, 1500), 516, 260, 16, 260, 79.09, 419.09),
+        "pass quote: a dense layer the layout lacks, the pass reads over the link whole");
+  check(is(quote(all, {key(dense)}, 260, 1500), 516, 260, 16, 0, 0.44, 340.44),
+        "pass quote: a weight a session holds on its own address is not the pool's");
+  check(is(quote(all, {}, 520, 1500, 10, /*launches=*/2), 776, 520, 276, 20, 13.64, 693.64) &&
+            is(quote(all, {}, 520, 1500, /*reply_rounds=*/0), 776, 520, 276, 20, 13.64, 0.0),
+        "pass quote: rounds of two launches, and rounds not stated");
+  check(!quote(all, {}, 520, 0).quoted && !quote(UnifiedPlan{}, {}, 520, 1500).quoted,
+        "pass quote: no budget or no manifest, no quote");
+}
+
+// plan::pass_geometry_rows, plan::pass_footprint and plan::low_zone_bytes on hand-made manifests of two steps.
+void test_pass_low_zone() {
+  PlanRequest req;
+  req.state.min_shape_rows = 512;
+  req.state.max_prefill_rows = 16384;
+  check(pass_geometry_rows(req, 16384) == 4096 && pass_geometry_rows(req, 1236) == 1236 &&
+            pass_geometry_rows(req, 512) == 512 && pass_geometry_rows(req, 2) == 2,
+        "pass geometry: a prompt's rows, at most 4,096");
+  req.state.min_shape_rows = 8192;
+  check(pass_geometry_rows(req, 16384) == 8192, "pass geometry: the first wide kernel width where that is more");
+  req.work.prefill_passes.emplace();
+  req.work.prefill_passes->explicit_chunk = 6000;
+  check(pass_geometry_rows(req, 16384) == 6000, "pass geometry: within the chunk the caller asked for");
+
+  // Rows of 2 KiB of workspace past 1 MiB and 4 KiB of row results; weight reads of 100, 200 and 50 MiB a step.
+  const auto manifest_of = [](int rows) {
+    ResourceManifest m;
+    const auto add = [&](ObjectKind kind, int layer, uint64_t bytes) {
+      interfaces::ResourceObject o;
+      o.kind = kind;
+      o.owner = {interfaces::OwnerKind::layer, layer};
+      o.bytes = bytes;
+      o.persistent = kind != ObjectKind::row_result;
+      return m.add_object(std::move(o));
+    };
+    const uint64_t weights[] = {100 * kMiB, 200 * kMiB, 50 * kMiB}, kv[] = {48 * kMiB, 16 * kMiB, 0};
+    const int result = add(ObjectKind::row_result, 0, uint64_t(rows) * 4096);
+    for (int s = 0; s < 3; ++s) {
+      interfaces::ResourceStep step;
+      step.rows = rows;
+      step.workspace_ops = {{"layer workspace", kMiB + uint64_t(rows) * 2048, {}}};
+      const auto use = [&](int object, uint64_t bytes) {
+        interfaces::StepUse u;
+        u.object = object;
+        u.bytes = bytes;
+        step.uses.push_back(u);
+      };
+      use(add(ObjectKind::dense_weights, s, weights[s]), weights[s]);
+      if (kv[s]) use(add(ObjectKind::kv_exact, s, kv[s]), kv[s]);
+      use(result, uint64_t(rows) * 4096);
+      m.steps.push_back(std::move(step));
+    }
+    return m;
+  };
+  const ResourceManifest lo = manifest_of(1), hi = manifest_of(1024);
+  flyx::plan::KeySet home;
+  for (const auto& o : hi.objects)
+    if (o.kind == ObjectKind::kv_exact && o.owner.index == 0) home.insert(object_key_of(o));
+  const PassFootprint f = pass_footprint(lo, hi, 1024, home, 2 * kMiB);
+  check(near_to(f.ws_base, double(kMiB)) && near_to(f.ws_per_row, 2048.0) && std::fabs(f.act_base) < 1e-6 &&
+            near_to(f.act_per_row, 4096.0) && f.weight_pair_bytes == 300 * kMiB && f.kv_step_bytes == 48 * kMiB &&
+            f.kv_bytes == 64 * kMiB && f.kv_off_home_bytes == 16 * kMiB,
+        "pass footprint: bases and slopes a row, the widest two steps' weights, the K/V and what the home lacks of it");
+  // 10 carried + 300 + (1 + 2) + 4 + 48 MiB; with kernels of 512 rows a MiB less of workspace.
+  check(near_to(low_zone_bytes(f, 10 * kMiB, 1024, 1024), 365.0 * double(kMiB)) &&
+            near_to(low_zone_bytes(f, 10 * kMiB, 1024, 512), 364.0 * double(kMiB)),
+        "low zone: carried rows, the weight pair, workspace, row results and the K/V on the device");
+  PassFootprint one_step = f;
+  one_step.kv_step_bytes = 60 * kMiB;
+  check(near_to(low_zone_bytes(one_step, 0, 1024, 1024), 367.0 * double(kMiB)),
+        "low zone: the K/V a step reads where that is more than the home holds");
+}
+
+// UnifiedPlan::resident_values: the weights a decode layout placed by value, each on the device in its walk.
+void test_resident_values() {
+  BlockDrafterRig rig;
+  for (const uint64_t gib : {3, 16}) {
+    PlanRequest req = rig.request(1.0, 0, gib * kGiB);
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_decode_layout(req, req.work.post_ctx());
+    const std::string on = "resident values on " + std::to_string(gib) + " GiB";
+    check(p.ok && p.manifest, on + ": solved: " + p.error);
+    if (!p.manifest) return;
+    uint64_t valued = 0, held = 0, weights = 0;
+    bool resident = !p.resident_values.empty();
+    std::set<int> objects;
+    for (const ResidentValue& v : p.resident_values) {
+      const auto& o = p.manifest->objects[size_t(v.object)];
+      resident = resident && is_weight_object_kind(o.kind) && p.walk_plan.keep[size_t(v.object)] == Keep::resident &&
+                 v.saves >= 0.0 && objects.insert(v.object).second;
+      valued += o.bytes;
+    }
+    for (const auto& o : p.manifest->objects) {
+      if (!is_weight_object_kind(o.kind)) continue;
+      weights += o.bytes;
+      if (p.walk_plan.keep[size_t(o.id)] == Keep::resident) held += o.bytes;
+    }
+    check(resident && valued <= held, on + ": each a weight on the device, once");
+    if (gib == 16) check(held == weights && valued == held, on + ": every weight of the model");
+    req.work.rows = 2048;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    const UnifiedPlan prompt = planner.plan(req);
+    check(prompt.ok && prompt.phase == 0 && prompt.resident_values.empty(), on + ": none for a prompt's plan");
+  }
+}
+
+// plan::serves_alone on the rig's two layouts on 16 GiB, the drafted one with every weight on the device, against the
+// same with the drafter in host memory.
+void test_serves_alone() {
+  BlockDrafterRig rig;
+  const PlanRequest req = rig.request(1.0, 0, 16 * kGiB);
+  UnifiedPlanner planner;
+  PreparedLayout drafted, other;
+  drafted.plan = planner.solve_decode_layout(req, req.work.post_ctx());
+  check(drafted.plan.ok && drafted.plan.manifest, "serves alone: solved: " + drafted.plan.error);
+  if (!drafted.plan.manifest) return;
+  other.plan = drafted.plan;
+  for (const auto& o : other.plan.manifest->objects)
+    if (o.kind == ObjectKind::drafter_weights) other.plan.walk_plan.keep[size_t(o.id)] = Keep::host_read;
+  const auto quoted = [](double ms) {
+    PassRoomQuote q;
+    q.quoted = true;
+    q.pass_ms = ms;
+    return q;
+  };
+  check(serves_alone(drafted, {}, other), "serves alone: it holds all the other holds, no pass quoted");
+  other.pass = quoted(3.0);
+  check(!serves_alone(drafted, quoted(5.0), other) && serves_alone(drafted, quoted(3.0), other) &&
+            serves_alone(drafted, quoted(2.0), other),
+        "serves alone: only where the other class's pass costs no more against it");
+  check(!serves_alone(other, quoted(2.0), drafted) && !serves_alone(other, {}, drafted),
+        "serves alone: a layout that lacks the drafter does not serve the drafted replies");
+}
+
+// UnifiedPlanner::prepare_decode_layouts where the workload states prompt passes, on BlockDrafterRig against the rule
+// written out from the planner's pure functions, on a planner of its own: each class's layout on the whole budget,
+// quoted for its pass; where its replies' rounds are stated, the pass displaces weights and shedding some pays, solved
+// again on the budget less what the layout leaves free and sheds, the one a reply costs less in kept; then the drafted
+// one alone where it serves the other class as well.  Under the prior no pass is weighed and every first-output weight
+// prepares the same layouts. Last, the premise the charge rests on, by the planner's own pass model: a prompt whose
+// home is the cut layout copies less back after it, and still reads over the link before it what the cut gave up.
+void test_pass_room_layouts() {
+  BlockDrafterRig rig;
+  struct ByRule {
+    std::vector<PreparedLayout> layouts;  // round, plan, pass and passed_over
+    bool ok = false, cut = false, holds_all = false;
+    int dearer_at_end = 0;   // the cuts whose rounds cost more at the end of the served context
+    int no_room_at_end = 0;  // of them, those whose room no layout fits beside there
+    int room_past_end = 0;   // of those, the rooms as large as the budget there or larger
+    // Where the drafted layout holds all the other holds: its own class's pass against it, the other class's against
+    // it and against that class's own layout.
+    double own_pass_ms = 0.0, for_other_ms = 0.0, other_ms = 0.0;
+  };
+  const auto by_rule = [&](const PlanRequest& req, const Workload& w, uint64_t outside_manifest = 0) {
+    ByRule out;
+    UnifiedPlanner planner;
+    const int64_t post_ctx = req.work.post_ctx();
+    const uint64_t budget = req.state.budgets.device_bytes;
+    const PassCharge charge = pass_charge(w.sessions, w.first_output_weight, rig.hw);
+    std::array<std::function<PassRoomQuote(const UnifiedPlan&, int)>, kReplyClasses> quote_for;
+    out.ok = true;
+    for (const ReplyClass cls : {ReplyClass::drafted, ReplyClass::undrafted}) {
+      const int rows = std::min(w.prompt_rows[size_t(cls)], 4096), rounds = w.reply_rounds[size_t(cls)];
+      const int pass_rows = std::min(rows, req.state.max_prefill_rows);
+      PreparedLayout l;
+      l.round = class_round(w, cls);
+      PlanRequest at = req;
+      l.round.stamp(&at);
+      l.plan = planner.solve_decode_layout(at, post_ctx);
+      if (!l.plan.ok || !l.plan.manifest) return ByRule{};
+      ManifestRequest mr;
+      mr.phase = interfaces::ManifestPhase::prefill;
+      mr.order = ManifestOrder::pass_by_pass;
+      mr.pos_begin = req.work.pos_begin;
+      mr.context = req.work.max_ctx;
+      mr.session_id = req.work.session_id;
+      mr.speculation = true;
+      mr.kv_format = req.work.kv_format;
+      mr.expert_group = 1;
+      mr.round_rows = 1;
+      mr.rows = mr.pass_rows = 1;
+      const auto lo = std::make_shared<ResourceManifest>(rig.req.build_manifest(mr));
+      mr.rows = mr.pass_rows = rows;
+      const auto hi = std::make_shared<ResourceManifest>(rig.req.build_manifest(mr));
+      flyx::plan::KeySet read;
+      uint64_t read_bytes = 0;
+      for (const auto& step : hi->steps)
+        for (const auto& u : step.uses)
+          if (const auto& o = hi->objects[size_t(u.object)];  // the untied table's rows are gathered in place
+              is_weight_object_kind(o.kind) && o.kind != ObjectKind::embed_weights &&
+              read.insert(object_key_of(o)).second)
+            read_bytes += (o.bytes + kPoolSlotAlignment - 1) / kPoolSlotAlignment * kPoolSlotAlignment;
+      quote_for[size_t(cls)] = [=, &w](const UnifiedPlan& p, int reply_rounds) {
+        const PassFootprint f = pass_footprint(*lo, *hi, rows, p.resident_keys, req.state.held_granule_bytes);
+        PassRoomQuote q =
+            quote_pass_room(p, {}, read, read_bytes, low_zone_bytes(f, 0, pass_rows, pass_rows), budget, charge,
+                            reply_rounds, round_launches(w.sessions, p.shape.rows, rounds_share_launch(p)));
+        q.pass_rows = pass_rows;
+        return q;
+      };
+      const PassRoomQuote whole = quote_for[size_t(cls)](l.plan, rounds);
+      l.pass = whole;
+      std::vector<PassShedItem> items;
+      for (const ResidentValue& v : l.plan.resident_values) {
+        const auto& o = l.plan.manifest->objects[size_t(v.object)];
+        items.push_back({(o.bytes + kPoolSlotAlignment - 1) / kPoolSlotAlignment * kPoolSlotAlignment, v.saves,
+                         read.contains(object_key_of(o))});
+      }
+      const uint64_t past_room = whole.read_bytes - std::min(whole.read_bytes, whole.weight_room_bytes);
+      const PassShed shed = pass_room_shed(items, whole.displaced_bytes, past_room, charge, rounds,
+                                           round_launches(w.sessions, l.plan.shape.rows, rounds_share_launch(l.plan)));
+      if (rounds > 0 && shed.bytes > 0) {
+        const uint64_t kept = walk_device_need(l.plan.walk_result) - shed.bytes;
+        const uint64_t granule = req.state.held_granule_bytes;
+        DecodeLayoutRound cut = l.round;
+        cut.pass_room_mib = uint16_t((budget - kept + granule - 1) / granule * granule / kMiB);
+        PlanRequest there = req;
+        there.state.budgets.device_bytes = budget - uint64_t(cut.pass_room_mib) * kMiB;
+        l.round.stamp(&there);
+        UnifiedPlan solved = planner.solve_decode_layout(there, post_ctx);
+        if (solved.ok && solved.layout_hash != l.plan.layout_hash) {
+          PassRoomQuote quote = quote_for[size_t(cls)](solved, rounds);
+          if (quote.reply_ms < whole.reply_ms && req.work.max_ctx > post_ctx) {
+            // A round costs what it costs here or, where that is more, at the end of the served context.
+            const auto exec_at_end = [&](uint64_t device_bytes, bool must_fit) {
+              PlanRequest end = there;
+              end.state.budgets.device_bytes = device_bytes;
+              const UnifiedPlan p = planner.solve_decode_layout(end, req.work.max_ctx, /*use_cache=*/false);
+              const bool fits = !must_fit || walk_device_need(p.walk_result) <= device_bytes;
+              return p.ok && fits ? p.exec_ms : std::numeric_limits<double>::infinity();
+            };
+            const double whole_end = exec_at_end(budget - outside_manifest, false);
+            const uint64_t cut_budget = there.state.budgets.device_bytes;
+            const double cut_end = exec_at_end(cut_budget - std::min(cut_budget - 1, outside_manifest), true);
+            const bool no_place = std::isfinite(whole_end) && !std::isfinite(cut_end);
+            out.no_room_at_end += no_place;
+            out.room_past_end += no_place && cut_budget <= outside_manifest;
+            const double dearer = std::isfinite(whole_end) ? l.plan.exec_ms + (cut_end - whole_end) : 0.0;
+            if (dearer > solved.exec_ms) {
+              quote.reply_ms += double(rounds) *
+                                double(round_launches(w.sessions, solved.shape.rows, rounds_share_launch(solved))) *
+                                (dearer - solved.exec_ms);
+              ++out.dearer_at_end;
+            }
+          }
+          const bool pays = quote.reply_ms < whole.reply_ms;
+          l.passed_over = pays ? whole : quote;
+          if (pays) {
+            l.pass = quote;
+            l.round = cut;
+            l.plan = std::move(solved);
+            out.cut = true;
+          }
+        }
+      }
+      out.layouts.push_back(std::move(l));
+    }
+    out.holds_all = holds_all_of(out.layouts[0].plan, out.layouts[1].plan);
+    out.own_pass_ms = out.layouts[0].pass.pass_ms;
+    out.for_other_ms = quote_for[1](out.layouts[0].plan, 0).pass_ms;
+    out.other_ms = out.layouts[1].pass.pass_ms;
+    if (out.holds_all && out.for_other_ms <= out.other_ms) out.layouts.pop_back();
+    return out;
+  };
+  const auto same_quote = [](const PassRoomQuote& a, const PassRoomQuote& b) {
+    return a.quoted == b.quoted && a.pass_rows == b.pass_rows && a.weight_bytes == b.weight_bytes &&
+           a.read_bytes == b.read_bytes && a.weight_room_bytes == b.weight_room_bytes &&
+           a.displaced_bytes == b.displaced_bytes && a.link_read_bytes == b.link_read_bytes &&
+           a.pass_ms == b.pass_ms && a.reply_ms == b.reply_ms;
+  };
+  const auto as_by_rule = [&](const std::vector<PreparedLayout>& got, const ByRule& want) {
+    bool same = want.ok && got.size() == want.layouts.size();
+    for (size_t i = 0; same && i < got.size(); ++i) {
+      const PreparedLayout &a = got[i], &b = want.layouts[i];
+      same = a.round == b.round && a.plan.layout_hash == b.plan.layout_hash && same_quote(a.pass, b.pass) &&
+             same_quote(a.passed_over, b.passed_over) && a.move_ms.size() == got.size();
+    }
+    return same;
+  };
+  const auto prepare = [&](UnifiedPlanner& planner, const PlanRequest& req, const Workload& w) {
+    const int64_t post_ctx = req.work.post_ctx();
+    return planner.prepare_decode_layouts(req, post_ctx, planner.solve_decode_layout(req, post_ctx), w,
+                                          rig.rounds(req), 64, nullptr);
+  };
+  const Workload prior = workload_prior(true, 7, {3, 7, 15}, 0.0);
+  const auto request = [&](uint64_t budget) {
+    PlanRequest r = rig.request(1.0, 0, budget);
+    class_round(prior, ReplyClass::drafted).stamp(&r);
+    return r;
+  };
+  const auto unquoted = [](const std::vector<PreparedLayout>& layouts) {
+    return std::none_of(layouts.begin(), layouts.end(), [](const PreparedLayout& l) {
+      return l.pass.quoted || l.passed_over.quoted || l.round.pass_room_mib != 0;
+    });
+  };
+  const auto same_layouts = [](const std::vector<PreparedLayout>& a, const std::vector<PreparedLayout>& b) {
+    bool same = a.size() == b.size();
+    for (size_t i = 0; same && i < a.size(); ++i)
+      same = a[i].round == b[i].round && a[i].plan.ok && b[i].plan.ok &&
+             a[i].plan.layout_hash == b[i].plan.layout_hash && a[i].plan.exec_ms == b[i].plan.exec_ms &&
+             bytes_off_gpu(a[i].plan) == bytes_off_gpu(b[i].plan) &&
+             holds_weights_and_kv(a[i].plan) == holds_weights_and_kv(b[i].plan) &&
+             a[i].prices.ms == b[i].prices.ms && a[i].prices.lookup_ms == b[i].prices.lookup_ms &&
+             a[i].together.ms == b[i].together.ms && a[i].together.lookup_ms == b[i].together.lookup_ms &&
+             a[i].move_ms == b[i].move_ms;
+    return same;
+  };
+
+  Workload stated = prior;
+  stated.prompt_rows = {2048, 1024};
+  stated.reply_rounds = {1, 1};
+  uint64_t budget = 3 * kGiB;
+  ByRule rule;
+  for (; budget >= 1536 * kMiB; budget -= 256 * kMiB) {
+    rule = by_rule(request(budget), stated);
+    if (rule.ok && rule.cut) break;
+  }
+  check(rule.ok && rule.cut, "pass room: the rule cuts a layout at 3 GiB or below, down to 1.5 GiB");
+  if (!rule.ok || !rule.cut) return;
+  const std::string at = " at " + std::to_string(budget / kMiB) + " MiB";
+  const PlanRequest req = request(budget);
+  for (const PreparedLayout& l : rule.layouts)
+    std::printf("  pass room%s, %s: %d MiB; %.1f MiB displaced, %.1f MiB read over the link, a reply %.3f cost-ms; "
+                "passed over (%d): %.1f, %.1f, %.3f\n",
+                at.c_str(), l.round.cls == ReplyClass::drafted ? "drafted" : "undrafted", int(l.round.pass_room_mib),
+                double(l.pass.displaced_bytes) / double(kMiB), double(l.pass.link_read_bytes) / double(kMiB),
+                l.pass.reply_ms, int(l.passed_over.quoted), double(l.passed_over.displaced_bytes) / double(kMiB),
+                double(l.passed_over.link_read_bytes) / double(kMiB), l.passed_over.reply_ms);
+
+  // Under the prior, at every weight, no pass and the layouts of weight 0.
+  UnifiedPlanner prior_planner;
+  const std::vector<PreparedLayout> under_prior = prepare(prior_planner, req, prior);
+  check(!under_prior.empty() && unquoted(under_prior), "pass room" + at + ": the prior weighs no pass");
+  for (const uint64_t on : {budget, 16 * kGiB}) {
+    const PlanRequest r = request(on);
+    UnifiedPlanner zero;
+    const std::vector<PreparedLayout> at_zero = prepare(zero, r, prior);
+    check(at_zero.size() == (on == budget ? 2u : 1u),
+          "pass room on " + std::to_string(on / kMiB) + " MiB: the prior's layouts, " + std::to_string(at_zero.size()));
+    for (const double weight : {plan::kChatFirstOutputWeight, plan::kMaxFirstOutputWeight}) {
+      UnifiedPlanner planner;
+      const std::vector<PreparedLayout> got = prepare(planner, r, workload_prior(true, 7, {3, 7, 15}, weight));
+      check(unquoted(at_zero) && unquoted(got) && same_layouts(at_zero, got) &&
+                start_layout(at_zero, rig.rounds(r)) == start_layout(got, rig.rounds(r)),
+            "pass room on " + std::to_string(on / kMiB) + " MiB: the prior at weight " + std::to_string(weight) +
+                ", the layouts, prices, moves and start of weight 0");
+    }
+  }
+
+  UnifiedPlanner planner;
+  const std::vector<PreparedLayout> got = prepare(planner, req, stated);
+  check(as_by_rule(got, rule), "pass room" + at + ": prompts of 2,048 and 1,024 rows, the rule's layouts and quotes");
+  Workload by_first_output = stated;
+  by_first_output.first_output_weight = plan::kMaxFirstOutputWeight;
+  UnifiedPlanner first_output;
+  check(as_by_rule(prepare(first_output, req, by_first_output), by_rule(req, by_first_output)),
+        "pass room" + at + ": the most a first output may weigh, the rule's");
+
+  Workload long_replies = stated;
+  long_replies.reply_rounds = {1000, 1000};
+  UnifiedPlanner long_planner;
+  const std::vector<PreparedLayout> for_long = prepare(long_planner, req, long_replies);
+  check(as_by_rule(for_long, by_rule(req, long_replies)) && same_layouts(for_long, under_prior) &&
+            for_long[0].pass.quoted,
+        "pass room" + at + ": replies of 1,000 rounds, every resident worth its copy back: the prior's layouts");
+  Workload short_prompts = stated;
+  short_prompts.prompt_rows = {256, 256};
+  PlanRequest roomed = req;
+  roomed.work.bound_pass_rows = 2048;
+  UnifiedPlanner short_planner, roomed_planner;
+  check(unquoted(prepare(short_planner, req, short_prompts)) && unquoted(prepare(roomed_planner, roomed, stated)),
+        "pass room" + at + ": prompts below the shaped width, or within the room sessions keep, weigh no pass");
+  const PlanRequest roomy = request(16 * kGiB);
+  UnifiedPlanner roomy_planner;
+  const std::vector<PreparedLayout> lone = prepare(roomy_planner, roomy, stated);
+  check(lone.size() == 1 && lone[0].pass.quoted && lone[0].pass.displaced_bytes == 0 &&
+            lone[0].round.pass_room_mib == 0 && !lone[0].passed_over.quoted,
+        "pass room on 16 GiB: nothing displaced, no room, one layout");
+
+  // Three sessions, their rounds more than one launch: held up together, a reply's rounds worth as many launches.
+  int cut_together = 0;
+  for (const int reply_rounds : {1, 8, 32, 128}) {
+    Workload together = stated;
+    together.sessions = 3;
+    together.reply_rounds = {reply_rounds, reply_rounds};
+    PlanRequest r = req;
+    class_round(together, ReplyClass::drafted).stamp(&r);
+    const ByRule want = by_rule(r, together);
+    UnifiedPlanner three;
+    check(as_by_rule(prepare(three, r, together), want), "pass room" + at + ": three sessions, replies of " +
+                                                             std::to_string(reply_rounds) + " rounds, the rule's");
+    cut_together += want.cut;
+  }
+  check(cut_together > 0 && cut_together < 4,
+        "pass room" + at + ": three sessions, the shorter replies cut a layout and the longer none (" +
+            std::to_string(cut_together) + " of 4)");
+
+  // The room stays as the context fills.  Where the K/V takes the bytes that made it free, on a long context or by what
+  // the session maps outside the manifest, its rounds cost what they cost there: one that no longer pays is not left.
+  {
+    int cut_long = 0, dearer = 0, given_up = 0, given_up_outside = 0;
+    bool as_ruled = true;
+    for (const int max_ctx : {8192, 65536, 262144})
+      for (uint64_t on = 1536 * kMiB; on <= 4608 * kMiB; on += 512 * kMiB) {
+        PlanRequest r = request(on);
+        r.work.max_ctx = max_ctx;
+        Workload w = stated;
+        w.reply_rounds = {16, 16};
+        const ByRule alone = by_rule(r, w);
+        if (!alone.ok) continue;
+        PlanRequest more = r;
+        const uint64_t outside = 384 * kMiB;
+        more.kv_outside_manifest = [=](int64_t end) { return end >= max_ctx ? 64 * kMiB + outside : 64 * kMiB; };
+        const ByRule beside = by_rule(more, w, outside);
+        UnifiedPlanner on_long, with_outside;
+        as_ruled = as_ruled && as_by_rule(prepare(on_long, r, w), alone) &&
+                   as_by_rule(prepare(with_outside, more, w), beside);
+        cut_long += alone.cut;
+        dearer += alone.dearer_at_end;
+        given_up += alone.dearer_at_end > 0 && !alone.cut;
+        given_up_outside += alone.cut && !beside.cut;
+      }
+    std::printf("  pass room, the served context's end: %d cut, %d dearer there, %d given up, %d by the K/V outside "
+                "the manifest\n", cut_long, dearer, given_up, given_up_outside);
+    check(as_ruled, "pass room: contexts of 8,192 to 262,144 tokens, with K/V outside the manifest and without: the "
+                    "rule's, a round at the dearer of the context's two positions");
+    check(cut_long > 0 && dearer > 0 && given_up > 0 && given_up_outside > 0,
+          "pass room: a room kept, one dearer at the end of the context, one given up for it, one for the K/V outside "
+          "the manifest");
+
+    // Where the K/V outside the manifest leaves no layout a place beside the room at the end of the context, the room
+    // is not left, whether the budget there still holds the room itself or not.
+    int no_room = 0, past_budget = 0, left = 0;
+    as_ruled = true;
+    for (uint64_t on = 1536 * kMiB; on <= 4608 * kMiB; on += 512 * kMiB)
+      for (uint64_t rest = 128 * kMiB; rest <= 1024 * kMiB; rest += 128 * kMiB) {
+        PlanRequest r = request(on);
+        r.work.max_ctx = 8192;
+        const uint64_t outside = on - rest;
+        r.kv_outside_manifest = [=](int64_t end) { return end >= 8192 ? outside : 0; };
+        Workload w = stated;
+        w.reply_rounds = {16, 16};
+        const ByRule want = by_rule(r, w, outside);
+        if (!want.ok || want.no_room_at_end == 0) continue;
+        no_room += want.no_room_at_end;
+        past_budget += want.room_past_end;
+        left += want.cut;
+        UnifiedPlanner filled;
+        as_ruled = as_ruled && as_by_rule(prepare(filled, r, w), want);
+      }
+    std::printf("  pass room, no place for it at the served context's end: %d rooms, %d of them past the budget there; "
+                "%d loads leave another\n", no_room, past_budget, left);
+    check(past_budget > 0 && no_room > past_budget && as_ruled,
+          "pass room: a room that does not fit at the end of the context is not left");
+  }
+
+  // A session whose kernels take 2,048 rows: a prompt of 4,096 quoted at the pass it runs.
+  {
+    PlanRequest narrow = req;
+    narrow.state.max_prefill_rows = 2048;
+    Workload wide_prompts = stated;
+    wide_prompts.prompt_rows = {4096, 4096};
+    UnifiedPlanner narrow_planner;
+    const std::vector<PreparedLayout> quoted = prepare(narrow_planner, narrow, wide_prompts);
+    check(as_by_rule(quoted, by_rule(narrow, wide_prompts)) && quoted[0].pass.pass_rows == 2048,
+          "pass room" + at + ": kernels of 2,048 rows, a 4,096-row prompt quoted at a pass of 2,048");
+  }
+
+  // The embedding table, the least valuable weight, held on a budget that holds every weight: the pass gathers its
+  // rows from the host copy, so the layout that gives it up reads no more over the link.
+  {
+    const auto holds_table = [](const UnifiedPlan& p) {
+      return std::any_of(p.manifest->objects.begin(), p.manifest->objects.end(), [&](const auto& o) {
+        return o.kind == ObjectKind::embed_weights && p.walk_plan.keep[size_t(o.id)] == Keep::resident;
+      });
+    };
+    bool given_up = false;
+    for (uint64_t on = 5 * kGiB; on >= 3 * kGiB && !given_up; on -= 64 * kMiB) {
+      const PlanRequest r = request(on);
+      UnifiedPlanner whole_planner, cut_planner;
+      const UnifiedPlan whole = whole_planner.solve_decode_layout(r, r.work.post_ctx());
+      if (!whole.ok || !holds_table(whole)) continue;
+      const std::vector<PreparedLayout> cut = prepare(cut_planner, r, stated);
+      if (cut[0].round.pass_room_mib == 0 || holds_table(cut[0].plan)) continue;
+      given_up = true;
+      const std::string there = "pass room on " + std::to_string(on / kMiB) + " MiB: ";
+      std::printf("  %sthe embedding table given up, %.1f MiB read over the link against %.1f, %.3f cost-ms against "
+                  "%.3f\n",
+                  there.c_str(), double(cut[0].pass.link_read_bytes) / double(kMiB),
+                  double(cut[0].passed_over.link_read_bytes) / double(kMiB), cut[0].pass.reply_ms,
+                  cut[0].passed_over.reply_ms);
+      check(as_by_rule(cut, by_rule(r, stated)), there + "the rule's, the embedding table given up");
+      check(cut[0].pass.link_read_bytes <= cut[0].passed_over.link_read_bytes &&
+                cut[0].pass.displaced_bytes < cut[0].passed_over.displaced_bytes,
+            there + "without the table less is copied back and no more read over the link");
+    }
+    // Every weight held on 16 GiB: the table is among those the pass reads only where its host copy is pageable, or
+    // where a step reads it whole (a tied head).
+    const auto pass_reads = [&](const PlanRequest& r) {
+      UnifiedPlanner all_planner;
+      return prepare(all_planner, r, stated)[0].pass.read_bytes;
+    };
+    PlanRequest pinned = request(16 * kGiB);
+    pinned.state.host_tiers_fixed = true;
+    PlanRequest pageable = pinned, tied = pinned;
+    for (const auto& o : under_prior[0].plan.manifest->objects)
+      if (o.kind == ObjectKind::embed_weights) pageable.state.fixed_host_pageable_keys.insert(object_key_of(o));
+    tied.build_manifest = [&](const ManifestRequest& mr) {
+      ResourceManifest m = rig.req.build_manifest(mr);
+      for (const auto& o : m.objects) {
+        if (o.kind != ObjectKind::embed_weights) continue;
+        interfaces::StepUse whole;
+        whole.object = o.id;
+        whole.bytes = o.bytes;
+        m.steps.back().uses.push_back(whole);
+      }
+      return m;
+    };
+    const uint64_t gathered = pass_reads(pinned);
+    check(gathered > 0 && pass_reads(pageable) == gathered + 500 * kMiB && pass_reads(tied) == gathered + 500 * kMiB,
+          "pass room on 16 GiB: the table counts among the pass's reads from pageable memory or for a tied head alone");
+    check(given_up, "pass room: a budget from 5 GiB down to 3 where the drafted layout gives up the embedding table");
+  }
+
+  // The drafted layout holds all the other holds.  Where its draft parts, which no pass reads, make the other class's
+  // pass displace more, both stay; where that pass costs the same against either, it is alone, however much its own
+  // class's wider pass displaces.  Replies whose rounds are not stated: no layout is cut.
+  {
+    bool apart = false, alone = false;
+    Workload no_rounds = stated;
+    no_rounds.reply_rounds = {0, 0};
+    for (uint64_t on = 5 * kGiB; on >= 3 * kGiB && !(apart && alone); on -= 64 * kMiB) {
+      const PlanRequest r = request(on);
+      const ByRule want = by_rule(r, no_rounds);
+      if (!want.ok || !want.holds_all) continue;
+      const bool costs_more = want.for_other_ms > want.other_ms;
+      const bool own_costs_more = want.own_pass_ms > want.other_ms;
+      if (!(costs_more && !apart) && !(!costs_more && own_costs_more && !alone)) continue;
+      (costs_more ? apart : alone) = true;
+      UnifiedPlanner stated_planner, unstated;
+      const std::vector<PreparedLayout> l = prepare(stated_planner, r, no_rounds);
+      const std::string there = "pass room on " + std::to_string(on / kMiB) + " MiB: ";
+      std::printf("  %sthe undrafted class's pass %.3f cost-ms against the drafted layout, %.3f against its own; the "
+                  "drafted class's %.3f\n",
+                  there.c_str(), want.for_other_ms, want.other_ms, want.own_pass_ms);
+      check(l.size() == (costs_more ? 2u : 1u) && as_by_rule(l, want),
+            there + (costs_more ? "the drafted layout holds all, the other class's pass costs more against it: two"
+                                : "the drafted layout holds all, the other class's pass costs no more: one"));
+      check(prepare(unstated, r, prior).size() == 1, there + "no pass stated: one");
+    }
+    check(apart && alone, "pass room: budgets from 5 GiB down to 3 where the other class's pass keeps two layouts and "
+                          "where it leaves one");
+  }
+
+  // The cut's stamp on a fresh request finds the layout in the planner's cache, and a prompt stamped with it returns
+  // to it.
+  for (const PreparedLayout& l : got) {
+    if (l.round.pass_room_mib == 0) continue;
+    const std::string cls = l.round.cls == ReplyClass::drafted ? " drafted" : " undrafted";
+    PlanRequest again = request(budget);
+    l.round.stamp(&again);
+    const uint64_t misses = planner.decode_layout_cache_misses();
+    check(planner.solve_decode_layout(again, again.work.post_ctx()).layout_hash == l.plan.layout_hash &&
+              planner.decode_layout_cache_misses() == misses,
+          "pass room" + at + cls + ": the cut's stamp names the cut, solved once");
+    const auto prompt = [&](DecodeLayoutRound round) {
+      PlanRequest r = request(budget);
+      round.stamp(&r);
+      r.work.rows = 2048;
+      r.work.pos_begin = 0;
+      r.work.is_decode_round = false;
+      return planner.plan(r);
+    };
+    DecodeLayoutRound whole = l.round;
+    whole.pass_room_mib = 0;
+    const UnifiedPlan to_whole = prompt(whole), to_cut = prompt(l.round);
+    check(to_whole.ok && to_cut.ok && planner.decode_layout_cache_misses() == misses,
+          "pass room" + at + cls + ": prompts planned with either home, no layout solved again");
+    std::printf("  pass room%s%s: a 2,048-row prompt to the whole layout: exec %.4f ms, move back %.4f ms; to the cut: "
+                "exec %.4f ms, move back %.4f ms\n",
+                at.c_str(), cls.c_str(), to_whole.exec_ms, to_whole.move_to_decode_ms, to_cut.exec_ms,
+                to_cut.move_to_decode_ms);
+    check(to_cut.move_to_decode_ms < to_whole.move_to_decode_ms,
+          "pass room" + at + cls + ": the move back to the cut is shorter");
+    // Read bytes the whole layout held past the pass's room and the cut gave up: had the cut spared the pass their
+    // reads, it would run a link's time less a device's faster for each.  It gains less than half of that.
+    const PassRoomQuote& of_whole = l.passed_over;
+    const uint64_t past_room = of_whole.read_bytes - std::min(of_whole.read_bytes, of_whole.weight_room_bytes);
+    const uint64_t read_less = of_whole.read_bytes - std::min(of_whole.read_bytes, l.pass.read_bytes);
+    const uint64_t given_up = std::min(read_less, past_room);
+    const double spared_ms =
+        (1.0 / rig.hw.pcie_h2d_bytes_per_ms - 1.0 / rig.hw.gpu_hbm_bytes_per_ms) * double(given_up);
+    std::printf("  pass room%s%s: %.1f MiB of the pass's reads past its room given up: %.4f ms had it spared them\n",
+                at.c_str(), cls.c_str(), double(given_up) / double(kMiB), spared_ms);
+    check(to_cut.exec_ms >= to_whole.exec_ms - 0.5 * spared_ms,
+          "pass room" + at + cls + ": the cut does not spare the pass the reads of what it gives up");
+  }
 }
 
 // The objective: a request's own weight, else its own kind's, else the load's weight, else the load's kind's, and
@@ -4235,6 +5004,16 @@ int main(int argc, char** argv) {
   test_workload_prior();
   test_prepared_rates();
   test_prepared_decode_layouts();
+  test_decode_home_budgets();
+  test_bound_layout_fits_beside_the_room();
+  test_round_launches();
+  test_pass_charge();
+  test_pass_room_shed();
+  test_quote_pass_room();
+  test_pass_low_zone();
+  test_resident_values();
+  test_serves_alone();
+  test_pass_room_layouts();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_pass_manifests_on_threads();
   test_long_prompt_layer_major();

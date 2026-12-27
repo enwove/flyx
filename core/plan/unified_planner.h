@@ -125,6 +125,9 @@ struct WorkBatch {
   // Rows of the widest prompt pass a sequence's workspace holds on the bound decode layout (flyx_seq_limits'
   // bound_rows; 0: none): a decode plan's pageable expert stage covers such a pass's routed groups too.
   int bound_pass_rows = 0;
+  // Device bytes of the decode budget its decode layout leaves to a prompt pass (DecodeLayoutRound::pass_room_mib; 0:
+  // none): read only where a decode layout is solved, keyed or fitted (decode_home_budgets).
+  uint64_t pass_room_bytes = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
@@ -285,6 +288,12 @@ struct RuntimeStateSnapshot {
   KeySet other_phase_off_gpu_keys;
 };
 
+// A weight a decode layout holds on the device for what it saves a round.
+struct ResidentValue {
+  int object = -1;     // its manifest object
+  double saves = 0.0;  // ms a round per byte held (the placement's density; 0: held as its host copy is pageable)
+};
+
 // Complete output of UnifiedPlanner::plan(): residency, 2D shape, per-object locations, and cost breakdown.
 struct UnifiedPlan {
   bool ok = false;
@@ -321,6 +330,7 @@ struct UnifiedPlan {
   KeySet off_gpu_keys;
   // The walk's device peak; a decode plan's with its dense ring in place of the walk's arena share.
   uint64_t held_peak_bytes = 0;
+  std::vector<ResidentValue> resident_values;  // a decode plan's weights placed by value (none for a prefill plan)
   // A decode plan's dense ring as the planner prices it (dense_offload.h decode_ring_bytes: a slot for the largest lead
   // and one for the largest rest of the streamed dense objects and CPU layers' rests it carries; PlanAllocator places
   // that size in the pool as the plan's stream arena); 0 without one.
@@ -386,6 +396,13 @@ bool holds_every_layer(const UnifiedPlan& plan);
 // flyx_res_pass_plan::round_graphs.  A plan not solved shares none and captures none.
 bool rounds_share_launch(const UnifiedPlan& plan);
 uint32_t round_graph_bits(const UnifiedPlan& plan);
+// The sessions whose rounds of `round_rows` rows go out in one launch: as many as a launch of FLYX_MAX_ROWS rows holds
+// where the layout's rounds share a launch (rounds_share_launch), else one.
+inline int rounds_per_launch(int round_rows, bool shares_launch) {
+  return shares_launch ? std::max(1, FLYX_MAX_ROWS / round_rows) : 1;
+}
+// The launches one round of each of `sessions` sessions takes.
+int round_launches(int sessions, int round_rows, bool shares_launch);
 // The bytes a plan's rounds read over the link or leave to the CPU: its layers' weights, the head and its drafters'
 // weights not resident on the device, and its K/V caches read exactly from host memory.  Not the embedding table: a
 // round reads a row of it a token, from host memory as fast.  The plan carries its manifest.
@@ -453,6 +470,9 @@ struct PlanRequest {
   // dropped, a hand plan is refused, a cached plan of it is not served), never state.budgets in its place.  Unset:
   // state.budgets serve every shape.
   BudgetForShapeQueryFn budget_for_shape;
+  // The device bytes the session's K/V outside the manifest takes at `end` positions (the decode budgets lack those at
+  // the work's end already).  Unset: none.
+  std::function<uint64_t(int64_t end)> kv_outside_manifest;
   const HandPlan* hand_plan_override = nullptr;  // optional --resource-plan-file override
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
@@ -472,6 +492,27 @@ struct PlanRequest {
   // pass touches: PromptTouchTable::version): a prompt manifest or plan made at another revision is not reused.
   uint64_t manifest_revision = 0;
 };
+
+// The budgets a decode layout of `req` is solved, keyed and fitted against: its decode budgets (else its budgets), the
+// device's less the room it leaves a prompt pass (WorkBatch::pass_room_bytes) where the device holds more than that
+// room; an unbounded device (0) stays unbounded.  A prompt pass's own budgets keep the whole decode budget.
+PrefillBudgets decode_home_budgets(const PlanRequest& req);
+
+// The rows of the width ranking's widest geometry manifest for a prompt of `rows` rows.
+int pass_geometry_rows(const PlanRequest& req, int rows);
+// A prompt pass's low-zone terms from its pass-major manifests at one row (`lo`) and at `hi_rows` rows (`hi`, more than
+// one): workspace and row results as a base and a slope a row, the widest consecutive steps' weight reads, the most K/V
+// a step reads, the K/V and recurrent objects' committed bytes at `granule`, and of those the bytes whose keys
+// `home_resident` lacks.
+struct PassFootprint {
+  double ws_base = 0.0, ws_per_row = 0.0, act_base = 0.0, act_per_row = 0.0;  // bytes, bytes a row
+  uint64_t weight_pair_bytes = 0, kv_step_bytes = 0, kv_bytes = 0, kv_off_home_bytes = 0;
+};
+PassFootprint pass_footprint(const interfaces::ResourceManifest& lo, const interfaces::ResourceManifest& hi,
+                             int hi_rows, const KeySet& home_resident, uint64_t granule);
+// Eq 1 [bytes], what a prompt pass takes of its budget before it keeps a weight: carried + weight pair + workspace at
+// `kernel_rows` + row results at `pass_rows` + the K/V on the device.
+double low_zone_bytes(const PassFootprint& f, uint64_t carried_prefill_bytes, int pass_rows, int kernel_rows);
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
 uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, const WalkPlan& wp,
@@ -591,26 +632,37 @@ inline ReplyClass reply_class(const WorkBatch& w) { return expected_class(w.spec
 // What a load's replies are made of, as far as a decode layout is solved for it: the load's prior (workload_prior),
 // the sessions as measured once the layouts for them pay their move (Engine::weigh_decode_layouts).
 struct Workload {
-  std::array<int, kReplyClasses> round_width{};  // the drafts a round of each class verifies (WorkBatch::round_width)
-  int sessions = 1;                              // decoding together (RuntimeStateSnapshot::decode_sessions)
+  std::array<int, kReplyClasses> round_width{};   // the drafts a round of each class verifies (WorkBatch::round_width)
+  int sessions = 1;                               // decoding together (RuntimeStateSnapshot::decode_sessions)
+  std::array<int, kReplyClasses> prompt_rows{};   // the rows a reply's prompt pass adds (0: no pass weighed)
+  std::array<int, kReplyClasses> reply_rounds{};  // the decode rounds a reply takes (0: not known)
+  double first_output_weight = 0.0;               // its replies' ReplyObjective::first_output_weight
   bool operator==(const Workload&) const = default;
 };
 // The workload a load starts from, whoever reads its replies (every WorkloadKind): one session; its expected class's
 // round the one the load expects (`expected_width`: Engine::compute_unified_decode_round_width, 0 without a drafter);
 // where it drafts, the others' a lookup of the most drafts a launch of FLYX_MAX_ROWS rows holds (`lookup_widths`:
-// Plans::given_widths; none below FLYX_MAX_ROWS: plain decoding's 0).
-Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths);
+// Plans::given_widths; none below FLYX_MAX_ROWS: plain decoding's 0); `first_output_weight` its replies'.  It states no
+// prompt pass.
+Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths,
+                        double first_output_weight);
 
-// What a decode layout is solved for: its class, the drafts its round verifies, the sessions decoding together.  Eight
-// bytes: an engine keeps the one decoding is in in one lock-free atomic.
+// The unit a decode layout's room for a prompt pass is stated in (DecodeLayoutRound::pass_room_mib): a MiB, of which
+// a room of whole pool granules (2 MiB, or the device's own) is a whole number.
+inline constexpr uint64_t kPassRoomUnitBytes = uint64_t(1) << 20;
+
+// What a decode layout is solved for: its class, the drafts its round verifies, the sessions decoding together, the
+// room it leaves a prompt pass.  Eight bytes: an engine keeps the one decoding is in in one lock-free atomic.
 struct DecodeLayoutRound {
   int32_t sessions = 1;
-  int16_t round_width = 0;
+  int8_t round_width = 0;  // a round holds at most FLYX_MAX_ROWS rows
   ReplyClass cls = ReplyClass::drafted;
+  uint16_t pass_room_mib = 0;  // of the decode budget, left to a prompt pass (kPassRoomUnitBytes)
   double draft_share() const { return cls == ReplyClass::drafted ? 1.0 : 0.0; }
   void stamp(WorkBatch* work) const {
     work->round_width = round_width;
     work->draft_share = draft_share();
+    work->pass_room_bytes = uint64_t(pass_room_mib) * kPassRoomUnitBytes;
   }
   void stamp(PlanRequest* req) const {
     stamp(&req->work);
@@ -619,8 +671,66 @@ struct DecodeLayoutRound {
   bool operator==(const DecodeLayoutRound&) const = default;
 };
 static_assert(sizeof(DecodeLayoutRound) == 8 && std::is_trivially_copyable_v<DecodeLayoutRound>);
-// The round the layout of `cls` is solved for under `workload`.
+// The round the layout of `cls` is solved for under `workload`, on the whole decode budget.
 DecodeLayoutRound class_round(const Workload& workload, ReplyClass cls);
+
+// What a prompt pass's bytes cost a reply by the objective [ms a byte]: one the move home copies back after the first
+// output holds up the `sessions` decoding together; one the pass reads over the link rather than from the device holds
+// them up before it, the prompting reply's first output weighing 1 + first_output_weight.
+struct PassCharge {
+  double back = 0.0;  // sessions / link
+  double read = 0.0;  // (sessions + first_output_weight) x (1/link - 1/device), at least 0
+};
+PassCharge pass_charge(int sessions, double first_output_weight, const HardwareSpeeds& speeds);
+
+// What a decode layout that keeps a prompt pass's room costs, where it is entered (`ms`) or at the end of the served
+// context, the more: there, what the room adds to the layout that keeps none (`end_extra_ms`) on that one's price where
+// it is entered (`without_ms`).  The K/V takes the bytes both leave unused at the start.
+inline double dearer_position_ms(double ms, double without_ms, double end_extra_ms) {
+  return std::max(ms, without_ms + end_extra_ms);
+}
+
+// A prompt pass against a decode layout (UnifiedPlanner::prepare_decode_layouts).
+struct PassRoomQuote {
+  bool quoted = false;
+  int pass_rows = 0;               // the rows of the pass quoted
+  uint64_t weight_bytes = 0;       // the layout's pool weights
+  uint64_t read_bytes = 0;         // of them, those the pass reads (`read_weights`)
+  uint64_t weight_room_bytes = 0;  // what the pass's budget keeps for weights beside its low zone (low_zone_bytes)
+  uint64_t displaced_bytes = 0;    // of the pool weights, those that room does not hold: copied back
+  uint64_t link_read_bytes = 0;    // the pass's weight reads it does not keep: over the link
+  double pass_ms = 0.0;            // what the two cost a reply (PassCharge)
+  // pass_ms and the reply's rounds (0: rounds not stated) at the layout's exec_ms, those of a layout that leaves the
+  // pass room at the dearer of the context's two positions (dearer_position_ms).
+  double reply_ms = 0.0;
+};
+// `layout`'s quote: its pool weights (resident weight objects whose keys `session_resident` lacks), those whose keys
+// are in `read_weights` (those the pass copies to the device where it does not keep them), against `pass_read_bytes`
+// (all such weights' bytes), `low_zone` [bytes] and `pass_budget` [bytes; 0: not quoted].  The pass keeps the weights
+// it reads first, and reads over the link every one it does not keep, whether the layout lacks it or the pass displaced
+// it.  reply_ms counts `reply_rounds` x `launches` rounds of the layout's exec_ms.
+PassRoomQuote quote_pass_room(const UnifiedPlan& layout, const KeySet& session_resident, const KeySet& read_weights,
+                              uint64_t pass_read_bytes, double low_zone, uint64_t pass_budget,
+                              const PassCharge& charge, int reply_rounds, int launches);
+
+// A pool weight a decode layout may give up for the room: its bytes, what it saves a round per byte, whether the pass
+// reads it (quote_pass_room's `read_weights`).
+struct PassShedItem {
+  uint64_t bytes = 0;
+  double saves = 0.0;
+  bool read = true;
+};
+struct PassShed {
+  uint64_t bytes = 0;     // to shed
+  double saves_ms = 0.0;  // what that saves a reply [ms by the objective]
+};
+// The bytes a layout should shed for a pass displacing `displaced` of its weights, `past_room` of the bytes the pass
+// reads lying past its room: the prefix of `items`, least `saves` first (none saving nothing), that saves a reply most:
+// charge.back a byte spared the copy back, less charge.read a read byte shed past `past_room`, less what the byte saved
+// in reply_rounds x launches rounds.  Bytes past `displaced` are not counted: the layout solved in the room refills
+// them.  {0, 0} where nothing pays.
+PassShed pass_room_shed(std::vector<PassShedItem> items, uint64_t displaced, uint64_t past_room,
+                        const PassCharge& charge, int reply_rounds, int launches);
 
 // A decode layout the planner prepared (UnifiedPlanner::prepare_decode_layouts).
 struct PreparedLayout {
@@ -629,7 +739,13 @@ struct PreparedLayout {
   LayoutRoundPrices prices;     // a session's rounds: what the chooser's costs start from in it (empty: not priced)
   LayoutRoundPrices together;   // the rounds of round.sessions decoding together: what its rate is weighed by
   std::vector<double> move_ms;  // publishing each layout of its set in its place (layout_move_ms), by index; itself 0
+  PassRoomQuote pass;           // its class's prompt pass against it (not quoted: no pass weighed)
+  PassRoomQuote passed_over;    // against the layout of its class the other budget gave (not quoted: none weighed)
 };
+// Whether prepared layout `drafted` serves the other class's replies as well: it holds all `other` holds and runs its
+// rounds alike (holds_all_of), and the other class's prompt pass costs no more against it (`drafted_for_other`, its
+// quote for that pass) than against `other` (other.pass); with no pass quoted, holds_all_of alone.
+bool serves_alone(const PreparedLayout& drafted, const PassRoomQuote& drafted_for_other, const PreparedLayout& other);
 // `layout`'s prices of decode layout `plan` at a context of `context` tokens on `cache_layers` (price_layout_rounds):
 // a session's (`one` where priced already), and those of layout->round.sessions decoding together.
 void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,
@@ -723,12 +839,13 @@ class UnifiedPlanner {
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
   // The decode layouts to prepare for `workload`.  `decode` is the caller's solve of `req` at `post_ctx`, `req` stamped
   // with class_round(workload, reply_class(req.work)).  Where `req` drafts (WorkBatch::speculation) the other class's
-  // layout is solved too, `req` stamped with class_round of it.  The drafted one first; where it holds all the other
-  // holds and runs its rounds alike (holds_all_of), it alone: it serves every round as well or better.  Each is priced
-  // (price_prepared_layout at `context` on `cache_layers`, the layers the published expert cache serves; null before a
-  // layout is published: each on the layers its own solve gives the cache) with its moves to the others
-  // (layout_move_ms at *rounds.speeds and rounds.dense_cpu's fits).  A failed `decode` is returned alone and unpriced;
-  // a failed other solve leaves `decode` alone.
+  // layout is solved too, `req` stamped with class_round of it.  Where `workload` states a class's prompt pass, its
+  // layout is weighed against the room that pass needs (weigh_pass_room).  The drafted one first; where it serves the
+  // other class's replies as well or better (serves_alone), it alone.  Each is priced (price_prepared_layout at
+  // `context` on `cache_layers`, the layers the published expert cache serves; null before a layout is published: each
+  // on the layers its own solve gives the cache) with its moves to the others (layout_move_ms at *rounds.speeds and
+  // rounds.dense_cpu's fits).  A failed `decode` is returned alone and unpriced; a failed other solve leaves `decode`
+  // alone.
   std::vector<PreparedLayout> prepare_decode_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode,
                                                      const Workload& workload, const LayoutRounds& rounds, int context,
                                                      const std::vector<int>* cache_layers);
@@ -812,6 +929,35 @@ class UnifiedPlanner {
   // with `publishes` paid first); the price is kept for the log.
   bool prompt_reads_layout(const UnifiedPlan& d, const PlanRequest& req, int publishes) const;
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
+  // A prompt pass of a class's replies as weigh_pass_room weighs layouts against it.
+  struct PromptPassShape {
+    int rows = 0;       // pass_geometry_rows
+    int pass_rows = 0;  // the pass quoted: of `rows`, those the session's kernels take at once
+    std::shared_ptr<const interfaces::ResourceManifest> lo, hi;  // pass-major, of one row and of `rows`
+    uint64_t budget_bytes = 0;                                   // the device budget its walk is held to
+    uint64_t carried_prefill_bytes = 0;
+    // Keys of the weight objects a step of `hi` uses, but an embedding table with a pinned host copy that every step
+    // only gathers rows from: a pass that does not keep the table reads those few in place and never copies it.
+    KeySet read_weights;
+    uint64_t read_bytes = 0;  // their pool bytes, those off a session's fixed VA
+  };
+  // The pass of a prompt of `rows` rows at `req`'s position; none where a manifest states nothing, or its shape has no
+  // budget or no bound.
+  std::optional<PromptPassShape> prompt_pass_shape(const PlanRequest& req, int rows);
+  // `layout` quoted against `shape` (its low zone at the layout's resident K/V).
+  PassRoomQuote quote_layout_for_pass(const UnifiedPlan& layout, const PlanRequest& at, const PromptPassShape& shape,
+                                      const PassCharge& charge, int reply_rounds, int sessions) const;
+  // What the room `cut` leaves a pass adds to a round of `whole` at the end of the served context (both solved for
+  // `req`, the K/V outside the manifest grown to it off their budgets): infinite where no layout fits beside the room
+  // there, 0 where the whole does not solve or the work ends there.
+  double pass_room_end_extra_ms(const PlanRequest& req, const DecodeLayoutRound& whole, const DecodeLayoutRound& cut,
+                                int64_t post_ctx);
+  // The prompt pass of `layout`'s class (workload.prompt_rows) quoted against it into layout->pass, its shape into
+  // `shape`; where the rounds are stated and shedding pays, the layout solved leaving the pass room, kept where a
+  // reply costs less in it, its rounds at the dearer of the context's two positions (the other of the two into
+  // layout->passed_over).  Nothing where the width ranking would not shape such a prompt.
+  void weigh_pass_room(PreparedLayout* layout, const PlanRequest& req, int64_t post_ctx, const Workload& workload,
+                       std::optional<PromptPassShape>* shape);
   // A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
   // shape is unavailable and never replaced by the global budgets; the static state.budgets without one.  Inside
   // plan(), each distinct shape is read from the callback once (budget_reads_) and that answer, nullopt too, serves

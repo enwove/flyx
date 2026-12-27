@@ -238,8 +238,11 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
                                    double ahead) {
   const int current = workload_.sessions;
   plan::PlanRequest here = request, there = request;
-  here.state.decode_sessions = current;
-  there.state.decode_sessions = together;
+  // Both on the whole decode budget: the room for a prompt pass is weighed as the layouts are prepared.
+  plan::DecodeLayoutRound whole = plan::class_round(workload_, plan::reply_class(request.work));
+  whole.stamp(&here);
+  whole.sessions = together;
+  whole.stamp(&there);
   const int64_t post_ctx = request.work.post_ctx();
   const plan::UnifiedPlan from = unified_planner_.solve_decode_layout(here, post_ctx);
   plan::UnifiedPlan to = unified_planner_.solve_decode_layout(there, post_ctx);

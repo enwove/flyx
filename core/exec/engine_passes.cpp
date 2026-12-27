@@ -494,6 +494,12 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     if (budget_for(sh, &b)) return available(b, prefill_end);
     return std::nullopt;
   };
+  if (session_id && api_->kv_pool_usage)
+    ctx.kv_outside_manifest = [this, session_id](int64_t end) -> uint64_t {
+      flyx_kv_pool_usage usage{};
+      if (api_->kv_pool_usage(bm_, session_id, end, &usage) != 0) return 0;
+      return std::max(usage.demand_live, usage.demand_target);
+    };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
   ctx.reusable_tree_manifest = model_ && model_->model_tree();
   return ctx;

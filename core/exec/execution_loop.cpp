@@ -173,6 +173,7 @@ plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::Bo
   req.manifest_revision = ctx.prompt_touch->version();
   req.estimate_step_work = ctx.estimate_step_work;
   req.budget_for_shape = ctx.budget_for_shape;
+  req.kv_outside_manifest = ctx.kv_outside_manifest;
   req.hand_plan_override = work.is_decode_round ? nullptr : ctx.hand_plan_override;
   req.model_name = ctx.model_name;
   // A prompt's solve is on its way to the first token: its quotes compute their passes on as many threads as the CPU

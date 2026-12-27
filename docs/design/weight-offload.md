@@ -139,7 +139,38 @@ without a drafter, plain decoding's. The sessions are then measured as the sched
 ([dense weights off the GPU](#dense-weights-off-the-gpu): several sessions' rounds in a launch); the rounds stay the
 load's. The planner prepares the decode layouts for the workload (`UnifiedPlanner::prepare_decode_layouts`), each solved
 for its class's round (`plan::class_round`), and the round of the layout decoding is in (`plan::DecodeLayoutRound`)
-stamps every work batch with its class's draft share and its drafts, and every runtime snapshot with its sessions.
+stamps every work batch with its class's draft share, its drafts and the room below, and every runtime snapshot with its
+sessions.
+
+The workload also states, for each class, the rows a reply's prompt pass adds and the decode rounds a reply takes, and
+what the replies' first output weighs. A load starts from a workload that states no prompt pass, for every
+`--workload`; the weight is the load's for a reply that does not stream (`plan::reply_objective`: 0 where neither a
+workload nor a weight is named).
+
+## The prompt pass's room
+
+A prompt pass the width ranking shapes runs beside the decode layout's weights in the shared pool. Its low zone (carried
+rows, the widest consecutive steps' weight reads, workspace, row results and the K/V it keeps on the device:
+`plan::low_zone_bytes`) takes part of the budget its walk is held to, and the pass keeps of the pool's weights what the
+rest holds, those it reads first. It reads over the link every weight it uses and does not keep, whether the layout
+lacks it or the pass displaced it (`plan::quote_pass_room`), but of an embedding table with a pinned host copy it only
+gathers its prompt's rows in place, so a layout that gives the table up costs the pass no read. The pass quoted is one
+pass of at most 4,096 rows (or the first wide kernel width, where that is more), no wider than the session's kernels
+take. After the reply's first output the move home copies back what the pass displaced. By the objective
+(`plan::pass_charge`) a byte copied back costs a reply `sessions / link`, and a byte the pass reads over the link
+`(sessions + first_output_weight) x (1/link - 1/device)`.
+
+Where the workload states a pass for a class, the planner weighs that class's layout against it
+(`UnifiedPlanner::prepare_decode_layouts`). It sheds, least valuable first, the weights whose copy back costs a reply
+more than they save its rounds (`plan::pass_room_shed`), solves the layout again with that room left out of the decode
+budget, and keeps the layout a reply costs less in, its rounds at the layout's own price. The room stays as the context
+fills, so a round of the layout that leaves it costs the more of two positions (`plan::dearer_position_ms`): where it is
+entered, and the end of the served context, where the K/V, that outside the manifest too
+(`PlanRequest::kv_outside_manifest`), has taken the bytes both leave unused at the start. A room no layout fits beside
+there is not left. The room is part of what a decode layout is solved for (`DecodeLayoutRound::pass_room_mib`,
+`plan::decode_home_budgets`): a prompt pass still has the whole budget, and a context is admitted against the whole of
+it. The drafted layout serves both classes alone only where the other class's pass costs no more against it than against
+that class's own (`plan::serves_alone`). `-v` prints a line for each layout a pass was quoted against.
 
 ## Output-head memory
 
@@ -185,7 +216,8 @@ host memory; with the draft parts in host memory (share 0), solved for the round
 lookups of 15 (`plan::workload_prior`; plain decoding's one row where the engine looks none up), whose rows the context
 part is read for once a round, and a drafted round reads its drafter's parts in place. Where the held layout keeps on
 the device all the other keeps there and captures its rounds' graphs alike (`plan::holds_all_of`), as where the device
-has room for the drafters' parts, it serves every round as well or better and is the one. Which is faster depends on the
+has room for the drafters' parts, it serves every round as well or better and is the one, unless the other replies'
+[prompt pass](#the-prompt-passs-room) costs more against it. Which is faster depends on the
 text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
 (`plan::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside

@@ -909,9 +909,13 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
     if (min_exp == INT32_MAX) min_exp = 0;
     const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
     const auto& lays = decode.layers;
+    char room[64] = "";
+    if (work.pass_room_bytes > 0)
+      std::snprintf(room, sizeof room, ", %.1f MiB of the budget left to a prompt's pass",
+                    double(work.pass_room_bytes) / double(1ull << 20));
     log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
               "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB, sessions' graph room %.1f MiB "
-              "past it)",
+              "past it%s)",
               decode.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
               dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
@@ -919,7 +923,7 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
               double(solve_budget) / double(1ull << 20),
               double(solve_budget > decode.held_peak_bytes ? solve_budget - decode.held_peak_bytes : 0) /
                   double(1ull << 20),
-              double(decode.lent_graph_bytes) / double(1ull << 20));
+              double(decode.lent_graph_bytes) / double(1ull << 20), room);
   }
 }
 
@@ -930,6 +934,8 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
 plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work) {
   forget_decode_budgets();
   *work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
+  // On the whole decode budget, whatever room a layout entered before leaves a prompt pass.
+  plan::class_round(workload_, plan::reply_class(*work)).stamp(work);
   const exec::LoopContext loop = make_unified_loop_context();
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);
@@ -971,7 +977,11 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
 }
 
 void Engine::reset_workload() {
-  workload_ = plan::workload_prior(has_drafter(), decode_shape_.round_width, plans_.given_widths);
+  // What the load prepares serves every reply: where neither a workload nor a weight says who reads them, it weighs a
+  // first output as a reply that does not stream does.
+  const plan::ReplyObjective objective = plan::reply_objective(opt_.workload, {}, /*streams=*/false);
+  workload_ = plan::workload_prior(has_drafter(), decode_shape_.round_width, plans_.given_widths,
+                                   objective.first_output_weight);
   prepared_.clear();
   layout_times_.clear();
   layout_ = 0;
@@ -989,6 +999,19 @@ void Engine::take_decode_layouts(std::vector<plan::PreparedLayout> layouts, cons
               "session starts from), a move %.1f / %.1f ms: decoding with them %s",
               1000.0 * rates[0], 1000.0 * rates[1], prepared_[0].move_ms[1], prepared_[1].move_ms[0],
               layout_ == 0 ? "held" : "in host memory");
+  }
+  if (!opt_.verbose) return;
+  for (const plan::PreparedLayout& l : prepared_) {
+    if (!l.pass.quoted) continue;
+    const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
+    char other[96] = "none weighed";
+    if (l.passed_over.quoted)
+      std::snprintf(other, sizeof other, "%.1f MiB and %.1f MiB, %.1f cost-ms", mib(l.passed_over.displaced_bytes),
+                    mib(l.passed_over.link_read_bytes), l.passed_over.reply_ms);
+    log::info("flyx: %s replies' decode layout leaves a prompt's pass %d MiB: a %d-row pass displaces %.1f MiB of its "
+              "weights and reads %.1f MiB over the link, a reply %.1f cost-ms; the other budget's: %s",
+              l.round.cls == plan::ReplyClass::drafted ? "drafted" : "undrafted", int(l.round.pass_room_mib),
+              l.pass.pass_rows, mib(l.pass.displaced_bytes), mib(l.pass.link_read_bytes), l.pass.reply_ms, other);
   }
 }
 

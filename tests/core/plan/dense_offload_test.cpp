@@ -940,6 +940,35 @@ void test_unread_drafter_weights_give_the_ring_room() {
                                           std::to_string(part_held) + " budgets)");
 }
 
+// UnifiedPlan::resident_values over the same sweep: only weights on the device, those the ring took the room of left
+// out.  The placement fills the device without the ring, so a drafter part off the device that would fit where the ring
+// lies was placed there and given up for it.
+void test_resident_values_leave_out_what_the_ring_displaced() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  DenseRig rig(muse, muse_drafter_machine());
+  add_muse_drafter(rig, muse);
+  rig.req.work.draft_share = 0.0;
+  int given_up = 0;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    const UnifiedPlan p = rig.solve();
+    const std::string what = "Muse-30B + drafter, resident values on " + std::to_string(device >> 20) + " MiB";
+    check(p.ok, what + ": the layout solves: " + p.error);
+    if (!p.ok || p.decode_ring_bytes == 0) continue;
+    const uint64_t beside_ring = p.held_peak_bytes - p.decode_ring_bytes;
+    for (const auto& o : p.manifest->objects)
+      if (o.kind == ObjectKind::drafter_weights && o.read_by_context &&
+          p.walk_plan.keep[size_t(o.id)] != Keep::resident && beside_ring + o.bytes <= device)
+        ++given_up;
+    check(!p.resident_values.empty() &&
+              std::all_of(p.resident_values.begin(), p.resident_values.end(),
+                          [&](const ResidentValue& v) { return p.walk_plan.keep[size_t(v.object)] == Keep::resident; }),
+          what + ": every one on the device");
+  }
+  check(given_up > 0, "Muse-30B + drafter: budgets where the ring takes the room of the drafter's context part (" +
+                          std::to_string(given_up) + ")");
+}
+
 // UnifiedPlanner::prepare_decode_layouts on the same load, its replies' rounds those of plan::workload_prior (7 drafts
 // drafted, a lookup of 15 undrafted), where its two layouts run different layers' MLPs on the CPU: a move between them
 // is priced with the MLPs it puts on the CPU laid out for the CPU's kernel (plan::layout_move_ms with the fits
@@ -951,7 +980,7 @@ void test_prepared_layouts_lay_out_cpu_mlps() {
   DenseRig rig(muse, sp);
   add_muse_drafter(rig, muse);
   const std::vector<int> lookups = {3, 7, 15};
-  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups);
+  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups, /*first_output_weight=*/0.0);
   LayoutRounds rounds;
   rounds.plans.resize(2);
   rounds.plans[1] = {.width = 7, .drafter = 0, .tokens = 3.0};
@@ -1952,6 +1981,7 @@ int main() {
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
+  test_resident_values_leave_out_what_the_ring_displaced();
   test_prepared_layouts_lay_out_cpu_mlps();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();

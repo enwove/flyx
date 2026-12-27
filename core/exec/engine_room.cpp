@@ -84,6 +84,8 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
   const bool continuing = reuse && reuse->capacity() >= plan_in.layout.max_ctx;
   const uint64_t id = reuse ? reuse->plan_session_id() : 0;
   auto work = make_unified_work_batch(1, 0, true);
+  // The room a decode layout leaves a prompt pass is a preference: it refuses no context the whole budget holds.
+  work.pass_room_bytes = 0;
   work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
   const int64_t demand_end = work.decode_demand_end(end);
   flyx_kv_pool_usage all{}, current{};
