@@ -87,15 +87,21 @@ bool gemm_i8_row_tma_q8w(const int8_t* A, const float* a_row_scale, const uint8_
 bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,
                           int ld_y, int M, int N, int K, cudaStream_t st, int tile = 0);
 
-// A Hyper-Connection's down/inject projection with hc_down_split fused, A read once: W [rank + streams][K] (rank rows
-// first, then the inject rows), w_row_scale [rank + streams], and val[r][c] the product gemm_i8_row_tma rounds.  For
-// c < rank: act = silu(val / streams) (k_hc_down_split's arithmetic) into act_f32 [M][rank] if given, and into
-// act_i8 [M][rank] with act_row_scale [M] if given, as i8_row_quant_f32 would quantize act_f32's rows.  For
-// c < streams: inject_out [M][streams] = val[r][rank + c], if given.  rank 256, 1 <= streams <= 8; K a multiple of
-// 64; A, W 16-byte aligned, act_i8 4-byte aligned.  One 10-warp CTA an SM over 128-row tiles of all rank + streams
-// columns.  false (nothing launched): the shape, the alignment or the GPU is not taken, or neither act output given.
-bool gemm_i8_row_tma_hc_down_split(const int8_t* A, const float* a_row_scale, const int8_t* W,
-                                   const float* w_row_scale, int rank, int streams, int K, float* act_f32,
-                                   int8_t* act_i8, float* act_row_scale, float* inject_out, int M, cudaStream_t st);
+// A Hyper-Connection's down/inject projection and hc_down_split on it: W [rank + streams][K] in Q8_0 codes and block
+// scales (w_scale [rank + streams][K / 32]; rank rows first, then the inject rows), and val[r][c] the product
+// gemm_i8_row_tma rounds.  For c < rank: act = silu(val / streams) (k_hc_down_split's arithmetic) into act_f32
+// [M][rank] if given, and into act_i8 [M][rank] with act_row_scale [M] if given, as i8_row_quant_f32 would quantize
+// act_f32's rows.  For c < streams: inject_out [M][streams] = val[r][rank + c], if given.  rank 256, 1 <= streams <= 8;
+// K a multiple of 64; A, W 16-byte aligned, act_i8 4-byte aligned.  Where gemm_i8_row_tma_q8w's tiles fit one wave of
+// the GPU's SMs, or w_row is null, that GEMM into proj [M][rank + streams] and the split on its rows after it; else W's
+// per-row form into w_row (16-byte aligned) and w_row_scale, and the fused tile (one 10-warp CTA an SM over 128-row
+// tiles of all rank + streams columns, A read once): the same bits.  split's parts may lie over w_row: one way reads
+// one of them.  route: 0 the launcher's choice, 1 the fused tile, 2 the GEMM and the split (tests, benchmarks).  false
+// (nothing launched): the shape, the alignment or the GPU is not taken, no act output is given, or the way chosen has
+// nowhere to write (no proj; route 1, no w_row).
+bool gemm_i8_row_tma_hc_down(const int8_t* A, const float* a_row_scale, const uint8_t* W, const uint16_t* w_scale,
+                             int rank, int streams, int K, int8_t* w_row, float* w_row_scale, float* proj,
+                             const I8RowSplit& split, float* act_f32, int8_t* act_i8, float* act_row_scale,
+                             float* inject_out, int M, cudaStream_t st, int route = 0);
 
 }  // namespace flyx::cuda

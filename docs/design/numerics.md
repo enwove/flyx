@@ -263,8 +263,8 @@ llama.cpp's sources (aa75ff3, 2026-11-10):
 
 The [Flash-Next QSA capacity example](../models.md#measured-flash-next-qsa-capacity) reports execution with binary16 K/V and packed Q4_0 at a configured context of 352,256 tokens. The KL and top-1 comparison above covers up to 256K.
 
-Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, `gemm_i8_row_tma_q8w`,
-`gemm_i8_row_tma_hc_down_split`, `gemm_i8_row_tma_hc_mix_wide16`, sm_120a, declared in
+Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, `gemm_i8_row_tma_q8w`, `gemm_i8_row_tma_hc_down`,
+`gemm_i8_row_tma_hc_mix_wide16`, sm_120a, declared in
 `backends/cuda/kernels/gemm_i8_row_tma.cuh` and `backends/cuda/kernels/hc_prefill_fast.cuh`): the Q8_0 layers it
 takes by their shape alone, in every prompt pass of more than 16 rows (option `i8_row`: by default
 `gemm_i8_row_takes`' layers of N and K from 2,048 and a hyper-connection's of rank 256, `2` every layer, `0` none;
@@ -280,7 +280,9 @@ the last (`test_i8_row_q8w`: the repack and the GEMM's bits on both tiles at eve
 `test_moe_prompt_fast`: W whole, in slices and converted). Inputs come directly from float32 rows via
 `i8_row_quant_f32` (`gemm_blocks` non-staged passes; 32 to 256 threads a row by K, the host's float32 steps:
 `test_i8_row_q8w`), from direct per-row INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`,
-`gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down_split`'s fused `act_i8` epilogue, and
+`gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down`'s `act_i8` (the fused tile's epilogue, or where the q8w
+GEMM's tiles fit one wave of the SMs that GEMM and `k_hc_down_split_rows` on its rows: the same bits,
+`test_i8_row_q8w`), and
 `moe_quant_a4_4over6_i8`, which writes a MoE layer's x for its shared expert beside the routed experts' FP4 planes,
 `i8_row_quant_f32`'s bytes, and on which `gemm_blocks_i8_row_staged` runs that expert's gate and up GEMM with
 `gemm_blocks`' bits: `test_moe_prompt_fast`), or from `Q8_0` weights/staged activations via single-pass

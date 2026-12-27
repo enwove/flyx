@@ -7799,18 +7799,23 @@ void test_hc_prefill_tma_mix() {
         CK(cudaFree(p));
     }
 
-    // 2. Wave 13A-1: gemm_i8_row_tma_hc_down_split (rank=256, streams=4, act_f32 + act_i8 + inject)
+    // 2. gemm_i8_row_tma_hc_down's fused tile (rank=256, streams=4, act_f32 + act_i8 + inject)
     {
       const int M = 133, rank = 256, streams = 4, N = rank + streams, K = 256;
-      const Vec xf = randv(size_t(M) * K), wf = randv(size_t(N) * K);
+      const Vec xf = randv(size_t(M) * K);
+      Vec wf = randv(size_t(N) * K);
+      round_bf16(wf);
       float* d_xf = up(xf);
-      float* d_wf = up(wf);
+      bf16* d_wf = up_bf16(wf);
+      auto* d_pay = dev<uint8_t>(size_t(N) * K);
+      auto* d_sc = dev<uint16_t>(size_t(N) * (K / 32));
+      quantize_q8_0(d_wf, N, K, d_pay, d_sc, 0);
       int8_t* d_a = dev<int8_t>(size_t(M) * K);
       int8_t* d_w = dev<int8_t>(size_t(N) * K);
       float* d_as = dev<float>(size_t(M));
       float* d_ws = dev<float>(size_t(N));
       i8_row_quant_f32(d_xf, M, K, d_a, d_as, 0);
-      i8_row_quant_f32(d_wf, N, K, d_w, d_ws, 0);
+      check_flag(i8_row_repack_w_q8_0(d_pay, d_sc, N, K, d_w, d_ws, 0), "hc_down: W's per-row form");
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> ha(size_t(M) * K), hw(size_t(N) * K);
       std::vector<float> has(M), hws(N);
@@ -7837,14 +7842,14 @@ void test_hc_prefill_tma_mix() {
       int8_t* d_acti8_ref = dev<int8_t>(size_t(M) * rank);
       float* d_actrs = dev<float>(size_t(M));
       float* d_actrs_ref = dev<float>(size_t(M));
-      const bool ok1 = gemm_i8_row_tma_hc_down_split(d_a, d_as, d_w, d_ws, rank, streams, K, d_act, nullptr, nullptr,
-                                                     d_inj, M, 0);
+      const bool ok1 = gemm_i8_row_tma_hc_down(d_a, d_as, d_pay, d_sc, rank, streams, K, d_w, d_ws, nullptr, {},
+                                               d_act, nullptr, nullptr, d_inj, M, 0, 1);
       CK(cudaDeviceSynchronize());
-      expect("hc_down_split f32 act vs float64", down(d_act, size_t(M) * rank), ref_act, 1e-5);
-      expect("hc_down_split inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
+      expect("hc_down (fused tile) f32 act vs float64", down(d_act, size_t(M) * rank), ref_act, 1e-5);
+      expect("hc_down (fused tile) inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
       i8_row_quant_f32(d_act, M, rank, d_acti8_ref, d_actrs_ref, 0);
-      const bool ok2 = gemm_i8_row_tma_hc_down_split(d_a, d_as, d_w, d_ws, rank, streams, K, nullptr, d_acti8, d_actrs,
-                                                     d_inj, M, 0);
+      const bool ok2 = gemm_i8_row_tma_hc_down(d_a, d_as, d_pay, d_sc, rank, streams, K, d_w, d_ws, nullptr, {},
+                                               nullptr, d_acti8, d_actrs, d_inj, M, 0, 1);
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> qi(size_t(M) * rank), qr(size_t(M) * rank);
       std::vector<float> si(M), sr(M);
@@ -7853,9 +7858,10 @@ void test_hc_prefill_tma_mix() {
       CK(cuda_copy(si.data(), d_actrs, si.size() * 4, cudaMemcpyDeviceToHost));
       CK(cuda_copy(sr.data(), d_actrs_ref, sr.size() * 4, cudaMemcpyDeviceToHost));
       check_flag(ok1 && ok2 && qi == qr && std::memcmp(si.data(), sr.data(), si.size() * 4) == 0,
-                 "hc_down_split direct act_i8 == i8_row_quant_f32(act_f32) (bit-identical)");
-      expect("hc_down_split(i8) inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
-      for (void* p : {static_cast<void*>(d_xf), static_cast<void*>(d_wf), static_cast<void*>(d_a),
+                 "hc_down (fused tile) direct act_i8 == i8_row_quant_f32(act_f32) (bit-identical)");
+      expect("hc_down (fused tile, act_i8) inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
+      for (void* p : {static_cast<void*>(d_xf), static_cast<void*>(d_wf), static_cast<void*>(d_pay),
+                      static_cast<void*>(d_sc), static_cast<void*>(d_a),
                       static_cast<void*>(d_w), static_cast<void*>(d_as), static_cast<void*>(d_ws),
                       static_cast<void*>(d_act), static_cast<void*>(d_inj), static_cast<void*>(d_acti8),
                       static_cast<void*>(d_acti8_ref), static_cast<void*>(d_actrs), static_cast<void*>(d_actrs_ref)})
@@ -8170,7 +8176,7 @@ void test_hc_prefill_tma_mix() {
 // the launcher's choice, 2, 3, 7), and leaves the split's counts zero.  The repack's codes are checked against the
 // host's float32 steps first: random blocks have scales of both signs and every code, so rows whose largest |scale|
 // is negative take q = -128 past 127 (the clamp).  i8_row_quant_f32 gives the host's float32 steps at every width of
-// its rows (32 to 256 threads a row).
+// its rows (32 to 256 threads a row), and gemm_i8_row_tma_hc_down its fused tile's bits on the GEMM and the split.
 void test_i8_row_q8w() {
   if (!gemm_i8_row_tma_supported()) return;
   auto check_flag = [](bool ok, const std::string& label) {
@@ -8222,7 +8228,7 @@ void test_i8_row_q8w() {
     int M, N, K;
   };
   for (const Shape sh : {Shape{131, 263, 192}, Shape{1, 130, 64}, Shape{32, 1024, 4096}, Shape{64, 520, 1024},
-                         Shape{200, 300, 1024}, Shape{300, 260, 1024}}) {
+                         Shape{200, 300, 1024}, Shape{300, 260, 1024}, Shape{77, 260, 256}}) {
     const int M = sh.M, N = sh.N, K = sh.K;
     const std::string tag = "M=" + std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
     seed("i8_row_q8w", M, N, K);
@@ -8306,6 +8312,47 @@ void test_i8_row_q8w() {
                    tag + " q8w bf16 == gemm_i8_row_tma_bf16 (tile=" + std::to_string(tile) +
                        ", splits=" + std::to_string(splits) + ")");
       }
+    if (N == 260 && K % 64 == 0) {  // a Hyper-Connection's down | inject: rank 256, 4 streams
+      // The fused tile on W's repacked rows (route 1) against the q8w GEMM and the split (route 2), act in float32
+      // and in per-row INT8.
+      const int rank = 256, streams = 4;
+      float* d_proj = dev<float>(size_t(M) * N);
+      int8_t* d_wr = dev<int8_t>(size_t(N) * K);
+      float* d_wrs = dev<float>(size_t(N));
+      float *d_act[3], *d_inj[3], *d_ars[3];
+      int8_t* d_ai8[3];
+      for (int r = 0; r < 3; ++r) {
+        d_act[r] = dev<float>(size_t(M) * rank), d_inj[r] = dev<float>(size_t(M) * streams);
+        d_ars[r] = dev<float>(size_t(M)), d_ai8[r] = dev<int8_t>(size_t(M) * rank);
+      }
+      for (const bool i8 : {false, true}) {
+        bool ran = true;
+        for (int r = 0; r < 3; ++r)
+          ran = ran && gemm_i8_row_tma_hc_down(d_a, d_as, d_wq, d_wsc, rank, streams, K, d_wr, d_wrs, d_proj, split,
+                                               i8 ? nullptr : d_act[r], i8 ? d_ai8[r] : nullptr,
+                                               i8 ? d_ars[r] : nullptr, d_inj[r], M, 0, r == 0 ? 1 : r == 1 ? 2 : 0);
+        CK(cudaDeviceSynchronize());
+        const auto bytes = [&](const void* d, size_t n) {
+          std::vector<uint8_t> h(n);
+          CK(cuda_copy(h.data(), d, n, cudaMemcpyDeviceToHost));
+          return h;
+        };
+        bool same = true;
+        for (int r = 1; r < 3; ++r) {
+          same = same && bytes(d_inj[r], size_t(M) * streams * 4) == bytes(d_inj[0], size_t(M) * streams * 4);
+          same = same && (i8 ? bytes(d_ai8[r], size_t(M) * rank) == bytes(d_ai8[0], size_t(M) * rank) &&
+                                   bytes(d_ars[r], size_t(M) * 4) == bytes(d_ars[0], size_t(M) * 4)
+                             : bytes(d_act[r], size_t(M) * rank * 4) == bytes(d_act[0], size_t(M) * rank * 4));
+        }
+        check_flag(ran && same, tag + " hc_down: q8w + split == the fused tile, and the launcher's choice (act " +
+                                    (i8 ? "per-row INT8" : "float32") + ", inject)");
+      }
+      for (int r = 0; r < 3; ++r)
+        for (void* p : {static_cast<void*>(d_act[r]), static_cast<void*>(d_inj[r]), static_cast<void*>(d_ars[r]),
+                        static_cast<void*>(d_ai8[r])})
+          CK(cudaFree(p));
+      for (void* p : {static_cast<void*>(d_proj), static_cast<void*>(d_wr), static_cast<void*>(d_wrs)}) CK(cudaFree(p));
+    }
     std::vector<int> counts(size_t(split.count_n));
     CK(cuda_copy(counts.data(), split.counts, counts.size() * sizeof(int), cudaMemcpyDeviceToHost));
     check_flag(std::all_of(counts.begin(), counts.end(), [](int c) { return c == 0; }),

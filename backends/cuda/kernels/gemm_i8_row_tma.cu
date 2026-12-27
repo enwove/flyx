@@ -32,8 +32,8 @@
 //   - k_gemm_i8_row_hc_down_split: a Hyper-Connection's down/inject (256 + streams columns) as one 128 x 264 tile,
 //     10 warps (the wide tile's 8, an inject warp, the producer), A read once, hc_down_split's silu and act's per-row
 //     INT8 in the epilogue.
-// Also here: Q8_0 -> per-row INT8 repacking of W and of A (one pass over the codes, a warp a row), and float32 rows to
-// per-row INT8.
+// Also here: Q8_0 -> per-row INT8 repacking of W and of A (one pass over the codes, a warp a row), float32 rows to
+// per-row INT8, and hc_down_split on a down/inject GEMM's rows (act's float32 and/or per-row INT8, inject).
 #include <cuda.h>
 
 #include <cstddef>
@@ -838,6 +838,46 @@ __global__ void __launch_bounds__(256) k_i8_row_quant_f32(const float* x, int ro
   }
 }
 
+// hc_down_split on a down/inject GEMM's rows (proj [M][ld]: rank values, then streams): act = silu(val / streams)
+// (k_hc_down_split's arithmetic) into act [M][rank] and/or act_i8 [M][rank] with act_rs [M] (k_i8_row_quant_f32's
+// rounding over the row), inject [M][streams] = the row's last streams values.  A warp a row, 4 values a lane a step;
+// silu taken again for the codes (the same value).
+__global__ void __launch_bounds__(32 * kRowWarps) k_hc_down_split_rows(const float* proj, int ld, int rank, int streams,
+                                                                      int M, float* act, int8_t* act_i8, float* act_rs,
+                                                                      float* inject) {
+  pdl_trigger();
+  pdl_wait();
+  const int lane = int(threadIdx.x) & 31, row = int(blockIdx.x) * kRowWarps + (int(threadIdx.x) >> 5);
+  if (row >= M) return;
+  const float* pr = proj + size_t(row) * ld;
+  const float fs = float(streams);
+  const auto act4 = [&](int o, float (&v)[4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = silu(pr[o + j] / fs);
+  };
+  float m = 0.f;
+  for (int o = 4 * lane; o < rank; o += 128) {
+    float v[4];
+    act4(o, v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (act) act[size_t(row) * rank + o + j] = v[j];
+      m = fmaxf(m, fabsf(v[j]));
+    }
+  }
+  if (inject && lane < streams) inject[size_t(row) * streams + lane] = pr[rank + lane];
+  if (!act_i8) return;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const float dg = q8_scale_of(m), rcp = q8_rcp_of(dg);
+  if (lane == 0) act_rs[row] = dg;
+  for (int o = 4 * lane; o < rank; o += 128) {
+    float v[4];
+    act4(o, v);
+    *reinterpret_cast<uint32_t*>(act_i8 + size_t(row) * rank + o) = q8_codes4(v, dg, rcp);
+  }
+}
+
 // Codes [rows][K] (bytes), boxes of box_rows rows x 64 bytes swizzled by 64 bytes; rows past the matrix read as zeros.
 bool map_codes(TmaMap* m, const void* base, int K, int rows, int box_rows) {
   return tma_encode_2d_u8(m, base, uint64_t(K), uint64_t(rows), uint32_t(kBK), uint32_t(box_rows),
@@ -1056,15 +1096,18 @@ bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_
   return launch_i8_row<true>(A, a_row_scale, W, w_row_scale, N, K, nullptr, y16, ld_y, M, false, st, tile);
 }
 
-bool gemm_i8_row_tma_hc_down_split(const int8_t* A, const float* a_row_scale, const int8_t* W,
-                                   const float* w_row_scale, int rank, int streams, int K, float* act_f32,
-                                   int8_t* act_i8, float* act_row_scale, float* inject_out, int M, cudaStream_t st) {
+namespace {
+// The fused tile's parameters, its tensor maps encoded (nothing launched): false where the shape, the alignment or the
+// GPU is not taken.  W's codes need not be there yet: a map holds its address alone.
+bool down_split_params(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, int rank,
+                       int streams, int K, float* act_f32, int8_t* act_i8, float* act_row_scale, float* inject_out,
+                       int M, DownSplitParams& p) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   if (M < 1 || rank != kDownRank || streams < 1 || streams > kDownMaxStreams || K < kBK || K % kBK != 0 ||
       K > kMaxK || !A || !W || !a_row_scale || !w_row_scale || !al16(A) || !al16(W) || (!act_f32 && !act_i8) ||
       (act_i8 && (!act_row_scale || (reinterpret_cast<uintptr_t>(act_i8) & 3) != 0)) || !gemm_i8_row_tma_supported())
     return false;
-  DownSplitParams p{};
+  p = {};
   // W's inject rows start 256 K bytes in: 16-byte aligned as W is (K a multiple of 64).
   if (!map_codes(&p.a, A, K, M, 128) || !map_codes(&p.w, W, K, kDownRank, kDownRank) ||
       !map_codes(&p.w_inj, W + size_t(kDownRank) * K, K, streams, kDownMaxStreams))
@@ -1072,11 +1115,48 @@ bool gemm_i8_row_tma_hc_down_split(const int8_t* A, const float* a_row_scale, co
   p.a_rs = a_row_scale, p.w_rs = w_row_scale;
   p.act = act_f32, p.act_i8 = act_i8, p.act_rs = act_row_scale, p.inject = inject_out;
   p.M = M, p.K = K, p.streams = streams, p.tiles_m = (M + 127) / 128;
+  return true;
+}
+void launch_down_split(const DownSplitParams& p, cudaStream_t st) {
   const unsigned grid = unsigned(std::min<int64_t>(p.tiles_m, device_sm_count()));
-  if (act_i8)
+  if (p.act_i8)
     k_gemm_i8_row_hc_down_split<true><<<grid, 320, kSmemDownSplit, st>>>(p);
   else
     k_gemm_i8_row_hc_down_split<false><<<grid, 320, kSmemDownSplit, st>>>(p);
+}
+}  // namespace
+
+bool gemm_i8_row_tma_hc_down(const int8_t* A, const float* a_row_scale, const uint8_t* W, const uint16_t* w_scale,
+                             int rank, int streams, int K, int8_t* w_row, float* w_row_scale, float* proj,
+                             const I8RowSplit& split, float* act_f32, int8_t* act_i8, float* act_row_scale,
+                             float* inject_out, int M, cudaStream_t st, int route) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  const int N = rank + streams;
+  if (M < 1 || rank != kDownRank || streams < 1 || streams > kDownMaxStreams || K < kBK || K % kBK != 0 ||
+      K > kMaxK || !A || !a_row_scale || !W || !w_scale || !al16(A) || !al16(W) ||
+      (reinterpret_cast<uintptr_t>(w_scale) & 3) || (!act_f32 && !act_i8) ||
+      (act_i8 && (!act_row_scale || (reinterpret_cast<uintptr_t>(act_i8) & 3) != 0)) || route < 0 || route > 2 ||
+      !gemm_i8_row_tma_supported())
+    return false;
+  // The fused tile takes an SM for each 128 rows; the q8w GEMM's 128 x 128 tiles, three to its 260 columns, take
+  // about two thirds of the fused tile's time a wave (87 and 134 us at K 8192, RTX 5090).  So the q8w GEMM is sooner
+  // where its tiles fit one wave of the SMs' slots (Qwen4-35B-A3B's HC down | inject: 21-93 us to 134 at 150 to 6144
+  // rows; at 8192, two waves, 181 to 134; `cuda_bench qwen4 --ops hc_down_inj`, hc_down_q8w / hc_down_fused).
+  const Q8wPlan q = q8w_plan(M, N, K, split, 0, 0);
+  const bool narrow = route ? route == 2 : int64_t(q.tiles_m) * q.tiles_n <= q8w_slots(q.bt);
+  if (!narrow) {
+    DownSplitParams p;
+    if (!w_row || !w_row_scale || !al16(w_row) || !down_split_params(A, a_row_scale, w_row, w_row_scale, rank, streams, K, act_f32, act_i8,
+                                    act_row_scale, inject_out, M, p) ||
+        !i8_row_repack_w_q8_0(W, w_scale, N, K, w_row, w_row_scale, st))
+      return false;
+    launch_down_split(p, st);
+    return true;
+  }
+  if (!proj || !launch_i8_row_q8w(A, a_row_scale, W, w_scale, N, K, proj, nullptr, N, M, false, split, st, 0, 0))
+    return false;
+  k_hc_down_split_rows<<<unsigned((M + kRowWarps - 1) / kRowWarps), 32 * kRowWarps, 0, st>>>(
+      proj, N, rank, streams, M, act_f32, act_i8, act_row_scale, inject_out);
   return true;
 }
 

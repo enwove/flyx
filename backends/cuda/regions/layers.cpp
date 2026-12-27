@@ -1487,19 +1487,37 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
 }
 
 namespace {
-// Carve 256-byte aligned (w_row, w_rs) from the unused Scratch tail (strictly past sc.q8_scale, so safe even when the
-// kernel also writes sc.q8_scale).  Returns false if scratch (bounded by target-only dispatch cap) doesn't hold it.
+// The unused Scratch tail, 256-byte aligned and strictly past sc.q8_scale (so safe even when the kernel also writes
+// sc.q8_scale), bounded by the target-only dispatch cap: its start and bytes (0: none).
+size_t i8_row_w_tail(const Scratch& sc, uintptr_t& lo) {
+  if (!sc.q8_scale || !sc.run_sums || sc.dispatch_abuf_cap() == 0) return 0;
+  lo = (reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float) + 255) & ~uintptr_t(255);
+  uintptr_t hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
+  if (sc.glu) hi = std::max(hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
+  return sc.dispatch_reg_b_bytes(lo, hi);
+}
+// Carve (w_row, w_rs) from that tail.  Returns false if it doesn't hold them.
 bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs) {
-  if (!sc.q8_scale || !sc.run_sums || sc.dispatch_abuf_cap() == 0) return false;
   auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t nw = up256(w_bytes), nws = up256(ws_bytes);
-  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
-  uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
-  if (sc.glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
-  if (sc.dispatch_reg_b_bytes(tail_lo, tail_hi) < nw + nws) return false;
+  uintptr_t tail_lo = 0;
+  if (i8_row_w_tail(sc, tail_lo) < nw + nws) return false;
   w_row = reinterpret_cast<int8_t*>(tail_lo);
   w_rs = reinterpret_cast<float*>(tail_lo + nw);
   return true;
+}
+// The tail as a per-row INT8 GEMM's split of K (its runs' sums), with the scratch's tile counters.
+I8RowSplit i8_row_split_tail(const Scratch& sc) {
+  I8RowSplit split;
+  uintptr_t lo = 0;
+  const size_t bytes = i8_row_w_tail(sc, lo);
+  if (bytes && sc.q8_count) {
+    split.parts = reinterpret_cast<void*>(lo);
+    split.parts_bytes = bytes;
+    split.counts = sc.q8_count;
+    split.count_n = kQ8Tiles;
+  }
+  return split;
 }
 
 void capture_gather(const Pass& ps, int32_t proj, bool is_out, const float* src, int ld_src, int col_off, int cols,
@@ -4571,9 +4589,10 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
                                   (hc.phase != FLYX_HC_MIX || stacked_di || inj_q8 || inject_staged_decode);
     const bool norm_skip = skip_norm || decode_skip_norm;
     // On bf16-stream HC_MIX passes with stacked Q8_0 down_inject (rank = 256, streams <= 4: fast_hc_down_i8),
-    // scatter+norm writes per-row INT8 straight into sc->q8 / sc->row_scale (0 q8_scale writes, 0 repack_a), then the
-    // 10-warp single-read-A TMA kernel computes both act (optionally quantized directly to per-row INT8 inside b.act)
-    // and inject in one pass, so pass_up skips blocks_stage(b.act) and A repack completely.
+    // scatter+norm writes per-row INT8 straight into sc->q8 / sc->row_scale (0 q8_scale writes, 0 repack_a), then
+    // gemm_i8_row_tma_hc_down computes both act (optionally quantized directly to per-row INT8 inside b.act) and
+    // inject (the fused tile, A read once, or where its tiles fit one wave the q8w GEMM into b.proj and the split),
+    // so pass_up skips blocks_stage(b.act) and A repack completely.
     bool act_prepacked_i8 = false;
     int8_t* act_i8_ptr = nullptr;
     float* act_rs_ptr = nullptr;
@@ -4584,9 +4603,9 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         act_i8_ptr = reinterpret_cast<int8_t*>(b.act);
         act_rs_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b.act) + act_i8_off);
       }
-      if (!i8_row_repack_w_q8_0(down_w.blk[0].data, down_w.blk[0].scales, down_n, W, down_w_row, down_w_rs, st) ||
-          !gemm_i8_row_tma_hc_down_split(sc->q8, sc->row_scale, down_w_row, down_w_rs, hc.rank, C, W,
-                                         can_act_i8 ? nullptr : b.act, act_i8_ptr, act_rs_ptr, b.hc_inject, R, st))
+      if (!gemm_i8_row_tma_hc_down(sc->q8, sc->row_scale, down_w.blk[0].data, down_w.blk[0].scales, hc.rank, C, W,
+                                   down_w_row, down_w_rs, b.proj, i8_row_split_tail(*sc), can_act_i8 ? nullptr : b.act,
+                                   act_i8_ptr, act_rs_ptr, b.hc_inject, R, st))
         throw std::logic_error("cuda: per-row INT8 HC down_inject refused a pass it takes");
       act_prepacked_i8 = can_act_i8;
     } else if (pm) {
