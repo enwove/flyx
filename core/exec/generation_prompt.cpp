@@ -492,7 +492,7 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
 }
 
 void Generation::log_bound_pass(int rows) const {
-  // Its pageable expert groups (bound_pass_stage.h): the routed ones staged layer by layer, as priced.
+  // Its pageable expert groups (price_bound_pass_stage): the routed ones staged layer by layer, as priced.
   const plan::BoundPassStagePrice& st = e_->unified_planner().last_bound_pass_stage();
   char staged[256] = "";
   if (st.layers > 0)

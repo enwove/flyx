@@ -185,9 +185,9 @@ bool decode_weight_pageable(const UnifiedPlan& d, const RuntimeStateSnapshot& st
 // from pinned host memory on the GPU.  Then the pass costs what that layout would, short of the publishes; the variant
 // that streams cold experts is the planner's alone (a pass on the decode layout reads them in place).  Expert groups in
 // pageable host memory where `stage_pageable_experts` (the pass stages the ones its rows route to, as the rounds do:
-// bound_pass_stage.h); not any other weight there, one the CPU computes (the pass would run every row's cold experts
-// there), one streamed (the decode dense ring serves rounds alone), or a dense layer in host memory under a pass wider
-// than a round.
+// price_bound_pass_stage); not any other weight there, one the CPU computes (the pass would run every row's cold
+// experts there), one streamed (the decode dense ring serves rounds alone), or a dense layer in host memory under a
+// pass wider than a round.
 bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot& st, int rows,
                                bool stage_pageable_experts) {
   if (!d.manifest) return false;
@@ -220,9 +220,9 @@ bool prompt_may_take_layout(const PlanRequest& req) {
 }
 
 // A prompt pass of `rows` rows on decode layout `d` over the expert groups `d` keeps in pageable host memory
-// (bound_pass_stage.h): its routed groups' expected bytes from the heat's shares (the prior's or an even share without
-// one), each layer's top_k from the work estimate, the copies at the measured pageable rate, a layer's wait for its
-// router as two launches, the publishes of the prompt's own layout at what a publish has cost past its copies.
+// (price_bound_pass_stage): its routed groups' expected bytes from the heat's shares (the prior's or an even share
+// without one), each layer's top_k from the work estimate, the copies at the measured pageable rate, a layer's wait for
+// its router as two launches, the publishes of the prompt's own layout at what a publish has cost past its copies.
 // `stage_holds`: whether the stage the layout was priced with (WalkResult::pageable_stage_bytes) holds such a pass's
 // routed groups in every layer, so that the backend never grows it past the plan.  `publishes`: those the pass pays
 // first (one where the session's objects join the layout).  No groups: a price of 0 layers.
@@ -1697,6 +1697,193 @@ int fastest_layout(const std::vector<double>& rates, int but) {
 
 int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds) {
   return layouts.size() < 2 ? 0 : fastest_layout(prepared_rates(layouts, rounds, DecodedMix{}));
+}
+
+double tokens_ahead(double generation_tokens, int generations, int budget) {
+  return std::min(generations > 0 ? generation_tokens / double(generations) : 0.0, double(std::max(budget, 0)));
+}
+
+LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
+                                    const DecodeWeighing& w, const LayoutRounds& rounds,
+                                    std::vector<LayoutTimes>* times, LayoutRental* rental) {
+  const PreparedLayout& in = layouts[size_t(here)];
+  // A generation timed decoded alone: its rounds at a session's prices of them.
+  (*times)[size_t(here)].note(w.timed.ms, rounds_ms(w.timed, in.prices.ms, in.prices.lookup_ms, 1));
+  const std::vector<double> rates = prepared_rates(layouts, rounds, w.mix, *times);
+  const int there = fastest_layout(rates, here);
+  LayoutChoice c;
+  c.from = here;
+  c.to = there;
+  c.from_class = in.round.cls;
+  c.to_class = layouts[size_t(there)].round.cls;
+  c.rate = rates[size_t(here)];
+  c.other = rates[size_t(there)];
+  c.factor = (*times)[size_t(here)].factor();
+  c.other_factor = (*times)[size_t(there)].factor();
+  c.move_ms = in.move_ms[size_t(there)] + solve_ms;
+  c.ahead = w.ahead;
+  c.move = rental->leave(w.mix.tokens, c.rate, c.other, c.move_ms, w.ahead);
+  c.lost_ms = c.move ? c.move_ms : rental->lost_ms();
+  return c;
+}
+
+LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, double solve_ms, const DecodeWeighing& w,
+                                   const LayoutRounds& rounds, LayoutRental* rental) {
+  LayoutChoice c;
+  c.from = current;
+  c.to = w.together;
+  c.rate = layout_rate(rounds, quote.current, w.mix, w.together);
+  c.other = layout_rate(rounds, quote.measured, w.mix, w.together);
+  c.move_ms = quote.move_ms + solve_ms;
+  c.ahead = w.ahead;
+  c.move = rental->leave(w.mix.tokens, c.rate, c.other, c.move_ms, w.ahead);
+  c.lost_ms = c.move ? c.move_ms : rental->lost_ms();
+  return c;
+}
+
+void UnifiedPlanner::start_workload(bool drafts, int expected_width, const std::vector<int>& lookup_widths,
+                                    double first_output_weight) {
+  choices_ = {};
+  choices_.workload = workload_prior(drafts, expected_width, lookup_widths, first_output_weight);
+  decode_round_ = whole_budget_round(expected_class(drafts));
+}
+
+void UnifiedPlanner::clear_choices() {
+  choices_ = {};
+  decode_solve_ms_ = 0.0;
+  decode_round_ = DecodeLayoutRound{};
+  std::lock_guard<std::mutex> lock(measured_mu_);
+  measured_ = {};
+}
+
+void UnifiedPlanner::enter_layout(int i) {
+  choices_.entered = i;
+  decode_round_ = choices_.prepared[size_t(i)].round;
+}
+
+LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
+                                                 double solve_ms) {
+  choices_.prepared = std::move(layouts);
+  // Solved anew: what replies took in the last ones tells none.
+  choices_.times.assign(choices_.prepared.size(), {});
+  decode_solve_ms_ = solve_ms;
+  enter_layout(start_layout(choices_.prepared, rounds));
+  LayoutsTaken taken;
+  taken.entered = choices_.entered;
+  if (choices_.prepared.size() > 1) taken.rates = prepared_rates(choices_.prepared, rounds, {});
+  for (const PreparedLayout& l : choices_.prepared)
+    taken.layouts.push_back({.round = l.round, .move_ms = l.move_ms, .pass = l.pass, .passed_over = l.passed_over});
+  return taken;
+}
+
+LayoutsTaken UnifiedPlanner::prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode,
+                                                  double solve_ms, const LayoutRounds& rounds, UnifiedPlan* entered) {
+  LayoutsTaken taken =
+      take_decode_layouts(prepare_decode_layouts(req, post_ctx, std::move(decode), choices_.workload, rounds,
+                                                 kLayoutPriceContext, /*cache_layers=*/nullptr),
+                          rounds, solve_ms);
+  *entered = std::exchange(choices_.prepared[size_t(choices_.entered)].plan, {});
+  return taken;
+}
+
+LayoutRoundPrices UnifiedPlanner::price_published_layouts(const LayoutRounds& rounds, const UnifiedPlan& published,
+                                                          const interfaces::ResourceManifest& manifest, int context,
+                                                          const std::vector<int>& cache_layers) {
+  LayoutRoundPrices seeded = price_layout_rounds(rounds, published, manifest, context, cache_layers);
+  std::vector<PreparedLayout>& prepared = choices_.prepared;
+  if (prepared.size() < 2) return seeded;
+  price_prepared_layout(&prepared[size_t(choices_.entered)], rounds, published, manifest, context, cache_layers,
+                        &seeded);
+  // A layout not entered is held until now, for this price alone.
+  for (size_t i = 0; i < prepared.size(); ++i) {
+    if (int(i) == choices_.entered) continue;
+    if (const UnifiedPlan other = std::exchange(prepared[i].plan, {}); other.ok && other.manifest)
+      price_prepared_layout(&prepared[i], rounds, other, *other.manifest, context, cache_layers);
+  }
+  return seeded;
+}
+
+void UnifiedPlanner::generation_decoded(const DecodedMix& mix) const {
+  std::lock_guard<std::mutex> lock(measured_mu_);
+  measured_.decoded.add(mix);
+  if (mix.ms > 0.0) measured_.timed.add(mix);
+  measured_.generation_tokens += mix.tokens;
+  ++measured_.generations;
+}
+
+void UnifiedPlanner::sessions_decoding(double now_ms, int decoding) const {
+  std::lock_guard<std::mutex> lock(measured_mu_);
+  measured_.concurrency.note(now_ms, decoding);
+}
+
+DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
+  DecodeHomeChoice c;
+  DecodeWeighing& w = c.weighing;
+  {
+    std::lock_guard<std::mutex> lock(measured_mu_);
+    std::swap(w.mix, measured_.decoded);
+    std::swap(w.timed, measured_.timed);
+    if (w.mix.tokens <= 0.0) return c;  // nothing decoded since the last weighing
+    w.ahead = tokens_ahead(measured_.generation_tokens, measured_.generations, home.budget);
+    w.together = measured_.concurrency.take();
+  }
+  std::optional<LayoutRounds> asked;
+  const std::function<const LayoutRounds&()> rounds = [&]() -> const LayoutRounds& {
+    if (!asked) asked = home.rounds();
+    return *asked;
+  };
+  // The sessions first: a move there prepares the layouts again for them.  None measured (no scheduler counts them:
+  // the C API's generations): the layouts stay solved for one.
+  if (w.together > 0 && w.together != choices_.workload.sessions) {
+    if (weigh_sessions(home, rounds, &c)) return c;
+  } else {
+    choices_.sessions_rental.forget();  // the entered layout is the one for them
+  }
+  if (choices_.prepared.size() < 2) return c;
+  c.drafters = weigh_prepared_layouts(choices_.prepared, choices_.entered, decode_solve_ms_, w, rounds(),
+                                      &choices_.times, &choices_.draft_rental);
+  if (c.drafters->move) {
+    enter_layout(c.drafters->to);
+    c.install = choices_.prepared[size_t(choices_.entered)].prices;
+  }
+  return c;
+}
+
+bool UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
+                                    DecodeHomeChoice* choice) {
+  const int current = choices_.workload.sessions, together = choice->weighing.together;
+  PlanRequest here = home.request(), there = here;
+  // Both on the whole decode budget: the room for a prompt pass is weighed as the layouts are prepared.
+  DecodeLayoutRound whole = whole_budget_round(reply_class(here.work));
+  whole.stamp(&here);
+  whole.sessions = together;
+  whole.stamp(&there);
+  const int64_t post_ctx = here.work.post_ctx();
+  const UnifiedPlan from = solve_decode_layout(here, post_ctx);
+  UnifiedPlan to = solve_decode_layout(there, post_ctx);
+  if (!from.ok || !to.ok || !from.manifest || !to.manifest) return false;
+  const LayoutRounds& r = rounds();
+  const std::vector<DenseCpuFit> no_fits;
+  // Both for the sessions that decoded together, on the layers the published expert cache serves, as the prepared
+  // layouts are priced (price_published_layouts).
+  const auto priced = [&](const UnifiedPlan& p) {
+    return price_layout_rounds(r, p, *p.manifest, kLayoutPriceContext, home.cache_layers, together);
+  };
+  const SessionsQuote quote{.current = priced(from),
+                            .measured = priced(to),
+                            .move_ms = layout_move_ms(from, to, *r.speeds, r.dense_cpu ? *r.dense_cpu : no_fits)};
+  choice->sessions = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r,
+                                           &choices_.sessions_rental);
+  if (!choice->sessions->move) return false;
+  choices_.workload.sessions = together;
+  choices_.draft_rental = {};
+  choice->taken = take_decode_layouts(prepare_decode_layouts(there, post_ctx, std::move(to), choices_.workload, r,
+                                                             home.prices_at, &home.cache_layers),
+                                      r, decode_solve_ms_);
+  // Priced on the layers the published expert cache serves, no plan is read again.
+  for (PreparedLayout& layout : choices_.prepared) layout.plan = {};
+  choice->install = choices_.prepared[size_t(choices_.entered)].prices;
+  return true;
 }
 
 std::optional<UnifiedPlanner::PromptPassShape> UnifiedPlanner::prompt_pass_shape(const PlanRequest& req, int rows) {

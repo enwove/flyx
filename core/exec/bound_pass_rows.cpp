@@ -42,7 +42,7 @@ class Engine::BoundPassPricer {
     promise_ = session_promise();
     rate_rounds();
     if (e_.publish_overhead_.observed_swaps == 0) own_planner_.emplace();
-    const plan::DecodedTokenPrice base = token_price(decode_, kStart);
+    const plan::DecodedTokenPrice base = token_price(decode_, plan::kLayoutPriceContext);
     // No pass is wider than an explicit prefill_chunk, one on the bound layout neither.
     const int widest = std::min(
         e_.opt_.prefill_chunk > 0 ? e_.prefill_chunk_ : INT_MAX,
@@ -58,7 +58,6 @@ class Engine::BoundPassPricer {
 
  private:
   static constexpr int kTokens = plan::DecodeLayoutAmortization{}.bound_pass_tokens;
-  static constexpr int kStart = 64;  // the context a layout solved at the start of a session is priced at
   // Of a prompt that fills the served context the last kFullRows rows are solved, where the K/V is largest, and each
   // solve is bounded: a longer prompt has a manifest and a walk more for every pass, and where the host's RAM holds it
   // at no width, the search goes on to ever narrower passes.  A prompt unsolved within the bound counts as one that
@@ -148,7 +147,7 @@ class Engine::BoundPassPricer {
     plan::BoundPassWidthQuote quote;
     quote.rows = rows;
     quote.device_bytes = q.session_bytes * sessions();
-    quote.token_ms = token_price(kept, kStart).ms;
+    quote.token_ms = token_price(kept, plan::kLayoutPriceContext).ms;
     if (const auto saved = plan::bound_pass_saving_ms(kept, pass, rows)) quote.saved_ms = *saved + q.own.ms();
     quotes_.push_back(quote);
     quoted_.push_back(std::move(q));

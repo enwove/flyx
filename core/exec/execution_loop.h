@@ -148,7 +148,7 @@ class UnifiedExecutionLoop {
                             PrefillPreview* preview = nullptr);
 
   // The planner's request for `work` on the bound session with the runtime state as it is now: what a solve of a decode
-  // layout other than the active one starts from (Engine::weigh_decode_layouts).
+  // layout other than the active one starts from (plan::DecodeHome::request).
   plan::PlanRequest plan_request(const plan::WorkBatch& work) const;
 
   // Bind an existing solve without copying its key sets or step lists.
@@ -229,7 +229,7 @@ class UnifiedExecutionLoop {
   size_t drain_feedback(bool decode_round);
   // The reply is over: its samples go in as on a decode round, not with the next prompt's first prepare, which comes
   // after what is decided for that prompt by the measured rates (whether another conversation's checkpoint is worth
-  // copying to its session: snapshot_worth.h).
+  // copying to its session: plan::snapshot_worth).
   void reply_ended();
 
   uint64_t steps_planned() const { return steps_planned_; }

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// core/plan/layout_rental.h.  Pure CPU:
+// What moves decoding between decode layouts (core/plan/unified_planner.h).  Pure CPU:
 //   plan::LayoutRental, when decoding leaves its decode layout for another:
 //   * no move while the current layout leads or ties;
 //   * a move once the time lost against the other layout reaches the move's cost, not before; the loss starts over
@@ -32,7 +32,7 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/layout_rental.h"
+#include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 
 using flyx::plan::DecodeConcurrency;

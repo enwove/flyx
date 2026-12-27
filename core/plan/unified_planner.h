@@ -11,11 +11,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -25,7 +30,6 @@
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/bound_pass_stage.h"
 #include "core/plan/decode_placement.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
@@ -33,7 +37,6 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/key_set.h"
 #include "core/plan/kv_geometry_key.h"
-#include "core/plan/layout_rental.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/prefill_passes.h"
@@ -251,9 +254,9 @@ struct RuntimeStateSnapshot {
   std::vector<int> expert_cache_layers;
   // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
   int decode_experts = -1;
-  // The sessions decoding together that decode layouts are priced for (Engine::weigh_decode_layouts: one from the load,
-  // the count measured since once the layout for it pays for its move), whose rounds share a host_read sweep as far as
-  // a launch holds their rows (core/plan/dense_offload.h).
+  // The sessions decoding together that decode layouts are priced for (UnifiedPlanner::weigh_decode_layouts: one from
+  // the load, the count measured since once the layout for it pays for its move), whose rounds share a host_read sweep
+  // as far as a launch holds their rows (core/plan/dense_offload.h).
   int decode_sessions = 1;
   // The sessions' room for round graphs (flyx_seq_size::graph_device and graph_batch_device, of every session the decode
   // budgets hold: the committed ones, or more where more are leased) and what of each kind graphs may have taken (that
@@ -423,7 +426,7 @@ using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const 
 //     staging saved each round);
 //   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved);
 //   idle_state_rounds: keep an idle conversation's state on the device rather than park it (the round time of the
-//     weights it takes the room of against its state's way out and back: Scheduler::make_way, no solve reads it);
+//     weights it takes the room of against its state's way out and back: idle_state_saving_ms, no solve reads it);
 //   bound_pass_tokens: keep room in every session for a prompt pass of a width on the bound decode layout (what the
 //     room adds to every decoded token against what such a prompt saves, once a conversation: its first prompt, the
 //     later ones reading the replies back; four replies of 256 tokens, a drafter's round giving more than one.
@@ -538,6 +541,157 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 // graphs or neither (WalkPlan::disable_own_graphs).  Both carry their manifests.
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
 
+// When decoding leaves its decode layout for another, and what decides which one it should be (LayoutRental,
+// DecodeConcurrency, DecodedMix, LayoutTimes).
+//
+// Two decode layouts can each be the better one by what decoding does, which changes while it runs: where the drafters'
+// weights the device cannot hold beside the model's are (held on the device or read from host memory by the rounds
+// that draft, WorkBatch::draft_share), by the text (chat accepts a few drafts a round, code continued or a document
+// copied many); and the sessions the layout is priced for decoding together (RuntimeStateSnapshot::decode_sessions),
+// by the requests that come (a lone user's rounds share nothing, several users' rounds of a layout that reads weights
+// in place share one read of them).  A move copies weights and recaptures every round's graph.  So it is a rental
+// decision: decoding stays in the current layout until what it lost against the other reaches what the move costs.
+// Weighed after every token, that spends at most twice what the better of never moving and moving at once would have,
+// however long the other layout leads.  The planner weighs only where decoding can move (a lone session's decode home,
+// UnifiedPlanner::weigh_decode_layouts), and the tokens until the next weighing are decoded in the layout it then
+// keeps, so each weighing counts with what was lost what those tokens would lose: within that bound as far as their
+// count holds.
+
+class LayoutRental {
+ public:
+  // `tokens` decoded in the current layout since the last call, at `current` tokens a millisecond against the other
+  // layout's `other`, a move to which costs `move_ms`, and `ahead` tokens decoding expects before the next call:
+  // whether to move now, where what was lost and what those would lose reach the move's cost (the loss then starts
+  // over).  A call where the other layout does not lead, or either rate is unknown (not above 0), forgets the loss.
+  bool leave(double tokens, double current, double other, double move_ms, double ahead = 0.0) {
+    if (!(current > 0.0) || !(other > current)) {
+      lost_ms_ = 0.0;
+      return false;
+    }
+    const double per_token = 1.0 / current - 1.0 / other;
+    lost_ms_ += tokens * per_token;
+    if (lost_ms_ + std::max(0.0, ahead) * per_token < move_ms) return false;
+    lost_ms_ = 0.0;
+    return true;
+  }
+  // The current layout is the one to decode in: what was lost against the other is forgotten.
+  void forget() { lost_ms_ = 0.0; }
+  double lost_ms() const { return lost_ms_; }
+
+ private:
+  double lost_ms_ = 0.0;
+};
+
+// The sessions decoding together: the wall time while any decodes, each stretch weighed by the sessions then in their
+// rounds (the scheduler's, before each step it gives them).  Their rounds share a launch where the layout batches them,
+// and run one after another where it does not, so this is what a layout's rounds are priced for.
+class DecodeConcurrency {
+ public:
+  // From `now_ms` on, `decoding` sessions are in their rounds (0: none).
+  void note(double now_ms, int decoding) {
+    if (decoding_ > 0 && now_ms > at_ms_) {
+      ms_ += now_ms - at_ms_;
+      session_ms_ += (now_ms - at_ms_) * double(decoding_);
+    }
+    at_ms_ = now_ms;
+    decoding_ = decoding;
+  }
+  // The sessions that decoded together since the last call, the nearest whole number to their time-weighted mean, and
+  // the count starts over; 0 where none decoded.
+  int take() {
+    const int sessions = ms_ > 0.0 ? std::max(1, int(std::lround(session_ms_ / ms_))) : 0;
+    ms_ = session_ms_ = 0.0;
+    return sessions;
+  }
+
+ private:
+  double at_ms_ = 0.0;
+  int decoding_ = 0;
+  double ms_ = 0.0, session_ms_ = 0.0;
+};
+
+// The tokens decoded since the layouts were last weighed, and the rounds that made them: the lookup rounds by lookup
+// width, the others by round plan (plain decoding's, a drafter's), with the tokens each kind gave.  A layout's rate is
+// for what decoding does: a summary copied from its document is mostly lookup rounds of many tokens and drafted rounds
+// that keep nearly all their drafts, which a layout that keeps more of the target on the device runs faster than one
+// that holds the drafter's weights; a chat's drafted rounds keep a few drafts each, which the held drafter's layout
+// runs faster.
+// `ms`: the wall time the rounds took, where a generation decoded them alone in one layout (0: not timed).
+struct DecodedMix {
+  double tokens = 0.0, lookup_tokens = 0.0, round_tokens = 0.0, ms = 0.0;
+  std::vector<double> lookup_rounds, rounds;
+
+  void add(const DecodedMix& o) {
+    tokens += o.tokens;
+    lookup_tokens += o.lookup_tokens;
+    round_tokens += o.round_tokens;
+    ms += o.ms;
+    const auto add_counts = [](std::vector<double>& to, const std::vector<double>& from) {
+      if (to.size() < from.size()) to.resize(from.size(), 0.0);
+      for (size_t k = 0; k < from.size(); ++k) to[k] += from[k];
+    };
+    add_counts(lookup_rounds, o.lookup_rounds);
+    add_counts(rounds, o.rounds);
+  }
+};
+
+// What `mix`'s lookup rounds (by lookup width, `lookup_ms`) and its other rounds (by round plan, `round_ms`) cost at a
+// layout's prices of them: prices of `sessions` sessions' rounds together (a round of each) price each session's at
+// their share.
+inline double lookup_rounds_ms(const DecodedMix& mix, const std::vector<double>& lookup_ms, int sessions) {
+  double ms = 0.0;
+  for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
+    ms += mix.lookup_rounds[k] * lookup_ms[k];
+  return ms / double(std::max(sessions, 1));
+}
+inline double plan_rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms, int sessions) {
+  double ms = 0.0;
+  for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i];
+  return ms / double(std::max(sessions, 1));
+}
+inline double rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms,
+                        const std::vector<double>& lookup_ms, int sessions) {
+  return lookup_rounds_ms(mix, lookup_ms, sessions) + plan_rounds_ms(mix, round_ms, sessions);
+}
+
+// The tokens a millisecond a layout decodes `mix` at.  Its lookup rounds and its other rounds each at the layout's
+// prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a drafter's chain or
+// plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds the other layout's
+// chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory) cost this one no
+// more than its best round would.  The tokens no round gave (a reply's first, its prompt's) at `chain`.  No tokens:
+// `chain` alone.
+inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
+                         const std::vector<double>& lookup_ms, int sessions) {
+  if (!(chain > 0.0)) return 0.0;
+  if (mix.tokens <= 0.0) return chain;
+  const double ms = std::min(lookup_rounds_ms(mix, lookup_ms, sessions), mix.lookup_tokens / chain) +
+                    std::min(plan_rounds_ms(mix, round_ms, sessions), mix.round_tokens / chain) +
+                    std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
+  return ms > 0.0 ? mix.tokens / ms : chain;
+}
+
+// What the replies decoded in a layout took against what its prices say their rounds cost: the factor its prices are
+// off by, 1 until a reply decoded there alone.  Prices are the planner's model of a round; they miss what it does not
+// see, and what they miss differs by layout: the rounds the chooser's clock leaves untimed (a reply's first ones, those
+// beside the scheduler's work), the host's other work beside rounds that run their MLPs on its CPU, the context a
+// reply decodes at.  Each layout is weighed at its prices by its factor: one whose replies took longer than its prices
+// say is rated at what they took.
+class LayoutTimes {
+ public:
+  // Rounds that took `took_ms` and cost `priced_ms` at the layout's prices (either not above 0: not timed).
+  void note(double took_ms, double priced_ms) {
+    if (!(took_ms > 0.0) || !(priced_ms > 0.0)) return;
+    took_ms_ += took_ms;
+    priced_ms_ += priced_ms;
+  }
+  double factor() const { return priced_ms_ > 0.0 ? took_ms_ / priced_ms_ : 1.0; }
+  // A rate at the layout's prices, at what its rounds took.
+  double rate(double priced_rate) const { return priced_rate / factor(); }
+
+ private:
+  double took_ms_ = 0.0, priced_ms_ = 0.0;
+};
+
 // One of the rounds a load chooses from (Plans' widths and drafters).
 struct LayoutRoundPlan {
   int width = 0;            // the drafts it verifies (0: plain decoding)
@@ -629,8 +783,8 @@ inline ReplyClass expected_class(bool drafts) { return drafts ? ReplyClass::draf
 // The class a work batch is stamped for.
 inline ReplyClass reply_class(const WorkBatch& w) { return expected_class(w.speculation && w.draft_share > 0.0); }
 
-// What a load's replies are made of, as far as a decode layout is solved for it: the load's prior (workload_prior),
-// the sessions as measured once the layouts for them pay their move (Engine::weigh_decode_layouts).
+// What a load's replies are made of, as far as a decode layout is solved for it: the load's prior (workload_prior), the
+// sessions as measured once the layouts for them pay their move (UnifiedPlanner::weigh_decode_layouts).
 struct Workload {
   std::array<int, kReplyClasses> round_width{};   // the drafts a round of each class verifies (WorkBatch::round_width)
   int sessions = 1;                               // decoding together (RuntimeStateSnapshot::decode_sessions)
@@ -652,7 +806,8 @@ Workload workload_prior(bool drafts, int expected_width, const std::vector<int>&
 inline constexpr uint64_t kPassRoomUnitBytes = uint64_t(1) << 20;
 
 // What a decode layout is solved for: its class, the drafts its round verifies, the sessions decoding together, the
-// room it leaves a prompt pass.  Eight bytes: an engine keeps the one decoding is in in one lock-free atomic.
+// room it leaves a prompt pass.  Eight bytes: the planner keeps the one decoding is in in one lock-free
+// atomic (UnifiedPlanner::decode_round).
 struct DecodeLayoutRound {
   int32_t sessions = 1;
   int8_t round_width = 0;  // a round holds at most FLYX_MAX_ROWS rows
@@ -761,6 +916,198 @@ int fastest_layout(const std::vector<double>& rates, int but = -1);
 // millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals (the drafted one).
 int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds);
 
+// The context, in tokens, at which decode layouts' round prices are stated where layouts are compared or a load's round
+// prices seeded: a short one, where the weights a round reads (what layouts differ by) outweigh its K/V.  A prior: the
+// rounds read measure a round's growth with the context (exec::RoundPrices::ms_per_token) and what replies took
+// (LayoutTimes).
+inline constexpr int kLayoutPriceContext = 64;
+
+// The tokens a generation still decodes: the load's mean (`generation_tokens` over the `generations` that ended; 0
+// before the first) within `budget` (none below 0).
+double tokens_ahead(double generation_tokens, int generations, int budget);
+
+// What a weighing of the decode layouts goes by, measured since the last one.
+struct DecodeWeighing {
+  DecodedMix mix, timed;  // what was decoded; of it, what generations decoded alone in one layout (DecodedMix::ms)
+  double ahead = 0.0;     // tokens_ahead
+  int together = 0;       // the sessions that decoded together (DecodeConcurrency::take; 0: none measured)
+};
+
+// A rental's weighing of the layout decoding is in against another (LayoutRental::leave), with what its log line
+// prints: `from` and `to` are prepared layouts (weigh_prepared_layouts) or counts of sessions (weigh_session_layouts).
+struct LayoutChoice {
+  bool move = false;
+  int from = 0, to = 0;
+  ReplyClass from_class = ReplyClass::drafted, to_class = ReplyClass::drafted;  // of prepared layouts
+  double rate = 0.0, other = 0.0;           // tokens a millisecond in `from` and in `to`
+  double factor = 1.0, other_factor = 1.0;  // the LayoutTimes::factor each rate is scaled by
+  double move_ms = 0.0;                     // the move, its solve in it
+  double lost_ms = 0.0;                     // LayoutRental::lost_ms; the move's cost where it moves
+  double ahead = 0.0;                       // DecodeWeighing::ahead
+};
+// Prepared layout `here` against the fastest other (prepared_rates, fastest_layout): `w.timed` noted into
+// (*times)[here] at here's prices of its rounds, then the rental at here's move there plus `solve_ms`.  Two layouts or
+// more.
+LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
+                                    const DecodeWeighing& w, const LayoutRounds& rounds,
+                                    std::vector<LayoutTimes>* times, LayoutRental* rental);
+
+// The layout decoding is in and the one solved for the sessions measured, both priced for those sessions
+// (price_layout_rounds), and the move from the one to the other (layout_move_ms, its solve aside).
+struct SessionsQuote {
+  LayoutRoundPrices current, measured;
+  double move_ms = 0.0;
+};
+// The layout for `current` sessions against the one for `w.together`, both rated for `w.together` (layout_rate), the
+// rental at the quote's move plus `solve_ms`.
+LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, double solve_ms, const DecodeWeighing& w,
+                                   const LayoutRounds& rounds, LayoutRental* rental);
+
+// What a lone decode home gives the weighing (UnifiedPlanner::weigh_decode_layouts).
+struct DecodeHome {
+  int budget = 0;                        // the tokens its generation may still decode
+  std::function<PlanRequest()> request;  // its decode request: binding, position, runtime state; asked where needed
+  std::function<LayoutRounds()> rounds;  // the load's rounds as the acceptance now is; asked once at most
+  int prices_at = 0;                     // the context the installed round prices are at (exec::RoundPrices::at)
+  std::vector<int> cache_layers;         // the layers the published expert cache serves
+};
+// Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
+struct LayoutsTaken {
+  struct Layout {
+    DecodeLayoutRound round;
+    std::vector<double> move_ms;      // PreparedLayout::move_ms
+    PassRoomQuote pass, passed_over;  // PreparedLayout's
+  };
+  int entered = 0;
+  std::vector<double> rates;  // tokens a millisecond by the acceptance a session starts from (one layout: none)
+  std::vector<Layout> layouts;
+};
+// What a weighing chose, with every number its lines print and what executing it installs.
+struct DecodeHomeChoice {
+  DecodeWeighing weighing;                   // what was measured (no tokens: nothing weighed)
+  std::optional<LayoutChoice> sessions;      // the layouts for two counts of sessions, where both were solved
+  std::optional<LayoutsTaken> taken;         // the layouts prepared for the sessions moved to
+  std::optional<LayoutChoice> drafters;      // the prepared layouts, where there are two or more
+  std::optional<LayoutRoundPrices> install;  // a move: the entered layout's prices, the chooser's from now on
+  bool weighed() const { return weighing.mix.tokens > 0.0; }
+  bool moved() const { return install.has_value(); }
+};
+// What generations and the scheduler measured: the sessions decoding together and what was decoded since the last
+// weighing (`timed`: of it, what generations decoded alone in one layout), and the tokens the load's generations
+// decoded.
+struct DecodeMeasurements {
+  DecodeConcurrency concurrency;
+  DecodedMix decoded, timed;
+  double generation_tokens = 0.0;
+  int generations = 0;
+};
+
+// A reply's facts where a round of it may launch.
+struct LaunchState {
+  bool masks_every_round = false;  // GenerateRequest::grammar_reference: every round's first token is masked
+  bool first_output_shown = false;  // the client has been shown the reply's first output
+  bool decode_ring = false;         // the decode layout carries a dense ring (exec::PlanAllocator::decode_ring)
+  int chooser_limit = FLYX_MAX_IN_FLIGHT;  // RoundChooser::in_flight_limit
+};
+// How many of a reply's rounds may be in flight before the first is read: the chooser's limit; one where every round's
+// first token is masked; and one before the client has been shown the reply's first output where the decode layout
+// carries a dense ring.  A round's launch there keeps pace with the device's progress through the round ahead, so the
+// round ahead is read only once the one behind it has been issued, a round late: until the reply's first output, that
+// read is what the client waits for.  Past it the second round in flight keeps the device busy through the host's turn
+// between two rounds.
+inline int in_flight_limit(const LaunchState& at) {
+  return at.masks_every_round || (!at.first_output_shown && at.decode_ring) ? 1 : at.chooser_limit;
+}
+
+// A request admitted beside conversations at rest.
+struct IdleStates {
+  bool holds_layers = true;    // its decode layout holds every layer (Engine::KvForecast::holds_layers)
+  int reply_tokens = 0;        // the most its reply may decode
+  double round_ms = 0.0;       // a decode round of its reply
+  double prompt_row_ms = 0.0;  // a prompt row of its own
+};
+// The same request with some of them parked: its round then, and the prompt rows it shares with the session it takes
+// over.
+struct IdleStateQuote {
+  double round_ms = 0.0;
+  int shared_rows = 0;
+};
+// What parking them saves the request: its rounds, up to DecodeLayoutAmortization::idle_state_rounds, each faster by
+// the room the parked states free, and the shared prompt rows it does not compute.
+inline double idle_state_saving_ms(const IdleStates& idle, const IdleStateQuote& without) {
+  const int rounds = std::min(idle.reply_tokens, DecodeLayoutAmortization{}.idle_state_rounds);
+  return rounds * (idle.round_ms - without.round_ms) + without.shared_rows * idle.prompt_row_ms;
+}
+// How many of the conversations at rest to park for a request: the number that saves it the most beyond what their
+// states' way out and back costs.  They leave the least recently used first; round_trip_ms[i] is the cost of the i-th
+// alone, and saved_ms(n) what the request saves with the first n gone (nullopt: not known).
+template <typename SavedMs>
+size_t conversations_to_park(const std::vector<double>& round_trip_ms, SavedMs&& saved_ms) {
+  size_t best = 0;
+  double best_ms = 0.0, cost = 0.0;
+  for (const double ms : round_trip_ms) cost += ms;
+  for (size_t n = round_trip_ms.size(); n > 0; cost -= round_trip_ms[--n]) {
+    const std::optional<double> saved = saved_ms(n);
+    if (!saved) continue;
+    if (*saved <= round_trip_ms.front()) break;  // fewer of them save no more: none pays for the first
+    if (*saved - cost > best_ms) best = n, best_ms = *saved - cost;
+  }
+  return best;
+}
+
+// Whether a checkpoint is worth a snapshot in host memory (SnapshotStore): what restoring it saves, recomputing its
+// tokens, against what it costs, copying it to host memory and back, priced at the rates the device measured
+// (snapshot_worth).
+//
+// A checkpoint of this many tokens or more is worth its snapshot on any device: restoring it skips at least one whole
+// prompt pass of the engine's default width (min(256, context) rows), which a snapshot is kept to skip.  Below it only
+// the device's measured rates keep one (snapshot_worth), never a guess.
+inline constexpr size_t kSnapshotFloorTokens = 256;
+
+// The rates a snapshot below the floor is priced at.  Unpriced (all 0) where any was never measured: a backend of
+// fixed rates (cpu_ref's are priors), or a device whose prompt passes calibration has not observed yet (the GEMM rate
+// is seeded from the memory's until then).
+struct SnapshotRates {
+  double save_bytes_per_ms = 0.0;       // device to pinned host memory
+  double load_bytes_per_ms = 0.0;       // pinned host memory to device
+  double recompute_flops_per_ms = 0.0;  // a prompt pass's GEMM rate at its width
+  bool priced() const { return save_bytes_per_ms > 0.0 && load_bytes_per_ms > 0.0 && recompute_flops_per_ms > 0.0; }
+};
+
+// `speeds`' rates for snapshots, of prompt passes of `pass_rows` rows, as the planner prices a layout with them: seeds
+// where nothing was measured yet.  The caller holds what guards `speeds` against online calibration
+// (Engine::resource_plan_mu()).
+inline SnapshotRates planned_snapshot_rates(const HardwareSpeeds& speeds, int pass_rows) {
+  SnapshotRates r;
+  if (speeds.is_cpu_backend) return r;
+  r.save_bytes_per_ms = speeds.pcie_d2h_bytes_per_ms;
+  r.load_bytes_per_ms = speeds.pcie_h2d_bytes_per_ms;
+  r.recompute_flops_per_ms = speeds.effective_flops_per_ms(std::max(pass_rows, 1));
+  return r;
+}
+
+// Those rates where the device measured each of them, else none.
+inline SnapshotRates measured_snapshot_rates(const HardwareSpeeds& speeds, int pass_rows) {
+  auto measured = [&speeds](SpeedParam p) {
+    return speeds.param_stamps[size_t(p)].source != ParamProvenance::kPrior;
+  };
+  return measured(SpeedParam::pcie_d2h) && measured(SpeedParam::pcie_h2d) &&
+                 measured(SpeedParam::gpu_compute)
+             ? planned_snapshot_rates(speeds, pass_rows)
+             : SnapshotRates{};
+}
+
+// Whether a checkpoint of `tokens` tokens is worth its snapshot of `bytes`, recomputing its tokens taking
+// `recompute_flops`: at the floor or past it always; below it where `rates` are measured and the snapshot's copy out
+// and back costs less than recomputing the tokens in a pass that runs anyway (its GEMMs alone: the pass's weight
+// reads and launches are paid either way, so a snapshot is never kept on a price that flatters it).
+inline bool snapshot_worth(size_t tokens, double recompute_flops, uint64_t bytes, const SnapshotRates& rates) {
+  if (tokens >= kSnapshotFloorTokens) return true;
+  if (tokens == 0 || !rates.priced() || !(recompute_flops > 0.0)) return false;
+  const double copy_ms = double(bytes) / rates.save_bytes_per_ms + double(bytes) / rates.load_bytes_per_ms;
+  return recompute_flops / rates.recompute_flops_per_ms > copy_ms;
+}
+
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
@@ -820,6 +1167,214 @@ struct KeptDecodeRent {
   bool due() const { return layout_hash != 0 && swap_ms > 0.0 && owed_ms() >= swap_ms; }
 };
 
+// A prompt pass on the bound decode layout where that layout keeps expert groups in pageable host RAM: the pass
+// stages, layer by layer, only the groups its rows route to (the backend's pageable expert stage, as the decode rounds
+// do), each layer waiting for its router's ids before its copies.  The prompt's own layout streams every pageable group
+// through its arena instead, and publishes twice (its layout, then the decode layout back); a session the bound layout
+// was not walked for publishes once first, its own K/V and state objects onto it.  The choice is priced by
+// price_bound_pass_stage: the copies at one rate on both sides (a pageable group goes through pinned bounce memory
+// either way), the routed side with a wait a layer, the other with its two publishes.  The compute is the same on both
+// (the bound layout's GEMMs read the bytes the solved layout's would); what it leaves out is the overlap the streamed
+// copies get beside the compute, which a short prompt's pass, the only one a bound layout takes, has little of.
+
+// What one publish of a prompt's own layout costs past its copies, from the times solving that layout and the decode
+// layout it returns to took, each from nothing (what the two publishes solve): half their median, so that one solve
+// slowed or sped by what else runs does not decide it.  0 without a time.
+inline double publish_from_solves_ms(std::vector<double> solves_ms) {
+  if (solves_ms.empty()) return 0.0;
+  const auto mid = solves_ms.begin() + std::ptrdiff_t(solves_ms.size() / 2);
+  std::nth_element(solves_ms.begin(), mid, solves_ms.end());
+  return std::max(0.0, *mid) / 2.0;
+}
+
+// One expert group the bound layout keeps in pageable host RAM: its layer, its bytes, the share of the layer's routed
+// pairs its experts take (the expert heat's), and the layer's routed experts a row (<= 0: unknown, priced as routed).
+struct PageableGroupRoute {
+  int layer = -1;
+  uint64_t bytes = 0;
+  double share = 0.0;
+  int top_k = 0;
+};
+
+struct BoundPassStagePrice {
+  uint64_t all_bytes = 0;      // every pageable group: what the prompt's own layout streams
+  double routed_bytes = 0.0;   // the bytes of the groups a pass of `rows` rows is expected to route to
+  int layers = 0;              // the layers holding a pageable group: a wait for the router each
+  double routed_ms = 0.0;      // the bound pass: its waits, the routed groups' copies and a joining publish
+  double own_layout_ms = 0.0;  // the prompt's own layout: every group's copies and its two publishes
+  bool pays() const { return layers > 0 && routed_ms < own_layout_ms; }
+};
+
+// `copy_bytes_per_ms`: pageable host memory to the device; `wait_ms`: a layer's wait for its router (the ids back to
+// the host and the launches after it); `publish_ms`: what a publish costs past its copies (exec::PublishOverhead);
+// `bound_publishes`: the publishes the bound side pays first (one where the session's objects join the layout).
+inline BoundPassStagePrice price_bound_pass_stage(std::span<const PageableGroupRoute> groups, int rows,
+                                                  double copy_bytes_per_ms, double wait_ms, double publish_ms,
+                                                  int bound_publishes = 0) {
+  BoundPassStagePrice p;
+  if (groups.empty() || rows <= 0 || !(copy_bytes_per_ms > 0.0)) return p;
+  std::set<int> layers;
+  for (const PageableGroupRoute& g : groups) {
+    p.all_bytes += g.bytes;
+    p.routed_bytes += group_touch_probability(g.share, g.top_k, rows) * double(g.bytes);
+    layers.insert(g.layer);
+  }
+  p.layers = int(layers.size());
+  p.routed_ms = double(p.layers) * std::max(wait_ms, 0.0) + p.routed_bytes / copy_bytes_per_ms +
+                double(std::max(bound_publishes, 0)) * std::max(publish_ms, 0.0);
+  p.own_layout_ms = double(p.all_bytes) / copy_bytes_per_ms + 2.0 * std::max(publish_ms, 0.0);
+  return p;
+}
+
+// What a decoded token costs on a decode layout whose round plans cost `round_ms` each and give `round_tokens` tokens
+// each (plain decoding's round one; a drafter's chain the tokens its acceptance expects; 0: a round not rated): the
+// speculation chooser runs the round that gives the most tokens a millisecond, `round` (-1, and 0 ms: none rated).
+struct DecodedTokenPrice {
+  double ms = 0.0;
+  int round = -1;
+};
+inline DecodedTokenPrice decoded_token_price(std::span<const double> round_ms, std::span<const double> round_tokens) {
+  DecodedTokenPrice p;
+  double best = 0.0;
+  for (size_t i = 0; i < round_ms.size() && i < round_tokens.size(); ++i) {
+    if (!(round_ms[i] > 0.0) || !(round_tokens[i] > 0.0) || round_tokens[i] / round_ms[i] <= best) continue;
+    best = round_tokens[i] / round_ms[i];
+    p = {round_ms[i] / round_tokens[i], int(i)};
+  }
+  return p;
+}
+
+// How wide a prompt pass every session keeps room for on its bound decode layout (flyx_seq_layout::bound_pass_rows):
+// a width, what keeping it costs decoding and what a prompt of that many rows saves running on that layout.
+struct BoundPassWidthQuote {
+  int rows = 0;
+  uint64_t device_bytes = 0;  // the sessions' bytes past those of sessions that keep none
+  double token_ms = 0.0;      // a decoded token on the layout solved with that much less device memory
+  // A prompt of `rows` rows on that layout against its own: the pageable groups its own layout streams and its two
+  // publishes against the routed groups staged (BoundPassStagePrice), and what else its own layout costs
+  // (OwnLayoutExtras: its maps past the decode layout's and its move back).  nullopt: that layout does not serve such
+  // a pass (or no layout was solved without the bytes).
+  std::optional<double> saved_ms;
+  // Its room narrows the passes of a prompt that fills the served context: not kept, whatever it saves.
+  bool narrows_prompt = false;
+};
+
+// The mapping a prompt's own layout does that a pass on the bound layout does not: the granules its walk needs past
+// the decode layout's (`own_device_need` and `decode_device_need`, walk_device_need), mapped and made accessible for
+// the pass and unmapped by the publish back, at `cycle_ms_per_granule` the three.  What the decode layout's arena
+// already maps the pass reuses; the bound pass's room stays mapped in its session.
+inline double own_layout_vmm_ms(uint64_t own_device_need, uint64_t decode_device_need, uint64_t granule_bytes,
+                                double cycle_ms_per_granule) {
+  if (granule_bytes == 0 || own_device_need <= decode_device_need) return 0.0;
+  const uint64_t past = own_device_need - decode_device_need;
+  return double(past / granule_bytes + (past % granule_bytes != 0)) * std::max(0.0, cycle_ms_per_granule);
+}
+
+// What a prompt's own layout costs past its publishes and the copies its pass streams (bound_pass_saving_ms), neither
+// of which a pass on the bound layout pays: the granules it maps past the decode layout's (own_layout_vmm_ms), and the
+// weights its publish back moves into the decode layout, as the planner prices that layout's move to decode
+// (UnifiedPlan::move_to_decode_ms).  Its move in is priced from the weights bound at the time (move_in_ms), which a
+// load pricing its room has not bound yet: left out.
+struct OwnLayoutExtras {
+  double maps_ms = 0.0;
+  double move_back_ms = 0.0;
+  double ms() const { return std::max(0.0, maps_ms) + std::max(0.0, move_back_ms); }
+};
+
+// The widest width whose prompt saves more than the room it keeps costs: `tokens` decoded tokens (those of the
+// conversation such a prompt starts, DecodeLayoutAmortization::bound_pass_tokens) of what the bytes add to a token on
+// the layout that keeps none (`base_token_ms`).  Bytes the layout leaves unused cost nothing (BoundPassSessionPromise
+// keeps a width from those its full-context sessions hold); 0: no width pays.
+inline int choose_bound_pass_rows(std::span<const BoundPassWidthQuote> quotes, double base_token_ms, int tokens) {
+  int best = 0;
+  for (const BoundPassWidthQuote& q : quotes) {
+    if (!q.saved_ms || q.narrows_prompt || q.rows <= best) continue;
+    const double cost = double(std::max(tokens, 0)) * std::max(0.0, q.token_ms - base_token_ms);
+    if (*q.saved_ms > cost) best = q.rows;
+  }
+  return best;
+}
+
+// Whether a prompt of `rows` rows runs narrower passes (or, layer by layer, narrower sub-batches) in `with` than in
+// `without`.  Compared as widths: the planner's prices of two widths lie within its error of each other.
+inline bool narrower_prompt_passes(const HandPlanShape& with, const HandPlanShape& without, int rows) {
+  const auto width = [](int part, int whole) { return part > 0 && part < whole ? part : whole; };
+  const int with_pass = width(with.pass_rows, rows), without_pass = width(without.pass_rows, rows);
+  if (with_pass != without_pass) return with_pass < without_pass;
+  constexpr auto by_layer = interfaces::ManifestOrder::layer_by_layer;
+  return with.order == by_layer && without.order == by_layer &&
+         width(with.sub_rows, with_pass) < width(without.sub_rows, without_pass);
+}
+
+// The width kept: choose_bound_pass_rows' choice, checked at the end of the served context too, where the K/V has taken
+// the bytes the layout leaves unused at the start.  Quote i's decoded token costs the dearer of the two positions
+// (`token_extra_ms(i)`: what its room adds to one at the end), and one whose room narrows the passes of a prompt that
+// fills the context (`narrows_prompt(i)`) is dropped.  Only the widths chosen on the way are priced there.
+template <class TokenExtraMs, class NarrowsPrompt>
+int settle_bound_pass_rows(std::vector<BoundPassWidthQuote>& quotes, double base_token_ms, int tokens,
+                           TokenExtraMs token_extra_ms, NarrowsPrompt narrows_prompt) {
+  int rows = choose_bound_pass_rows(quotes, base_token_ms, tokens);
+  while (rows > 0) {
+    const auto q = std::find_if(quotes.begin(), quotes.end(), [&](const auto& w) { return w.rows == rows; });
+    const size_t i = size_t(q - quotes.begin());
+    q->token_ms = std::max(q->token_ms, base_token_ms + token_extra_ms(i));
+    if (choose_bound_pass_rows(quotes, base_token_ms, tokens) == rows) {
+      q->narrows_prompt = narrows_prompt(i);
+      if (!q->narrows_prompt) break;
+    }
+    rows = choose_bound_pass_rows(quotes, base_token_ms, tokens);
+  }
+  return rows;
+}
+
+// What the load promises its sessions, against which the room is priced: the full-context sessions it holds without
+// the room (Scheduler::load's count) keep their K/V and arenas, the room or not.  The decode layout's budget lacks the
+// committed sessions' bills; where the layout holds every weight on the device, what it leaves past them holds more
+// sessions at full context, up to `ceiling` (the load's session limit, kDefaultSessions without one).  Where the layout
+// keeps weights off the device, that budget is the weights' (more experts would take it): the committed sessions are
+// the promise, their K/V paged in beside the weights, and their room displaces weights, which the rounds price.
+struct BoundPassSessionPromise {
+  uint64_t decode_budget = 0;  // the decode layout's device budget without the room (0: unbounded)
+  uint64_t held_bytes = 0;     // what the decode layout solved in that budget holds
+  bool holds_every_weight = false;
+  uint64_t session_bytes = 0;  // a session's device bytes at full context, its K/V included, without the room
+  uint64_t bill_bytes = 0;     // of those, what the decode budget already lacks for each committed session
+  int committed_sessions = 1;  // the sessions the load commits
+  int decode_sessions = 1;     // the sessions the decode layouts are solved for, each keeping its room
+  int ceiling = 1;             // the most sessions the load serves
+
+  // The device bytes past the weights that sessions may take: the budget the layout leaves unused and the committed
+  // sessions' bills (0 where the layout keeps weights off the device).
+  uint64_t beside_weights() const {
+    if (!holds_every_weight || decode_budget == 0) return 0;
+    const uint64_t committed = uint64_t(std::max(committed_sessions, 1));
+    const uint64_t bills = bill_bytes > UINT64_MAX / committed ? UINT64_MAX : bill_bytes * committed;
+    const uint64_t room = decode_budget > UINT64_MAX - bills ? UINT64_MAX : decode_budget + bills;
+    return room > held_bytes ? room - held_bytes : 0;
+  }
+  // The full-context sessions the load holds without the room: as many as fit beside every weight, at least the
+  // committed ones, at most `ceiling`.
+  int full_sessions() const {
+    const int committed = std::max(committed_sessions, 1);
+    if (session_bytes == 0) return committed;
+    return int(std::clamp<uint64_t>(beside_weights() / session_bytes, uint64_t(committed),
+                                    uint64_t(std::max(ceiling, committed))));
+  }
+  // The decode layout's budget where every session keeps `room` bytes: the decode sessions' rooms off it.  nullopt:
+  // nothing would be left, or the full-context sessions that fit beside every weight would no longer fit there with
+  // their rooms; unbounded where the budget is.
+  std::optional<uint64_t> budget_with_room(uint64_t room) const {
+    if (decode_budget == 0) return 0;
+    const double full = double(full_sessions());
+    if (full * double(session_bytes) <= double(beside_weights()) &&
+        full * (double(session_bytes) + double(room)) > double(beside_weights()))
+      return std::nullopt;
+    const double left = double(decode_budget) - double(std::max(decode_sessions, 1)) * double(room);
+    if (!(left >= 1.0)) return std::nullopt;
+    return uint64_t(left);
+  }
+};
+
 // What a prompt pass of `rows` rows saves running on decode layout `d` rather than on a layout of its own, at `req`'s
 // rates, heat and publish overhead (BoundPassStagePrice: every pageable group its own layout streams and its two
 // publishes, against the routed groups staged), and the round graphs its own layout's publish back drops
@@ -829,6 +1384,27 @@ std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanReque
 
 struct PrefillAnswer;  // prefill_layout.h
 
+// The one decider of a load.  Its solves (solve_decode_layout, plan: cached, searching) say which ways of running exist
+// on this machine for this workload and what each costs; a launch reads and keeps what they solved (active_decode,
+// count_kept_round, bound_decode, bound_decode_pass, join_bound_decode, keep_decode_layout).  Its choices pick among
+// what the solves prepared, by those prices, searching nothing themselves; where measurements depart from what the
+// solves assumed (the sessions decoding together), a choice asks for the solves again.  The choices: the layouts a load
+// decodes in and when decoding moves between them (start_workload, prepare_load_layouts, price_published_layouts,
+// weigh_decode_layouts); the rounds a reply keeps in flight (in_flight_limit); the conversations at rest that leave the
+// device for a request (idle_states_to_park).
+//
+// Threads.  Every member function runs at load or close with no generation running, or under the engine's resource plan
+// lock, one call at a time, except:
+//  * decode_round(): any thread; one lock-free atomic, written at a load's start, at close and where decoding enters a
+//    layout;
+//  * generation_decoded(), sessions_decoding(): any thread; they write only the measurements, under measured_mu_, a
+//    leaf: nothing is taken and no caller's function runs while it is held;
+//  * in_flight_limit(), idle_states_to_park(): any thread; they read none of the planner's state.
+// No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, idle_states_to_park's
+// callables) runs on the calling thread with measured_mu_ released, and may call the planner as this contract allows.
+// plan() may price a quote's passes on threads of its own (PlanRequest::quote_threads), joined before it returns; they
+// read what that call built for its quote (its pass manifests, budgets and the plan quoted) and none of the planner's
+// state.
 class UnifiedPlanner {
  public:
   // Solve (or hit cache for) the canonical steady-state 2D decode layout at `post_ctx`.
@@ -874,14 +1450,14 @@ class UnifiedPlanner {
   // weight where a pass reads it as the rounds do (on the device or pinned in host memory, none streamed or computed on
   // the CPU, which the prompt's own layout streams through its arena instead).  Expert groups in pageable memory the
   // pass stages as the rounds do, the ones its rows route to, where that is priced below the prompt's own layout
-  // (bound_pass_stage.h) and the layout's pageable expert stage holds them.  Null where it does not.
+  // (price_bound_pass_stage) and the layout's pageable expert stage holds them.  Null where it does not.
   std::shared_ptr<const UnifiedPlan> bound_decode_pass(const PlanRequest& req) const;
   // A prompt of a session the bound decode layout was not walked for (a new session, or one whose own walk another
   // session's replaced) on that layout too: the layout walked again for the session's own objects with every weight
   // where it is (decode_layout_for_session), published for it where the session's bound walk is not that one already
   // (one publish, no weight moved; its objects are its own holds, made with its sequence and counted in its bytes).
-  // Served as bound_decode_pass serves a prompt, with the publish priced on the bound side (bound_pass_stage.h) and the
-  // walk inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
+  // Served as bound_decode_pass serves a prompt, with the publish priced on the bound side (price_bound_pass_stage) and
+  // the walk inside the live budgets, else null.  The walk is the decode layout from then on, the rounds' rent carried.
   std::shared_ptr<const UnifiedPlan> join_bound_decode(const PlanRequest& req);
   // `bound` (bound_decode's) kept as the decode layout of `req`'s inputs as they now are (the heat, the prices, the
   // residents `previous_hash` names): active_decode finds it for the rounds after a prompt that ran on it, until those
@@ -890,9 +1466,76 @@ class UnifiedPlanner {
   void keep_decode_layout(const PlanRequest& req, uint64_t previous_hash, std::shared_ptr<const UnifiedPlan> bound,
                           double publish_overhead_ms);
   const KeptDecodeRent& kept_decode_rent() const { return kept_; }
-  // The price of the last pass bound_decode_pass took on a layout with pageable expert groups (bound_pass_stage.h), for
-  // the log; none (0 layers) where its layout had none.
+  // The price of the last pass bound_decode_pass took on a layout with pageable expert groups (price_bound_pass_stage),
+  // for the log; none (0 layers) where its layout had none.
   const BoundPassStagePrice& last_bound_pass_stage() const { return bound_stage_; }
+
+  // A load starts: the workload it starts from (workload_prior), no layout, its expected class's round stamped
+  // (class_round).  The measurements and the time a solve takes stay.
+  void start_workload(bool drafts, int expected_width, const std::vector<int>& lookup_widths,
+                      double first_output_weight);
+  // Nothing is loaded: no workload, no layout, no measurement, decode_round() a DecodeLayoutRound{}.  clear_cache()
+  // leaves them.
+  void clear_choices();
+  // The layouts a load decodes in: `decode`, the caller's solve of `req` at `post_ctx` (it took `solve_ms`, what a
+  // move's solve is taken to cost), and the others prepare_decode_layouts prepares for the workload, priced at
+  // kLayoutPriceContext.  Decoding enters the one start_layout names, its plan moved to *entered; one not entered keeps
+  // its plan until price_published_layouts.
+  LayoutsTaken prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode, double solve_ms,
+                                    const LayoutRounds& rounds, UnifiedPlan* entered);
+  // Decoding moves between `layouts` (one or more, the drafted one first) from now on, no reply timed in them yet, and
+  // enters the one start_layout names; a move's solve is taken to cost `solve_ms`.  The rentals' losses stay.
+  LayoutsTaken take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
+  // The entered layout's round prices as published (`published`, `manifest`) at a context of `context` tokens on
+  // `cache_layers`, the layers the published expert cache serves: what the chooser's costs start from.  With two
+  // layouts or more, each is priced again on those layers, so that what is weighed between them is where the drafter's
+  // weights are, not two sets of cache layers; the others give up their plans.
+  LayoutRoundPrices price_published_layouts(const LayoutRounds& rounds, const UnifiedPlan& published,
+                                            const interfaces::ResourceManifest& manifest, int context,
+                                            const std::vector<int>& cache_layers);
+  // The decode layouts weighed on what was decoded since the last weighing (none: nothing weighed) and the tokens ahead
+  // (tokens_ahead within home.budget), asked only at a lone session's decode home, where a move can be made: it
+  // republishes the layout every generation decodes in.  Each choice is a rental (LayoutRental): decoding moves once
+  // what it lost against the other layout, with what the tokens ahead would lose, reaches what the move costs.
+  //  - The sessions every layout is solved and priced for: where those that decoded together (DecodeConcurrency)
+  //    differ from the workload's, the layouts solved for either count on the whole decode budget, both priced for the
+  //    sessions measured (weigh_session_layouts).  A move makes them the workload's and prepares the layouts again for
+  //    them, decoding in the one start_layout names.  Where they do not differ, that rental forgets its loss.
+  //  - Then, with two layouts or more, the entered one against the fastest other (weigh_prepared_layouts): the
+  //    drafters' weights held on the device, or in host memory, read by the rounds that draft.
+  // The caller executes the choice: it installs the prices named and publishes the layout decode_round() then stamps.
+  DecodeHomeChoice weigh_decode_layouts(const DecodeHome& home);
+  // A generation ended having decoded `mix` (DecodedMix::ms: alone in one layout).
+  void generation_decoded(const DecodedMix& mix) const;
+  // From `now_ms` on, `decoding` sessions are in their rounds (DecodeConcurrency::note).
+  void sessions_decoding(double now_ms, int decoding) const;
+  // What decoding's layout is solved for, which every work batch and runtime snapshot is stamped with; before a load
+  // prepares its layouts, its expected class's round.
+  DecodeLayoutRound decode_round() const { return decode_round_.load(); }
+  // The round a layout of `cls` is solved for on the whole decode budget, whatever room the entered one leaves a prompt
+  // pass (class_round of the workload).
+  DecodeLayoutRound whole_budget_round(ReplyClass cls) const { return class_round(choices_.workload, cls); }
+  const Workload& workload() const { return choices_.workload; }
+  const std::vector<PreparedLayout>& prepared_layouts() const { return choices_.prepared; }
+  int entered_layout() const { return choices_.entered; }
+
+  // The rounds a reply may keep in flight (plan::in_flight_limit), asked at every launch.
+  int in_flight_limit(const LaunchState& at) const { return plan::in_flight_limit(at); }
+  // How many conversations at rest leave the device for a request admitted beside them: none where its decode layout
+  // holds every layer (the weights lack no room); else conversations_to_park over `at_rest()`, the round trips of those
+  // that may leave, the least recently used first (asked once, only here), and what `quote(gone)` saves
+  // (idle_state_saving_ms), the request's std::optional<IdleStateQuote> with the first `gone` parked (nullopt: not
+  // known).
+  template <typename AtRest, typename Quote>
+  size_t idle_states_to_park(const IdleStates& idle, AtRest&& at_rest, Quote&& quote) const {
+    if (idle.holds_layers) return 0;
+    const std::vector<double> round_trip_ms = at_rest();
+    return conversations_to_park(round_trip_ms, [&](size_t gone) -> std::optional<double> {
+      const std::optional<IdleStateQuote> without = quote(gone);
+      if (!without) return std::nullopt;
+      return idle_state_saving_ms(idle, *without);
+    });
+  }
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
@@ -918,6 +1561,28 @@ class UnifiedPlanner {
   std::shared_ptr<const UnifiedPlan> last_decode_;
   KeptDecodeRent kept_;
   mutable BoundPassStagePrice bound_stage_;
+  // The load's choices.
+  struct DecodeChoices {
+    Workload workload;                     // what the layouts are prepared for: the load's prior, then the sessions
+                                           // measured once the layouts for them paid their move
+    std::vector<PreparedLayout> prepared;  // what decoding moves between
+    int entered = 0;                       // the one decoding is in
+    std::vector<LayoutTimes> times;        // what replies decoded alone in each took against its prices
+    LayoutRental draft_rental;             // between the prepared layouts
+    LayoutRental sessions_rental;          // between the entered one and the one solved for the sessions measured
+  };
+  DecodeChoices choices_;
+  double decode_solve_ms_ = 0.0;  // what the load's decode solve took: a move solves a layout
+  // choices_.prepared[choices_.entered].round; before a load prepares its layouts, its expected class's.
+  std::atomic<DecodeLayoutRound> decode_round_{};
+  static_assert(std::atomic<DecodeLayoutRound>::is_always_lock_free);
+  mutable std::mutex measured_mu_;
+  mutable DecodeMeasurements measured_;
+  void enter_layout(int i);  // decoding enters choices_.prepared[i]
+  // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together); true: moved.  A refused solve
+  // weighs nothing and leaves the rental's loss as it is.
+  bool weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
+                      DecodeHomeChoice* choice);
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
   // manifest_for's manifest without keeping it as the slot's anchor: *kept, already an anchor's; *canonical, whether

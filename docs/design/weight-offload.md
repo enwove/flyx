@@ -71,11 +71,13 @@ release idle prefixes and can queue work behind running requests. Two sessions m
 
 A conversation at rest keeps its state on the device in room the weights do not need. Where a layer or
 the head is off the device, admission solves the decode layout again without the conversations at rest
-(`Scheduler::make_way`). It parks the number of them, least recently used first, that saves the request
-the most time beyond what their states' way to host memory and back costs at the measured rates
-(`conversations_to_park`). A new conversation takes the slot of one that leaves over. What it saves is the
-time of its rounds on the weights that take the room (at most `DecodeLayoutAmortization::idle_state_rounds`,
-64) and of the prompt rows that slot's session already holds and no stored snapshot does.
+(`Scheduler::make_way`) and asks the planner how many of them to park
+(`UnifiedPlanner::idle_states_to_park`; none where the layout holds every layer): the number, least recently
+used first, that saves the request the most time beyond what their states' way to host memory and back costs
+at the measured rates (`plan::conversations_to_park`). A new conversation takes the slot of one that leaves
+over. What it saves (`plan::idle_state_saving_ms`) is the time of its rounds on the weights that take the room
+(at most `DecodeLayoutAmortization::idle_state_rounds`, 64) and of the prompt rows that slot's session already
+holds and no stored snapshot does.
 
 ## The objective
 
@@ -127,6 +129,19 @@ whole, is read whole by every entry point (`prepare_request`). The load says its
 (`flyx-server: workload ...`, and `-v` on the command line), `flyx bench --json` records it as `workload` and
 `first_output_weight` (`plan::reported_objective`), `GET /v1/telemetry` reports it so in `model`, and `flyx monitor`
 shows it where its line has room.
+
+## The planner decides
+
+`plan::UnifiedPlanner` makes the run-time choices among the layouts it solves, and holds what those choices go by. Its
+solves (`solve_decode_layout`, `plan`) say which ways of running exist on this machine and what each costs. Its choices
+pick among what the solves prepared, by those prices, and search nothing themselves: the layouts a load decodes in and
+when decoding moves between them (`prepare_load_layouts`, `price_published_layouts`, `weigh_decode_layouts`), the rounds
+a reply keeps in flight (`in_flight_limit`), the conversations at rest that leave the device for a request
+(`idle_states_to_park`). Where the sessions decoding together are not those the layouts were solved for, a choice asks
+for the solves again. Generations and the scheduler hand it what they measured (`generation_decoded`,
+`sessions_decoding`). The engine carries a choice out: it publishes the layout, installs the round prices the choice
+names and writes the log lines from the numbers it returns. What every round asks, the round a work batch is stamped
+with (`decode_round`) and the rounds in flight, takes no lock.
 
 ## The workload
 
@@ -245,23 +260,21 @@ keeps being measured.
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
 other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
-ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
-against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
-(`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
-and forgets the loss when the current layout leads again.
-
-`plan::LayoutTimes` scales each layout's round costs by the ratio of measured to predicted time. It counts every
-round of a reply, including rounds the chooser leaves untimed, if the layout stayed fixed and no other generation
-began or ended. Until both layouts have samples, the one measured factor scales both. This keeps a long context
-from making the untried layout look faster. Once both have run, each uses its own measurements to account for
-differences such as CPU contention.
-
-With a decision after every token, this rental rule would cost at most twice the cheaper of staying and moving
-immediately while the other layout leads. The engine makes fewer decisions, so the bound depends on how well
-it predicts the token count until the next decision. A move installs the new layout's round
-prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
-it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks,
-and the move's price takes the longer of the two (the repacks after the CPU's bounce of the pageable copies).
+ended), the planner (`UnifiedPlanner::weigh_decode_layouts`) adds the time what was decoded since it last looked
+(`plan::DecodedMix`) lost in the current layout against the other (`plan::LayoutRental`), moves once that loss, with
+what the generation about to decode would lose (`plan::tokens_ahead`: the load's generations' mean, within the request's
+budget), reaches the move's cost, and forgets the loss when the current layout leads again. Each layout is rated at its
+prices scaled by what the replies decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time
+where no other generation began or ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed
+too): the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU beside the host's
+other work), so a layout priced faster whose replies take longer is rated at what they took. Like renting skis before
+buying: weighed after every token, this would spend at most twice what the better of never moving and moving at once
+would have spent, however long the other layout leads; weighed only where a move can happen, the tokens until the next
+weighing are lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds. A move
+names the new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start from
+that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
+(`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the longer of
+the two (the repacks after the CPU's bounce of the pageable copies).
 
 ## Per-request plans
 
@@ -468,7 +481,7 @@ a pass on the layout stages them as the rounds do (`paged::stage_pageable_decode
 router's ids come back to the host, the groups the rows route to are copied into the decode layout's pageable stage,
 and the group table points at them; every GEMM of the layer, and the pass gather's copies of its pinned experts, read
 through that table after the copy. The planner takes the bound layout for such a prompt where that costs less than
-the prompt's own layout (`core/plan/bound_pass_stage.h`): the routed groups' expected bytes (a group is routed by one
+the prompt's own layout (`plan::price_bound_pass_stage`): the routed groups' expected bytes (a group is routed by one
 of the rows' pairs with probability `1 - (1 - share)^(rows × top_k)`, as a round's stage prices it, its share from the
 expert heat, the prior or an even share) at the pageable copy rate, plus a wait for each layer's router (two
 launches), against every pageable group streamed by the prompt's own layout and its two publishes at what a publish
@@ -500,9 +513,9 @@ are solved for (`seq_size` with and without it); the decode layout solved again 
 with its pageable stage sized for passes of those rows (`WorkBatch::bound_pass_rows`), whose decoded token is what the
 room costs decoding; and what one pass of those rows saves on that layout (`plan::bound_pass_saving_ms`): the prompt's
 own layout streams every pageable group and publishes twice where the pass stages the groups its rows route to
-(`bound_pass_stage.h`; with no pageable groups, the two publishes), a publish at what one has cost past its copies
-(`exec::PublishOverhead`; before any has run, half the median of three solves of the prompt's own layout under the
-whole budget and the decode layout it returns to, each from nothing, timed at load on a planner of its own
+(`plan::price_bound_pass_stage`; with no pageable groups, the two publishes), a publish at what one has cost past its
+copies (`exec::PublishOverhead`; before any has run, half the median of three solves of the prompt's own layout under
+the whole budget and the decode layout it returns to, each from nothing, timed at load on a planner of its own
 (`plan::publish_from_solves_ms`), and the granules that layout's walk needs past the decode layout's, which its publish
 maps and the publish back unmaps: `plan::own_layout_vmm_ms`), the weights the publish back moves into the decode
 layout, as the planner prices that layout's move to decode (`UnifiedPlan::move_to_decode_ms`, `plan::OwnLayoutExtras`;
@@ -577,11 +590,11 @@ session's objects named as the new session's, so every weight stays where it is 
 the walk's peaks are its own; the walk is checked against the live budgets as any decode layout is. Where that walk
 is not bound already, the allocator publishes it as the decode home of the round after the prompt: one decode
 publish that keeps every other session's entry (the same weights, pool and layers) and binds the session's objects.
-The pass is priced as any prompt on the bound layout, the publish on its side (`bound_pass_stage.h`). Where the walk
-does not fit the budgets, or the prompt would not take the bound layout, it solves and publishes its own layout. A
-session the layout serves already, whose walk the planner last replaced, is walked again the same way: its own walk
-is bound, so nothing is published. On Flash, a server forced to a new session for each conversation (the chat set,
-a 1K prompt of another session before each), the join publishes in 0.45 to 0.52 s (no weight moved; most of it
+The pass is priced as any prompt on the bound layout, the publish on its side (`plan::price_bound_pass_stage`). Where
+the walk does not fit the budgets, or the prompt would not take the bound layout, it solves and publishes its own
+layout. A session the layout serves already, whose walk the planner last replaced, is walked again the same way: its
+own walk is bound, so nothing is published. On Flash, a server forced to a new session for each conversation (the chat
+set, a 1K prompt of another session before each), the join publishes in 0.45 to 0.52 s (no weight moved; most of it
 releases idle pool granules), the 35- and 40-row prompts take 1.0 to 1.1 s and their first text arrives in 1.5 to
 1.6 s; a first prompt that publishes its own layout takes 11 to 13 s there (an 8 s publish moving the experts the 1K
 prompt displaced, then the decode layout again).
@@ -875,10 +888,10 @@ layout is the solve's that reads every overflow weight in place. Rounds of a pla
 one sequence at a time, their graph cut into segments where the ring turns: ahead of each part, and after one whose slot
 a later layer takes. A launch issues each part the ring carries once its copy
 lands, so it keeps pace with the device's progress through the round ahead, and a round launched behind another holds
-the read of the one ahead until it is issued, a round late. A reply's rounds so go out one at a time until the client
-has been shown its first output (`PlanAllocator::decode_ring`, `GenerateRequest::shown`); past it two in flight keep the
-device busy through the host's turn between rounds. The ring copies the object's own packed bytes, so the tokens are
-those of any other placement.
+the read of the one ahead until it is issued, a round late. So the planner lets a reply's rounds go out one at a time
+(`UnifiedPlanner::in_flight_limit`, on `PlanAllocator::decode_ring` and `GenerateRequest::shown`) until the client has
+been shown its first output; past it two in flight keep the device busy through the host's turn between rounds. The ring
+copies the object's own packed bytes, so the tokens are those of any other placement.
 
 Several sessions' rounds in a layout that reads its overflow weights in place share a launch
 (`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of
@@ -886,12 +899,12 @@ them; a layout that streams, runs an MLP on the CPU or stages pageable experts r
 So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
 each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
 block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The workload's sessions are one from the
-load, a lone user's ([the workload](#the-workload)), and the engine measures the sessions decoding together as the
-scheduler runs them (`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do).
-Where they differ, at a lone session's decode home it prices the current layout and the one solved for the measured
-count, both for that many sessions (`plan::price_layout_rounds`), and moves once decoding in the current one has lost
-what the move costs (`plan::LayoutRental`, as for the drafters' layouts); the planner then prepares the layouts again
-for that count, decoding in the one a load starts in (`plan::start_layout`).
+load, a lone user's ([the workload](#the-workload)), and the planner measures the sessions decoding together as the
+scheduler reports them (`UnifiedPlanner::sessions_decoding`, `plan::DecodeConcurrency`: the wall time while any decodes,
+each stretch weighed by how many do). Where they differ, at a lone session's decode home it prices the current layout
+and the one solved for the measured count, both for that many sessions (`plan::price_layout_rounds`), and moves once
+decoding in the current one has lost what the move costs (`plan::LayoutRental`, as for the drafters' layouts); the
+planner then prepares the layouts again for that count, decoding in the one a load starts in (`plan::start_layout`).
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged

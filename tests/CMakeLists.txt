@@ -301,6 +301,7 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(piece_runs_test core/plan/piece_runs_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
+flyx_add_unit_test(unified_planner_choices_test core/plan/unified_planner_choices_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
 flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
@@ -315,7 +316,8 @@ flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
 flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
 # Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
-# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards (pure CPU).
+# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards, and a weighing of the sessions
+# decoding together between them (pure CPU).
 flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
 flyx_register_test(host_tier_allocator host_tier_allocator_test)
@@ -947,6 +949,9 @@ add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
+# The planner's run-time choices: layouts weighed at a lone home, rounds in flight, conversations at rest parked (pure
+# CPU).
+add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
@@ -960,7 +965,7 @@ add_test(NAME key_set COMMAND key_set_test)
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
 # A prompt pass on the bound decode layout over pageable expert groups: the routed ones staged, or the prompt's own
-# layout, priced (core/plan/bound_pass_stage.h).
+# layout, priced (plan::price_bound_pass_stage).
 add_test(NAME bound_pass_stage COMMAND bound_pass_stage_test)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME transfer_lanes COMMAND transfer_lanes_test)

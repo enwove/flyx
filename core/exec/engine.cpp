@@ -193,23 +193,7 @@ void Engine::close_model() {
   cached_prefill_launch_rows_ = 0;
   context_read_rows_ = 0;
   draft_pick_rows_ = 0;
-  workload_ = {};
-  prepared_.clear();
-  layout_times_.clear();
-  layout_ = 0;
-  decode_round_ = plan::DecodeLayoutRound{};
-  layout_solve_ms_ = 0.0;
-  draft_rental_ = sessions_rental_ = {};
-  {
-    std::lock_guard<std::mutex> lock(concurrency_mu_);
-    concurrency_ = {};
-  }
-  {
-    std::lock_guard<std::mutex> lock(decoded_mu_);
-    decoded_ = timed_ = {};
-    generation_tokens_ = 0.0;
-    generations_decoded_ = 0;
-  }
+  unified_planner_.clear_choices();
   active_resource_phase_ = -1;
   load_kv_geometry_.clear();
   active_draft_weights_.clear();

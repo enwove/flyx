@@ -11,7 +11,6 @@
 #include "core/exec/fused_batch_launch.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
-#include "core/session/snapshot_worth.h"
 
 namespace flyx {
 namespace {
@@ -635,7 +634,7 @@ void Scheduler::loop() {
     if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
       int decoding = 0;
       for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
-      engine_->note_decoding(os::now_ms(), decoding);
+      engine_->unified_planner().sessions_decoding(os::now_ms(), decoding);
     }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
@@ -880,27 +879,37 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogpro
 void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* history,
                          const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
                          Engine::KvForecast* growth, PrefixCache::Choice* choice) {
-  if (growth->holds_layers) return;  // the weights lack no room
   std::vector<uint64_t> ids;
-  std::vector<double> round_trip_ms;
-  for (const Session* s : prefix_cache_->at_rest(history)) {
-    const auto ms = s->round_trip_ms(store_.keeps(), growth->prompt_row_ms);
-    if (!ms) break;
-    ids.push_back(s->plan_session_id());
-    round_trip_ms.push_back(*ms);
-  }
-  const Session* const runs_in = history ? history : prefix_cache_->reserved();
-  const int rounds = std::min(end - int(gen.prompt.size()), plan::DecodeLayoutAmortization{}.idle_state_rounds);
-  const SnapshotStore::Entry* const restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
-  const int stored = restore ? int(restore->prefix.size()) : 0;
-  std::vector<Engine::KvForecast> without(ids.size() + 1);
-  const size_t n = conversations_to_park(round_trip_ms, [&](size_t gone) -> std::optional<double> {
-    const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
-    if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change)) return std::nullopt;
-    const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
-    const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
-    return rounds * (growth->round_ms - without[gone].round_ms) + shared * growth->prompt_row_ms;
-  });
+  const Session* runs_in = nullptr;
+  const SnapshotStore::Entry* restore = nullptr;
+  int stored = 0;
+  std::vector<Engine::KvForecast> without;
+  const size_t n = engine_->unified_planner().idle_states_to_park(
+      {.holds_layers = growth->holds_layers,
+       .reply_tokens = end - int(gen.prompt.size()),
+       .round_ms = growth->round_ms,
+       .prompt_row_ms = growth->prompt_row_ms},
+      [&] {
+        std::vector<double> round_trip_ms;
+        for (const Session* s : prefix_cache_->at_rest(history)) {
+          const auto ms = s->round_trip_ms(store_.keeps(), growth->prompt_row_ms);
+          if (!ms) break;
+          ids.push_back(s->plan_session_id());
+          round_trip_ms.push_back(*ms);
+        }
+        runs_in = history ? history : prefix_cache_->reserved();
+        restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
+        stored = restore ? int(restore->prefix.size()) : 0;
+        without.resize(ids.size() + 1);
+        return round_trip_ms;
+      },
+      [&](size_t gone) -> std::optional<plan::IdleStateQuote> {
+        const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
+        if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change)) return std::nullopt;
+        const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
+        const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
+        return plan::IdleStateQuote{.round_ms = without[gone].round_ms, .shared_rows = shared};
+      });
   if (!n) return;
   *growth = without[n];
   prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice, restore);

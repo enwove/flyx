@@ -15,6 +15,8 @@
 //     before a layer does;
 //   - a move between the decode layouts prepared for a drafter's rounds and the others' pays for laying out the MLPs
 //     it puts on the CPU (UnifiedPlanner::prepare_decode_layouts with the CPU's MLP fits);
+//   - the sessions decoding together weighed on layouts solved for them (UnifiedPlanner::weigh_decode_layouts): both
+//     layouts rated for the sessions measured, a loss kept until it pays the move or one session decodes alone;
 //   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
 //     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
 //     up the layers its arena needs to leave the decode's slots in place;
@@ -1338,6 +1340,113 @@ void test_multi_session_keeps_batched_host_read() {
   check(p2_pg.ok && c2_pg.streamed > 0 && c2_pg.pageable > 0,
         "planner multi-session: 8G+16G pageable overflow at S=2 still streams cleanly");
 }
+// The sessions decoding together weighed on layouts the planner solves (UnifiedPlanner::weigh_decode_layouts): plain
+// decoding on the machine above, where one session's layout streams and two sessions' keeps batched host_read.
+void test_sessions_weighing() {
+  constexpr double kSolveMs = 1000.0;  // so long that a few tokens' loss does not pay for a move
+  DenseModel dm;
+  DenseRig rig(dm, machine(26.0, 13.0, 1.0, 1.0, false));
+  rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
+  rig.req.state.decode_streamed_weights = true;
+  LayoutRounds rounds;
+  rounds.plans.resize(1);
+  rounds.estimate = rig.req.estimate_step_work;
+  rounds.speeds = &rig.hw;
+  const int64_t post_ctx = rig.req.work.post_ctx();
+
+  // The weighing written out on another planner's solves.
+  const Workload one = workload_prior(/*drafts=*/false, 0, {}, /*first_output_weight=*/0.0);
+  DecodeLayoutRound round = class_round(one, ReplyClass::undrafted);
+  PlanRequest alone = rig.req, pair = rig.req;
+  round.stamp(&alone);
+  round.sessions = 2;
+  round.stamp(&pair);
+  UnifiedPlanner solver;
+  const UnifiedPlan from = solver.solve_decode_layout(alone, post_ctx), to = solver.solve_decode_layout(pair, post_ctx);
+  check(from.ok && to.ok && from.manifest && to.manifest, "sessions weighing: the layouts for one and for two solve");
+  if (!from.ok || !to.ok || !from.manifest || !to.manifest) return;
+  const auto plain = [](double tokens) {
+    return DecodedMix{.tokens = tokens, .round_tokens = tokens, .rounds = {tokens}};
+  };
+  const LayoutRoundPrices from_prices = price_layout_rounds(rounds, from, *from.manifest, kLayoutPriceContext, {}, 2);
+  const LayoutRoundPrices to_prices = price_layout_rounds(rounds, to, *to.manifest, kLayoutPriceContext, {}, 2);
+  const double rate = layout_rate(rounds, from_prices, plain(1.0), 2);
+  const double other = layout_rate(rounds, to_prices, plain(1.0), 2);
+  const double move_ms = layout_move_ms(from, to, rig.hw, {}) + kSolveMs;
+  check(other > rate, "sessions weighing: two sessions decode faster in the layout solved for two");
+  if (!(other > rate)) return;
+  const double token_ms = 1.0 / rate - 1.0 / other;
+  const double few = std::ceil(0.3 * move_ms / token_ms), enough = std::ceil(1.1 * move_ms / token_ms);
+
+  UnifiedPlanner planner;
+  planner.start_workload(/*drafts=*/false, 0, {}, /*first_output_weight=*/0.0);
+  PlanRequest load = rig.req;
+  planner.decode_round().stamp(&load);
+  UnifiedPlan entered;
+  const LayoutsTaken start = planner.prepare_load_layouts(load, post_ctx, planner.solve_decode_layout(load, post_ctx),
+                                                          kSolveMs, rounds, &entered);
+  check(start.layouts.size() == 1 && start.rates.empty() && entered.ok && entered.layout_hash == from.layout_hash,
+        "sessions weighing: a load decodes in one session's layout");
+  int requests = 0;
+  bool refused = false;
+  double now = 0.0;
+  // `tokens` decoded by plain rounds, `sessions` sessions together for half a second, then a weighing with none ahead.
+  const auto weigh = [&](int sessions, double tokens) {
+    requests = 0;
+    planner.sessions_decoding(now, sessions);
+    planner.sessions_decoding(now += 500.0, 0);
+    if (tokens > 0.0) planner.generation_decoded(plain(tokens));
+    return planner.weigh_decode_layouts({.budget = 0,
+                                         .request =
+                                             [&] {
+                                               ++requests;
+                                               PlanRequest r = rig.req;
+                                               planner.decode_round().stamp(&r);
+                                               if (refused) r.build_manifest = {};  // no solve without one
+                                               return r;
+                                             },
+                                         .rounds = [&] { return rounds; },
+                                         .prices_at = kLayoutPriceContext,
+                                         .cache_layers = {}});
+  };
+  const auto lost = [&](const DecodeHomeChoice& c, double tokens) {
+    return c.sessions && !c.sessions->move && !c.moved() && near(c.sessions->lost_ms, tokens * token_ms, 1e-9);
+  };
+  const DecodeHomeChoice first = weigh(2, few);
+  check(requests == 1 && first.weighing.together == 2 && lost(first, few) && first.sessions->from == 1 &&
+            first.sessions->to == 2 && near(first.sessions->rate, rate) && near(first.sessions->other, other) &&
+            first.sessions->move_ms == move_ms && !first.taken && !first.drafters,
+        "sessions weighing: two together, both layouts solved and rated for two, the loss short of the move");
+  refused = true;
+  const DecodeHomeChoice none = weigh(2, few);
+  check(requests == 1 && none.weighed() && !none.sessions && !none.moved(),
+        "sessions weighing: refused solves weigh nothing");
+  refused = false;
+  check(lost(weigh(2, few), 2.0 * few), "  and leave the loss as it was: the next weighing adds to it");
+  const DecodeHomeChoice lone = weigh(1, few);
+  check(requests == 0 && !lone.sessions && lost(weigh(2, few), few),
+        "sessions weighing: one session, the workload's, forgets the loss");
+  check(planner.workload().sessions == 1 && planner.decode_round().sessions == 1,
+        "sessions weighing: the layouts are one session's until the move");
+
+  const DecodeHomeChoice move = weigh(2, enough);
+  check(move.moved() && move.sessions && move.sessions->move && move.sessions->lost_ms == move_ms && move.taken &&
+            move.taken->layouts.size() == 1 && move.taken->layouts[0].round.sessions == 2 && !move.drafters,
+        "sessions weighing: the loss pays, the layouts prepared again for two");
+  Workload two = one;
+  two.sessions = 2;
+  const std::vector<PreparedLayout>& prepared = planner.prepared_layouts();
+  check(planner.workload() == two && planner.decode_round().sessions == 2 && prepared.size() == 1 &&
+            !prepared[0].plan.ok,
+        "  two sessions the workload's and the stamp's, the plan dropped");
+  const LayoutRoundPrices own = price_layout_rounds(rounds, to, *to.manifest, kLayoutPriceContext, {});
+  check(move.install && move.install->ms == own.ms && prepared[0].together.ms == to_prices.ms,
+        "  a session's prices of its rounds to install, two sessions' to weigh by");
+  const DecodeHomeChoice after = weigh(2, 0.0);
+  check(!after.weighed() && !after.sessions && !after.moved() && requests == 0,
+        "sessions weighing: nothing decoded since, nothing weighed");
+  check(weigh(2, few).weighed() && requests == 0, "sessions weighing: the two are the workload's now");
+}
 
 }  // namespace
 
@@ -1995,6 +2104,7 @@ int main() {
   test_decode_30b_shape();
   test_head_embed_tight_pinned();
   test_multi_session_keeps_batched_host_read();
+  test_sessions_weighing();
   test_muse_30b_mixed_cpu_streamed_overlap();
   test_graph_loss_and_pure_stream_sweep();
   test_decode_ring_bytes_table();

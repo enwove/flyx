@@ -935,25 +935,21 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   forget_decode_budgets();
   *work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
   // On the whole decode budget, whatever room a layout entered before leaves a prompt pass.
-  plan::class_round(workload_, plan::reply_class(*work)).stamp(work);
+  unified_planner_.whole_budget_round(plan::reply_class(*work)).stamp(work);
   const exec::LoopContext loop = make_unified_loop_context();
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);
   request.state.weights_on_disk = weights_on_disk;
   const double solve_at = os::now_ms();
   plan::UnifiedPlan decode = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-  layout_solve_ms_ = os::now_ms() - solve_at;
+  const double solve_ms = os::now_ms() - solve_at;
   // The decode layouts are prepared where the load decides where the weights go and again once they lie there: the
   // backend says which dense layers the CPU runs only of weights it holds (rebuild_dense_cpu_fits), and a layout
   // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
-  const plan::LayoutRounds rounds = layout_rounds();
-  take_decode_layouts(unified_planner_.prepare_decode_layouts(request, /*post_ctx=*/1, std::move(decode), workload_,
-                                                              rounds, /*context=*/64, /*cache_layers=*/nullptr),
-                      rounds);
-  decode_round_.load().stamp(work);
-  // The layout entered; one not entered keeps its plan, priced on its own solve's layers, to be priced again once a
-  // layout is published (seed_unified_round_costs).
-  decode = std::exchange(prepared_[size_t(layout_)].plan, {});
+  // From here on `decode` is the layout entered.
+  log_layouts_taken(unified_planner_.prepare_load_layouts(request, /*post_ctx=*/1, std::move(decode), solve_ms,
+                                                          layout_rounds(), &decode));
+  unified_planner_.decode_round().stamp(work);
   if (decode.ok || !weights_on_disk) {
     steady_decode_budgets_ = request.state.budgets;
     follow_at_ms_.store(0.0, std::memory_order_relaxed);
@@ -964,8 +960,8 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     decode.update_pinned_reads(session_pinned_keys_);
     decode_off_gpu_keys_.insert(decode.off_gpu_keys.begin(), decode.off_gpu_keys.end());
     // The other drafters' layout: every weight it leaves off the device keeps its host copy too, and stays pinned where
-    // it reads it in place, so a move to it (weigh_draft_layout) finds it there.
-    for (const plan::PreparedLayout& other : prepared_) {
+    // it reads it in place, so a move to it (UnifiedPlanner::weigh_decode_layouts) finds it there.
+    for (const plan::PreparedLayout& other : unified_planner_.prepared_layouts()) {
       if (!other.plan.ok) continue;
       plan::KeySet pinned;
       other.plan.update_pinned_reads(pinned);
@@ -980,44 +976,8 @@ void Engine::reset_workload() {
   // What the load prepares serves every reply: where neither a workload nor a weight says who reads them, it weighs a
   // first output as a reply that does not stream does.
   const plan::ReplyObjective objective = plan::reply_objective(opt_.workload, {}, /*streams=*/false);
-  workload_ = plan::workload_prior(has_drafter(), decode_shape_.round_width, plans_.given_widths,
-                                   objective.first_output_weight);
-  prepared_.clear();
-  layout_times_.clear();
-  layout_ = 0;
-  draft_rental_ = sessions_rental_ = {};
-  decode_round_ = plan::class_round(workload_, plan::expected_class(has_drafter()));
-}
-
-void Engine::take_decode_layouts(std::vector<plan::PreparedLayout> layouts, const plan::LayoutRounds& rounds) {
-  prepared_ = std::move(layouts);
-  layout_times_.assign(prepared_.size(), {});  // solved anew: what replies took in the last ones tells none
-  enter_decode_layout(plan::start_layout(prepared_, rounds));
-  if (opt_.verbose && prepared_.size() > 1) {
-    const std::vector<double> rates = plan::prepared_rates(prepared_, rounds, {});
-    log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a "
-              "session starts from), a move %.1f / %.1f ms: decoding with them %s",
-              1000.0 * rates[0], 1000.0 * rates[1], prepared_[0].move_ms[1], prepared_[1].move_ms[0],
-              layout_ == 0 ? "held" : "in host memory");
-  }
-  if (!opt_.verbose) return;
-  for (const plan::PreparedLayout& l : prepared_) {
-    if (!l.pass.quoted) continue;
-    const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
-    char other[96] = "none weighed";
-    if (l.passed_over.quoted)
-      std::snprintf(other, sizeof other, "%.1f MiB and %.1f MiB, %.1f cost-ms", mib(l.passed_over.displaced_bytes),
-                    mib(l.passed_over.link_read_bytes), l.passed_over.reply_ms);
-    log::info("flyx: %s replies' decode layout leaves a prompt's pass %d MiB: a %d-row pass displaces %.1f MiB of its "
-              "weights and reads %.1f MiB over the link, a reply %.1f cost-ms; the other budget's: %s",
-              l.round.cls == plan::ReplyClass::drafted ? "drafted" : "undrafted", int(l.round.pass_room_mib),
-              l.pass.pass_rows, mib(l.pass.displaced_bytes), mib(l.pass.link_read_bytes), l.pass.reply_ms, other);
-  }
-}
-
-void Engine::enter_decode_layout(int i) {
-  layout_ = i;
-  decode_round_ = prepared_[size_t(i)].round;
+  unified_planner_.start_workload(has_drafter(), decode_shape_.round_width, plans_.given_widths,
+                                  objective.first_output_weight);
 }
 
 bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSearch* setups, PlacedWeights* out,
@@ -1389,7 +1349,13 @@ void Engine::take_device_memory() {
       plan::PlanRequest request = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
       request.state = exec::snapshot_runtime_state(loop, request.work);
       plan::UnifiedPlan layout = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-      if (layout.ok && layout.manifest) price_decode_layout(request, /*post_ctx=*/1, &layout);
+      if (layout.ok && layout.manifest) {
+        const auto rounds = layout_rounds();
+        plan::UnifiedPlan entered;
+        unified_planner_.prepare_load_layouts(request, 1, std::move(layout), 0.0, rounds, &entered);
+        install_round_prices(unified_planner_.price_published_layouts(
+            rounds, entered, *entered.manifest, prices_.at, plan_allocator_.expert_cache_live_layers()));
+      }
     } else {
       budget = held;
       bump_decode_state_epoch();

@@ -127,7 +127,7 @@ struct GenerateRequest {
   std::function<void(const RoundDetail&)> on_round_detail;
   // Whether the client has been shown the reply's first output (the scheduler's: its first reasoning, content or tool
   // event; null: the first text the reply published).  Until then a layout with a dense ring launches the reply's
-  // rounds one at a time (Generation::in_flight_limit).
+  // rounds one at a time (plan::in_flight_limit).
   std::function<bool()> shown;
   // What the request says of its reply's worth to whoever reads it: its own choice of objective (the server's, from
   // "workload" and "first_output_weight"; the C API's, from flyx_request's; none: the load's holds), and whether the
@@ -469,7 +469,7 @@ class Generation {
   // reply
   int emitted_ = 0;                // tokens counted against max_new
   // The rounds by round plan and the lookup rounds by width, with their tokens and the rounds' wall time; emitted_ at
-  // the end (Engine::note_decoded).
+  // the end (UnifiedPlanner::generation_decoded).
   plan::DecodedMix decoded_;
   // As the rounds began: whether this was the engine's only generation, its generation epoch and round prices (the
   // rounds' time is the layout's where both stay: DecodedMix::ms).

@@ -461,7 +461,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.expert_cache = expert_cache_;
     st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
-    st.decode_sessions = decode_round_.load().sessions;
+    st.decode_sessions = unified_planner_.decode_round().sessions;
     st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
@@ -666,7 +666,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  decode_round_.load().stamp(&wb);
+  unified_planner_.decode_round().stamp(&wb);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
   wb.bound_pass_rows = bound_pass_rows_;
   wb.is_decode_round = is_decode_round;

@@ -277,15 +277,12 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
   return -1;
 }
 
-// The chooser's (RoundChooser::in_flight_limit), and one where every round's first token is masked
-// (GenerateRequest::grammar_reference), and one before the client has been shown the reply's first output where the
-// decode layout carries a dense ring (PlanAllocator::decode_ring).  A round's launch there keeps pace with the device's
-// progress through the round ahead, so the round ahead is read only once the one behind it has been issued, a round
-// late: until the reply's first output, that read is what the client waits for.  Past it the second round in flight
-// keeps the device busy through the host's turn between two rounds.
+// The planner's choice (UnifiedPlanner::in_flight_limit) on this reply's facts.
 int Generation::in_flight_limit() const {
-  if (every_ || (!shown() && e_->plan_allocator().decode_ring())) return 1;
-  return s_->rounds().in_flight_limit();
+  return e_->unified_planner().in_flight_limit({.masks_every_round = every_,
+                                                .first_output_shown = shown(),
+                                                .decode_ring = e_->plan_allocator().decode_ring(),
+                                                .chooser_limit = s_->rounds().in_flight_limit()});
 }
 
 bool Generation::round_ready() const {

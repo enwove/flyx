@@ -30,8 +30,6 @@
 
 namespace flyx {
 
-struct SnapshotRates;
-
 class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
@@ -179,8 +177,8 @@ class Session {
   // for the next message anyway.  nullopt where a rate is missing.
   std::optional<double> round_trip_ms(bool kept, double row_ms) const;
   // Whether save_to keeps checkpoint c: of the tokens the session holds now, and worth its snapshot at `rates`
-  // (snapshot_worth.h).
-  bool saves(int c, const SnapshotRates& rates) const;
+  // (plan::snapshot_worth).
+  bool saves(int c, const plan::SnapshotRates& rates) const;
   // One step of getting, before its first request, what a prompt of `positions` tokens with `checkpoints` checkpoints
   // and its reply's rounds need in the session (backend_abi.h: seq_commit).  True while there is more to get.
   bool commit(int positions, int checkpoints);

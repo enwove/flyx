@@ -96,9 +96,9 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  // Alone on the engine, the session may move to another decode layout (Engine::weigh_decode_layouts: the one for the
-  // sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never taken
-  // from the bound layout's, which the bound launch knows by its rounds' width alone.
+  // Alone on the engine, the session may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one
+  // for the sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never
+  // taken from the bound layout's, which the bound launch knows by its rounds' width alone.
   const bool moved =
       e_->generations() <= 1 &&
       e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },

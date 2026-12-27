@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The price of a prompt pass on the bound decode layout over expert groups kept in pageable host memory
-// (core/plan/bound_pass_stage.h): a group's chance of being routed to, and the choice between staging the routed groups
+// (plan::price_bound_pass_stage): a group's chance of being routed to, and the choice between staging the routed groups
 // layer by layer and the prompt's own layout, which copies every group and publishes twice; and how wide a pass every
 // session keeps room for on that layout (choose_bound_pass_rows), weighed a decoded token at a time at the round
 // decoding runs (decoded_token_price), what else the prompt's own layout costs (OwnLayoutExtras), what it maps past the
@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/plan/bound_pass_stage.h"
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 

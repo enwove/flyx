@@ -22,7 +22,7 @@ Generation::~Generation() {
   decoded_.tokens = double(emitted_);
   decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
   decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
-  e_->note_decoded(decoded_);
+  e_->unified_planner().generation_decoded(decoded_);
   e_->generation_ended();
   s_->set_in_use(false);
 }

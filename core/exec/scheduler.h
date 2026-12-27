@@ -221,10 +221,10 @@ class Scheduler {
   // Gives a job its session and makes it ready.  kWaits: that session is
   // running another request; kOver: the job ended here (its error is sent).
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
-  // Parks conversations at rest where an admitted request gains more than their states' way out and back costs: its
-  // rounds from the weights that take their room on the device, its prompt from the rows it shares with the one whose
-  // session it takes over.  `end`, `history`, `active`, `plan` and *growth: the request's admission
-  // (Engine::fits_shared_kv); *growth becomes the one it has then.
+  // Applies the planner's choice of the conversations at rest that leave the device for an admitted request
+  // (UnifiedPlanner::idle_states_to_park): it gains rounds, by the weights that take their room, and prompt rows, those
+  // it shares with the one whose session it takes over.  `end`, `history`, `active`, `plan` and *growth: the request's
+  // admission (Engine::fits_shared_kv); *growth becomes the one it has then.
   void make_way(const GenerateRequest& gen, int end, const Session* history,
                 const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
                 Engine::KvForecast* growth, PrefixCache::Choice* choice);

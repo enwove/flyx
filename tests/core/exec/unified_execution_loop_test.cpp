@@ -4928,7 +4928,7 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
 }
 
 // A decode layout that keeps experts in pageable host memory (no room to pin them) takes a short prompt where staging
-// the groups its rows route to (core/plan/bound_pass_stage.h) costs less than the prompt's own layout with its two
+// the groups its rows route to (plan::price_bound_pass_stage) costs less than the prompt's own layout with its two
 // publishes, and where the stage the layout was priced with holds those groups: the pass stages them as the rounds do.
 // Not where a publish costs nothing past its copies (every group routed, the pass's waits for its routers cost more
 // than the copies it saves), and not where the stage was priced for rounds narrower than the prompt; the engine's
