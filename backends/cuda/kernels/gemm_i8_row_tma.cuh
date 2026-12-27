@@ -53,7 +53,8 @@ bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, i
                           cudaStream_t st);
 // x [M][K] float32 -> out [M][K] int8 with one scale a row: d = q8_scale_of(max |x|) (that magnitude / 127 to
 // nearest) and q = q8_of(x, d) (rn(x / d), clamped to +-127; non-finite values 0), k_stage_q8's rounding with one
-// group a row.  K a multiple of 4, x 16-byte aligned, out 4-byte aligned; out must not overlap x.
+// group a row.  K a multiple of 4, x 16-byte aligned, out 4-byte aligned; out must not overlap x.  32 to 256
+// threads a row by K.
 bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scale, cudaStream_t st);
 
 // ---- the GEMM ----

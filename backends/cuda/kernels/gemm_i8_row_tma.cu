@@ -783,38 +783,58 @@ __global__ void __launch_bounds__(32 * kRowWarps) k_i8_row_repack_q8_0(const int
   }
 }
 
-// float32 rows to per-row INT8: one warp a row, x read twice (its largest magnitude, then the codes; the second read
-// mostly from L1/L2), 16 bytes a lane in, 4 out.
-__global__ void __launch_bounds__(32 * kRowWarps) k_i8_row_quant_f32(const float* x, int rows, int K, int8_t* out,
-                                                                    float* row_scale) {
+// Four values' codes at one row scale dg (rcp: its reciprocal, 0 where none): k_stage_q8's rounding.
+__device__ __forceinline__ uint32_t q8_codes4(const float (&f)[4], float dg, float rcp) {
+  uint32_t w = 0;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    bool ok = rcp > 0.f;
+    int n = q8_of_rcp(f[j], rcp, ok);
+    if (!ok) n = q8_of(f[j], dg);
+    w |= uint32_t(uint8_t(int8_t(n))) << (8 * j);
+  }
+  return w;
+}
+__device__ __forceinline__ float q8_rcp_of(float dg) {
+  return (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+}
+
+// float32 rows to per-row INT8: TPR threads a row (256 / TPR rows a block), x read twice (its largest magnitude, then
+// the codes; the second read mostly from L1/L2), 16 bytes a thread in, 4 out.  The largest magnitude is an fmaxf
+// reduction: the same value in any order (fmaxf passes over a NaN, and m starts at 0).
+template <int TPR>
+__global__ void __launch_bounds__(256) k_i8_row_quant_f32(const float* x, int rows, int K, int8_t* out,
+                                                         float* row_scale) {
+  constexpr int kRows = 256 / TPR, kWarps = TPR / 32;
+  static_assert(TPR % 32 == 0 && 256 % TPR == 0, "whole warps, whole rows a block");
+  __shared__ float part[kRows][kWarps];
   pdl_trigger();
   pdl_wait();
-  const int lane = int(threadIdx.x) & 31, row = int(blockIdx.x) * kRowWarps + (int(threadIdx.x) >> 5);
-  if (row >= rows) return;
-  const float* xr = x + size_t(row) * K;
-  int8_t* q = out + size_t(row) * K;
+  const int t = int(threadIdx.x) % TPR, sub = int(threadIdx.x) / TPR, row = int(blockIdx.x) * kRows + sub;
+  const bool live = row < rows;  // no return before the block's barrier
+  const float* xr = x + size_t(live ? row : 0) * K;
   float m = 0.f;
-  for (int o = 4 * lane; o < K; o += 128) {
-    const float4 v = *reinterpret_cast<const float4*>(xr + o);
-    m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))), fmaxf(fabsf(v.z), fabsf(v.w)));
-  }
+  if (live)
+    for (int o = 4 * t; o < K; o += 4 * TPR) {
+      const float4 v = *reinterpret_cast<const float4*>(xr + o);
+      m = fmaxf(fmaxf(m, fmaxf(fabsf(v.x), fabsf(v.y))), fmaxf(fabsf(v.z), fabsf(v.w)));
+    }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  const float dg = q8_scale_of(m);
-  if (lane == 0) row_scale[row] = dg;
-  const float rcp = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
-  for (int o = 4 * lane; o < K; o += 128) {
+  if constexpr (kWarps > 1) {
+    if ((t & 31) == 0) part[sub][t >> 5] = m;
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) m = fmaxf(m, part[sub][w]);
+  }
+  if (!live) return;
+  const float dg = q8_scale_of(m), rcp = q8_rcp_of(dg);
+  if (t == 0) row_scale[row] = dg;
+  int8_t* q = out + size_t(row) * K;
+  for (int o = 4 * t; o < K; o += 4 * TPR) {
     const float4 v = *reinterpret_cast<const float4*>(xr + o);
     const float f[4] = {v.x, v.y, v.z, v.w};
-    uint32_t w = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      bool ok = rcp > 0.f;
-      int n = q8_of_rcp(f[j], rcp, ok);
-      if (!ok) n = q8_of(f[j], dg);
-      w |= uint32_t(uint8_t(int8_t(n))) << (8 * j);
-    }
-    *reinterpret_cast<uint32_t*>(q + o) = w;
+    *reinterpret_cast<uint32_t*>(q + o) = q8_codes4(f, dg, rcp);
   }
 }
 
@@ -1004,7 +1024,19 @@ bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scal
   if (M < 1 || K < 4 || K % 4 || !x || !out || !row_scale || (reinterpret_cast<uintptr_t>(x) & 15) ||
       (reinterpret_cast<uintptr_t>(out) & 3))
     return false;
-  k_i8_row_quant_f32<<<unsigned((M + kRowWarps - 1) / kRowWarps), 32 * kRowWarps, 0, st>>>(x, M, K, out, row_scale);
+  // At least 4 float4s a thread where K has them, a block's 256 threads on 1 to 8 rows.
+  const auto go = [&](auto k, int tpr) {
+    const int per = 256 / tpr;
+    k<<<unsigned((M + per - 1) / per), 256, 0, st>>>(x, M, K, out, row_scale);
+  };
+  if (K < 512)
+    go(k_i8_row_quant_f32<32>, 32);
+  else if (K < 1024)
+    go(k_i8_row_quant_f32<64>, 64);
+  else if (K < 2048)
+    go(k_i8_row_quant_f32<128>, 128);
+  else
+    go(k_i8_row_quant_f32<256>, 256);
   return true;
 }
 

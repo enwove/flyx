@@ -278,9 +278,9 @@ rows in per-row form; from 512 rows W's per-row form whole or a slice of its row
 row of W alone), with K's runs on CTAs of their own where its tiles leave SMs idle, their int32 partial sums added by
 the last (`test_i8_row_q8w`: the repack and the GEMM's bits on both tiles at every split, onto y or not, and in bf16;
 `test_moe_prompt_fast`: W whole, in slices and converted). Inputs come directly from float32 rows via
-`i8_row_quant_f32` (`gemm_blocks` non-staged passes), from direct per-row INT8 producers
-(`hc_scatter_rmsnorm_bf16_row_i8`, `gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down_split`'s fused `act_i8`
-epilogue, and
+`i8_row_quant_f32` (`gemm_blocks` non-staged passes; 32 to 256 threads a row by K, the host's float32 steps:
+`test_i8_row_q8w`), from direct per-row INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`,
+`gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down_split`'s fused `act_i8` epilogue, and
 `moe_quant_a4_4over6_i8`, which writes a MoE layer's x for its shared expert beside the routed experts' FP4 planes,
 `i8_row_quant_f32`'s bytes, and on which `gemm_blocks_i8_row_staged` runs that expert's gate and up GEMM with
 `gemm_blocks`' bits: `test_moe_prompt_fast`), or from `Q8_0` weights/staged activations via single-pass

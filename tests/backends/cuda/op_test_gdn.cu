@@ -8169,13 +8169,47 @@ void test_hc_prefill_tma_mix() {
 // gemm_i8_row_tma's bits, float32 (= and +=) and bf16, on both tiles (64 and 128 rows) and every K split (one run,
 // the launcher's choice, 2, 3, 7), and leaves the split's counts zero.  The repack's codes are checked against the
 // host's float32 steps first: random blocks have scales of both signs and every code, so rows whose largest |scale|
-// is negative take q = -128 past 127 (the clamp).
+// is negative take q = -128 past 127 (the clamp).  i8_row_quant_f32 gives the host's float32 steps at every width of
+// its rows (32 to 256 threads a row).
 void test_i8_row_q8w() {
   if (!gemm_i8_row_tma_supported()) return;
   auto check_flag = [](bool ok, const std::string& label) {
     std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", label.c_str());
     g_fail += !ok;
   };
+  // i8_row_quant_f32: d = rn(max |x| / 127), q = clamp(rn(x / d)), a zero row zero codes.
+  for (const int K : {64, 768, 1536, 4096, 12288}) {
+    const int M = 37;
+    seed("i8_row_quant_f32", M, K);
+    const Vec r = randv(size_t(M) * K);
+    std::vector<float> x(r.size());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(r[i]) * float(1 << (i % 7));
+    std::fill(x.begin() + size_t(5) * K, x.begin() + size_t(6) * K, 0.f);
+    float* d_x = dev<float>(x.size());
+    int8_t* d_q = dev<int8_t>(x.size());
+    float* d_s = dev<float>(size_t(M));
+    CK(cuda_copy(d_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const bool ran = i8_row_quant_f32(d_x, M, K, d_q, d_s, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<int8_t> q(x.size());
+    std::vector<float> sc(M);
+    CK(cuda_copy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(sc.data(), d_s, sc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    size_t wrong = 0;
+    for (int m = 0; m < M; ++m) {
+      float mx = 0.f;
+      for (int k = 0; k < K; ++k) mx = std::max(mx, std::fabs(x[size_t(m) * K + k]));
+      const float d = mx / 127.f;
+      wrong += std::memcmp(&d, &sc[m], sizeof(float)) != 0;
+      for (int k = 0; k < K; ++k) {
+        const int want = d > 0.f ? std::clamp(int(std::nearbyint(x[size_t(m) * K + k] / d)), -127, 127) : 0;
+        wrong += q[size_t(m) * K + k] != int8_t(want);
+      }
+    }
+    check_flag(ran && wrong == 0, "i8_row_quant_f32 K=" + std::to_string(K) + " == the host's float32 steps (" +
+                                      std::to_string(wrong) + " wrong)");
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_q), static_cast<void*>(d_s)}) CK(cudaFree(p));
+  }
   const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
   const BlockLayout bl = blocks_layout(bt.dtype);
   I8RowSplit split;
