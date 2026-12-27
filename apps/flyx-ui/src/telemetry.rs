@@ -229,65 +229,6 @@ pub struct MachineSample {
     pub vram_total: Option<u64>,
 }
 
-/// Stateful consecutive-poll differencer for CPU% and disk throughput (bytes/sec).
-#[derive(Debug, Default, Clone)]
-pub struct ConsecutivePollDiffer {
-    prev_proc: Option<(f64, f64)>,
-    prev_sys: Option<(f64, f64)>,
-    prev_disk_r: Option<(f64, u64)>,
-    prev_disk_w: Option<(f64, u64)>,
-}
-
-impl ConsecutivePollDiffer {
-    pub fn diff(&mut self, snap: &TelemetrySnapshot) -> TelemetryPollDelta {
-        let t = snap.sampled_at;
-        let proc_cpu_pct = self.prev_proc.and_then(|(pt, pc)| {
-            let dt = t - pt;
-            if dt > 0.05 && snap.process.cpu_s >= pc {
-                Some(((snap.process.cpu_s - pc) / dt) * 100.0)
-            } else {
-                None
-            }
-        });
-        self.prev_proc = Some((t, snap.process.cpu_s));
-
-        let sys_cpu_pct = self.prev_sys.and_then(|(pt, pc)| {
-            let dt = t - pt;
-            let cpus = snap.system.cpus.max(1) as f64;
-            if dt > 0.05 && snap.system.cpu_s >= pc {
-                Some((((snap.system.cpu_s - pc) / dt) / cpus * 100.0).clamp(0.0, 100.0))
-            } else {
-                None
-            }
-        });
-        self.prev_sys = Some((t, snap.system.cpu_s));
-
-        let disk_read_bytes_s = match (self.prev_disk_r, snap.system.disk_read_bytes) {
-            (Some((pt, prev)), Some(cur)) if t - pt > 0.05 && cur >= prev => {
-                Some((cur - prev) as f64 / (t - pt))
-            }
-            _ => None,
-        };
-        self.prev_disk_r = snap.system.disk_read_bytes.map(|v| (t, v));
-
-        let disk_write_bytes_s = match (self.prev_disk_w, snap.system.disk_written_bytes) {
-            (Some((pt, prev)), Some(cur)) if t - pt > 0.05 && cur >= prev => {
-                Some((cur - prev) as f64 / (t - pt))
-            }
-            _ => None,
-        };
-        self.prev_disk_w = snap.system.disk_written_bytes.map(|v| (t, v));
-
-        TelemetryPollDelta {
-            proc_cpu_pct,
-            sys_cpu_pct,
-            disk_read_bytes_s,
-            disk_write_bytes_s,
-            state_changed: true,
-        }
-    }
-}
-
 /// 600-second (10-minute) rolling history buffers matching `telemetry.js::live`.
 #[derive(Debug, Default, Clone)]
 pub struct TelemetryHistory {
@@ -372,6 +313,7 @@ impl TelemetryHistory {
 mod tests {
     use super::*;
     use crate::api::types::{DeviceStats, MemoryInfo, ProcessInfo, RatesInfo, SystemInfo};
+    use crate::api::worker::PollDiffState;
 
     fn sample_snap(t: f64, cpu_s: f64, proc_cpu_s: f64, disk_r: u64, disk_w: u64) -> TelemetrySnapshot {
         TelemetrySnapshot {
@@ -465,16 +407,16 @@ mod tests {
 
     #[test]
     fn prunes_600s_rolling_history_and_diffs_cpu_disk() {
-        let mut differ = ConsecutivePollDiffer::default();
+        let mut differ = PollDiffState::default();
         let mut hist = TelemetryHistory::default();
 
         let s1 = sample_snap(1000.0, 100.0, 10.0, 1_000_000, 500_000);
-        let d1 = differ.diff(&s1);
+        let d1 = differ.compute(&s1);
         assert!(d1.sys_cpu_pct.is_none());
         hist.push(&s1, &d1);
 
         let s2 = sample_snap(1002.0, 108.0, 12.0, 5_000_000, 1_500_000);
-        let d2 = differ.diff(&s2);
+        let d2 = differ.compute(&s2);
         // (8s / 2s) / 8 cores * 100 = 50%
         assert!((d2.sys_cpu_pct.unwrap() - 50.0).abs() < 1e-6);
         // 2s / 2s * 100 = 100% of 1 core
@@ -486,7 +428,7 @@ mod tests {
 
         // Push a sample > 600s later -> old samples pruned
         let s3 = sample_snap(1700.0, 200.0, 20.0, 10_000_000, 2_000_000);
-        let d3 = differ.diff(&s3);
+        let d3 = differ.compute(&s3);
         hist.push(&s3, &d3);
         assert_eq!(hist.system.len(), 1);
         assert!(hist.by_second.keys().all(|&k| k >= 1100));

@@ -277,8 +277,9 @@ struct SharedPollState {
 
 type LatestTelemetrySlot = Arc<Mutex<Option<(Box<TelemetrySnapshot>, TelemetryPollDelta)>>>;
 
+/// What passed between two polls: the shares of the CPU, the disks' rates.
 #[derive(Default)]
-struct PollDiffState {
+pub(crate) struct PollDiffState {
     prev_proc_cpu: Option<(f64, f64)>,
     prev_sys_cpu: Option<(f64, f64)>,
     prev_disk_read: Option<(f64, u64)>,
@@ -301,7 +302,7 @@ struct StateFingerprint {
 }
 
 impl PollDiffState {
-    fn compute(&mut self, snap: &TelemetrySnapshot) -> TelemetryPollDelta {
+    pub(crate) fn compute(&mut self, snap: &TelemetrySnapshot) -> TelemetryPollDelta {
         let t = snap.sampled_at;
 
         let proc_cpu_pct = self.prev_proc_cpu.and_then(|(pt, pc)| {
