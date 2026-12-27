@@ -4,7 +4,7 @@
 //! cancellation (`ureq::Agent::shutdown`) and ~60 Hz token delta coalescing.
 
 use crate::api::client::{
-    ApiError, extract_error_from_response, map_transport_error, normalize_base_url,
+    ApiError, agent_config, extract_error_from_response, map_transport_error, normalize_base_url,
 };
 use crate::api::types::*;
 use crate::api::worker::{RepaintSignal, UiEvent};
@@ -88,8 +88,7 @@ pub fn run_chat_stream(
 ) {
     let started = Instant::now();
     let agent = Agent::new_with_config(
-        Agent::config_builder()
-            .http_status_as_error(false)
+        agent_config()
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .build(),

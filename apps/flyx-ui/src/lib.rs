@@ -11,6 +11,7 @@ pub mod components;
 pub mod format;
 pub mod i18n;
 pub mod markdown;
+mod packed;
 pub mod pages;
 pub mod state;
 pub mod storage;

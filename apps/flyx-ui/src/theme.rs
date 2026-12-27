@@ -242,9 +242,8 @@ impl FlyxPalette {
 
 /// The console's fonts: Inter, and the system's for what it lacks and for code.
 pub fn fonts() -> FontSet {
-    let inter: &'static [u8] = include_bytes!("../../../third_party/inter/InterVariable.ttf");
     let mut fonts = FontSet::default();
-    fonts.ui = vec![FontSpec::Bytes(inter)];
+    fonts.ui = vec![FontSpec::Bytes(crate::packed::inter())];
     fonts
 }
 

@@ -8,6 +8,8 @@ use serde::de::DeserializeOwned;
 use std::fmt;
 use std::time::Duration;
 use ureq::Agent;
+use ureq::config::ConfigBuilder;
+use ureq::typestate::AgentScope;
 
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -78,6 +80,23 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
+/// What every agent starts from: a status code is an answer, not an error, and https goes through the system's own TLS
+/// and certificates on Windows and macOS (rustls elsewhere).
+pub(crate) fn agent_config() -> ConfigBuilder<AgentScope> {
+    let config = Agent::config_builder().http_status_as_error(false);
+    #[cfg(any(windows, target_os = "macos"))]
+    let config = {
+        use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+        config.tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+    };
+    config
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     base_url: String,
@@ -90,24 +109,21 @@ pub struct ApiClient {
 impl ApiClient {
     pub fn new(base_url: impl AsRef<str>, api_key: Option<String>) -> Self {
         let fast_agent = Agent::new_with_config(
-            Agent::config_builder()
-                .http_status_as_error(false)
+            agent_config()
                 .timeout_connect(Some(Duration::from_secs(2)))
                 .timeout_recv_response(Some(Duration::from_secs(5)))
                 .timeout_recv_body(Some(Duration::from_secs(10)))
                 .build(),
         );
         let slow_agent = Agent::new_with_config(
-            Agent::config_builder()
-                .http_status_as_error(false)
+            agent_config()
                 .timeout_connect(Some(Duration::from_secs(5)))
                 .timeout_recv_response(Some(Duration::from_secs(30)))
                 .timeout_recv_body(Some(Duration::from_secs(60)))
                 .build(),
         );
         let dialog_agent = Agent::new_with_config(
-            Agent::config_builder()
-                .http_status_as_error(false)
+            agent_config()
                 .timeout_connect(Some(Duration::from_secs(5)))
                 .build(),
         );

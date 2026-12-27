@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Zero-dependency build script that extracts the 7-language console i18n tables and
+// Build script that extracts the 7-language console i18n tables and
 // rules from `i18n/`, deduplicates all strings into one static
 // UTF-8 pool, compiles all regex rules into Thompson NFA bytecode with literal anchors,
-// and folds arrow-function rules into generated Rust match arms.
+// and folds arrow-function rules into generated Rust match arms.  The pool and the console's
+// font are embedded deflated (src/packed.rs).
 
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -19,6 +20,13 @@ const EXPECTED_PARAS: &[&str] = &[
     "sessionsInspect",
     "more",
 ];
+
+/// Writes `bytes` deflated to `name` in `out_dir`, for src/packed.rs to embed.
+fn pack(out_dir: &Path, name: &str, bytes: &[u8]) {
+    let path = out_dir.join(name);
+    fs::write(&path, miniz_oxide::deflate::compress_to_vec_zlib(bytes, 10))
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
+}
 
 /// Links flyx's icon into flyx-ui.exe: the taskbar and the Explorer show the one in the file. Only
 /// into the binary, as flyx.exe, which links the library, has its own.
@@ -72,6 +80,11 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
     embed_windows_icon(Path::new(&manifest_dir), Path::new(&out_dir));
+    let font_path = Path::new(&manifest_dir).join("../../third_party/inter/InterVariable.ttf");
+    println!("cargo::rerun-if-changed={}", font_path.display());
+    let font = fs::read(&font_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", font_path.display()));
+    pack(Path::new(&out_dir), "inter.ttf.z", &font);
     let i18n_dir = Path::new(&manifest_dir).join("i18n");
 
     println!("cargo::rerun-if-changed=build.rs");
@@ -173,9 +186,7 @@ fn main() {
     }
 
     // Write deduplicated UTF-8 string pool.
-    let pool_path = Path::new(&out_dir).join("i18n_pool.txt");
-    fs::write(&pool_path, pool.buf.as_bytes())
-        .unwrap_or_else(|e| panic!("failed to write {}: {e}", pool_path.display()));
+    pack(Path::new(&out_dir), "i18n_pool.txt.z", pool.buf.as_bytes());
 
     // Emit Rust source into $OUT_DIR/i18n_generated.rs.
     let generated = emit_generated_rs(
@@ -2050,7 +2061,7 @@ fn emit_generated_rs(
     writeln!(s).unwrap();
     writeln!(
         s,
-        "static POOL: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/i18n_pool.txt\"));"
+        "static POOL: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(crate::packed::i18n_pool);"
     )
     .unwrap();
     writeln!(s, "const MAX_CAP_GROUPS: usize = {max_cap_groups};").unwrap();
