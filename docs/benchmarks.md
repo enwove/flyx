@@ -352,10 +352,9 @@ prompt.
 | RTX 3090 | 595.112.13 | 350 W | AMD EPYC 7763 (32) |
 | RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) |
 
-- **flyx**: built as its release package is, with CUDA 13.5.79, from main with the change that this page's `--auto`
-  settings came in with. The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090
-  and RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP
-  layers).
+- **flyx**: built as its release package is, with CUDA 13.5.79, from the branch that main took as `0b1d1c253`, before
+  its last rebase. The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090 and
+  RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
 - **llama.cpp**: commit `a7309679f`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
   above.
 - **SGLang**: Gemma 4 on the RTX 4090 and RTX 3090 with main at `ee997eeec2`; the other cells with v1.0.1, its Docker
