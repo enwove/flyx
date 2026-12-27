@@ -51,6 +51,15 @@ FileFit fit_file(const FileBytes& file, const FitRoom& room) {
   return out;
 }
 
+int auto_table_placement(const FileBytes& file, const FitRoom& room, uint64_t host_kv) {
+  if (host_kv == UINT64_MAX) return FLYX_PLE_DISK;
+  FitRoom left = room;
+  left.gpu = 0;
+  left.host = room.host - std::min(room.host, host_kv);
+  if (room.pinned != UINT64_MAX) left.pinned = room.pinned - std::min(room.pinned, host_kv);
+  return fit_file(file, left).ple_placement == FLYX_PLE_HOST ? FLYX_PLE_HOST : FLYX_PLE_DISK;
+}
+
 uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64_t reserved, int64_t ram_reserve,
                                 const HostKeepProfile& profile) {
   auto give_back = [served_host](uint64_t* available, uint64_t limit) {

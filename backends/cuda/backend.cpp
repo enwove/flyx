@@ -980,6 +980,15 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
+      {"ple_unpinned",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"copy", "file"}, err)) return false;
+         o->ple_unpinned = val == "file" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return o.ple_unpinned < 0 ? "" : std::string("ple_unpinned=") + (o.ple_unpinned ? "file" : "copy");
+       }},
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -1712,7 +1721,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
-    m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
+    m->ple_unpinned_file =
+        m->opt.ple_unpinned >= 0 ? m->opt.ple_unpinned == 1 : !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     static_assert(int32_t(flyx::kv_storage::KvFormat::binary16) == 0 &&

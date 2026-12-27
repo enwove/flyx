@@ -37,6 +37,11 @@ class LookupDrafter {
   // The draft after the sequence's end, `max` tokens (a repeat goes on as one); returns the
   // length of the matched n-gram (0: no earlier occurrence, *out empty).
   int propose(const std::vector<int32_t>& seq, int max, std::vector<int32_t>* out);
+  // The copy behind the last proposal: how many tokens before the sequence's end agree with those before its source,
+  // at most kCopyMost (0: no proposal).  A copy that has gone on longer is likelier to go on (RoundChooser rates
+  // lookup drafts by it).
+  static constexpr int kCopyMost = 64;
+  int copied() const { return copied_; }
 
  private:
   // Flat open-addressed table (16 B/slot): avoids hundreds of thousands of node allocations on long contexts,
@@ -64,6 +69,7 @@ class LookupDrafter {
   // left_: the source position where the reply last left it (-1: none).
   int64_t src_ = -1, left_ = -1;
   size_t at_ = 0;
+  int copied_ = 0;  // copied()
   // Draft seq[src..] (a repeat reaching the end goes on from its own start), the cursor at src.
   void draft_from(const std::vector<int32_t>& seq, int src, int max, std::vector<int32_t>* out);
 };

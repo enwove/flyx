@@ -36,10 +36,17 @@ class Session {
  public:
   explicit Session(Engine* e) : e_(e) {}
   ~Session();
-  // The one session of a caller of its own, its decode rounds recorded (commit).
+  // The checkpoints a conversation's first request takes: what the template opens with, the last message's end and
+  // the prompt's (rendered without message boundaries, the prompt's alone).  A session gets their host memory ahead of
+  // it (commit).
+  static constexpr int kFirstCheckpoints = 3;
+  // The one session of a caller of its own, its decode rounds recorded and the host memory of kFirstCheckpoints
+  // checkpoints pinned (commit).  Where a backend pins it for states at any position (CUDA: where the windows add no
+  // more than an eighth to the recurrent states), a first request that takes no more checkpoints than that, the
+  // prompt's end's among them, then pins none between the prompt's first token and the reply's first round.
   bool init(std::string* err) {
     if (!init(e_->full_session(), err)) return false;
-    while (commit(0, 0)) {}
+    while (commit(0, kFirstCheckpoints)) {}
     return true;
   }
   // kBackendOom: the device refused a session its ledger had room for (FLYX_ERR_OOM); kHostOom: the backend refused

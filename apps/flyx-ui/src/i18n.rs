@@ -124,7 +124,7 @@ impl Lang {
 }
 
 /// Translate a UI string (preserving leading/trailing whitespace, normalizing internal runs of
-/// whitespace, checking `dict` first then all 131 ordered PikeVM regex + arrow-function rules).
+/// whitespace, checking `dict` first then all 132 ordered PikeVM regex + arrow-function rules).
 pub fn t(lang: Lang, s: &str) -> Cow<'static, str> {
     if s.is_empty() {
         return Cow::Borrowed("");
@@ -656,8 +656,8 @@ mod tests {
         assert_eq!(DICT_KEYS.len(), 740);
         assert_eq!(HTML_KEYS.len(), 107);
         assert_eq!(PARAS_KEYS.len(), 6);
-        assert_eq!(RULE_MATCHERS.len(), 131);
-        assert_eq!(RULE_ACTIONS.len(), 131);
+        assert_eq!(RULE_MATCHERS.len(), 132);
+        assert_eq!(RULE_ACTIONS.len(), 132);
         assert_eq!(GENERATED_FN_RULES, 31);
         const {
             assert!(GENERATED_POOL_BYTES > 0);
@@ -690,7 +690,7 @@ mod tests {
             assert_eq!(dict_count, 740, "dict count mismatch for {:?}", lang);
             assert_eq!(html_count, 107, "html count mismatch for {:?}", lang);
             assert_eq!(paras_count, 6, "paras count mismatch for {:?}", lang);
-            let expected_rules = if lang == Lang::Zh { 130 } else { 131 };
+            let expected_rules = if lang == Lang::Zh { 131 } else { 132 };
             assert_eq!(rules_count, expected_rules, "rules count mismatch for {:?}", lang);
         }
 
@@ -986,6 +986,17 @@ mod tests {
             ),
             "Neben --drafter dflash2 bleiben Prefill-Durchgänge bei 64 Zeilen: kürzere könnten seine Tokens von denen der normalen Dekodierung abweichen lassen."
         );
+
+        // #131 reading_which_drafter
+        assert_eq!(
+            t(Lang::De, "Reading which drafter dflash.gguf is ..."),
+            "Lese, welcher Drafter dflash.gguf ist ..."
+        );
+        for &lang in &Lang::ALL[1..] {
+            let tr = t(lang, "Reading which drafter dflash.gguf is ...");
+            assert!(tr.contains("dflash.gguf"), "missing filename for {lang:?}: {tr}");
+            assert_ne!(tr.as_ref(), "Reading which drafter dflash.gguf is ...");
+        }
     }
 
     #[test]

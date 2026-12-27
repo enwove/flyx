@@ -1516,9 +1516,31 @@ int main() {
     const ResourceManifest unknown_m = gen(round_req, unknown_arena_geo);
     check(unknown_m.refusal.empty() && state_count(unknown_m) == state_count(owner_m),
           "OFF builder: all-arena homes under an unknown mode publish as before (never inferred)");
-    const ResourceManifest tiered_unknown = gen(round_req, geo({KvHome::tiered, KvHome::tiered}, PagedKvMode::unknown));
-    check(tiered_unknown.refusal.empty() && state_count(tiered_unknown) == state_count(owner_m),
-          "OFF builder: tiered homes alone change nothing (no silent downgrade to OFF)");
+    // A cache in tiers and its copy are the session's own, billed by its quote; the other caches keep their objects.
+    const ResourceManifest tiered = gen(round_req, geo({KvHome::tiered, KvHome::paged}, PagedKvMode::unknown));
+    check(tiered.refusal.empty() && uses_legal(tiered) &&
+              count_kind_owner(tiered, ObjectKind::kv_draft, OwnerKind::visit) == 0 &&
+              count_kind_owner(tiered, ObjectKind::kv_exact, OwnerKind::visit) == 2 &&
+              count_kind_owner(owner_m, ObjectKind::kv_exact, OwnerKind::visit) == 4,
+          "tiered home: the global cache's K, V and copy are no objects, the window cache's K and V are");
+    check(count_kind_owner(tiered, ObjectKind::recurrent_state, OwnerKind::visit) ==
+                  count_kind_owner(owner_m, ObjectKind::recurrent_state, OwnerKind::visit) &&
+              weight_bytes(tiered) == weight_bytes(owner_m) && tiered.steps.size() == owner_m.steps.size(),
+          "tiered home: the recurrent states, the weights and the steps stand");
+    ManifestRequest tiered_indexed = round_req;
+    tiered_indexed.kv_indexed = true;
+    const ResourceManifest tiered_read = gen(tiered_indexed, geo({KvHome::tiered, KvHome::paged}, PagedKvMode::unknown));
+    check(tiered_read.refusal.empty() && uses_legal(tiered_read) && state_count(tiered_read) == state_count(tiered),
+          "tiered home: a round reading through the copy states no object of it either");
+    // A copy stated by hand on a visit that holds no cache of its own (layer 0's GDN) has no home to look up.
+    ModuleNode stray_copy = td;
+    stray_copy.children[1].children[0].children[0].states.push_back(td.children[1].children[1].children[0].states[1]);
+    ManifestRequest tiered_req = round_req;
+    tiered_req.kv_geometry = geo({KvHome::tiered, KvHome::paged}, PagedKvMode::unknown);
+    const ResourceManifest stray = models::common::generate_tree_manifest(stray_copy, tiered_req, opts).manifest;
+    check(stray.refusal.empty() && uses_legal(stray) &&
+              count_kind_owner(stray, ObjectKind::kv_draft, OwnerKind::visit) == 1,
+          "tiered home: a copy on a visit holding no cache looks up no home, and is stated in the slots");
     const ResourceManifest hosted_off = gen(round_req, geo({KvHome::hosted_qsa, KvHome::arena}, PagedKvMode::off));
     check(hosted_off.refusal.empty() && state_count(hosted_off) == 0,
           "OFF builder: a hosted QSA home under OFF is legal and excluded like the arena's");

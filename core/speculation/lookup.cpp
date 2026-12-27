@@ -40,6 +40,7 @@ void LookupDrafter::reset() {
   prev_local_.clear();
   src_ = left_ = -1;
   at_ = 0;
+  copied_ = 0;
 }
 
 uint64_t LookupDrafter::key(const int32_t* tokens, int n) {
@@ -209,10 +210,15 @@ void LookupDrafter::draft_from(const std::vector<int32_t>& seq, int src, int max
   for (int j = 0; j < max; ++j) out->push_back(j < period ? seq[size_t(src + j)] : (*out)[size_t(j - period)]);
   src_ = src;
   at_ = seq.size();
+  copied_ = 0;
+  while (copied_ < kCopyMost && src - 1 - copied_ >= 0 &&
+         seq[size_t(src - 1 - copied_)] == seq[size_t(size - 1 - copied_)])
+    ++copied_;
 }
 
 int LookupDrafter::propose(const std::vector<int32_t>& seq, int max, std::vector<int32_t>* out) {
   out->clear();
+  copied_ = 0;
   const int size = static_cast<int>(seq.size());
   // The cursor: the tokens written since it was set still copy the source, and the source goes on before the end.
   if (src_ >= 0 && at_ <= seq.size()) {

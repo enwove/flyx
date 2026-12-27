@@ -46,6 +46,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
+#include "core/plan/file_fit.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pool_layout.h"
@@ -59,6 +60,37 @@
 namespace flyx {
 
 namespace {
+
+// Where --ple auto keeps a table it can read from its file (plan::auto_table_placement): whole in host memory where
+// that and the page-locked memory hold it beside every weight and the host memory the K/V may take (`host_kv`), so a
+// pass reads its rows there rather than from the file, else read from the file through its row cache.  On WDDM memory
+// the page-locked room the load leaves is not known before the open (on native Windows the device memory it allocates
+// counts against the commit limit page-locked memory comes from), so the table stays in its file there.
+int auto_file_table_placement(const flyx_model_desc& d, uint64_t table_bytes, const flyx_device_info& dev,
+                              const plan::FitRoom& room, uint64_t host_kv) {
+  if (plan::wddm_device_memory(os::gpu_memory_paged(), dev.reserve_floor)) return FLYX_PLE_DISK;
+  uint64_t total = 0;
+  for (int i = 0; i < d.n_weights; ++i)
+    for (const flyx_tensor_view* t : {d.weights[i].t, d.weights[i].scale, d.weights[i].scale2})
+      if (t) total += t->nbytes;
+  return plan::auto_table_placement({total, table_bytes, 0}, room, host_kv);
+}
+
+// The host memory the QSA layers' K/V takes where the backend hosts it (flyx_backend_api::qsa_host_bytes_per_position,
+// under the open's options and K/V format), for `sessions` sessions of `ctx` positions: none where the backend hosts no
+// QSA layer, all of it where it cannot size them.
+uint64_t qsa_host_kv_bytes(const flyx_backend_api& api, const flyx_model_desc& d, const char* options, int32_t kv_format,
+                           int ctx, int sessions) {
+  if (!api.qsa_host_bytes_per_position) return 0;
+  flyx_open_options o{};
+  o.options = options;
+  o.max_ctx = ctx;
+  o.kv_format = kv_format;
+  uint64_t per_position = 0;
+  if (api.qsa_host_bytes_per_position(&d, &o, &per_position) != 0) return UINT64_MAX;
+  const uint64_t positions = uint64_t(std::max(ctx, 1)) * uint64_t(std::max(sessions, 1));
+  return per_position > UINT64_MAX / positions ? UINT64_MAX : per_position * positions;
+}
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -2221,6 +2253,45 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (kv_default) opt_.kv = kv_flag_of(initial_kv);
 
   const auto* ple = interfaces::ple_table(file_);
+  const uint64_t ple_host_room =
+      plan::ple_host_room(os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
+  // Auto keeps a table with no file to read whole on the host, and one it can read where auto_file_table_placement
+  // says (DISK reads rows through a row cache of ple_hot_bytes, none at 0).
+  int ple_placement = opt_.ple_placement;
+  if (ple && ple_placement == FLYX_PLE_AUTO && !ple->read_at) {
+    ple_placement = FLYX_PLE_HOST;
+  } else if (ple && ple_placement == FLYX_PLE_AUTO) {
+    plan::FitRoom room;
+    room.host = ple_host_room;
+    room.ple_hot_bytes = opt_.ple_hot_bytes;
+    // What the load may pin: --backend-opt pinned_host_mb where given, never more than the backend says the process
+    // may still pin, and none where it cannot tell and nothing is given.
+    uint64_t pinned_usage = 0, pinned_cap = 0;
+    const bool pinned_known = host_pinned(&pinned_usage, &pinned_cap);
+    if (placement_.pinned_host_mb >= 0)
+      room.pinned = std::min<uint64_t>(uint64_t(placement_.pinned_host_mb), UINT64_MAX >> 20) << 20;
+    else if (!pinned_known)
+      room.pinned = 0;
+    if (pinned_known && pinned_cap)
+      room.pinned = std::min(room.pinned, pinned_cap - std::min(pinned_cap, pinned_usage));
+    // The host memory the K/V may take after the open, as the options plan it: --kv-ram's bytes, which bound the host
+    // K/V of every session; else what the load leaves, where positions past --kv-gpu go to host memory (--kv-ram auto)
+    // or a context read through its low-bit copy keeps its exact K/V there (--kv-method strata, or auto's switch set
+    // inside the context); else, unless --kv-ram 0 keeps every position on the GPU, the K/V of the QSA layers the
+    // backend may host, for every session the load holds at the whole context.  Not counted: the K/V a layout puts in
+    // host memory where a context's K/V outgrows the GPU on its own, which only the open sizes.
+    const bool kv_tier_on_host = tiers.gpu >= 0 && tiers.gpu < target_ctx && tiers.ram < 0;
+    const bool kv_copy_read = tiers.force_indexed(target_ctx).value_or(false);
+    uint64_t host_kv = 0;
+    if (tiers.ram > 0)
+      host_kv = uint64_t(tiers.ram);
+    else if (kv_tier_on_host || kv_copy_read)
+      host_kv = UINT64_MAX;
+    else if (tiers.ram != 0)
+      host_kv = qsa_host_kv_bytes(*api_, model_->desc(), clean_backend_opts.c_str(), int32_t(opt_.kv_format()),
+                                  target_ctx, sessions_.limit() > 0 ? sessions_.limit() : kDefaultSessions);
+    ple_placement = auto_file_table_placement(model_->desc(), ple->nbytes, device_, room, host_kv);
+  }
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (unified_manifest_load_) {
@@ -2231,20 +2302,19 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
     if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
       open_text += ",qsa_rows_cap=0";
+    // A table auto keeps in host memory but the backend finds no page-locked room for at bind is read from its file, as
+    // auto places one past the page-locked room, rather than copied whole into pageable memory (--ple host's copy).
+    if (ple && ple->read_at && opt_.ple_placement == FLYX_PLE_AUTO && ple_placement == FLYX_PLE_HOST &&
+        interfaces::backend_opt_get(open_text, "ple_unpinned").empty())
+      open_text += ",ple_unpinned=file";
   }
   flyx_open_options open_oo{};
   open_oo.options = open_text.c_str();
   open_oo.max_ctx = target_ctx;
   open_oo.verbose = opt_.verbose;
-  open_oo.ple_placement = opt_.ple_placement;
+  open_oo.ple_placement = ple_placement;
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
-  open_oo.ple_host_room = plan::ple_host_room(
-      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
-  // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
-  // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file
-  // to read stays whole on the host.
-  if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
-    open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+  open_oo.ple_host_room = ple_host_room;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
   open_oo.auto_from = tiers.open_auto_from();
   open_oo.kv_format = int32_t(opt_.kv_format());
@@ -3967,6 +4037,16 @@ void Engine::clear_active_decode_heat() {
 bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int pass_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  // A decode on a layout with every expert on the device moves none: its routes come off the counters (the next
+  // prompt's reading is its own) and shift no heat; nor do the routes a mid-decode check took in while the reply's
+  // layout lacked experts (a decode budget grows where another session lets go of memory), which left in the table
+  // would weigh in the next prompt's layout.
+  if (is_decode && plan_allocator_.keeps_every_expert()) {
+    (void)read_router_hits(/*commit=*/true);
+    const uint64_t version = expert_heat_.version();
+    expert_heat_.clear_active_decode();
+    return expert_heat_.version() != version;
+  }
   const double ingest_t0 = os::now_ms();
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {

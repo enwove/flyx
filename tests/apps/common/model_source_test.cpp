@@ -1,7 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // apps/common/model_source: the DSpark drafter published beside a model, taken by default (wants_dspark): the one a
 // GGUF on disk has beside it (dspark_beside: its name, then its header), and the default dspark-*.gguf of the model's
-// repository, here a Hugging Face cache read offline.  Neither replaces a drafter that was named.
+// repository, here a Hugging Face cache read offline.  Neither replaces a drafter that was named.  A Hub GGUF's
+// drafter kind, uncached, from its first bytes read by ranged requests of a Hub on this machine (where libcurl is
+// missing, not tested).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +21,7 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "tests/common/check.h"
+#include "tests/common/ranged_hub.h"
 
 namespace fs = std::filesystem;
 using flyx::os::from_path;
@@ -37,17 +40,8 @@ void set_env(const char* k, const std::string& v) {
 
 // A GGUF of metadata alone (no tensors): general.architecture, and for a drafter whether it is DSpark's.
 void write_gguf(const fs::path& path, const std::string& arch, int markov = -1) {
-  std::string b = "GGUF";
-  auto u32 = [&](uint32_t v) { b.append(reinterpret_cast<const char*>(&v), 4); };
-  auto u64 = [&](uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); };
-  auto str = [&](const std::string& s) { u64(s.size()), b += s; };
-  u32(3);
-  u64(0);                  // tensors
-  u64(markov < 0 ? 1 : 2);  // entries
-  str("general.architecture"), u32(8), str(arch);
-  if (markov >= 0) str("dflash.has_markov_context"), u32(7), b += char(markov);
   fs::create_directories(path.parent_path());
-  std::ofstream(path, std::ios::binary) << b;
+  std::ofstream(path, std::ios::binary) << flyx::test::hub_gguf(arch, markov, 0, 0, 0, 0);
 }
 
 flyx::EngineOptions options(bool speculative, const std::string& drafter) {
@@ -60,6 +54,43 @@ flyx::EngineOptions options(bool speculative, const std::string& drafter) {
 bool fetched(const std::string& model, const std::vector<std::string>& drafters, bool want_dspark,
              flyx::apps::Fetched* f, std::string* err) {
   return flyx::apps::fetch_model(model, drafters, false, {}, nullptr, f, err, "", false, want_dspark);
+}
+
+// What GET /v1/hub/drafter says of a Hub name whose GGUF is not in the cache: the kind its header says, read from the
+// file's first bytes (hub::gguf_metadata, whose requests tests/core/hub/hub_test.cpp counts), never from its name;
+// none where they do not come.
+void uncached_kinds(const fs::path& tmp) {
+  if (!flyx::test::http_client()) {
+    std::printf("skip: no libcurl here, a Hub GGUF's kind by ranges not tested\n");
+    return;
+  }
+  using flyx::test::hub_gguf;
+  flyx::test::RangedHub hub({{"Markov-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 0, 256u << 10)},
+                             {"Tokenizer-Q8_0.gguf", hub_gguf("dflash", 0, 0, 400000, 0, 12u << 20)},
+                             {"Layers-Q8_0.gguf", hub_gguf("qwen35", -1, 1, 0, 0, 256u << 10)},
+                             {"Long-Q8_0.gguf", hub_gguf("dflash", 1, 0, 1100000, 0, 0)}});
+  set_env("HF_ENDPOINT", "http://127.0.0.1:" + std::to_string(hub.port));
+  set_env("HF_TOKEN", "");
+  set_env("HF_HOME", from_path(tmp / "home"));
+  set_env("HF_HUB_CACHE", from_path(tmp / "cache"));
+  flyx::hub::Repo r;
+  std::string err;
+  check(flyx::hub::describe(flyx::test::RangedHub::kRepo, "main", &r, &err) && !r.from_cache,
+        "the drafters' repository: " + err);
+  const auto kind = [&](const std::string& file) {
+    flyx::hub::Name n;
+    return flyx::hub::parse_name(r.id + ":" + file, &n) ? flyx::apps::drafter_kind(r, n) : "?";
+  };
+  std::string k = kind("Markov-Q8_0.gguf");
+  check(k == "dspark", "a DSpark drafter by its Markov flag: " + k);
+  k = kind("Tokenizer-Q8_0.gguf");
+  check(k == "dflash2", "DFlash2, its header past 64 KiB with a tokenizer's table in it: " + k);
+  k = kind("Layers-Q8_0.gguf");
+  check(k == "mtp", "a GGUF of MTP layers: " + k);
+  k = kind("Long-Q8_0.gguf");
+  check(k.empty(), "metadata past 16 MiB, which is not read: none: " + k);
+  set_env("HF_ENDPOINT", "");
+  set_env("HF_HOME", "");
 }
 
 }  // namespace
@@ -476,11 +507,12 @@ int main(int argc, char** argv) {
   auto listing = flyx::apps::hub_ggufs(generic);
   check(listing.size() == 1 && !listing[0].cached && listing[0].cls.kind == "drafter" &&
             listing[0].cls.drafter_kind.empty(), "uncached dflash GGUF is a selectable drafter of unknown type");
-  // What GET /v1/hub/drafter says of a name the dashboard was given: the selected file's own kind, unknown (the
-  // loader's auto) until its header is in the cache, never DFlash2 for the repository's architecture.
+  // What GET /v1/hub/drafter says of a name the dashboard was given: the selected file's own kind, as its header says
+  // (offline here: none until the file is in the cache; online, its first bytes read from the Hub, uncached_kinds),
+  // never DFlash2 for the repository's architecture.
   flyx::hub::Name generic_name;
   check(flyx::hub::parse_name(generic.id, &generic_name) && flyx::apps::drafter_kind(generic, generic_name).empty(),
-        "a Hub name's uncached dflash GGUF is of unknown kind, not DFlash2 by its repository's architecture");
+        "offline, a Hub name's uncached dflash GGUF is of unknown kind, not DFlash2 by its repository's architecture");
   write_gguf(to_path(flyx::hub::snapshot_dir(generic)) / "helper.gguf", "dflash", 1);
   listing = flyx::apps::hub_ggufs(generic);
   check(listing.size() == 1 && listing[0].cached && listing[0].cls.drafter_kind == "dspark",
@@ -503,7 +535,7 @@ int main(int argc, char** argv) {
     const auto named_listing = flyx::apps::hub_ggufs(named);
     check(named_listing.size() == 1 && named_listing[0].cls.drafter_kind == "dspark" &&
               named_listing[0].header_drafter_kind().empty(),
-          "a misleadingly named uncached companion: listed as its name says, its mode left to the loader");
+          "a misleadingly named uncached companion: listed as its name says, the list naming no mode for a load");
     check(listing.size() == 1 && listing[0].header_drafter_kind() == "dspark",
           "a cached one: the mode its header says");
     // A repository with a drafter's config (DFlash2) and a GGUF of another kind beside it, the GGUF named: the
@@ -1023,6 +1055,7 @@ int main(int argc, char** argv) {
     }
   }
   set_env("HF_HUB_OFFLINE", "");
+  uncached_kinds(tmp / "ranged");
   set_env("HF_HUB_CACHE", "");
   fs::remove_all(tmp, ec);
 

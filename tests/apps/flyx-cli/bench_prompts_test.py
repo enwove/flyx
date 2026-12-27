@@ -30,9 +30,10 @@ BS = chr(92)
 QUESTION = "What is 2 + 3?"
 SUFFIX_ARG = BS + "nAnswer in " + BS + "boxed{}."  # as typed: \n a newline, \b kept
 SUFFIX = "\nAnswer in " + BS + "boxed{}."
-# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: a lookup round drafts
-# all of it after the first token, the end token last, and accepts it (tiny.flyx's own answer, found by a search;
-# a new tiny model needs another).
+# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: a lookup round there
+# drafts what follows from the prompt, and one that reaches the end token accepts it as a draft (tiny.flyx's own
+# answer, found by a search; a new tiny model needs another).  How many lookup rounds pay on cpu_ref follows the CPU's
+# measured round costs: none on a loaded machine.
 STOP_PROMPT = [438, 358, 741, 368, 506, 355, 204, 327, 349, 135, 299, 603, 211, 307, 94]
 STOP_ANSWER = [319, 319, 106, 106, 106, 106, 106] + [407] * 8 + [0]
 
@@ -48,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(json.dumps({"messages": [{"role": "user", "content": QUESTION + SUFFIX}]}) + "\r\n")
         f.write(json.dumps({"ids": [1, 5, 6, 7]}) + "\n")
         f.write(json.dumps({"ids": STOP_PROMPT + STOP_ANSWER + STOP_PROMPT}) + "\n")
-    # 64 tokens: the tiny model's answers come to repeat themselves, and lookup rounds accept their drafts
+    # 64 tokens: the tiny model's answers come to repeat themselves, and lookup rounds that pay accept their drafts
     common = ["bench", MODEL, "--prompts", prompt_set, "--suffix", SUFFIX_ARG, "--backend", "cpu_ref",
               "--chat-template", TEMPLATE, "-n", "64"]
     drafted, plain = os.path.join(tmp, "drafted.json"), os.path.join(tmp, "plain.json")
@@ -70,7 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8", "nvfp4") and rec["eos_ids"], "what the run used")
-    accepted = 0
+    accepted = verified = 0
     for p in ps:
         stopped = p["finish"] == "stop"
         check(len(p["trace"]) == p["rounds"] and all(len(step) == 5 and -1 <= step[3] < len(rec["rounds"])
@@ -87,19 +88,31 @@ with tempfile.TemporaryDirectory() as tmp:
               f"prompt {p['i']}: the rounds gave those tokens, each its accepted drafts and one more, a draft last "
               "only in the last")
         accepted += sum(a for _, a, _, _, _ in p["trace"])
-    check(accepted > 0, "the drafted run accepted drafts")
+        verified += sum(v for _, _, _, _, v in p["trace"])
+    # How many of them it accepts follows the rounds the CPU's costs pay for: the tiny model's MTP drafts are seldom
+    # right, and a loaded machine may take no lookup round.
+    check(verified > 0, f"the drafted run verified drafts ({verified}, {accepted} of them accepted)")
     check(len(rec["round_drafters"]) == len(rec["rounds"]) == len(rec["widths"])
           and all(d >= -1 and (d == -1) == (name == str(w))
                   for d, name, w in zip(rec["round_drafters"], rec["rounds"], rec["widths"])),
           "each round offered: its drafter beside its name and width, -1 plain decoding's",
           (rec["round_drafters"], rec["rounds"], rec["widths"]))
-    # bench/ab/rounds_by_kind.py reads the record: every round one kind, its time the gap between two reads.
+    # bench/ab/rounds_by_kind.py reads the record: every round one kind, its time the gap between two reads, the
+    # record's lookup rounds (the round -1), as many as paid, under the lookup kinds.
     _, rate, _, _, counted, kinds, _ = rounds_by_kind.summarize([drafted], 0)[0]
+    lookups = sum(step[3] == -1 for p in ps for step in p["trace"])
     check(counted == sum(p["rounds"] for p in ps) == sum(k[0] for k in kinds.values()) and rate > 0
-          and any(k.startswith("lookup ") for k in kinds),
-          "rounds_by_kind: every round of the record under one kind, the lookup rounds among them", sorted(kinds))
-    check(ps[3]["ids"] == STOP_ANSWER and [step[:3] for step in ps[3]["trace"]] == [[15, 14, 1]],
-          "the end token accepted as a draft: the round's 15 tokens, 14 accepted drafts, its last token a draft",
+          and sum(k[0] for kind, k in kinds.items() if kind.startswith("lookup ")) == lookups,
+          f"rounds_by_kind: every round of the record under one kind, its {lookups} lookup rounds under theirs",
+          sorted(kinds))
+    # The stop prompt's last round gives the drafts it accepted and one token more, the end token; a lookup round that
+    # verified a draft past those it accepted reached the end token in the copy and gave it as a draft.
+    last = ps[3]["trace"][-1] if ps[3]["trace"] else [0, 0, 0, 0, 0]
+    reached = last[3] == -1 and last[4] > last[1]
+    check(ps[3]["ids"] == STOP_ANSWER and last[0] == last[1] + 1 and (last[2] == 1 or not reached),
+          "the end token: the answer the prompt holds, its last round's tokens the drafts it accepted and the end "
+          "token, " + ("a lookup round's draft" if reached else "that round's own or a drafter's (no lookup round "
+                                                                  "reached it)"),
           (ps[3]["ids"], ps[3]["trace"]))
     plain_rec = json.load(open(plain, encoding="utf8"))
     check([p["ids"] for p in ps] == [p["ids"] for p in plain_rec["prompts"]], "the drafted answers are plain's")

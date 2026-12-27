@@ -19,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/modelfile/readers.h"
@@ -1189,6 +1190,35 @@ void tekken_pretokenizer() {
   fs::remove_all(tmp, ec);
 }
 
+// How far a GGUF's key/value metadata reaches, by the file's first bytes (what a reader of a Hub file without it asks
+// for): where they hold it all, its end, the tensor infos after it not needed; where they stop inside it, the end of
+// the item they stop in (a string's or a count's by the bytes it takes, an array of fixed-size values by its count),
+// no further; 0 for bytes that are no GGUF.
+void metadata_bytes() {
+  std::string b = "GGUF";
+  auto u32 = [&](uint32_t v) { b.append(reinterpret_cast<const char*>(&v), 4); };
+  auto u64 = [&](uint64_t v) { b.append(reinterpret_cast<const char*>(&v), 8); };
+  auto str = [&](const std::string& s) { u64(s.size()), b += s; };
+  u32(3), u64(1), u64(3);
+  str("general.architecture"), u32(8), str("dflash");
+  str("tokenizer.ggml.tokens"), u32(9), u32(8), u64(1000);
+  std::vector<size_t> token_end;
+  for (int i = 0; i < 1000; ++i) str("token" + std::to_string(i)), token_end.push_back(b.size());
+  str("tokenizer.ggml.scores"), u32(9), u32(6), u64(1000);
+  const size_t scores = b.size();
+  b.append(1000 * 4, '\0');
+  const size_t end = b.size();
+  str("w"), u32(1), u64(1), u32(0), u64(0);  // a tensor's info
+  const auto reach = [&](size_t n) { return gguf_metadata_bytes(std::string_view(b).substr(0, n)); };
+  check(reach(b.size()) == end && reach(end) == end, "all of the metadata held: its end, the tensor infos not needed");
+  check(reach(token_end[2] - 3) == token_end[2], "cut inside a token's string: that string's end");
+  check(reach(token_end[1] + 3) == token_end[1] + 8, "cut inside a string's length: the length's end");
+  check(reach(scores + 10) == end, "cut inside an array of fixed-size values: the array's end, by its count");
+  check(reach(6) == 8 && reach(10) == 16, "cut inside the version, the tensor count: its end");
+  check(gguf_metadata_bytes("GGUX" + b.substr(4)) == 0 && gguf_metadata_bytes("") == 4,
+        "bytes that are no GGUF: 0 (none at all: the magic's 4 bytes)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1212,5 +1242,6 @@ int main(int argc, char** argv) {
   padded_four_dim_tensors();
   nested_array_peek();
   tekken_pretokenizer();
+  metadata_bytes();
   return flyx::test::finish("gguf_test");
 }
