@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 150u
+#define FLYX_BACKEND_ABI_VERSION 152u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1285,6 +1285,13 @@ typedef enum {
   FLYX_DRAFT_WEIGHTS_EXACT = 3  /* keep drafter weights in file format (and uncompacted draft head) */
 } flyx_draft_weights;
 
+/* How prompt passes round their attention's inputs, q and the probabilities, into the tensor cores. */
+typedef enum {
+  FLYX_PROMPT_ATTENTION_OWN = 0, /* the backend's own rounding */
+  FLYX_PROMPT_ATTENTION_E4M3 = 1 /* e4m3, where the backend has kernels for it (CUDA: FP8 caches at head dims 128 and
+                                    256 on FP8 tensor cores, their sums in binary16); elsewhere its own */
+} flyx_prompt_attention;
+
 typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
   FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
@@ -1345,6 +1352,7 @@ typedef struct {
   int32_t cpu_quota_milli, round_rows;
   /* the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
   const flyx_file_reads* file_reads;
+  int32_t prompt_attention; /* flyx_prompt_attention (0 = the backend's own); a backend option naming it wins */
 } flyx_open_options;
 
 /* What a session's own state lets one prefill pass take
@@ -1672,6 +1680,11 @@ typedef struct {
   /* > 0 (with context_kept_rows): the kept rows that step reads the block's weights once for, at most
    * context_kept_rows; a round that does not draft reads them once in so many of its rows. */
   int32_t context_read_rows;
+  /* > 0: a drafter's pick through a head (the target's, or one of its own) scans a 1-bit copy of the head that the
+   * backend packs with the drafter's weights, in their bytes, and scores this many of the head's rows exactly for
+   * each row it drafts (a pick of more candidates than the backend's own count scores more: a round's price counts
+   * this many all the same).  0: a pick reads the whole head. */
+  int32_t draft_pick_rows;
 } flyx_backend_abilities;
 
 /* manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */

@@ -282,6 +282,7 @@ void Engine::close_model() {
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
   context_read_rows_ = 0;
+  draft_pick_rows_ = 0;
   draft_share_ = 1.0;
   draft_layouts_apart_ = false;
   draft_layouts_[0] = draft_layouts_[1] = {};
@@ -1182,9 +1183,9 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     }
   }
   // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
-  // they cost the model nothing on the GPU, or where their rounds as measured on the model (plan::draft_records) give
-  // more tokens a second, against the model without them, which drafts with its MTP layer alone where it has one.
-  // other_model: the one of the two not in model_.
+  // the model drafts nothing without them and they cost it nothing on the GPU, or where the rounds of both, as measured
+  // on the model (plan::draft_records), give more tokens a second with them (plan::SetupSearch).  other_model: the
+  // model without them, which drafts with its MTP layer alone where it has one.
   const auto block_drafters_of = [](const interfaces::Model& m) {
     std::string names;
     for (int d = 0; d < m.drafters(); ++d)
@@ -1199,12 +1200,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     std::string why;
     if (auto m = interfaces::open_model(file_, without, &why); m && m->model_tree()) other_model = std::move(m);
   }
-  bool block_drafters_in = true;  // model_ has them
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
+  // The records name a model by the architecture it opens as, which its file may name otherwise (qwen4moe).
+  const std::string arch = interfaces::canonical_architecture(file_.arch());
   plan::SetupFacts facts;
   facts.level = opt_.auto_level;
-  facts.model = plan::model_shape(file_.arch(), *model_);
+  facts.model = plan::model_shape(arch, *model_);
   facts.ctx = asked_ctx();
   facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
   facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
@@ -1223,13 +1225,27 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
                                            model_->draft_trees_by_default() && !strata);
   facts.block_drafters_offered = other_model != nullptr;
-  plan::DraftTokens draft_tokens;  // both measured, or neither counts
+  plan::DraftTokens draft_tokens;
+  std::unique_ptr<interfaces::Model> alone_model;  // the block drafters without the MTP layer beside them
   if (other_model) {
-    const double with = plan::draft_tokens(facts.model, model_->drafter());
-    const double without = plan::draft_tokens(facts.model, other_model->drafters() > 0 ? other_model->drafter() : "");
-    if (with > 0 && without > 0) draft_tokens = {with, without};
+    const std::string blocks = block_drafters_of(*model_);
+    draft_tokens = plan::offered_draft_tokens(facts.model, model_->drafter(),
+                                              other_model->drafters() > 0 ? other_model->drafter() : "", blocks);
+    // Beside an MTP layer, the block drafters alone where their rounds were measured too: the model opened as
+    // --drafter names them.
+    if (draft_tokens.alone > 0) {
+      interfaces::ModelOptions alone = mo;
+      alone.drafter = blocks;
+      std::string why;
+      if (auto m = interfaces::open_model(file_, alone, &why); m && m->model_tree()) alone_model = std::move(m);
+      else draft_tokens.alone = 0;
+    }
   }
+  facts.mtp_layer_offered = alone_model != nullptr;
   plan::SetupSearch setups(plan::load_setups(facts), facts.ctx, draft_tokens);
+  // The model with every drafter, without the block drafters, without the MTP layer beside them: the one the setup
+  // opens is model_, the others wait.
+  plan::SetupModels<std::unique_ptr<interfaces::Model>> setup_models(std::move(other_model), std::move(alone_model));
   // The K/V caches' method follows the setup: a tree round reads its context exactly.
   const auto configure_kv = [&](bool copy) {
     kv_config_ = {};
@@ -1283,17 +1299,17 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
+  plan::PrecisionVerdict prompt_e4m3;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
-    if (setup->block_drafters != block_drafters_in) {
-      std::swap(model_, other_model);
-      block_drafters_in = setup->block_drafters;
-    }
+    setup_models.swap_in(*setup, model_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
     opt_ = opened_with;
     opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
               : setup->kv.format == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
                                                               : FLYX_KV_16;
     opt_.draft_trees = setup->draft_trees;
+    prompt_e4m3 = plan::prompt_e4m3_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx);
+    prompt_attention_ = prompt_e4m3.allowed ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
     load_kv_geometry_.clear();
     configure_kv(setup->kv.copy);
     std::string why;
@@ -1304,9 +1320,18 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!loaded) *err = setups.refusal();
   else if (const std::string reason = setups.reason(); !reason.empty())
     log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
-  if (loaded && !block_drafters_in)
-    log::info("flyx: drafter %s left out: it costs the model room on the GPU (naming it with --drafter keeps it)",
-              block_drafters_of(*other_model).c_str());
+  // A backend option naming how prompt passes round their attention's inputs (flash_fp8) wins over --auto
+  // (flyx_open_options::prompt_attention).
+  const bool prompt_named = !interfaces::backend_opt_get(clean_backend_opts, "flash_fp8").empty();
+  if (loaded && prompt_e4m3.allowed && !prompt_named)
+    log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
+              "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
+  if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
+    log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
+              block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
+  if (loaded && setup_models.in() == plan::SetupDrafters::kNoMtpLayer)
+    log::info("flyx: MTP layer left out beside drafter %s by --auto, as its line says (--drafter all keeps it)",
+              block_drafters_of(*model_).c_str());
   if (vocab.valid()) {
     try {
       vocab.get();
@@ -2401,6 +2426,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
+  open_oo.prompt_attention = prompt_attention_;
   // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
   // process-lived, so its cap word and brand outlive the model.
   const resources::CoreLedger& cores = resources::CoreLedger::process();
@@ -2425,8 +2451,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
-  if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
+  if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0) {
     context_read_rows_ = ab.context_read_rows;
+    // The manifests the planner keeps from before the open price a pick as a read of the whole head.
+    if (ab.draft_pick_rows != draft_pick_rows_) unified_planner_.clear_cache();
+    draft_pick_rows_ = ab.draft_pick_rows;
+  }
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -2470,6 +2500,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   decode_shape_.lookup_width = 0;
   for (const int k : plans_.given_widths)
     if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
+  decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
 
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
@@ -3721,6 +3752,7 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
   interfaces::ManifestGenOptions opts{};
   opts.force_q8_workspace = exec::draft_needs_q8_workspace(
       active_draft_weights_, interfaces::backend_opt_get(opt_.backend_options, "draft_weights"));
+  opts.draft_pick_rows = draft_pick_rows_;
   // Every caller (the load's shapes, the planners, hand plans) builds through here.  A request that names no K/V
   // geometry gets the load's snapshot (the primary session's, refresh_load_kv_geometry); one that names its own, a
   // session's off the paged slots among them, keeps it.  No backend call: the snapshot was asked at load.
@@ -3769,7 +3801,7 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
   }
   // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
   // smaller when adapters are carved outside paged slabs or weights are natively packed), its uses' read and in-place
-  // bytes scaled with them.
+  // bytes and a draft step's reads of it (draft_step_bytes) scaled with them.
   auto take_backend_bytes = [this](interfaces::ResourceManifest& m) {
     if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return;
     std::vector<uint64_t> old_bytes(m.objects.size(), 0);
@@ -3785,6 +3817,12 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
                          o.kind == interfaces::ObjectKind::drafter_weights;
       if (it != backend_weight_bytes_by_key_.end() &&
           (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
+        if (o.draft_step_bytes == o.bytes || old_bytes[i] == 0) {
+          o.draft_step_bytes = o.draft_step_bytes > 0 ? it->second : 0;
+        } else if (o.draft_step_bytes > 0) {
+          o.draft_step_bytes = std::min(
+              it->second, uint64_t(std::ceil(double(o.draft_step_bytes) * double(it->second) / double(old_bytes[i]))));
+        }
         o.bytes = it->second;
         any_changed = true;
       }
@@ -4019,6 +4057,21 @@ int Engine::compute_unified_decode_round_width() const {
   return max_w > 0 ? std::min(exp_w, max_w) : exp_w;
 }
 
+int Engine::compute_sequential_draft_steps() const {
+  if (!has_drafter() || !model_) return 0;
+  int steps = 0;
+  for (int d = 0; d < model_->drafters(); ++d) {
+    if (!model_->drafts_sequentially(d)) continue;
+    int own = plan::expected_draft_rows(*model_, d, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
+    int widest = 0;  // the widest round plan of this drafter
+    for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i)
+      if (plans_.drafters[i] == d) widest = std::max(widest, plans_.widths[i]);
+    if (widest > 0) own = std::min(own, widest);
+    steps = std::max(steps, own);
+  }
+  return steps;
+}
+
 uint64_t Engine::compute_decode_pool_fragment_room(const flyx_model_desc& d) {
   if (!d.blocks || d.n_blocks <= 0 || !d.weights || d.n_weights <= 0) return 0;
   std::vector<uint64_t> largest;  // per physical routed bank: an expert's bytes (its share of each expert tensor)
@@ -4165,9 +4218,8 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
   wb.context_read_rows = context_read_rows_;
-  // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
-  for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
-    if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.round_width);
+  // A sequential drafter's round runs a step a draft, as many as it drafts; a block drafter's, one pass.
+  if (wb.speculation) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.sequential_draft_steps);
   wb.expert_group_size = default_expert_group_size();
   wb.allow_host_compute = placement_.allow_host_compute;
   wb.force_host_compute = placement_.force_host_compute;

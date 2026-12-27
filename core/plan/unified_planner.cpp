@@ -2005,10 +2005,23 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const uint64_t kv_vram_freed =
             cand.global_kv_bytes > cand.global_draft_bytes ? cand.global_kv_bytes - cand.global_draft_bytes : 0ull;
         // A drafter's draft steps a round runs on average: draft_steps in each round that drafts, draft_share of them.
-        // The head is read for the round's logits and again in each draft step.
         const double draft_reads =
             req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
-        const double spec_reads = 1.0 + draft_reads;
+        // The head's reads a round, in wholes of it: the round's logits, and what a drafter's picks through it read as
+        // the round's price reads them (the drafters' round step's use of it, each further draft step's
+        // draft_step_bytes).
+        const auto head_reads = [&](int id) {
+          const ResourceObject& o = m.objects[size_t(id)];
+          if (!req.work.speculation || o.bytes == 0) return 1.0;
+          double picked = 0.0;
+          for (const auto& st : m.steps) {
+            if (st.kind != interfaces::StepKind::drafter_round) continue;
+            for (const auto& u : st.uses)
+              if (u.object == id) picked += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+          }
+          picked += std::max(0.0, draft_reads - 1.0) * double(o.draft_step_bytes);
+          return 1.0 + picked / double(o.bytes);
+        };
         // A context part's reads a round: every round's, but a part whose context may wait for a round that drafts
         // where the backend keeps the taps: the rounds that draft, and the others' rows once in context_read_rows of
         // them (a plain round's one row, a lookup round's many).
@@ -2111,7 +2124,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) *
                 double(m.objects[size_t(id)].bytes) * dense_save_scale(id, mapped_read_save);
           for (int id : head_ids)
-            read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
+            read_bytes[size_t(id)] = head_reads(id) * head_read_scale * double(m.objects[size_t(id)].bytes);
           for (int id : drafter_ids) read_bytes[size_t(id)] = drafter_read_bytes(id);
           for (int id : embed_ids) read_bytes[size_t(id)] = double(embed_read_bytes(id));
           std::vector<uint8_t> host_pageable(N, 0);
@@ -2162,11 +2175,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double gain = double(v) * double(o.bytes) * per_byte_save * dense_save_scale(id, per_byte_save);
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
-          // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
+          // 2. Output head weights (read on target logits and by a drafter's picks through it: head_reads).
           for (int id : head_ids) {
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
-            const double gain = spec_reads * double(o.bytes) * head_per_byte_save;
+            const double gain = head_reads(id) * double(o.bytes) * head_per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 3. Drafter weights (P11: competes dynamically against experts & KV! Dense parts read whole; sparse lookup
@@ -3187,10 +3200,25 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         bool step_has_pageable_kv = false;
         double cpu_cold_share = 0.0;
         double total_moe_share = 0.0;
+        // A drafter that drafts a step at a time (an MTP) runs a step a draft: draft_steps in a round that drafts, in
+        // draft_share of the rounds, as the placement counts its reads.  The drafters' round step prices its first
+        // step beside the other drafters' passes; each further step reads its parts again, and the target's head where
+        // it picks its drafts through it (ResourceObject::draft_step_bytes), from where the layout keeps them.
+        const double further_steps =
+            m.steps[s].kind == interfaces::StepKind::drafter_round && req.work.speculation
+                ? std::max(0.0, req.work.draft_share * double(req.work.draft_steps) - 1.0)
+                : 0.0;
+        // ... and the K/V it attends over that the backend keeps in the sequence, from device memory
+        // (ResourceStep::draft_step_kv_bytes).
+        w.kv_read_bytes += further_steps * double(m.steps[s].draft_step_kv_bytes);
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           const ResourceObject& obj = m.objects[size_t(u.object)];
           const ObjectKind kind = obj.kind;
+          const uint64_t further = further_steps > 0.0 && obj.draft_step_bytes > 0
+                                       ? uint64_t(std::llround(further_steps * double(obj.draft_step_bytes)))
+                                       : 0;
+          w.weight_read_bytes += double(further);
           double obj_sh = 0.0;
           const int obj_layer_total =
               (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer)
@@ -3208,7 +3236,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           }
           // Native indexers already describe each plane's traffic for the whole decode bucket.
           // Pricing just the first position would undercharge host reads until the next solve.
-          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          uint64_t b = (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes) + further;
           if (any_heat_signal && obj_layer_total > 0) {
             const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) / double(obj_layer_total);
             if (unif > 0.0) {

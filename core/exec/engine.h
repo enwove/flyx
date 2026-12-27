@@ -80,9 +80,10 @@ struct EngineOptions {
   bool speculative = true;
   // interfaces::kDrafterModes ("mtp" | "dflash2" | "dflash" | "dspark" | "dspine" | "eagle4" | "all" | "none") |
   // empty = the drafter files' drafters and the model file's MTP layer, else its block drafter (models/model.h:
-  // choose_drafters); on CUDA --auto keeps a block drafter nobody named only where it costs the model no room on the
-  // GPU or its measured rounds pay for it (core/plan/auto_config.h).  With several, the drafter is chosen every
-  // round.
+  // choose_drafters); on CUDA a block drafter only where it costs the model no room on the GPU and the model has no MTP
+  // layer, or where its rounds pay for it, its and the model's without it both measured; the MTP layer beside it only
+  // where its measured rounds pay for it too (auto_level); a host backend keeps every drafter nobody named.  With
+  // several, the drafter is chosen every round.
   std::string drafter;
   // The most tokens a reply takes where its request names no limit (serve --max-tokens); 0: the model file's own
   // (ModelFile::max_new_tokens), else up to the end of the context, as other servers do.
@@ -435,6 +436,7 @@ class Engine {
     drafter_ = std::move(drafter);
     opt_.drafter = std::move(opt_drafter);
     decode_shape_.round_width = compute_unified_decode_round_width();
+    decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
@@ -834,9 +836,12 @@ class Engine {
   // The kept rows of taps one read of the drafter's waiting context weights serves (flyx_backend_abilities::
   // context_read_rows; 0: the backend keeps none, every round runs the step).
   int context_read_rows_ = 0;
+  // The rows of a head a drafter's pick scores for each row it drafts (flyx_backend_abilities, 0: the whole head).
+  int draft_pick_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
+  int compute_sequential_draft_steps() const;
   uint64_t compute_decode_pool_fragment_room() const;
   void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
   void note_generation(int by) const {
@@ -912,6 +917,9 @@ class Engine {
   struct DecodeShape {
     int round_width = 0;
     int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
+    // The steps a round of a drafter that drafts a step at a time runs: the widest such drafter's own expected
+    // drafts (WorkBatch::draft_steps), never a block drafter's beside it.
+    int sequential_draft_steps = 0;
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
@@ -1011,6 +1019,9 @@ class Engine {
   bool unified_manifest_ready_ = false;
   bool unified_manifest_load_ = false;  // unified_manifest_load()
   plan::SetupQuote load_quote_;  // what the setup being opened does on this machine, for plan::SetupSearch::take
+  // How the setup being opened rounds its prompt passes' attention inputs (flyx_prompt_attention): e4m3 where --auto
+  // allows it over the setup's K/V (plan::prompt_e4m3_precision).
+  int32_t prompt_attention_ = FLYX_PROMPT_ATTENTION_OWN;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;
