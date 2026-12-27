@@ -450,7 +450,7 @@ int run(int argc, char** argv) {
         return 0;
       }
       os::write_original_stderr("error: flyx-server is already running at " + existing +
-                                "/ (--port N starts another)\n");
+                                " (--port N starts another)\n");
       return 1;
     }
   }

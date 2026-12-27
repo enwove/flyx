@@ -37,6 +37,8 @@ if ! linked=$(ldd "$P/bin/flyx-ui"); then echo "  FAIL could not inspect flyx-ui
 ui_deps=$(awk '$0 ~ /not found/ || $1 !~ /^(linux-vdso\.so|(\/lib64\/)?ld-linux-|lib(c|m|dl|pthread|rt|gcc_s|fontconfig|freetype|expat|z|png16|brotlidec|brotlicommon|bz2|wayland-client|ffi|uuid)\.so\.)/ {print $1}' <<< "$linked")
 if [[ -n "$ui_deps" ]]; then echo "  FAIL flyx-ui needs: $ui_deps"; bad=1; fi
 [[ $bad == 0 ]] && echo "  ok   only libc / libm / the loader (and desktop runtime libs for flyx-ui) are needed"
+if env -i "$P/bin/flyx-ui" --version >/dev/null; then echo "  ok   flyx-ui --version runs"
+else echo "  FAIL flyx-ui --version failed"; bad=1; fi
 
 port=()
 if [[ -n ${PORT:-} ]]; then port=(--port "$PORT"); fi

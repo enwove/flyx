@@ -13,13 +13,14 @@ foreach(var IN ITEMS CARGO MANIFEST TARGET_DIR PROFILE CARGO_OUT RUNTIME_OUT STA
 endforeach()
 
 set(ENV{CARGO_TARGET_DIR} "${TARGET_DIR}")
+unset(ENV{CARGO_BUILD_TARGET})
 
 if(STATIC_CRT)
   string(ASCII 31 _us)
   set(_crt_flag "-C${_us}target-feature=+crt-static")
   if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS} AND NOT "$ENV{CARGO_ENCODED_RUSTFLAGS}" STREQUAL "")
     set(ENV{CARGO_ENCODED_RUSTFLAGS} "$ENV{CARGO_ENCODED_RUSTFLAGS}${_us}${_crt_flag}")
-  elseif(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
+  elseif(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "" AND NOT DEFINED ENV{CARGO_ENCODED_RUSTFLAGS})
     # Split RUSTFLAGS on whitespace without constructing a CMake list so semicolons stay intact.
     string(STRIP "$ENV{RUSTFLAGS}" _rf)
     string(REGEX REPLACE "[ \t\r\n]+" "${_us}" _rf "${_rf}")
@@ -34,7 +35,7 @@ if(STATIC_CRT)
 endif()
 
 execute_process(
-  COMMAND "${CARGO}" build --profile "${PROFILE}" --manifest-path "${MANIFEST}"
+  COMMAND "${CARGO}" build --locked --profile "${PROFILE}" --manifest-path "${MANIFEST}"
   RESULT_VARIABLE _cargo_rc
 )
 if(NOT _cargo_rc EQUAL 0)

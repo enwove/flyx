@@ -821,22 +821,22 @@ fn find_flyx_executable() -> Option<PathBuf> {
 /// Extracts `<base>` from `flyx-server: listening on http://<host>:<port> (local API at <base>)`
 /// or `flyx-server: listening on <base>`.
 fn extract_listening_url(line: &str) -> Option<String> {
-    for marker in ["local API at ", "listening on "] {
-        if let Some(idx) = line.find(marker) {
-            let rest = line[idx + marker.len()..].trim();
-            if let Some(tok) = rest.split_whitespace().next() {
-                let url = tok.trim_end_matches(['/', ',', '.', ')', ';']);
-                if let Some(after) = url
-                    .strip_prefix("http://")
-                    .or_else(|| url.strip_prefix("https://"))
-                    && !after.is_empty()
-                {
-                    return Some(url.to_owned());
-                }
-            }
-        }
+    let parse_url = |rest: &str| -> Option<String> {
+        let tok = rest.split_whitespace().next()?;
+        let url = tok.trim_end_matches(['/', ',', '.', ')', ';']);
+        let after = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))?;
+        (!after.is_empty()).then(|| url.to_owned())
+    };
+
+    if let Some(idx) = line.find("local API at ")
+        && let Some(url) = parse_url(&line[idx + "local API at ".len()..])
+    {
+        return Some(url);
     }
-    None
+    line.strip_prefix("flyx-server: listening on ")
+        .and_then(parse_url)
 }
 
 fn main() {
@@ -944,6 +944,10 @@ mod tests {
             extract_listening_url(loopback_v6).as_deref(),
             Some("http://[::1]:8080")
         );
+
+        let port_in_use =
+            "flyx-server: port 8080 is in use; listening on http://127.0.0.1:8081 instead";
+        assert_eq!(extract_listening_url(port_in_use), None);
 
         assert_eq!(extract_listening_url("unrelated log line"), None);
     }
