@@ -15,6 +15,7 @@
 | `ggml` quantization header | commit `f7591a6` | MIT | `ggml-common.h` block layouts and codebooks, unchanged ([note](../third_party/ggml/README.flyx.md)) |
 | `XGrammar` C++ core | commit `8f9a127` | Apache-2.0 | Grammar compiler & matcher + `picojson` (BSD-2-Clause) + `dlpack` (Apache-2.0) ([local changes](../third_party/xgrammar/README.flyx.md)) |
 | `stb_image` | `v2.34` | MIT / Public Domain | In-memory PNG/JPEG/BMP/GIF/TGA decoding for multimodal vision inputs (`third_party/stb/LICENSE`), unchanged ([note](../third_party/stb/README.flyx.md)) |
+| Inter | `4.1` | OFL-1.1 | The desktop console's typeface, unchanged ([note](../third_party/inter/README.flyx.md)) |
 
 ### Adapted Code
 
@@ -25,6 +26,17 @@
 ### Native Console Dependencies
 
 The native `flyx-ui` desktop console (`apps/flyx-ui/`, built by default when Rust/Cargo is available via `FLYX_BUILD_UI=AUTO` and required in release packages, pulled via Cargo rather than vendored under `third_party/`) uses [`cpui`](https://github.com/DEEIX-AI/cpui) (DEEIX AI, Apache-2.0) as its CPU-rendered immediate-mode GUI framework.
+
+### Marks of Other Products
+
+The console names coding agents and Hugging Face by their own marks (`apps/flyx-ui/src/components/marks.rs`). They are trademarks of their owners, shown only to name those clients and services; `flyx` is not affiliated with any of them.
+
+| Mark | Drawing taken from |
+|---|---|
+| Claude Code, DeepSeek, Pi | [Simple Icons](https://github.com/simple-icons/simple-icons) `16.38.0` (`claudecode`, `deepseek`, `pi`; icon data CC0-1.0), which cites `code.claude.com`, `www.deepseek.com` and `pi.dev/favicon.svg` |
+| Hugging Face | [Hugging Face Brand Assets](https://huggingface.co/brand) (`huggingface/brand-assets`, `hf-logo-pirate.svg`) |
+| Codex | [Lobe Icons](https://github.com/lobehub/lobe-icons) static SVG `1.104.0` (`codex`; MIT) |
+| OpenCode | its repository's `packages/identity/mark.svg` (commit `1251a87`), brought to a 24-unit box |
 
 Test-only data (not shipped in releases): Qwen3.5-4B, Qwen3-4B, MiniCPM5-1B, Qwen4-35B-A3B, Gemma 4 and Muse Glimmer 1.5 chat templates (Gemma 4's: `google/gemma-4-31B-it`'s, and the earlier one `nvidia/Gemma-4-31B-IT-NVFP4` ships; Muse Glimmer's: the `tokenizer.chat_template` of `meta-models/Muse-Glimmer-1.5-30B-GGUF`'s files; `Apache-2.0`, `tests/core/render/templates/`). `gguf` Python package is a test-only dependency.
 

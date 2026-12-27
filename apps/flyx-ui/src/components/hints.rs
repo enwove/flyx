@@ -4,11 +4,10 @@
 
 use crate::api::types::{DeviceMemKind, LoadStateKind};
 use crate::api::worker::WorkerCommand;
-use crate::components::kit::Tone;
+use crate::components::kit::{self, Tone};
 use crate::format::{fmt_u64, is_vram_error, parse_vram_needed_bytes};
 use crate::i18n::{t, t_err};
 use crate::state::{AppState, Tab};
-use crate::theme::FlyxPalette;
 use cpui::{IconName, Ui};
 
 enum HintAction {
@@ -50,30 +49,15 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
         return;
     };
 
-    let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
-    let (bg, border, title_ink) = match hint.tone {
-        Tone::Warn => (palette.hint_warn_bg(), palette.warn_line, palette.text),
-        Tone::Bad => (palette.hint_bad_bg(), palette.hint_bad_border(), palette.bad),
-        _ => (palette.ok_bg(), palette.hint_ok_border(), palette.text),
-    };
-
     let mut run_action: Option<HintAction> = None;
     let mut dismiss = false;
 
-    ui.row()
-        .w_fill()
-        .pl(18)
-        .pr(10)
-        .py(12)
-        .gap(14)
-        .bg(bg)
-        .border(1, border)
-        .rounded(12)
-        .items_center()
-        .children(|ui| {
+    kit::panel(ui).children(|ui| {
+        ui.row().w_fill().pl(16).pr(12).py(12).gap(14).items_center().children(|ui| {
+            kit::icon_tile(ui, 32.0, IconName::Warning, hint.tone);
             ui.column().w_fill().gap(1).children(|ui| {
-                ui.text(&hint.title).text_size(13).font_semibold().text_color(title_ink).w_fill();
+                ui.text(&hint.title).font_medium().w_fill();
                 if !hint.body.is_empty() {
                     ui.text(&hint.body).text_size(13).muted().w_fill();
                 }
@@ -103,6 +87,7 @@ pub fn render_hints(ui: &mut Ui<'_>, state: &mut AppState) {
                 }
             });
         });
+    });
 
     if dismiss {
         state.dismiss_hint(hint.key);
