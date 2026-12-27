@@ -9,8 +9,13 @@ pub enum Block {
         runs: Vec<InlineRun>,
     },
     Paragraph(Vec<InlineRun>),
-    BulletItem(Vec<InlineRun>),
+    /// `depth` counts the list items this one stands inside.
+    BulletItem {
+        depth: usize,
+        runs: Vec<InlineRun>,
+    },
     OrderedItem {
+        depth: usize,
         number: u32,
         runs: Vec<InlineRun>,
     },
@@ -23,6 +28,8 @@ pub enum Block {
     },
     Rule,
     Table {
+        /// Per column; a row may hold more cells than this.
+        align: Vec<ColumnAlign>,
         headers: Vec<Vec<InlineRun>>,
         rows: Vec<Vec<Vec<InlineRun>>>,
     },
@@ -31,6 +38,14 @@ pub enum Block {
         char_count: usize,
         complete: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnAlign {
+    #[default]
+    Start,
+    Center,
+    End,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +241,8 @@ fn split_think_segments(src: &str) -> Vec<Segment> {
 fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
     let lines: Vec<&str> = src.split('\n').collect();
     let mut i = 0;
+    // The indents of the open list's levels, outermost first.
+    let mut list_indents: Vec<usize> = Vec::new();
 
     while i < lines.len() {
         let line = lines[i];
@@ -235,12 +252,19 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
             i += 1;
             continue;
         }
+        if !line.starts_with([' ', '\t'])
+            && parse_bullet_line(line).is_none()
+            && parse_ordered_line(line).is_none()
+        {
+            list_indents.clear();
+        }
 
         // Fenced code block
         if let Some(lang) = parse_fence_open(line) {
             let id = *code_id;
             *code_id += 1;
             i += 1;
+            let indent = indent_of(line);
             let mut code_lines = Vec::new();
             let mut closed = false;
             while i < lines.len() {
@@ -249,7 +273,7 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
                     i += 1;
                     break;
                 }
-                code_lines.push(lines[i]);
+                code_lines.push(strip_indent(lines[i], indent));
                 i += 1;
             }
             out.push(Block::CodeBlock {
@@ -261,7 +285,7 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
             continue;
         }
 
-        // Heading (# to ####)
+        // Heading (# to ######)
         if let Some((level, rest)) = parse_heading(line) {
             out.push(Block::Heading {
                 level,
@@ -304,7 +328,10 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
                 text.push_str(lines[i].trim());
                 i += 1;
             }
-            out.push(Block::BulletItem(parse_inlines(&text)));
+            out.push(Block::BulletItem {
+                depth: list_depth(&mut list_indents, indent_of(line)),
+                runs: parse_inlines(&text),
+            });
             continue;
         }
 
@@ -318,6 +345,7 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
                 i += 1;
             }
             out.push(Block::OrderedItem {
+                depth: list_depth(&mut list_indents, indent_of(line)),
                 number: num,
                 runs: parse_inlines(&text),
             });
@@ -330,6 +358,10 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
                 .into_iter()
                 .map(parse_inlines)
                 .collect();
+            let align = split_table_cells(lines[i + 1])
+                .into_iter()
+                .map(parse_column_align)
+                .collect();
             i += 2;
             let mut rows = Vec::new();
             while i < lines.len() && is_table_row(lines[i]) {
@@ -341,7 +373,11 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
                 );
                 i += 1;
             }
-            out.push(Block::Table { headers, rows });
+            out.push(Block::Table {
+                align,
+                headers,
+                rows,
+            });
             continue;
         }
 
@@ -369,6 +405,38 @@ fn parse_markdown_into(src: &str, out: &mut Vec<Block>, code_id: &mut usize) {
     }
 }
 
+fn indent_of(line: &str) -> usize {
+    line.chars()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .map(|c| if c == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+/// Drops up to `indent` leading spaces, those of the list item a fence stands in.
+fn strip_indent(line: &str, indent: usize) -> &str {
+    let spaces = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+    &line[spaces..]
+}
+
+/// Moves `indents` to the level of an item indented by `indent` and returns its depth.
+fn list_depth(indents: &mut Vec<usize>, indent: usize) -> usize {
+    while indents.last().is_some_and(|&open| open > indent) {
+        indents.pop();
+    }
+    if indents.last() != Some(&indent) {
+        indents.push(indent);
+    }
+    indents.len() - 1
+}
+
+fn parse_column_align(cell: &str) -> ColumnAlign {
+    match (cell.starts_with(':'), cell.ends_with(':')) {
+        (true, true) => ColumnAlign::Center,
+        (false, true) => ColumnAlign::End,
+        _ => ColumnAlign::Start,
+    }
+}
+
 fn parse_fence_open(line: &str) -> Option<Option<String>> {
     let trimmed = line.trim_start();
     let rest = trimmed.strip_prefix("```")?;
@@ -388,7 +456,7 @@ fn is_fence_close(line: &str) -> bool {
 fn parse_heading(line: &str) -> Option<(u8, &str)> {
     let bytes = line.as_bytes();
     let mut hashes = 0usize;
-    while hashes < bytes.len() && hashes < 4 && bytes[hashes] == b'#' {
+    while hashes < bytes.len() && hashes < 6 && bytes[hashes] == b'#' {
         hashes += 1;
     }
     if hashes == 0 || hashes >= bytes.len() || !bytes[hashes].is_ascii_whitespace() {
@@ -527,7 +595,18 @@ pub fn parse_inlines(text: &str) -> Vec<InlineRun> {
             continue;
         }
 
-        // 2. Bold: **...**
+        // 2. Bold: ***...*** (bold italic, shown bold) and **...**
+        if text[i..].starts_with("***")
+            && let Some(rel_end) = text[i + 3..].find("***")
+            && rel_end > 0
+            && !text[i + 3..i + 3 + rel_end].contains('*')
+        {
+            flush_plain(&mut runs, plain_start, i);
+            runs.push(InlineRun::Bold(text[i + 3..i + 3 + rel_end].to_owned()));
+            i = i + 3 + rel_end + 3;
+            plain_start = i;
+            continue;
+        }
         if i + 2 < len
             && bytes[i] == b'*'
             && bytes[i + 1] == b'*'
@@ -536,7 +615,15 @@ pub fn parse_inlines(text: &str) -> Vec<InlineRun> {
             && !text[i + 2..i + 2 + rel_end].contains('*')
         {
             flush_plain(&mut runs, plain_start, i);
-            runs.push(InlineRun::Bold(text[i + 2..i + 2 + rel_end].to_owned()));
+            // Code and links keep their own look inside bold text.
+            runs.extend(
+                parse_inlines(&text[i + 2..i + 2 + rel_end])
+                    .into_iter()
+                    .map(|run| match run {
+                        InlineRun::Text(s) => InlineRun::Bold(s),
+                        other => other,
+                    }),
+            );
             i = i + 2 + rel_end + 2;
             plain_start = i;
             continue;
@@ -636,7 +723,7 @@ mod tests {
         let md = "\
 # Title
 
-Hello **bold**, *italic*, ~~old~~, `**code**`, and [docs](https://example.com/a).
+Hello **bold**, ***both***, *italic*, ~~old~~, `**code**`, and [docs](https://example.com/a).
 
 ---
 
@@ -665,6 +752,7 @@ fn main() {
         assert!(matches!(blocks[1], Block::Paragraph(_)));
         if let Block::Paragraph(ref runs) = blocks[1] {
             assert!(runs.contains(&InlineRun::Bold("bold".into())));
+            assert!(runs.contains(&InlineRun::Bold("both".into())));
             assert!(runs.contains(&InlineRun::Italic("italic".into())));
             assert!(runs.contains(&InlineRun::Strike("old".into())));
             assert!(runs.contains(&InlineRun::Code("**code**".into())));
@@ -675,7 +763,7 @@ fn main() {
         }
         assert!(blocks.contains(&Block::Rule));
         assert!(blocks.iter().any(|b| matches!(b, Block::BlockQuote(_))));
-        assert!(blocks.iter().any(|b| matches!(b, Block::BulletItem(_))));
+        assert!(blocks.iter().any(|b| matches!(b, Block::BulletItem { .. })));
         assert!(blocks.iter().any(|b| matches!(b, Block::OrderedItem { number: 2, .. })));
         assert!(blocks.iter().any(|b| matches!(b, Block::Table { .. })));
         let code = blocks
@@ -688,6 +776,40 @@ fn main() {
         assert_eq!(code.0.as_deref(), Some("rust"));
         assert!(code.1.contains("<think>not stripped</think>"));
         assert!(*code.2);
+    }
+
+    #[test]
+    fn keeps_list_nesting_column_alignment_and_code_in_bold() {
+        let md = "\
+- outer
+    1. inner
+       ```sh
+       ls
+         -l
+       ```
+- outer again
+
+| a | b | c |
+| --- | :-: | --: |
+| 1 | 2 | 3 |
+
+###### **see `x`**
+";
+        let blocks = parse_markdown(md);
+        assert!(matches!(blocks[0], Block::BulletItem { depth: 0, .. }));
+        assert!(matches!(blocks[1], Block::OrderedItem { depth: 1, number: 1, .. }));
+        assert!(matches!(&blocks[2], Block::CodeBlock { code, .. } if code == "ls\n  -l"));
+        assert!(matches!(blocks[3], Block::BulletItem { depth: 0, .. }));
+        assert!(matches!(
+            &blocks[4],
+            Block::Table { align, .. }
+                if align == &[ColumnAlign::Start, ColumnAlign::Center, ColumnAlign::End]
+        ));
+        assert!(matches!(
+            &blocks[5],
+            Block::Heading { level: 6, runs }
+                if runs == &[InlineRun::Bold("see ".into()), InlineRun::Code("x".into())]
+        ));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use crate::i18n::{Lang, t};
 use crate::theme::FlyxPalette;
-use cpui::{BoxShadow, Color, Container, IconName, IconSource, Rect, Ui};
+use cpui::{BoxShadow, Color, Container, IconName, IconSource, Rect, Response, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -166,6 +166,22 @@ pub fn choice(ui: &mut Ui<'_>, chosen: bool, label: &str, icon: Option<IconSourc
             None => chip,
         }
         .clicked()
+    })
+}
+
+/// An icon alone as a button, in quiet ink, for what may be done to the thing beside it.
+pub fn quiet_icon(ui: &mut Ui<'_>, icon: IconName, name: &str, enabled: bool) -> Response {
+    let mut theme = ui.theme();
+    theme.foreground = theme.muted_foreground;
+    ui.with_theme(theme, |ui| {
+        ui.button(name)
+            .ghost()
+            .small()
+            .icon(icon)
+            .icon_only()
+            .tooltip(name)
+            .disabled(!enabled)
+            .response()
     })
 }
 

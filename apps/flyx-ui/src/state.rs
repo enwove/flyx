@@ -338,8 +338,6 @@ pub struct ChatPageState {
     pub active_stream_id: u64,
     pub next_stream_id: u64,
     pub params: ChatParams,
-    pub params_open: bool,
-    pub history_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

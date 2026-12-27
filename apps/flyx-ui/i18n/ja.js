@@ -30,6 +30,12 @@ export default {
     // The model library.
 
     // The chat.
+    "What can I help with?": "何をお手伝いしましょうか？", "Parameters": "パラメータ", "Optional": "任意", "Temperature": "温度", "Presence penalty": "存在ペナルティ",
+    "Frequency penalty": "頻度ペナルティ", "Max tokens": "最大トークン数", "Seed": "シード", "Random": "ランダム", "Edit": "編集", "Regenerate": "再生成", "Undo": "元に戻す",
+    "Thought": "思考", "just now": "たった今", "Scroll to the end": "最後まで移動", "Drop image files to attach": "画像をドロップして添付",
+    "Image tokens capped": "画像トークン数が制限されました", "The model is being downloaded.": "モデルをダウンロードしています。", "The model is loading.": "モデルを読み込んでいます。",
+    "Conversation deleted": "会話を削除しました", "Conversation restored": "会話を復元しました",
+    "Copied link": "リンクをコピーしました",
 
     // The integration page.
     "Copy command": "コマンドをコピー",
