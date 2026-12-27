@@ -128,6 +128,19 @@ whole, is read whole by every entry point (`prepare_request`). The load says its
 `first_output_weight` (`plan::reported_objective`), `GET /v1/telemetry` reports it so in `model`, and `flyx monitor`
 shows it where its line has room.
 
+## The workload
+
+A decode layout is solved for what the replies are made of (`plan::Workload`): for each class of replies
+(`plan::ReplyClass`: those a drafter drafts, and the others) the drafts a round of it verifies, and the sessions
+decoding together. A load starts from the same workload whatever its `--workload` (`plan::workload_prior`): one session;
+the drafted replies' round the one the load expects of its drafters; where the load drafts, the other replies' round a
+lookup of the most drafts a launch of `FLYX_MAX_ROWS` rows holds, plain decoding's one row where it looks none up;
+without a drafter, plain decoding's. The sessions are then measured as the scheduler runs them
+([dense weights off the GPU](#dense-weights-off-the-gpu): several sessions' rounds in a launch); the rounds stay the
+load's. The planner prepares the decode layouts for the workload (`UnifiedPlanner::prepare_decode_layouts`), each solved
+for its class's round (`plan::class_round`), and the round of the layout decoding is in (`plan::DecodeLayoutRound`)
+stamps every work batch with its class's draft share and its drafts, and every runtime snapshot with its sessions.
+
 ## Output-head memory
 
 The unified CUDA loader keeps the output projection in its planned layout. It creates no extra W12
@@ -166,13 +179,14 @@ Its context part is then read by the rounds that draft and once in `context_read
 sixteenth of it, a lookup round of 15 drafts all of it, and neither reads the drafter's other parts.
 
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
-differ: with the draft parts held (share 1), solved for the drafters' rounds, the model's layers or experts give up the
-room, and every round, a plain one too, reads them from host memory; with the draft parts in host memory (share 0),
-solved for the rounds that verify drafts no drafter drafted, lookups of 15 (`Engine::layout_round_width`; plain
-decoding's one row where the engine looks none up), whose rows the context part is read for once a round, and a drafted
-round reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
-(`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
-and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
+differ: with the draft parts held (share 1), solved for the round the workload states for the replies a drafter drafts
+(`plan::class_round`), the model's layers or experts give up the room, and every round, a plain one too, reads them from
+host memory; with the draft parts in host memory (share 0), solved for the rounds that verify drafts no drafter drafted,
+lookups of 15 (`plan::workload_prior`; plain decoding's one row where the engine looks none up), whose rows the context
+part is read for once a round, and a drafted round reads its drafter's parts in place. Where the held layout keeps on
+the device all the other keeps there and captures its rounds' graphs alike (`plan::holds_all_of`), as where the device
+has room for the drafters' parts, it serves every round as well or better and is the one. Which is faster depends on the
+text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
 (`plan::layout_rate`, `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
 `plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
@@ -187,11 +201,14 @@ so what the two differ by is where the drafter's weights are. A summary
 copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs,
 which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
 32 ms with the drafter's weights in host memory, 43 ms with them held); a chat reply is drafted by the drafter, which
-the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
-there (the backend says which dense layers its CPU runs only of weights it holds: `read_backend_facts`), decodes
-in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
-off the device gets its host copy, pinned where either reads it in place. In the host-memory layout the sessions
-still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps being measured.
+the held layout runs faster. The planner prepares the two (`UnifiedPlanner::prepare_decode_layouts`: the other solved at
+the same context, both priced, each with its move to the other) where the load decides where the weights go and again
+once they lie there (the backend says which dense layers its CPU runs only of weights it holds:
+`read_backend_facts`); decoding starts in the one whose best round gives more tokens a millisecond by the
+acceptance a session starts from (`plan::start_layout`, the held one of equals), and the load keeps the other one
+reachable: every weight either layout leaves off the device gets its host copy, pinned where either reads it in place.
+In the host-memory layout the sessions still try their drafters (`SpecController::kRetryShare`), so their acceptance
+keeps being measured.
 
 A move to the other layout solves it, copies weights, maps device memory for them and captures every round's graph
 again (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no
@@ -836,12 +853,13 @@ Several sessions' rounds in a layout that reads its overflow weights in place sh
 them; a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own.
 So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
 each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
-block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The engine solves its layouts for one
-session from the load, a lone user's, and measures the sessions decoding together as the scheduler runs them
-(`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do). Where they differ,
-at a lone session's decode home it prices the current layout and the one solved for the measured count, both for
-that many sessions (`plan::price_layout_rounds`), and moves once decoding in the current one has lost what the move
-costs (`plan::LayoutRental`, as for the drafters' layouts), weighing the drafters' two layouts again for the new count.
+block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The workload's sessions are one from the
+load, a lone user's ([the workload](#the-workload)), and the engine measures the sessions decoding together as the
+scheduler runs them (`plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed by how many do).
+Where they differ, at a lone session's decode home it prices the current layout and the one solved for the measured
+count, both for that many sessions (`plan::price_layout_rounds`), and moves once decoding in the current one has lost
+what the move costs (`plan::LayoutRental`, as for the drafters' layouts); the planner then prepares the layouts again
+for that count, decoding in the one a load starts in (`plan::start_layout`).
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged

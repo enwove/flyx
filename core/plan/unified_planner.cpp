@@ -1514,6 +1514,88 @@ double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, 
   return mixed_rate(mix, double(sessions) * chain, prices.ms, prices.lookup_ms, sessions);
 }
 
+Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths) {
+  Workload w;
+  w.round_width[size_t(expected_class(drafts))] = expected_width;
+  if (drafts) {
+    int widest = 0;
+    for (const int k : lookup_widths)
+      if (k < FLYX_MAX_ROWS) widest = std::max(widest, k);
+    w.round_width[size_t(ReplyClass::undrafted)] = widest;
+  }
+  return w;
+}
+
+DecodeLayoutRound class_round(const Workload& workload, ReplyClass cls) {
+  return {.sessions = workload.sessions, .round_width = int16_t(workload.round_width[size_t(cls)]), .cls = cls};
+}
+
+void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,
+                           const ResourceManifest& manifest, int context, const std::vector<int>& cache_layers,
+                           const LayoutRoundPrices* one) {
+  const int sessions = layout->round.sessions;
+  layout->prices = one ? *one : price_layout_rounds(rounds, plan, manifest, context, cache_layers);
+  layout->together =
+      sessions > 1 ? price_layout_rounds(rounds, plan, manifest, context, cache_layers, sessions) : layout->prices;
+}
+
+std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                                   const DecodedMix& mix, const std::vector<LayoutTimes>& times) {
+  std::vector<double> rates(layouts.size());
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    const double priced = layout_rate(rounds, layouts[i].together, mix, layouts[i].round.sessions);
+    rates[i] = i < times.size() ? times[i].rate(priced) : priced;
+  }
+  return rates;
+}
+
+int fastest_layout(const std::vector<double>& rates, int but) {
+  int best = -1;
+  for (int i = 0; i < int(rates.size()); ++i)
+    if (i != but && (best < 0 || rates[size_t(i)] > rates[size_t(best)])) best = i;
+  return best;
+}
+
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds) {
+  return layouts.size() < 2 ? 0 : fastest_layout(prepared_rates(layouts, rounds, DecodedMix{}));
+}
+
+std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanRequest& req, int64_t post_ctx,
+                                                                   UnifiedPlan decode, const Workload& workload,
+                                                                   const LayoutRounds& rounds, int context,
+                                                                   const std::vector<int>* cache_layers) {
+  const ReplyClass own = reply_class(req.work);
+  std::vector<PreparedLayout> layouts(1);
+  layouts[0].round = class_round(workload, own);
+  layouts[0].plan = std::move(decode);
+  if (!layouts[0].plan.ok) return layouts;
+  if (req.work.speculation) {
+    const ReplyClass other = own == ReplyClass::drafted ? ReplyClass::undrafted : ReplyClass::drafted;
+    const DecodeLayoutRound round = class_round(workload, other);
+    PlanRequest there = req;
+    round.stamp(&there);
+    if (UnifiedPlan solved = solve_decode_layout(there, post_ctx); solved.ok) {
+      layouts.push_back({.round = round, .plan = std::move(solved)});
+      if (own == ReplyClass::undrafted) std::swap(layouts[0], layouts[1]);
+      if (holds_all_of(layouts[0].plan, layouts[1].plan)) layouts.pop_back();
+    }
+  }
+  // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
+  // load's rounds read every cold expert they route to over the bus, a cost both layouts share that hides what the
+  // drafter's place makes them differ by.
+  const std::vector<DenseCpuFit> no_fits;
+  const std::vector<DenseCpuFit>& fits = rounds.dense_cpu ? *rounds.dense_cpu : no_fits;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    PreparedLayout& l = layouts[i];
+    price_prepared_layout(&l, rounds, l.plan, *l.plan.manifest, context,
+                          cache_layers ? *cache_layers : l.plan.expert_cache_layers);
+    l.move_ms.assign(layouts.size(), 0.0);
+    for (size_t j = 0; j < layouts.size(); ++j)
+      if (j != i) l.move_ms[j] = layout_move_ms(l.plan, layouts[j].plan, *rounds.speeds, fits);
+  }
+  return layouts;
+}
+
 RebalanceEval heat_layout_gap(const UnifiedPlan& plan, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
                               const KeySet& pageable_keys, int64_t active_ctx,
                               const EstimateWorkForStepFn& estimate_step_work, double publish_overhead_ms) {

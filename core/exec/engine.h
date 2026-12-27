@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -370,12 +369,13 @@ class Engine {
   //  - The sessions every decode layout is solved and priced for (RuntimeStateSnapshot::decode_sessions): one from the
   //    load, a lone user's; the sessions that decoded together since the last weighing (plan::DecodeConcurrency) where
   //    the layout solved for them leads the current one, both priced for that many sessions (price_layout_rounds).
-  //    After a move the drafters' two layouts are weighed again for them (choose_draft_layouts).
+  //    After a move the planner prepares the layouts again for them (UnifiedPlanner::prepare_decode_layouts), decoding
+  //    in the one a load starts in (plan::start_layout).
   //  - Where the decode layouts keep the drafters' weights their draft step alone reads, where the device cannot hold
   //    them beside the model's (WorkBatch::draft_share): on the device (1), or in host memory, read by the rounds that
   //    draft (0).  The load prices both layouts' rounds and the move from each to the other, decodes in the one whose
-  //    best round gives more tokens a millisecond by the acceptance a session starts from
-  //    (SpecController::layout_tokens), and keeps both layouts' weights reachable (a host copy of each weight either
+  //    best round gives more tokens a millisecond by the acceptance a session starts from (plan::start_layout,
+  //    SpecController::layout_tokens), and keeps both layouts' weights reachable (a host copy of each weight either
   //    leaves off the device).  Each is weighed at its prices scaled by what the replies decoded in it alone took
   //    against them (plan::LayoutTimes).
   // True: a layout changed.
@@ -438,12 +438,13 @@ class Engine {
   // Tests: the cache's eviction of every encoded image, the budgets capped images got kept.
   void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
   // Tests: override drafter name/option on a loaded engine (e.g. "none" while model_->drafters() > 0) and refresh
-  // the cached decode round width.
+  // the cached decode round width and the workload it gives.
   void set_drafter_for_test(std::string drafter, std::string opt_drafter = {}) {
     drafter_ = std::move(drafter);
     opt_.drafter = std::move(opt_drafter);
     decode_shape_.round_width = compute_unified_decode_round_width();
     decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
+    reset_workload();
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
@@ -682,18 +683,16 @@ class Engine {
   bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
   void wait_for_mapped(const plan::GpuHeld& before) const;
   plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
-  // Where the layout with the drafters' draft parts held gives up for them weights the layout with them in host memory
-  // keeps on the device (the device cannot hold the model and its drafters; `decode` is solved for `request` at
-  // `post_ctx`, one or the other by its draft_share): solves the other at the same context, prices both, makes `decode`
-  // the one whose best round gives more tokens a millisecond by the acceptance a session starts from (and draft_share_
-  // its share), and returns the other, kept reachable for weigh_draft_layout.  Both are priced on `cache_layers`, the
-  // layers the published expert cache serves; null where none is published yet, each then on the layers its own solve
-  // gives the cache.  Where it gives up none (plan::holds_all_of), `decode` is the held one and none is returned.
-  plan::UnifiedPlan choose_draft_layouts(const plan::PlanRequest& request, int64_t post_ctx, plan::UnifiedPlan* decode,
-                                         const std::vector<int>* cache_layers);
+  // The workload a load starts from (plan::workload_prior), no layout prepared, its expected class's round stamped.
+  void reset_workload();
+  // The decode layouts are `layouts` from now on, nothing timed in them, decoding in the one a load starts in
+  // (plan::start_layout); with two, the load's line about the drafters' weights.
+  void take_decode_layouts(std::vector<plan::PreparedLayout> layouts, const plan::LayoutRounds& rounds);
+  // Decoding is in prepared layout `i` from now on: every work batch and runtime snapshot is stamped with its round.
+  void enter_decode_layout(int i);
   // weigh_decode_layouts' two rentals, on `mix` decoded since the last weighing (`together` the sessions that decoded
-  // together meanwhile, another count than decode_sessions_) and `ahead` tokens to decode before the next.  True: the
-  // layout moved.
+  // together meanwhile, another count than workload_.sessions) and `ahead` tokens to decode before the next.  True:
+  // the layout moved.
   bool weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
                              double ahead);
   // The drafters' two layouts for `request`'s sessions and budget, the one to decode in chosen as the load chose it,
@@ -701,14 +700,6 @@ class Engine {
   void price_decode_layout(const plan::PlanRequest& request, int64_t post_ctx, plan::UnifiedPlan* layout);
   // `timed`: of `mix`, what generations decoded alone in the current layout, and the time its rounds took.
   bool weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead);
-  // The drafts a decode layout's round verifies (WorkBatch::round_width), what it is solved for: where it holds the
-  // drafters' weights, the drafters' rounds'; where it leaves them in host memory (draft_share 0), the rounds that
-  // verify drafts no drafter drafted, the widest lookup a launch holds (what a summary copied from its document decodes
-  // there), plain decoding's one row where the engine looks none up.
-  int layout_round_width(double draft_share) const {
-    return int(std::lround(draft_share * double(decode_shape_.round_width) +
-                           (1.0 - draft_share) * double(decode_shape_.lookup_width)));
-  }
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;
   bool take_load_room(const LoadRoom& load, std::string* err);
@@ -882,37 +873,24 @@ class Engine {
     bump_decode_state_epoch();
   }
   plan::Plans plans_;
-  // weigh_draft_layout's, a load's (close_model resets them): the share the decode layouts are solved for (written
-  // at load, by weigh_draft_layout and on a move of the sessions' layout under resource_plan_mu(), read by any work
-  // batch), whether the two layouts differ (else the share stays 1) and each one's round prices (a session's round,
-  // the controller's), the prices its rate is weighed by (a round of the `sessions` decoding together it was priced
-  // for, decode_sessions_, who share a launch where its rounds do) and its move to the other (plan::layout_move_ms),
-  // [0] in host memory and [1] held, what the load's decode solve took (a move solves the other layout), and the
-  // rental between them.  The layout the load did not enter keeps the plan it was solved as until the one entered is
-  // published, which prices it again beside that one and drops it (seed_unified_round_costs).  Each keeps what the
-  // replies decoded in it took against its prices (`times`), from its solve on.
-  struct DraftLayout {
-    plan::LayoutRoundPrices prices, together;
-    int sessions = 1;
-    double move_ms = 0.0;
-    plan::UnifiedPlan plan;  // (the layout not entered's, until it is priced)
-    plan::LayoutTimes times;
-  };
-  // `d`'s prices of decode layout `plan` (DraftLayout): `one` where a session's round is priced already.
-  void price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan, const interfaces::ResourceManifest& manifest,
-                          int context, const std::vector<int>& cache_layers,
-                          const plan::LayoutRoundPrices* one = nullptr) const;
-  // The tokens a millisecond of all the sessions `d` was priced for, decoding `mix` in it.
-  double draft_layout_rate(const DraftLayout& d, const plan::DecodedMix& mix) const;
-  std::atomic<double> draft_share_{1.0};
-  bool draft_layouts_apart_ = false;
-  DraftLayout draft_layouts_[2];
+  // The decode layouts decoding moves between, a load's (close_model and reset_workload clear them), written at load
+  // and by weigh_decode_layouts under resource_plan_mu() with no other generation running: what they are prepared for
+  // (the load's prior, the sessions measured once the layouts for them paid their move), the layouts (one the load did
+  // not enter keeps its plan until the one entered is published: seed_unified_round_costs; a move of the sessions drops
+  // every plan once they are priced), the one decoding is in, what replies decoded alone in each took against its
+  // prices, what the load's decode solve took (a move solves a layout), and the rental between the drafters' layouts.
+  plan::Workload workload_;
+  std::vector<plan::PreparedLayout> prepared_;
+  int layout_ = 0;
+  std::vector<plan::LayoutTimes> layout_times_;
   double layout_solve_ms_ = 0.0;
   plan::LayoutRental draft_rental_;
-  // weigh_decode_layouts' other rental (a load's): the sessions the decode layouts are solved and priced for (written
-  // by it under resource_plan_mu(), read by any runtime snapshot), the sessions measured decoding together since its
-  // last weighing (concurrency_mu_), and the rental between the layout solved for the one and for the other.
-  std::atomic<int> decode_sessions_{1};
+  // prepared_[layout_].round, and before a load prepares its layouts its expected class's round (a move of the
+  // sessions stamps their count first, reading the class back: weigh_decode_sessions), written with them one writer
+  // at a time (at load; by weigh_decode_layouts under resource_plan_mu()): what every work batch and runtime snapshot
+  // is stamped with, on any thread.
+  std::atomic<plan::DecodeLayoutRound> decode_round_{};
+  static_assert(std::atomic<plan::DecodeLayoutRound>::is_always_lock_free);
   // The bound decode layout's round graphs (FLYX_ROUND_GRAPHS_*: both before one is bound) and the sessions' graph room
   // its weights took (PlanAllocator's on_decode_bound), and of each kind the most sessions leased while a layout whose
   // rounds capture graphs of it was bound: each may have taken that kind's whole room, which the driver keeps for later
@@ -925,6 +903,8 @@ class Engine {
   // The sessions' room for round graphs a decode solve may lend (RuntimeStateSnapshot::graph_room), for `sessions`
   // sessions or the committed ones, whichever are more.
   plan::RuntimeStateSnapshot::GraphRoom graph_room_state(size_t sessions) const;
+  // weigh_decode_layouts' other rental (a load's): the sessions measured decoding together since its last weighing
+  // (concurrency_mu_), and the rental between the layout decoding is in and the one solved for that many sessions.
   std::mutex concurrency_mu_;
   plan::DecodeConcurrency concurrency_;
   plan::LayoutRental sessions_rental_;
@@ -949,7 +929,6 @@ class Engine {
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
     int round_width = 0;
-    int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
     // The steps a round of a drafter that drafts a step at a time runs: the widest such drafter's own expected
     // drafts (WorkBatch::draft_steps), never a block drafter's beside it.
     int sequential_draft_steps = 0;

@@ -13,6 +13,8 @@
 //     runs (an 8 GB card's plain decode keeps it resident);
 //   - a drafter's parts the rounds of a layout do not read (draft share 0) leave the device for the CPU layers' ring
 //     before a layer does;
+//   - a move between the decode layouts prepared for a drafter's rounds and the others' pays for laying out the MLPs
+//     it puts on the CPU (UnifiedPlanner::prepare_decode_layouts with the CPU's MLP fits);
 //   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
 //     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
 //     up the layers its arena needs to leave the decode's slots in place;
@@ -865,18 +867,18 @@ void test_head_resident_beside_cpu_layers() {
   }
 }
 
-// Muse-30B Q4_K with a block drafter on a 16 GB card, in the layout of rounds that do not draft (draft share 0, the
-// context step waiting for kept taps): the drafter's parts are worth little there, so where the placement filled the
-// room left beside the layers with its context part and the CPU layers' ring then needs room, that part leaves the
-// device before a layer does.  Over a sweep of budgets, a layout holding a drafter part never leaves out a layer that
-// the part's room, with what lies unused, would hold.
-void test_unread_drafter_weights_give_the_ring_room() {
-  DenseModel muse = shape30b(260 * kMiB);
-  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
-  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
+// A 16 GB card's machine beside a CPU that reads Q4_K in place at 71.8 GB/s, bit exact.
+HardwareSpeeds muse_drafter_machine() {
   HardwareSpeeds sp = machine(21.8, 20.7, 71.8, 1395.0, /*bit_exact=*/true);
   sp.dense_host_read_bytes_per_ms = 19.7e6;
-  DenseRig rig(muse, sp);
+  return sp;
+}
+
+// Muse-30B Q4_K (`muse`, rig's model) beside a block drafter: a context part of 157 MiB, its step waiting for kept taps
+// read once in 64 rows, and four draft parts of 273 MiB; every layer's MLP may run on the CPU.
+void add_muse_drafter(DenseRig& rig, const DenseModel& muse) {
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  const double mlp_flops = 6.0 * double(muse.hidden) * double(muse.inter);
   models::common::ModelTreeBuilder tb;
   ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
   drafter.dims.hidden = muse.hidden;
@@ -897,11 +899,22 @@ void test_unread_drafter_weights_give_the_ring_room() {
   rig.req.state.decode_streamed_weights = true;
   rig.req.work.allow_host_compute = true;
   rig.req.work.speculation = true;
-  rig.req.work.draft_share = 0.0;
   rig.req.work.draft_steps = 1;
   rig.req.work.context_read_rows = 64;
   for (int l = 0; l < muse.layers; ++l)
     rig.req.dense_cpu_fits.push_back({l, mlp_bytes, mlp_flops, muse.hidden, true, true});
+}
+
+// Muse-30B Q4_K with a block drafter on a 16 GB card, in the layout of rounds that do not draft (draft share 0, the
+// context step waiting for kept taps): the drafter's parts are worth little there, so where the placement filled the
+// room left beside the layers with its context part and the CPU layers' ring then needs room, that part leaves the
+// device before a layer does.  Over a sweep of budgets, a layout holding a drafter part never leaves out a layer that
+// the part's room, with what lies unused, would hold.
+void test_unread_drafter_weights_give_the_ring_room() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  DenseRig rig(muse, muse_drafter_machine());
+  add_muse_drafter(rig, muse);
+  rig.req.work.draft_share = 0.0;
 
   int cpu_layouts = 0, part_held = 0;
   for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
@@ -925,6 +938,58 @@ void test_unread_drafter_weights_give_the_ring_room() {
   check(cpu_layouts > 0 && part_held > 0, "Muse-30B + drafter, draft share 0: the sweep meets CPU layers and a held "
                                           "drafter part (" + std::to_string(cpu_layouts) + ", " +
                                           std::to_string(part_held) + " budgets)");
+}
+
+// UnifiedPlanner::prepare_decode_layouts on the same load, its replies' rounds those of plan::workload_prior (7 drafts
+// drafted, a lookup of 15 undrafted), where its two layouts run different layers' MLPs on the CPU: a move between them
+// is priced with the MLPs it puts on the CPU laid out for the CPU's kernel (plan::layout_move_ms with the fits
+// LayoutRounds::dense_cpu names, here at 2 GB/s), which a price without the fits leaves out.
+void test_prepared_layouts_lay_out_cpu_mlps() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  HardwareSpeeds sp = muse_drafter_machine();
+  sp.dense_cpu_repack_bytes_per_ms = 2.0e6;
+  DenseRig rig(muse, sp);
+  add_muse_drafter(rig, muse);
+  const std::vector<int> lookups = {3, 7, 15};
+  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups);
+  LayoutRounds rounds;
+  rounds.plans.resize(2);
+  rounds.plans[1] = {.width = 7, .drafter = 0, .tokens = 3.0};
+  rounds.lookup_widths = lookups;
+  rounds.context_read_rows = rig.req.work.context_read_rows;
+  rounds.estimate = rig.req.estimate_step_work;
+  rounds.speeds = &rig.hw;
+  rounds.dense_cpu = &rig.req.dense_cpu_fits;
+  const std::vector<DenseCpuFit> no_fits;
+  bool laid_out = false;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB && !laid_out; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    PlanRequest req = rig.req;
+    class_round(workload, ReplyClass::drafted).stamp(&req);
+    UnifiedPlanner planner;
+    UnifiedPlan decode = planner.solve_decode_layout(req, req.work.post_ctx());
+    const std::vector<PreparedLayout> layouts =
+        planner.prepare_decode_layouts(req, req.work.post_ctx(), std::move(decode), workload, rounds, 64, nullptr);
+    if (layouts.size() != 2) continue;
+    bool as_priced = true;
+    double with[2], without[2];
+    for (size_t from = 0; from < 2; ++from) {
+      const UnifiedPlan& a = layouts[from].plan;
+      const UnifiedPlan& b = layouts[1 - from].plan;
+      with[from] = layout_move_ms(a, b, rig.hw, rig.req.dense_cpu_fits);
+      without[from] = layout_move_ms(a, b, rig.hw, no_fits);
+      as_priced = as_priced && layouts[from].move_ms[1 - from] == with[from];
+      laid_out = laid_out || with[from] != without[from];
+    }
+    check(as_priced, "Muse-30B + drafter, prepared layouts on " + std::to_string(device >> 20) +
+                         " MiB: each move priced with the MLPs it lays out for the CPU");
+    if (laid_out)
+      std::printf("Muse-30B + drafter, prepared layouts on %u MiB: the CPU runs %d MLPs drafted, %d undrafted; moves "
+                  "%.1f and %.1f ms, %.1f and %.1f without the fits\n",
+                  unsigned(device >> 20), census(layouts[0].plan).cpu, census(layouts[1].plan).cpu, with[0], with[1],
+                  without[0], without[1]);
+  }
+  check(laid_out, "Muse-30B + drafter: two prepared layouts, a move between them laying out MLPs for the CPU");
 }
 
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
@@ -1887,6 +1952,7 @@ int main() {
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
+  test_prepared_layouts_lay_out_cpu_mlps();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();
   test_short_prompt_arena_takes_nearest_room();

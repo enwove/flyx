@@ -193,13 +193,13 @@ void Engine::close_model() {
   cached_prefill_launch_rows_ = 0;
   context_read_rows_ = 0;
   draft_pick_rows_ = 0;
-  draft_share_ = 1.0;
-  draft_layouts_apart_ = false;
-  draft_layouts_[0] = draft_layouts_[1] = {};
+  workload_ = {};
+  prepared_.clear();
+  layout_times_.clear();
+  layout_ = 0;
+  decode_round_ = plan::DecodeLayoutRound{};
   layout_solve_ms_ = 0.0;
-  draft_rental_ = {};
-  decode_sessions_ = 1;
-  sessions_rental_ = {};
+  draft_rental_ = sessions_rental_ = {};
   {
     std::lock_guard<std::mutex> lock(concurrency_mu_);
     concurrency_ = {};

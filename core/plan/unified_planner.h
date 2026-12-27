@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -492,7 +493,8 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
 
 // Whether decode layout `a` serves every round at least as well as `b` by where it keeps the weights: each weight `b`
 // keeps on the device, `a` keeps there too and runs alike; each other weight, `a` holds on the device or keeps and runs
-// as `b` does (the cold experts split alike).  The rows each was solved for aside.  Both carry their manifests.
+// as `b` does (the cold experts split alike).  The rows each was solved for aside; both capture their rounds' own
+// graphs or neither (WalkPlan::disable_own_graphs).  Both carry their manifests.
 bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
 
 // One of the rounds a load chooses from (Plans' widths and drafters).
@@ -576,6 +578,73 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
 double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix,
                    int sessions = 1);
 
+// The replies a decode layout is prepared for: those a drafter drafts (their rounds read the drafters' draft parts:
+// WorkBatch::draft_share 1), and the others, whose rounds verify drafts looked up in the text or none (draft_share 0).
+// A load without a drafter has the others alone.
+enum class ReplyClass : uint8_t { drafted, undrafted };
+inline constexpr size_t kReplyClasses = 2;
+// The class of a load's replies where nothing says otherwise: drafted where it drafts.
+inline ReplyClass expected_class(bool drafts) { return drafts ? ReplyClass::drafted : ReplyClass::undrafted; }
+// The class a work batch is stamped for.
+inline ReplyClass reply_class(const WorkBatch& w) { return expected_class(w.speculation && w.draft_share > 0.0); }
+
+// What a load's replies are made of, as far as a decode layout is solved for it: the load's prior (workload_prior),
+// the sessions as measured once the layouts for them pay their move (Engine::weigh_decode_layouts).
+struct Workload {
+  std::array<int, kReplyClasses> round_width{};  // the drafts a round of each class verifies (WorkBatch::round_width)
+  int sessions = 1;                              // decoding together (RuntimeStateSnapshot::decode_sessions)
+  bool operator==(const Workload&) const = default;
+};
+// The workload a load starts from, whoever reads its replies (every WorkloadKind): one session; its expected class's
+// round the one the load expects (`expected_width`: Engine::compute_unified_decode_round_width, 0 without a drafter);
+// where it drafts, the others' a lookup of the most drafts a launch of FLYX_MAX_ROWS rows holds (`lookup_widths`:
+// Plans::given_widths; none below FLYX_MAX_ROWS: plain decoding's 0).
+Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths);
+
+// What a decode layout is solved for: its class, the drafts its round verifies, the sessions decoding together.  Eight
+// bytes: an engine keeps the one decoding is in in one lock-free atomic.
+struct DecodeLayoutRound {
+  int32_t sessions = 1;
+  int16_t round_width = 0;
+  ReplyClass cls = ReplyClass::drafted;
+  double draft_share() const { return cls == ReplyClass::drafted ? 1.0 : 0.0; }
+  void stamp(WorkBatch* work) const {
+    work->round_width = round_width;
+    work->draft_share = draft_share();
+  }
+  void stamp(PlanRequest* req) const {
+    stamp(&req->work);
+    req->state.decode_sessions = sessions;
+  }
+  bool operator==(const DecodeLayoutRound&) const = default;
+};
+static_assert(sizeof(DecodeLayoutRound) == 8 && std::is_trivially_copyable_v<DecodeLayoutRound>);
+// The round the layout of `cls` is solved for under `workload`.
+DecodeLayoutRound class_round(const Workload& workload, ReplyClass cls);
+
+// A decode layout the planner prepared (UnifiedPlanner::prepare_decode_layouts).
+struct PreparedLayout {
+  DecodeLayoutRound round;      // what it is solved for
+  UnifiedPlan plan;             // as solved (its owner drops it once the layout is priced and placed)
+  LayoutRoundPrices prices;     // a session's rounds: what the chooser's costs start from in it (empty: not priced)
+  LayoutRoundPrices together;   // the rounds of round.sessions decoding together: what its rate is weighed by
+  std::vector<double> move_ms;  // publishing each layout of its set in its place (layout_move_ms), by index; itself 0
+};
+// `layout`'s prices of decode layout `plan` at a context of `context` tokens on `cache_layers` (price_layout_rounds):
+// a session's (`one` where priced already), and those of layout->round.sessions decoding together.
+void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,
+                           const interfaces::ResourceManifest& manifest, int context,
+                           const std::vector<int>& cache_layers, const LayoutRoundPrices* one = nullptr);
+// The tokens a millisecond each of `layouts` decodes `mix` at: layout_rate of its `together` for its sessions, scaled
+// by what the replies decoded in it took against its prices (`times`, one a layout; none: as priced).
+std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                                   const DecodedMix& mix, const std::vector<LayoutTimes>& times = {});
+// The layout rated highest, the first of equals, `but` left out; -1 where none is left.
+int fastest_layout(const std::vector<double>& rates, int but = -1);
+// The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
+// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals (the drafted one).
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds);
+
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
@@ -652,6 +721,17 @@ class UnifiedPlanner {
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
   // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
+  // The decode layouts to prepare for `workload`.  `decode` is the caller's solve of `req` at `post_ctx`, `req` stamped
+  // with class_round(workload, reply_class(req.work)).  Where `req` drafts (WorkBatch::speculation) the other class's
+  // layout is solved too, `req` stamped with class_round of it.  The drafted one first; where it holds all the other
+  // holds and runs its rounds alike (holds_all_of), it alone: it serves every round as well or better.  Each is priced
+  // (price_prepared_layout at `context` on `cache_layers`, the layers the published expert cache serves; null before a
+  // layout is published: each on the layers its own solve gives the cache) with its moves to the others
+  // (layout_move_ms at *rounds.speeds and rounds.dense_cpu's fits).  A failed `decode` is returned alone and unpriced;
+  // a failed other solve leaves `decode` alone.
+  std::vector<PreparedLayout> prepare_decode_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode,
+                                                     const Workload& workload, const LayoutRounds& rounds, int context,
+                                                     const std::vector<int>* cache_layers);
 
   // Main unified entry point:
   //   min [ move(state.current -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ]
