@@ -1540,10 +1540,20 @@ int cmd_ui(int argc, char** argv) {
                   "  --page TAB      initial tab: overview|model|requests|chat|logs|integration|settings\n"
                   "  --lang CODE     UI language: en|zh|es|fr|de|ja|ko\n"
                   "  --theme MODE    theme: system|light|dark\n"
-                  "  --version       print flyx-ui version\n"
+                  "  --version       print flyx's version\n"
                   "  FLYX_UI_API_KEY in the environment sets the API key (falls back to FLYX_API_KEY / FLYX_KEY)\n");
       return 0;
     }
+    // Answered here: the console is started without a terminal to print to.
+    if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
+      std::printf("flyx %s\n", apps::kVersion);
+      return 0;
+    }
+  }
+  if (!os::has_desktop_session()) {
+    std::fprintf(stderr, "error: no desktop to open %s on (an SSH session or no display)\n",
+                 server::kUiExecutableName);
+    return 1;
   }
   const std::string exe = os::find_executable(server::kUiExecutableName);
   if (exe.empty()) {

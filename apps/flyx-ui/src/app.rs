@@ -1069,8 +1069,16 @@ pub unsafe extern "C" fn flyx_ui_run(
     });
     match result {
         Ok(code) => code as std::ffi::c_int,
-        Err(_) => {
-            eprintln!("flyx-ui: fatal internal panic");
+        Err(payload) => {
+            // Neither a closed stderr nor the payload's own drop may unwind into the C caller.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"flyx-ui: fatal internal panic\n",
+            );
+            let dropped = std::panic::AssertUnwindSafe(|| drop(payload));
+            if let Err(second) = std::panic::catch_unwind(dropped) {
+                std::mem::forget(second);
+            }
             1
         }
     }
