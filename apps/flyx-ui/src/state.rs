@@ -890,7 +890,9 @@ impl AppState {
                         }
                         if !self.model.initial_view_decided {
                             self.model.initial_view_decided = true;
-                            if no_model && !busy && snapshot.load.error.is_none() {
+                            // A model to load again is offered on the Current view.
+                            let load = &snapshot.load;
+                            if no_model && !busy && load.error.is_none() && load.remembered.is_none() {
                                 self.model.view = ModelView::Library;
                             }
                         }

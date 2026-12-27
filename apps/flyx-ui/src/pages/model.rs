@@ -10,25 +10,27 @@ use crate::api::types::{
     HubDirResponse, KnownDrafter, LoadStateKind, LoadWant, LocalModelEntry, TelemetrySnapshot,
 };
 use crate::api::worker::WorkerCommand;
-use crate::components::charts::render_mem_bar;
 use crate::components::vram_modal::render_vram_apps;
 use crate::format::{
-    ago, base_name, context_limit_summary, fetch_eta_secs, fmt_num, fmt_u64, gb,
-    gb_bytes, gib, gib_of, is_vram_error, mem, now_unix_s, parse_vram_needed_bytes, ps_arg,
+    ago, base_name, context_limit_summary, fetch_eta_secs, fmt_u64, gb,
+    gb_bytes, gib_of, is_vram_error, mem, now_unix_s, parse_vram_needed_bytes, ps_arg,
     ps_quote, secs, sh_arg, short_device,
 };
 use crate::i18n::{t, t_err};
 use crate::pages::model_hub;
 use crate::state::{
     AppState, ConfirmAction, DraftSourceMode, LoadFormState, ModelGearMode, ModelSettingsTab,
-    ModelView, ShellKind, Tab, VisionSourceMode,
+    ModelView, ShellKind, VisionSourceMode,
 };
 use crate::storage::ModelsTab;
-use crate::telemetry::memory_of;
 use crate::theme::FlyxPalette;
 use cpui::{FileDialog, FileDialogOutcome, IconName, Ui};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+mod lora;
+mod served;
+mod settings;
 
 const GEAR_DIALOG_KEY: &str = "flyx-model-gear";
 const FILE_DIALOG_MODEL: &str = "flyx-model-browse-file";
@@ -39,24 +41,18 @@ const FILE_DIALOG_LORA: &str = "flyx-model-browse-lora";
 
 const FILE_DRAFTER_KINDS: &[&str] = &["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
 
-const CONTEXT_PRESETS: &[(&str, &str)] = &[
-    ("auto", ""),
-    ("4K", "4096"),
-    ("8K", "8192"),
-    ("16K", "16384"),
-    ("32K", "32768"),
-    ("64K", "65536"),
-    ("128K", "131072"),
-    ("max", "max"),
-];
+/// What a load says a drafter came from when it is a layer of the model's own.
+const MODEL_FILE: &str = "model file";
 
-const DRAFT_WIDTH_PRESETS: &[(&str, &str)] = &[
-    ("", "Auto"),
+const DRAFT_WIDTHS: &[(&str, &str)] = &[
+    ("", "Auto (chosen each round)"),
     ("1", "1"),
     ("2", "2"),
     ("3", "3"),
     ("4", "4"),
+    ("5", "5"),
     ("6", "6"),
+    ("7", "7"),
     ("8", "8"),
     ("12", "12"),
     ("16", "16"),
@@ -67,7 +63,6 @@ enum LibrarySubTab {
     #[default]
     Local,
     Hub,
-    Lora,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,45 +87,18 @@ impl LocalTypeFilter {
     }
 }
 
-/// Optional local LoRA attachment row shown in the LoRA editor.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LoraAttachment {
-    pub path: String,
-    pub scale: String,
-}
-
-/// Additional CLI flags exposed in the Load Configuration Panel and reflected in
-/// the live `flyx serve` command preview (on top of `POST /v1/load` fields).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExtraCliOptions {
-    /// `""` (auto) | `"exact"` | `"strata"`
-    pub kv_method: String,
-    /// `""` (auto) | `"thinking"` | `"thinking_coding"`
-    pub sampling_profile: String,
-    /// Raw JSON for `--chat-template-kwargs`
-    pub chat_template_kwargs: String,
-    /// Comma- or space-separated extra `--backend-opt key=value` entries
-    pub backend_opts: String,
-    /// `""` (auto) | `"cuda"` | `"cpu_ref"`
-    pub backend: String,
-    /// Staged LoRA entries (first entry syncs with `state.model.form.lora`)
-    pub lora_entries: Vec<LoraAttachment>,
-}
-
 #[derive(Debug, Default)]
 struct ModelUiLocal {
     subtab: LibrarySubTab,
     subtab_initialized: bool,
     last_models_tab: Option<ModelsTab>,
-    last_view: Option<ModelView>,
-    configure_open: bool,
-    configure_initialized: bool,
-    advanced_open: bool,
+    /// Not said until shown first: then open if a setting in it is not the default.
+    advanced_open: Option<bool>,
+    draft_advanced_open: bool,
+    command_open: bool,
     type_filter: LocalTypeFilter,
     model_path_input: String,
-    new_lora_path: String,
-    new_lora_scale: String,
-    extra: ExtraCliOptions,
+    lora_hub: lora::LoraHub,
     confirm_delete_name: Option<String>,
     last_drafter_probed: String,
     dir_initialized: bool,
@@ -944,7 +912,6 @@ fn win32_native_quote(s: &str) -> String {
 /// Generates a reproducible `flyx serve ...` CLI command matching `model.js::commandOf`.
 pub fn build_cli_command(
     want: &LoadWant,
-    extra: &ExtraCliOptions,
     shell: ShellKind,
     server_url: &str,
 ) -> String {
@@ -968,10 +935,6 @@ pub fn build_cli_command(
     }
     for s in &want.shards {
         string_args.push(s);
-    }
-    let ctk = extra.chat_template_kwargs.trim();
-    if !ctk.is_empty() {
-        string_args.push(ctk);
     }
 
     let needs_native = ps
@@ -1025,11 +988,6 @@ pub fn build_cli_command(
 
     if let Some(AutoOrU32::Value(n)) = want.kv_gpu {
         parts.push(format!("--kv-gpu {n}"));
-    }
-
-    let kv_method = extra.kv_method.trim();
-    if matches!(kv_method, "exact" | "strata") {
-        parts.push(format!("--kv-method {kv_method}"));
     }
 
     if let Some(AutoOrF64::Value(v)) = want.vram_reserve {
@@ -1116,26 +1074,6 @@ pub fn build_cli_command(
         {
             parts.push(format!("--vision-max-tokens {max_tok}"));
         }
-    }
-
-    let profile = extra.sampling_profile.trim();
-    if matches!(profile, "thinking" | "thinking_coding") {
-        parts.push(format!("--sampling-profile {profile}"));
-    }
-    if !ctk.is_empty() {
-        parts.push(format!("--chat-template-kwargs {}", quote(ctk)));
-    }
-    let backend = extra.backend.trim();
-    if matches!(backend, "cuda" | "cpu_ref") {
-        parts.push(format!("--backend {backend}"));
-    }
-    for token in extra
-        .backend_opts
-        .split([',', ' ', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!("--backend-opt {}", quote(token)));
     }
 
     if let Some(name) = want.name.as_deref()
@@ -1268,27 +1206,6 @@ fn entry_icon(m: &LocalModelEntry) -> IconName {
     }
 }
 
-fn infer_format_tag(path_or_name: &str) -> Option<&'static str> {
-    let lower = path_or_name.to_ascii_lowercase();
-    if lower.ends_with(".flyx") {
-        Some(".flyx")
-    } else if lower.ends_with(".gguf") {
-        Some("GGUF")
-    } else {
-        None
-    }
-}
-
-fn infer_quant_tag(spec: &str) -> Option<&str> {
-    let before_rev = spec.split('@').next().unwrap_or(spec);
-    let (_, quant) = before_rev.split_once(':')?;
-    if quant.is_empty() || quant.contains(['/', '\\']) {
-        None
-    } else {
-        Some(quant)
-    }
-}
-
 // ============================================================================
 // Top-Level Page Entrypoint
 // ============================================================================
@@ -1317,15 +1234,15 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         if library {
             render_library_section(ui, state, &mut local, palette);
         } else {
-            render_active_model_card(ui, state, &mut local, palette);
+            served::render(ui, state, &mut local);
+            // One at a time: both change the same settings.
             if state.model.gear_modal.is_none() {
-                render_load_config_panel(ui, state, &mut local, palette, false);
+                settings::render(ui, state, &mut local);
             }
         }
     });
 
-    // Optional gear modal (used by "Configure last" or model_hub.rs gear triggers)
-    render_gear_modal(ui, state, &mut local, palette);
+    settings::render_dialog(ui, state, &mut local);
 
     LOCAL_UI.with(|cell| {
         *cell.borrow_mut() = Some(local);
@@ -1341,8 +1258,9 @@ fn poll_file_dialogs(ui: &mut Ui<'_>, state: &mut AppState, local: &mut ModelUiL
         if let Some(path) = chosen {
             let s = path.to_string_lossy().into_owned();
             local.model_path_input = s.clone();
-            state.model.selected_local_path = Some(s);
-            local.configure_open = true;
+            state.model.selected_local_path = Some(s.clone());
+            state.model.selected_file = Some(s);
+            state.model.gear_modal = Some(ModelGearMode::Library);
         }
     }
 
@@ -1413,7 +1331,7 @@ fn poll_file_dialogs(ui: &mut Ui<'_>, state: &mut AppState, local: &mut ModelUiL
         };
         if let Some(path) = chosen {
             let s = path.to_string_lossy().into_owned();
-            attach_lora(state, local, s, String::new());
+            state.model.form.lora = s;
         }
     }
 }
@@ -1435,32 +1353,15 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
         };
     }
 
-    // 2. React to external `ModelView` transitions (e.g. from hints or model_hub.rs)
-    if local.last_view != Some(state.model.view) {
-        let prev = local.last_view;
-        local.last_view = Some(state.model.view);
-        if prev.is_some() {
-            match state.model.view {
-                ModelView::Current => local.configure_open = true,
-                ModelView::Library => local.configure_open = false,
-            }
-        }
-    }
-
-    // 3. Auto-sync `state.model.form` from `telemetry.load.loaded` when not busy
-    let (loaded_want, busy, has_model) = match state.telemetry.as_ref() {
+    // 2. Auto-sync `state.model.form` from `telemetry.load.loaded` when not busy
+    let (loaded_want, busy) = match state.telemetry.as_ref() {
         Some(tm) => {
             let has_id = tm.model.id.as_deref().is_some_and(|s| !s.is_empty());
             let lw = if has_id { tm.load.loaded.clone() } else { None };
-            (lw, tm.load.state.is_busy(), has_id)
+            (lw, tm.load.state.is_busy())
         }
-        None => (None, false, false),
+        None => (None, false),
     };
-
-    if !local.configure_initialized && state.telemetry.is_some() {
-        local.configure_initialized = true;
-        local.configure_open = has_model && state.model.view == ModelView::Current;
-    }
 
     if !busy {
         match loaded_want {
@@ -1470,14 +1371,14 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
                     state.model.form = form_of(lw);
                     state.model.synced_loaded_key = Some(key);
                     local.model_path_input = lw.model.clone();
-                    sync_lora_entries_from_form(&state.model.form, &mut local.extra);
+                    local.advanced_open = None;
                 }
             }
             None => {
                 if state.model.synced_loaded_key.is_some() {
                     state.model.form = LoadFormState::default();
                     state.model.synced_loaded_key = None;
-                    sync_lora_entries_from_form(&state.model.form, &mut local.extra);
+                    local.advanced_open = None;
                 }
             }
         }
@@ -1492,10 +1393,7 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
         local.model_path_input = rem.model.clone();
     }
 
-    // 4. Sync LoRA entries whenever `state.model.form.lora` changed externally
-    sync_lora_entries_from_form(&state.model.form, &mut local.extra);
-
-    // 5. Auto-fetch local cached catalog on first open
+    // 3. Auto-fetch local cached catalog on first open
     if state.model.cached.is_none()
         && !state.model.cached_loading
         && state.model.cached_error.is_none()
@@ -1504,7 +1402,7 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
         state.refresh_cached_models();
     }
 
-    // 6. Auto-open start points or first local folder once catalog arrives
+    // 4. Auto-open start points or first local folder once catalog arrives
     if !local.dir_initialized
         && state.model.dir_listing.is_none()
         && !state.model.dir_loading
@@ -1518,49 +1416,6 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
             .or_else(|| cached.dirs.first().cloned())
             .unwrap_or_default();
         open_dir_path(state, initial_dir);
-    }
-}
-
-fn sync_lora_entries_from_form(form: &LoadFormState, extra: &mut ExtraCliOptions) {
-    let trimmed = form.lora.trim();
-    if trimmed.is_empty() {
-        if !extra.lora_entries.is_empty() && extra.lora_entries.len() == 1 {
-            extra.lora_entries.clear();
-        }
-    } else if !extra.lora_entries.iter().any(|e| e.path.trim() == trimmed) {
-        extra.lora_entries.insert(
-            0,
-            LoraAttachment {
-                path: trimmed.to_owned(),
-                scale: String::new(),
-            },
-        );
-    }
-}
-
-fn attach_lora(state: &mut AppState, local: &mut ModelUiLocal, path: String, scale: String) {
-    let trimmed = path.trim().to_owned();
-    if trimmed.is_empty() {
-        return;
-    }
-    state.model.form.lora = trimmed.clone();
-    if let Some(existing) = local
-        .extra
-        .lora_entries
-        .iter_mut()
-        .find(|e| e.path.trim() == trimmed)
-    {
-        if !scale.trim().is_empty() {
-            existing.scale = scale.trim().to_owned();
-        }
-    } else {
-        local.extra.lora_entries.insert(
-            0,
-            LoraAttachment {
-                path: trimmed,
-                scale: scale.trim().to_owned(),
-            },
-        );
     }
 }
 
@@ -1643,2390 +1498,27 @@ fn apply_drafter_pick(
         .unwrap_or("")
         .to_owned();
     state.model.form.draft_auto = false;
-    state.model.settings_tab = ModelSettingsTab::Speculative;
-    local.configure_open = true;
+    show_settings(state, ModelSettingsTab::Speculative);
     if state.model.form.drafter_kind.is_empty() {
         trigger_drafter_probe(state, local, &spec);
     }
 }
 
-fn apply_vision_pick(state: &mut AppState, local: &mut ModelUiLocal, path: String) {
+fn apply_vision_pick(state: &mut AppState, path: String) {
     state.model.form.vision = true;
     state.model.form.vision_source = VisionSourceMode::Custom;
     state.model.form.mmproj = path;
-    state.model.settings_tab = ModelSettingsTab::Vision;
-    local.configure_open = true;
+    show_settings(state, ModelSettingsTab::Vision);
 }
 
-// ============================================================================
-// 2. Active / Served Model Card (Always visible at top)
-// ============================================================================
-
-fn render_active_model_card(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    palette: FlyxPalette,
-) {
-    let lang = state.lang;
-    let tm_opt = state.telemetry.clone();
-    let cached_models = state
-        .model
-        .cached
-        .as_ref()
-        .map(|c| c.models.clone())
-        .unwrap_or_default();
-    let win_paths = state
-        .model
-        .cached
-        .as_ref()
-        .map_or(cfg!(windows), |c| c.win_paths);
-
-    let load = tm_opt
-        .as_ref()
-        .map(|tm| tm.load.clone())
-        .unwrap_or_default();
-    let model = tm_opt
-        .as_ref()
-        .map(|tm| tm.model.clone())
-        .unwrap_or_default();
-    let busy = load.state.is_busy();
-    let model_id = model.id.clone().filter(|s| !s.is_empty());
-    let served = model.loaded && model_id.is_some();
-    let loaded_want = if model_id.is_some() {
-        load.loaded.clone()
-    } else {
-        None
-    };
-
-    let diff_counts = count_form_changes(loaded_want.as_ref(), &state.model.form);
-    let dirty_total = diff_counts.total();
-
-    // Deferred actions collected during render to avoid borrow conflicts
-    let mut do_cancel_fetch = false;
-    let mut do_reload: Option<LoadWant> = None;
-    let mut do_unload: Option<String> = None;
-    let mut do_open_chat = false;
-    let mut do_load_remembered: Option<LoadWant> = None;
-    let mut do_configure_remembered: Option<LoadWant> = None;
-    let mut do_open_vram: Option<(DeviceMemKind, u64)> = None;
-    let mut do_retry: Option<LoadWant> = None;
-
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .p(16)
-        .gap(12)
-        .children(|ui| {
-            // --- Header row: status badge, title, subtitle, quick actions ---
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_start()
-                .gap(12)
-                .children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Layers)
-                                .size(18)
-                                .text_color(if served {
-                                    palette.ok
-                                } else if busy {
-                                    palette.warn
-                                } else if load.state == LoadStateKind::Failed {
-                                    palette.bad
-                                } else {
-                                    palette.muted
-                                });
-
-                            match load.state {
-                                LoadStateKind::Ready => {
-                                    ui.badge(t(lang, "Serving")).success();
-                                }
-                                LoadStateKind::Fetching => {
-                                    ui.badge(t(lang, "Fetching")).warning();
-                                }
-                                LoadStateKind::Loading => {
-                                    ui.badge(t(lang, "Loading")).warning();
-                                }
-                                LoadStateKind::Failed => {
-                                    ui.badge(t(lang, "Failed")).danger();
-                                }
-                                LoadStateKind::None => {
-                                    if served {
-                                        ui.badge(t(lang, "Serving")).success();
-                                    } else {
-                                        ui.badge(t(lang, "Nothing loaded"));
-                                    }
-                                }
-                            }
-
-                            if let Some(ref lw) = loaded_want {
-                                if let Some(fmt_tag) = load
-                                    .loaded_file
-                                    .as_deref()
-                                    .and_then(infer_format_tag)
-                                    .or_else(|| infer_format_tag(&lw.model))
-                                {
-                                    ui.badge(fmt_tag);
-                                }
-                                if let Some(q) = infer_quant_tag(&lw.model) {
-                                    ui.badge(q);
-                                }
-                            }
-                            if let Some(ref fmt) = model.chat_format
-                                && !fmt.is_empty()
-                            {
-                                ui.badge(fmt);
-                            }
-                        });
-
-                        let headline = if busy {
-                            load.target
-                                .clone()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| t(lang, "Loading model…").into_owned())
-                        } else if let Some(ref id) = model_id {
-                            id.clone()
-                        } else {
-                            t(lang, "No model loaded").into_owned()
-                        };
-                        ui.heading(&headline).w_fill();
-
-                        if !busy {
-                            if let Some(ref lw) = loaded_want
-                                && model_id.as_deref() != Some(lw.model.as_str())
-                            {
-                                ui.text(&lw.model).text_sm().mono().muted().w_fill();
-                            } else if let Some(ref lf) = load.loaded_file
-                                && !lf.is_empty()
-                                && served
-                            {
-                                ui.text(lf).text_sm().mono().muted().truncate().w_fill();
-                            } else if !served {
-                                ui.text(t(
-                                    lang,
-                                    "Pick a model below from this machine or Hugging Face, or open Configure to load a file path.",
-                                ))
-                                .text_sm()
-                                .muted()
-                                .w_fill();
-                            }
-                        }
-                    });
-
-                    // Quick action buttons
-                    ui.row().gap(6).items_center().children(|ui| {
-                        if load.state == LoadStateKind::Fetching
-                            && ui
-                                .button(t(lang, "Cancel"))
-                                .danger()
-                                .small()
-                                .icon(IconName::Stop)
-                                .clicked()
-                        {
-                            do_cancel_fetch = true;
-                        }
-
-                        if served && !busy {
-                            if ui
-                                .button(t(lang, "Open Chat"))
-                                .outline()
-                                .small()
-                                .icon(IconName::MessageSquare)
-                                .clicked()
-                            {
-                                do_open_chat = true;
-                            }
-
-                            if let Some(ref lw) = loaded_want {
-                                let reload_label = if dirty_total > 0 {
-                                    format!("{} ({dirty_total})", t(lang, "Reload"))
-                                } else {
-                                    t(lang, "Reload").into_owned()
-                                };
-                                let reload_btn = if dirty_total > 0 {
-                                    ui.button(reload_label)
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Refresh)
-                                } else {
-                                    ui.button(reload_label)
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Refresh)
-                                };
-                                if reload_btn.clicked() {
-                                    let target_model = if !local.model_path_input.trim().is_empty()
-                                    {
-                                        local.model_path_input.trim()
-                                    } else {
-                                        lw.model.as_str()
-                                    };
-                                    let want = if dirty_total > 0 || target_model != lw.model {
-                                        build_load_want_for_target(
-                                            target_model,
-                                            Some(lw),
-                                            &state.model.form,
-                                        )
-                                    } else {
-                                        lw.clone()
-                                    };
-                                    do_reload = Some(want);
-                                }
-                            }
-
-                            if let Some(ref id) = model_id
-                                && ui
-                                    .button(t(lang, "Unload"))
-                                    .danger()
-                                    .small()
-                                    .icon(IconName::Power)
-                                    .clicked()
-                            {
-                                do_unload = Some(id.clone());
-                            }
-                        }
-
-                        let cfg_label = if local.configure_open {
-                            t(lang, "Hide config")
-                        } else {
-                            t(lang, "Configure")
-                        };
-                        let cfg_btn = if local.configure_open {
-                            ui.button(cfg_label)
-                                .primary()
-                                .small()
-                                .icon(IconName::Settings)
-                        } else {
-                            ui.button(cfg_label)
-                                .outline()
-                                .small()
-                                .icon(IconName::Settings)
-                        };
-                        if cfg_btn.clicked() {
-                            local.configure_open = !local.configure_open;
-                        }
-                    });
-                });
-
-            // --- Live Fetching / Loading Progress Bar ---
-            if busy {
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(6)
-                    .bg(palette.bg)
-                    .border(1, palette.border)
-                    .rounded(6)
-                    .children(|ui| {
-                        if load.state == LoadStateKind::Fetching {
-                            if let Some(ref prog) = load.progress
-                                && prog.total > 0
-                            {
-                                let frac = (prog.done as f64 / prog.total as f64).clamp(0.0, 1.0);
-                                let pct = (frac * 100.0).round() as u32;
-                                ui.progress(Some(frac)).w_fill();
-
-                                let mut parts = vec![format!(
-                                    "{}  ·  {} / {} GB ({pct}%)",
-                                    if prog.file.is_empty() {
-                                        "Downloading"
-                                    } else {
-                                        prog.file.as_str()
-                                    },
-                                    gb(prog.done),
-                                    gb(prog.total)
-                                )];
-                                if prog.bytes_per_s.is_finite() && prog.bytes_per_s > 0.0 {
-                                    parts.push(format!(
-                                        "{} MB/s",
-                                        fmt_num(Some(prog.bytes_per_s / 1e6), 1)
-                                    ));
-                                }
-                                if let Some(eta) = fetch_eta_secs(prog) {
-                                    parts.push(format!("{} left", secs(Some(eta))));
-                                }
-                                if prog.checking {
-                                    parts.push(t(lang, "checking sha256").into_owned());
-                                }
-                                if let Some(ref id) = model_id {
-                                    parts.push(format!("{id} keeps serving meanwhile"));
-                                }
-                                ui.text(parts.join("  ·  "))
-                                    .text_sm()
-                                    .mono()
-                                    .muted()
-                                    .w_fill();
-                            } else {
-                                ui.progress(None::<f64>).w_fill();
-                                ui.text(t(lang, "Asking Hugging Face which files it needs…"))
-                                    .text_sm()
-                                    .muted();
-                            }
-                        } else {
-                            ui.progress(None::<f64>).w_fill();
-                            let elapsed = secs(load.elapsed_s);
-                            ui.text(format!(
-                                "{} · {}",
-                                t(lang, "Loading onto the GPU"),
-                                elapsed
-                            ))
-                            .text_sm()
-                            .mono()
-                            .muted();
-                        }
-
-                        if !load.notes.is_empty() {
-                            for note in &load.notes {
-                                ui.text(note).text_sm().muted().w_fill();
-                            }
-                        }
-                    });
-            }
-
-            // --- Idle "Load last model again" quick bar ---
-            if !served && !busy
-                && let Some(ref rem) = load.remembered
-            {
-                ui.row()
-                    .w_fill()
-                    .p(10)
-                    .gap(10)
-                    .bg(palette.bg)
-                    .border(1, palette.border)
-                    .rounded(6)
-                    .items_center()
-                    .justify_between()
-                    .children(|ui| {
-                        ui.row().gap(6).items_center().children(|ui| {
-                            ui.text(t(lang, "Loaded last:")).text_sm().muted();
-                            ui.text(&rem.model).text_sm().mono().font_semibold();
-                        });
-                        ui.row().gap(6).items_center().children(|ui| {
-                            if ui
-                                .button(t(lang, "Load last model again"))
-                                .primary()
-                                .small()
-                                .icon(IconName::Play)
-                                .clicked()
-                            {
-                                do_load_remembered = Some(rem.clone());
-                            }
-                            if ui
-                                .button(t(lang, "Configure last"))
-                                .outline()
-                                .small()
-                                .icon(IconName::Gear)
-                                .icon_only()
-                                .tooltip(t(lang, "Configure last loaded model"))
-                                .clicked()
-                            {
-                                do_configure_remembered = Some(rem.clone());
-                            }
-                        });
-                    });
-            }
-
-            // --- Served Model Details, Memory Breakdown & Active Capability Pills ---
-            if served && !busy {
-                let matched_cached = cached_models.iter().find(|m| {
-                    is_served_entry(
-                        &m.name,
-                        Some(m.path.as_str()),
-                        tm_opt.as_ref(),
-                        win_paths,
-                    )
-                });
-
-                // Metadata facts grid
-                ui.grid_cols(4).w_fill().gap(10).children(|ui| {
-                    // 1. Backend & Device
-                    let dev_str = model
-                        .device
-                        .as_deref()
-                        .map(short_device)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("-");
-                    let backend_str = model.backend.as_deref().unwrap_or("");
-                    let dev_val = if backend_str.is_empty() {
-                        dev_str.to_owned()
-                    } else {
-                        format!("{dev_str} · {backend_str}")
-                    };
-                    render_fact_cell(ui, palette, &t(lang, "Device / Backend"), &dev_val, None);
-
-                    // 2. Context & Sessions
-                    let ctx_val = model
-                        .context
-                        .map(|c| fmt_u64(c as u64))
-                        .unwrap_or_else(|| "-".to_owned());
-                    let sess_sub = model.max_sessions.map(|s| {
-                        if let Some(full) = model.full_context_sessions {
-                            format!("{s} sessions ({full} full ctx)")
-                        } else {
-                            format!("{s} sessions")
-                        }
-                    });
-                    render_fact_cell(
-                        ui,
-                        palette,
-                        &t(lang, "Active Context"),
-                        &ctx_val,
-                        sess_sub.as_deref(),
-                    );
-
-                    // 3. KV Cache & Load time
-                    let kv_label = match loaded_want.as_ref().and_then(|w| w.kv.as_deref()) {
-                        Some("16") => "16-bit",
-                        Some("nvfp4") => "NVFP4 (4-bit)",
-                        Some("fp8") => "FP8",
-                        _ => "auto",
-                    };
-                    let kv_sub = model.load_s.map(|s| format!("loaded in {}", secs(Some(s))));
-                    render_fact_cell(
-                        ui,
-                        palette,
-                        &t(lang, "KV Format"),
-                        kv_label,
-                        kv_sub.as_deref(),
-                    );
-
-                    // 4. File Size / Format / Arch
-                    let size_val = matched_cached
-                        .filter(|m| m.size > 0)
-                        .map(|m| gb_bytes(m.size))
-                        .or_else(|| model.memory.clone())
-                        .unwrap_or_else(|| "-".to_owned());
-                    let fmt_sub = matched_cached.map(|m| {
-                        let k = kind_badge_text(m);
-                        match m.parts.filter(|&p| p > 1) {
-                            Some(p) => format!("{k} · {p} parts"),
-                            None => k,
-                        }
-                    });
-                    render_fact_cell(
-                        ui,
-                        palette,
-                        &t(lang, "Model / Memory Mode"),
-                        &size_val,
-                        fmt_sub.as_deref().or(model.memory.as_deref()),
-                    );
-                });
-
-                // Resident vs Paged memory breakdown strip
-                if let Some(ref tm) = tm_opt {
-                    let ledger_used = tm.memory.ledger_used;
-                    let ledger_budget = tm.memory.ledger_budget.unwrap_or(0);
-                    let host_mapped = tm.memory.host_mapped;
-                    let runtime_bytes = tm.memory.runtime.unwrap_or(0);
-                    let mem_split = memory_of(tm);
-
-                    ui.column()
-                        .w_fill()
-                        .p(10)
-                        .gap(6)
-                        .bg(palette.bg)
-                        .border(1, palette.border)
-                        .rounded(6)
-                        .children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .justify_between()
-                                .items_center()
-                                .gap(12)
-                                .children(|ui| {
-                                    ui.flow().gap(14).items_center().children(|ui| {
-                                        let resident_txt = if ledger_budget > 0 {
-                                            format!(
-                                                "{}: {} / {} GiB",
-                                                t(lang, "Resident (GPU)"),
-                                                mem(ledger_used),
-                                                gib(ledger_budget)
-                                            )
-                                        } else {
-                                            format!(
-                                                "{}: {}",
-                                                t(lang, "Resident (GPU)"),
-                                                mem(ledger_used)
-                                            )
-                                        };
-                                        ui.text(resident_txt)
-                                            .text_sm()
-                                            .mono()
-                                            .font_medium()
-                                            .tabular_nums(true);
-
-                                        let paged_txt = if host_mapped > 0 {
-                                            format!(
-                                                "{}: {}",
-                                                t(lang, "Paged / Host"),
-                                                mem(host_mapped)
-                                            )
-                                        } else {
-                                            format!("{}: 0 MiB (all resident)", t(lang, "Paged / Host"))
-                                        };
-                                        ui.text(paged_txt)
-                                            .text_sm()
-                                            .mono()
-                                            .muted()
-                                            .tabular_nums(true);
-
-                                        if runtime_bytes > 0 {
-                                            ui.text(format!(
-                                                "{}: {}",
-                                                t(lang, "Runtime"),
-                                                mem(runtime_bytes)
-                                            ))
-                                            .text_sm()
-                                            .mono()
-                                            .muted()
-                                            .tabular_nums(true);
-                                        }
-                                    });
-
-                                    if ui
-                                        .button(t(lang, "Manage VRAM"))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Cpu)
-                                        .clicked()
-                                    {
-                                        do_open_vram = Some((DeviceMemKind::Vram, 0));
-                                    }
-                                });
-
-                            if let Some(vram) = mem_split.vram {
-                                render_mem_bar(ui, palette, vram, 6.0);
-                            }
-                        });
-                }
-
-                // Active capability pills: Drafter, Vision, LoRA, KV badges
-                ui.flow().w_fill().gap(8).items_center().children(|ui| {
-                    // Drafter pill
-                    let mut active_drafters = load.drafters.clone();
-                    if let Some(ad) = model.active_drafter() {
-                        if ad.contains("mtp")
-                            && !active_drafters.iter().any(|d| d.kind == "mtp")
-                        {
-                            active_drafters.insert(
-                                0,
-                                ActiveDrafterSource {
-                                    kind: "mtp".to_owned(),
-                                    from: "model file".to_owned(),
-                                    size: None,
-                                },
-                            );
-                        }
-                        let mut label = format!("Drafting: {ad}");
-                        if let Some(ref dw) = model.draft_weights
-                            && !dw.is_empty()
-                        {
-                            label.push_str(&format!(" · {dw}"));
-                        }
-                        if let Some(mw) = model.max_width {
-                            label.push_str(&format!(" (≤{mw})"));
-                        }
-                        let tip = active_drafters
-                            .iter()
-                            .map(|d| {
-                                let sz = d
-                                    .size
-                                    .filter(|&s| s > 0)
-                                    .map(|s| format!(" · {} GB", gb(s)))
-                                    .unwrap_or_default();
-                                format!("{}: {}{}", drafter_label(&d.kind), d.from, sz)
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let b = ui.badge(label).success().icon(IconName::Zap);
-                        if !tip.is_empty() {
-                            let _ = b.tooltip(tip);
-                        }
-                    } else {
-                        ui.badge(t(lang, "Drafting: off"));
-                    }
-
-                    // Vision pill
-                    if model.vision {
-                        let vdev = norm_vision_device(model.vision_device.as_deref());
-                        let vq = norm_vision_quant(model.vision_quant.as_deref());
-                        let mut label = format!("Vision: {vdev} · {vq}");
-                        if let Some(mt) = model.vision_max_tokens.filter(|&n| n > 0) {
-                            label.push_str(&format!(" · ≤{mt} tok/img"));
-                        }
-                        let tip = match load.vision_projector.as_ref() {
-                            Some(vp) => {
-                                let sz = vp
-                                    .size
-                                    .filter(|&s| s > 0)
-                                    .map(|s| format!(" · {} GB", gb(s)))
-                                    .unwrap_or_default();
-                                format!("{}{}", vp.from, sz)
-                            }
-                            None => "model file".to_owned(),
-                        };
-                        ui.badge(label)
-                            .primary()
-                            .icon(IconName::Image)
-                            .tooltip(tip);
-                    } else {
-                        ui.badge(t(lang, "Vision: off"));
-                    }
-
-                    // LoRA pill
-                    if let Some(lora_spec) = loaded_want
-                        .as_ref()
-                        .and_then(|w| w.lora.as_deref())
-                        .filter(|s| !s.is_empty())
-                    {
-                        let short = base_name(trim_trailing_sep(lora_spec, win_paths), win_paths);
-                        ui.badge(format!("LoRA: {short}"))
-                            .success()
-                            .icon(IconName::Sparkle)
-                            .tooltip(lora_spec);
-                    } else {
-                        ui.badge(t(lang, "LoRA: none"));
-                    }
-
-                    // KV cache spill pill if non-auto
-                    if let Some(ref lw) = loaded_want {
-                        if let Some(AutoOrF64::Value(gb_ram)) = lw.kv_ram {
-                            ui.badge(format!("KV RAM: {} GB", format_clean_f64(gb_ram)));
-                        }
-                        if let Some(AutoOrU32::Value(tok_gpu)) = lw.kv_gpu {
-                            ui.badge(format!("KV GPU: {}", fmt_u64(tok_gpu as u64)));
-                        }
-                    }
-                });
-            }
-
-            // --- VRAM Degradation Banner ---
-            let degraded = if !load.degraded.is_empty() {
-                &load.degraded
-            } else {
-                &model.degraded
-            };
-            if served && !busy && !degraded.is_empty() {
-                ui.row()
-                    .w_fill()
-                    .p(12)
-                    .gap(10)
-                    .bg(palette.hint_warn_bg())
-                    .border(1, palette.warn_line)
-                    .rounded(6)
-                    .items_center()
-                    .justify_between()
-                    .children(|ui| {
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            ui.text(t(lang, "Loaded with VRAM adjustments"))
-                                .font_semibold()
-                                .text_color(palette.warn);
-                            for item in degraded {
-                                if !item.detail.is_empty() {
-                                    ui.text(t(lang, &item.detail)).text_sm().w_fill();
-                                }
-                            }
-                        });
-                        ui.row().gap(6).items_center().children(|ui| {
-                            if ui
-                                .button(t(lang, "Manage VRAM"))
-                                .outline()
-                                .small()
-                                .clicked()
-                            {
-                                do_open_vram = Some((DeviceMemKind::Vram, 0));
-                            }
-                            if let Some(ref lw) = loaded_want
-                                && ui
-                                    .button(t(lang, "Restore full settings"))
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                            {
-                                do_reload = Some(lw.clone());
-                            }
-                        });
-                    });
-            }
-
-            // --- Context Limit Summary Banner ---
-            if served && !busy
-                && let Some(summary) = context_limit_summary(&model)
-            {
-                let cl = model.context_limit.as_ref();
-                let mem_kind = cl.and_then(|c| {
-                    if c.by == "host" {
-                        Some((DeviceMemKind::Ram, c.need_more.unwrap_or(0)))
-                    } else if c.by == "gpu" && c.closable {
-                        Some((DeviceMemKind::Vram, c.need_more.unwrap_or(0)))
-                    } else {
-                        None
-                    }
-                });
-                let (bg, border, icon_col) = if summary.short {
-                    (palette.hint_warn_bg(), palette.warn_line, palette.warn)
-                } else {
-                    (palette.bg, palette.border, palette.muted)
-                };
-                ui.row()
-                    .w_fill()
-                    .p(10)
-                    .gap(10)
-                    .bg(bg)
-                    .border(1, border)
-                    .rounded(6)
-                    .items_center()
-                    .justify_between()
-                    .children(|ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Warning).size(16).text_color(icon_col);
-                            ui.text(summary.parts.join(" ")).text_sm().w_fill();
-                        });
-                        if let Some((kind, need)) = mem_kind {
-                            let label = match kind {
-                                DeviceMemKind::Ram => t(lang, "Manage RAM"),
-                                DeviceMemKind::Vram => t(lang, "Manage VRAM"),
-                            };
-                            if ui.button(label).outline().small().clicked() {
-                                do_open_vram = Some((kind, need));
-                            }
-                        }
-                    });
-            }
-
-            // --- Load-Failed / Action Error Banner + VRAM OOM Recovery ---
-            let err_text: Option<String> = load
-                .error
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(state.model.action_error.as_deref().filter(|s| !s.is_empty()))
-                .map(ToOwned::to_owned);
-
-            if let Some(ref raw_err) = err_text {
-                let vram_err = !busy && is_vram_error(Some(raw_err.as_str()));
-                let need_bytes = parse_vram_needed_bytes(Some(raw_err.as_str()));
-                let retry_want = load
-                    .target
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|target| {
-                        if let Some(last) = state
-                            .model
-                            .last_attempt
-                            .as_ref()
-                            .filter(|w| w.model == target)
-                        {
-                            last.clone()
-                        } else if let Some(rem) =
-                            load.remembered.as_ref().filter(|w| w.model == target)
-                        {
-                            rem.clone()
-                        } else {
-                            LoadWant {
-                                model: target.to_owned(),
-                                ..Default::default()
-                            }
-                        }
-                    })
-                    .or_else(|| load.remembered.clone())
-                    .or_else(|| state.model.last_attempt.clone());
-
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(10)
-                    .bg(palette.hint_bad_bg())
-                    .border(1, palette.hint_bad_border())
-                    .rounded(6)
-                    .children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .gap(10)
-                            .children(|ui| {
-                                ui.row().w_fill().gap(8).items_start().children(|ui| {
-                                    ui.icon(IconName::Alert)
-                                        .size(18)
-                                        .text_color(palette.bad);
-                                    ui.column().w_fill().gap(2).children(|ui| {
-                                        let title = match load.fallback.as_deref() {
-                                            Some(fb) if !fb.is_empty() => format!(
-                                                "{} (reverted to {fb})",
-                                                t(lang, "Model load failed")
-                                            ),
-                                            _ => t(lang, "Model load failed").into_owned(),
-                                        };
-                                        ui.text(title)
-                                            .font_semibold()
-                                            .text_color(palette.bad);
-                                        ui.text(t_err(lang, raw_err)).text_sm().w_fill();
-                                    });
-                                });
-
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    if vram_err
-                                        && ui
-                                            .button(t(lang, "Free GPU memory"))
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::Cpu)
-                                            .clicked()
-                                    {
-                                        do_open_vram = Some((DeviceMemKind::Vram, need_bytes));
-                                    }
-                                    if let Some(ref rw) = retry_want
-                                        && ui
-                                            .button(t(lang, "Retry loading"))
-                                            .outline()
-                                            .small()
-                                            .icon(IconName::Refresh)
-                                            .clicked()
-                                    {
-                                        do_retry = Some(rw.clone());
-                                    }
-                                    if vram_err {
-                                        let toggle_lbl = if state.model.vram_inline_open {
-                                            t(lang, "Hide apps")
-                                        } else {
-                                            t(lang, "Show apps inline")
-                                        };
-                                        if ui.button(toggle_lbl).ghost().small().clicked() {
-                                            state.model.vram_inline_open =
-                                                !state.model.vram_inline_open;
-                                            if state.model.vram_inline_open {
-                                                state.vram_needed_bytes = need_bytes;
-                                                state.refresh_vram_apps(DeviceMemKind::Vram);
-                                            }
-                                        }
-                                    }
-                                });
-                            });
-
-                        if vram_err && state.model.vram_inline_open {
-                            ui.separator();
-                            render_vram_apps(ui, state, DeviceMemKind::Vram, false);
-                        }
-                    });
-            }
-        });
-
-    // Execute deferred actions
-    if do_cancel_fetch {
-        state.send_cmd(WorkerCommand::CancelFetch);
-    }
-    if let Some(want) = do_reload {
-        dispatch_load_request(state, want, true);
-    }
-    if let Some(id) = do_unload {
-        state.confirm_action = Some(ConfirmAction::UnloadModel(id));
-    }
-    if do_open_chat {
-        state.switch_tab(Tab::Chat);
-    }
-    if let Some(rem) = do_load_remembered {
-        dispatch_load_request(state, rem, false);
-    }
-    if let Some(rem) = do_configure_remembered {
-        local.gear_stash = Some(state.model.form.clone());
-        state.model.form = form_of(&rem);
-        local.model_path_input = rem.model;
-        state.model.gear_modal = Some(ModelGearMode::Again);
-    }
-    if let Some((kind, need)) = do_open_vram {
-        state.open_vram_modal(kind, need);
-    }
-    if let Some(want) = do_retry {
-        dispatch_load_request(state, want, false);
+/// Turns to `tab` of the served model's settings; with none served they wait for the next load's.
+fn show_settings(state: &mut AppState, tab: ModelSettingsTab) {
+    state.model.settings_tab = tab;
+    if state.telemetry.as_ref().is_some_and(|t| t.model.id.is_some()) {
+        state.model.view = ModelView::Current;
     }
 }
 
-fn render_fact_cell(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    label: &str,
-    value: &str,
-    sub: Option<&str>,
-) {
-    ui.column()
-        .w_fill()
-        .p(10)
-        .gap(2)
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .children(|ui| {
-            ui.text(label).text_size(11.5).muted();
-            ui.text(value)
-                .font_semibold()
-                .mono()
-                .tabular_nums(true)
-                .truncate()
-                .w_fill();
-            if let Some(s) = sub
-                && !s.is_empty()
-            {
-                ui.text(s).text_size(11.0).muted().truncate().w_fill();
-            }
-        });
-}
-
-// ============================================================================
-// 3. Full Load Configuration Panel
-// ============================================================================
-
-fn render_load_config_panel(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    palette: FlyxPalette,
-    in_modal: bool,
-) {
-    let lang = state.lang;
-    let tm = state.telemetry.clone();
-    let busy = tm.as_ref().is_some_and(|t| t.load.state.is_busy());
-    let served = tm
-        .as_ref()
-        .is_some_and(|t| t.model.loaded && t.model.id.as_deref().is_some_and(|s| !s.is_empty()));
-    let loaded_want = tm
-        .as_ref()
-        .filter(|t| t.model.id.as_deref().is_some_and(|s| !s.is_empty()))
-        .and_then(|t| t.load.loaded.clone());
-    let base_want = loaded_want
-        .as_ref()
-        .or_else(|| {
-            (state.model.gear_modal == Some(ModelGearMode::Again))
-                .then(|| tm.as_ref().and_then(|t| t.load.remembered.as_ref()))
-                .flatten()
-        });
-
-    let diff = count_form_changes(base_want, &state.model.form);
-    let total_changed = diff.total();
-
-    let mut do_reset = false;
-    let mut do_load: Option<LoadWant> = None;
-    let mut do_probe_drafter: Option<String> = None;
-    let mut do_browse_model = false;
-    let mut do_browse_drafter = false;
-    let mut do_browse_mmproj = false;
-    let mut do_browse_lora = false;
-    let mut copy_cli_cmd: Option<String> = None;
-
-    let model_name_for_load = active_or_staged_model(state, local);
-    let preview_want = build_load_want_for_target(&model_name_for_load, base_want, &state.model.form);
-    let cli_preview = build_cli_command(
-        &preview_want,
-        &local.extra,
-        state.model.shell,
-        &state.server_url,
-    );
-
-    let wrapper = if in_modal {
-        ui.column().w_fill().gap(12)
-    } else {
-        ui.column()
-            .w_fill()
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .p(16)
-            .gap(12)
-    };
-
-    wrapper.children(|ui| {
-        // --- Header ---
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .gap(8)
-            .children(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.text(t(lang, "Load configuration"))
-                            .text_size(15.0)
-                            .font_semibold();
-                        if total_changed > 0 {
-                            ui.badge(format!("{total_changed} changed")).warning();
-                        }
-                    });
-                    ui.text(t(
-                        lang,
-                        "Configure model source, context, KV cache, speculative decoding, vision, LoRA, and advanced flags.",
-                    ))
-                    .text_sm()
-                    .muted();
-                });
-
-                ui.row().gap(6).items_center().children(|ui| {
-                    if total_changed > 0
-                        && ui
-                            .button(t(lang, "Reset"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Undo)
-                            .clicked()
-                    {
-                        do_reset = true;
-                    }
-                    if !in_modal {
-                        let primary_lbl = if served
-                            && loaded_want
-                                .as_ref()
-                                .is_some_and(|lw| lw.model == model_name_for_load)
-                        {
-                            t(lang, "Apply & Reload")
-                        } else if served {
-                            t(lang, "Switch & Load")
-                        } else {
-                            t(lang, "Load model")
-                        };
-                        if ui
-                            .button(primary_lbl)
-                            .primary()
-                            .small()
-                            .icon(IconName::Play)
-                            .disabled(busy || model_name_for_load.is_empty())
-                            .clicked()
-                        {
-                            do_load = Some(preview_want.clone());
-                        }
-                    }
-                });
-            });
-
-        // --- Model source / file path input ---
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.text(t(lang, "Model path or Hugging Face source"))
-                .text_sm()
-                .font_medium();
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text_input(&mut local.model_path_input)
-                    .placeholder(t(
-                        lang,
-                        "org/model:Q4_K_M  or  path/to/model.gguf (.flyx)",
-                    ))
-                    .mono()
-                    .clearable()
-                    .w_fill();
-                if ui
-                    .button(t(lang, "Browse file…"))
-                    .outline()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .clicked()
-                {
-                    do_browse_model = true;
-                }
-            });
-        });
-
-        // --- Settings sub-tab bar (General | Speculative | Vision | LoRA) ---
-        let tab_items = [
-            (
-                ModelSettingsTab::General,
-                tab_label_with_diff(&t(lang, "Context & KV"), diff.general),
-            ),
-            (
-                ModelSettingsTab::Speculative,
-                tab_label_with_diff(&t(lang, "Speculative"), diff.spec),
-            ),
-            (
-                ModelSettingsTab::Vision,
-                tab_label_with_diff(&t(lang, "Vision"), diff.vision),
-            ),
-            (
-                ModelSettingsTab::Lora,
-                tab_label_with_diff(&t(lang, "LoRA"), diff.lora),
-            ),
-        ];
-        ui.tabs(&mut state.model.settings_tab, &tab_items).line();
-
-        // --- Active settings sub-panel ---
-        match state.model.settings_tab {
-            ModelSettingsTab::General => {
-                render_config_general(ui, state, local, palette);
-            }
-            ModelSettingsTab::Speculative => {
-                render_config_speculative(
-                    ui,
-                    state,
-                    &tm,
-                    palette,
-                    &mut do_browse_drafter,
-                    &mut do_probe_drafter,
-                );
-            }
-            ModelSettingsTab::Vision => {
-                render_config_vision(ui, state, &tm, palette, &mut do_browse_mmproj);
-            }
-            ModelSettingsTab::Lora => {
-                render_config_lora(ui, state, local, palette, &mut do_browse_lora);
-            }
-        }
-
-        // --- Collapsible Advanced Options ---
-        ui.collapsible(t(lang, "Advanced options"))
-            .open(&mut local.advanced_open)
-            .children(|ui| {
-                render_config_advanced(ui, state, &mut local.extra, palette);
-            });
-
-        ui.separator();
-
-        // --- Live Copyable CLI Command Preview ---
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.icon(IconName::Terminal)
-                            .size(15)
-                            .text_color(palette.muted);
-                        ui.text(t(lang, "CLI command preview"))
-                            .text_sm()
-                            .font_semibold();
-                    });
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.segmented(&mut state.model.shell).small().children(|g| {
-                            g.item(ShellKind::PowerShell, "PowerShell");
-                            g.item(ShellKind::Bash, "Bash / zsh");
-                        });
-                        if ui
-                            .button(t(lang, "Copy"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Copy)
-                            .clicked()
-                        {
-                            copy_cli_cmd = Some(cli_preview.clone());
-                        }
-                    });
-                });
-
-            ui.column()
-                .w_fill()
-                .p(10)
-                .bg(palette.bg)
-                .border(1, palette.border)
-                .rounded(6)
-                .children(|ui| {
-                    ui.text(&cli_preview)
-                        .mono()
-                        .text_sm()
-                        .selectable()
-                        .w_fill();
-                });
-        });
-
-        // --- Bottom Load / Apply Footer ---
-        if !in_modal {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.text(t(
-                        lang,
-                        "Auto fields are sized when the model loads from free GPU and host memory.",
-                    ))
-                    .text_sm()
-                    .muted();
-
-                    let primary_lbl = if served
-                        && loaded_want
-                            .as_ref()
-                            .is_some_and(|lw| lw.model == model_name_for_load)
-                    {
-                        t(lang, "Apply & Reload")
-                    } else if served {
-                        t(lang, "Switch & Load")
-                    } else {
-                        t(lang, "Load model")
-                    };
-                    if ui
-                        .button(primary_lbl)
-                        .primary()
-                        .icon(IconName::Play)
-                        .disabled(busy || model_name_for_load.is_empty())
-                        .clicked()
-                    {
-                        do_load = Some(preview_want.clone());
-                    }
-                });
-        }
-    });
-
-    if do_reset {
-        state.model.form = base_want.map(form_of).unwrap_or_default();
-        if let Some(bw) = base_want {
-            local.model_path_input = bw.model.clone();
-        }
-        local.extra = ExtraCliOptions::default();
-        sync_lora_entries_from_form(&state.model.form, &mut local.extra);
-        state.model.action_error = None;
-    }
-    if let Some(want) = do_load {
-        dispatch_load_request(state, want, true);
-    }
-    if let Some(name) = do_probe_drafter {
-        local.last_drafter_probed.clear();
-        trigger_drafter_probe(state, local, &name);
-    }
-    if do_browse_model {
-        ui.show_file_dialog(
-            FILE_DIALOG_MODEL,
-            FileDialog::open_file()
-                .title("Select model file (.gguf or .flyx)")
-                .filter("FLYX / GGUF Models", &["gguf", "flyx"]),
-        );
-    }
-    if do_browse_drafter {
-        ui.show_file_dialog(
-            FILE_DIALOG_DRAFTER,
-            FileDialog::open_file()
-                .title("Select companion drafter file")
-                .filter("Drafters", &["gguf", "flyx", "safetensors"]),
-        );
-    }
-    if do_browse_mmproj {
-        ui.show_file_dialog(
-            FILE_DIALOG_MMPROJ,
-            FileDialog::open_file()
-                .title("Select vision projector (mmproj-*.gguf)")
-                .filter("Vision Projector", &["gguf"]),
-        );
-    }
-    if do_browse_lora {
-        ui.show_file_dialog(
-            FILE_DIALOG_LORA,
-            FileDialog::open_folder().title("Select PEFT LoRA adapter folder"),
-        );
-    }
-    if let Some(cmd) = copy_cli_cmd {
-        ui.copy_text(&cmd);
-        ui.toast("Command copied").success();
-    }
-}
-
-fn tab_label_with_diff(base: &str, diff: usize) -> String {
-    if diff > 0 {
-        format!("{base} (+{diff})")
-    } else {
-        base.to_owned()
-    }
-}
-
-fn render_config_general(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    _palette: FlyxPalette,
-) {
-    let lang = state.lang;
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // Context length presets + custom numeric input
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.text(t(lang, "Context length")).text_sm().font_medium();
-            ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                for &(label, val) in CONTEXT_PRESETS {
-                    let active = state.model.form.ctx.trim().eq_ignore_ascii_case(val);
-                    let btn = if active {
-                        ui.button(label).primary().small()
-                    } else {
-                        ui.button(label).outline().small()
-                    };
-                    if btn.clicked() {
-                        state.model.form.ctx = val.to_owned();
-                    }
-                }
-                ui.text_input(&mut state.model.form.ctx)
-                    .placeholder(t(lang, "auto or tokens"))
-                    .mono()
-                    .small()
-                    .w(140);
-            });
-            ui.text(t(
-                lang,
-                "Tokens, \"max\", or empty (auto) for the model's full context or the longest memory holds.",
-            ))
-            .text_size(11.5)
-            .muted();
-        });
-
-        // --auto's level: the precision flyx may give for speed or context
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.text(t(lang, "Automatic choices")).text_sm().font_medium();
-            let auto_opts = [
-                (String::new(), t(lang, "default").into_owned()),
-                ("aggressive".to_owned(), t(lang, "aggressive").into_owned()),
-            ];
-            ui.select(&mut state.model.form.auto, &auto_opts).w_fill();
-            ui.text(t(
-                lang,
-                "The precision flyx may give for speed or context: only what was verified, or any small measured loss.",
-            ))
-            .text_size(11.5)
-            .muted();
-        });
-
-        // KV cache format, KV RAM spill, KV GPU tokens, KV method
-        ui.grid_cols(2).w_fill().gap(12).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "KV cache format")).text_sm().font_medium();
-                let kv_opts = [
-                    (String::new(), t(lang, "auto").into_owned()),
-                    ("fp8".to_owned(), "fp8".to_owned()),
-                    (
-                        "nvfp4".to_owned(),
-                        t(lang, "NVFP4 (4-bit)").into_owned(),
-                    ),
-                    ("16".to_owned(), t(lang, "16-bit").into_owned()),
-                ];
-                ui.select(&mut state.model.form.kv, &kv_opts).w_fill();
-                ui.text(t(
-                    lang,
-                    "fp8 holds twice the context of 16-bit; nvfp4 is about 0.58x fp8.",
-                ))
-                .text_size(11.5)
-                .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "KV in host RAM (GB)"))
-                    .text_sm()
-                    .font_medium();
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    let is_auto = state.model.form.kv_ram.trim().is_empty();
-                    let is_zero = state.model.form.kv_ram.trim() == "0";
-                    if (if is_auto {
-                        ui.button("auto").primary().small()
-                    } else {
-                        ui.button("auto").outline().small()
-                    })
-                    .clicked()
-                    {
-                        state.model.form.kv_ram.clear();
-                    }
-                    if (if is_zero {
-                        ui.button("0").primary().small()
-                    } else {
-                        ui.button("0").outline().small()
-                    })
-                    .clicked()
-                    {
-                        state.model.form.kv_ram = "0".to_owned();
-                    }
-                    ui.text_input(&mut state.model.form.kv_ram)
-                        .placeholder(t(lang, "auto (GB)"))
-                        .mono()
-                        .small()
-                        .w_fill();
-                });
-                ui.text(t(lang, "Host RAM spill for context beyond GPU VRAM."))
-                    .text_size(11.5)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "KV on GPU (max tokens)"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut state.model.form.kv_gpu)
-                    .placeholder(t(lang, "as many as fit"))
-                    .mono()
-                    .small()
-                    .w_fill();
-                ui.text(t(lang, "Maximum KV token positions kept on the GPU."))
-                    .text_size(11.5)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "KV method (CLI)")).text_sm().font_medium();
-                let method_opts = [
-                    (String::new(), t(lang, "auto").into_owned()),
-                    ("exact".to_owned(), "exact".to_owned()),
-                    ("strata".to_owned(), "strata".to_owned()),
-                ];
-                ui.select(&mut local.extra.kv_method, &method_opts).w_fill();
-                ui.text(t(
-                    lang,
-                    "Attention KV method flag (--kv-method) for CLI startup.",
-                ))
-                .text_size(11.5)
-                .muted();
-            });
-        });
-    });
-}
-
-fn render_config_speculative(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    tm: &Option<TelemetrySnapshot>,
-    palette: FlyxPalette,
-    do_browse_drafter: &mut bool,
-    do_probe_drafter: &mut Option<String>,
-) {
-    let lang = state.lang;
-    let spec_off = !state.model.form.spec;
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // Master speculative switch + drafter mode dropdown
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .gap(12)
-            .children(|ui| {
-                ui.switch(
-                    &mut state.model.form.spec,
-                    t(lang, "Enable speculative decoding"),
-                );
-
-                // Drafter mode selector (`auto`, `none`, `mtp`, `dflash2`, `dflash`, `dspark`, `dspine`, `eagle4`)
-                let mut mode_val = if !state.model.form.spec {
-                    "none".to_owned()
-                } else if state.model.form.drafter_kind.is_empty() {
-                    "auto".to_owned()
-                } else {
-                    state.model.form.drafter_kind.clone()
-                };
-                let mode_opts = [
-                    ("auto".to_owned(), "auto".to_owned()),
-                    ("none".to_owned(), "none (plain)".to_owned()),
-                    ("mtp".to_owned(), "MTP (mtp)".to_owned()),
-                    ("dflash2".to_owned(), "DFlash2 (dflash2)".to_owned()),
-                    ("dflash".to_owned(), "DFlash (dflash)".to_owned()),
-                    ("dspark".to_owned(), "DSpark (dspark)".to_owned()),
-                    ("dspine".to_owned(), "DSpine (dspine)".to_owned()),
-                    ("eagle4".to_owned(), "EAGLE-4 (eagle4)".to_owned()),
-                ];
-                let prev_mode = mode_val.clone();
-                ui.row().gap(6).items_center().children(|ui| {
-                    ui.text(t(lang, "Drafter mode")).text_sm().muted();
-                    ui.select(&mut mode_val, &mode_opts).small().w(180);
-                });
-                if mode_val != prev_mode {
-                    if mode_val == "none" {
-                        state.model.form.spec = false;
-                        state.model.form.drafter_kind.clear();
-                    } else if mode_val == "auto" {
-                        state.model.form.spec = true;
-                        state.model.form.drafter_kind.clear();
-                        state.model.form.draft_auto = false;
-                    } else {
-                        state.model.form.spec = true;
-                        state.model.form.drafter_kind = mode_val;
-                        state.model.form.draft_auto = false;
-                        if !state.model.form.drafter.trim().is_empty() {
-                            state.model.form.draft_source = DraftSourceMode::Custom;
-                        }
-                    }
-                }
-            });
-
-        if spec_off {
-            ui.text(t(lang, "Plain decoding: one token per step."))
-                .text_sm()
-                .muted();
-            return;
-        }
-
-        // Active drafters currently loaded (with status + Remove/Keep controls matching model.js)
-        if let Some(tm_ref) = tm.as_ref()
-            && tm_ref.model.loaded
-            && !tm_ref.load.state.is_busy()
-            && !tm_ref.load.drafters.is_empty()
-        {
-            let mut active_list = tm_ref.load.drafters.clone();
-            if let Some(ad) = tm_ref.model.active_drafter()
-                && ad.contains("mtp")
-                && !active_list.iter().any(|d| d.kind == "mtp")
-            {
-                active_list.insert(
-                    0,
-                    ActiveDrafterSource {
-                        kind: "mtp".to_owned(),
-                        from: "model file".to_owned(),
-                        size: None,
-                    },
-                );
-            }
-            let pend_want = build_load_want("", &state.model.form, true);
-            let keeps_drafter = |d: &ActiveDrafterSource| -> bool {
-                if pend_want.speculative == Some(false) {
-                    return false;
-                }
-                let mode_str = pend_want.drafter.as_deref().unwrap_or("");
-                let named = |k: &str| {
-                    mode_str.is_empty()
-                        || mode_str.split('+').any(|m| m == k || m == "all")
-                };
-                if d.from == "model file" {
-                    named("mtp")
-                } else {
-                    !pend_want.drafters.is_empty() && named(&d.kind)
-                }
-            };
-            let mut drop_other: Option<ActiveDrafterSource> = None;
-            let mut restore_loaded_draft = false;
-
-            ui.column()
-                .w_fill()
-                .p(10)
-                .gap(6)
-                .bg(palette.bg)
-                .border(1, palette.border)
-                .rounded(6)
-                .children(|ui| {
-                    ui.text(t(lang, "Active drafters in served model"))
-                        .text_size(12.0)
-                        .font_semibold();
-                    for (idx, dr) in active_list.iter().enumerate() {
-                        let kept = keeps_drafter(dr);
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            if kept {
-                                ui.badge(t(lang, "in use")).success();
-                            } else {
-                                ui.badge(t(lang, "off after reload"));
-                            }
-                            ui.badge(drafter_label(&dr.kind));
-                            let desc = if dr.from == "model file" {
-                                t(lang, "the model file's own layer").into_owned()
-                            } else {
-                                dr.from.clone()
-                            };
-                            ui.text(desc).text_sm().mono().w_fill().truncate();
-                            if let Some(sz) = dr.size.filter(|&s| s > 0) {
-                                ui.text(gb_bytes(sz)).text_sm().mono().muted();
-                            }
-                            if kept && active_list.len() == 2 {
-                                let other = &active_list[1 - idx];
-                                if (other.from == "model file"
-                                    || FILE_DRAFTER_KINDS.contains(&other.kind.as_str()))
-                                    && ui.button(t(lang, "Remove")).ghost().small().clicked()
-                                {
-                                    drop_other = Some(other.clone());
-                                }
-                            } else if !kept
-                                && tm_ref.load.loaded.is_some()
-                                && ui.button(t(lang, "Keep")).ghost().small().clicked()
-                            {
-                                restore_loaded_draft = true;
-                            }
-                        });
-                    }
-                    if active_list.len() > 1 {
-                        ui.text(t(
-                            lang,
-                            "Each round, FLYX drafts with whichever of these it expects to be faster.",
-                        ))
-                        .text_size(11.5)
-                        .muted();
-                    }
-                });
-
-            if let Some(other) = drop_other {
-                state.model.form.spec = true;
-                state.model.form.saved_drafter = None;
-                state.model.form.saved_drafters.clear();
-                state.model.form.draft_auto = false;
-                if other.from == "model file" {
-                    state.model.form.draft_source = DraftSourceMode::Default;
-                    state.model.form.drafter.clear();
-                    state.model.form.drafter_kind.clear();
-                } else {
-                    let loaded_files = tm_ref
-                        .load
-                        .loaded
-                        .as_ref()
-                        .map(|w| w.drafters.as_slice())
-                        .unwrap_or(&[]);
-                    let file = if loaded_files.len() == 1 {
-                        loaded_files[0].clone()
-                    } else {
-                        other.from
-                    };
-                    state.model.form.draft_source = DraftSourceMode::Custom;
-                    state.model.form.drafter = file;
-                    state.model.form.drafter_kind = other.kind;
-                }
-            } else if restore_loaded_draft
-                && let Some(lw) = tm_ref.load.loaded.as_ref()
-            {
-                let restored = form_of(lw);
-                state.model.form.spec = restored.spec;
-                state.model.form.draft_source = restored.draft_source;
-                state.model.form.saved_drafter = restored.saved_drafter;
-                state.model.form.saved_drafters = restored.saved_drafters;
-                state.model.form.drafter = restored.drafter;
-                state.model.form.drafter_kind = restored.drafter_kind;
-                state.model.form.draft_auto = restored.draft_auto;
-            }
-        }
-
-        // Companion drafter file input + Browse + Probe + Clear
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text(t(lang, "Companion drafter file or Hugging Face repo"))
-                        .text_sm()
-                        .font_medium();
-                    ui.row().gap(6).items_center().children(|ui| {
-                        if state.model.drafter_probing {
-                            ui.spinner().size(13);
-                            ui.text(t(lang, "Probing…")).text_size(11.5).muted();
-                        } else if !state.model.form.drafter.trim().is_empty() {
-                            let tag = if is_hub_spec(&state.model.form.drafter) {
-                                "Hugging Face"
-                            } else {
-                                "Local file"
-                            };
-                            ui.badge(tag);
-                        }
-                    });
-                });
-
-            let prev_drafter = state.model.form.drafter.clone();
-            let mut auto_probe_trigger = false;
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                let dr_resp = ui
-                    .text_input(&mut state.model.form.drafter)
-                    .placeholder(t(
-                        lang,
-                        "org/drafter-repo  or  path/to/drafter.gguf (empty = model default)",
-                    ))
-                    .mono()
-                    .small()
-                    .w_fill()
-                    .response();
-                if dr_resp.submitted() || dr_resp.lost_focus() {
-                    auto_probe_trigger = true;
-                }
-                if ui
-                    .button(t(lang, "Browse…"))
-                    .outline()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .clicked()
-                {
-                    *do_browse_drafter = true;
-                }
-                if ui
-                    .button(t(lang, "Probe"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Search)
-                    .disabled(
-                        state.model.form.drafter.trim().is_empty() || state.model.drafter_probing,
-                    )
-                    .clicked()
-                {
-                    *do_probe_drafter = Some(state.model.form.drafter.trim().to_owned());
-                }
-                if !state.model.form.drafter.is_empty()
-                    && ui
-                        .button(t(lang, "Clear"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .tooltip(t(lang, "Clear companion drafter"))
-                        .clicked()
-                {
-                    state.model.form.drafter.clear();
-                    state.model.form.drafter_kind.clear();
-                    state.model.form.draft_source = DraftSourceMode::Default;
-                    state.model.form.draft_auto = false;
-                }
-            });
-            if state.model.form.drafter != prev_drafter {
-                if state.model.form.drafter.trim().is_empty() {
-                    state.model.form.draft_source = DraftSourceMode::Default;
-                } else {
-                    state.model.form.draft_source = DraftSourceMode::Custom;
-                    state.model.form.drafter_kind.clear();
-                    state.model.form.draft_auto = false;
-                }
-            }
-            if auto_probe_trigger
-                && do_probe_drafter.is_none()
-                && !state.model.form.drafter.trim().is_empty()
-                && state.model.form.drafter_kind.is_empty()
-                && !state.model.form.draft_auto
-                && !state.model.drafter_probing
-            {
-                *do_probe_drafter = Some(state.model.form.drafter.trim().to_owned());
-            }
-        });
-
-        // Suggested verified drafters (from telemetry.load.suggested or repo_files.known_drafters)
-        let mut suggested: Vec<KnownDrafter> = tm
-            .as_ref()
-            .map(|t| t.load.suggested.clone())
-            .unwrap_or_default();
-        if suggested.is_empty()
-            && let Some(rf) = state.model.repo_files.as_ref()
-        {
-            suggested = rf.known_drafters.clone();
-        }
-        if !suggested.is_empty() {
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(t(lang, "Verified drafters for this model"))
-                    .text_sm()
-                    .font_medium();
-                ui.flow().w_fill().gap(6).children(|ui| {
-                    for k in &suggested {
-                        let selected = state.model.form.draft_source == DraftSourceMode::Custom
-                            && state.model.form.drafter.trim() == k.repo;
-                        let speed = k
-                            .tok_s
-                            .map(|s| format!(" · {} tok/s", s.round() as u64))
-                            .unwrap_or_default();
-                        let label = format!("{} · {}{}", drafter_label(&k.kind), k.repo, speed);
-                        let btn = if selected {
-                            ui.button(label).primary().small().icon(IconName::Zap)
-                        } else {
-                            ui.button(label).outline().small().icon(IconName::Zap)
-                        };
-                        if btn.clicked() {
-                            state.model.form.spec = true;
-                            state.model.form.draft_source = DraftSourceMode::Custom;
-                            state.model.form.drafter = k.repo.clone();
-                            state.model.form.drafter_kind = k.kind.clone();
-                            state.model.form.draft_auto = false;
-                        }
-                    }
-                });
-            });
-        }
-
-        // Draft width, draft trees, draft head, drafter weights, lookup
-        ui.grid_cols(2).w_fill().gap(12).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Draft width (tokens / round)"))
-                    .text_sm()
-                    .font_medium();
-                ui.flow().w_fill().gap(4).items_center().children(|ui| {
-                    for &(val, label) in DRAFT_WIDTH_PRESETS {
-                        let active = state.model.form.width.trim() == val;
-                        let btn = if active {
-                            ui.button(label).primary().small()
-                        } else {
-                            ui.button(label).outline().small()
-                        };
-                        if btn.clicked() {
-                            state.model.form.width = val.to_owned();
-                        }
-                    }
-                    ui.text_input(&mut state.model.form.width)
-                        .placeholder("auto")
-                        .mono()
-                        .small()
-                        .w(72);
-                });
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Draft trees (--draft-trees)"))
-                    .text_sm()
-                    .font_medium();
-                let tree_opts = [
-                    (String::new(), t(lang, "Default").into_owned()),
-                    ("on".to_owned(), t(lang, "On (--draft-trees)").into_owned()),
-                    (
-                        "off".to_owned(),
-                        t(lang, "Off (--no-draft-trees)").into_owned(),
-                    ),
-                ];
-                ui.select(&mut state.model.form.draft_trees, &tree_opts)
-                    .w_fill();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Draft head")).text_sm().font_medium();
-                let head_opts = [
-                    (
-                        String::new(),
-                        t(lang, "1-bit pick (default)").into_owned(),
-                    ),
-                    ("full".to_owned(), t(lang, "Full head").into_owned()),
-                ];
-                ui.select(&mut state.model.form.draft_head, &head_opts)
-                    .w_fill();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Drafter weights")).text_sm().font_medium();
-                let weight_opts = [
-                    (String::new(), t(lang, "Auto (default)").into_owned()),
-                    ("nvfp4".to_owned(), "NVFP4 (4-bit)".to_owned()),
-                    ("q8".to_owned(), "Q8_0 (8-bit)".to_owned()),
-                    ("exact".to_owned(), t(lang, "Exact").into_owned()),
-                ];
-                ui.select(&mut state.model.form.draft_weights, &weight_opts)
-                    .w_fill();
-            });
-        });
-
-        ui.switch(
-            &mut state.model.form.lookup,
-            t(lang, "Draft from repeated text (n-gram lookup)"),
-        );
-    });
-}
-
-fn render_config_vision(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    tm: &Option<TelemetrySnapshot>,
-    palette: FlyxPalette,
-    do_browse_mmproj: &mut bool,
-) {
-    let lang = state.lang;
-    let vis_off = !state.model.form.vision;
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        ui.switch(
-            &mut state.model.form.vision,
-            t(lang, "Enable vision encoder (multimodal)"),
-        );
-
-        if vis_off {
-            ui.text(t(lang, "Vision disabled: text-only decoding."))
-                .text_sm()
-                .muted();
-            return;
-        }
-
-        if let Some(tm_ref) = tm.as_ref()
-            && tm_ref.model.loaded
-            && tm_ref.model.vision
-        {
-            let from = tm_ref
-                .load
-                .vision_projector
-                .as_ref()
-                .map(|v| v.from.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("model file");
-            ui.row()
-                .w_fill()
-                .p(8)
-                .gap(8)
-                .bg(palette.bg)
-                .border(1, palette.border)
-                .rounded(6)
-                .items_center()
-                .children(|ui| {
-                    ui.badge(t(lang, "in use")).success();
-                    ui.text(from).text_sm().mono().w_fill().truncate();
-                });
-        }
-
-        // mmproj path input
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.text(t(lang, "Vision projector (mmproj path)"))
-                .text_sm()
-                .font_medium();
-            let prev = state.model.form.mmproj.clone();
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text_input(&mut state.model.form.mmproj)
-                    .placeholder(t(lang, "auto-detected, or path to mmproj-*.gguf"))
-                    .mono()
-                    .small()
-                    .w_fill();
-                if ui
-                    .button(t(lang, "Browse…"))
-                    .outline()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .clicked()
-                {
-                    *do_browse_mmproj = true;
-                }
-                if !state.model.form.mmproj.is_empty()
-                    && ui
-                        .button(t(lang, "Clear"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .tooltip(t(lang, "Clear mmproj"))
-                        .clicked()
-                {
-                    state.model.form.mmproj.clear();
-                    state.model.form.vision_source = VisionSourceMode::Default;
-                }
-            });
-            if state.model.form.mmproj != prev {
-                state.model.form.vision_source = if state.model.form.mmproj.trim().is_empty() {
-                    VisionSourceMode::Default
-                } else {
-                    VisionSourceMode::Custom
-                };
-            }
-        });
-
-        ui.grid_cols(3).w_fill().gap(12).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Vision device (--vision-device)"))
-                    .text_sm()
-                    .font_medium();
-                let dev_opts = [
-                    (
-                        "disk".to_owned(),
-                        t(lang, "disk (0 VRAM, 0 RAM)").into_owned(),
-                    ),
-                    ("host".to_owned(), t(lang, "host (RAM, 0 VRAM)").into_owned()),
-                    ("gpu".to_owned(), t(lang, "gpu (VRAM)").into_owned()),
-                    (
-                        "auto".to_owned(),
-                        t(lang, "auto (GPU if >= 8 GB free)").into_owned(),
-                    ),
-                ];
-                ui.select(&mut state.model.form.vision_device, &dev_opts)
-                    .w_fill();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Vision precision (--vision-quant)"))
-                    .text_sm()
-                    .font_medium();
-                let q_opts = [
-                    ("q8".to_owned(), t(lang, "q8 (Q8_0 default)").into_owned()),
-                    ("exact".to_owned(), t(lang, "exact (file precision)").into_owned()),
-                    ("nvfp4".to_owned(), t(lang, "nvfp4 (compact)").into_owned()),
-                ];
-                ui.select(&mut state.model.form.vision_quant, &q_opts)
-                    .w_fill();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Max tokens / image"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut state.model.form.vision_max_tokens)
-                    .placeholder(t(lang, "auto (>= 16)"))
-                    .mono()
-                    .small()
-                    .w_fill();
-            });
-        });
-    });
-}
-
-fn render_config_lora(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    palette: FlyxPalette,
-    do_browse_lora: &mut bool,
-) {
-    let lang = state.lang;
-    let mut remove_idx: Option<usize> = None;
-    let mut make_active_idx: Option<usize> = None;
-    let mut add_entry = false;
-
-    ui.column().w_fill().gap(10).children(|ui| {
-        ui.text(t(
-            lang,
-            "Attach a PEFT adapter folder, patch-packed-1 .safetensors file, or Hugging Face adapter repo. Scale defaults to adapter_config.json.",
-        ))
-        .text_sm()
-        .muted()
-        .w_fill();
-
-        // Add adapter row
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            let inp = ui
-                .text_input(&mut local.new_lora_path)
-                .placeholder(t(lang, "Adapter path or org/lora-repo[:folder]"))
-                .mono()
-                .small()
-                .w_fill()
-                .response();
-            if inp.submitted() {
-                add_entry = true;
-            }
-            ui.text_input(&mut local.new_lora_scale)
-                .placeholder(t(lang, "scale (auto)"))
-                .mono()
-                .small()
-                .w(105);
-            if ui
-                .button(t(lang, "Browse…"))
-                .outline()
-                .small()
-                .icon(IconName::FolderOpen)
-                .clicked()
-            {
-                *do_browse_lora = true;
-            }
-            if ui
-                .button(t(lang, "Add"))
-                .primary()
-                .small()
-                .icon(IconName::Plus)
-                .disabled(local.new_lora_path.trim().is_empty())
-                .clicked()
-            {
-                add_entry = true;
-            }
-        });
-
-        // Attached LoRA adapters list
-        if local.extra.lora_entries.is_empty() {
-            ui.text(t(
-                lang,
-                "No LoRA adapter attached. Add one above or pick one from the LoRA library tab below.",
-            ))
-            .text_sm()
-            .muted();
-        } else {
-            ui.column()
-                .w_fill()
-                .bg(palette.bg)
-                .border(1, palette.border)
-                .rounded(6)
-                .children(|ui| {
-                    for (idx, entry) in local.extra.lora_entries.iter_mut().enumerate() {
-                        if idx > 0 {
-                            ui.separator();
-                        }
-                        let is_primary = state.model.form.lora.trim() == entry.path.trim();
-                        ui.key(("cfg-lora", idx), |ui| {
-                            ui.row()
-                                .w_fill()
-                                .px(10)
-                                .py(8)
-                                .gap(8)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.icon(IconName::Sparkle)
-                                        .size(14)
-                                        .text_color(if is_primary {
-                                            palette.ok
-                                        } else {
-                                            palette.muted
-                                        });
-                                    ui.text(&entry.path)
-                                        .text_sm()
-                                        .mono()
-                                        .truncate()
-                                        .w_fill();
-                                    if is_primary {
-                                        ui.badge(t(lang, "active")).success();
-                                    } else if ui
-                                        .button(t(lang, "Use"))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        make_active_idx = Some(idx);
-                                    }
-                                    ui.text_input(&mut entry.scale)
-                                        .placeholder("scale")
-                                        .mono()
-                                        .small()
-                                        .w(80);
-                                    if ui
-                                        .button(t(lang, "Remove"))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Trash)
-                                        .icon_only()
-                                        .tooltip(t(lang, "Remove adapter"))
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                        });
-                    }
-                });
-        }
-    });
-
-    if add_entry {
-        let path = std::mem::take(&mut local.new_lora_path);
-        let scale = std::mem::take(&mut local.new_lora_scale);
-        attach_lora(state, local, path, scale);
-    }
-    if let Some(idx) = make_active_idx
-        && let Some(e) = local.extra.lora_entries.get(idx)
-    {
-        state.model.form.lora = e.path.clone();
-    }
-    if let Some(idx) = remove_idx
-        && idx < local.extra.lora_entries.len()
-    {
-        let removed = local.extra.lora_entries.remove(idx);
-        if state.model.form.lora.trim() == removed.path.trim() {
-            state.model.form.lora = local
-                .extra
-                .lora_entries
-                .first()
-                .map(|e| e.path.clone())
-                .unwrap_or_default();
-        }
-    }
-}
-
-fn render_config_advanced(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    extra: &mut ExtraCliOptions,
-    _palette: FlyxPalette,
-) {
-    let lang = state.lang;
-
-    ui.column().w_fill().pt(8).gap(12).children(|ui| {
-        ui.grid_cols(3).w_fill().gap(12).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "VRAM reserve (GB)"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut state.model.form.vram_reserve)
-                    .placeholder(t(lang, "auto"))
-                    .mono()
-                    .small()
-                    .w_fill();
-                ui.text(t(lang, "GB left free on the GPU (--vram-reserve)."))
-                    .text_size(11.0)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "RAM reserve (GB)"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut state.model.form.ram_reserve)
-                    .placeholder(t(lang, "auto"))
-                    .mono()
-                    .small()
-                    .w_fill();
-                ui.text(t(lang, "GB kept free in host RAM (--ram-reserve)."))
-                    .text_size(11.0)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "API model ID (--name)"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut state.model.form.name)
-                    .placeholder(t(lang, "the file's name"))
-                    .mono()
-                    .small()
-                    .w_fill();
-                ui.text(t(lang, "Exposed id in /v1/models and API requests."))
-                    .text_size(11.0)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Sampling profile (CLI)"))
-                    .text_sm()
-                    .font_medium();
-                let sp_opts = [
-                    (String::new(), t(lang, "auto").into_owned()),
-                    ("thinking".to_owned(), "thinking".to_owned()),
-                    ("thinking_coding".to_owned(), "thinking_coding".to_owned()),
-                ];
-                ui.select(&mut extra.sampling_profile, &sp_opts).w_fill();
-                ui.text(t(lang, "--sampling-profile for CLI launch."))
-                    .text_size(11.0)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Backend (CLI)")).text_sm().font_medium();
-                let be_opts = [
-                    (String::new(), t(lang, "auto (GPU default)").into_owned()),
-                    ("cuda".to_owned(), "cuda (GPU)".to_owned()),
-                    ("cpu_ref".to_owned(), "cpu_ref (CPU)".to_owned()),
-                ];
-                ui.select(&mut extra.backend, &be_opts).w_fill();
-                ui.text(t(lang, "GPU/CPU backend override (--backend)."))
-                    .text_size(11.0)
-                    .muted();
-            });
-
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(lang, "Extra --backend-opt (CLI)"))
-                    .text_sm()
-                    .font_medium();
-                ui.text_input(&mut extra.backend_opts)
-                    .placeholder("key=value, ...")
-                    .mono()
-                    .small()
-                    .w_fill();
-                ui.text(t(lang, "Additional backend key=value pairs."))
-                    .text_size(11.0)
-                    .muted();
-            });
-        });
-
-        ui.column().w_fill().gap(4).children(|ui| {
-            ui.text(t(lang, "Chat template kwargs (--chat-template-kwargs, CLI)"))
-                .text_sm()
-                .font_medium();
-            ui.text_input(&mut extra.chat_template_kwargs)
-                .placeholder(r#"{"enable_thinking":false}"#)
-                .mono()
-                .small()
-                .w_fill();
-        });
-    });
-}
-
-// ============================================================================
-// Gear Modal Dialog (for "Configure last" or `model_hub.rs` gear triggers)
-// ============================================================================
-
-fn render_gear_modal(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    palette: FlyxPalette,
-) {
-    let want_open = state.model.gear_modal.is_some();
-    let is_open = ui.is_dialog_open(GEAR_DIALOG_KEY);
-    if want_open && !is_open {
-        ui.open_dialog(GEAR_DIALOG_KEY);
-    } else if !want_open && is_open {
-        ui.close_dialog(GEAR_DIALOG_KEY);
-    }
-
-    let Some(mode) = state.model.gear_modal else {
-        return;
-    };
-    let lang = state.lang;
-    let target_model = if mode == ModelGearMode::Library {
-        state
-            .model
-            .selected_file
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| active_or_staged_model(state, local))
-    } else {
-        active_or_staged_model(state, local)
-    };
-    if !target_model.is_empty() && local.model_path_input != target_model {
-        local.model_path_input = target_model.clone();
-    }
-
-    if mode == ModelGearMode::Library {
-        if let Some(dr) = state.model.selected_drafter_companion.take()
-            && !dr.trim().is_empty()
-        {
-            state.model.form.spec = true;
-            state.model.form.draft_source = DraftSourceMode::Custom;
-            state.model.form.drafter = dr;
-            state.model.form.drafter_kind.clear();
-            state.model.form.draft_auto = false;
-        }
-        if let Some(mm) = state.model.selected_vision_companion.take()
-            && !mm.trim().is_empty()
-        {
-            state.model.form.vision = true;
-            state.model.form.vision_source = VisionSourceMode::Custom;
-            state.model.form.mmproj = mm;
-        }
-    }
-
-    let mut do_close = false;
-    let mut do_load: Option<LoadWant> = None;
-
-    ui.dialog(GEAR_DIALOG_KEY)
-        .title(t(lang, "Load settings"))
-        .children(|ui| {
-            ui.column()
-                .min_w(680)
-                .max_w(820)
-                .gap(12)
-                .children(|ui| {
-                    ui.scroll().w_fill().max_h(520).children(|ui| {
-                        render_load_config_panel(ui, state, local, palette, true);
-                    });
-
-                    ui.separator();
-                    ui.row()
-                        .w_fill()
-                        .justify_end()
-                        .gap(8)
-                        .children(|ui| {
-                            if ui.button(t(lang, "Cancel")).outline().small().clicked() {
-                                do_close = true;
-                            }
-                            let m = active_or_staged_model(state, local);
-                            let busy = state
-                                .telemetry
-                                .as_ref()
-                                .is_some_and(|t| t.load.state.is_busy());
-                            if ui
-                                .button(t(lang, "Load model"))
-                                .primary()
-                                .small()
-                                .icon(IconName::Play)
-                                .disabled(busy || m.is_empty())
-                                .clicked()
-                            {
-                                let loaded_want = state
-                                    .telemetry
-                                    .as_ref()
-                                    .and_then(|t| t.load.loaded.as_ref());
-                                do_load = Some(build_load_want_for_target(
-                                    &m,
-                                    loaded_want,
-                                    &state.model.form,
-                                ));
-                            }
-                        });
-                });
-        });
-
-    if ui.dialog_dismissed(GEAR_DIALOG_KEY) {
-        close_gear_modal(state, local);
-    } else if do_close {
-        close_gear_modal(state, local);
-        ui.close_dialog(GEAR_DIALOG_KEY);
-    } else if let Some(want) = do_load {
-        local.gear_stash = None;
-        state.model.gear_modal = None;
-        ui.close_dialog(GEAR_DIALOG_KEY);
-        dispatch_load_request(state, want, true);
-    }
-}
-
-fn close_gear_modal(state: &mut AppState, local: &mut ModelUiLocal) {
-    if state.model.gear_modal == Some(ModelGearMode::Again)
-        && let Some(stashed) = local.gear_stash.take()
-        && state
-            .telemetry
-            .as_ref()
-            .and_then(|t| t.load.loaded.as_ref())
-            .is_none()
-    {
-        state.model.form = stashed;
-    }
-    state.model.gear_modal = None;
-}
 
 // ============================================================================
 // 4. Library Sub-Tab Bar (On this machine | Hugging Face | LoRA)
@@ -4044,12 +1536,6 @@ fn render_library_section(
         .cached
         .as_ref()
         .map(|c| c.models.iter().filter(|m| is_standalone(m)).count())
-        .unwrap_or(0);
-    let local_lora_count = state
-        .model
-        .cached
-        .as_ref()
-        .map(|c| c.models.iter().filter(|m| m.kind == "lora").count())
         .unwrap_or(0);
 
     let prev_subtab = local.subtab;
@@ -4072,14 +1558,6 @@ fn render_library_section(
                     }
                     g.item(LibrarySubTab::Hub, "Hugging Face")
                         .icon(IconName::Globe);
-                    if local_lora_count > 0 {
-                        g.item(LibrarySubTab::Lora, "LoRA")
-                            .icon(IconName::Sparkle)
-                            .badge(local_lora_count);
-                    } else {
-                        g.item(LibrarySubTab::Lora, "LoRA")
-                            .icon(IconName::Sparkle);
-                    }
                 });
             });
 
@@ -4095,7 +1573,6 @@ fn render_library_section(
                     local.last_models_tab = Some(ModelsTab::Hub);
                     state.persist_store();
                 }
-                LibrarySubTab::Lora => {}
             }
         }
 
@@ -4105,9 +1582,6 @@ fn render_library_section(
             }
             LibrarySubTab::Hub => {
                 model_hub::render(ui, state);
-            }
-            LibrarySubTab::Lora => {
-                render_lora_tab(ui, state, local, palette);
             }
         }
     });
@@ -4664,8 +2138,9 @@ fn render_local_library(
             let want = build_load_want_for_target(&spec, loaded_want, &state.model.form);
             dispatch_load_request(state, want, true);
         } else {
-            local.configure_open = true;
+            state.model.selected_file = Some(spec);
             state.model.settings_tab = ModelSettingsTab::General;
+            state.model.gear_modal = Some(ModelGearMode::Library);
         }
     }
     if let Some((spec, kind)) = do_draft_entry {
@@ -4675,15 +2150,14 @@ fn render_local_library(
             .success();
     }
     if let Some(path) = do_vision_entry {
-        apply_vision_pick(state, local, path.clone());
+        apply_vision_pick(state, path.clone());
         ui.toast("Vision projector attached")
             .description(path)
             .success();
     }
     if let Some(path) = do_lora_entry {
-        attach_lora(state, local, path.clone(), String::new());
-        state.model.settings_tab = ModelSettingsTab::Lora;
-        local.configure_open = true;
+        state.model.form.lora.clone_from(&path);
+        show_settings(state, ModelSettingsTab::Lora);
         ui.toast("LoRA attached").description(path).success();
     }
     if let Some(name) = do_delete_cached {
@@ -5335,294 +2809,6 @@ fn render_folder_browser(
 }
 
 // ============================================================================
-// 4C. LoRA Library Sub-Tab (Local discovered LoRAs + Attached Editor + HF LoRAs)
-// ============================================================================
-
-fn render_lora_tab(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    local: &mut ModelUiLocal,
-    palette: FlyxPalette,
-) {
-    let lang = state.lang;
-    let tm = state.telemetry.clone();
-    let busy = tm.as_ref().is_some_and(|t| t.load.state.is_busy());
-    let win_paths = state
-        .model
-        .cached
-        .as_ref()
-        .map_or(cfg!(windows), |c| c.win_paths);
-
-    // Collect local/cached LoRA entries (deduped by path/name)
-    let mut local_loras: Vec<LocalModelEntry> = Vec::new();
-    if let Some(ref c) = state.model.cached {
-        for m in c.models.iter().filter(|m| m.kind == "lora") {
-            local_loras.push(m.clone());
-        }
-    }
-    if let Some(ref d) = state.model.dir_listing {
-        for m in d.models.iter().filter(|m| m.kind == "lora") {
-            if !local_loras
-                .iter()
-                .any(|x| x.name == m.name || (!m.path.is_empty() && same_path(&x.path, &m.path, win_paths)))
-            {
-                local_loras.push(m.clone());
-            }
-        }
-    }
-
-    let mut do_browse_lora = false;
-    let mut do_apply_reload = false;
-    let mut do_use_lora: Option<String> = None;
-    let mut do_clear_lora = false;
-    let mut do_delete_cached: Option<String> = None;
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // 1. Attached LoRA Editor Card
-        ui.column()
-            .w_fill()
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .p(14)
-            .gap(10)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Sparkle)
-                                .size(16)
-                                .text_color(palette.accent);
-                            ui.text(t(lang, "Attached LoRA adapters")).font_semibold();
-                        });
-
-                        ui.row().gap(6).items_center().children(|ui| {
-                            if !state.model.form.lora.trim().is_empty()
-                                && ui.button(t(lang, "Detach")).ghost().small().clicked()
-                            {
-                                do_clear_lora = true;
-                            }
-                            let target_model = active_or_staged_model(state, local);
-                            if !target_model.is_empty()
-                                && ui
-                                    .button(t(lang, "Apply & Reload"))
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Refresh)
-                                    .disabled(busy)
-                                    .clicked()
-                            {
-                                do_apply_reload = true;
-                            }
-                        });
-                    });
-
-                if let Some(active_lora) = tm
-                    .as_ref()
-                    .and_then(|t| t.load.loaded.as_ref())
-                    .and_then(|w| w.lora.as_deref())
-                    .filter(|s| !s.is_empty())
-                {
-                    ui.row()
-                        .w_fill()
-                        .p(8)
-                        .gap(8)
-                        .bg(palette.bg)
-                        .border(1, palette.border)
-                        .rounded(6)
-                        .items_center()
-                        .children(|ui| {
-                            ui.badge(t(lang, "serving")).success();
-                            ui.text(active_lora).text_sm().mono().w_fill().truncate();
-                        });
-                }
-
-                render_config_lora(ui, state, local, palette, &mut do_browse_lora);
-            });
-
-        // 2. Local Discovered LoRA Adapters Card
-        ui.column()
-            .w_fill()
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .p(14)
-            .gap(10)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(t(lang, "Local discovered LoRA adapters"))
-                            .font_semibold();
-                        ui.text(format!("{} found", local_loras.len()))
-                            .text_sm()
-                            .mono()
-                            .muted();
-                    });
-
-                if local_loras.is_empty() {
-                    ui.text(t(
-                        lang,
-                        "No LoRA adapters discovered in cached or local model folders yet.",
-                    ))
-                    .text_sm()
-                    .muted();
-                } else {
-                    ui.column()
-                        .w_fill()
-                        .bg(palette.bg)
-                        .border(1, palette.border)
-                        .rounded(6)
-                        .children(|ui| {
-                            for (idx, m) in local_loras.iter().enumerate() {
-                                if idx > 0 {
-                                    ui.separator();
-                                }
-                                let spec = if m.source == "hub" {
-                                    m.name.clone()
-                                } else if !m.path.is_empty() {
-                                    m.path.clone()
-                                } else {
-                                    m.name.clone()
-                                };
-                                let attached = state.model.form.lora.trim() == spec.trim();
-                                let confirming =
-                                    local.confirm_delete_name.as_deref() == Some(m.name.as_str());
-                                ui.key(("lora-local", &m.name, idx), |ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .px(12)
-                                        .py(8)
-                                        .gap(8)
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.column().w_fill().gap(2).children(|ui| {
-                                                ui.row().gap(6).items_center().children(|ui| {
-                                                    ui.text(if m.source == "hub" {
-                                                        m.name.as_str()
-                                                    } else {
-                                                        base_name(
-                                                            trim_trailing_sep(&spec, win_paths),
-                                                            win_paths,
-                                                        )
-                                                    })
-                                                    .font_medium();
-                                                    if m.source == "hub" {
-                                                        ui.badge(t(lang, "cached")).success();
-                                                    } else {
-                                                        ui.badge(t(lang, "local"));
-                                                    }
-                                                    if m.size > 0 {
-                                                        ui.text(gb_bytes(m.size))
-                                                            .text_sm()
-                                                            .mono()
-                                                            .muted();
-                                                    }
-                                                });
-                                                ui.text(&spec)
-                                                    .text_size(11.5)
-                                                    .mono()
-                                                    .muted()
-                                                    .truncate()
-                                                    .w_fill();
-                                            });
-
-                                            ui.row().gap(6).items_center().children(|ui| {
-                                                if attached {
-                                                    ui.badge(t(lang, "Attached")).success();
-                                                } else if ui
-                                                    .button(t(lang, "Attach"))
-                                                    .primary()
-                                                    .small()
-                                                    .clicked()
-                                                {
-                                                    do_use_lora = Some(spec);
-                                                }
-
-                                                if m.source == "hub" {
-                                                    if confirming {
-                                                        if ui
-                                                            .button(t(lang, "Confirm"))
-                                                            .danger()
-                                                            .small()
-                                                            .clicked()
-                                                        {
-                                                            do_delete_cached = Some(m.name.clone());
-                                                        }
-                                                        if ui
-                                                            .button(t(lang, "Cancel"))
-                                                            .ghost()
-                                                            .small()
-                                                            .clicked()
-                                                        {
-                                                            local.confirm_delete_name = None;
-                                                        }
-                                                    } else if ui
-                                                        .button(t(lang, "Delete"))
-                                                        .ghost()
-                                                        .small()
-                                                        .icon(IconName::Trash)
-                                                        .icon_only()
-                                                        .tooltip(t(
-                                                            lang,
-                                                            "Delete from Hugging Face cache",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        local.confirm_delete_name =
-                                                            Some(m.name.clone());
-                                                    }
-                                                }
-                                            });
-                                        });
-                                });
-                            }
-                        });
-                }
-            });
-
-        // 3. Hugging Face LoRA Discovery (unified via `model_hub::render_lora_hub`)
-        model_hub::render_lora_hub(ui, state);
-    });
-
-    if do_browse_lora {
-        ui.show_file_dialog(
-            FILE_DIALOG_LORA,
-            FileDialog::open_folder().title("Select PEFT LoRA adapter folder"),
-        );
-    }
-    if do_clear_lora {
-        state.model.form.lora.clear();
-        local.extra.lora_entries.clear();
-    }
-    if let Some(lora_spec) = do_use_lora {
-        attach_lora(state, local, lora_spec.clone(), String::new());
-        ui.toast("LoRA attached")
-            .description(lora_spec)
-            .success();
-    }
-    if do_apply_reload {
-        let model_name = active_or_staged_model(state, local);
-        let loaded_want = state
-            .telemetry
-            .as_ref()
-            .and_then(|t| t.load.loaded.as_ref());
-        let want = build_load_want_for_target(&model_name, loaded_want, &state.model.form);
-        dispatch_load_request(state, want, true);
-    }
-    if let Some(name) = do_delete_cached {
-        local.confirm_delete_name = None;
-        state.send_cmd(WorkerCommand::DeleteCached { name });
-    }
-}
-
-// ============================================================================
 // Unit Tests
 // ============================================================================
 
@@ -5740,11 +2926,9 @@ mod tests {
     #[test]
     fn cli_command_preview_minimal_and_full_flags() {
         let default_want = build_load_want("org/qwen:Q4_K_M", &LoadFormState::default(), false);
-        let extra = ExtraCliOptions::default();
 
         let sh_min = build_cli_command(
             &default_want,
-            &extra,
             ShellKind::Bash,
             "http://127.0.0.1:8080",
         );
@@ -5752,7 +2936,6 @@ mod tests {
 
         let ps_min = build_cli_command(
             &default_want,
-            &extra,
             ShellKind::PowerShell,
             "http://127.0.0.1:9090",
         );
@@ -5786,18 +2969,9 @@ mod tests {
             ..Default::default()
         };
         let full_want = build_load_want("/models/my model.gguf", &full_form, true);
-        let full_extra = ExtraCliOptions {
-            kv_method: "strata".into(),
-            sampling_profile: "thinking_coding".into(),
-            chat_template_kwargs: r#"{"enable_thinking":false}"#.into(),
-            backend_opts: "foo=bar".into(),
-            backend: "cuda".into(),
-            lora_entries: Vec::new(),
-        };
 
         let sh_full = build_cli_command(
             &full_want,
-            &full_extra,
             ShellKind::Bash,
             "http://127.0.0.1:8080",
         );
@@ -5807,7 +2981,6 @@ mod tests {
         assert!(sh_full.contains("--kv fp8"));
         assert!(sh_full.contains("--kv-ram 4"));
         assert!(sh_full.contains("--kv-gpu 8192"));
-        assert!(sh_full.contains("--kv-method strata"));
         assert!(sh_full.contains("--vram-reserve 1.5"));
         assert!(sh_full.contains("--ram-reserve 2"));
         assert!(sh_full.contains("--drafter dflash2"));
@@ -5822,10 +2995,6 @@ mod tests {
         assert!(sh_full.contains("--vision-device gpu"));
         assert!(sh_full.contains("--vision-quant nvfp4"));
         assert!(sh_full.contains("--vision-max-tokens 256"));
-        assert!(sh_full.contains("--sampling-profile thinking_coding"));
-        assert!(sh_full.contains("--chat-template-kwargs '{\"enable_thinking\":false}'"));
-        assert!(sh_full.contains("--backend cuda"));
-        assert!(sh_full.contains("--backend-opt foo=bar"));
         assert!(sh_full.contains("--name qwen-coder"));
         assert!(!sh_full.contains("--port"));
     }
@@ -5842,7 +3011,6 @@ mod tests {
 
         let ps_cmd = build_cli_command(
             &want,
-            &ExtraCliOptions::default(),
             ShellKind::PowerShell,
             "http://127.0.0.1:8080",
         );

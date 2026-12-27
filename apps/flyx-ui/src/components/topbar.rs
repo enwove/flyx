@@ -148,6 +148,8 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
     let tm = state.telemetry.as_ref();
     let phase = display_phase(tm);
     let offline = state.offline;
+    let failed = phase == DisplayPhase::None
+        && tm.is_some_and(|t| t.load.state == LoadStateKind::Failed && t.model.id.is_none());
 
     let chip_name = tm
         .and_then(|t| t.model.id.as_deref().or(t.load.target.as_deref()))
@@ -157,6 +159,8 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
 
     let (tone, badge_label) = if offline {
         (Tone::Bad, t(lang, "Offline").into_owned())
+    } else if failed {
+        (Tone::Bad, t(lang, "Failed").into_owned())
     } else {
         let tone = match phase.tone() {
             PhaseTone::Ok => Tone::Ok,
@@ -187,7 +191,7 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
         (tone, format!("{}{}", t(lang, phase.label()), suffix))
     };
 
-    let show_badge = offline || phase != DisplayPhase::None;
+    let show_badge = offline || failed || phase != DisplayPhase::None;
 
     let (_, trigger) = ui
         .row()

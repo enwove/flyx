@@ -6,7 +6,7 @@
 
 use crate::api::types::{
     AutoOrF64, AutoOrU32, CtxSetting, FileFit, FileFitKind, HubCompanionFile, HubFlyxTier,
-    HubGgufFile, HubLoraAdapter, HubLoraRepoItem, HubRepoFiles, HubSearchItem, KnownDrafter,
+    HubGgufFile, HubRepoFiles, HubSearchItem, KnownDrafter,
     LoadStateKind, LoadWant, TelemetrySnapshot,
 };
 use crate::api::worker::{RequestSeq, WorkerCommand};
@@ -39,16 +39,8 @@ const HUB_SORTS: &[(&str, &str)] = &[
 
 const FILE_DRAFTER_KINDS: &[&str] = &["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HubBrowserMode {
-    #[default]
-    Models,
-    Loras,
-}
-
 #[derive(Debug, Default)]
 struct HubUiLocal {
-    mode: HubBrowserMode,
     server_url_seen: String,
     hub_config_requested: bool,
     last_endpoint_seen: Option<String>,
@@ -58,11 +50,6 @@ struct HubUiLocal {
     accumulated_models: Vec<HubSearchItem>,
     last_repo_seq_applied: RequestSeq,
     pending_quant_select: Option<String>,
-    initial_lora_key: Option<String>,
-    last_lora_seq_applied: RequestSeq,
-    appending_loras: bool,
-    accumulated_loras: Vec<HubLoraRepoItem>,
-    lora_next_cursor: Option<String>,
 }
 
 thread_local! {
@@ -108,7 +95,6 @@ pub struct FitBadge {
 /// Main entry point for the Hugging Face Hub browser and inspector.
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     let palette = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
 
     sync_hub_local_state(state);
 
@@ -126,8 +112,6 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         state.send_cmd(WorkerCommand::GetHubConfig);
     }
 
-    let mut mode = HUB_UI.with(|cell| cell.borrow().mode);
-
     ui.column().w_fill().gap(12).children(|ui| {
         // 1. Live download / model load progress banner (when fetching or loading)
         render_active_fetch_banner(ui, state, palette);
@@ -135,701 +119,12 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         // 2. HF Mirror & Endpoint status bar + inline collapsible editor
         render_hub_endpoint_bar(ui, state, palette);
 
-        // 3. Mode switcher header (Models & Drafters vs LoRA Adapters)
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .gap(10)
-            .children(|ui| {
-                ui.segmented(&mut mode).small().children(|g| {
-                    g.item(HubBrowserMode::Models, t(lang, "Models & Drafters"))
-                        .icon(IconName::Layers);
-                    g.item(HubBrowserMode::Loras, t(lang, "LoRA Adapters"))
-                        .icon(IconName::Sparkle);
-                });
-
-                if !state.model.form.lora.trim().is_empty() && mode == HubBrowserMode::Models {
-                    let attached = state.model.form.lora.trim().to_owned();
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.badge(format!("LoRA: {}", base_name(&attached, cfg!(windows))))
-                            .primary()
-                            .tooltip(format!("Attached LoRA adapter: {attached}"));
-                    });
-                }
-            });
-
-        HUB_UI.with(|cell| {
-            cell.borrow_mut().mode = mode;
-        });
-
-        match mode {
-            HubBrowserMode::Models => {
-                if state.model.selected_repo.is_some() {
-                    render_repo_inspector(ui, state, palette);
-                } else {
-                    ensure_initial_hub_browse(state);
-                    render_hub_search_browser(ui, state, palette);
-                }
-            }
-            HubBrowserMode::Loras => {
-                render_lora_hub(ui, state);
-            }
-        }
-    });
-}
-
-/// Reusable Hugging Face LoRA adapter browser and `adapter_config.json` inspector.
-///
-/// Called directly by `render()` when in LoRA mode and reusable from the Model
-/// page's LoRA settings tab.
-pub fn render_lora_hub(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
-
-    sync_lora_local_state(state);
-
-    let active_model_name = active_model_spec(state);
-
-    // Auto-trigger initial LoRA lookup when opening with an active model or typed base.
-    let should_auto_lora = HUB_UI.with(|cell| {
-        let local = cell.borrow();
-        let target_key = if !state.model.lora_base_input.trim().is_empty() {
-            Some(format!("base:{}", state.model.lora_base_input.trim()))
+        if state.model.selected_repo.is_some() {
+            render_repo_inspector(ui, state, palette);
         } else {
-            active_model_name
-                .as_deref()
-                .map(|m| format!("model:{m}"))
-        };
-        match target_key {
-            Some(key)
-                if !state.offline
-                    && !state.model.lora_loading
-                    && state.model.loras.is_none()
-                    && local.initial_lora_key.as_deref() != Some(key.as_str()) =>
-            {
-                Some(key)
-            }
-            _ => None,
+            ensure_initial_hub_browse(state);
+            render_hub_search_browser(ui, state, palette);
         }
-    });
-    if let Some(key) = should_auto_lora {
-        HUB_UI.with(|cell| {
-            cell.borrow_mut().initial_lora_key = Some(key);
-        });
-        trigger_lora_search(state, false);
-    }
-
-    let mut run_search = false;
-    let mut use_active_model = false;
-    let mut load_more_loras = false;
-    let mut toggle_repo: Option<String> = None;
-    let mut retry_inspect: Option<String> = None;
-    let mut attach_lora: Option<String> = None;
-    let mut clear_lora = false;
-    let mut reload_with_lora: Option<LoadWant> = None;
-    let mut go_lora_settings = false;
-
-    let endpoint = active_hub_endpoint(state);
-    let now_s = current_timestamp_s(state);
-    let attached_lora = state.model.form.lora.trim().to_owned();
-    let loaded_want = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.load.loaded.clone());
-    let load_busy = state
-        .telemetry
-        .as_ref()
-        .is_some_and(|tm| tm.load.state.is_busy());
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // Attached LoRA summary bar (when an adapter has been attached)
-        if !attached_lora.is_empty() {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(10)
-                .gap(10)
-                .bg(palette.ok_bg())
-                .border(1, palette.hint_ok_border())
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Sparkle).size(16).text_color(palette.ok);
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text(t(lang, "Attached LoRA adapter"))
-                            .text_sm()
-                            .font_semibold();
-                        ui.text(&attached_lora)
-                            .text_sm()
-                            .mono()
-                            .selectable()
-                            .w_fill();
-                    });
-                    if let Some(ref lw) = loaded_want
-                        && ui
-                            .button(t(lang, "Reload with LoRA"))
-                            .primary()
-                            .small()
-                            .icon(IconName::Refresh)
-                            .disabled(load_busy)
-                            .clicked()
-                    {
-                        let mut next = lw.clone();
-                        next.lora = Some(attached_lora.clone());
-                        reload_with_lora = Some(next);
-                    }
-                    if ui
-                        .button(t(lang, "LoRA settings"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Wrench)
-                        .clicked()
-                    {
-                        go_lora_settings = true;
-                    }
-                    if ui
-                        .button(t(lang, "Clear"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .tooltip(t(lang, "Detach LoRA adapter"))
-                        .clicked()
-                    {
-                        clear_lora = true;
-                    }
-                });
-        }
-
-        // LoRA base model search bar
-        ui.column()
-            .w_fill()
-            .p(14)
-            .gap(10)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Sparkle)
-                                .size(16)
-                                .text_color(palette.accent);
-                            ui.heading(t(lang, "Hugging Face LoRA Adapters"));
-                        });
-                        if let Some(ref resp) = state.model.loras
-                            && let Some(ref base) = resp.base
-                            && !base.is_empty()
-                        {
-                            let from_txt = resp
-                                .from
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(|f| format!(" ({f})"))
-                                .unwrap_or_default();
-                            ui.badge(format!("Base: {base}{from_txt}")).primary();
-                        }
-                    });
-
-                ui.row()
-                    .w_fill()
-                    .gap(8)
-                    .items_center()
-                    .children(|ui| {
-                        let placeholder = match active_model_name.as_deref() {
-                            Some(m) => format!("Base model repo (org/name) — blank uses {m}"),
-                            None => "Base model repo on Hugging Face (e.g. Qwen/Qwen3-8B)"
-                                .to_owned(),
-                        };
-                        let inp = ui
-                            .text_input(&mut state.model.lora_base_input)
-                            .placeholder(placeholder)
-                            .icon(IconName::Search)
-                            .clearable()
-                            .w_fill()
-                            .response();
-                        if inp.submitted() {
-                            run_search = true;
-                        }
-                        if ui
-                            .button(t(lang, "Find LoRAs"))
-                            .primary()
-                            .icon(IconName::Search)
-                            .loading(state.model.lora_loading)
-                            .clicked()
-                        {
-                            run_search = true;
-                        }
-                        if active_model_name.is_some()
-                            && !state.model.lora_base_input.trim().is_empty()
-                            && ui
-                                .button(t(lang, "Use active model"))
-                                .outline()
-                                .small()
-                                .clicked()
-                        {
-                            use_active_model = true;
-                        }
-                    });
-
-                ui.text(t(
-                    lang,
-                    "Click a repository to inspect up to 32 adapter_config.json folders in memory without downloading weights.",
-                ))
-                .text_sm()
-                .muted()
-                .w_fill();
-            });
-
-        // Error state
-        if let Some(ref err) = state.model.lora_error {
-            ui.row()
-                .w_fill()
-                .p(12)
-                .gap(10)
-                .bg(palette.hint_bad_bg())
-                .border(1, palette.hint_bad_border())
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Warning)
-                        .size(16)
-                        .text_color(palette.bad);
-                    ui.text(t_err(lang, err)).w_fill();
-                    if ui
-                        .button(t(lang, "Retry"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
-                        run_search = true;
-                    }
-                });
-        }
-
-        // Results list
-        let items: Vec<HubLoraRepoItem> =
-            HUB_UI.with(|cell| cell.borrow().accumulated_loras.clone());
-        let next_cursor: Option<String> =
-            HUB_UI.with(|cell| cell.borrow().lora_next_cursor.clone());
-
-        if state.model.lora_loading && items.is_empty() {
-            ui.row()
-                .w_fill()
-                .p(20)
-                .gap(10)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.spinner().size(16);
-                    ui.text(t(lang, "Searching Hugging Face for compatible LoRA adapters…"))
-                        .muted();
-                });
-        } else if items.is_empty() && state.model.lora_error.is_none() {
-            let desc = if state.model.loras.is_some() {
-                "No LoRA adapters were found for this base model. Try entering another Hugging Face base repo (org/name)."
-            } else if active_model_name.is_none() {
-                "Enter a Hugging Face base model repository (org/name) above, or load a model first to discover matching LoRA adapters."
-            } else {
-                "Press Find LoRAs to query compatible PEFT LoRA repositories on Hugging Face."
-            };
-            ui.column()
-                .w_fill()
-                .p(24)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .children(|ui| {
-                    ui.empty(t(lang, "No LoRA adapters shown"))
-                        .icon(IconName::Sparkle)
-                        .description(t(lang, desc));
-                });
-        } else if !items.is_empty() {
-            let expanded_repo = state.model.expanded_lora_repo.clone();
-            let detail_loading = state.model.lora_detail_loading;
-            let detail = state.model.lora_detail.clone();
-
-            ui.column().w_fill().gap(8).children(|ui| {
-                for item in &items {
-                    let is_expanded = expanded_repo.as_deref() == Some(item.id.as_str());
-                    let (author, short) = split_repo_id(&item.id);
-                    let updated = item
-                        .updated
-                        .as_deref()
-                        .map(|ts| ago_iso(ts, now_s))
-                        .unwrap_or_default();
-
-                    ui.key(("lora-repo", &item.id), |ui| {
-                        ui.column()
-                            .w_fill()
-                            .p(12)
-                            .gap(8)
-                            .bg(palette.surface)
-                            .border(
-                                1,
-                                if is_expanded {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                },
-                            )
-                            .rounded(8)
-                            .children(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .gap(10)
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.column().w_fill().gap(3).children(|ui| {
-                                            ui.row()
-                                                .w_fill()
-                                                .gap(8)
-                                                .items_center()
-                                                .children(|ui| {
-                                                    ui.text(short).font_semibold();
-                                                    ui.text(author).text_sm().muted();
-                                                    if item.cached {
-                                                        ui.badge(t(lang, "Downloaded")).primary();
-                                                    }
-                                                    if item.gated {
-                                                        ui.badge(t(lang, "Gated")).warning();
-                                                    }
-                                                });
-                                            ui.row()
-                                                .gap(12)
-                                                .items_center()
-                                                .children(|ui| {
-                                                    ui.row().gap(4).items_center().children(|ui| {
-                                                        ui.icon(IconName::Download)
-                                                            .size(12)
-                                                            .text_color(palette.muted);
-                                                        ui.text(compact_count(Some(
-                                                            item.downloads,
-                                                        )))
-                                                        .text_sm()
-                                                        .mono()
-                                                        .muted();
-                                                    });
-                                                    ui.row().gap(4).items_center().children(|ui| {
-                                                        ui.icon(IconName::Star)
-                                                            .size(12)
-                                                            .text_color(palette.muted);
-                                                        ui.text(compact_count(Some(item.likes)))
-                                                            .text_sm()
-                                                            .mono()
-                                                            .muted();
-                                                    });
-                                                    if !updated.is_empty() {
-                                                        ui.text(updated).text_sm().muted();
-                                                    }
-                                                });
-                                        });
-
-                                        if ui
-                                            .button(t(lang, "Open on Hugging Face"))
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::ExternalLink)
-                                            .icon_only()
-                                            .tooltip(t(lang, "Open repository on Hugging Face"))
-                                            .clicked()
-                                        {
-                                            let url = format!(
-                                                "{}/{}",
-                                                safe_hub_origin(Some(&endpoint)),
-                                                item.id
-                                            );
-                                            if let Err(e) = open_external_url(&url) {
-                                                ui.copy_text(&url);
-                                                ui.toast("Copied Hugging Face URL")
-                                                    .description(e)
-                                                    .warning();
-                                            }
-                                        }
-
-                                        let btn_label = if is_expanded {
-                                            t(lang, "Hide adapters")
-                                        } else {
-                                            t(lang, "Inspect adapters")
-                                        };
-                                        let btn_icon = if is_expanded {
-                                            IconName::ChevronUp
-                                        } else {
-                                            IconName::ChevronDown
-                                        };
-                                        if ui
-                                            .button(btn_label)
-                                            .outline()
-                                            .small()
-                                            .icon(btn_icon)
-                                            .clicked()
-                                        {
-                                            toggle_repo = Some(item.id.clone());
-                                        }
-                                    });
-
-                                if is_expanded {
-                                    ui.separator();
-                                    render_lora_adapter_folders(
-                                        ui,
-                                        palette,
-                                        lang,
-                                        &item.id,
-                                        detail_loading,
-                                        detail.as_ref(),
-                                        &attached_lora,
-                                        &mut attach_lora,
-                                        &mut retry_inspect,
-                                    );
-                                }
-                            });
-                    });
-                }
-
-                if next_cursor.is_some() {
-                    ui.row()
-                        .w_fill()
-                        .justify_between()
-                        .items_center()
-                        .pt(4)
-                        .children(|ui| {
-                            ui.text(format!("Showing {} LoRA repositories", items.len()))
-                                .text_sm()
-                                .muted();
-                            if ui
-                                .button(t(lang, "Load more"))
-                                .outline()
-                                .small()
-                                .icon(IconName::ChevronDown)
-                                .loading(state.model.lora_loading)
-                                .clicked()
-                            {
-                                load_more_loras = true;
-                            }
-                        });
-                }
-            });
-        }
-    });
-
-    if use_active_model {
-        state.model.lora_base_input.clear();
-        trigger_lora_search(state, false);
-    } else if run_search {
-        trigger_lora_search(state, false);
-    } else if load_more_loras {
-        trigger_lora_search(state, true);
-    }
-
-    if let Some(repo_id) = toggle_repo {
-        if state.model.expanded_lora_repo.as_deref() == Some(repo_id.as_str()) {
-            state.model.expanded_lora_repo = None;
-        } else {
-            inspect_lora_repo(state, repo_id);
-        }
-    }
-
-    if let Some(repo_id) = retry_inspect {
-        inspect_lora_repo(state, repo_id);
-    }
-
-    if let Some(adapter_name) = attach_lora {
-        state.model.form.lora = adapter_name.clone();
-        ui.toast(t(lang, "LoRA adapter attached"))
-            .description(format!(
-                "{adapter_name} — reload the current model or load a model from Hub to apply it."
-            ))
-            .success();
-    }
-
-    if clear_lora {
-        state.model.form.lora.clear();
-    }
-
-    if let Some(want) = reload_with_lora {
-        dispatch_load_model(ui, state, want);
-    }
-
-    if go_lora_settings {
-        state.model.view = ModelView::Current;
-        state.model.settings_tab = ModelSettingsTab::Lora;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_lora_adapter_folders(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    repo_id: &str,
-    loading: bool,
-    detail: Option<&crate::api::types::HubLoraInspectResponse>,
-    attached_lora: &str,
-    attach_lora: &mut Option<String>,
-    retry_inspect: &mut Option<String>,
-) {
-    if loading {
-        ui.row().py(8).gap(8).items_center().children(|ui| {
-            ui.spinner().size(14);
-            ui.text(t(lang, "Inspecting adapter_config.json folders…"))
-                .text_sm()
-                .muted();
-        });
-        return;
-    }
-
-    let Some(detail) = detail.filter(|d| d.repo.eq_ignore_ascii_case(repo_id)) else {
-        ui.row()
-            .w_fill()
-            .py(6)
-            .gap(8)
-            .items_center()
-            .children(|ui| {
-                ui.text(t(
-                    lang,
-                    "Could not inspect adapter folders for this repository.",
-                ))
-                .text_sm()
-                .text_color(palette.bad)
-                .w_fill();
-                if ui
-                    .button(t(lang, "Retry"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Refresh)
-                    .clicked()
-                {
-                    *retry_inspect = Some(repo_id.to_owned());
-                }
-            });
-        return;
-    };
-
-    if detail.adapters.is_empty() {
-        ui.text(t(lang, "No adapter_config.json found in this repository."))
-            .text_sm()
-            .muted();
-        return;
-    }
-
-    ui.column().w_fill().gap(6).children(|ui| {
-        for adapter in detail.adapters.iter().take(32) {
-            render_single_lora_adapter_row(ui, palette, lang, adapter, attached_lora, attach_lora);
-        }
-    });
-}
-
-fn render_single_lora_adapter_row(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    adapter: &HubLoraAdapter,
-    attached_lora: &str,
-    attach_lora: &mut Option<String>,
-) {
-    let incompatible = adapter.why.as_deref().filter(|s| !s.is_empty());
-    let is_attached = !attached_lora.is_empty() && attached_lora == adapter.name;
-    let folder_title = if adapter.folder.is_empty() {
-        t(lang, "(top folder)").into_owned()
-    } else {
-        adapter.folder.clone()
-    };
-    let alpha_label = format_lora_alpha(adapter.rank, adapter.scale);
-    let module_list = if !adapter.targets.is_empty() {
-        adapter.targets.join(", ")
-    } else {
-        adapter.linears.join(", ")
-    };
-
-    ui.key(("lora-adapter", &adapter.name), |ui| {
-        ui.row()
-            .w_fill()
-            .p(10)
-            .gap(10)
-            .bg(if is_attached {
-                palette.ok_bg()
-            } else {
-                palette.bg
-            })
-            .border(
-                1,
-                if is_attached {
-                    palette.hint_ok_border()
-                } else {
-                    palette.border
-                },
-            )
-            .rounded(6)
-            .items_center()
-            .children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text(&folder_title).font_medium().mono();
-                        if let Some(r) = adapter.rank {
-                            ui.badge(format!("r{r}"));
-                        }
-                        if let Some(ref alpha) = alpha_label {
-                            ui.badge(alpha).primary();
-                        }
-                        if let Some(sz) = adapter.size.filter(|&s| s > 0) {
-                            ui.badge(gb_bytes(sz));
-                        }
-                        if adapter.layers > 0 {
-                            ui.badge(format!("{} layers", adapter.layers));
-                        }
-                    });
-
-                    if let Some(reason) = incompatible {
-                        ui.text(format!("{}: {reason}", t(lang, "Cannot load")))
-                            .text_sm()
-                            .text_color(palette.bad)
-                            .w_fill();
-                    } else {
-                        let mut meta_parts = Vec::new();
-                        if !module_list.is_empty() {
-                            meta_parts.push(format!("Targets: {module_list}"));
-                        }
-                        if let Some(ref base) = adapter.base
-                            && !base.is_empty()
-                        {
-                            meta_parts.push(format!("Trained on {base}"));
-                        }
-                        if !meta_parts.is_empty() {
-                            ui.text(meta_parts.join("  ·  "))
-                                .text_sm()
-                                .muted()
-                                .w_fill();
-                        }
-                    }
-                });
-
-                if incompatible.is_none() {
-                    let btn = if is_attached {
-                        ui.button(t(lang, "Attached"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Check)
-                            .disabled(true)
-                    } else {
-                        ui.button(t(lang, "Attach LoRA"))
-                            .primary()
-                            .small()
-                            .icon(IconName::Plus)
-                    };
-                    if btn.clicked() {
-                        *attach_lora = Some(adapter.name.clone());
-                    }
-                }
-            });
     });
 }
 
@@ -3032,11 +2327,7 @@ fn sync_hub_local_state(state: &mut AppState) {
             local.last_endpoint_seen = None;
             local.initial_search_sent = false;
             local.accumulated_models.clear();
-            local.accumulated_loras.clear();
-            local.lora_next_cursor = None;
-            local.initial_lora_key = None;
             local.appending_search = false;
-            local.appending_loras = false;
         }
 
         // Detect endpoint change from POST /v1/hub/config and re-run active queries.
@@ -3108,42 +2399,6 @@ fn sync_hub_local_state(state: &mut AppState) {
             state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
         }
     }
-}
-
-fn sync_lora_local_state(state: &mut AppState) {
-    HUB_UI.with(|cell| {
-        let mut local = cell.borrow_mut();
-
-        if local.server_url_seen != state.server_url {
-            local.server_url_seen = state.server_url.clone();
-            local.accumulated_loras.clear();
-            local.lora_next_cursor = None;
-            local.initial_lora_key = None;
-            local.appending_loras = false;
-        }
-
-        if !state.model.lora_loading
-            && let Some(ref resp) = state.model.loras
-        {
-            if state.model.lora_seq != local.last_lora_seq_applied {
-                local.last_lora_seq_applied = state.model.lora_seq;
-                local.lora_next_cursor = resp.next_cursor.clone();
-                if local.appending_loras {
-                    for item in &resp.models {
-                        if !local.accumulated_loras.iter().any(|x| x.id == item.id) {
-                            local.accumulated_loras.push(item.clone());
-                        }
-                    }
-                    local.appending_loras = false;
-                } else {
-                    local.accumulated_loras = resp.models.clone();
-                }
-            } else if local.accumulated_loras.is_empty() && !resp.models.is_empty() {
-                local.accumulated_loras = resp.models.clone();
-                local.lora_next_cursor = resp.next_cursor.clone();
-            }
-        }
-    });
 }
 
 fn ensure_initial_hub_browse(state: &mut AppState) {
@@ -3241,64 +2496,6 @@ fn open_hub_repo(state: &mut AppState, spec: ParsedHubSpec) {
     });
 
     state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
-}
-
-fn trigger_lora_search(state: &mut AppState, append_more: bool) {
-    let endpoint = active_hub_endpoint(state);
-    let cursor = if append_more {
-        let next = HUB_UI.with(|cell| cell.borrow().lora_next_cursor.clone());
-        match next.filter(|s| !s.is_empty()) {
-            Some(c) => c,
-            None => return,
-        }
-    } else {
-        String::new()
-    };
-
-    let raw_base = state.model.lora_base_input.trim();
-    let base = if raw_base.is_empty() {
-        None
-    } else {
-        Some(
-            parse_hub_spec(raw_base, Some(&endpoint))
-                .map(|s| s.repo)
-                .unwrap_or_else(|| raw_base.to_owned()),
-        )
-    };
-    let model = if base.is_none() {
-        active_model_spec(state)
-    } else {
-        None
-    };
-
-    let seq = state.next_request_seq();
-    state.model.lora_seq = seq;
-    state.model.lora_loading = true;
-    state.model.lora_error = None;
-    if !append_more {
-        state.model.expanded_lora_repo = None;
-        state.model.lora_detail = None;
-    }
-
-    HUB_UI.with(|cell| {
-        cell.borrow_mut().appending_loras = append_more;
-    });
-
-    state.send_cmd(WorkerCommand::HubLoras {
-        seq,
-        base,
-        model,
-        cursor,
-    });
-}
-
-fn inspect_lora_repo(state: &mut AppState, repo_spec: String) {
-    let seq = state.next_request_seq();
-    state.model.expanded_lora_repo = Some(repo_spec.clone());
-    state.model.lora_detail_seq = seq;
-    state.model.lora_detail_loading = true;
-    state.model.lora_detail = None;
-    state.send_cmd(WorkerCommand::HubLoraInspect { seq, repo_spec });
 }
 
 fn dispatch_load_model(ui: &mut Ui<'_>, state: &mut AppState, want: LoadWant) {
@@ -3529,22 +2726,6 @@ pub fn format_quant_label(quant: &str, fallback_name: &str) -> String {
         return sel.trim().to_owned();
     }
     base_name(before_at, false).to_owned()
-}
-
-/// Formats LoRA `alpha` / `scale` from `HubLoraAdapter` fields (`scale = lora_alpha / r`).
-pub fn format_lora_alpha(rank: Option<u32>, scale: Option<f64>) -> Option<String> {
-    let s = scale.filter(|v| v.is_finite() && *v > 0.0)?;
-    if let Some(r) = rank.filter(|&r| r > 0) {
-        let alpha = s * (r as f64);
-        let rounded = alpha.round();
-        if (alpha - rounded).abs() < 1e-4 {
-            Some(format!("alpha {}", rounded as u64))
-        } else {
-            Some(format!("alpha {alpha:.1}"))
-        }
-    } else {
-        Some(format!("scale {s:.2}"))
-    }
 }
 
 /// Computes GPU memory budget `(budget_bytes, reserve_bytes)` from live telemetry.
@@ -3943,7 +3124,7 @@ fn repo_kind_badge(item: &HubSearchItem) -> (&'static str, Tone) {
     }
 }
 
-fn active_hub_endpoint(state: &AppState) -> String {
+pub(super) fn active_hub_endpoint(state: &AppState) -> String {
     state
         .model
         .hub_config
@@ -3954,7 +3135,7 @@ fn active_hub_endpoint(state: &AppState) -> String {
         .unwrap_or_else(|| DEFAULT_HF_ORIGIN.to_owned())
 }
 
-fn active_model_spec(state: &AppState) -> Option<String> {
+pub(super) fn active_model_spec(state: &AppState) -> Option<String> {
     state
         .telemetry
         .as_ref()
@@ -4230,16 +3411,12 @@ mod tests {
     }
 
     #[test]
-    fn formats_quant_labels_drafter_labels_and_lora_alpha() {
+    fn formats_quant_and_drafter_labels() {
         assert_eq!(format_quant_label("Q4_K_M", "org/repo:Q4_K_M"), "Q4_K_M");
         assert_eq!(format_quant_label("", "org/repo:tier-nvfp4.flyx@rev1"), "tier-nvfp4.flyx");
         assert_eq!(drafter_label("dflash2"), "DFlash2");
         assert_eq!(drafter_label("eagle4"), "EAGLE-4");
         assert_eq!(drafter_label("mtp"), "MTP");
-        assert_eq!(format_lora_alpha(Some(16), Some(2.0)).as_deref(), Some("alpha 32"));
-        assert_eq!(format_lora_alpha(Some(8), Some(1.5)).as_deref(), Some("alpha 12"));
-        assert_eq!(format_lora_alpha(None, Some(2.0)).as_deref(), Some("scale 2.00"));
-        assert_eq!(format_lora_alpha(Some(16), None), None);
     }
 
     #[test]

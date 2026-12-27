@@ -11,6 +11,21 @@ export default {
     "Minimize": "Réduire", "Maximize": "Agrandir", "Restore": "Restaurer",
 
     // The model page.
+    "Open a file…": "Ouvrir un fichier…",
+    "Browse…": "Parcourir…",
+    "checking the file": "vérification du fichier",
+    "The model being served keeps answering meanwhile.": "Le modèle en service continue de répondre pendant ce temps.",
+    "A change takes effect when the model is reloaded.": "Les changements s’appliquent au rechargement du modèle.",
+    "Undo changes": "Annuler les changements",
+    "Tokens. Empty: as many as the memory holds.": "Tokens. Vide : autant que la mémoire en contient.",
+    "fp8 holds twice the context of 16-bit.": "fp8 contient deux fois plus de contexte que 16 bits.",
+    "Aggressive gives up a little precision for speed or context.": "Agressif cède un peu de précision pour la vitesse ou le contexte.",
+    "GB left free on the GPU.": "Go laissés libres sur le GPU.",
+    "GB kept free in host RAM.": "Go laissés libres en RAM.",
+    "Only drafts change, never output.": "Seuls les brouillons changent, jamais la sortie.",
+    "Where its weights are kept between images.": "Où restent ses poids entre deux images.",
+    "Q8_0 is as good as BF16 and about half its size.": "Q8_0 vaut BF16 pour environ la moitié de la taille.",
+    "Load more": "Charger plus",
 
     // The model library.
 

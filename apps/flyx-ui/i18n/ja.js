@@ -11,6 +11,21 @@ export default {
     "Minimize": "最小化", "Maximize": "最大化", "Restore": "元に戻す",
 
     // The model page.
+    "Open a file…": "ファイルを開く…",
+    "Browse…": "参照…",
+    "checking the file": "ファイルを検証中",
+    "The model being served keeps answering meanwhile.": "その間も、現在のモデルは応答を続けます。",
+    "A change takes effect when the model is reloaded.": "変更はモデルの再読み込み後に反映されます。",
+    "Undo changes": "変更を元に戻す",
+    "Tokens. Empty: as many as the memory holds.": "トークン数。空欄ならメモリに収まる最大値。",
+    "fp8 holds twice the context of 16-bit.": "fp8 は 16-bit の 2 倍のコンテキストを保持します。",
+    "Aggressive gives up a little precision for speed or context.": "積極的：わずかな精度と引き換えに速度やコンテキストを得ます。",
+    "GB left free on the GPU.": "GPU に空けておく GB 数。",
+    "GB kept free in host RAM.": "ホスト RAM に空けておく GB 数。",
+    "Only drafts change, never output.": "変わるのはドラフトだけで、出力は変わりません。",
+    "Where its weights are kept between images.": "画像の合間に重みを置く場所。",
+    "Q8_0 is as good as BF16 and about half its size.": "Q8_0 は BF16 と同等の品質で、サイズは約半分です。",
+    "Load more": "さらに読み込む",
 
     // The model library.
 

@@ -11,6 +11,21 @@ export default {
     "Minimize": "최소화", "Maximize": "최대화", "Restore": "이전 크기로",
 
     // The model page.
+    "Open a file…": "파일 열기…",
+    "Browse…": "찾아보기…",
+    "checking the file": "파일 확인 중",
+    "The model being served keeps answering meanwhile.": "그동안 현재 모델이 계속 응답합니다.",
+    "A change takes effect when the model is reloaded.": "변경 사항은 모델을 다시 로드하면 적용됩니다.",
+    "Undo changes": "변경 취소",
+    "Tokens. Empty: as many as the memory holds.": "토큰 수. 비워 두면 메모리에 맞는 최대값.",
+    "fp8 holds twice the context of 16-bit.": "fp8은 16-bit의 두 배 컨텍스트를 담습니다.",
+    "Aggressive gives up a little precision for speed or context.": "적극적: 약간의 정밀도를 속도나 컨텍스트와 바꿉니다.",
+    "GB left free on the GPU.": "GPU에 비워 둘 GB.",
+    "GB kept free in host RAM.": "호스트 RAM에 비워 둘 GB.",
+    "Only drafts change, never output.": "초안만 바뀌고 출력은 바뀌지 않습니다.",
+    "Where its weights are kept between images.": "이미지 사이에 가중치를 두는 곳.",
+    "Q8_0 is as good as BF16 and about half its size.": "Q8_0은 BF16과 품질이 같고 크기는 약 절반입니다.",
+    "Load more": "더 불러오기",
 
     // The model library.
 

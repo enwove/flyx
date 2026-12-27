@@ -11,6 +11,21 @@ export default {
     "Minimize": "最小化", "Maximize": "最大化", "Restore": "还原",
 
     // The model page.
+    "Open a file…": "打开文件…",
+    "Browse…": "浏览…",
+    "checking the file": "正在校验文件",
+    "The model being served keeps answering meanwhile.": "在此期间，当前模型继续提供服务。",
+    "A change takes effect when the model is reloaded.": "修改在重新加载模型后生效。",
+    "Undo changes": "撤销修改",
+    "Tokens. Empty: as many as the memory holds.": "Token 数。留空：内存放得下多少就用多少。",
+    "fp8 holds twice the context of 16-bit.": "fp8 能放下 16-bit 两倍的上下文。",
+    "Aggressive gives up a little precision for speed or context.": "激进：用少量精度换取速度或上下文。",
+    "GB left free on the GPU.": "GPU 上保留的空闲 GB 数。",
+    "GB kept free in host RAM.": "主机内存中保留的空闲 GB 数。",
+    "Only drafts change, never output.": "只影响草稿，不影响输出。",
+    "Where its weights are kept between images.": "两次看图之间，权重存放的位置。",
+    "Q8_0 is as good as BF16 and about half its size.": "Q8_0 与 BF16 质量相当，大小约一半。",
+    "Load more": "加载更多",
 
     // The model library.
 

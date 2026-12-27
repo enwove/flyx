@@ -48,16 +48,40 @@ pub fn panel_head(ui: &mut Ui<'_>, title: &str, aside: impl FnOnce(&mut Ui<'_>))
     });
 }
 
+/// A line parting what stands above from what stands below in a panel.
+pub fn hairline(ui: &mut Ui<'_>) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.column().w_fill().h(1).bg(p.border).children(|_| {});
+}
+
 pub fn dot(ui: &mut Ui<'_>, size: f32, color: Color) {
     ui.canvas(size, size).pointer_events_none().paint(move |p| {
         p.rounded(Rect::new(0.0, 0.0, size, size), size * 0.5, color);
     });
 }
 
+/// Something to know about, tinted by how much it matters, with what to do about it under it.
+pub fn callout(ui: &mut Ui<'_>, tone: Tone, title: &str, body: &str, actions: impl FnOnce(&mut Ui<'_>)) {
+    let p = FlyxPalette::from_ui(ui);
+    let (ink, fill) = match tone {
+        Tone::Neutral => (p.text, p.bg),
+        _ => tone.colors(&p),
+    };
+    ui.row().w_fill().px(16).py(14).gap(16).rounded(8).bg(fill).items_center().children(|ui| {
+        ui.column().w_fill().gap(3).children(|ui| {
+            ui.text(title).font_medium().text_color(ink).w_fill();
+            if !body.is_empty() {
+                ui.text(body).text_size(13).muted().w_fill();
+            }
+        });
+        ui.row().gap(8).items_center().children(actions);
+    });
+}
+
 /// A small tinted label; `lamp` puts a dot before it, for a state.
 pub fn badge(ui: &mut Ui<'_>, tone: Tone, lamp: bool, text: &str) {
     let (ink, fill) = tone.colors(&FlyxPalette::from_ui(ui));
-    ui.row().px(8).py(3).gap(6).rounded(6).bg(fill).items_center().children(|ui| {
+    ui.row().px(8).py(3).gap(6).rounded(6).bg(fill).items_center().layout_priority(1.0).children(|ui| {
         if lamp {
             dot(ui, 6.0, ink);
         }
@@ -105,6 +129,22 @@ pub fn field(ui: &mut Ui<'_>, label: &str, help: &str, control: impl FnOnce(&mut
         control(ui);
         if !help.is_empty() {
             ui.text(help).text_size(12).text_color(p.faint).w_fill();
+        }
+    });
+}
+
+/// What few need, behind its name until asked for.
+pub fn more(ui: &mut Ui<'_>, label: &str, open: &mut bool, f: impl FnOnce(&mut Ui<'_>)) {
+    let p = FlyxPalette::from_ui(ui);
+    let mut theme = ui.theme();
+    (theme.accent, theme.accent_hover) = (p.muted, p.text);
+    ui.column().w_fill().gap(12).children(|ui| {
+        let icon = if *open { IconName::ChevronDown } else { IconName::ChevronRight };
+        if ui.with_theme(theme, |ui| ui.button(label).link().small().icon(icon).clicked()) {
+            *open = !*open;
+        }
+        if *open {
+            f(ui);
         }
     });
 }
