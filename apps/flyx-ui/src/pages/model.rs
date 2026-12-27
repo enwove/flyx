@@ -184,6 +184,15 @@ pub fn norm_draft_weights(v: Option<&str>) -> &'static str {
     }
 }
 
+/// The `--auto` level a form field or a load holds: `aggressive`, else `default` (blank, null and unknown alike).
+pub fn auto_level(v: Option<&str>) -> &'static str {
+    if v.map(str::trim) == Some("aggressive") {
+        "aggressive"
+    } else {
+        "default"
+    }
+}
+
 pub fn is_standalone(m: &LocalModelEntry) -> bool {
     !matches!(m.kind.as_str(), "drafter" | "mmproj" | "lora")
 }
@@ -447,6 +456,11 @@ pub fn form_of(w: &LoadWant) -> LoadFormState {
         Some(CtxSetting::Tokens(n)) if *n > 0 => n.to_string(),
         _ => String::new(),
     };
+    let auto = if auto_level(w.auto.as_deref()) == "aggressive" {
+        "aggressive".to_owned()
+    } else {
+        String::new()
+    };
     let kv = match w.kv.as_deref() {
         Some("16" | "fp8" | "nvfp4") => w.kv.clone().unwrap_or_default(),
         _ => String::new(),
@@ -489,6 +503,7 @@ pub fn form_of(w: &LoadWant) -> LoadFormState {
 
     LoadFormState {
         ctx,
+        auto,
         kv,
         kv_ram,
         kv_gpu,
@@ -548,6 +563,9 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
     } else {
         has_loaded.then_some(CtxSetting::Tokens(0))
     };
+
+    // "default" for a blank field, as the form shows it: null would keep the server's --auto
+    let auto = Some(auto_level(Some(&f.auto)).to_owned());
 
     let kv = match f.kv.trim() {
         "fp8" => Some("fp8".to_owned()),
@@ -671,6 +689,7 @@ pub fn build_load_want(model: &str, f: &LoadFormState, has_loaded: bool) -> Load
         drafter,
         speculative: Some(f.spec),
         prefer: f.prefer.clone().filter(|s| !s.is_empty()),
+        auto,
         kv,
         kv_ram,
         kv_gpu,
@@ -765,6 +784,9 @@ pub fn count_form_changes(base: Option<&LoadWant>, current: &LoadFormState) -> F
         }
     }
     if norm_ctx(before.ctx.as_ref()) != norm_ctx(after.ctx.as_ref()) {
+        diff.general += 1;
+    }
+    if auto_level(before.auto.as_deref()) != auto_level(after.auto.as_deref()) {
         diff.general += 1;
     }
     let norm_kv = |v: Option<&str>| match v {
@@ -984,6 +1006,10 @@ pub fn build_cli_command(
         Some(CtxSetting::Max) => parts.push("--ctx max".to_owned()),
         Some(CtxSetting::Tokens(n)) if *n > 0 => parts.push(format!("--ctx {n}")),
         _ => {}
+    }
+
+    if auto_level(want.auto.as_deref()) == "aggressive" {
+        parts.push("--auto aggressive".to_owned());
     }
 
     if let Some(kv) = want.kv.as_deref()
@@ -2929,6 +2955,22 @@ fn render_config_general(
             .muted();
         });
 
+        // --auto's level: the precision flyx may give for speed or context
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.text(t(lang, "Automatic choices")).text_sm().font_medium();
+            let auto_opts = [
+                (String::new(), t(lang, "default").into_owned()),
+                ("aggressive".to_owned(), t(lang, "aggressive").into_owned()),
+            ];
+            ui.select(&mut state.model.form.auto, &auto_opts).w_fill();
+            ui.text(t(
+                lang,
+                "The precision flyx may give for speed or context: only what was verified, or any small measured loss.",
+            ))
+            .text_size(11.5)
+            .muted();
+        });
+
         // KV cache format, KV RAM spill, KV GPU tokens, KV method
         ui.grid_cols(2).w_fill().gap(12).children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
@@ -2938,14 +2980,14 @@ fn render_config_general(
                     ("fp8".to_owned(), "fp8".to_owned()),
                     (
                         "nvfp4".to_owned(),
-                        t(lang, "nvfp4 (4-bit, opt-in)").into_owned(),
+                        t(lang, "NVFP4 (4-bit)").into_owned(),
                     ),
                     ("16".to_owned(), t(lang, "16-bit").into_owned()),
                 ];
                 ui.select(&mut state.model.form.kv, &kv_opts).w_fill();
                 ui.text(t(
                     lang,
-                    "fp8 holds twice the context; nvfp4 is ~0.58x fp8.",
+                    "fp8 holds twice the context of 16-bit; nvfp4 is about 0.58x fp8.",
                 ))
                 .text_size(11.5)
                 .muted();
@@ -5587,6 +5629,7 @@ mod tests {
         let fresh = build_load_want("org/qwen:Q4_K_M", &form, false);
         assert_eq!(fresh.model, "org/qwen:Q4_K_M");
         assert_eq!(fresh.ctx, None);
+        assert_eq!(fresh.auto.as_deref(), Some("default"));
         assert_eq!(fresh.kv.as_deref(), Some("auto"));
         assert_eq!(fresh.kv_ram, Some(AutoOrF64::Auto));
         assert_eq!(fresh.kv_gpu, None);
@@ -5612,6 +5655,7 @@ mod tests {
     fn form_of_and_build_load_want_roundtrip_all_options() {
         let form = LoadFormState {
             ctx: "32768".into(),
+            auto: "aggressive".into(),
             kv: "nvfp4".into(),
             kv_ram: "8.5".into(),
             kv_gpu: "16384".into(),
@@ -5643,6 +5687,7 @@ mod tests {
 
         let want = build_load_want("/models/qwen.gguf", &form, true);
         assert_eq!(want.ctx, Some(CtxSetting::Tokens(32768)));
+        assert_eq!(want.auto.as_deref(), Some("aggressive"));
         assert_eq!(want.kv.as_deref(), Some("nvfp4"));
         assert_eq!(want.kv_ram, Some(AutoOrF64::Value(8.5)));
         assert_eq!(want.kv_gpu, Some(AutoOrU32::Value(16384)));
@@ -5663,15 +5708,25 @@ mod tests {
         assert_eq!(want.name.as_deref(), Some("my-qwen"));
 
         let roundtripped = form_of(&want);
+        assert_eq!(roundtripped.auto, "aggressive");
         assert_eq!(count_form_changes(Some(&want), &roundtripped).total(), 0);
 
         let mut modified = roundtripped.clone();
         modified.ctx = "max".into();
+        modified.auto = String::new();
         modified.lora = String::new();
         let diff = count_form_changes(Some(&want), &modified);
-        assert_eq!(diff.general, 1);
+        assert_eq!(diff.general, 2);
         assert_eq!(diff.lora, 1);
-        assert_eq!(diff.total(), 2);
+        assert_eq!(diff.total(), 3);
+
+        // The server names the level of every load it reports: "default" is the blank field.
+        let served_default = LoadWant {
+            auto: Some("default".into()),
+            ..want.clone()
+        };
+        assert_eq!(form_of(&served_default).auto, "");
+        assert_eq!(count_form_changes(Some(&served_default), &modified).general, 1);
     }
 
     #[test]
@@ -5697,6 +5752,7 @@ mod tests {
 
         let full_form = LoadFormState {
             ctx: "max".into(),
+            auto: "aggressive".into(),
             kv: "fp8".into(),
             kv_ram: "4".into(),
             kv_gpu: "8192".into(),
@@ -5739,6 +5795,7 @@ mod tests {
         );
         assert!(sh_full.contains("flyx serve '/models/my model.gguf'"));
         assert!(sh_full.contains("--ctx max"));
+        assert!(sh_full.contains("--auto aggressive"));
         assert!(sh_full.contains("--kv fp8"));
         assert!(sh_full.contains("--kv-ram 4"));
         assert!(sh_full.contains("--kv-gpu 8192"));

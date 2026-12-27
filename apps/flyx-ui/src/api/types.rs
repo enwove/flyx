@@ -864,6 +864,9 @@ pub struct LoadWant {
     pub speculative: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefer: Option<String>,
+    /// `--auto`'s level for this load, `default` or `aggressive`; absent or null keeps the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1919,6 +1922,7 @@ mod tests {
         let want_json = r#"{
             "model": "org/qwen:Q4_K_M",
             "ctx": "max",
+            "auto": "aggressive",
             "kv_ram": "auto",
             "kv_gpu": 32768,
             "vram_reserve": 1.5,
@@ -1926,6 +1930,7 @@ mod tests {
         }"#;
         let want: LoadWant = serde_json::from_str(want_json).unwrap();
         assert_eq!(want.ctx, Some(CtxSetting::Max));
+        assert_eq!(want.auto.as_deref(), Some("aggressive"));
         assert_eq!(want.kv_ram, Some(AutoOrF64::Auto));
         assert_eq!(want.kv_gpu, Some(AutoOrU32::Value(32768)));
         assert_eq!(want.vram_reserve, Some(AutoOrF64::Value(1.5)));

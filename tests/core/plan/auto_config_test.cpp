@@ -1,0 +1,484 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// --auto's choice of a load's setup (core/plan/auto_config.h) from given measurements and quotes: the model a record
+// is of, which K/V formats a level allows, the order they are tried in, which one a machine's quotes take, and where
+// block drafters nobody named stay.
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "core/interfaces/model.h"
+#include "core/plan/auto_config.h"
+#include "tests/common/check.h"
+
+using namespace flyx::plan;
+using flyx::interfaces::LayerBlocks;
+using flyx::kv_storage::KvFormat;
+using flyx::test::check;
+
+namespace {
+
+constexpr int kFull = 262144;
+constexpr uint64_t kMiB = 1 << 20;
+constexpr ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}, kOther{"other", 5120};
+// The models measured, as model_shape reads them.
+constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+
+// A model as model_shape reads it: its blocks, and each layer's mixer and FFN among them.
+class Described final : public flyx::interfaces::Model {
+ public:
+  Described(int hidden, std::vector<flyx_block> blocks, std::vector<LayerBlocks> layers)
+      : blocks_(std::move(blocks)), layers_(std::move(layers)) {
+    desc_.hidden = hidden;
+    desc_.n_blocks = int32_t(blocks_.size());
+    desc_.blocks = blocks_.data();
+  }
+  Described(const Described&) = delete;
+  Described& operator=(const Described&) = delete;
+  const flyx_model_desc& desc() const override { return desc_; }
+  int target_layers() const override { return int(layers_.size()); }
+  LayerBlocks layer_blocks(int layer) const override { return layers_[size_t(layer)]; }
+  int drafters() const override { return 0; }
+  const char* drafter_name(int) const override { return "none"; }
+  const char* drafter() const override { return "none"; }
+  std::vector<int> draft_widths(int) const override { return {}; }
+  int block_drafts(int) const override { return 0; }
+  int trained_ctx() const override { return 0; }
+  KvFormat default_kv_format() const override { return KvFormat::fp8; }
+  std::vector<flyx_node> prefill_program() const override { return {}; }
+  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+
+ private:
+  flyx_model_desc desc_{};
+  std::vector<flyx_block> blocks_;
+  std::vector<LayerBlocks> layers_;
+};
+
+flyx_block block_of(int32_t kind) {
+  flyx_block b{};
+  b.kind = kind;
+  return b;
+}
+
+// window 0: over the whole context
+flyx_block attention(int heads, int kv_heads, int head_dim, int window = 0) {
+  flyx_block b = block_of(FLYX_BLOCK_ATTN);
+  b.attn.n_heads = heads;
+  b.attn.n_kv = kv_heads;
+  b.attn.head_dim = head_dim;
+  b.attn.window = window;
+  return b;
+}
+
+flyx_block relative_attention(int heads, int kv_heads, int head_dim, int window = 0) {
+  flyx_block b = block_of(FLYX_BLOCK_REL_ATTN);
+  b.rel_attn.n_heads = heads;
+  b.rel_attn.n_kv = kv_heads;
+  b.rel_attn.head_dim = head_dim;
+  b.rel_attn.window = window;
+  return b;
+}
+
+// `layers` layers, every fourth of mixer 1 and the others of mixer 0, each with FFN 2.
+std::vector<LayerBlocks> every_fourth(int layers) {
+  std::vector<LayerBlocks> out;
+  for (int l = 0; l < layers; ++l) out.push_back({l % 4 == 3 ? 1 : 0, 2});
+  return out;
+}
+
+// Measured and checked to the full context; the other model of the architecture not checked, and worse.
+constexpr KvSetup kFp8{KvFormat::fp8, false}, kCopy{KvFormat::fp8, true}, kNvfp4{KvFormat::nvfp4, false};
+const std::vector<PrecisionRecord> kVerified = {{kModel, kNvfp4, 0.006, 0, 8192, kFull},
+                                                {kKin, kNvfp4, 0.02, 0, 4096, 0}};
+const std::vector<PrecisionRecord> kBoth = {{kModel, kNvfp4, 0.006, 0, 8192, kFull},
+                                            {kModel, kCopy, 0.008, 0, kFull, kFull}};
+
+SetupFacts facts(AutoLevel level = AutoLevel::kDefault) {
+  SetupFacts f;
+  f.level = level;
+  f.model = kModel;
+  f.ctx = kFull;
+  f.copy_allowed = true;
+  return f;
+}
+
+std::string names(const std::vector<SetupOption>& options) {
+  std::string all;
+  for (const SetupOption& o : options) all += (all.empty() ? "" : " | ") + setup_name(o.setup) + (o.fallback ? "?" : "");
+  return all;
+}
+
+// off_start, off_end: what a round reads over the link where a conversation starts, and where the context ends.
+SetupQuote quote(int ctx, double start_ms, double end_ms, bool all_on_gpu, uint64_t off_start = 0,
+                 uint64_t off_end = 0) {
+  return {ctx, ctx, start_ms, end_ms, off_start, off_end, all_on_gpu};
+}
+
+// A model's shape from its description: the measured models take their records, another model of the architecture
+// as wide but of other layers or attention does not.
+void test_model_shape() {
+  const flyx_block gdn = block_of(FLYX_BLOCK_GDN), mlp = block_of(FLYX_BLOCK_MLP);
+  // Qwen3.8-27B: gated delta nets, every fourth layer of attention.
+  const Described qwen38(5120, {gdn, attention(24, 4, 256), mlp}, every_fourth(64));
+  const ModelShape qwen38_shape = model_shape("qwen35", qwen38);
+  check(qwen38_shape == kQwen38, "Qwen3.8-27B's shape: its layers, and its attention's heads and head dim");
+  check(kv_precision(AutoLevel::kDefault, qwen38_shape, kNvfp4, kFp8, kFull).verified,
+        "Qwen3.8-27B's records, verified to its full context");
+  const Described shallower(5120, {gdn, attention(24, 4, 256), mlp}, every_fourth(48));
+  const ModelShape kin = model_shape("qwen35", shallower);
+  check(!kv_precision(AutoLevel::kDefault, kin, kNvfp4, kFp8, kFull).allowed &&
+            kv_precision(AutoLevel::kAggressive, kin, kNvfp4, kFp8, kFull).allowed,
+        "another Qwen3.5 as wide, of fewer layers: its architecture's records, aggressive alone");
+  // Muse-Glimmer-1.5-30B: sliding layers, every fourth over the whole context (the sliding ones given other heads here,
+  // which the shape passes over).
+  const flyx_block sliding = attention(16, 8, 64, 2048), global = attention(32, 2, 128);
+  const Described muse(6656, {sliding, global, mlp}, every_fourth(52));
+  const ModelShape muse_shape = model_shape("muse-glimmer", muse);
+  check(muse_shape == kMuse && draft_tokens(muse_shape, "dflash2") > 0,
+        "Muse-Glimmer-1.5-30B's shape, past its sliding layers: its DFlash2 rounds");
+  const Described muse_kin(6656, {sliding, global, mlp}, every_fourth(40));
+  check(draft_tokens(model_shape("muse-glimmer", muse_kin), "dflash2") == 0, "another Muse Glimmer's rounds: none");
+  // The heads of the first layer over the whole context, past a sliding one of other heads; the most experts of any.
+  flyx_block few = block_of(FLYX_BLOCK_MOE), many = block_of(FLYX_BLOCK_MOE);
+  few.moe.n_experts = 16;
+  many.moe.n_experts = 64;
+  const Described relative(2048, {relative_attention(16, 8, 128, 1024), relative_attention(32, 4, 64), few, many, gdn},
+                           {{0, 2}, {4, 3}, {1, 2}, {1, 3}});
+  check(model_shape("arch", relative) == ModelShape{"arch", 2048, 4, 32, 4, 64, 64},
+        "relative attention past a sliding layer and a gated delta net, two MoE layers");
+}
+
+void test_levels() {
+  AutoLevel level = AutoLevel::kDefault;
+  check(parse_auto_level("aggressive", &level) && level == AutoLevel::kAggressive && !parse_auto_level("fast", &level),
+        "the levels' words");
+  const auto allowed = [](AutoLevel l, ModelShape m, int ctx, const std::vector<PrecisionRecord>& r) {
+    return kv_precision(l, m, kNvfp4, kFp8, ctx, r).allowed;
+  };
+  const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
+  check(allowed(kD, kModel, kFull, kVerified) && !allowed(kD, kModel, kFull + 1, kVerified),
+        "default: to the context verified and no further");
+  check(allowed(kA, kModel, kFull + 1, kVerified), "aggressive: past it too");
+  check(!allowed(kD, kKin, 1024, kVerified) && allowed(kA, kKin, 1024, kVerified),
+        "a model measured but not verified: aggressive alone");
+  check(!allowed(kD, {"arch", 64}, 1024, kVerified) && allowed(kA, {"arch", 64}, 1024, kVerified),
+        "another model of the architecture: aggressive alone");
+  for (int ModelShape::*field : {&ModelShape::layers, &ModelShape::heads, &ModelShape::kv_heads,
+                                 &ModelShape::head_dim, &ModelShape::experts}) {
+    ModelShape kin = kModel;
+    kin.*field += 8;
+    check(!allowed(kD, kin, 1024, kVerified) && allowed(kA, kin, 1024, kVerified),
+          "as wide as the model verified, other layers, heads, K/V heads, head dim or experts: aggressive alone");
+  }
+  check(!allowed(kA, kOther, 1024, kVerified), "an architecture never measured: at no level");
+  const std::vector<PrecisionRecord> lossy = {{kModel, kNvfp4, 0.012, 0, kFull, kFull}};
+  const std::vector<PrecisionRecord> noisy = {{kModel, kNvfp4, 0.012, 0.013, kFull, kFull}};
+  const std::vector<PrecisionRecord> worse = {{kModel, kNvfp4, 0.031, 0, kFull, kFull}};
+  check(!allowed(kD, kModel, 1024, lossy) && allowed(kA, kModel, 1024, lossy), "default's loss is under 0.01");
+  check(allowed(kD, kModel, 1024, noisy), "or within the model's own noise");
+  check(!allowed(kA, kModel, 1024, worse), "aggressive's is under 0.03");
+  // A loss is counted from the model's own format read exactly, measured in the same runs.
+  const std::vector<PrecisionRecord> over_fp8 = {{kModel, kFp8, 0.014, 0.008, kFull, kFull},
+                                                 {kModel, kNvfp4, 0.015, 0.008, kFull, kFull}};
+  check(allowed(kD, kModel, 1024, over_fp8) && !allowed(kD, kModel, 1024, {over_fp8[1]}),
+        "default: 0.001 over FP8, not the 0.015 against binary16");
+  const std::string why = kv_precision(kD, kModel, kNvfp4, kFp8, 1024, over_fp8).why;
+  check(why.find("0.0010 more than FP8 K/V") != std::string::npos, "the log names the loss and what it counts from");
+  const std::vector<PrecisionRecord> copy_over = {{kModel, kFp8, 0.014, 0.008, kFull, kFull},
+                                                  {kModel, kCopy, 0.025, 0.008, kFull, kFull}};
+  check(!kv_precision(kD, kModel, kCopy, kFp8, 1024, copy_over).allowed &&
+            kv_precision(kA, kModel, kCopy, kFp8, 1024, copy_over).allowed,
+        "0.011 over FP8: aggressive alone");
+  const std::vector<PrecisionRecord> texts = {{kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
+                                              {kModel, kNvfp4, 0.015, 0.008, kFull, kFull, "code"},
+                                              {kModel, kFp8, 0.002, 0.002, kFull, kFull, "prose"},
+                                              {kModel, kNvfp4, 0.013, 0.002, kFull, kFull, "prose"}};
+  check(!allowed(kD, kModel, 1024, texts) &&
+            kv_precision(kD, kModel, kNvfp4, kFp8, 1024, texts).why.find("0.0110 more than FP8 K/V on prose") !=
+                std::string::npos,
+        "a loss text by text: the largest, not the largest KL's");
+  const std::vector<PrecisionRecord> kin_base = {{kKin, kFp8, 0.014, 0, kFull, 0}, {kKin, kNvfp4, 0.02, 0, kFull, 0},
+                                                 {kModel, kFp8, 0.001, 0, kFull, kFull}};
+  check(kv_precision(kA, {"arch", 64}, kNvfp4, kFp8, 1024, kin_base).why.find("0.0060 more") != std::string::npos,
+        "another model's record: the base of its own runs");
+  const auto whole = [](const ModelShape& m) {
+    return !m.arch.empty() && m.hidden > 0 && m.layers > 0 && m.heads > 0 && m.kv_heads > 0 && m.head_dim > 0;
+  };
+  for (const PrecisionRecord& r : precision_records())
+    check(r.kl > 0 && r.measured_ctx > 0 && r.verified_ctx >= 0 && whole(r.model),
+          "a record is a measurement, of a model's whole shape");
+  for (const DraftRecord& r : draft_records())
+    check(r.tokens_per_round >= 1 && whole(r.model), "a drafter's record is a measurement, of a model's whole shape");
+}
+
+void test_setups() {
+  SetupFacts f = facts();
+  check(names(load_setups(f, kVerified)) == "FP8 K/V | binary16 K/V? | NVFP4 K/V", "the least lossy first");
+  check(names(load_setups(f, {})) == "FP8 K/V | binary16 K/V?", "nothing measured: nothing lossier");
+  f.copy_named = true;
+  f.copy_allowed = false;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V | binary16 K/V?", "strata reads named: no 4-bit K/V");
+  f = facts();
+  check(names(load_setups(f, kBoth)) ==
+            "FP8 K/V | binary16 K/V? | NVFP4 K/V | FP8 K/V in host memory read through a 2-bit copy",
+        "the copy measured: a setup of its own, after the setup that loses less");
+  const std::vector<PrecisionRecord> copy_first = {{kModel, kNvfp4, 0.008, 0, 8192, kFull},
+                                                   {kModel, kCopy, 0.006, 0, kFull, kFull}};
+  check(names(load_setups(f, copy_first)) ==
+            "FP8 K/V | binary16 K/V? | FP8 K/V in host memory read through a 2-bit copy | NVFP4 K/V",
+        "the lossy setups in order of their measured loss");
+  SetupFacts qwen38 = facts(AutoLevel::kAggressive);
+  qwen38.model = kQwen38;
+  check(names(load_setups(qwen38)) ==
+            "FP8 K/V | binary16 K/V? | NVFP4 K/V | FP8 K/V in host memory read through a 2-bit copy",
+        "Qwen3.8-27B's records, aggressive: NVFP4 K/V adds 0.0024 to FP8's KL, the copy 0.0105");
+  qwen38.level = AutoLevel::kDefault;
+  check(names(load_setups(qwen38)) == "FP8 K/V | binary16 K/V? | NVFP4 K/V",
+        "and default: the copy's loss is past 0.01");
+  f.kv_given = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V", "--kv named: that one, no fallback");
+  check(names(load_setups(f, kBoth)) == "FP8 K/V | FP8 K/V in host memory read through a 2-bit copy",
+        "--kv named: how it is read stays open");
+  f = facts();
+  f.kv = KvFormat::nvfp4;
+  check(names(load_setups(f, kBoth)) == "NVFP4 K/V | FP8 K/V? | binary16 K/V?",
+        "a model that starts from 4-bit K/V: the finer formats where it does not open");
+  f = facts();
+  f.draft_trees = true;
+  f.kv_given = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees | FP8 K/V", "trees by default may go");
+  f.draft_trees_given = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees", "trees asked for stay");
+
+  f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V | FP8 K/V, no block drafter",
+        "block drafters nobody named: each setup without them next");
+  f.draft_trees = true;
+  check(names(load_setups(f, kVerified)) == "FP8 K/V with draft trees | FP8 K/V | FP8 K/V, no block drafter",
+        "trees by default are their drafters'");
+  f.draft_trees_given = true;
+  check(names(load_setups(f, kBoth)) == "FP8 K/V with draft trees | FP8 K/V with draft trees, no block drafter",
+        "trees asked for: with the MTP layer too, and no copy");
+}
+
+// Opens every setup next() gives with its quote; the setup taken.
+LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, SetupQuote>>& machine) {
+  while (const LoadSetup* s = search.next()) {
+    const LoadSetup setup = *s;
+    const SetupQuote* q = nullptr;
+    for (const auto& [at, quoted] : machine)
+      if (at == setup) q = &quoted;
+    if (!q) search.refuse(SetupSearch::Refusal::kLoad, setup_name(setup) + " does not fit");
+    else if (search.take(*q)) return setup;
+  }
+  return {};
+}
+
+void test_search() {
+  const LoadSetup fp8{kFp8}, trees{kFp8, true}, nvfp4{kNvfp4}, wide{{KvFormat::binary16, false}},
+      copy{kCopy};
+  const auto search = [&](SetupFacts f = facts(), const std::vector<PrecisionRecord>& r = kVerified) {
+    return SetupSearch(load_setups(f, r), f.ctx);
+  };
+  {
+    SetupSearch s = search();
+    check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {nvfp4, quote(kFull, 5, 6, true)}}) == fp8 && s.opened() == 1 &&
+              s.chosen() && s.reason().empty(),
+          "all on the GPU: the first setup, one open");
+  }
+  {
+    SetupSearch s = search();
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 &&
+              s.opened() == 2 && s.reason().find("KL 0.0060") != std::string::npos,
+          "K/V off the GPU: the smaller format where it keeps it there");
+  }
+  {
+    SetupSearch s = search();
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {nvfp4, quote(kFull, 10, 39, false)}}) == fp8 &&
+              s.opened() == 3,
+          "no precision given for a gain of 2%: the first setup, opened again");
+  }
+  {
+    SetupSearch s = search();
+    check(walk(s, {{fp8, quote(90000, 10, 12, true)}, {nvfp4, quote(150000, 10, 13, true)}}) == nvfp4,
+          "a context longer by far, rounds as fast");
+  }
+  {
+    SetupSearch s = search();
+    check(walk(s, {{nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 && s.reason().find("does not fit") != std::string::npos,
+          "the context fits the smaller format alone");
+  }
+  {
+    SetupSearch s = search();
+    walk(s, {});
+    check(!s.chosen() && !s.undecided() && !s.next() && s.refusal() == "FP8 K/V does not fit" && s.opened() == 2,
+          "nothing fits: the first setup's reason, binary16 not tried");
+  }
+  {
+    SetupSearch s = search();
+    check(*s.next() == fp8, "FP8 first");
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels");
+    check(*s.next() == wide && !s.take(quote(kFull, 10, 40, false)) && *s.next() == nvfp4,
+          "FP8 refused by the backend: binary16, then what is lossier");
+  }
+  {
+    SetupSearch s = search(facts(), kBoth);
+    s.next();
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels");
+    check(*s.next() == wide && !s.take(quote(kFull, 10, 40, false)) && *s.next() == nvfp4 &&
+              !s.take(quote(kFull, 10, 39, false)) && *s.next() == wide,
+          "a format refused is not tried again through its copy");
+  }
+  {
+    SetupFacts f = facts();
+    f.kv = KvFormat::nvfp4;
+    SetupSearch s = search(f);
+    check(*s.next() == nvfp4, "the model's 4-bit K/V first");
+    s.refuse(SetupSearch::Refusal::kFormat, "no NVFP4 kernels");
+    check(*s.next() == fp8, "then FP8");
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels");
+    check(*s.next() == wide && s.take(quote(kFull, 10, 40, false)), "then binary16");
+  }
+  {
+    SetupSearch s = search(facts(), kBoth);
+    SetupQuote split = quote(kFull, 10, 37, false);
+    split.kv_on_gpu = 57344;
+    check(walk(s, {{fp8, quote(kFull, 10, 160, false)}, {copy, split}, {nvfp4, quote(kFull, 10, 80, false)}}) == copy &&
+              s.opened() == 3 && s.reason().find("57344 of them on the GPU") != std::string::npos,
+          "the copy where it is the fastest");
+  }
+  {
+    SetupSearch s = search(facts(), kBoth);
+    SetupQuote split = quote(kFull, 10, 13.5, false);
+    split.kv_on_gpu = 57344;
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false)}, {copy, split}, {nvfp4, quote(kFull, 10, 14, true)}}) == nvfp4 &&
+              s.opened() == 2 && s.chosen(),
+          "4-bit K/V all on the GPU: taken before the copy that loses more, its rounds within 5%");
+  }
+  SetupFacts with_trees = facts();
+  with_trees.draft_trees = true;
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, quote(kFull, 10, 12, true)}, {fp8, quote(kFull, 8, 9, true)}}) == trees && s.opened() == 1,
+          "every weight on the GPU beside the trees: trees");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, quote(kFull, 10, 12, false, 512 * kMiB)}, {fp8, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.reason().find("draft trees left out") != std::string::npos,
+          "weights off the GPU beside the trees: chains");
+  }
+}
+
+// Block drafters nobody named stay where they cost the model nothing on the GPU, against the same caches without them,
+// or where their rounds, measured on the model, give more tokens a second.
+void test_block_drafters() {
+  const std::vector<DraftRecord> rounds = {
+      {kModel, "dflash2", 3.6, "code"}, {kModel, "dflash2", 2.9, "prose"}, {kKin, "dflash2", 5, "code"}};
+  check(draft_tokens(kModel, "dflash2", rounds) == 2.9 && draft_tokens(kModel, "mtp+dflash2", rounds) == 0 &&
+            draft_tokens(kOther, "dflash2", rounds) == 0 && draft_tokens(kModel, "", rounds) == 1,
+        "a round's tokens: the least measured on the model with those drafters, a token without one");
+  ModelShape as_wide = kModel;
+  as_wide.experts = 128;
+  check(draft_tokens(as_wide, "dflash2", rounds) == 0, "another model of the architecture as wide: none measured");
+  const LoadSetup fp8{kFp8}, fp8_mtp{kFp8, false, false}, nvfp4{kNvfp4}, nvfp4_mtp{kNvfp4, false, false};
+  SetupFacts f = facts();
+  f.kv_given = true;
+  f.block_drafters_offered = true;
+  const auto search = [](const SetupFacts& facts) { return SetupSearch(load_setups(facts, kVerified), facts.ctx); };
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8 &&
+              s.opened() == 1 && s.reason().empty(),
+          "all on the GPU beside them: kept, one open");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.opened() == 2 &&
+              s.reason().find("block drafters left out: with them 800 MiB more read over the link a round where a "
+                              "conversation starts") != std::string::npos,
+          "weights pushed off the GPU: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 900 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8_mtp &&
+              s.reason().find("300 MiB more") != std::string::npos,
+          "more of the model off the GPU where the context ends: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)},
+                   {fp8_mtp, quote(kFull, 8, 30, false, 0, 600 * kMiB)}}) == fp8 &&
+              s.opened() == 3 && s.chosen(),
+          "K/V off the GPU with them or without: kept, opened again");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(200000, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp &&
+              s.reason().find("a context of 200000 tokens, 262144 without them") != std::string::npos,
+          "a shorter context: left out");
+  }
+  {
+    SetupSearch s = search(f);
+    check(walk(s, {{fp8, quote(kFull, 10, 40, false, 0, 600 * kMiB)}}) == fp8 && s.chosen(),
+          "the model without them does not open: they stay");
+  }
+  {
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    SetupSearch s = search(lossier);
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == nvfp4 &&
+              s.opened() == 3,
+          "a lossier setup the level allows holds them: it drafts with them");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {3.5, 1});
+    check(walk(s, {{fp8, quote(kFull, 20, 40, false, 0, 600 * kMiB)}, {fp8_mtp, quote(kFull, 8, 12, true)}}) == fp8 &&
+              s.opened() == 3 &&
+              s.reason().find("block drafters kept: with them 600 MiB more read over the link a round where the "
+                              "context ends, 3.50 tokens a round in 30.0 ms against 1.00 in 10.0") != std::string::npos,
+          "rounds measured that pay for what they cost the model: kept");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {2, 1});
+    check(walk(s, {{fp8, quote(kFull, 20, 40, false, 0, 600 * kMiB)}, {fp8_mtp, quote(kFull, 8, 12, true)}}) ==
+                  fp8_mtp &&
+              s.reason().find("block drafters left out: with them 600 MiB more") != std::string::npos &&
+              s.reason().find("2.00 tokens a round in 30.0 ms against 1.00 in 10.0") != std::string::npos,
+          "rounds measured that do not pay: left out");
+  }
+  {
+    SetupSearch s(load_setups(f, kVerified), f.ctx, {3.5, 1});
+    check(walk(s, {{fp8, quote(200000, 10, 12, true)}, {fp8_mtp, quote(kFull, 8, 9, true)}}) == fp8_mtp,
+          "a shorter context: left out whatever their rounds give");
+  }
+  {
+    SetupFacts lossier = facts();
+    lossier.block_drafters_offered = true;
+    SetupSearch s(load_setups(lossier, kVerified), lossier.ctx, {1.2, 1});
+    check(walk(s, {{fp8, quote(kFull, 10, 12, false, 800 * kMiB)}, {fp8_mtp, quote(kFull, 8, 9, true)},
+                   {nvfp4, quote(kFull, 9, 11, true)}, {nvfp4_mtp, quote(kFull, 7, 8, true)}}) == fp8_mtp,
+          "a lossier setup that holds them, its rounds slower in tokens a second: not taken");
+  }
+  {
+    SetupSearch s = search(f);
+    check(*s.next() == fp8, "with them first");
+    s.refuse(SetupSearch::Refusal::kFormat, "no FP8 kernels for the drafter");
+    check(*s.next() == fp8_mtp && s.take(quote(kFull, 8, 9, true)), "a format refused with them: tried without");
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_model_shape();
+  test_levels();
+  test_setups();
+  test_search();
+  test_block_drafters();
+  return flyx::test::finish("auto_config_test");
+}

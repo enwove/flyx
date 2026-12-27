@@ -14,11 +14,12 @@
 #       single-file portable headless CLI/API executable with both backends linked in
 #
 # Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja, Python 3.11+, and Rust/Cargo (for
-# bin\flyx-ui.exe).  The CUDA 13.0 compiler is
+# bin\flyx-ui.exe).  The CUDA 13.5 compiler is
 # taken from a virtual environment ($env:FLYX_WIN_VENV, default ~\.venvs\flyx-win) and installed into it from PyPI's
-# wheels when it is not there.  The smoke test unpacks the zip into an empty directory, checks the DLLs it needs
-# (Windows' own), and with -Assets (a directory holding tiny.flyx, from a test build: <build>/assets) runs the CLI on
-# both backends and the server, and the wheel in a virtual environment of its own on both backends.
+# wheels, the pinned versions, where it holds others or none.  The smoke test unpacks the zip into an empty directory,
+# checks the DLLs it needs (Windows' own), and with -Assets (a directory holding tiny.flyx, from a test build:
+# <build>/assets) runs the CLI on both backends and the server, and the wheel in a virtual environment of its own on
+# both backends.
 param([string]$Assets = "", [int]$Jobs = 0, [string]$BuildDir = "$env:USERPROFILE\flyx-build-release", [switch]$Exe)
 $ErrorActionPreference = "Stop"
 $Build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir)
@@ -37,16 +38,23 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
   if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
 }
 
-# CUDA 13.0's compiler from PyPI, in its own virtual environment
+# CUDA 13.5's compiler from PyPI, in its own virtual environment, at these versions: pip runs where one of them is
+# missing or at another version
 $Venv = if ($env:FLYX_WIN_VENV) { $env:FLYX_WIN_VENV } else { "$env:USERPROFILE\.venvs\flyx-win" }
 $Cu = "$Venv\Lib\site-packages\nvidia\cu13"
-if (-not (Test-Path "$Cu\bin\nvcc.exe")) {
-  if (-not (Test-Path "$Venv\Scripts\python.exe")) {
-    python -m venv $Venv
-    if ($LASTEXITCODE) { throw "creating the CUDA build environment failed" }
-  }
-  & "$Venv\Scripts\python.exe" -m pip install -q "nvidia-cuda-nvcc==13.0.88" "nvidia-nvvm==13.0.88" `
-    "nvidia-cuda-runtime==13.0.96" "nvidia-cuda-cccl==13.0.85" "nvidia-cuda-crt==13.0.88"
+$CudaPins = "nvidia-cuda-nvcc==13.5.79.post1", "nvidia-nvvm==13.5.79", "nvidia-cuda-runtime==13.5.76",
+            "nvidia-cuda-cccl==13.3.5.0.6", "nvidia-cuda-crt==13.5.79"
+if (-not (Test-Path "$Venv\Scripts\python.exe")) {
+  python -m venv $Venv
+  if ($LASTEXITCODE) { throw "creating the CUDA build environment failed" }
+}
+# Prints True where the environment holds every NAME==VERSION given, each at exactly that version (an answer, not an
+# exit status, so a shell that stops on a native command's failure does not stop here)
+$HoldsPins = "import sys; from importlib.metadata import distributions; " +
+             "held = lambda name, version: [d.version for d in distributions(name=name)][:1] == [version]; " +
+             "print(all(held(*pin.split('==')) for pin in sys.argv[1:]))"
+if ((& "$Venv\Scripts\python.exe" -c $HoldsPins @CudaPins) -ne "True") {
+  & "$Venv\Scripts\python.exe" -m pip install -q @CudaPins
   if ($LASTEXITCODE) { throw "installing the CUDA build dependencies failed" }
 }
 $env:PATH = "$Cu\bin;$env:PATH"

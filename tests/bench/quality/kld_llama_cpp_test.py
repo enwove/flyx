@@ -10,8 +10,8 @@ first token as the text has it.  kld --ref-llama-cpp on that file must give back
 0, the same top-1 everywhere, flyx's perplexity as --save's distributions give it, llama.cpp's as the codes do: a next
 token at the floor counted there): it read the chunks from the bos, at llama.cpp's positions.  The
 same records with an ordinary token first, which kld then reads as the file holds it, must not; nor must records
-one position late.  A file of another vocabulary, a file cut short, and flags beside --ref-llama-cpp that its file
-replaces are refused.
+one position late.  A file of another vocabulary, a file cut short, flags beside --ref-llama-cpp that its file
+replaces, and a --kv-gpu that is not a count of positions are refused.
 """
 
 import math
@@ -175,6 +175,10 @@ def main():
             r = run(kld, model, "--ref-llama-cpp", str(base), *extra)
             check(r.returncode == 2 and "takes its tokens and positions from the file" in r.stderr,
                   f"--ref-llama-cpp beside {extra[0]}")
+        for value in ("4k", "-1", "1e3", ""):
+            r = run(kld, model, *texts, "--kv-gpu", value, "--save", str(work / "x.bin"))
+            check(r.returncode == 2 and f"--kv-gpu takes a count of K/V positions, 0 or more (got {value})" in r.stderr,
+                  f"--kv-gpu {value!r}")
     print(f"kld_llama_cpp: {'PASSED' if not failures else f'FAILED ({failures})'}")
     return 1 if failures else 0
 

@@ -4,8 +4,9 @@
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
 //       [-v | --verbose]       show backend diagnostics, including CPU expert visits
-//       [--kv fp8|nvfp4|16]     the K/V cache's format (the model's default otherwise)
+//       [--kv fp8|nvfp4|16]     the K/V cache's format (what the load takes otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
+//       [--kv-gpu N]            positions of K/V the GPU keeps (the engine's choice otherwise)
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)
 //       [--ctx N]               context length (default: auto)
 //       [--prefill-chunk N]     prefill chunk size (default: auto)
@@ -50,6 +51,7 @@
 // default context, 2048 up to 1024 --tokens, one of more than 888 tokens is shrunk.  A comparison with an engine that
 // took it whole would then compare two images.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <cmath>
@@ -59,6 +61,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "bench/quality/llama_kld_base.h"
@@ -343,6 +346,7 @@ int main(int argc, char** argv) {
   bool positions_given = false;
   std::string save, ref, activations, backend_options, kv, kv_method;
   std::string mmproj, lora, vision_device, vision_quant, chat_template, prompt_text = "Describe this image in detail.";
+  int kv_gpu = -1;
   double kv_ram = -1;
   int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
   int verbose = 0;
@@ -392,6 +396,13 @@ int main(int argc, char** argv) {
     else if (k == "--backend-options") backend_options = v;
     else if (k == "--kv") kv = v;
     else if (k == "--kv-method") kv_method = v;
+    else if (k == "--kv-gpu") {
+      const auto parsed = std::from_chars(v.data(), v.data() + v.size(), kv_gpu);
+      if (parsed.ec != std::errc{} || parsed.ptr != v.data() + v.size() || kv_gpu < 0) {
+        std::fprintf(stderr, "kld: --kv-gpu takes a count of K/V positions, 0 or more (got %s)\n", v.c_str());
+        return 2;
+      }
+    }
     else if (k == "--kv-ram") kv_ram = std::atof(v.c_str());
     else {
       std::fprintf(stderr, "kld: unknown flag %s\n", k.c_str());
@@ -453,6 +464,7 @@ int main(int argc, char** argv) {
     }
   }
   if (!kv_method.empty()) o.kv_method = kv_method;
+  o.kv_gpu = kv_gpu;
   if (kv_ram >= 0) o.kv_ram = int64_t(kv_ram * 1e9);
   if (!mmproj.empty()) o.mmproj_file = mmproj;
   if (!chat_template.empty()) {

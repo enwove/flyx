@@ -1,0 +1,226 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
+// through their low-bit copy, the draft trees, and whether the block drafters nobody named are loaded.  What the
+// caller named is a condition, not a choice.  The rest is computed from this machine and this model:
+//   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
+//      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
+//   2. the engine opens each setup without reading a weight, solves its decode layout and quotes it (SetupQuote: the
+//      context it holds, what a round costs there, whether anything is left off the GPU);
+//   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context or
+//      faster rounds) and stops at one that is the best so far, holds the whole context with its block drafters and
+//      leaves nothing off the GPU but the embedding table; else it takes the best of all quoted.  A block drafter
+//      nobody named stays where it costs the model nothing on the GPU (the same caches are quoted without it), or
+//      where its rounds, as measured on the model (draft_records), give more tokens a second than the model's without.
+// The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
+// a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
+//
+// A setup is fixed for the load and the same for every session and round, so speculation never changes the output
+// within it.  Two loads may take different setups (a drafter's bytes count in what fits): the log names the one taken,
+// and naming it (--kv, --kv-method, --drafter) fixes it.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "flyx/kv_storage.h"
+
+namespace flyx::interfaces {
+class Model;
+}
+
+namespace flyx::plan {
+
+// How much precision --auto may give for speed or context.
+enum class AutoLevel : uint8_t {
+  kDefault,     // only what was verified on this model at this context: PrecisionRecord::verified_ctx
+  kAggressive,  // a small loss (kAggressiveMostKl) measured on this architecture, at any context
+};
+// A setup's loss is the KL it adds to the model's own K/V format read exactly, which the engine takes unasked.  A
+// default loss is one nobody notices: kDefaultMostKl at most, or the model's own rounding noise.
+inline constexpr double kDefaultMostKl = 0.01, kAggressiveMostKl = 0.03;
+bool parse_auto_level(std::string_view word, AutoLevel* out);
+const char* auto_level_name(AutoLevel level);
+
+// The model a measurement was taken on (model_shape): its fine-tunes and its quantizations have the same shape and
+// share its records, as does another model of the architecture only where every field below is the same.
+struct ModelShape {
+  std::string_view arch;  // ModelFile::arch
+  int hidden = 0;         // flyx_model_desc::hidden
+  int layers = 0;         // interfaces::Model::target_layers
+  // Of its first layer that attends over the whole context (the caches a K/V format is measured on): the query heads,
+  // the K/V heads and the head dim
+  int heads = 0, kv_heads = 0, head_dim = 0;
+  int experts = 0;  // the routed experts of its MoE layers, the most of any (0: none)
+  bool operator==(const ModelShape&) const = default;
+};
+// The shape of `model`, from its description and its layers' blocks; `arch` names its architecture.
+ModelShape model_shape(std::string_view arch, const interfaces::Model& model);
+
+// How a session's K/V is kept and read.  copy: the positions the GPU does not keep lie in host memory and are read
+// through a 2-bit copy of the caches on the GPU, each row's most attended pairs from the caches themselves
+// (--kv-gpu N under --kv-method auto).
+struct KvSetup {
+  kv_storage::KvFormat format = kv_storage::KvFormat::binary16;
+  bool copy = false;
+  bool operator==(const KvSetup&) const = default;
+};
+
+// A K/V setup's KL against exact reads of binary16 K/V on a model and a text, all else equal (docs/design/numerics.md
+// has the runs).  The model's own format read exactly has records of its own, from the same runs: what a loss counts
+// from, text by text.
+struct PrecisionRecord {
+  ModelShape model;
+  KvSetup kv;
+  double kl = 0;         // the mean KL, the worst of the contexts measured
+  double noise_kl = 0;   // what two equally precise settings of the model differ by on the text (0: not measured)
+  int measured_ctx = 0;  // the longest context the KL was measured at, tokens
+  // The longest context at which it was also found to recall a long text and to do real tasks (code, math) as well as
+  // exact binary16; 0: not checked.
+  int verified_ctx = 0;
+  std::string_view text;  // what it was measured on ("code", "prose")
+};
+std::span<const PrecisionRecord> precision_records();
+
+// Drafters' rounds on a model and a text: the tokens a round gives (the drafts accepted and the target's own), as
+// `flyx bench` reports them (tokens_per_round), a round chosen among the drafters and plain decoding every time.
+struct DraftRecord {
+  ModelShape model;
+  std::string_view drafters;  // the drafters loaded, as Model::drafter names them ("dflash2", "mtp+dflash2")
+  double tokens_per_round = 0;
+  std::string_view text;  // what it was measured on ("code", "prose")
+};
+std::span<const DraftRecord> draft_records();
+// The tokens a round of these drafters gives on the model: the least of its records, 0 where none was measured ("":
+// no drafter, a token a round).
+double draft_tokens(const ModelShape& model, std::string_view drafters,
+                    std::span<const DraftRecord> records = draft_records());
+
+// The tokens a round gives with the block drafters offered, and without them (draft_tokens): with 0, the rounds of one
+// of the two were not measured on the model, and the drafters stay only where they cost it nothing.
+struct DraftTokens {
+  double with = 0, without = 1;
+};
+
+struct PrecisionVerdict {
+  bool allowed = false;
+  bool verified = false;  // on this model at this context
+  double loss = 0;        // the KL it adds to the base, the largest of a text's (below 0: less than the base's)
+  std::string why;        // for the log: the measurement it rests on, or what is missing
+};
+// base: the model's own format, read exactly.  The loss is the largest of a text's; a text without a record of the base
+// counts the setup's whole KL.
+PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
+                              std::span<const PrecisionRecord> records = precision_records());
+
+struct LoadSetup {
+  KvSetup kv;
+  bool draft_trees = false;
+  bool block_drafters = true;  // false: the model's block drafters (DFlash2, DSpark ...) left out
+  bool operator==(const LoadSetup&) const = default;
+};
+std::string setup_name(const LoadSetup& setup);  // "FP8 K/V with draft trees"
+
+// What load_setups chooses from.
+struct SetupFacts {
+  AutoLevel level = AutoLevel::kDefault;
+  ModelShape model;
+  int ctx = 0;  // the context asked for (--ctx max: the model's own)
+  // The K/V format the caller named (kv_given), else the model's own (interfaces::Model::default_kv_format).
+  kv_storage::KvFormat kv = kv_storage::KvFormat::fp8;
+  bool kv_given = false;
+  bool copy_named = false;    // the caller asked for reads through the copy: another format's loss under it adds up
+  bool copy_allowed = false;  // the caller left how the K/V is read open
+  // Trees asked for, or on by default for the model's drafter (draft_trees_given: the caller said which).
+  bool draft_trees = false;
+  bool draft_trees_given = false;
+  // The model has block drafters nobody named (no --drafter given): every setup is also offered without them, which
+  // drafts with its MTP layer alone where it has one, and trees only where they were asked for.
+  bool block_drafters_offered = false;
+};
+struct SetupOption {
+  LoadSetup setup;
+  bool fallback = false;       // tried only where the format before it does not open: the next finer one
+  bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
+  // its block drafters stay where they cost the model nothing (drafters_cost), or where their measured rounds pay
+  bool drafters_offered = false;
+  std::string why;                // the measurement a lossier setup rests on; "" for the first
+};
+std::vector<SetupOption> load_setups(const SetupFacts& facts,
+                                     std::span<const PrecisionRecord> records = precision_records());
+
+// A setup opened and solved on this machine, no weight read.
+struct SetupQuote {
+  int ctx = 0;          // the context it holds
+  int kv_on_gpu = 0;    // of them, the positions whose K/V is kept on the GPU where the setup splits it (copy)
+  double start_ms = 0;  // a decode round where a conversation starts, and
+  double end_ms = 0;    // where that context ends (0: not priced)
+  // What a round reads over the link or leaves to the CPU (plan::bytes_off_gpu) where a conversation starts, and
+  // where the context ends
+  uint64_t start_off_gpu = 0, end_off_gpu = 0;
+  // Where the context ends, every weight but the embedding table and all of the K/V are on the GPU
+  // (plan::holds_weights_and_kv)
+  bool all_on_gpu = true;
+};
+
+// The walk over a load's setups.  next() is the setup to open; the engine then says what came of it: take() with its
+// quote (true: go on and load it; false: close it and ask next()), or refuse() with why it does not load.
+class SetupSearch {
+ public:
+  // A later (lossier) setup is taken for a context longer by this share, or for rounds faster by this one.
+  static constexpr double kLongerCtx = 0.05, kFasterRound = 0.05;
+  enum class Refusal {
+    kFormat,  // the backend does not take the setup's K/V format for this model
+    kLoad,    // anything else: it does not fit, a wrong option ...
+  };
+
+  // ctx: the context asked for (SetupFacts::ctx); tokens: a round's with the block drafters offered and without.
+  SetupSearch(std::vector<SetupOption> options, int ctx, DraftTokens tokens = {});
+  // What block drafters cost the model on the GPU: a setup `with` them against the same caches `without`, for the
+  // log; "" where nothing (a context as long, as many of its positions on the GPU, nothing more read over the link).
+  static std::string drafters_cost(const SetupQuote& with, const SetupQuote& without);
+  const LoadSetup* next();  // null: none is left
+  bool take(const SetupQuote& quote);
+  void refuse(Refusal kind, std::string why);
+
+  // The setup next() gave has had no outcome yet, or is the one taken: a load that fails there is to be refused.
+  bool undecided() const { return open_ || state_ == State::kChosen; }
+  int opened() const { return opened_; }
+  bool chosen() const { return state_ == State::kChosen; }
+  const std::string& refusal() const { return refusal_; }  // why nothing loads: the first setup's own reason
+  // The setup taken and why, a line for the log; "" where no setup but the first was tried.
+  std::string reason() const;
+
+ private:
+  enum class State { kSearching, kReopening, kChosen, kFailed };
+  struct Tried {
+    size_t option = 0;
+    SetupQuote quote;
+    std::string drafters;  // where the same caches were quoted without the block drafters: which was taken, and why
+  };
+  bool beats(const Tried& later, const Tried& best) const;
+  double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
+  bool more_to_try() const;
+  // Quoted: `tried`, or the setup with the block drafters (drafted_) where they cost the same caches nothing.
+  void enter(Tried tried);
+  // The same caches without the block drafters are not quoted: the setup with them stands.
+  void keep_drafted();
+
+  std::vector<SetupOption> options_;
+  int ctx_;
+  DraftTokens tokens_;
+  State state_ = State::kSearching;
+  size_t at_ = 0;  // the option next() gives, options_.size() at the end
+  std::vector<Tried> quoted_;
+  size_t best_ = 0;  // of quoted_
+  // A setup whose block drafters leave something off the GPU, until the same caches are quoted without them.
+  std::optional<Tried> drafted_;
+  bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered
+  int opened_ = 0;
+  std::string refusal_, left_out_;
+};
+
+}  // namespace flyx::plan
