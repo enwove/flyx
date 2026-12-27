@@ -1313,23 +1313,8 @@ fn poll_file_dialogs(ui: &mut Ui<'_>, state: &mut AppState, local: &mut ModelUiL
     }
 
     if let Some(outcome) = ui.file_dialog_outcome(FILE_DIALOG_FOLDER) {
-        match outcome {
-            FileDialogOutcome::Chosen(paths) => {
-                if let Some(path) = paths.first().cloned() {
-                    let folder = path.to_string_lossy().into_owned();
-                    let win_paths = state
-                        .model
-                        .cached
-                        .as_ref()
-                        .map_or(cfg!(windows), |c| c.win_paths);
-                    if !state.folders.iter().any(|f| same_path(f, &folder, win_paths)) {
-                        state.folders.push(folder.clone());
-                        state.persist_store();
-                    }
-                    open_dir_path(state, folder);
-                    ui.toast("Folder added").success();
-                }
-            }
+        let chosen = match outcome {
+            FileDialogOutcome::Chosen(paths) => paths.first().cloned(),
             FileDialogOutcome::Unavailable => {
                 // Fall back to server-side native folder picker (POST /v1/hub/dir).
                 state.model.picking_dir = true;
@@ -1338,8 +1323,23 @@ fn poll_file_dialogs(ui: &mut Ui<'_>, state: &mut AppState, local: &mut ModelUiL
                     start: (!state.model.dir_path_input.trim().is_empty())
                         .then(|| state.model.dir_path_input.clone()),
                 });
+                None
             }
-            FileDialogOutcome::Cancelled | _ => {}
+            _ => None,
+        };
+        if let Some(path) = chosen {
+            let folder = path.to_string_lossy().into_owned();
+            let win_paths = state
+                .model
+                .cached
+                .as_ref()
+                .map_or(cfg!(windows), |c| c.win_paths);
+            if !state.folders.iter().any(|f| same_path(f, &folder, win_paths)) {
+                state.folders.push(folder.clone());
+                state.persist_store();
+            }
+            open_dir_path(state, folder);
+            ui.toast("Folder added").success();
         }
     }
 

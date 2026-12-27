@@ -1152,12 +1152,10 @@ fn try_fold_replace_in_expr(
                     push_flattened(&mut out, part);
                 }
             }
-            Expr::Cap(k) => {
-                if pat_has_non_numeric && cap_ascii_numeric.get(k).copied().unwrap_or(false) {
-                    push_flattened(&mut out, Expr::Cap(k));
-                } else {
-                    return None;
-                }
+            Expr::Cap(k)
+                if pat_has_non_numeric && cap_ascii_numeric.get(k).copied().unwrap_or(false) =>
+            {
+                push_flattened(&mut out, Expr::Cap(k));
             }
             _ => return None,
         }
