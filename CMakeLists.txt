@@ -21,7 +21,8 @@ if(FLYX_COMPILER_CACHE)
 endif()
 option(FLYX_STATIC_RUNTIME "Link the C++ runtime statically (release packages need only libc and the driver)" OFF)
 option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends linked in" OFF)
-option(FLYX_BUILD_UI "Build native CPUI console (requires Rust/Cargo)" OFF)
+set(FLYX_BUILD_UI "AUTO" CACHE STRING "Build native flyx-ui console: AUTO (when Cargo and UI deps are present), ON (require), OFF (skip)")
+set_property(CACHE FLYX_BUILD_UI PROPERTY STRINGS AUTO ON OFF)
 # The device code's line tables (-lineinfo): which source line each instruction came from, for profilers.  They and
 # the PTX text they point into are most of a build's device code bytes; the release package leaves them out.  They
 # never change the machine code.
@@ -288,32 +289,6 @@ target_link_libraries(flyx PRIVATE flyx_core)
 
 # One executable, flyx: the command line and, as `flyx serve`, the HTTP API, so the core is linked into one program,
 # not two. flyx-server beside it is a link to it: called by that name it is `flyx serve`.
-# The dashboard flyx serve serves at /, built in: no file to find next to the executable.
-# Its files (apps/flyx-server/dashboard/) and the libraries it imports (Preact, htm) are served under /dashboard/.
-file(GLOB_RECURSE FLYX_DASHBOARD_SOURCES CONFIGURE_DEPENDS RELATIVE ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard
-     ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.html ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.js
-     ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.css ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.svg
-     ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.ico ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/*.png)
-set(FLYX_DASHBOARD_LIST "")
-set(FLYX_DASHBOARD_DEPS "")
-foreach(f IN LISTS FLYX_DASHBOARD_SOURCES)
-  string(APPEND FLYX_DASHBOARD_LIST "${f}=${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/${f}\n")
-  list(APPEND FLYX_DASHBOARD_DEPS ${CMAKE_SOURCE_DIR}/apps/flyx-server/dashboard/${f})
-endforeach()
-foreach(f preact/preact.module.js preact/hooks.module.js htm/htm.module.js)
-  get_filename_component(n ${f} NAME)
-  string(APPEND FLYX_DASHBOARD_LIST "vendor/${n}=${CMAKE_SOURCE_DIR}/third_party/${f}\n")
-  list(APPEND FLYX_DASHBOARD_DEPS ${CMAKE_SOURCE_DIR}/third_party/${f})
-endforeach()
-file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt CONTENT "${FLYX_DASHBOARD_LIST}")
-set(FLYX_DASHBOARD_CPP ${CMAKE_BINARY_DIR}/generated/dashboard_files.cpp)
-add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
-                   COMMAND ${CMAKE_COMMAND} -DLIST=${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
-                           -DOUT=${FLYX_DASHBOARD_CPP} -DNAMESPACE=flyx::server -DNAME=kDashboardFiles
-                           -P ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
-                   DEPENDS ${FLYX_DASHBOARD_DEPS} ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
-                           ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
-                   COMMENT "Building the dashboard in" VERBATIM)
 # Build version header (FLYX_BUILD_VERSION): pure "${PROJECT_VERSION}" on clean tag v${PROJECT_VERSION} or outside git,
 # "${PROJECT_VERSION}+<shortsha>[-dirty]" otherwise. Generated once at configure time and refreshed on every build via
 # copy_if_different so only translation units including apps/common/version.h recompile when HEAD changes.
@@ -346,15 +321,14 @@ set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
 target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 target_include_directories(flyx_app_support PRIVATE ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(flyx_app_support flyx_version)
-# Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
+# Both executables share the commands and server. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/score.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
-    apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp
-    ${FLYX_DASHBOARD_CPP})
+    apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp)
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
 target_include_directories(flyx_cli_objects PRIVATE ${CMAKE_BINARY_DIR}/generated)
@@ -363,7 +337,6 @@ if(WIN32)
   target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
   target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
 endif()
-set_source_files_properties(${FLYX_DASHBOARD_CPP} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 add_executable(flyx-cli apps/flyx-cli/entry.cpp)
 target_link_libraries(flyx-cli PRIVATE flyx_cli_objects)
 set_target_properties(flyx-cli PROPERTIES OUTPUT_NAME flyx)
@@ -545,28 +518,89 @@ if(FLYX_STANDALONE_EXE)
   flyx_program(flyx-standalone)
 endif()
 
-if(FLYX_BUILD_UI)
-  find_program(FLYX_CARGO cargo REQUIRED)
-  set(FLYX_UI_TARGET_DIR "${CMAKE_BINARY_DIR}/flyx-ui-target")
-  if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(FLYX_UI_CARGO_FLAGS "")
-    set(FLYX_UI_CARGO_OUT "${FLYX_UI_TARGET_DIR}/debug/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+string(TOUPPER "${FLYX_BUILD_UI}" _flyx_build_ui_upper)
+if(_flyx_build_ui_upper MATCHES "^(ON|TRUE|1)$")
+  set(_flyx_ui_mode "REQUIRED")
+elseif(_flyx_build_ui_upper MATCHES "^(OFF|FALSE|0)$")
+  set(_flyx_ui_mode "OFF")
+elseif(_flyx_build_ui_upper STREQUAL "AUTO")
+  set(_flyx_ui_mode "AUTO")
+else()
+  message(FATAL_ERROR "Invalid FLYX_BUILD_UI='${FLYX_BUILD_UI}': expected AUTO, ON, or OFF")
+endif()
+
+set(_flyx_ui_enabled OFF)
+if(NOT _flyx_ui_mode STREQUAL "OFF")
+  find_program(FLYX_CARGO cargo)
+  set(_flyx_ui_missing "")
+  if(NOT FLYX_CARGO)
+    list(APPEND _flyx_ui_missing "Rust/Cargo (install via rustup: https://rustup.rs)")
+  endif()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(FLYX_PKG_CONFIG pkg-config)
+    set(_flyx_ui_linux_rc 1)
+    if(FLYX_PKG_CONFIG)
+      execute_process(COMMAND ${FLYX_PKG_CONFIG} --exists fontconfig wayland-client
+                      RESULT_VARIABLE _flyx_ui_linux_rc
+                      OUTPUT_QUIET ERROR_QUIET)
+    endif()
+    if(NOT _flyx_ui_linux_rc EQUAL 0)
+      list(APPEND _flyx_ui_missing
+           "Linux UI development libraries (sudo apt-get install pkg-config libfontconfig1-dev libwayland-dev)")
+    endif()
+  endif()
+  if(_flyx_ui_missing)
+    string(JOIN "; " _flyx_ui_missing_msg ${_flyx_ui_missing})
+    if(_flyx_ui_mode STREQUAL "REQUIRED")
+      message(FATAL_ERROR "FLYX_BUILD_UI=ON requires ${_flyx_ui_missing_msg}")
+    else()
+      message(STATUS "Skipping native flyx-ui console (missing ${_flyx_ui_missing_msg})")
+    endif()
   else()
-    set(FLYX_UI_CARGO_FLAGS "--release")
-    set(FLYX_UI_CARGO_OUT "${FLYX_UI_TARGET_DIR}/release/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_flyx_ui_enabled ON)
+  endif()
+endif()
+
+if(_flyx_ui_enabled)
+  include(GNUInstallDirs)
+  set(FLYX_UI_TARGET_DIR "${CMAKE_BINARY_DIR}/flyx-ui-target")
+  set(FLYX_UI_CARGO_PROFILE "$<IF:$<CONFIG:Debug>,dev,release>")
+  set(FLYX_UI_CARGO_OUT
+      "${FLYX_UI_TARGET_DIR}/$<IF:$<CONFIG:Debug>,debug,release>/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+  get_property(_flyx_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+  if(_flyx_is_multi_config)
+    set(FLYX_UI_RUNTIME_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>")
+  else()
+    set(FLYX_UI_RUNTIME_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+  endif()
+  set(FLYX_UI_OUT "${FLYX_UI_RUNTIME_DIR}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
+  set(_flyx_ui_extra_env "")
+  if(WIN32 AND FLYX_STATIC_RUNTIME)
+    string(ASCII 31 _flyx_us)
+    set(_flyx_crt_flag "-Ctarget-feature=+crt-static")
+    if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS} AND NOT "$ENV{CARGO_ENCODED_RUSTFLAGS}" STREQUAL "")
+      set(_flyx_encoded_rustflags "$ENV{CARGO_ENCODED_RUSTFLAGS}${_flyx_us}${_flyx_crt_flag}")
+    elseif(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
+      string(REGEX MATCHALL "[^ \t\r\n]+" _flyx_rustflags_list "$ENV{RUSTFLAGS}")
+      list(APPEND _flyx_rustflags_list "${_flyx_crt_flag}")
+      string(JOIN "${_flyx_us}" _flyx_encoded_rustflags ${_flyx_rustflags_list})
+    else()
+      set(_flyx_encoded_rustflags "${_flyx_crt_flag}")
+    endif()
+    set(_flyx_ui_extra_env "CARGO_ENCODED_RUSTFLAGS=${_flyx_encoded_rustflags}")
   endif()
   add_custom_target(flyx-ui ALL
-    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${FLYX_UI_TARGET_DIR}"
-            ${FLYX_CARGO} build ${FLYX_UI_CARGO_FLAGS}
+    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${FLYX_UI_TARGET_DIR}" ${_flyx_ui_extra_env}
+            ${FLYX_CARGO} build --profile ${FLYX_UI_CARGO_PROFILE}
             --manifest-path "${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${FLYX_UI_RUNTIME_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${FLYX_UI_CARGO_OUT}"
-            "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}"
+            "${FLYX_UI_OUT}"
     COMMENT "Building native flyx-ui console"
     VERBATIM)
-  install(PROGRAMS "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}"
-          DESTINATION bin)
+  install(PROGRAMS "${FLYX_UI_OUT}"
+          DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 # ---- install: the layout of the release package ------------------------------------------

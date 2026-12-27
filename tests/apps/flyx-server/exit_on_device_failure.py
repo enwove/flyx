@@ -37,7 +37,7 @@ from urllib.request import urlopen
 
 from local_server import Client, server_env, wait_load, wait_telemetry
 
-_LISTENING = re.compile(rb"listening on http://[^\s,]+, the dashboard at (http://[^\s/]+)/")
+_LISTENING = re.compile(rb"listening on http://\S+ \(local API at (http://[^\s)]+)\)")
 _DEVICE_FAULT = "the GPU's CUDA context failed (test); restart flyx"
 
 
@@ -62,7 +62,7 @@ class RunningServer:
             "--no-spec",
             "--port", "0",
             "--no-monitor",
-            "--no-browser",
+            "--ui", "none",
             *extra_options,
         ]
         self.proc = subprocess.Popen(cmd, cwd=tmp, env=env, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)

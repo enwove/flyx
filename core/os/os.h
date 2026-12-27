@@ -352,10 +352,6 @@ void sleep_ms(int ms);
 // least, where Sleep and std::this_thread::sleep_for end on the OS scheduler's tick, 1 to 16 ms.
 void sleep_us(int64_t us);
 
-// Opens url in the desktop's web browser and does not wait for it: false where there is no desktop to show it on (a
-// session over SSH, a Linux console without a display) or the opener did not start.  WSL opens it in Windows.
-bool open_url(const std::string& url);
-
 // Locates an executable `name` (appending ".exe" on Windows when absent): checks `sibling_dir` (executable_dir() for
 // find_executable) first, then absolute entries of `path_env` (PATH for find_executable), skipping empty and relative
 // entries.  Verifies a regular file (and execute permission on POSIX).  Returns the resolved path, or "".

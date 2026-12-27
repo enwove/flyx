@@ -85,10 +85,10 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("serve", model, "--frobnicate"), "unknown option --frobnicate"),
                    (("serve", model, "--port"), "--port needs a value"),
                    (("serve", model, "--ui"), "--ui needs a value"),
-                   (("serve", model, "--ui", "bogus"), "--ui expects auto, native, web, or none"),
-                   (("serve", model, "--ui", "web", "--no-browser"), "--no-browser cannot be combined with --ui"),
-                   (("serve", model, "--no-browser", "--ui", "native"), "--no-browser cannot be combined with --ui"),
-                   (("serve", model, "--no-browser", "--ui", "none"), "--no-browser cannot be combined with --ui"),
+                   (("serve", model, "--ui", "bogus"), "--ui expects auto, native, or none"),
+                   (("serve", model, "--ui", "web"), "--ui expects auto, native, or none"),
+                   (("serve", model, "--no-browser"), "unknown option --no-browser"),
+                   (("serve", model, "--dashboard-dir", "."), "unknown option --dashboard-dir"),
                    (("serve", model, "--host", "0.0.0.0:3456"), "(--host 0.0.0.0 --port 3456)"),
                    (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
                    (("run", model, "--joint-fit", "on"), "unknown option --joint-fit"),
@@ -104,7 +104,7 @@ assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], er
 rc, out, err = run("run", "--help")
 assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("serve", "--help")
-assert rc == 0 and "--ui MODE" in out and not err, (rc, out[:300], err[:200])
+assert rc == 0 and "--ui MODE" in out and "--no-browser" not in out and "--dashboard-dir" not in out and not err, (rc, out[:300], err[:200])
 rc, out, err = run("bench", "--help")
 assert rc == 0 and "--strict" not in out and not err, (rc, out[:200], err[:200])
 assert "--resource-plan-file" in out

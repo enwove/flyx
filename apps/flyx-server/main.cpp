@@ -12,15 +12,14 @@
 // POST /v1/responses, GET / DELETE /v1/responses/{id} (OpenAI); POST
 // /v1/messages, POST /v1/messages/count_tokens (Anthropic); GET /v1/telemetry
 // (monitoring), GET /v1/requests (the last requests), GET
-// /v1/logs (the last lines on standard error), GET
-// /health; GET / (a browser: the dashboard page, else the endpoints as JSON),
-// GET /dashboard and its files under /dashboard/. One thread runs the model; requests queue behind it.
+// /v1/logs (the last lines on standard error), GET /health, and GET / (the
+// endpoints as JSON). One thread runs the model; requests queue behind it.
 //
-// On a terminal it draws its dashboard there (monitor.h: the model loading,
-// then the live panel and its log) and opens the native console (flyx-ui) or
-// the web dashboard once it serves; --no-monitor and --ui none / --no-browser
-// leave either out, and neither auto-opens when its output is not a terminal
-// (unless --ui is given explicitly).
+// On a terminal it draws its live monitor (monitor.h: the model loading,
+// then the live panel and its log) and opens the native console (flyx-ui)
+// once it serves; --no-monitor and --ui none leave either out, and flyx-ui
+// does not auto-open when its output is not a terminal (unless --ui is given
+// explicitly).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -30,7 +29,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -72,7 +70,7 @@ class Listener : public httplib::Server {
 
 void on_signal(int) { g_stop_signal = 1; }
 
-// The address a browser on this machine reaches a server listening on `host` at.
+// The address a client on this machine reaches a server listening on `host` at.
 std::string local_url(const std::string& host, int port) {
   std::string h = host;
   if (h == "::") h = "::1";
@@ -146,16 +144,13 @@ void pause_owned_console() {
                "  --threads N          HTTP worker threads (default 64): one per request in flight, queued or running\n"
                "  --no-monitor         no dashboard on the terminal, the log as it comes (also when the output is\n"
                "                       not a terminal)\n"
-               "  --ui MODE            UI to open once serving: auto (default: flyx-ui if installed, else browser),\n"
-               "                       native (flyx-ui only), web (browser only), or none\n"
-               "  --no-browser         same as --ui none (cannot combine with --ui)\n"
+               "  --ui MODE            UI to open once serving: auto (default: open flyx-ui when installed on a desktop),\n"
+               "                       native (flyx-ui), or none\n"
                "  --no-request-log     keep no log of requests: by default the last 50 prompts and answers are kept\n"
-               "                       in memory (never on disk) for the dashboard, readable from this machine or\n"
+               "                       in memory (never on disk) for flyx-ui, readable from this machine or\n"
                "                       with the API key (GET /v1/requests)\n"
                "  --no-system-log      keep no log of what the server writes to standard error: by default the last\n"
-               "                       2000 lines are kept in memory for the dashboard's Logs page (GET /v1/logs)\n"
-               "  --dashboard-dir DIR  serve the dashboard's files from DIR (apps/flyx-server/dashboard in the\n"
-               "                       repository) where it has them: a change to the page shows on a reload\n"
+               "                       2000 lines are kept in memory for flyx-ui's Logs page (GET /v1/logs)\n"
                "  -v                   log every request\n"
                "the engine:\n%s",
                flyx::apps::engine_flags_help().c_str());
@@ -218,12 +213,11 @@ struct ServeArgs {
   std::string model, name;
   std::optional<std::string> host;
   std::vector<std::string> models_dirs;
-  std::string dashboard_dir;  // --dashboard-dir: the page's files read from here first
   int port = flyx::apps::kDefaultPort, threads = flyx::apps::kDefaultHttpThreads;
   bool port_given = false, no_auth = false, exit_on_device_failure = false;
   bool monitor_wanted = true, request_log = true, system_log = true;
   UiMode ui_mode = UiMode::Auto;
-  bool ui_explicit = false, no_browser = false;
+  bool ui_explicit = false;
   EngineOptions eo;
   SchedulerOptions so;
   apps::SamplingOverrides sampling;
@@ -278,16 +272,11 @@ ServeArgs parse_args(int argc, char** argv) {
     else if (f == "--no-monitor") a.monitor_wanted = false;
     else if (f == "--ui") {
       const std::string v = next();
-      if (!parse_ui_mode(v, &a.ui_mode)) bad_usage("--ui expects auto, native, web, or none");
+      if (!parse_ui_mode(v, &a.ui_mode)) bad_usage("--ui expects auto, native, or none");
       a.ui_explicit = true;
-    }
-    else if (f == "--no-browser") {
-      a.no_browser = true;
-      a.ui_mode = UiMode::None;
     }
     else if (f == "--no-request-log") a.request_log = false;
     else if (f == "--no-system-log") a.system_log = false;
-    else if (f == "--dashboard-dir") a.dashboard_dir = next();
     else if (f == "-v") a.so.verbose = a.eo.verbose = 1;
     else if (!apps::engine_flag(f, next, &a.eo)) {
       if (!f.empty() && f[0] == '-') bad_usage("unknown option " + f);
@@ -297,78 +286,13 @@ ServeArgs parse_args(int argc, char** argv) {
   }
   if (no_think) a.cfg.chat_defaults["enable_thinking"] = false;
   if (a.no_auth && !a.cfg.api_key.empty()) bad_usage("--no-auth cannot be combined with --api-key");
-  if (a.no_browser && a.ui_explicit) bad_usage("--no-browser cannot be combined with --ui");
   if (!a.no_auth && a.cfg.api_key.empty()) a.cfg.api_key = apps::api_key_from_env();
   for (const std::string& d : apps::models_dirs_from_env()) a.models_dirs.push_back(d);
   return a;
 }
 
-// The dashboard's files: built in, or from --dashboard-dir where that has the file, so a change to
-// the page shows on a reload.  `path` is the file's path under /dashboard/; nothing outside the directory is read.
-const char* content_type(const std::string& path) {
-  const size_t dot = path.rfind('.');
-  if (dot == std::string::npos) return "application/octet-stream";
-  const std::string ext = path.substr(dot + 1);
-  return ext == "html" ? "text/html; charset=utf-8" : ext == "js" ? "text/javascript; charset=utf-8"
-       : ext == "css" ? "text/css; charset=utf-8" : ext == "svg" ? "image/svg+xml"
-       : ext == "ico" ? "image/x-icon" : ext == "png" ? "image/png" : "application/octet-stream";
-}
-bool dashboard_file(const std::string& dir, const std::string& path, bool allow_gzip, std::string* body,
-                    bool* gzipped) {
-  *gzipped = false;
-  if (path.empty() || path.find("..") != std::string::npos || path.find('\\') != std::string::npos ||
-      path.find(':') != std::string::npos || path.find('\0') != std::string::npos || path[0] == '/')
-    return false;
-  if (!dir.empty()) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path rel = os::to_path(path);
-    if (!rel.is_absolute() && !rel.has_root_name() && !rel.has_root_directory()) {
-      const fs::path base = fs::weakly_canonical(os::to_path(dir), ec);
-      const fs::path target = ec ? fs::path{} : fs::weakly_canonical(base / rel, ec);
-      bool inside = !ec && !base.empty() && !target.empty();
-      if (inside) {
-        auto bi = base.begin(), ti = target.begin();
-        for (; bi != base.end() && ti != target.end(); ++bi, ++ti)
-          if (*bi != *ti) {
-            inside = false;
-            break;
-          }
-        if (bi != base.end() || ti == target.end()) inside = false;
-      }
-      constexpr uintmax_t kMaxAssetBytes = uintmax_t(16) << 20;
-      if (inside && fs::is_regular_file(target, ec) && !ec) {
-        const uintmax_t sz = fs::file_size(target, ec);
-        if (!ec && sz <= kMaxAssetBytes) {
-          std::ifstream f(target, std::ios::binary);
-          if (f) {
-            body->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-            return true;
-          }
-        }
-      }
-    }
-  }
-  for (size_t i = 0; i < kDashboardFilesCount; ++i)
-    if (path == kDashboardFiles[i].path) {
-      const EmbeddedFile& e = kDashboardFiles[i];
-      if (e.raw_size == 0) {
-        body->assign(reinterpret_cast<const char*>(e.data), e.size);
-        return true;
-      }
-      if (allow_gzip) {
-        body->assign(reinterpret_cast<const char*>(e.data), e.size);
-        *gzipped = true;
-        return true;
-      }
-      return gunzip_embedded(e.data, e.size, e.raw_size, body);
-    }
-  return false;
-}
-
-// The routes besides the APIs': /health, the dashboard (built in: to a browser at /, at /dashboard to anyone, its
-// files under /dashboard/), and errors as JSON.
-void add_base_routes(httplib::Server& http, ModelHost& models, const std::string& dashboard_dir) {
+// The routes besides the APIs': /health, / (the endpoints as JSON), and errors as JSON.
+void add_base_routes(httplib::Server& http, ModelHost& models) {
   http.Get("/health", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
     // A lost device serves nothing more (Scheduler::device_failure): unhealthy until flyx restarts.
@@ -379,39 +303,14 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     if (!failure.empty()) body["error"] = failure;
     send_json(res, failure.empty() ? 200 : 503, body);
   });
-  // no-cache: the browser asks again each time, so a new build (or a file edited under --dashboard-dir) is what loads.
-  auto file = [dashboard_dir](const httplib::Request& req, const std::string& path, httplib::Response& res) {
-    std::string body;
-    bool gzipped = false;
-    const bool allow_gzip = accepts_gzip(req.get_header_value("Accept-Encoding"));
-    if (!dashboard_file(dashboard_dir, path, allow_gzip, &body, &gzipped)) {
-      send_error(res, 404, "no such file: /dashboard/" + path, "not_found");
-      return;
-    }
-    res.set_header("Cache-Control", "no-cache");
-    res.set_header("Vary", "Accept-Encoding");
-    if (gzipped) res.set_header("Content-Encoding", "gzip");
-    res.set_content(std::move(body), content_type(path));
-  };
-  auto page = [file](const httplib::Request& req, httplib::Response& res) { file(req, "index.html", res); };
-  http.Get("/", [&models, page](const httplib::Request& req, httplib::Response& res) {
-    if (req.get_header_value("Accept").find("text/html") != std::string::npos) return page(req, res);
+  http.Get("/", [&models](const httplib::Request&, httplib::Response& res) {
     const ModelHost::Served m = models.served();
     send_json(res, 200, {{"name", "flyx"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
                          {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
                                         "/v1/models", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
                                         "/v1/telemetry", "/v1/load", "/v1/unload", "/v1/hub/config", "/v1/hub/search",
                                         "/v1/hub/files", "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
-                                        "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health",
-                                        "/dashboard"}}});
-  });
-  http.Get("/favicon.ico", [file](const httplib::Request& req, httplib::Response& res) {
-    file(req, "brand/favicon.ico", res);
-  });
-  http.Get("/dashboard", [page](const httplib::Request& req, httplib::Response& res) { page(req, res); });
-  http.Get("/dashboard/", [page](const httplib::Request& req, httplib::Response& res) { page(req, res); });
-  http.Get(R"(/dashboard/(.+))", [file](const httplib::Request& req, httplib::Response& res) {
-    file(req, req.matches[1], res);
+                                        "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health"}}});
   });
   http.set_exception_handler([](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
     std::string msg = "internal error";
@@ -544,10 +443,10 @@ int run(int argc, char** argv) {
     if (flyx_running_at(existing)) {
       if (os::owns_console()) {
         if (args.ui_mode != UiMode::None) {
-          const UiLaunchResult r = launch_ui(args.ui_mode, existing, cfg.api_key, /*has_browser_fallback=*/true);
+          const UiLaunchResult r = launch_ui(args.ui_mode, existing, cfg.api_key);
           if (!r.notice.empty()) os::write_original_stderr("flyx-server: " + r.notice + "\n");
         }
-        os::write_original_stderr("flyx-server: already running at " + existing + "/\n");
+        os::write_original_stderr("flyx-server: already running at " + existing + "\n");
         return 0;
       }
       os::write_original_stderr("error: flyx-server is already running at " + existing +
@@ -572,8 +471,8 @@ int run(int argc, char** argv) {
   httplib::Server& http = *http_ptr;
   const std::string bound_host = http_ptr->bound_host(host);
 
-  // On a terminal: the dashboard from now on (what the process writes to standard error goes into its log), and the
-  // page in the browser once the server answers.
+  // On a terminal: the live monitor from now on (what the process writes to standard error goes into its log), and
+  // flyx-ui once the server answers.
   const std::string base = local_url(host, port);
   // Immortal singleton: os::capture_stderr()'s detached reader thread runs until process exit, so anything its
   // callback touches must outlive static destructors.
@@ -606,15 +505,14 @@ int run(int argc, char** argv) {
                         });
   stderr_state->system_log.set_enabled(captured && args.system_log);
   monitor::ServeView view;
-  view.model = model.empty() ? "no model yet: name one on the page" : model;
+  view.model = model.empty() ? "no model yet: load one in flyx-ui" : model;
   view.url = base;
   view.key = cfg.api_key;
-  view.page = base + "/";
   view.recent_logs = [](size_t n) { return stderr_state->system_log.last(n); };
-  // Pressing `o` in the terminal monitor opens the UI even if startup auto-open was disabled with --no-browser.
+  // Pressing `o` in the terminal monitor opens flyx-ui even if startup auto-open was disabled with --ui none.
   const UiMode open_mode = args.ui_mode == UiMode::None ? UiMode::Auto : args.ui_mode;
-  view.open_page = [open_mode, base, api_key = cfg.api_key]() -> std::string {
-    return launch_ui(open_mode, base, api_key, /*has_browser_fallback=*/true).notice;
+  view.open_ui = [open_mode, base, api_key = cfg.api_key]() -> std::string {
+    return launch_ui(open_mode, base, api_key).notice;
   };
   g_stop_signal = 0;
   std::atomic<bool> startup_abort{false};
@@ -823,7 +721,7 @@ int run(int argc, char** argv) {
     }
   });
   http.set_logger([shutdown](const httplib::Request&, const httplib::Response&) { shutdown->leave_request(); });
-  add_base_routes(http, models, args.dashboard_dir);
+  add_base_routes(http, models);
   add_openai_chat_routes(http, &srv);
   add_activations_routes(http, &srv);
   add_score_routes(http, &srv);
@@ -837,8 +735,7 @@ int run(int argc, char** argv) {
 
   std::signal(SIGINT, on_signal);
   std::signal(SIGTERM, on_signal);
-  std::fprintf(stderr, "flyx-server: listening on http://%s:%d, the dashboard at %s\n", host.c_str(), port,
-               view.page.c_str());
+  std::fprintf(stderr, "flyx-server: listening on http://%s:%d (local API at %s)\n", host.c_str(), port, base.c_str());
   if (srv.lan_manage.effective(srv.listener, !cfg.api_key.empty()))
     std::fprintf(stderr,
                  "flyx-server: warning: LAN management without an API key is enabled (%s): anyone on this network can "
@@ -856,7 +753,7 @@ int run(int argc, char** argv) {
   while (!http.is_running() && !listener_done) os::sleep_ms(1);
   view.listening = true;
   if (!listener_done && args.ui_mode != UiMode::None && (interactive || args.ui_explicit)) {
-    const UiLaunchResult r = launch_ui(args.ui_mode, base, cfg.api_key, /*has_browser_fallback=*/true);
+    const UiLaunchResult r = launch_ui(args.ui_mode, base, cfg.api_key);
     if (!r.notice.empty()) std::fprintf(stderr, "flyx-server: %s\n", r.notice.c_str());
   }
   shutdown->wait_until([&](bool failed, int) {

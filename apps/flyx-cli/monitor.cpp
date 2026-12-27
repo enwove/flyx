@@ -411,7 +411,7 @@ struct TermStyle {
              str(model, "chat_format") + " chat · context " + grouped(static_cast<long long>(get(model, "context")));
     } else if (model_id.empty()) {
       info = load_state == "failed" ? "the last model did not load: " + str(load, "error")
-                                    : "no model loaded: name one on the dashboard's page (" + url + "/)";
+                                    : "no model loaded: load one in flyx-ui or POST " + url + "/v1/load";
     } else {
       info = "model not loaded (it loads on the next request)";
     }
@@ -899,7 +899,7 @@ void serve_dashboard(ServeView* v) {
       const std::string status = !live ? style.paint(kAccent, "● Loading the model · " + seconds((now - started) / 1000))
                                        : style.paint(kAccent, whole_log ? "● Log" : "● Starting");
       lines.push_back(where + std::string(size_t(std::max(1, cols - width(where) - width(status))), ' ') + status);
-      lines.push_back(style.paint(kDim, fit("serving at " + v->url + " · the web page " + v->page, cols)));
+      lines.push_back(style.paint(kDim, fit("serving at " + v->url, cols)));
       lines.push_back(style.paint(kDim, repeat("─", cols)));
       for (const auto& l : recent_logs(size_t(std::max(1, rows - 5)))) lines.push_back(fit(l, cols));
     } else {
@@ -920,9 +920,8 @@ void serve_dashboard(ServeView* v) {
     } else if (now < notice_until) {
       lines.push_back(style.paint(kAccent, fit(notice, cols)));
     } else {
-      lines.push_back(style.paint(kDim, fit("q stop the server   o open UI (" + v->page + ")   l log   space freeze"
-                                            "   r refresh",
-                                            cols)));
+      lines.push_back(
+          style.paint(kDim, fit("q stop the server   o open flyx-ui   l log   space freeze   r refresh", cols)));
     }
     painter.paint(style, lines, cols, rows);
 
@@ -936,8 +935,8 @@ void serve_dashboard(ServeView* v) {
     if (k == 3) break;  // Ctrl-C where it arrives as a key
     quit_armed_until = 0;
     if (k == 'o' || k == 'O') {
-      notice = v->open_page ? v->open_page() : "";
-      if (notice.empty()) notice = "no desktop here: open " + v->page + " in a browser";
+      notice = v->open_ui ? v->open_ui() : "";
+      if (notice.empty()) notice = "could not open flyx-ui (server listening at " + v->url + ")";
       notice_until = os::now_ms() + 4000;
     }
     if (k == 'l' || k == 'L') whole_log = !whole_log;

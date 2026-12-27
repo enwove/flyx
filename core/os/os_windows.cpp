@@ -17,7 +17,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
-#pragma comment(lib, "shell32.lib")  // CommandLineToArgvW, ShellExecuteW, SHCreateItemFromParsingName
+#pragma comment(lib, "shell32.lib")  // CommandLineToArgvW, SHCreateItemFromParsingName
 #pragma comment(lib, "user32.lib")   // GetProcessWindowStation, GetUserObjectInformationW, CreateWindowExW
 #include <shobjidl.h>
 #pragma comment(lib, "ole32.lib")  // CoInitializeEx, CoCreateInstance, CoTaskMemFree
@@ -946,13 +946,6 @@ bool stderr_is_terminal() { return _isatty(_fileno(stderr)) != 0; }
 bool owns_console() {
   DWORD pids[2];
   return stdout_is_terminal() && GetConsoleProcessList(pids, 2) == 1;
-}
-
-bool open_url(const std::string& url) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) return false;  // the browser would be the server's
-  const auto r = reinterpret_cast<intptr_t>(
-      ShellExecuteW(nullptr, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-  return r > 32;
 }
 
 std::string find_executable_in(const std::string& name, const std::string& sibling_dir, const std::string& path_env) {

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Unit tests for `flyx serve --ui` mode parsing, native-vs-web launch policy, API key env-only hygiene, and
+// Unit tests for `flyx serve --ui` mode parsing, native flyx-ui launch policy, API key env-only hygiene, and
 // sibling-before-PATH executable discovery.
 #include <algorithm>
 #include <filesystem>
@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "apps/flyx-server/ui_launch.h"
+#include "core/ascii.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
@@ -20,7 +21,6 @@ using flyx::server::UiLaunchDeps;
 using flyx::server::UiLaunchOutcome;
 using flyx::server::UiLaunchResult;
 using flyx::server::UiMode;
-using flyx::server::dashboard_browser_url;
 using flyx::server::kUiExecutableName;
 using flyx::server::launch_ui;
 using flyx::server::parse_ui_mode;
@@ -32,7 +32,6 @@ struct MockUiEnv {
   std::string found_exe;
   bool spawn_ok = true;
   std::string spawn_err;
-  bool browser_ok = true;
 
   int desktop_calls = 0;
   int find_calls = 0;
@@ -42,8 +41,6 @@ struct MockUiEnv {
   std::vector<std::string> spawned_args;
   std::vector<std::pair<std::string, std::string>> spawned_env_set;
   std::vector<std::string> spawned_env_unset;
-  int browser_calls = 0;
-  std::string opened_url;
 
   UiLaunchDeps deps() {
     UiLaunchDeps d;
@@ -67,11 +64,6 @@ struct MockUiEnv {
       if (!spawn_ok && err) *err = spawn_err;
       return spawn_ok;
     };
-    d.open_url = [this](const std::string& url) {
-      ++browser_calls;
-      opened_url = url;
-      return browser_ok;
-    };
     return d;
   }
 };
@@ -85,6 +77,12 @@ bool args_contain_substring(const std::vector<std::string>& args, const std::str
     if (a.find(needle) != std::string::npos) return true;
   }
   return false;
+}
+
+void check_no_browser_mention(const std::string& notice, const std::string& label) {
+  const std::string low = flyx::ascii_lower(notice);
+  check(low.find("browser") == std::string::npos && low.find("web") == std::string::npos,
+        label + ": notice must not mention browser or web (got: " + notice + ")");
 }
 
 struct TempDir {
@@ -121,27 +119,16 @@ void test_parse_ui_mode() {
   UiMode mode = UiMode::None;
   check(parse_ui_mode("auto", &mode) && mode == UiMode::Auto, "parse auto");
   check(parse_ui_mode("native", &mode) && mode == UiMode::Native, "parse native");
-  check(parse_ui_mode("web", &mode) && mode == UiMode::Web, "parse web");
   check(parse_ui_mode("none", &mode) && mode == UiMode::None, "parse none");
   check(parse_ui_mode("auto", nullptr), "parse accepts null out");
+  check(!parse_ui_mode("web", nullptr), "parse rejects web with null out");
   check(!parse_ui_mode("invalid", nullptr), "parse rejects invalid with null out");
 
-  mode = UiMode::Web;
-  for (const char* bad : {"", "AUTO", "browser", "desktop", "gui", "off", "native "}) {
+  mode = UiMode::Native;
+  for (const char* bad : {"", "web", "WEB", "AUTO", "browser", "desktop", "gui", "off", "native "}) {
     check(!parse_ui_mode(bad, &mode), std::string("parse rejects '") + bad + "'");
-    check(mode == UiMode::Web, std::string("failed parse preserves *out for '") + bad + "'");
+    check(mode == UiMode::Native, std::string("failed parse preserves *out for '") + bad + "'");
   }
-}
-
-void test_browser_url() {
-  check(dashboard_browser_url("http://127.0.0.1:8080", "") == "http://127.0.0.1:8080/",
-        "browser URL without key appends slash");
-  check(dashboard_browser_url("http://127.0.0.1:8080/", "") == "http://127.0.0.1:8080/",
-        "browser URL normalizes trailing slash");
-  const std::string keyed = dashboard_browser_url("http://127.0.0.1:8080", "k+1/2=3&4 5");
-  check(keyed.starts_with("http://127.0.0.1:8080/#key="), "keyed browser URL carries #key= fragment");
-  check(keyed.find(' ') == std::string::npos && keyed.find('&') == std::string::npos,
-        "keyed browser URL encodes reserved query characters");
 }
 
 void test_mode_none() {
@@ -149,177 +136,112 @@ void test_mode_none() {
   mock.desktop = true;
   mock.found_exe = "/bin/flyx-ui";
   const UiLaunchDeps deps = mock.deps();
-  const UiLaunchResult r = launch_ui(UiMode::None, "http://127.0.0.1:8080", "secret", true, &deps);
+  const UiLaunchResult r = launch_ui(UiMode::None, "http://127.0.0.1:8080", "secret", deps);
   check(r.outcome == UiLaunchOutcome::kSkipped && !r.opened() && r.notice.empty(), "none launches nothing");
-  check(mock.desktop_calls == 0 && mock.find_calls == 0 && mock.spawn_calls == 0 && mock.browser_calls == 0,
-        "none makes zero OS calls");
+  check(mock.desktop_calls == 0 && mock.find_calls == 0 && mock.spawn_calls == 0, "none makes zero OS calls");
 }
 
-void test_mode_web() {
-  {
-    MockUiEnv mock;
-    mock.found_exe = "/bin/flyx-ui";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Web, "http://127.0.0.1:8080", "my key", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedWeb && r.opened(), "web opens browser");
-    check(mock.find_calls == 0 && mock.spawn_calls == 0, "web ignores flyx-ui");
-    check(mock.browser_calls == 1 && mock.opened_url == dashboard_browser_url("http://127.0.0.1:8080", "my key"),
-          "web passes #key= URL to browser");
-  }
-  {
-    MockUiEnv mock;
-    mock.browser_ok = false;
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Web, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), "web reports unavailable when browser fails");
-    check(r.notice.find("http://127.0.0.1:8080/") != std::string::npos, "web failure notice names URL");
-  }
-}
+void test_native_launch_modes() {
+  for (const UiMode mode : {UiMode::Auto, UiMode::Native}) {
+    const std::string tag = mode == UiMode::Auto ? "auto" : "native";
 
-void test_mode_native() {
-  // Keyed launch: key ONLY in FLYX_UI_API_KEY env, never in argv.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    const UiLaunchDeps deps = mock.deps();
-    const std::string secret = "super-secret-token-99";
-    const UiLaunchResult r = launch_ui(UiMode::Native, "http://127.0.0.1:8080/", secret, true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), "native opens flyx-ui");
-    check(mock.find_calls == 1 && mock.last_find_name == kUiExecutableName, "native looks up flyx-ui");
-    check(mock.spawn_calls == 1 && mock.spawned_exe == "/opt/flyx/bin/flyx-ui", "native spawns resolved path");
-    check(mock.browser_calls == 0, "native never calls open_url");
-    check(mock.spawned_args == std::vector<std::string>{"--url", "http://127.0.0.1:8080"},
-          "native passes normalized --url without trailing slash");
-    check(!args_contain_substring(mock.spawned_args, secret), "API key never appears in argv");
-    check(mock.spawned_env_set.size() == 1 && mock.spawned_env_set[0].first == flyx::env::kUiApiKey &&
-              mock.spawned_env_set[0].second == secret,
-          "API key passed via FLYX_UI_API_KEY env override");
-    check(mock.spawned_env_unset.empty(), "keyed native launch does not unset FLYX_UI_API_KEY");
-  }
-  // Unauthenticated launch: strips FLYX_UI_API_KEY, FLYX_API_KEY, and FLYX_KEY from child env.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Native, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedNative, "unauthenticated native opens flyx-ui");
-    check(mock.spawned_env_set.empty(), "unauthenticated native sets no env overrides");
-    check(has_string(mock.spawned_env_unset, flyx::env::kUiApiKey), "unauthenticated native strips FLYX_UI_API_KEY");
-    check(has_string(mock.spawned_env_unset, flyx::env::kApiKey), "unauthenticated native strips FLYX_API_KEY");
-    check(has_string(mock.spawned_env_unset, flyx::env::kKeyAlias), "unauthenticated native strips FLYX_KEY");
-  }
-  // Missing executable: MUST NOT fall back to browser even when has_browser_fallback is true.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Native, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), "native unavailable when flyx-ui missing");
-    check(mock.spawn_calls == 0 && mock.browser_calls == 0, "native does not silently open browser when missing");
-    check(r.notice.find("flyx-ui") != std::string::npos && r.notice.find("--ui web") != std::string::npos,
-          "missing flyx-ui notice gives actionable guidance");
-  }
-  // Headless / SSH: MUST NOT search, spawn, or open browser.
-  {
-    MockUiEnv mock;
-    mock.desktop = false;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Native, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), "native unavailable without desktop session");
-    check(mock.find_calls == 0 && mock.spawn_calls == 0 && mock.browser_calls == 0,
-          "headless native skips find, spawn, and browser");
-  }
-  // Spawn failure: MUST NOT fall back to browser.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    mock.spawn_ok = false;
-    mock.spawn_err = "permission denied";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Native, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), "native reports spawn failure");
-    check(mock.browser_calls == 0, "native spawn failure does not silently open browser");
-    check(r.notice.find("permission denied") != std::string::npos, "native spawn failure notice includes OS error");
-  }
-}
+    // Keyed launch: key ONLY in FLYX_UI_API_KEY env, never in argv.
+    {
+      MockUiEnv mock;
+      mock.desktop = true;
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      const UiLaunchDeps deps = mock.deps();
+      const std::string secret = "super-secret-token-99";
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080/", secret, deps);
+      check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), tag + " opens flyx-ui");
+      check(mock.desktop_calls == 1 && mock.find_calls == 1 && mock.last_find_name == kUiExecutableName,
+            tag + " checks desktop session and looks up flyx-ui");
+      check(mock.spawn_calls == 1 && mock.spawned_exe == "/opt/flyx/bin/flyx-ui", tag + " spawns resolved path");
+      check(mock.spawned_args == std::vector<std::string>{"--url", "http://127.0.0.1:8080"},
+            tag + " passes normalized --url without trailing slash");
+      check(!args_contain_substring(mock.spawned_args, secret), tag + " API key never appears in argv");
+      check(mock.spawned_env_set.size() == 1 && mock.spawned_env_set[0].first == flyx::env::kUiApiKey &&
+                mock.spawned_env_set[0].second == secret,
+            tag + " API key passed via FLYX_UI_API_KEY env override");
+      check(mock.spawned_env_unset.empty(), tag + " keyed launch does not unset FLYX_UI_API_KEY");
+      check(r.notice == "opened flyx-ui for http://127.0.0.1:8080", tag + " opened notice");
+      check_no_browser_mention(r.notice, tag + " opened");
+    }
 
-void test_mode_auto() {
-  // Desktop + flyx-ui installed -> native (no browser).
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "k123", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), "auto prefers native when available");
-    check(mock.spawn_calls == 1 && mock.browser_calls == 0, "auto skips browser after native succeeds");
-    check(!args_contain_substring(mock.spawned_args, "k123"), "auto native launch never leaks key in argv");
-    check(mock.spawned_env_set.size() == 1 && mock.spawned_env_set[0].first == flyx::env::kUiApiKey &&
-              mock.spawned_env_set[0].second == "k123",
-          "auto native launch passes FLYX_UI_API_KEY via env");
-  }
-  // Desktop + flyx-ui missing + fallback allowed -> browser.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "k123", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedWeb && r.opened(), "auto falls back to browser when flyx-ui missing");
-    check(mock.spawn_calls == 0 && mock.browser_calls == 1, "auto calls open_url on fallback");
-    check(mock.opened_url == dashboard_browser_url("http://127.0.0.1:8080", "k123"),
-          "auto browser fallback passes keyed URL");
-  }
-  // Desktop + flyx-ui missing + fallback disabled -> unavailable (no browser).
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "", false, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(),
-          "auto without browser fallback returns unavailable");
-    check(mock.browser_calls == 0, "auto respects has_browser_fallback=false");
-  }
-  // Desktop + flyx-ui spawn fails -> browser fallback.
-  {
-    MockUiEnv mock;
-    mock.desktop = true;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    mock.spawn_ok = false;
-    mock.spawn_err = "exec format error";
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedWeb && mock.spawn_calls == 1 && mock.browser_calls == 1,
-          "auto falls back to browser when native spawn fails");
-  }
-  // Headless for native GUI (e.g. WSL without WSLg) where browser opener succeeds (explorer.exe).
-  {
-    MockUiEnv mock;
-    mock.desktop = false;
-    mock.found_exe = "/opt/flyx/bin/flyx-ui";
-    mock.browser_ok = true;
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kOpenedWeb && r.opened(),
-          "auto falls back to browser when native desktop session is absent");
-    check(mock.find_calls == 0 && mock.spawn_calls == 0 && mock.browser_calls == 1,
-          "headless auto skips native spawn and tries open_url");
-  }
-  // Fully headless (SSH / no display): both native and browser fail cleanly.
-  {
-    MockUiEnv mock;
-    mock.desktop = false;
-    mock.browser_ok = false;
-    const UiLaunchDeps deps = mock.deps();
-    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "", true, &deps);
-    check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), "fully headless auto returns unavailable");
-    check(r.notice.find("http://127.0.0.1:8080/") != std::string::npos, "headless notice includes dashboard URL");
+    // Unauthenticated launch: strips FLYX_UI_API_KEY, FLYX_API_KEY, and FLYX_KEY from child env.
+    {
+      MockUiEnv mock;
+      mock.desktop = true;
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kOpenedNative, tag + " unauthenticated opens flyx-ui");
+      check(mock.spawned_env_set.empty(), tag + " unauthenticated sets no env overrides");
+      check(has_string(mock.spawned_env_unset, flyx::env::kUiApiKey), tag + " unauthenticated strips FLYX_UI_API_KEY");
+      check(has_string(mock.spawned_env_unset, flyx::env::kApiKey), tag + " unauthenticated strips FLYX_API_KEY");
+      check(has_string(mock.spawned_env_unset, flyx::env::kKeyAlias), tag + " unauthenticated strips FLYX_KEY");
+    }
+
+    // Headless / SSH: skips lookup and spawn, reports clear server listening notice.
+    {
+      MockUiEnv mock;
+      mock.desktop = false;
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080/", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), tag + " unavailable without desktop session");
+      check(mock.desktop_calls == 1 && mock.find_calls == 0 && mock.spawn_calls == 0,
+            tag + " headless skips find and spawn");
+      check(r.notice == "no desktop session here to launch flyx-ui (an SSH session or no display): server listening at "
+                        "http://127.0.0.1:8080",
+            tag + " headless notice");
+      check_no_browser_mention(r.notice, tag + " headless");
+    }
+
+    // Missing executable: reports clear notice with server URL and zero browser/web mention.
+    {
+      MockUiEnv mock;
+      mock.desktop = true;
+      mock.found_exe = "";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), tag + " unavailable when flyx-ui missing");
+      check(mock.find_calls == 1 && mock.spawn_calls == 0, tag + " does not spawn when binary missing");
+      check(r.notice == "flyx-ui was not found beside flyx or on PATH: server listening at http://127.0.0.1:8080",
+            tag + " missing binary notice");
+      check_no_browser_mention(r.notice, tag + " missing binary");
+    }
+
+    // Spawn failure: reports OS error and server URL with zero browser/web mention.
+    {
+      MockUiEnv mock;
+      mock.desktop = true;
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      mock.spawn_ok = false;
+      mock.spawn_err = "permission denied";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), tag + " reports spawn failure");
+      check(mock.spawn_calls == 1, tag + " attempted spawn");
+      check(r.notice == "could not start flyx-ui (permission denied): server listening at http://127.0.0.1:8080",
+            tag + " spawn failure notice");
+      check_no_browser_mention(r.notice, tag + " spawn failure");
+    }
+
+    // Spawn failure with empty error string falls back to "spawn failed".
+    {
+      MockUiEnv mock;
+      mock.desktop = true;
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      mock.spawn_ok = false;
+      mock.spawn_err = "";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), tag + " reports generic spawn failure");
+      check(r.notice == "could not start flyx-ui (spawn failed): server listening at http://127.0.0.1:8080",
+            tag + " generic spawn failure notice");
+      check_no_browser_mention(r.notice, tag + " generic spawn failure");
+    }
   }
 }
 
@@ -432,11 +354,8 @@ void test_find_executable_sibling_and_path() {
 
 int main() {
   test_parse_ui_mode();
-  test_browser_url();
   test_mode_none();
-  test_mode_web();
-  test_mode_native();
-  test_mode_auto();
+  test_native_launch_modes();
   test_find_executable_sibling_and_path();
   return flyx::test::finish("ui_launch_test");
 }

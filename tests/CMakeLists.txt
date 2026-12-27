@@ -1017,7 +1017,6 @@ flyx_add_py_test(kld_llama_cpp ${CMAKE_SOURCE_DIR}/tests/bench/quality/kld_llama
 # context.
 flyx_add_py_test(check_nemochonk_vision ${CMAKE_SOURCE_DIR}/tests/e2e/check_nemochonk_vision_test.py
                  ARGS $<TARGET_FILE:kld> ${qwen4exp_assets} FIXTURES qwen4exp_models)
-flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
