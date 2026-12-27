@@ -15,6 +15,13 @@ export default {
     // The model library.
 
     // The chat.
+    "What can I help with?": "Comment puis-je vous aider ?", "Parameters": "Paramètres", "Optional": "Facultatif", "Temperature": "Température",
+    "Presence penalty": "Pénalité de présence", "Frequency penalty": "Pénalité de fréquence", "Max tokens": "Tokens max.", "Seed": "Graine",
+    "Random": "Aléatoire", "Edit": "Modifier", "Regenerate": "Régénérer", "Undo": "Annuler", "Thought": "Raisonnement", "just now": "à l'instant",
+    "Scroll to the end": "Aller à la fin", "Drop image files to attach": "Déposez les images pour les joindre",
+    "Image tokens capped": "Tokens d'image limités", "The model is being downloaded.": "Le modèle est en cours de téléchargement.",
+    "The model is loading.": "Le modèle est en cours de chargement.",
+    "Conversation deleted": "Conversation supprimée", "Conversation restored": "Conversation restaurée", "Copied link": "Lien copié",
 
     // The integration page.
 

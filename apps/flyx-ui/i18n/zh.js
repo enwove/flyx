@@ -15,6 +15,11 @@ export default {
     // The model library.
 
     // The chat.
+    "What can I help with?": "有什么可以帮你的？", "Parameters": "参数", "Optional": "选填", "Temperature": "温度", "Presence penalty": "存在惩罚",
+    "Frequency penalty": "频率惩罚", "Max tokens": "最大 token 数", "Seed": "随机种子", "Random": "随机", "Edit": "编辑", "Regenerate": "重新生成", "Undo": "撤销",
+    "Thought": "思考过程", "just now": "刚刚", "Scroll to the end": "滚动到底部", "Drop image files to attach": "松开即可添加图片",
+    "Image tokens capped": "图片 token 数受限", "The model is being downloaded.": "模型正在下载。", "The model is loading.": "模型正在加载。",
+    "Conversation deleted": "对话已删除", "Conversation restored": "对话已恢复", "Copied link": "链接已复制",
 
     // The integration page.
 

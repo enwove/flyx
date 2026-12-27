@@ -15,6 +15,12 @@ export default {
     // The model library.
 
     // The chat.
+    "What can I help with?": "무엇을 도와드릴까요?", "Parameters": "매개변수", "Optional": "선택 사항", "Temperature": "온도", "Presence penalty": "존재 페널티",
+    "Frequency penalty": "빈도 페널티", "Max tokens": "최대 토큰 수", "Seed": "시드", "Random": "무작위", "Edit": "편집", "Regenerate": "다시 생성", "Undo": "실행 취소",
+    "Thought": "사고 과정", "just now": "방금 전", "Scroll to the end": "맨 아래로 이동", "Drop image files to attach": "이미지를 놓아 첨부",
+    "Image tokens capped": "이미지 토큰 수 제한됨", "The model is being downloaded.": "모델을 다운로드하고 있습니다.", "The model is loading.": "모델을 불러오고 있습니다.",
+    "Conversation deleted": "대화를 삭제했습니다", "Conversation restored": "대화를 복원했습니다",
+    "Copied link": "링크를 복사했습니다",
 
     // The integration page.
 

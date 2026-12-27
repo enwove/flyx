@@ -1,25 +1,21 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Full-featured native CPUI Chat page:
-//! - Full-height responsive 3-pane layout (collapsible conversation history
-//!   sidebar, scrollable SSE transcript + multimodal IME-safe composer, and
-//!   collapsible sampling parameters drawer).
-//! - Live reasoning / `<think>` folding (auto-expanded while streaming),
-//!   Markdown + copyable fenced code blocks, structured tool-call cards,
-//!   per-turn telemetry performance footers, and edit/regenerate workflows.
-//! - Three vision image attachment paths (native FileDialog, clipboard paste
-//!   button / Ctrl+V, and drag-and-drop) with WebP->PNG transcoding and lazy
-//!   `cpui::Bitmap` thumbnail caching.
+//! The Chat page: the conversation in one column over its composer. Saved conversations and the
+//! sampling parameters open from the top right corner.
+//!
+//! Images come from the file dialog, the clipboard or a drop; WebP ones are sent as PNG, which
+//! the server can decode.
 
 use crate::api::types::{
     ChatAttachment, ChatCompletionRequest, ChatContentPart, ChatMessage, ChatMessageContent,
-    ChatWireMessage, EnginePhase, ImageRows, ImageUrlPart, LoggedToolCall, RecentRequest,
-    ResolvedSamplingInfo, SamplingDefaultsInfo, StreamOptions, TelemetrySnapshot,
+    ChatWireMessage, EnginePhase, ImageRows, ImageUrlPart, LoadStateKind, LoggedToolCall,
+    RecentRequest, ResolvedSamplingInfo, SamplingDefaultsInfo, StreamOptions, TelemetrySnapshot,
 };
 use crate::api::worker::WorkerCommand;
-use crate::components::markdown_view::render_blocks;
+use crate::components::kit;
+use crate::components::markdown_view::{code_block, render_blocks, thinking};
 use crate::format::{ago, fmt_num, fmt_u64, ktok, now_unix_s, secs};
-use crate::i18n::{Lang, t};
+use crate::i18n::{Lang, t, t_err};
 use crate::markdown::{Block, parse_assistant_message};
 use crate::state::{AppState, ConfirmAction, saved_to_chat_message};
 use crate::storage::{ChatParams, SavedChat};
@@ -27,7 +23,10 @@ use crate::telemetry::{DisplayPhase, display_phase, ttft_seconds};
 use crate::theme::FlyxPalette;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use cpui::{Bitmap, ClipboardImage, FileDialog, IconName, Key, Rect, Shortcut, Ui};
+use cpui::{
+    Align, Bitmap, BoxShadow, ClipboardImage, Container, FileDialog, Gradient, IconName, Key,
+    Response, Shortcut, Sizing, Ui,
+};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -40,11 +39,13 @@ const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 80;
 const MAX_BITMAP_CACHE: usize = 48;
 const MAX_RECENT_CACHE: usize = 128;
-const LEFT_SIDEBAR_W: f32 = 224.0;
-const RIGHT_DRAWER_W: f32 = 268.0;
+/// The conversation's and the composer's width.
+const COLUMN_W: f32 = 760.0;
+/// The height the page's tools take at its top; the conversation scrolls away under it.
+const TOOLS_H: f32 = 56.0;
+const BUBBLE_LINE_H: f32 = 23.0;
 
-const NO_VISION_NOTE: &str =
-    "Load a vision projector (mmproj) in Model settings to send images to the model.";
+const NO_VISION_NOTE: &str = "Load a vision projector (mmproj) in Model settings to attach images.";
 
 static CHAT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -53,40 +54,6 @@ cpui::actions! {
         UndoDeleteChat = "flyx-chat-undo-delete",
     }
 }
-
-struct StarterPrompt {
-    title: &'static str,
-    subtitle: &'static str,
-    prompt: &'static str,
-    icon: IconName,
-}
-
-const STARTER_PROMPTS: &[StarterPrompt] = &[
-    StarterPrompt {
-        title: "Explain speculative decoding",
-        subtitle: "How draft verification speeds up tokens",
-        prompt: "Explain how speculative decoding accelerates LLM inference without changing the output distribution.",
-        icon: IconName::Zap,
-    },
-    StarterPrompt {
-        title: "Write an idiomatic Rust parser",
-        subtitle: "Zero-copy SSE framing with unit tests",
-        prompt: "Write a clean, idiomatic Rust function to parse Server-Sent Events (SSE) frames with unit tests.",
-        icon: IconName::Code,
-    },
-    StarterPrompt {
-        title: "Compare KV cache quantization",
-        subtitle: "FP16 vs Q8 vs Q4 memory & quality",
-        prompt: "Compare KV cache quantization choices (FP16, Q8, Q4) in terms of VRAM footprint, bandwidth, and quality.",
-        icon: IconName::Cpu,
-    },
-    StarterPrompt {
-        title: "Diagnose decode bottlenecks",
-        subtitle: "Memory bandwidth vs compute roofline",
-        prompt: "Walk me through diagnosing whether LLM token generation is memory-bandwidth bound or compute bound on a modern GPU.",
-        icon: IconName::Flame,
-    },
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCallCard {
@@ -112,17 +79,13 @@ struct ThinkTiming {
 
 #[derive(Default)]
 struct ChatLocalUi {
-    sidebar_initialized: bool,
     bitmap_cache: HashMap<(u64, usize), Option<Bitmap>>,
     recent_cache: HashMap<String, RecentRequest>,
     editing_turn: Option<(usize, String)>,
-    seed_draft: String,
-    seed_synced: Option<u64>,
-    seed_error: bool,
     params_dirty: bool,
     undo_deleted: Option<DeletedChatUndo>,
-    /// Per `(chat_scope, msg_idx, think_idx)` -> `(is_open, user_overrode)`.
-    think_open: HashMap<(String, usize, usize), (bool, bool)>,
+    /// Per `(chat_scope, msg_idx, think_idx)`, once the user opened or folded it.
+    think_open: HashMap<(String, usize, usize), bool>,
     /// Recorded reasoning durations for completed messages in this session.
     think_durations: HashMap<(String, usize), f64>,
     active_think: ThinkTiming,
@@ -135,28 +98,22 @@ thread_local! {
 
 enum ChatAction {
     NewChat,
-    ClearChat,
     OpenChat(String),
     DeleteChat(String),
     ClearAllChats,
     SendDraft,
-    SendPrompt(String),
     StopStream,
     EditSave(usize, String),
     Regenerate(usize),
     DeleteMessage(usize),
     RemoveAttachment(usize),
     ResetParams,
-    GoToModelLibrary,
     GoToModelCurrent,
 }
 
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
-    let avail_w = ui.available_width();
 
-    // 1. Handle Undo-Delete toast action first.
     if ui.action(ChatToastAction::UndoDeleteChat) {
         let restore = CHAT_LOCAL.with(|cell| cell.borrow_mut().undo_deleted.take());
         if let Some(undo) = restore {
@@ -172,15 +129,8 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         }
     }
 
-    // 2. One-time responsive initialization of the left conversation sidebar.
     CHAT_LOCAL.with(|cell| {
         let mut local = cell.borrow_mut();
-        if !local.sidebar_initialized {
-            local.sidebar_initialized = true;
-            if avail_w >= 900.0 {
-                state.chat.history_open = true;
-            }
-        }
         if state.chat.messages.is_empty()
             || local
                 .editing_turn
@@ -205,28 +155,13 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                 }
             }
         }
-        // Track live thinking duration while streaming.
         update_think_timing(&mut local, state);
-
-        // Keep seed text draft aligned with ChatParams::seed.
-        if local.seed_synced != state.chat.params.seed && !local.seed_error {
-            local.seed_synced = state.chat.params.seed;
-            local.seed_draft = state
-                .chat
-                .params
-                .seed
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-        }
     });
 
-    // 3. Poll native file dialog & dropped files BEFORE calling `&mut ui` (Gotcha #1).
     let picked_files: Option<Vec<PathBuf>> = ui
         .file_dialog_result(ATTACH_DIALOG_KEY)
         .map(|paths| paths.to_vec());
     let dropped_files: Vec<PathBuf> = ui.dropped_files().to_vec();
-    let files_hovering = ui.files_hovering();
-
     if let Some(paths) = picked_files {
         attach_image_paths(state, &paths);
     }
@@ -234,58 +169,47 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         attach_image_paths(state, &dropped_files);
     }
 
-    // 4. Snapshot model / telemetry info for this frame.
-    let model_id = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.model.id.clone())
-        .filter(|s| !s.is_empty());
     let model_loaded = state
         .telemetry
         .as_ref()
-        .is_some_and(|tm| tm.model.loaded && model_id.is_some());
-    let has_vision = state
-        .telemetry
-        .as_ref()
-        .is_some_and(|tm| tm.model.vision);
-    let phase = display_phase(state.telemetry.as_ref());
+        .is_some_and(|tm| tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty()));
     let can_send = !state.offline && model_loaded && !state.chat.streaming;
 
     let mut action: Option<ChatAction> = None;
-
-    // 5. Full-height 3-pane responsive layout.
-    ui.row()
-        .fill()
-        .gap(12)
-        .items_stretch()
-        .children(|ui| {
-            // Pane 1: Left Collapsible Conversation Sidebar (~224px)
-            if state.chat.history_open {
-                render_history_sidebar(ui, state, palette, &mut action);
-            }
-
-            // Pane 2: Center Transcript + Composer (fills remaining width & full height)
-            render_center_pane(
-                ui,
-                state,
-                palette,
-                model_id.as_deref(),
-                model_loaded,
-                has_vision,
-                phase,
-                can_send,
-                files_hovering,
-                avail_w,
-                &mut action,
-            );
-
-            // Pane 3: Right Collapsible Parameters Drawer (~268px)
-            if state.chat.params_open {
-                render_params_drawer(ui, state, palette, &mut action);
-            }
+    let empty = state.chat.messages.is_empty();
+    kit::panel(ui).fill().children(|ui| {
+        if empty {
+            let palette = FlyxPalette::from_ui(ui);
+            ui.column()
+                .w_fill()
+                .h(Sizing::Grow(0.9))
+                .justify_end()
+                .items_center()
+                .pb(22)
+                .children(|ui| {
+                    ui.text(t(lang, "What can I help with?"))
+                        .text_size(20)
+                        .text_color(palette.muted);
+                });
+        } else {
+            // Per conversation, so each opens at its end.
+            ui.key(("transcript", chat_scope(state)), |ui| {
+                render_transcript(ui, state, can_send, &mut action);
+            });
+        }
+        // The same key in both layouts, so the text field keeps its focus on the first send.
+        ui.key("composer", |ui| {
+            render_composer(ui, state, model_loaded, can_send, &mut action);
         });
+        if empty {
+            ui.column().h(Sizing::Grow(1.1)).children(|_| {});
+        }
+        ui.key("tools", |ui| {
+            render_tools(ui, state, &mut action);
+        });
+    });
 
-    // 6. Flush debounced parameter persistence when pointer is released.
+    // A slider writes once, when it is let go.
     let should_persist_params = CHAT_LOCAL.with(|cell| {
         let mut local = cell.borrow_mut();
         if local.params_dirty && !ui.input().down {
@@ -299,794 +223,529 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         state.persist_store();
     }
 
-    // 7. Execute deferred state-mutating action cleanly outside widget borrows.
     if let Some(act) = action {
         handle_chat_action(ui, state, act);
     }
 }
 
 // ============================================================================
-// Left Pane: Collapsible Conversation History Sidebar
+// The tools at the top right: new conversation, history, parameters
 // ============================================================================
 
-fn render_history_sidebar(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    palette: FlyxPalette,
-    action: &mut Option<ChatAction>,
-) {
+fn render_tools(ui: &mut Ui<'_>, state: &mut AppState, action: &mut Option<ChatAction>) {
     let lang = state.lang;
-    let now_s = now_unix_s();
-    let active_id = state.chat.active_chat_id.as_deref();
-
-    ui.column()
-        .w(LEFT_SIDEBAR_W)
-        .h_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            // Top bar: + New Chat & Collapse toggle
-            ui.row()
-                .w_fill()
-                .px(10)
-                .py(8)
-                .gap(6)
-                .items_center()
-                .children(|ui| {
-                    if ui
-                        .button(t(lang, "New Chat"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Plus)
-                        .w_fill()
-                        .clicked()
-                    {
-                        *action = Some(ChatAction::NewChat);
-                    }
-                    if ui
-                        .button(t(lang, "Hide conversations"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::SidebarCollapsed)
-                        .icon_only()
-                        .tooltip(t(lang, "Collapse conversation list"))
-                        .clicked()
-                    {
-                        state.chat.history_open = false;
-                    }
-                });
-
-            ui.separator();
-
-            // Saved conversation list
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(8).gap(4).children(|ui| {
-                    if state.chat.chats.is_empty() {
-                        ui.column()
-                            .w_fill()
-                            .py(24)
-                            .px(8)
-                            .gap(6)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(IconName::MessageSquare)
-                                    .size(20)
-                                    .text_color(palette.faint);
-                                ui.text(t(lang, "No saved conversations yet."))
-                                    .text_sm()
-                                    .muted()
-                                    .w_fill();
-                            });
-                    } else {
-                        for chat in &state.chat.chats {
-                            let is_active = active_id == Some(chat.id.as_str());
-                            let chat_id_open = chat.id.clone();
-                            let chat_id_del = chat.id.clone();
-                            let display_title = if chat.title == "[Image]" {
-                                t(lang, "[Image]").into_owned()
-                            } else {
-                                truncate_chat_title(&chat.title, 54)
-                            };
-                            let msg_count = chat.msgs.len();
-                            let msg_word = if msg_count == 1 {
-                                t(lang, "message")
-                            } else {
-                                t(lang, "messages")
-                            };
-                            let age = ago((chat.at as f64) / 1000.0, now_s);
-                            let meta = if age.is_empty() {
-                                format!("{msg_count} {msg_word}")
-                            } else {
-                                format!("{msg_count} {msg_word} · {age}")
-                            };
-
-                            ui.key(("chat-hist", &chat.id), |ui| {
-                                let row_bg = if is_active {
-                                    palette.primary_soft
-                                } else {
-                                    palette.surface
-                                };
-                                let row_border = if is_active {
-                                    palette.accent.alpha(0.35)
-                                } else {
-                                    palette.border.alpha(0.0)
-                                };
-
-                                ui.row()
-                                    .w_fill()
-                                    .px(8)
-                                    .py(6)
-                                    .gap(4)
-                                    .bg(row_bg)
-                                    .border(1, row_border)
-                                    .rounded(6)
-                                    .items_center()
-                                    .hover(|s| {
-                                        if is_active {
-                                            s.bg(palette.primary_soft)
-                                        } else {
-                                            s.bg(palette.surface_2)
-                                        }
-                                    })
-                                    .children(|ui| {
-                                        let (_, open_resp) = ui
-                                            .column()
-                                            .w_fill()
-                                            .gap(2)
-                                            .children_with_response(|ui| {
-                                                ui.text(&display_title)
-                                                    .text_size(13.0)
-                                                    .when(is_active, |el| el.font_semibold())
-                                                    .truncate()
-                                                    .w_fill();
-                                                ui.text(&meta)
-                                                    .text_size(11.0)
-                                                    .muted()
-                                                    .truncate()
-                                                    .w_fill();
-                                            });
-                                        if open_resp.clicked() {
-                                            *action = Some(ChatAction::OpenChat(chat_id_open));
-                                        }
-
-                                        if ui
-                                            .button(t(lang, "Delete"))
-                                            .ghost()
-                                            .small()
-                                            .icon(IconName::Close)
-                                            .icon_only()
-                                            .tooltip(t(lang, "Delete conversation"))
-                                            .clicked()
-                                        {
-                                            *action = Some(ChatAction::DeleteChat(chat_id_del));
-                                        }
-                                    });
-                            });
-                        }
-                    }
-                });
-            });
-
-            // Footer: conversation count + Delete all
-            if !state.chat.chats.is_empty() {
-                ui.separator();
-                ui.row()
-                    .w_fill()
-                    .px(10)
-                    .py(6)
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(format!(
-                            "{} {}",
-                            state.chat.chats.len(),
-                            if state.chat.chats.len() == 1 {
-                                t(lang, "chat")
-                            } else {
-                                t(lang, "chats")
-                            }
-                        ))
-                        .text_size(11.5)
-                        .muted();
-                        if ui
-                            .button(t(lang, "Delete all"))
-                            .ghost()
-                            .small()
-                            .disabled(state.chat.streaming)
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::ClearAllChats);
-                        }
-                    });
-            }
-        });
-}
-
-// ============================================================================
-// Center Pane: Mini-bar + Transcript + Multimodal Composer
-// ============================================================================
-
-#[allow(clippy::too_many_arguments)]
-fn render_center_pane(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    palette: FlyxPalette,
-    model_id: Option<&str>,
-    model_loaded: bool,
-    has_vision: bool,
-    phase: DisplayPhase,
-    can_send: bool,
-    files_hovering: bool,
-    avail_w: f32,
-    action: &mut Option<ChatAction>,
-) {
-    let lang = state.lang;
-    let active_title = active_conversation_title(state, lang);
-    let has_custom_params = has_non_default_params(&state.chat.params);
-
-    ui.column()
-        .fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            // 1. Top mini-bar
-            ui.row()
-                .w_fill()
-                .px(14)
-                .py(8)
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    if !state.chat.history_open {
-                        if ui
-                            .button(t(lang, "Conversations"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::History)
-                            .icon_only()
-                            .tooltip(t(lang, "Show conversations"))
-                            .clicked()
-                        {
-                            state.chat.history_open = true;
-                            if avail_w < 860.0 {
-                                state.chat.params_open = false;
-                            }
-                        }
-                        if ui
-                            .button(t(lang, "New Chat"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Plus)
-                            .icon_only()
-                            .tooltip(t(lang, "New chat"))
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::NewChat);
-                        }
-                    }
-
-                    // Current conversation title
-                    ui.column().w_fill().gap(1).children(|ui| {
-                        ui.text(&active_title)
-                            .font_semibold()
-                            .text_size(14.0)
-                            .truncate()
-                            .w_fill();
-                    });
-
-                    // Active model indicator pill
-                    if model_loaded
-                        && let Some(mid) = model_id
-                    {
-                        ui.row()
-                            .px(8)
-                            .py(3)
-                            .gap(6)
-                            .bg(palette.bg)
-                            .border(1, palette.border)
-                            .rounded(5)
-                            .items_center()
-                            .children(|ui| {
-                                let dot = if state.chat.streaming {
-                                    palette.jade
-                                } else {
-                                    palette.ok
-                                };
-                                ui.canvas(7, 7).pointer_events_none().paint(move |p| {
-                                    p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot);
-                                });
-                                ui.text(mid).text_size(12.0).mono().truncate();
-                                if has_vision {
-                                    ui.icon(IconName::Image)
-                                        .size(12)
-                                        .text_color(palette.info)
-                                        .tooltip(t(lang, "Vision enabled"));
-                                }
-                            });
-                    } else if phase.is_busy_load() {
-                        if ui
-                            .button(t(lang, phase.label()))
-                            .outline()
-                            .small()
-                            .icon(IconName::Loader)
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::GoToModelCurrent);
-                        }
-                    } else {
-                        ui.badge(t(lang, "No model")).warning();
-                        if ui
-                            .button(t(lang, "Go to Model"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Layers)
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::GoToModelLibrary);
-                        }
-                    }
-
-                    // Clear Chat button
-                    if ui
-                        .button(t(lang, "Clear"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Trash)
-                        .disabled(state.chat.messages.is_empty() && !state.chat.streaming)
-                        .tooltip(t(lang, "Clear current conversation"))
-                        .clicked()
-                    {
-                        *action = Some(ChatAction::ClearChat);
-                    }
-
-                    // Parameters drawer toggle button
-                    let params_label = if has_custom_params {
-                        format!("{} •", t(lang, "Parameters"))
-                    } else {
-                        t(lang, "Parameters").into_owned()
-                    };
-                    let params_btn = if state.chat.params_open {
-                        ui.button(params_label)
-                            .outline()
-                            .small()
-                            .icon(IconName::Settings)
-                    } else {
-                        ui.button(params_label)
-                            .ghost()
-                            .small()
-                            .icon(IconName::Settings)
-                    };
-                    if params_btn
-                        .tooltip(t(lang, "Toggle sampling parameters drawer"))
-                        .clicked()
-                    {
-                        state.chat.params_open = !state.chat.params_open;
-                        if state.chat.params_open && avail_w < 860.0 {
-                            state.chat.history_open = false;
-                        }
-                    }
-                });
-
-            ui.separator();
-
-            // 2. Contextual No-Model Banner & Compact Status/Hint Strip
-            if !model_loaded && !phase.is_busy_load() && !state.offline {
-                ui.row()
-                    .w_fill()
-                    .px(14)
-                    .py(8)
-                    .gap(10)
-                    .bg(palette.hint_warn_bg())
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Warning).size(16).text_color(palette.warn);
-                        ui.text(t(
-                            lang,
-                            "No model loaded — Go to Model to load a checkpoint before chatting.",
-                        ))
-                        .text_sm()
-                        .w_fill();
-                        if ui
-                            .button(t(lang, "Go to Model"))
-                            .primary()
-                            .small()
-                            .icon(IconName::ArrowRight)
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::GoToModelLibrary);
-                        }
-                    });
-                ui.separator();
-            } else if let Some(hint_strip) = build_chat_hint_strip(state, lang) {
-                ui.row()
-                    .w_fill()
-                    .px(14)
-                    .py(5)
-                    .gap(12)
-                    .bg(palette.bg)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(hint_strip)
-                            .text_size(11.5)
-                            .mono()
-                            .muted()
-                            .truncate()
-                            .w_fill();
-                    });
-                ui.separator();
-            }
-
-            // 3. Scrollable Conversation Transcript (`stick_to_end`!)
-            let scope_key = state
-                .chat
-                .active_chat_id
-                .clone()
-                .unwrap_or_else(|| "unsaved".to_owned());
-
-            ui.scroll()
-                .fill()
-                .stick_to_end()
-                .children(|ui| {
-                    ui.column()
-                        .w_fill()
-                        .items_center()
-                        .px(16)
-                        .py(16)
-                        .children(|ui| {
-                            ui.column().w_fill().max_w(800).gap(16).children(|ui| {
-                                if state.chat.messages.is_empty() {
-                                    render_empty_hero(
-                                        ui,
-                                        lang,
-                                        palette,
-                                        model_id,
-                                        model_loaded,
-                                        has_vision,
-                                        action,
-                                    );
-                                } else {
-                                    let total_msgs = state.chat.messages.len();
-                                    let last_asst_idx = state
-                                        .chat
-                                        .messages
-                                        .iter()
-                                        .rposition(|m| m.role == "assistant");
-
-                                    for idx in 0..total_msgs {
-                                        let is_last = idx + 1 == total_msgs;
-                                        let is_last_asst = last_asst_idx == Some(idx);
-                                        let is_streaming_this = state.chat.streaming && is_last;
-
-                                        ui.key(("chat-msg", &scope_key, idx), |ui| {
-                                            let role_is_user =
-                                                state.chat.messages[idx].role == "user";
-                                            if role_is_user {
-                                                render_user_bubble(
-                                                    ui,
-                                                    state,
-                                                    palette,
-                                                    idx,
-                                                    can_send,
-                                                    action,
-                                                );
-                                            } else {
-                                                render_assistant_bubble(
-                                                    ui,
-                                                    state,
-                                                    palette,
-                                                    &scope_key,
-                                                    idx,
-                                                    is_streaming_this,
-                                                    is_last_asst,
-                                                    can_send,
-                                                    action,
-                                                );
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                        });
-                });
-
-            ui.separator();
-
-            // 4. Bottom Multimodal IME-safe Composer
-            render_composer(
-                ui,
-                state,
-                palette,
-                has_vision,
-                can_send,
-                files_hovering,
-                action,
-            );
-        });
-}
-
-fn render_empty_hero(
-    ui: &mut Ui<'_>,
-    lang: Lang,
-    palette: FlyxPalette,
-    model_id: Option<&str>,
-    model_loaded: bool,
-    has_vision: bool,
-    action: &mut Option<ChatAction>,
-) {
-    ui.column()
-        .w_fill()
-        .py(28)
-        .gap(18)
-        .items_center()
-        .children(|ui| {
-            ui.column()
-                .w_fill()
-                .gap(8)
-                .items_center()
-                .children(|ui| {
-                    ui.row()
-                        .size(44, 44)
-                        .bg(palette.primary_soft)
-                        .border(1, palette.accent.alpha(0.3))
-                        .rounded(12)
-                        .center()
-                        .children(|ui| {
-                            ui.icon(IconName::Sparkle)
-                                .size(22)
-                                .text_color(palette.accent);
-                        });
-                    let heading = match model_id {
-                        Some(id) if model_loaded => format!("{} {id}", t(lang, "Chat with")),
-                        _ => t(lang, "Start a conversation").into_owned(),
-                    };
-                    ui.title(heading);
-                    let sub = if has_vision {
-                        t(
-                            lang,
-                            "Stream replies from POST /v1/chat/completions. Attach, paste, or drop images anytime.",
-                        )
-                    } else {
-                        t(
-                            lang,
-                            "Talk to the served model. Replies stream from POST /v1/chat/completions with live speed metrics.",
-                        )
-                    };
-                    ui.text(sub).muted().text_align(cpui::Align::Center).w_fill();
-                });
-
-            // 4 Clickable starter prompt chips
-            ui.grid_cols(2).w_fill().gap(10).children(|ui| {
-                for (chip_idx, chip) in STARTER_PROMPTS.iter().enumerate() {
-                    ui.key(("chat-starter", chip_idx), |ui| {
-                        let (_, resp) = ui
-                            .column()
-                            .w_fill()
-                            .p(12)
-                            .gap(4)
-                            .bg(palette.bg)
-                            .border(1, palette.border)
-                            .rounded(8)
-                            .hover(|s| s.bg(palette.surface_2).border(1, palette.accent.alpha(0.5)))
-                            .children_with_response(|ui| {
-                                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                    ui.icon(chip.icon).size(15).text_color(palette.accent);
-                                    ui.text(t(lang, chip.title))
-                                        .font_semibold()
-                                        .text_size(13.0)
-                                        .truncate()
-                                        .w_fill();
-                                });
-                                ui.text(t(lang, chip.subtitle))
-                                    .text_sm()
-                                    .muted()
-                                    .w_fill();
-                            });
-                        if resp.clicked() {
-                            *action = Some(ChatAction::SendPrompt(chip.prompt.to_owned()));
-                        }
-                    });
+    let palette = FlyxPalette::from_ui(ui);
+    let mut theme = ui.theme();
+    theme.foreground = palette.muted;
+    ui.row().absolute().top(12).right(12).gap(4).items_center().children(|ui| {
+        if !state.chat.messages.is_empty() {
+            ui.with_theme(theme, |ui| {
+                if ui
+                    .button(t(lang, "New conversation"))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .clicked()
+                {
+                    *action = Some(ChatAction::NewChat);
                 }
             });
+        }
+        // Keyed, so a popover stays open when the button before it comes or goes.
+        ui.key("history", |ui| {
+            let history = kit::quiet_icon(ui, IconName::History, &t(lang, "History"), true);
+            ui.popover(&history).align(Align::End).w(320).children(|ui| {
+                render_history(ui, state, action);
+            });
         });
+        ui.key("params", |ui| {
+            if has_non_default_params(&state.chat.params) {
+                theme.foreground = palette.accent;
+            }
+            let params = ui.with_theme(theme, |ui| {
+                ui.button(t(lang, "Parameters"))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .icon_only()
+                    .tooltip(t(lang, "Parameters"))
+                    .response()
+            });
+            ui.popover(&params).align(Align::End).w(380).children(|ui| {
+                render_params(ui, state, action);
+            });
+        });
+    });
+}
+
+fn render_history(ui: &mut Ui<'_>, state: &AppState, action: &mut Option<ChatAction>) {
+    let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
+    if state.chat.chats.is_empty() {
+        ui.text(t(lang, "No conversations yet. They are kept here as you chat."))
+            .text_size(12.5)
+            .muted()
+            .w_fill();
+        return;
+    }
+    kit::panel_head(ui, &t(lang, "History"), |ui| {
+        let mut theme = ui.theme();
+        theme.foreground = palette.muted;
+        let clicked = ui.with_theme(theme, |ui| {
+            ui.button(t(lang, "Delete all"))
+                .ghost()
+                .small()
+                .disabled(state.chat.streaming)
+                .offset(8, 0)
+                .clicked()
+        });
+        if clicked {
+            *action = Some(ChatAction::ClearAllChats);
+            ui.close_popover();
+        }
+    });
+    let now_s = now_unix_s();
+    // Rows reach past the popover's padding, so their text lines up with the title.
+    ui.column().w_fill().mx(-10).gap(2).children(|ui| {
+        for chat in &state.chat.chats {
+            let is_active = state.chat.active_chat_id.as_deref() == Some(chat.id.as_str());
+            let title = if chat.title == "[Image]" {
+                t(lang, "[Image]").into_owned()
+            } else {
+                truncate_chat_title(&chat.title, MAX_TITLE_CHARS)
+            };
+            let count = match chat.msgs.len() {
+                1 => t(lang, "1 message").into_owned(),
+                n => t(lang, &format!("{n} messages")).into_owned(),
+            };
+            let age = ago((chat.at as f64) / 1000.0, now_s);
+            let meta = if age.is_empty() {
+                count
+            } else {
+                format!("{} · {count}", t(lang, &age))
+            };
+            ui.key(&chat.id, |ui| {
+                ui.row()
+                    .w_fill()
+                    .pl(10)
+                    .pr(6)
+                    .py(7)
+                    .gap(6)
+                    .rounded(8)
+                    .items_center()
+                    .when(is_active, |row| row.bg(palette.primary_soft))
+                    .hover(|s| if is_active { s } else { s.bg(palette.surface_2) })
+                    .children(|ui| {
+                        let (_, opened) =
+                            ui.column().w_fill().gap(1).children_with_response(|ui| {
+                                ui.text(&title).text_size(13).truncate().w_fill();
+                                ui.text(&meta)
+                                    .text_size(12)
+                                    .text_color(palette.faint)
+                                    .truncate()
+                                    .w_fill();
+                            });
+                        if opened.clicked() {
+                            *action = Some(ChatAction::OpenChat(chat.id.clone()));
+                            ui.close_popover();
+                        }
+                        if kit::quiet_icon(ui, IconName::Trash, &t(lang, "Delete"), true).clicked()
+                        {
+                            *action = Some(ChatAction::DeleteChat(chat.id.clone()));
+                        }
+                    });
+            });
+        }
+    });
+}
+
+fn render_params(ui: &mut Ui<'_>, state: &mut AppState, action: &mut Option<ChatAction>) {
+    let lang = state.lang;
+    let has_images = !state.chat.attachments.is_empty();
+    let thinking_active = thinking_enabled(state);
+    let telemetry = state.telemetry.as_ref();
+    let defaults = telemetry
+        .and_then(|tm| tm.sampling_defaults.as_ref())
+        .map(|sd| pick_sampling_defaults(sd, thinking_active, has_images));
+    let default_of = |pick: fn(&ResolvedSamplingInfo) -> f64, otherwise: f64| {
+        defaults.map(pick).filter(|v| v.is_finite()).unwrap_or(otherwise)
+    };
+    let temperature = default_of(|d| d.temperature.value, 0.7);
+    let top_p = default_of(|d| d.top_p.value, 0.95);
+    let presence = default_of(|d| d.presence_penalty.value, 0.0);
+    let frequency = default_of(|d| d.frequency_penalty.value, 0.0);
+    let top_k = defaults.map_or(20, |d| d.top_k.value.max(0));
+    let max_context = telemetry.and_then(|tm| tm.model.context).unwrap_or(131_072).max(4096);
+
+    kit::panel_head(ui, &t(lang, "Parameters"), |ui| {
+        // Its padding aside, the icon ends where the fields do.
+        ui.row().offset(6, 0).children(|ui| {
+            let reset = t(lang, "Reset to the defaults");
+            if kit::quiet_icon(ui, IconName::RotateCcw, &reset, true).clicked() {
+                *action = Some(ChatAction::ResetParams);
+            }
+        });
+    });
+
+    let params = &mut state.chat.params;
+    let mut changed = false;
+    kit::field(ui, &t(lang, "System prompt"), "", |ui| {
+        changed |= ui
+            .textarea(&mut params.system_prompt)
+            .multiline(3)
+            .max_rows(6)
+            .placeholder(t(lang, "Optional"))
+            .w_fill()
+            .changed();
+    });
+    ui.column().w_fill().pt(4).gap(8).children(|ui| {
+        for (label, value, default, range) in [
+            ("Temperature", &mut params.temperature, temperature, 0.0..=2.0),
+            ("Top-P", &mut params.top_p, top_p, 0.0..=1.0),
+            ("Presence penalty", &mut params.presence_penalty, presence, -2.0..=2.0),
+            ("Frequency penalty", &mut params.frequency_penalty, frequency, -2.0..=2.0),
+        ] {
+            param_row(ui, &t(lang, label), |ui| {
+                changed |= optional_decimal(ui, value, default, range);
+            });
+        }
+        param_row(ui, "Top-K", |ui| {
+            let mut value = params.top_k.map(|k| k.max(0) as u64);
+            if optional_number(ui, &mut value, 500, &top_k.to_string()) {
+                params.top_k = value.map(|k| k as i32);
+                changed = true;
+            }
+        });
+        param_row(ui, &t(lang, "Max tokens"), |ui| {
+            let mut value = params.max_tokens.map(u64::from);
+            if optional_number(ui, &mut value, u64::from(max_context), &t(lang, "Auto")) {
+                params.max_tokens = value.filter(|n| *n > 0).map(|n| n as u32);
+                changed = true;
+            }
+        });
+        param_row(ui, &t(lang, "Seed"), |ui| {
+            changed |= optional_number(ui, &mut params.seed, u64::MAX, &t(lang, "Random"));
+        });
+    });
+    if changed {
+        CHAT_LOCAL.with(|cell| cell.borrow_mut().params_dirty = true);
+    }
+}
+
+fn param_row(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    ui.key(label, |ui| {
+        ui.row().w_fill().h(30).gap(12).items_center().children(|ui| {
+            ui.text(label).text_size(12.5).w(142).truncate();
+            control(ui);
+        });
+    });
+}
+
+/// A slider and its figure; muted while the server's default holds.
+fn optional_decimal(
+    ui: &mut Ui<'_>,
+    value: &mut Option<f64>,
+    default: f64,
+    range: std::ops::RangeInclusive<f64>,
+) -> bool {
+    let mut shown = value.unwrap_or(default).clamp(*range.start(), *range.end());
+    let mut theme = ui.theme();
+    if value.is_none() {
+        theme.foreground = theme.muted_foreground;
+    }
+    let moved = ui.slider(&mut shown, range.clone()).step(0.05).w_fill().changed();
+    let typed = ui.with_theme(theme, |ui| {
+        ui.number_input(&mut shown, range)
+            .step(0.05)
+            .decimals(2)
+            .no_steppers()
+            .small()
+            .w(56)
+            .changed()
+    });
+    if moved || typed {
+        *value = Some(round_2(shown));
+    }
+    moved || typed
+}
+
+/// A whole number typed as digits; left empty, the server's `default` holds.
+fn optional_number(ui: &mut Ui<'_>, value: &mut Option<u64>, max: u64, default: &str) -> bool {
+    let mut draft = ui.local("draft", String::new);
+    if draft.parse::<u64>().ok() != *value {
+        draft = value.map(|v| v.to_string()).unwrap_or_default();
+    }
+    // 19 digits always fit a u64.
+    let changed = ui
+        .text_input(&mut draft)
+        .placeholder(default)
+        .max_length(19)
+        .small()
+        .w_fill()
+        .changed();
+    if changed {
+        draft.retain(|c| c.is_ascii_digit());
+        *value = draft.parse::<u64>().ok().map(|v| v.min(max));
+    }
+    ui.local_mut("draft", String::new, |kept| *kept = draft);
+    changed
+}
+
+fn round_2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Whether the next reply thinks first: the user's choice, else the server's setting.
+fn thinking_enabled(state: &AppState) -> bool {
+    state.chat.params.enable_thinking.unwrap_or_else(|| {
+        state
+            .telemetry
+            .as_ref()
+            .and_then(|tm| tm.server.enable_thinking)
+            .unwrap_or(true)
+    })
 }
 
 // ============================================================================
-// Message Bubbles: User & Assistant
+// The conversation
 // ============================================================================
 
-fn render_user_bubble(
+fn render_transcript(
     ui: &mut Ui<'_>,
     state: &AppState,
-    palette: FlyxPalette,
+    can_send: bool,
+    action: &mut Option<ChatAction>,
+) {
+    let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
+    let scope_key = chat_scope(state);
+    ui.column().fill().children(|ui| {
+        let (_, area) = ui.scroll().fill().stick_to_end().children_with_response(|ui| {
+            ui.column().w_fill().items_center().px(24).pt(TOOLS_H).pb(20).children(|ui| {
+                ui.column().w_fill().max_w(COLUMN_W).children(|ui| {
+                    let last = state.chat.messages.len() - 1;
+                    for (idx, msg) in state.chat.messages.iter().enumerate() {
+                        let is_user = msg.role == "user";
+                        ui.key(idx, |ui| {
+                            ui.column()
+                                .w_fill()
+                                .pt(if idx == 0 {
+                                    8
+                                } else if is_user {
+                                    26
+                                } else {
+                                    20
+                                })
+                                .children(|ui| {
+                                    if is_user {
+                                        render_user_message(ui, state, idx, can_send, action);
+                                    } else {
+                                        render_reply(
+                                            ui,
+                                            state,
+                                            &scope_key,
+                                            idx,
+                                            idx == last,
+                                            can_send,
+                                            action,
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                });
+            });
+        });
+
+        // The text fades out under the tools and over the composer, clear of the scrollbar.
+        let fade = |angle, solid| {
+            Gradient::linear(angle, palette.surface, palette.surface.alpha(0.0)).from_at(solid)
+        };
+        ui.column()
+            .absolute()
+            .top(0)
+            .left(0)
+            .right(14)
+            .h(TOOLS_H)
+            .rounded_tl(12)
+            .bg_gradient(fade(180.0, 0.74))
+            .children(|_| {});
+        ui.column()
+            .absolute()
+            .bottom(0)
+            .left(0)
+            .right(14)
+            .h(20)
+            .bg_gradient(fade(0.0, 0.1))
+            .children(|_| {});
+
+        if !ui.is_scrolled_to_end(&area) {
+            ui.row().absolute().bottom(12).inset_x(0).justify_center().children(|ui| {
+                let mut theme = ui.theme();
+                theme.radius = 16.0;
+                theme.control_height_sm = 32.0;
+                theme.foreground = palette.muted;
+                let clicked = ui.with_theme(theme, |ui| {
+                    ui.button(t(lang, "Scroll to the end"))
+                        .outline()
+                        .small()
+                        .icon(IconName::ArrowDown)
+                        .icon_only()
+                        .tooltip(t(lang, "Scroll to the end"))
+                        .clicked()
+                });
+                if clicked {
+                    ui.scroll_to_end(&area);
+                }
+            });
+        }
+    });
+}
+
+/// A message's icons, shown while the pointer is `over` the message or the keyboard on them.
+fn message_tools(ui: &mut Ui<'_>, over: bool, f: impl FnOnce(&mut Ui<'_>)) {
+    let seen = ui.animate("seen", if over { 1.0 } else { 0.0 });
+    ui.row()
+        .gap(2)
+        .items_center()
+        .opacity(seen)
+        .focus_within(|s| s.opacity(1.0))
+        .children(f);
+}
+
+fn render_user_message(
+    ui: &mut Ui<'_>,
+    state: &AppState,
     idx: usize,
     can_send: bool,
     action: &mut Option<ChatAction>,
 ) {
     let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
     let msg = &state.chat.messages[idx];
-
-    let is_editing = CHAT_LOCAL.with(|cell| {
+    let editing = CHAT_LOCAL.with(|cell| {
         cell.borrow()
             .editing_turn
             .as_ref()
-            .is_some_and(|(edit_idx, _)| *edit_idx == idx)
+            .filter(|(turn, _)| *turn == idx)
+            .map(|(_, text)| text.clone())
     });
 
-    ui.row().w_fill().justify_end().children(|ui| {
-        ui.column()
-            .w_fill()
-            .max_w(640)
-            .gap(6)
-            .items_end()
-            .children(|ui| {
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(8)
-                    .bg(palette.primary_soft)
-                    .border(1, palette.border)
-                    .rounded_tl(10)
-                    .rounded_tr(10)
-                    .rounded_bl(10)
-                    .rounded_br(3)
-                    .children(|ui| {
-                        // Attached Vision image thumbnails (lazy cached cpui::Bitmap!)
-                        if !msg.attachments.is_empty() {
-                            ui.flow().w_fill().gap(8).children(|ui| {
-                                for (att_idx, att) in msg.attachments.iter().enumerate() {
-                                    ui.key(("u-att", idx, att_idx), |ui| {
-                                        render_attachment_thumbnail(ui, att, palette, 220.0, 160.0);
-                                    });
-                                }
-                            });
-                        } else if msg.image_count > 0 {
-                            let label = if msg.image_count == 1 {
-                                t(lang, "[1 image attached]").into_owned()
-                            } else {
-                                format!("[{} {}]", msg.image_count, t(lang, "images attached"))
-                            };
-                            ui.row()
-                                .px(8)
-                                .py(4)
-                                .gap(6)
-                                .bg(palette.surface)
-                                .border(1, palette.border)
-                                .rounded(5)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.icon(IconName::Image)
-                                        .size(13)
-                                        .text_color(palette.muted);
-                                    ui.text(label).text_sm().mono().muted();
-                                });
-                        }
-
-                        // Text body or inline edit box
-                        if is_editing {
-                            let mut edit_buf = CHAT_LOCAL.with(|cell| {
-                                cell.borrow()
-                                    .editing_turn
-                                    .as_ref()
-                                    .map(|(_, s)| s.clone())
-                                    .unwrap_or_default()
-                            });
-                            let mut save_edit = false;
-                            let mut cancel_edit = false;
-
-                            ui.textarea(&mut edit_buf)
-                                .multiline(2)
-                                .max_rows(8)
-                                .w_fill();
-
-                            ui.row().w_fill().justify_end().gap(6).children(|ui| {
-                                if ui.button(t(lang, "Cancel")).ghost().small().clicked() {
-                                    cancel_edit = true;
-                                }
-                                let can_commit = can_send
-                                    && (!edit_buf.trim().is_empty() || !msg.attachments.is_empty());
-                                if ui
-                                    .button(t(lang, "Save & Resend"))
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::Send)
-                                    .disabled(!can_commit)
-                                    .clicked()
-                                {
-                                    save_edit = true;
-                                }
-                            });
-
-                            if cancel_edit {
-                                CHAT_LOCAL.with(|cell| {
-                                    cell.borrow_mut().editing_turn = None;
-                                });
-                            } else if save_edit {
-                                let final_text = edit_buf.trim().to_owned();
-                                CHAT_LOCAL.with(|cell| {
-                                    cell.borrow_mut().editing_turn = None;
-                                });
-                                *action = Some(ChatAction::EditSave(idx, final_text));
-                            } else {
-                                CHAT_LOCAL.with(|cell| {
-                                    if let Some((_, ref mut buf)) = cell.borrow_mut().editing_turn {
-                                        *buf = edit_buf;
-                                    }
-                                });
-                            }
-                        } else if !msg.content.is_empty() {
-                            ui.text(&msg.content)
-                                .text_size(14.0)
-                                .w_fill()
-                                .selectable();
-                        }
-                    });
-
-                // Subtle action row below user bubble
-                if !is_editing {
-                    ui.row().gap(4).items_center().children(|ui| {
-                        if ui
-                            .button(t(lang, "Edit & Resend"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Edit)
-                            .disabled(state.chat.streaming)
-                            .clicked()
-                        {
-                            let initial = msg.content.clone();
-                            CHAT_LOCAL.with(|cell| {
-                                cell.borrow_mut().editing_turn = Some((idx, initial));
-                            });
-                        }
-                        if !msg.content.is_empty()
-                            && ui
-                                .button(t(lang, "Copy"))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .clicked()
-                        {
-                            ui.copy_text(&msg.content);
-                            ui.toast(t(lang, "Copied"));
-                        }
-                        if ui
-                            .button(t(lang, "Delete"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .icon_only()
-                            .disabled(state.chat.streaming)
-                            .tooltip(t(lang, "Delete message"))
-                            .clicked()
-                        {
-                            *action = Some(ChatAction::DeleteMessage(idx));
-                        }
+    let over = ui.local("over", || false);
+    let (_, area) = ui.column().w_fill().gap(6).items_end().children_with_response(|ui| {
+        if !msg.attachments.is_empty() {
+            ui.flow().w_fill().gap(8).justify_end().items_end().children(|ui| {
+                for (i, att) in msg.attachments.iter().enumerate() {
+                    ui.key(("image", i), |ui| {
+                        render_thumbnail(ui, att, 240.0, 150.0);
                     });
                 }
             });
+        } else if msg.image_count > 0 {
+            let label = if msg.image_count == 1 {
+                "[1 image attached]".to_owned()
+            } else {
+                format!("[{} images attached]", msg.image_count)
+            };
+            ui.text(t(lang, &label)).text_size(12.5).text_color(palette.faint);
+        }
+
+        if let Some(text) = editing {
+            render_edit(ui, lang, idx, text, can_send, !msg.attachments.is_empty(), action);
+            return;
+        }
+        // The icons stand before the bubble, centred on its last line.
+        const TOOLS_W: f32 = 3.0 * 30.0 + 8.0;
+        let widest = (ui.available_width() - TOOLS_W).min(560.0);
+        ui.row().gap(6).items_end().children(|ui| {
+            ui.row().h(BUBBLE_LINE_H + 18.0).items_center().children(|ui| {
+                message_tools(ui, over, |ui| {
+                    let idle = !state.chat.streaming;
+                    if kit::quiet_icon(ui, IconName::Edit, &t(lang, "Edit"), idle).clicked() {
+                        CHAT_LOCAL.with(|cell| {
+                            cell.borrow_mut().editing_turn = Some((idx, msg.content.clone()));
+                        });
+                    }
+                    copy_tool(ui, lang, &msg.content);
+                    if kit::quiet_icon(ui, IconName::Trash, &t(lang, "Delete"), idle).clicked() {
+                        *action = Some(ChatAction::DeleteMessage(idx));
+                    }
+                });
+            });
+            if !msg.content.is_empty() {
+                ui.column()
+                    .max_w(widest)
+                    .px(14)
+                    .py(9)
+                    .bg(palette.primary_soft)
+                    .rounded(12)
+                    .children(|ui| {
+                        ui.text(&msg.content)
+                            .text_size(14)
+                            .line_height(BUBBLE_LINE_H)
+                            .selectable();
+                    });
+            }
+        });
+    });
+    let over = area.hovered();
+    ui.local_mut("over", || false, |seen| *seen = over);
+}
+
+fn copy_tool(ui: &mut Ui<'_>, lang: Lang, text: &str) {
+    if !text.is_empty() && kit::quiet_icon(ui, IconName::Copy, &t(lang, "Copy"), true).clicked() {
+        ui.copy_text(text);
+        ui.toast(t(lang, "Copied"));
+    }
+}
+
+/// The sent message in a composer of its own; sending it drops what followed.
+fn render_edit(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    idx: usize,
+    mut text: String,
+    can_send: bool,
+    has_images: bool,
+    action: &mut Option<ChatAction>,
+) {
+    let (mut cancel, mut send) = (false, false);
+    composer_box(ui, false).children(|ui| {
+        ui.column().w_fill().px(8).pt(6).children(|ui| {
+            growing_text(ui, &mut text, "");
+        });
+        ui.row().w_fill().gap(8).justify_end().children(|ui| {
+            cancel = ui.button(t(lang, "Cancel")).ghost().small().clicked();
+            send = ui
+                .button(t(lang, "Send"))
+                .primary()
+                .small()
+                .disabled(!can_send || (text.trim().is_empty() && !has_images))
+                .clicked();
+        });
+    });
+    if send {
+        *action = Some(ChatAction::EditSave(idx, text.trim().to_owned()));
+    }
+    CHAT_LOCAL.with(|cell| {
+        cell.borrow_mut().editing_turn = (!cancel && !send).then_some((idx, text));
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_assistant_bubble(
+fn render_reply(
     ui: &mut Ui<'_>,
     state: &AppState,
-    palette: FlyxPalette,
     scope_key: &str,
     idx: usize,
-    is_streaming_this: bool,
-    is_last_asst: bool,
+    is_last: bool,
     can_send: bool,
     action: &mut Option<ChatAction>,
 ) {
     let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
     let msg = &state.chat.messages[idx];
-    let model_name = msg.model.as_deref().unwrap_or("Assistant");
+    let streaming = state.chat.streaming && is_last;
 
-    // Gather tool calls from matched request log entry OR inline `<tool_call>` blocks.
     let logged_calls = msg.id.as_deref().and_then(|id| {
         state
             .requests
@@ -1095,295 +754,109 @@ fn render_assistant_bubble(
             .find(|e| e.id == id && !e.tool_calls.is_empty())
             .map(|e| e.tool_calls.as_slice())
     });
-    let (cleaned_content, tool_calls) = collect_tool_calls(&msg.content, logged_calls);
+    let (content, tool_calls) = collect_tool_calls(&msg.content, logged_calls);
+    let reasoning = (!msg.thinking.is_empty()).then_some(msg.thinking.as_str());
+    let (thoughts, body): (Vec<Block>, Vec<Block>) =
+        parse_assistant_message(&content, reasoning, streaming)
+            .into_iter()
+            .partition(|b| matches!(b, Block::Think { .. }));
 
-    // Parse thinking + Markdown blocks via `crate::markdown::parse_assistant_message`.
-    let reasoning_opt = (!msg.thinking.is_empty()).then_some(msg.thinking.as_str());
-    let blocks = parse_assistant_message(&cleaned_content, reasoning_opt, is_streaming_this);
-
-    let mut think_blocks: Vec<(&str, usize, bool)> = Vec::new();
-    let mut md_blocks: Vec<Block> = Vec::new();
-    for blk in &blocks {
-        match blk {
-            Block::Think {
-                content,
-                char_count,
-                complete,
-            } => think_blocks.push((content.as_str(), *char_count, *complete)),
-            other => md_blocks.push(other.clone()),
+    let over = ui.local("over", || false);
+    let (_, area) = ui.column().w_fill().gap(10).children_with_response(|ui| {
+        for (i, block) in thoughts.iter().enumerate() {
+            if let Block::Think {
+                content, complete, ..
+            } = block
+            {
+                ui.key(("think", i), |ui| {
+                    render_thought(ui, state, (scope_key, idx, i), content, *complete, streaming);
+                });
+            }
         }
-    }
-
-    let live_think_secs = CHAT_LOCAL.with(|cell| {
-        let local = cell.borrow();
-        if is_streaming_this && local.active_think.stream_id == state.chat.active_stream_id {
-            local
-                .active_think
-                .finished_s
-                .or_else(|| local.active_think.started_at.map(|t0| t0.elapsed().as_secs_f64()))
-        } else {
-            local
-                .think_durations
-                .get(&(scope_key.to_owned(), idx))
-                .copied()
+        if !body.is_empty() {
+            ui.column().w_fill().text_size(14).line_height(24).children(|ui| {
+                render_blocks(ui, lang, &body);
+            });
         }
-    });
-
-    ui.row().w_fill().gap(10).items_start().children(|ui| {
-        // Circular FLYX assistant avatar
-        ui.row()
-            .size(28, 28)
-            .bg(palette.primary)
-            .rounded_full()
-            .center()
-            .children(|ui| {
-                ui.text("x")
-                    .font_bold()
-                    .text_size(13.0)
-                    .text_color(palette.on_primary);
+        for (i, call) in tool_calls.iter().enumerate() {
+            ui.key(("tool-call", i), |ui| {
+                code_block(ui, lang, Some(&call.name), &call.arguments);
             });
-
-        ui.column().w_fill().gap(8).children(|ui| {
-            // Header row: model name + streaming status pill
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(model_name).font_semibold().text_size(13.0);
-                if is_streaming_this {
-                    let is_thinking_now = think_blocks.iter().any(|(_, _, done)| !done);
-                    ui.badge(if is_thinking_now {
-                        t(lang, "Thinking…")
-                    } else {
-                        t(lang, "Streaming")
-                    })
-                    .primary();
-                } else if msg.stopped {
-                    ui.badge(t(lang, "Stopped")).warning();
-                }
-            });
-
-            // 1. Thinking / Reasoning collapsible blocks (auto-expanded while streaming!)
-            for (t_idx, (think_text, char_count, complete)) in think_blocks.iter().enumerate() {
-                ui.key(("think", scope_key, idx, t_idx), |ui| {
-                    let header = if !complete {
-                        match live_think_secs.filter(|&s| s >= 0.1) {
-                            Some(s) => format!("{} ({})", t(lang, "Thinking…"), secs(Some(s))),
-                            None => t(lang, "Thinking…").into_owned(),
-                        }
-                    } else if let Some(dur) = live_think_secs.filter(|&s| s > 0.0) {
-                        format!(
-                            "{} {} · {} {}",
-                            t(lang, "Thought for"),
-                            secs(Some(dur)),
-                            fmt_u64(*char_count as u64),
-                            t(lang, "chars")
-                        )
-                    } else {
-                        format!(
-                            "{} · {} {}",
-                            t(lang, "Reasoning"),
-                            fmt_u64(*char_count as u64),
-                            t(lang, "chars")
-                        )
-                    };
-
-                    let key = (scope_key.to_owned(), idx, t_idx);
-                    let mut is_open = CHAT_LOCAL.with(|cell| {
-                        let local = cell.borrow();
-                        match local.think_open.get(&key) {
-                            Some(&(open, true)) => open,
-                            _ => !complete,
-                        }
-                    });
-                    let prev_open = is_open;
-
-                    let rail_col = if !complete {
-                        palette.accent
-                    } else {
-                        palette.border
-                    };
-
-                    ui.column()
-                        .w_fill()
-                        .px(10)
-                        .py(6)
-                        .bg(palette.bg)
-                        .border(1, palette.border)
-                        .rounded(6)
-                        .children(|ui| {
-                            ui.collapsible(header).open(&mut is_open).children(|ui| {
-                                ui.row()
-                                    .w_fill()
-                                    .pt(4)
-                                    .gap(10)
-                                    .items_stretch()
-                                    .children(|ui| {
-                                        ui.column()
-                                            .w(2)
-                                            .h_fill()
-                                            .bg(rail_col)
-                                            .children(|_| {});
-                                        ui.column().w_fill().py(2).children(|ui| {
-                                            ui.text(*think_text)
-                                                .mono()
-                                                .text_sm()
-                                                .muted()
-                                                .w_fill()
-                                                .selectable();
-                                        });
-                                    });
-                            });
-                        });
-
-                    if is_open != prev_open {
-                        CHAT_LOCAL.with(|cell| {
-                            cell.borrow_mut().think_open.insert(key, (is_open, true));
-                        });
-                    }
+        }
+        if let Some(error) = &msg.error {
+            ui.row().w_fill().gap(8).items_start().children(|ui| {
+                ui.row().h(22).items_center().children(|ui| {
+                    ui.icon(IconName::Alert).size(15).text_color(palette.bad);
                 });
-            }
-
-            // 2. Markdown response body (via shared components::markdown_view)
-            if !md_blocks.is_empty() {
-                render_blocks(ui, lang, &md_blocks);
-            }
-
-            // 3. Structured Tool Calls cards (when non-empty)
-            if !tool_calls.is_empty() {
-                ui.column().w_fill().gap(8).children(|ui| {
-                    for (tc_idx, tc) in tool_calls.iter().enumerate() {
-                        ui.key(("tc", scope_key, idx, tc_idx), |ui| {
-                            render_tool_call_card(ui, lang, palette, tc);
-                        });
-                    }
-                });
-            }
-
-            // 4. Live streaming cursor & live engine speed readout
-            if is_streaming_this {
-                render_live_streaming_line(ui, state, palette, msg);
-            }
-
-            // 5. Error banner if this turn failed
-            if let Some(ref err_msg) = msg.error {
-                ui.row()
-                    .w_fill()
-                    .px(10)
-                    .py(8)
-                    .gap(8)
-                    .bg(palette.bad_bg())
-                    .border(1, palette.hint_bad_border())
-                    .rounded(6)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Alert).size(15).text_color(palette.bad);
-                        ui.text(format!("{}: {err_msg}", t(lang, "Error")))
-                            .text_sm()
-                            .text_color(palette.bad)
-                            .w_fill()
-                            .selectable();
-                    });
-            }
-
-            // 6. Per-turn Performance Footer + Message Actions
-            if !is_streaming_this {
-                render_assistant_footer(
-                    ui,
-                    state,
-                    palette,
-                    msg,
-                    idx,
-                    is_last_asst,
-                    can_send,
-                    action,
-                );
-            }
-        });
-    });
-}
-
-fn render_tool_call_card(
-    ui: &mut Ui<'_>,
-    lang: Lang,
-    palette: FlyxPalette,
-    tc: &ToolCallCard,
-) {
-    ui.column()
-        .w_fill()
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .overflow_hidden()
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(10)
-                .py(5)
-                .gap(8)
-                .bg(palette.surface_2)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Wrench).size(14).text_color(palette.info);
-                    ui.text(&tc.name).mono().font_semibold().text_size(12.5);
-                    if let Some(ref call_id) = tc.id {
-                        ui.text(call_id).mono().text_size(11.0).muted().truncate();
-                    }
-                    ui.spacer();
-                    if ui
-                        .button(t(lang, "Copy"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Copy)
-                        .clicked()
-                    {
-                        ui.copy_text(&tc.arguments);
-                        ui.toast(t(lang, "Copied"));
-                    }
-                });
-            ui.column().w_fill().p(10).children(|ui| {
-                ui.text(&tc.arguments)
-                    .mono()
-                    .text_size(12.0)
+                ui.text(t_err(lang, error))
+                    .line_height(22)
+                    .text_color(palette.bad)
                     .w_fill()
                     .selectable();
             });
-        });
+        }
+        if streaming {
+            ui.row().h(28).gap(8).items_center().children(|ui| {
+                ui.spinner().size(13);
+                ui.text(format_live_stream_status(state.telemetry.as_ref(), msg, lang))
+                    .text_size(12)
+                    .text_color(palette.faint)
+                    .tabular_nums(true);
+            });
+        } else {
+            render_reply_footer(ui, state, idx, is_last, over, can_send, action);
+        }
+    });
+    let over = area.hovered();
+    ui.local_mut("over", || false, |seen| *seen = over);
 }
 
-fn render_live_streaming_line(
+/// Reasoning: open while it is written, then folded, unless the user chose otherwise.
+fn render_thought(
     ui: &mut Ui<'_>,
     state: &AppState,
-    palette: FlyxPalette,
-    msg: &ChatMessage,
+    (scope_key, idx, nth): (&str, usize, usize),
+    text: &str,
+    complete: bool,
+    streaming: bool,
 ) {
     let lang = state.lang;
-    let live_text = format_live_stream_status(state.telemetry.as_ref(), msg, lang);
-
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.spinner().size(13);
-        ui.canvas(7, 7).pointer_events_none().paint(move |p| {
-            p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, palette.jade);
-        });
-        ui.text(live_text)
-            .text_sm()
-            .mono()
-            .muted()
-            .tabular_nums(true)
-            .w_fill();
+    let key = (scope_key.to_owned(), idx, nth);
+    let (seconds, chosen) = CHAT_LOCAL.with(|cell| {
+        let local = cell.borrow();
+        let live = &local.active_think;
+        let seconds = if streaming && live.stream_id == state.chat.active_stream_id {
+            live.finished_s
+                .or_else(|| live.started_at.map(|t0| t0.elapsed().as_secs_f64()))
+        } else {
+            local.think_durations.get(&(scope_key.to_owned(), idx)).copied()
+        };
+        (seconds, local.think_open.get(&key).copied())
     });
+    let word = t(lang, if complete { "Thought" } else { "Thinking" });
+    let title = match seconds.filter(|s| *s >= 0.1) {
+        Some(s) => format!("{word} · {}", secs(Some(s))),
+        None => word.into_owned(),
+    };
+    let open = chosen.unwrap_or(!complete);
+    if thinking(ui, &title, open, text) {
+        CHAT_LOCAL.with(|cell| cell.borrow_mut().think_open.insert(key, !open));
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_assistant_footer(
+fn render_reply_footer(
     ui: &mut Ui<'_>,
     state: &AppState,
-    palette: FlyxPalette,
-    msg: &ChatMessage,
     idx: usize,
-    is_last_asst: bool,
+    is_last: bool,
+    over: bool,
     can_send: bool,
     action: &mut Option<ChatAction>,
 ) {
     let lang = state.lang;
-    let matched_recent = msg.id.as_deref().and_then(|id| {
+    let palette = FlyxPalette::from_ui(ui);
+    let msg = &state.chat.messages[idx];
+    let recent = msg.id.as_deref().and_then(|id| {
         state
             .telemetry
             .as_ref()
@@ -1391,808 +864,394 @@ fn render_assistant_footer(
             .cloned()
             .or_else(|| CHAT_LOCAL.with(|c| c.borrow().recent_cache.get(id).cloned()))
     });
-
-    let metrics = build_perf_metrics(msg, matched_recent.as_ref());
-    let img_cap: Option<ImageRows> = msg
+    let (mut figures, details) = reply_figures(msg, recent.as_ref(), lang);
+    if msg.stopped {
+        figures.insert(0, t(lang, "stopped").into_owned());
+    }
+    let capped: Option<ImageRows> = msg
         .usage
         .as_ref()
         .and_then(|u| u.images.clone())
-        .or_else(|| matched_recent.as_ref().and_then(|r| r.images.clone()))
+        .or_else(|| recent.as_ref().and_then(|r| r.images.clone()))
         .filter(|ir| ir.capped > 0);
 
-    ui.column().w_fill().gap(4).children(|ui| {
-        if !metrics.is_empty() {
-            ui.text(metrics.join(" · "))
-                .text_size(11.5)
-                .mono()
-                .muted()
-                .tabular_nums(true)
-                .w_fill();
+    if let Some(ir) = capped {
+        ui.text(format!(
+            "{} · {} / {}",
+            t(lang, "Image tokens capped"),
+            fmt_u64(ir.tokens as u64),
+            fmt_u64(ir.tokens_uncapped as u64),
+        ))
+        .text_size(12)
+        .text_color(palette.warn)
+        .tabular_nums(true)
+        .w_fill();
+    }
+    ui.row().w_fill().h(28).gap(8).items_center().children(|ui| {
+        if !figures.is_empty() {
+            let line = ui
+                .text(figures.join(" · "))
+                .text_size(12)
+                .text_color(palette.faint)
+                .tabular_nums(true);
+            line.when(!details.is_empty(), |line| line.tooltip(details.join("\n")));
         }
-
-        if let Some(ir) = img_cap {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.icon(IconName::Warning).size(13).text_color(palette.warn);
-                ui.text(format!(
-                    "{}: {} / {} {} ({}/{} {})",
-                    t(lang, "Image tokens capped"),
-                    fmt_u64(ir.tokens as u64),
-                    fmt_u64(ir.tokens_uncapped as u64),
-                    t(lang, "tok"),
-                    ir.capped,
-                    ir.count,
-                    t(lang, "images")
-                ))
-                .text_size(11.5)
-                .mono()
-                .text_color(palette.warn)
-                .w_fill();
+        // Past the first icon's own padding when it starts the row, so it meets the text's edge.
+        let shift = if figures.is_empty() { -7 } else { 0 };
+        ui.row().offset(shift, 0).children(|ui| {
+            message_tools(ui, is_last || over || figures.is_empty(), |ui| {
+                copy_tool(ui, lang, &msg.content);
+                if is_last
+                    && kit::quiet_icon(ui, IconName::Refresh, &t(lang, "Regenerate"), can_send)
+                        .clicked()
+                {
+                    *action = Some(ChatAction::Regenerate(idx));
+                }
+                let idle = !state.chat.streaming;
+                if kit::quiet_icon(ui, IconName::Trash, &t(lang, "Delete"), idle).clicked() {
+                    *action = Some(ChatAction::DeleteMessage(idx));
+                }
             });
-        }
-
-        // Message actions: Copy raw Markdown, Regenerate (for last assistant turn), Delete
-        ui.row().gap(4).items_center().children(|ui| {
-            if !msg.content.is_empty()
-                && ui
-                    .button(t(lang, "Copy"))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Copy)
-                    .tooltip(t(lang, "Copy raw Markdown"))
-                    .clicked()
-            {
-                ui.copy_text(&msg.content);
-                ui.toast(t(lang, "Copied"));
-            }
-            if is_last_asst
-                && ui
-                    .button(t(lang, "Regenerate"))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Refresh)
-                    .disabled(!can_send)
-                    .clicked()
-            {
-                *action = Some(ChatAction::Regenerate(idx));
-            }
-            if ui
-                .button(t(lang, "Delete"))
-                .ghost()
-                .small()
-                .icon(IconName::Trash)
-                .icon_only()
-                .disabled(state.chat.streaming)
-                .tooltip(t(lang, "Delete turn"))
-                .clicked()
-            {
-                *action = Some(ChatAction::DeleteMessage(idx));
-            }
         });
     });
 }
 
+fn render_thumbnail(ui: &mut Ui<'_>, att: &ChatAttachment, max_w: f32, max_h: f32) {
+    let palette = FlyxPalette::from_ui(ui);
+    if let Some(bmp) = get_or_decode_bitmap(att) {
+        let (bw, bh) = bmp.size();
+        let (tw, th) = fit_thumbnail_size(bw, bh, max_w, max_h);
+        // Sized, for a container that clips takes no room from what it holds.
+        ui.column()
+            .size(tw, th)
+            .rounded(8)
+            .border(1, palette.border)
+            .overflow_hidden()
+            .children(|ui| {
+                ui.image(&bmp).size(tw, th).alt(&att.name).tooltip(&att.name);
+            });
+    } else {
+        ui.row()
+            .h(40)
+            .max_w(200)
+            .px(12)
+            .gap(8)
+            .bg(palette.bg)
+            .rounded(8)
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::FileImage).size(16).text_color(palette.faint);
+                ui.text(&att.name).text_size(12.5).truncate();
+            });
+    }
+}
+
 // ============================================================================
-// Bottom Multimodal IME-Safe Composer
+// The composer
 // ============================================================================
+
+/// The rounded box text is written in; `lit` while files hover over the window.
+fn composer_box<'u, 'a>(ui: &'u mut Ui<'a>, lit: bool) -> Container<'u, 'a> {
+    let p = FlyxPalette::from_ui(ui);
+    let edge = if lit { p.accent } else { p.border };
+    let ground = if p.is_dark { p.surface.mix(p.text, 0.035) } else { p.surface };
+    ui.column()
+        .w_fill()
+        .p(8)
+        .gap(6)
+        .bg(ground)
+        .border(1, edge)
+        .rounded(12)
+        .box_shadow(BoxShadow::new(16, p.text.alpha(if p.is_dark { 0.0 } else { 0.06 })).offset(0, 3))
+        .focus_within(|s| s.border(1, p.accent.alpha(0.55)).ring(3, p.ring.alpha(p.ring.a * 0.4)))
+}
+
+/// A text area as tall as its text, up to eight lines. By its own `max_rows` it stays a few pixels
+/// short of its lines and shows a scrollbar, so unseen text of the same shape gives the height.
+fn growing_text(ui: &mut Ui<'_>, text: &mut String, placeholder: &str) -> Response {
+    let palette = FlyxPalette::from_ui(ui);
+    let line = (ui.theme().font_size * 1.5).round();
+    let most = line * 8.0;
+    ui.column()
+        .w_fill()
+        .min_h(line)
+        .max_h(most)
+        .children(|ui| {
+            // The space keeps the line a final break opens.
+            ui.text(format_args!("{text}\u{200b}"))
+                .line_height(line)
+                .text_color(palette.text.alpha(0.0))
+                .w_fill();
+            let area = ui
+                .column()
+                .absolute()
+                .inset(0)
+                .children(|ui| {
+                    ui.textarea(text)
+                        .h_fill()
+                        .unframed()
+                        .autofocus()
+                        .placeholder(placeholder)
+                        .w_fill()
+                        .response()
+                });
+            // A line just added scrolls the area before it has grown.
+            let fits = ui
+                .scroll_metrics(&area)
+                .is_some_and(|m| m.max_offset() <= 0.0 && m.extent < most);
+            if fits {
+                ui.set_scroll_offset(&area, 0.0);
+            }
+            area
+        })
+}
+
+/// Why nothing can be sent now.
+fn blocked_reason(state: &AppState, model_loaded: bool) -> Option<&'static str> {
+    if state.offline {
+        return Some("The server does not answer.");
+    }
+    if model_loaded {
+        return None;
+    }
+    Some(match display_phase(state.telemetry.as_ref()) {
+        DisplayPhase::Connecting => "Connecting",
+        DisplayPhase::Fetching => "The model is being downloaded.",
+        DisplayPhase::Loading => "The model is loading.",
+        _ if state
+            .telemetry
+            .as_ref()
+            .is_some_and(|tm| tm.load.state == LoadStateKind::Failed) =>
+        {
+            "The last load failed. See Model."
+        }
+        _ => "No model loaded",
+    })
+}
 
 fn render_composer(
     ui: &mut Ui<'_>,
     state: &mut AppState,
-    palette: FlyxPalette,
-    has_vision: bool,
+    model_loaded: bool,
     can_send: bool,
-    files_hovering: bool,
     action: &mut Option<ChatAction>,
 ) {
     let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
+    let has_vision = state.telemetry.as_ref().is_some_and(|tm| tm.model.vision);
+    // A reply under way can be stopped whatever became of the server.
+    let blocked = blocked_reason(state, model_loaded).filter(|_| !state.chat.streaming);
     let has_input = !state.chat.draft.trim().is_empty() || !state.chat.attachments.is_empty();
-    let server_thinks = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.server.enable_thinking)
-        .unwrap_or(true);
-    let mut thinking_checked = state.chat.params.enable_thinking.unwrap_or(server_thinks);
+    let files_hovering = ui.files_hovering() && !state.chat.streaming;
 
-    // IME-safe Enter-to-send vs Shift+Enter newline (Gotcha #2).
+    // Enter while an input method composes picks its candidate.
     let send_by_enter = state.chat.composer_focused
         && !ui.input().shift
         && ui.input().preedit.is_empty()
         && ui.take_key(Key::Enter);
-
     let editing_active = CHAT_LOCAL.with(|c| c.borrow().editing_turn.is_some());
-    let paste_shortcut_unfocused = !state.chat.streaming
+    let mut paste_image = !state.chat.streaming
         && !state.chat.composer_focused
         && !editing_active
         && ui.shortcut_pressed(Shortcut::command('v'));
+    let mut attach = false;
 
-    let mut paste_from_button = false;
-    let mut paste_from_shortcut = false;
-    let mut trigger_open_dialog = false;
-
-    ui.column()
-        .w_fill()
-        .items_center()
-        .px(16)
-        .py(12)
-        .bg(palette.surface)
-        .children(|ui| {
-            let border_col = if files_hovering {
-                palette.accent
-            } else {
-                palette.border
-            };
-            let border_w = if files_hovering { 2 } else { 1 };
-
-            ui.column()
-                .w_fill()
-                .max_w(800)
-                .p(10)
-                .gap(8)
-                .bg(palette.bg)
-                .border(border_w, border_col)
-                .rounded(10)
+    ui.column().w_fill().items_center().px(24).pb(20).children(|ui| {
+        ui.column().w_fill().max_w(COLUMN_W).gap(10).children(|ui| {
+            composer_box(ui, files_hovering)
+                .disabled(blocked.is_some())
                 .children(|ui| {
-                    // Drag-and-drop visual cue
-                    if files_hovering {
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.icon(IconName::Upload)
-                                .size(14)
-                                .text_color(palette.accent);
-                            ui.text(t(lang, "Drop image files to attach"))
-                                .text_sm()
-                                .text_color(palette.accent);
-                        });
-                    }
-
-                    // Attached image preview strip
-                    if !state.chat.attachments.is_empty() {
-                        ui.flow().w_fill().gap(8).children(|ui| {
-                            for (att_idx, att) in state.chat.attachments.iter().enumerate() {
-                                ui.key(("comp-att", att_idx, &att.name), |ui| {
-                                    ui.row()
-                                        .p(5)
-                                        .gap(8)
-                                        .bg(palette.surface)
-                                        .border(1, palette.border)
-                                        .rounded(6)
-                                        .items_center()
-                                        .children(|ui| {
-                                            render_attachment_thumbnail(
-                                                ui, att, palette, 52.0, 40.0,
-                                            );
-                                            ui.column().gap(1).max_w(130).children(|ui| {
-                                                ui.text(&att.name)
-                                                    .text_size(12.0)
-                                                    .font_medium()
-                                                    .truncate();
-                                                ui.text(fmt_bytes_short(att.byte_len))
-                                                    .text_size(10.5)
-                                                    .mono()
-                                                    .muted();
-                                            });
-                                            if ui
-                                                .button(t(lang, "Remove"))
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Close)
-                                                .icon_only()
-                                                .tooltip(t(lang, "Remove image"))
-                                                .clicked()
-                                            {
-                                                *action = Some(ChatAction::RemoveAttachment(att_idx));
-                                            }
-                                        });
-                                });
-                            }
-                        });
-                    }
-
-                    // Helpful vision note or attachment error
-                    if let Some(ref err) = state.chat.attachment_error {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Alert).size(14).text_color(palette.bad);
-                            ui.text(err).text_sm().text_color(palette.bad).w_fill();
-                        });
-                    } else if !has_vision && !state.chat.attachments.is_empty() {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.icon(IconName::Info).size(14).text_color(palette.warn);
-                            ui.text(t(lang, NO_VISION_NOTE))
-                                .text_sm()
-                                .text_color(palette.warn)
-                                .w_fill();
-                            if ui
-                                .button(t(lang, "Model settings"))
-                                .link()
-                                .small()
-                                .clicked()
-                            {
-                                *action = Some(ChatAction::GoToModelCurrent);
-                            }
-                        });
-                    }
-
-                    // Multiline auto-growing textarea
-                    let placeholder = if has_vision {
-                        t(
-                            lang,
-                            "Message FLYX, or paste / drop an image. Enter sends, Shift+Enter for a new line.",
-                        )
+                    render_attachments(ui, state, has_vision, action);
+                    let placeholder = if files_hovering {
+                        "Drop image files to attach"
+                    } else if has_vision {
+                        "Message FLYX, or paste / drop an image. Enter sends, Shift+Enter for a new line."
                     } else {
-                        t(
-                            lang,
-                            "Message FLYX. Enter sends, Shift+Enter for a new line.",
-                        )
+                        "Message FLYX. Enter sends, Shift+Enter for a new line."
                     };
-                    let composer_resp = ui
-                        .textarea(&mut state.chat.draft)
-                        .multiline(1)
-                        .max_rows(6)
-                        .placeholder(placeholder)
-                        .w_fill()
-                        .response();
-                    state.chat.composer_focused = composer_resp.focused();
-
-                    if (!state.chat.streaming && composer_resp.pasted()) || paste_shortcut_unfocused {
-                        paste_from_shortcut = true;
-                    }
-
-                    // Composer action bar: Attach Image, Paste Image, Thinking quick toggle, Send / Stop
-                    ui.row()
-                        .w_fill()
-                        .gap(8)
-                        .items_center()
-                        .children(|ui| {
-                            let attach_tip = if has_vision {
-                                t(lang, "Attach PNG, JPEG, or WebP images")
-                            } else {
-                                t(lang, NO_VISION_NOTE)
-                            };
-                            if ui
-                                .button(t(lang, "Attach Image"))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Paperclip)
-                                .disabled(state.chat.streaming)
-                                .tooltip(attach_tip)
-                                .clicked()
-                            {
-                                trigger_open_dialog = true;
-                            }
-
-                            if ui
-                                .button(t(lang, "Paste Image"))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Clipboard)
-                                .disabled(state.chat.streaming)
-                                .tooltip(t(lang, "Paste image from clipboard (Ctrl+V)"))
-                                .clicked()
-                            {
-                                paste_from_button = true;
-                            }
-
-                            if ui
-                                .checkbox(&mut thinking_checked, t(lang, "Thinking"))
-                                .changed()
-                            {
-                                state.chat.params.enable_thinking = Some(thinking_checked);
-                                state.persist_store();
-                            }
-
-                            ui.spacer();
-
-                            if state.chat.streaming {
-                                if ui
-                                    .button(t(lang, "Stop"))
-                                    .danger()
-                                    .small()
-                                    .icon(IconName::Stop)
-                                    .tooltip(t(lang, "Stop streaming reply"))
-                                    .clicked()
-                                {
-                                    *action = Some(ChatAction::StopStream);
-                                }
-                            } else if ui
-                                .button(t(lang, "Send"))
-                                .primary()
-                                .small()
-                                .icon(IconName::Send)
-                                .disabled(!can_send || !has_input)
-                                .tooltip(t(lang, "Send message (Enter)"))
-                                .clicked()
-                            {
-                                *action = Some(ChatAction::SendDraft);
-                            }
-                        });
+                    ui.column().w_fill().px(8).pt(6).children(|ui| {
+                        let text = growing_text(ui, &mut state.chat.draft, &t(lang, placeholder));
+                        state.chat.composer_focused = text.focused();
+                        paste_image |= !state.chat.streaming && text.pasted();
+                    });
+                    attach = render_composer_bar(ui, state, has_vision, can_send && has_input, action);
                 });
+            if let Some(reason) = blocked {
+                ui.text(t(lang, reason))
+                    .text_size(12.5)
+                    .text_color(palette.muted)
+                    .text_align(Align::Center)
+                    .w_fill();
+            }
         });
+    });
 
-    if trigger_open_dialog {
+    if attach {
         ui.show_file_dialog(
             ATTACH_DIALOG_KEY,
             FileDialog::open_files()
-                .title(t(lang, "Attach images"))
+                .title(t(lang, "Attach image"))
                 .filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]),
         );
     }
-
-    if paste_from_button || paste_from_shortcut {
-        // Only called on explicit Paste button click or Ctrl+V paste event.
-        if let Some(clip_img) = ui.clipboard_image() {
-            attach_clipboard_image(state, clip_img);
-            ui.toast(t(lang, "Image pasted")).success();
-        } else if paste_from_button {
-            ui.toast(t(lang, "No image in clipboard"));
-        }
+    if paste_image && let Some(clip_img) = ui.clipboard_image() {
+        attach_clipboard_image(state, clip_img);
     }
-
     if send_by_enter && can_send && has_input {
         *action = Some(ChatAction::SendDraft);
     }
 }
 
-// ============================================================================
-// Right Pane: Collapsible Parameters Drawer (~268px)
-// ============================================================================
-
-fn render_params_drawer(
+/// The images to send, and what is wrong with them.
+fn render_attachments(
     ui: &mut Ui<'_>,
-    state: &mut AppState,
-    palette: FlyxPalette,
+    state: &AppState,
+    has_vision: bool,
     action: &mut Option<ChatAction>,
 ) {
     let lang = state.lang;
-    let server_thinks = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.server.enable_thinking)
-        .unwrap_or(true);
-    let thinking_active = state.chat.params.enable_thinking.unwrap_or(server_thinks);
-    let has_images = !state.chat.attachments.is_empty();
-
-    let resolved_defaults = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.sampling_defaults.as_ref())
-        .map(|sd| pick_sampling_defaults(sd, thinking_active, has_images));
-
-    let def_temp = resolved_defaults
-        .map(|d| d.temperature.value)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.7);
-    let def_top_p = resolved_defaults
-        .map(|d| d.top_p.value)
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(0.95);
-    let def_top_k = resolved_defaults
-        .map(|d| d.top_k.value.max(0))
-        .unwrap_or(20);
-    let def_pres = resolved_defaults
-        .map(|d| d.presence_penalty.value)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let def_freq = resolved_defaults
-        .map(|d| d.frequency_penalty.value)
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let max_ctx_tokens = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.model.context)
-        .unwrap_or(131_072)
-        .max(4096);
-    let profile_label = state
-        .telemetry
-        .as_ref()
-        .and_then(|tm| tm.sampling_defaults.as_ref())
-        .map(|sd| sd.thinking_profile.clone())
-        .filter(|s| !s.is_empty());
-
-    let mut mark_dirty = false;
-
-    ui.column()
-        .w(RIGHT_DRAWER_W)
-        .h_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            // Drawer header
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(8)
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.icon(IconName::Settings)
-                            .size(15)
-                            .text_color(palette.muted);
-                        ui.text(t(lang, "Parameters"))
-                            .font_semibold()
-                            .text_size(14.0);
-                    });
-                    if ui
-                        .button(t(lang, "Close"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .tooltip(t(lang, "Close parameters drawer"))
-                        .clicked()
-                    {
-                        state.chat.params_open = false;
-                    }
-                });
-
-            ui.separator();
-
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(12).gap(14).children(|ui| {
-                    // 1. Thinking / Reasoning toggle
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        let mut th = thinking_active;
-                        if ui
-                            .switch(&mut th, t(lang, "Thinking / Reasoning"))
-                            .changed()
-                        {
-                            state.chat.params.enable_thinking = Some(th);
-                            mark_dirty = true;
-                        }
-                        let sub = match state.chat.params.enable_thinking {
-                            None => format!(
-                                "{} ({})",
-                                t(lang, "Using server default"),
-                                if server_thinks {
-                                    t(lang, "on")
-                                } else {
-                                    t(lang, "off")
-                                }
-                            ),
-                            Some(true) => t(lang, "Explicitly enabled for this chat").into_owned(),
-                            Some(false) => {
-                                t(lang, "Explicitly disabled for this chat").into_owned()
-                            }
-                        };
-                        ui.text(sub).text_size(11.0).muted().w_fill();
-                    });
-
-                    ui.separator();
-
-                    // 2. System Prompt
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .justify_between()
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(t(lang, "System prompt"))
-                                    .font_medium()
-                                    .text_size(12.5);
-                                if !state.chat.params.system_prompt.is_empty()
-                                    && ui.button(t(lang, "Clear")).link().small().clicked()
-                                {
-                                    state.chat.params.system_prompt.clear();
-                                    mark_dirty = true;
-                                }
+    let palette = FlyxPalette::from_ui(ui);
+    let mut remove = ui.theme();
+    remove.secondary = palette.muted;
+    remove.secondary_foreground = palette.surface;
+    remove.radius = 9.0;
+    remove.control_height_sm = 18.0;
+    remove.font_size_sm = 9.0;
+    if !state.chat.attachments.is_empty() {
+        ui.flow().w_fill().px(8).pt(8).gap(14).children(|ui| {
+            for (i, att) in state.chat.attachments.iter().enumerate() {
+                ui.key(("attachment", i, &att.name), |ui| {
+                    ui.column().children(|ui| {
+                        render_thumbnail(ui, att, 112.0, 60.0);
+                        ui.row().absolute().top(-7).right(-7).children(|ui| {
+                            let clicked = ui.with_theme(remove, |ui| {
+                                ui.button(t(lang, "Remove"))
+                                    .small()
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .tooltip(t(lang, "Remove"))
+                                    .clicked()
                             });
-                        if ui
-                            .textarea(&mut state.chat.params.system_prompt)
-                            .multiline(3)
-                            .max_rows(7)
-                            .placeholder(t(lang, "Optional system instructions…"))
-                            .w_fill()
-                            .changed()
-                        {
-                            mark_dirty = true;
-                        }
-                    });
-
-                    ui.separator();
-
-                    // 3. Temperature (0.0 ..= 2.0)
-                    {
-                        let is_default = state.chat.params.temperature.is_none();
-                        let mut val = state
-                            .chat
-                            .params
-                            .temperature
-                            .unwrap_or(def_temp)
-                            .clamp(0.0, 2.0);
-                        if render_float_param(
-                            ui,
-                            lang,
-                            "Temperature",
-                            &mut val,
-                            0.0..=2.0,
-                            0.05,
-                            2,
-                            is_default,
-                        ) {
-                            state.chat.params.temperature = Some(round_2(val));
-                            mark_dirty = true;
-                        }
-                    }
-
-                    // 4. Top-P (0.0 ..= 1.0)
-                    {
-                        let is_default = state.chat.params.top_p.is_none();
-                        let mut val = state
-                            .chat
-                            .params
-                            .top_p
-                            .unwrap_or(def_top_p)
-                            .clamp(0.0, 1.0);
-                        if render_float_param(
-                            ui,
-                            lang,
-                            "Top-P",
-                            &mut val,
-                            0.0..=1.0,
-                            0.01,
-                            2,
-                            is_default,
-                        ) {
-                            state.chat.params.top_p = Some(round_2(val));
-                            mark_dirty = true;
-                        }
-                    }
-
-                    // 5. Top-K (0 = disabled / server default)
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        let is_default = state.chat.params.top_k.is_none();
-                        let mut top_k = state.chat.params.top_k.unwrap_or(def_top_k).clamp(0, 500);
-                        param_label_row(
-                            ui,
-                            lang,
-                            "Top-K",
-                            if is_default {
-                                Some(format!("default: {def_top_k}"))
-                            } else {
-                                None
-                            },
-                        );
-                        if ui
-                            .number_input(&mut top_k, 0..=500)
-                            .step(1)
-                            .small()
-                            .w_fill()
-                            .changed()
-                        {
-                            state.chat.params.top_k = Some(top_k);
-                            mark_dirty = true;
-                        }
-                        ui.text(t(lang, "0 disables top-K filtering (greedy if Top-P = 0)"))
-                            .text_size(10.5)
-                            .muted()
-                            .w_fill();
-                    });
-
-                    // 6. Max tokens (0 = model / context default)
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        let mut max_tok = state.chat.params.max_tokens.unwrap_or(0);
-                        param_label_row(
-                            ui,
-                            lang,
-                            "Max tokens",
-                            if max_tok == 0 {
-                                Some(t(lang, "auto").into_owned())
-                            } else {
-                                None
-                            },
-                        );
-                        if ui
-                            .number_input(&mut max_tok, 0..=max_ctx_tokens)
-                            .step(128)
-                            .small()
-                            .w_fill()
-                            .changed()
-                        {
-                            state.chat.params.max_tokens = (max_tok > 0).then_some(max_tok);
-                            mark_dirty = true;
-                        }
-                        ui.text(t(lang, "0 = model / context default"))
-                            .text_size(10.5)
-                            .muted()
-                            .w_fill();
-                    });
-
-                    // 7. Seed (optional unsigned integer)
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        let (mut seed_text, has_err) = CHAT_LOCAL.with(|cell| {
-                            let local = cell.borrow();
-                            (local.seed_draft.clone(), local.seed_error)
-                        });
-                        param_label_row(
-                            ui,
-                            lang,
-                            "Seed",
-                            state
-                                .chat
-                                .params
-                                .seed
-                                .is_none()
-                                .then(|| t(lang, "random").into_owned()),
-                        );
-                        let resp = ui
-                            .text_input(&mut seed_text)
-                            .placeholder(t(lang, "Random (optional integer)"))
-                            .small()
-                            .clearable()
-                            .w_fill()
-                            .response();
-                        if resp.changed() {
-                            let trimmed = seed_text.trim();
-                            if trimmed.is_empty() {
-                                state.chat.params.seed = None;
-                                CHAT_LOCAL.with(|cell| {
-                                    let mut local = cell.borrow_mut();
-                                    local.seed_draft.clear();
-                                    local.seed_synced = None;
-                                    local.seed_error = false;
-                                });
-                                mark_dirty = true;
-                            } else if let Ok(parsed) = trimmed.parse::<u64>() {
-                                state.chat.params.seed = Some(parsed);
-                                CHAT_LOCAL.with(|cell| {
-                                    let mut local = cell.borrow_mut();
-                                    local.seed_draft = seed_text;
-                                    local.seed_synced = Some(parsed);
-                                    local.seed_error = false;
-                                });
-                                mark_dirty = true;
-                            } else {
-                                CHAT_LOCAL.with(|cell| {
-                                    let mut local = cell.borrow_mut();
-                                    local.seed_draft = seed_text;
-                                    local.seed_error = true;
-                                });
+                            if clicked {
+                                *action = Some(ChatAction::RemoveAttachment(i));
                             }
-                        }
-                        if has_err {
-                            ui.text(t(lang, "Enter a non-negative integer."))
-                                .text_size(10.5)
-                                .text_color(palette.bad)
-                                .w_fill();
-                        }
+                        });
                     });
-
-                    // 8. Presence penalty (-2.0 ..= 2.0)
-                    {
-                        let is_default = state.chat.params.presence_penalty.is_none();
-                        let mut val = state
-                            .chat
-                            .params
-                            .presence_penalty
-                            .unwrap_or(def_pres)
-                            .clamp(-2.0, 2.0);
-                        if render_float_param(
-                            ui,
-                            lang,
-                            "Presence penalty",
-                            &mut val,
-                            -2.0..=2.0,
-                            0.05,
-                            2,
-                            is_default,
-                        ) {
-                            state.chat.params.presence_penalty = Some(round_2(val));
-                            mark_dirty = true;
-                        }
-                    }
-
-                    // 9. Frequency penalty (-2.0 ..= 2.0)
-                    {
-                        let is_default = state.chat.params.frequency_penalty.is_none();
-                        let mut val = state
-                            .chat
-                            .params
-                            .frequency_penalty
-                            .unwrap_or(def_freq)
-                            .clamp(-2.0, 2.0);
-                        if render_float_param(
-                            ui,
-                            lang,
-                            "Frequency penalty",
-                            &mut val,
-                            -2.0..=2.0,
-                            0.05,
-                            2,
-                            is_default,
-                        ) {
-                            state.chat.params.frequency_penalty = Some(round_2(val));
-                            mark_dirty = true;
-                        }
-                    }
-
-                    ui.separator();
-
-                    // Server sampling_defaults info & Reset button
-                    if let Some(ref prof) = profile_label {
-                        ui.text(format!("{}: {prof}", t(lang, "Server profile")))
-                            .text_size(11.0)
-                            .mono()
-                            .muted()
-                            .w_fill();
-                    }
-
-                    if ui
-                        .button(t(lang, "Reset to server defaults"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .w_fill()
-                        .clicked()
-                    {
-                        *action = Some(ChatAction::ResetParams);
-                    }
                 });
-            });
+            }
         });
-
-    if mark_dirty {
-        CHAT_LOCAL.with(|cell| {
-            cell.borrow_mut().params_dirty = true;
+    }
+    if let Some(error) = &state.chat.attachment_error {
+        ui.column().w_fill().px(8).pt(4).children(|ui| {
+            ui.text(t_err(lang, error))
+                .text_size(12.5)
+                .text_color(palette.bad)
+                .w_fill();
+        });
+    } else if !has_vision && !state.chat.attachments.is_empty() {
+        ui.row().w_fill().px(8).pt(4).gap(8).items_center().children(|ui| {
+            ui.text(t(lang, NO_VISION_NOTE))
+                .text_size(12.5)
+                .text_color(palette.warn)
+                .w_fill();
+            if ui.button(t(lang, "Model settings")).link().small().clicked() {
+                *action = Some(ChatAction::GoToModelCurrent);
+            }
         });
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_float_param(
+/// Attach, thinking, the context in use and send, on one centre line. True to pick files.
+fn render_composer_bar(
     ui: &mut Ui<'_>,
-    lang: Lang,
-    label: &str,
-    val: &mut f64,
-    range: std::ops::RangeInclusive<f64>,
-    step: f64,
-    decimals: usize,
-    is_default: bool,
+    state: &mut AppState,
+    has_vision: bool,
+    sendable: bool,
+    action: &mut Option<ChatAction>,
 ) -> bool {
-    let mut changed = false;
-    ui.column().w_fill().gap(4).children(|ui| {
-        param_label_row(
-            ui,
-            lang,
-            label,
-            is_default.then(|| t(lang, "server default").into_owned()),
-        );
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            if ui.slider(val, range.clone()).step(step).w_fill().changed() {
-                changed = true;
-            }
-            if ui
-                .number_input(val, range)
-                .step(step)
-                .decimals(decimals)
-                .no_steppers()
+    let lang = state.lang;
+    let palette = FlyxPalette::from_ui(ui);
+    let streaming = state.chat.streaming;
+    let mut attach = false;
+    // Every control here is 32 high and fully round.
+    let mut theme = ui.theme();
+    theme.control_height_sm = 32.0;
+    theme.radius = 16.0;
+    ui.row().w_fill().gap(4).items_center().children(|ui| {
+        let mut quiet = theme;
+        quiet.foreground = palette.muted;
+        quiet.font_size_sm = 14.0;
+        attach = ui.with_theme(quiet, |ui| {
+            ui.button(t(lang, "Attach image"))
+                .ghost()
                 .small()
-                .w(58)
+                .icon(IconName::Image)
+                .icon_only()
+                .disabled(streaming)
+                .tooltip(t(lang, if has_vision { "Attach image" } else { NO_VISION_NOTE }))
+                .clicked()
+        });
+
+        let mut on = thinking_enabled(state);
+        let mut chip = theme;
+        chip.secondary = palette.primary_soft;
+        if on {
+            chip.foreground = palette.accent;
+        }
+        let changed = ui.with_theme(chip, |ui| {
+            ui.toggle(&mut on, t(lang, "Thinking"))
+                .small()
+                .icon(IconName::Lightbulb)
                 .changed()
+        });
+        if changed {
+            state.chat.params.enable_thinking = Some(on);
+            state.persist_store();
+        }
+        ui.spacer();
+
+        let window = state.telemetry.as_ref().and_then(|tm| tm.model.context);
+        if let (Some(used), Some(window)) = (context_used(&state.chat.messages), window) {
+            ui.row().pr(8).children(|ui| {
+                ui.text(format!("{} / {}", ktok(used), ktok(u64::from(window))))
+                    .text_size(12)
+                    .text_color(palette.faint)
+                    .tabular_nums(true)
+                    .tooltip(t(lang, "Context"));
+            });
+        }
+        theme.font_size_sm = 15.0;
+        if !streaming && !sendable {
+            theme.accent = palette.faint;
+        }
+        ui.with_theme(theme, |ui| {
+            if streaming {
+                if ui
+                    .button(t(lang, "Stop"))
+                    .primary()
+                    .small()
+                    .icon(IconName::Stop)
+                    .icon_only()
+                    .tooltip(t(lang, "Stop the reply"))
+                    .clicked()
+                {
+                    *action = Some(ChatAction::StopStream);
+                }
+            } else if ui
+                .button(t(lang, "Send"))
+                .primary()
+                .small()
+                .icon(IconName::ArrowUp)
+                .icon_only()
+                .disabled(!sendable)
+                .tooltip(t(lang, "Send (Enter)"))
+                .clicked()
             {
-                changed = true;
+                *action = Some(ChatAction::SendDraft);
             }
         });
     });
-    changed
-}
-
-fn param_label_row(ui: &mut Ui<'_>, lang: Lang, label: &str, badge: Option<String>) {
-    ui.row()
-        .w_fill()
-        .justify_between()
-        .items_center()
-        .children(|ui| {
-            ui.text(t(lang, label)).font_medium().text_size(12.5);
-            if let Some(b) = badge {
-                ui.text(b).text_size(10.5).mono().muted();
-            }
-        });
-}
-
-fn round_2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    attach
 }
 
 fn pick_sampling_defaults(
@@ -2220,7 +1279,7 @@ fn pick_sampling_defaults(
 fn handle_chat_action(ui: &mut Ui<'_>, state: &mut AppState, action: ChatAction) {
     let lang = state.lang;
     match action {
-        ChatAction::NewChat | ChatAction::ClearChat => {
+        ChatAction::NewChat => {
             cancel_active_stream(state);
             state.chat.messages.clear();
             state.chat.attachments.clear();
@@ -2285,19 +1344,6 @@ fn handle_chat_action(ui: &mut Ui<'_>, state: &mut AppState, action: ChatAction)
             start_send_from_draft(ui, state);
         }
 
-        ChatAction::SendPrompt(prompt_text) => {
-            let model_loaded = state.telemetry.as_ref().is_some_and(|tm| {
-                tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty())
-            });
-            if state.offline || !model_loaded {
-                state.chat.draft = prompt_text;
-                ui.toast(t(lang, "Load a model first to send.")).warning();
-            } else if !state.chat.streaming {
-                state.chat.draft = prompt_text;
-                start_send_from_draft(ui, state);
-            }
-        }
-
         ChatAction::StopStream => {
             if state.chat.streaming {
                 state.send_cmd(WorkerCommand::CancelChat {
@@ -2311,12 +1357,7 @@ fn handle_chat_action(ui: &mut Ui<'_>, state: &mut AppState, action: ChatAction)
                 return;
             }
             if truncate_for_edit(&mut state.chat.messages, idx, new_text) {
-                let scope_key = state
-                    .chat
-                    .active_chat_id
-                    .clone()
-                    .unwrap_or_else(|| "unsaved".to_owned());
-                prune_think_state_from(&scope_key, idx);
+                prune_think_state_from(&chat_scope(state), idx);
                 state.sync_active_chat_to_store();
                 dispatch_stream_for_current_messages(ui, state);
             }
@@ -2327,12 +1368,7 @@ fn handle_chat_action(ui: &mut Ui<'_>, state: &mut AppState, action: ChatAction)
                 return;
             }
             if truncate_for_regenerate(&mut state.chat.messages, idx) {
-                let scope_key = state
-                    .chat
-                    .active_chat_id
-                    .clone()
-                    .unwrap_or_else(|| "unsaved".to_owned());
-                prune_think_state_from(&scope_key, idx);
+                prune_think_state_from(&chat_scope(state), idx);
                 dispatch_stream_for_current_messages(ui, state);
             }
         }
@@ -2371,18 +1407,9 @@ fn handle_chat_action(ui: &mut Ui<'_>, state: &mut AppState, action: ChatAction)
             state.chat.params.presence_penalty = None;
             state.chat.params.frequency_penalty = None;
             state.chat.params.seed = None;
-            CHAT_LOCAL.with(|cell| {
-                let mut local = cell.borrow_mut();
-                local.seed_draft.clear();
-                local.seed_synced = None;
-                local.seed_error = false;
-                local.params_dirty = false;
-            });
             state.persist_store();
-            ui.toast(t(lang, "Parameters reset to server defaults"));
         }
 
-        ChatAction::GoToModelLibrary => state.open_model_library(),
         ChatAction::GoToModelCurrent => state.open_model_current(),
     }
 }
@@ -2489,6 +1516,15 @@ fn clear_transient_chat_ui() {
     });
 }
 
+/// Names the open conversation in the page's own state; one not sent yet has no id.
+fn chat_scope(state: &AppState) -> String {
+    state
+        .chat
+        .active_chat_id
+        .clone()
+        .unwrap_or_else(|| "unsaved".to_owned())
+}
+
 fn prune_think_state_from(scope_key: &str, min_idx: usize) {
     CHAT_LOCAL.with(|cell| {
         let mut local = cell.borrow_mut();
@@ -2508,11 +1544,7 @@ fn update_think_timing(local: &mut ChatLocalUi, state: &AppState) {
     if last.role != "assistant" {
         return;
     }
-    let scope_key = state
-        .chat
-        .active_chat_id
-        .clone()
-        .unwrap_or_else(|| "unsaved".to_owned());
+    let scope_key = chat_scope(state);
     let last_idx = state.chat.messages.len() - 1;
 
     if state.chat.streaming && local.active_think.stream_id == state.chat.active_stream_id {
@@ -2626,9 +1658,7 @@ fn load_attachment_from_path(path: &Path) -> Result<(ChatAttachment, Option<Bitm
         .to_owned();
 
     let Some(fmt) = sniff_image_format(&bytes, ext) else {
-        return Err(format!(
-            "Unsupported image format for {name} (use PNG, JPEG, WebP, BMP, or GIF)."
-        ));
+        return Err("Unsupported image format (use PNG, JPEG, BMP, GIF, or WebP).".to_owned());
     };
 
     match fmt {
@@ -2805,44 +1835,6 @@ fn decode_data_url_bytes(data_url: &str) -> Option<(&str, Vec<u8>)> {
     let mime = header.split(';').next().unwrap_or("");
     let raw = BASE64_STANDARD.decode(payload.trim()).ok()?;
     Some((mime, raw))
-}
-
-fn render_attachment_thumbnail(
-    ui: &mut Ui<'_>,
-    att: &ChatAttachment,
-    palette: FlyxPalette,
-    max_w: f32,
-    max_h: f32,
-) {
-    if let Some(bmp) = get_or_decode_bitmap(att) {
-        let (bw, bh) = bmp.size();
-        let (tw, th) = fit_thumbnail_size(bw, bh, max_w, max_h);
-        ui.column()
-            .rounded(6)
-            .border(1, palette.border)
-            .overflow_hidden()
-            .children(|ui| {
-                ui.image(&bmp)
-                    .size(tw, th)
-                    .alt(&att.name)
-                    .tooltip(format!("{} ({})", att.name, fmt_bytes_short(att.byte_len)));
-            });
-    } else {
-        ui.row()
-            .px(8)
-            .py(6)
-            .gap(6)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(6)
-            .items_center()
-            .children(|ui| {
-                ui.icon(IconName::FileImage)
-                    .size(16)
-                    .text_color(palette.muted);
-                ui.text(&att.name).text_sm().truncate();
-            });
-    }
 }
 
 pub fn fit_thumbnail_size(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) {
@@ -3172,30 +2164,9 @@ fn pretty_json_value(val: &Value) -> String {
     serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
 }
 
-fn active_conversation_title(state: &AppState, lang: Lang) -> String {
-    if let Some(active_id) = state.chat.active_chat_id.as_deref()
-        && let Some(saved) = state.chat.chats.iter().find(|c| c.id == active_id)
-        && !saved.title.is_empty()
-    {
-        return if saved.title == "[Image]" {
-            t(lang, "[Image]").into_owned()
-        } else {
-            truncate_chat_title(&saved.title, MAX_TITLE_CHARS)
-        };
-    }
-    let derived = conversation_title_from_messages(&state.chat.messages, MAX_TITLE_CHARS);
-    if derived.is_empty() {
-        t(lang, "New conversation").into_owned()
-    } else if derived == "[Image]" {
-        t(lang, "[Image]").into_owned()
-    } else {
-        derived
-    }
-}
-
+/// Whether the parameters popover holds a choice; thinking shows its own, in the composer.
 fn has_non_default_params(p: &ChatParams) -> bool {
     !p.system_prompt.trim().is_empty()
-        || p.enable_thinking.is_some()
         || p.temperature.is_some()
         || p.top_p.is_some()
         || p.top_k.is_some()
@@ -3203,58 +2174,6 @@ fn has_non_default_params(p: &ChatParams) -> bool {
         || p.presence_penalty.is_some()
         || p.frequency_penalty.is_some()
         || p.seed.is_some()
-}
-
-fn build_chat_hint_strip(state: &AppState, lang: Lang) -> Option<String> {
-    let tm = state.telemetry.as_ref()?;
-    let mut parts = Vec::new();
-    if let Some(ctx) = tm.model.context {
-        let used = tm
-            .memory
-            .sessions
-            .first()
-            .map(|s| s.tokens)
-            .unwrap_or(0);
-        parts.push(format!(
-            "{} {} / {}",
-            t(lang, "context"),
-            ktok(used as u64),
-            ktok(ctx as u64)
-        ));
-    }
-    if let Some(lr) = tm
-        .recent
-        .iter()
-        .find(|r| r.label == "chat" && r.decode_tok_s > 0.0)
-    {
-        parts.push(format!(
-            "{} {} tok/s",
-            t(lang, "last reply"),
-            fmt_num(Some(lr.decode_tok_s), 1)
-        ));
-    }
-    if let Some(drafter) = tm.model.active_drafter() {
-        parts.push(format!("{} {drafter}", t(lang, "drafter")));
-    }
-    if tm.model.vision {
-        let dev = match tm.model.vision_device.as_deref() {
-            Some("host" | "cpu") => "host",
-            Some("gpu") => "gpu",
-            Some("auto") => "auto",
-            _ => "disk",
-        };
-        let quant = match tm.model.vision_quant.as_deref() {
-            Some("exact" | "bf16") => "exact",
-            Some("nvfp4" | "fp4") => "nvfp4",
-            _ => "q8",
-        };
-        parts.push(format!("{} {dev} · {quant}", t(lang, "vision")));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("   ·   "))
-    }
 }
 
 fn format_live_stream_status(
@@ -3268,118 +2187,105 @@ fn format_live_stream_status(
     {
         match tm.state.phase {
             EnginePhase::Prefill => {
-                if let Some(pt) = tm.state.prompt_tokens {
-                    let pf = tm.state.prefilled.unwrap_or(0);
-                    return format!(
-                        "{} {} / {} {}",
-                        t(lang, "Reading prompt:"),
-                        fmt_u64(pf as u64),
-                        fmt_u64(pt as u64),
-                        t(lang, "tokens")
-                    );
-                }
+                let reading = t(lang, "reading the prompt");
+                return match tm.state.prompt_tokens {
+                    Some(prompt) => format!(
+                        "{reading} · {} / {}",
+                        fmt_u64(tm.state.prefilled.unwrap_or(0) as u64),
+                        fmt_u64(prompt as u64),
+                    ),
+                    None => reading.into_owned(),
+                };
             }
             EnginePhase::Decode => {
-                let mut parts = Vec::new();
-                if let Some(tps) = tm.state.decode_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
-                    parts.push(format!("{} tok/s", fmt_num(Some(tps), 1)));
-                }
-                if let Some(tpr) = tm
-                    .state
-                    .tokens_per_round
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                {
-                    parts.push(format!("{} tok/round", fmt_num(Some(tpr), 2)));
-                }
-                if let Some(generated) = tm.state.generated {
-                    parts.push(format!("{} {}", fmt_u64(generated as u64), t(lang, "tokens")));
-                }
-                if let Some(el) = tm.state.elapsed_s.filter(|v| v.is_finite() && *v > 0.0) {
-                    parts.push(secs(Some(el)));
-                }
+                let speed = tm.state.decode_tok_s.filter(|v| v.is_finite() && *v > 0.0);
+                let parts: Vec<String> = speed
+                    .map(|v| format!("{} tok/s", fmt_num(Some(v), 1)))
+                    .into_iter()
+                    .chain(tm.state.generated.map(|n| tokens(lang, n as u64)))
+                    .collect();
                 if !parts.is_empty() {
                     return parts.join(" · ");
                 }
             }
-            _ => return t(lang, "Starting…").into_owned(),
+            _ => return t(lang, "starting").into_owned(),
         }
     }
     if !msg.content.is_empty() || !msg.thinking.is_empty() {
-        t(lang, "Streaming…").into_owned()
+        t(lang, "Streaming").into_owned()
     } else {
-        t(lang, "Waiting for a reply…").into_owned()
+        t(lang, "Waiting for a reply").into_owned()
     }
 }
 
-fn build_perf_metrics(msg: &ChatMessage, recent: Option<&RecentRequest>) -> Vec<String> {
-    if !msg.done && msg.usage.is_none() && recent.is_none() {
-        return Vec::new();
-    }
-    let mut parts = Vec::new();
+/// `"1,234 tokens"` in `lang`.
+fn tokens(lang: Lang, n: u64) -> String {
+    t(lang, &format!("{} tokens", fmt_u64(n))).into_owned()
+}
 
-    if let Some(ttft_s) = msg.client_ttft.or_else(|| recent.and_then(ttft_seconds)) {
-        parts.push(format!("TTFT {}", secs(Some(ttft_s))));
+/// What a finished reply shows under it, and what its tooltip adds.
+fn reply_figures(
+    msg: &ChatMessage,
+    recent: Option<&RecentRequest>,
+    lang: Lang,
+) -> (Vec<String>, Vec<String>) {
+    let measured = |v: f64| v.is_finite() && v > 0.0;
+    let mut figures = Vec::new();
+    if let Some(speed) = recent.map(|r| r.decode_tok_s).filter(|v| measured(*v)) {
+        figures.push(format!("{} tok/s", fmt_num(Some(speed), 1)));
     }
-    if let Some(tps) = recent.map(|r| r.decode_tok_s).filter(|&v| v.is_finite() && v > 0.0) {
-        parts.push(format!("{} tok/s", fmt_num(Some(tps), 1)));
-    }
-    if let Some(tpr) = recent
-        .map(|r| r.tokens_per_round)
-        .filter(|&v| v.is_finite() && v > 0.0)
-    {
-        parts.push(format!("{} tok/round", fmt_num(Some(tpr), 2)));
-    }
-
-    let prompt_tok = msg
-        .usage
-        .as_ref()
-        .map(|u| u.prompt_tokens)
-        .filter(|&n| n > 0)
-        .or_else(|| recent.map(|r| r.prompt_tokens).filter(|&n| n > 0));
-    let cached_tok = msg
-        .usage
-        .as_ref()
-        .and_then(|u| u.prompt_tokens_details.as_ref())
-        .map(|d| d.cached_tokens)
-        .filter(|&n| n > 0)
-        .or_else(|| recent.map(|r| r.reused_tokens).filter(|&n| n > 0))
-        .unwrap_or(0);
-    if let Some(pt) = prompt_tok {
-        if cached_tok > 0 {
-            parts.push(format!(
-                "{} prompt ({} cached)",
-                fmt_u64(pt as u64),
-                fmt_u64(cached_tok as u64)
-            ));
-        } else {
-            parts.push(format!("{} prompt", fmt_u64(pt as u64)));
-        }
-    }
-
-    let comp_tok = msg
+    let output = msg
         .usage
         .as_ref()
         .map(|u| u.completion_tokens)
         .or_else(|| recent.map(|r| r.output_tokens));
-    if let Some(ct) = comp_tok {
-        parts.push(format!("{} completion", fmt_u64(ct as u64)));
+    if let Some(n) = output {
+        figures.push(tokens(lang, n as u64));
+    }
+    if let Some(elapsed) = msg.elapsed.filter(|v| measured(*v)) {
+        figures.push(secs(Some(elapsed)));
     }
 
-    if let Some(el) = msg.elapsed.filter(|&v| v.is_finite() && v >= 0.0) {
-        parts.push(format!("total {}", secs(Some(el))));
+    let mut details: Vec<String> = msg.model.iter().cloned().collect();
+    if let Some(ttft) = msg.client_ttft.or_else(|| recent.and_then(ttft_seconds)) {
+        details.push(format!("TTFT {}", secs(Some(ttft))));
     }
-
-    parts
+    if let Some(n) = recent.map(|r| r.tokens_per_round).filter(|v| measured(*v)) {
+        details.push(format!("{} tok/round", fmt_num(Some(n), 2)));
+    }
+    let prompt = msg
+        .usage
+        .as_ref()
+        .map(|u| u.prompt_tokens)
+        .filter(|n| *n > 0)
+        .or_else(|| recent.map(|r| r.prompt_tokens).filter(|n| *n > 0));
+    if let Some(prompt) = prompt {
+        let reused = msg
+            .usage
+            .as_ref()
+            .and_then(|u| u.prompt_tokens_details.as_ref())
+            .map(|d| d.cached_tokens)
+            .filter(|n| *n > 0)
+            .or_else(|| recent.map(|r| r.reused_tokens))
+            .unwrap_or(0);
+        let reused = format!(
+            "{} of {} prompt tokens reused",
+            fmt_u64(reused as u64),
+            fmt_u64(prompt as u64)
+        );
+        details.push(t(lang, &reused).into_owned());
+    }
+    (figures, details)
 }
 
-fn fmt_bytes_short(bytes: usize) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{} KiB", (bytes as f64 / 1024.0).round() as usize)
-    } else {
-        format!("{bytes} B")
-    }
+/// The tokens the conversation holds after its last finished reply.
+fn context_used(messages: &[ChatMessage]) -> Option<u64> {
+    messages
+        .iter()
+        .rev()
+        .find_map(|m| m.usage.as_ref())
+        .map(|u| u.prompt_tokens as u64 + u.completion_tokens as u64)
+        .filter(|n| *n > 0)
 }
 
 // ============================================================================
@@ -3607,6 +2513,27 @@ mod tests {
         assert!(cleaned.contains("Sure, checking now."));
         assert!(cleaned.contains("ignored_inside_code"));
         assert!(!cleaned.contains("get_weather"));
+    }
+
+    #[test]
+    fn context_in_use_comes_from_the_last_reply_with_usage() {
+        let reply = |prompt, completion| ChatMessage {
+            role: "assistant".into(),
+            usage: Some(crate::api::types::ChatUsage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(context_used(&[]), None);
+        let mut messages = vec![reply(100, 20), reply(300, 50)];
+        assert_eq!(context_used(&messages), Some(350));
+        messages.push(ChatMessage {
+            role: "user".into(),
+            ..Default::default()
+        });
+        assert_eq!(context_used(&messages), Some(350));
     }
 
     #[test]
