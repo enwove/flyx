@@ -1,9 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Tuning table for NVIDIA L40S, written by `cuda_bench tune Qwen3.8-27B-UD-IQ3_XXS.gguf`.
-# GB/s of weights streamed in brackets.
-# 2026-11-19, Modal L40S 48 GB, driver 620.70.06, power limit 350 W, max SM clock 2520 MHz;
-# flyx 1afc533 with the e4m3 query on binary16. The A/B against the RTX 4080 SUPER's table, which these cards
-# took as their architecture's
+# Tuning table for NVIDIA L40S, written by `cuda_bench tune Qwen3.8-27B-UD-IQ3_XXS.gguf` (GB/s of weights streamed in
+# brackets).
+# 2026-11-19, L40S 48 GB, driver 620.70.06, power limit 350 W, max SM clock 2520 MHz.
 sku = "l40s"
 devices = ["NVIDIA L40S"]
 # bf16 experts' prefill passes (moe_bf16_pass) on 64 x 128 tiles in k-tiles of 64, not in 2 stages of 32 (the
@@ -12,32 +10,6 @@ devices = ["NVIDIA L40S"]
 # us a pass: 100 rows 3245 -> 2389, 256 3344 -> 2497, 512 3517 -> 2655, 1024 3867 -> 2995, 2048 4601 -> 3641, 4096
 # 6680 -> 5419, 8192 14068 -> 11458.
 moe_bf16_k64 = true
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.4839 3.4830 3.4832 3.4830 3.4836 3.4834 median 3.4833
-# HB3 3.2045 3.2047 3.2047 3.2049 3.2043 3.2047 median 3.2047
-# HB6 2.9151 2.9151 2.9153 2.9149 2.9149 2.9149 median 2.9150
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 8.2674 8.4734 8.5357 8.5109 8.5168 8.7316 median 8.5138
-# HB3 7.7347 7.5731 7.6198 7.5629 7.9190 7.6853 median 7.6525
-# HB6 6.1837 6.2667 6.2671 6.1792 6.3116 6.3353 median 6.2669
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 6
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -384,7 +356,7 @@ blocks_q8 = [
 # Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 224 rows (the defaults: 256).  gpt-oss-20b-MXFP4's
 # attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass after a 512-token one (flyx
 # bench --activations q8 -n 1 --no-spec, the settings alternating, 4 runs), prefill ms with the pass from 256 rows
-# (Modal, driver 620.70.06): 192 tokens 23.88, 1.3% more with it from 192 rows; 224 25.61, 5.3% less from 192 rows
+# (driver 620.70.06): 192 tokens 23.88, 1.3% more with it from 192 rows; 224 25.61, 5.3% less from 192 rows
 # (24.24); 256 25.48, 4.1% more without it; 288 26.62, 3.9% more without; 1,024 49.20, 6.3% more without.
 # With it from 256 / from 224 rows (3 runs): gpt-oss-20b 224 tokens 26.38 / 25.27, 240 25.71 / 24.85; Qwen3-8B Q8_0 224
 # 28.99 / 26.70, 240 29.92 / 26.78; Inkling-2-Mini (UD-IQ3_XXS) 224 64.07 / 64.61, its Q8_0 linears' GEMMs 6.19 / 6.96

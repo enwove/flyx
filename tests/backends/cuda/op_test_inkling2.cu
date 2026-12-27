@@ -9,10 +9,12 @@
 #include <limits>
 #include <stdexcept>
 #include <tuple>
+#include <vector>
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/attn_res_paged.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/regions/paged_gather.h"
@@ -618,48 +620,54 @@ struct ExactTestMatrix {
   ExactTestMatrix& operator=(const ExactTestMatrix&) = delete;
 };
 
-// A kernel that writes its rows late: on entry it lets a programmatic dependent launched after it start, as every
-// kernel of a round does, spends `spins` FMAs one after the other (2 ns each on an RTX PRO 6000 Blackwell), and then
-// copies src to dst.  What such a dependent reads of dst before it has waited is what dst held before.
-__global__ void k_rows_late(float* dst, const float* src, size_t n, int spins) {
+}  // namespace
+
+// What every family's checks on what is written late share (op_test.cuh).
+namespace {
+// write_late's kernel: on entry it lets a programmatic dependent launched after it start, spends `spins` FMAs one
+// after the other, then copies each span's source into it.
+struct LateSpans {
+  LateSpan s[6];
+  int n;
+};
+__global__ void k_spans_late(const __grid_constant__ LateSpans t, int spins) {
   pdl_trigger();
   float spun = 1.f;
   for (int i = 0; i < spins; ++i) spun = __fmaf_rn(spun, 0.999999f, 1.f);
   if (!(spun > 0.f)) return;  // (never: the chain stays positive; it keeps the chain in the kernel)
-  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    dst[i] = src[i];
+  const size_t step = size_t(gridDim.x) * blockDim.x;
+  for (int k = 0; k < t.n; ++k)
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < t.s[k].bytes; i += step)
+      static_cast<unsigned char*>(t.s[k].dst)[i] = static_cast<const unsigned char*>(t.s[k].src)[i];
 }
 // A dependent that reads before it waits: whether dst's first value was still the poison.
 __global__ void k_reads_unwaited(const float* dst, int* saw) {
   if (blockIdx.x == 0 && threadIdx.x == 0) *saw = __float_as_uint(dst[0]) == 0xffffffffu;
 }
+}  // namespace
 
-// The stream of the checks on rows written late: one of its own, as a session's rounds have.
+void write_late(const LateSpan* spans, int n, cudaStream_t st, int spins) {
+  LateSpans t{};
+  if (n > int(sizeof(t.s) / sizeof(t.s[0]))) {
+    std::fprintf(stderr, "write_late: %d spans, 6 at most\n", n);
+    std::abort();
+  }
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(st, &capture));
+  if (capture == cudaStreamCaptureStatusNone) CK(cudaDeviceSynchronize());
+  for (int k = 0; k < n; ++k) {
+    CK(cudaMemsetAsync(spans[k].dst, 0xff, spans[k].bytes, st));
+    t.s[t.n++] = spans[k];
+  }
+  k_spans_late<<<32, 256, 0, st>>>(t, spins);
+}
+
 cudaStream_t late_stream() {
   static cudaStream_t st = nullptr;
   if (!st) CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   return st;
 }
-// A launch on that stream as a programmatic dependent of the kernel before it (the options: `o`, kept by the caller).
-Launch late_launch(KernelOptions* o) {
-  o->pdl = true;
-  Launch L = TL;
-  L.st = late_stream();
-  L.opt = o;
-  return L;
-}
-// dst poisoned, then src's n values written into it late on that stream (0.8 ms after the kernel's start, by its
-// default spins, on an RTX PRO 6000 Blackwell): a programmatic dependent launched next starts while dst still holds
-// the poison.  (The poison and whatever the caller set on the tests' stream are in place first: the two streams
-// order nothing between them.)
-void rows_late(float* dst, const float* src, size_t n, int spins = 400000) {
-  CK(cudaMemset(dst, 0xff, n * sizeof(float)));
-  CK(cudaDeviceSynchronize());
-  k_rows_late<<<32, 256, 0, late_stream()>>>(dst, src, n, spins);
-}
-// Whether the device's work is scheduled under WDDM: a Windows display device (not TCC), or a Windows host's GPU in
-// a Linux process (WSL2).  CUDA lets a stream's programmatic dependent start before the kernel before it ends and
-// never promises it, and such a driver may run it after.
+
 bool wddm_device() {
 #if defined(_WIN32)
   int dev = 0, tcc = 0;
@@ -670,34 +678,67 @@ bool wddm_device() {
   return windows_hosts_gpu();
 #endif
 }
-// Whether a dependent launched after rows_late starts before the rows are written: so on sm_90 and later, where the
-// checks on rows written late then tell a kernel that reads them before it waits; never before sm_90, where every
-// launch is an ordinary one.  (Three tries, the rows written ten times later in each: the first launch of a kernel
-// loads it, and a busy host may launch the dependent late.)  Not asked under WDDM, where the driver may run a
-// dependent after the rows: the checks on rows written late then hold the bits alone, not that a kernel waits.
+
+// (Three tries, the spans written ten times later in each: the first launch of a kernel loads it, and a busy host may
+// launch the dependent late.)
 void expect_dependents_start_early() {
   if (wddm_device()) {
-    std::printf("  skip a dependent starts before the kernel before it has written its rows: not asked under WDDM\n");
+    std::printf("  skip a dependent starts before the kernel before it has written what it reads: not asked under "
+                "WDDM, the checks on what is written late hold the bits alone\n");
     return;
   }
   float* dst = dev<float>(64);
   float* src = dev<float>(64);
   int* saw = dev<int>(1);
-  bool early = false;
-  for (int spins : {400000, 4000000, 40000000}) {
-    rows_late(dst, src, 64, spins);
-    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, -1, late_stream(), dst, saw);
-    early = down_i(saw, 1)[0] != 0;
-    if (early || !sm90_or_newer()) break;
+  const LateSpan span{dst, src, 64 * sizeof(float)};
+  const auto starts_early = [&](bool graph, int spins) {
+    cudaStream_t st = late_stream();
+    if (graph) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    write_late(&span, 1, st, spins);
+    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, -1, st, dst, saw);
+    if (graph) {
+      cudaGraph_t g = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaStreamEndCapture(st, &g));
+      CK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+      CK(cudaGraphLaunch(exec, st));
+      CK(cudaStreamSynchronize(st));
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaGraphDestroy(g));
+    }
+    int seen = 0;  // (when a kernel ran, not what it computes: kept out of --bits' copies)
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&seen, saw, sizeof seen, cudaMemcpyDeviceToHost));
+    return seen != 0;
+  };
+  bool ok = true;
+  for (const bool graph : {false, true}) {
+    bool early = false;
+    for (int spins : {400000, 4000000, 40000000}) {
+      early = starts_early(graph, spins);
+      if (early || !sm90_or_newer()) break;
+    }
+    ok = ok && early == sm90_or_newer();
   }
-  const bool ok = early == sm90_or_newer();
   std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL",
-              sm90_or_newer() ? "a dependent starts before the kernel before it has written its rows"
+              sm90_or_newer() ? "a dependent starts before the kernel before it has written what it reads, on a stream "
+                                "and in a graph"
                               : "before sm_90 no launch starts before the kernel before it ends");
   if (!ok) ++g_fail;
   cudaFree(dst);
   cudaFree(src);
   cudaFree(saw);
+}
+
+namespace {
+
+// A launch on late_stream() as a programmatic dependent of the kernel before it (the options: `o`, kept by the caller).
+Launch late_launch(KernelOptions* o) {
+  o->pdl = true;
+  Launch L = TL;
+  L.st = late_stream();
+  L.opt = o;
+  return L;
 }
 
 // The controllers' three matrices in bf16 against the same values in float32, bit for bit: 1 to 16 rows (a block's 1,
@@ -1021,9 +1062,10 @@ void test_inkling2_loop_control() {
       }
       KernelOptions o = opts(TL);
       const Launch L = late_launch(&o);
+      const LateSpan rows{d_live, d_src, rows_f.size() * sizeof(float)};
       CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
       CK(cudaMemset(d_out, 0xff, size_t(n) * RH * sizeof(float)));
-      rows_late(d_live, d_src, rows_f.size());
+      write_late(&rows, 1, late_stream());
       loop_control(late, n, R, H, rank, d_gate, L);
       expect_bits("loop_control's gate sums, dependents of a kernel writing the rows" + at, down(d_gate, raw_floats),
                   raw);
@@ -1033,7 +1075,7 @@ void test_inkling2_loop_control() {
       // out on its own cur, written late: the apply writes cur only after the gate has read it.
       for (int c = 0; c < n; ++c) late[c].out = d_live + size_t(2 * c) * RH;
       CK(cudaMemset(d_gate, 0xff, raw_floats * sizeof(float)));
-      rows_late(d_live, d_src, rows_f.size());
+      write_late(&rows, 1, late_stream());
       loop_control(late, n, R, H, rank, d_gate, L);
       for (int c = 0; c < n; ++c)
         expect_bits("loop_control in place, dependents of a kernel writing the rows: controller " +
@@ -1203,6 +1245,7 @@ void test_inkling2_linear_f32() {
 // dependent of a kernel that is still writing the rows.
 void test_inkling2_router_f32() {
   std::printf("inkling2 router_f32\n");
+  expect_dependents_start_early();
   struct Shape {
     int R, N, K;
   };
@@ -1257,7 +1300,8 @@ void test_inkling2_router_f32() {
       KernelOptions o = opts(TL);
       const Launch L = late_launch(&o);
       CK(cudaMemset(dy, 0xff, ny * sizeof(float)));
-      rows_late(live, dx, x.size());
+      const LateSpan rows{live, dx, x.size() * sizeof(float)};
+      write_late(&rows, 1, late_stream());
       router_f32(live, K, m.w, N, K, dy, ldy, R, L);
       expect_device_bits("router_f32 = linear_f32, a dependent of a kernel writing the rows" + of, dy, ref, ny);
     }
@@ -3016,13 +3060,23 @@ void test_inkling2_moe_norm() {
 
 namespace {
 
-// The rules of a fused gate|up GEMM's configuration (variants: moe_gate_up) give every block type, at every row count
-// a pass may have on dp4a, a configuration reachable on every architecture whose cubin runs that table, and compiled
-// in this build for every table this build's cubin runs.
+// The rules of a fused gate|up and down GEMM's configuration (variants: moe_gate_up, moe_down) give every block type,
+// at every row count and K a pass may have on dp4a, a configuration (full-warp or half-warp) reachable on every
+// architecture whose cubin runs that table, and compiled in this build for every table this build's cubin runs.
 void test_moe_gate_up_rules() {
   namespace t = tables;
   auto runs = [&](int bucket, int arch) { return t::bucket_runs(bucket, arch); };  // whether its cubin runs the table
   const int arch = compiled_arch();
+  std::vector<int> k_probes = {128, 256, t::kMoeDownHalfMaxK, t::kMoeDownHalfMaxK + 1, 1152};
+  for (int i = 0; i < t::kMoeDownCount; ++i) {
+    const int km = t::kMoeDown[i].k_max;
+    if (km > 0 && km < std::numeric_limits<int>::max()) {
+      k_probes.push_back(km);
+      k_probes.push_back(km + 1);
+    }
+  }
+  std::sort(k_probes.begin(), k_probes.end());
+  k_probes.erase(std::unique(k_probes.begin(), k_probes.end()), k_probes.end());
   int bad = 0;
   for (int tuning = -1; tuning < t::kSkuCount; ++tuning) {
     const int tbl_arch = tuning < 0 ? 0 : t::kSkuArch[tuning];
@@ -3031,30 +3085,48 @@ void test_moe_gate_up_rules() {
       const int di = t::ggml_type_index(dtype);
       for (int rows = 1; rows <= 64; ++rows) {
         const int cfg = moe_gate_up_dp4a(tuning, dtype, rows);
-        const int cfg_dn = moe_down_dp4a(tuning, dtype, rows);
         const int band = rows == 1 ? 0 : 1;
         for (int b = 0; b < t::kArchBucketCount; ++b) {
           if (!runs(b, tbl_arch)) continue;
           if ((di < 0 || cfg < 0 || cfg >= 32 || !(t::kReachMoeDp4a[b][band][di] & (1u << cfg))) && bad++ < 4)
             std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_dp4a configuration %d not reachable\n",
                         tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg);
-          if ((di < 0 || cfg_dn < 0 || cfg_dn >= 32 || !(t::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn))) &&
-              bad++ < 4)
-            std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_down configuration %d not reachable\n",
-                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg_dn);
         }
         if (live && !moe_dp4a_compiled(dtype, cfg, true, rows, false) && bad++ < 4)
           std::printf("  FAIL table %s, %s, %d rows: moe_dp4a configuration %d not compiled on sm_%d\n",
                       tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg, arch);
-        if (live && !moe_dp4a_compiled(dtype, cfg_dn, false, rows, true) && bad++ < 4)
-          std::printf("  FAIL table %s, %s, %d rows: moe_down configuration %d not compiled on sm_%d\n",
-                      tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg_dn, arch);
+        for (int K : k_probes) {
+          const int cfg_dn = moe_down_dp4a(tuning, dtype, rows, K);
+          const int half_c = moe_down_half(tuning, dtype, rows, K);
+          if (K > t::kMoeDownHalfMaxK && half_c != 0 && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down_half returned %d above max K\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, half_c);
+          for (int b = 0; b < t::kArchBucketCount; ++b) {
+            if (!runs(b, tbl_arch)) continue;
+            if ((di < 0 || cfg_dn < 0 || cfg_dn >= 32 || !(t::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn))) &&
+                bad++ < 4)
+              std::printf("  FAIL table %s, bucket %d, %s, %d rows, K=%d: moe_down configuration %d not reachable\n",
+                          tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, K, cfg_dn);
+            if (half_c > 0 &&
+                (di < 0 || (half_c != 1 && half_c != 2 && half_c != 4) ||
+                 !(t::kReachMoeDownHalf[b][band][di] & (1u << half_c))) &&
+                bad++ < 4)
+              std::printf("  FAIL table %s, bucket %d, %s, %d rows, K=%d: moe_down half C=%d not reachable\n",
+                          tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, K, half_c);
+          }
+          if (live && !moe_dp4a_compiled(dtype, cfg_dn, false, rows, true) && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down configuration %d not compiled on sm_%d\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, cfg_dn, arch);
+          if (live && half_c > 0 && !moe_down_half_compiled(dtype, half_c, rows) && bad++ < 4)
+            std::printf("  FAIL table %s, %s, %d rows, K=%d: moe_down half C=%d not compiled on sm_%d\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, K, half_c, arch);
+        }
       }
     };
     for (const BlockType& bt : kBlockTypes) check_type(bt.dtype, bt.name);
     check_type(FLYX_DT_GGML_NVFP4, "NVFP4");
   }
-  std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", "MoE gate|up rules: compiled configurations");
+  std::printf("  %-4s %-48s\n", bad ? "FAIL" : "ok", "MoE gate|up and down rules: compiled configurations");
   if (bad) ++g_fail;
 }
 
@@ -3187,13 +3259,17 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
-// The down projection's original tile where K <= 512 on Q8_0 and NVFP4 planes (moe_blocks_impl.cuh
-// k_moe_blocks_q8_dp4a_half: half a warp a column group, the tree 1, 2, 4, 8 then + 0.f), K = 512 (Qwen4-35B-A3B's I),
-// 256 and 128, over H of 2048, 27 and 131 (a warp's two column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows
-// each pair's down row the bits it has alone (R = 1), those of every forced full-warp configuration and those of the
-// experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the 8-bit inputs.
+// The down projection's half-warp tile where K <= 512 (moe_blocks_impl.cuh k_moe_blocks_q8_dp4a_half: half a warp a
+// column group of C in {1, 2, 4} outputs, 2*C/warp, the tree 1, 2, 4, 8 then + 0.f) across default 32-value
+// tables-free types (Q8_0, NVFP4, IQ4_NL, Q4_0, Q5_0) and, with FLYX_TUNE_CANDIDATES=1, 256-value kMoeDp4aTypes
+// (IQ3_XXS, Q4_K, IQ3_S, IQ2_S, IQ2_XXS, IQ2_XS): K = 512 (Qwen4-35B-A3B's I), 256 (and 128 for 32-value types),
+// over H of 2048, 27 and 131 (a warp's column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows each pair's down
+// row the bits it has alone (R = 1), those of full-warp (moe_down_half=off and every forced moe_dp4a config), those of
+// every compiled half-warp C in {1, 2, 4} with both PDL_PRELOAD=false (grouped=0) and PDL_PRELOAD=true (grouped=4),
+// and those of experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the
+// 8-bit inputs.
 void test_moe_down_half_warp() {
-  constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 512, kPad = 64;
+  constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 768, kPad = 64;
   constexpr int M = R * top_k;
   seed("moe_down_half_warp");
   std::vector<int> ids(M);
@@ -3219,13 +3295,39 @@ void test_moe_down_half_warp() {
   sc.q8_s = dev<float>(sc.stage_elems / 16);
   auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
 
-  for (const bool nvfp4 : {false, true}) {
-    const int dtype = nvfp4 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_GGML_Q8_0;
-    const char* name = nvfp4 ? "NVFP4" : "Q8_0";
+  struct HalfCase {
+    int dtype;
+    std::vector<int> ks;
+    std::vector<int> hs;
+  };
+  const HalfCase cases[] = {
+      {FLYX_DT_GGML_Q8_0, {768, 512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_NVFP4, {768, 512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_IQ4_NL, {512, 256, 128}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q4_0, {512, 128}, {27, 131}},
+      {FLYX_DT_GGML_Q5_0, {512, 128}, {27, 131}},
+      {FLYX_DT_GGML_IQ3_XXS, {768, 512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_Q4_K, {768, 512, 256}, {2048, 27, 131}},
+      {FLYX_DT_GGML_IQ3_S, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_S, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_XXS, {512, 256}, {27, 131}},
+      {FLYX_DT_GGML_IQ2_XS, {512, 256}, {27, 131}},
+  };
+
+  for (const HalfCase& hc : cases) {
+    const int dtype = hc.dtype;
+    bool any_half = false;
+    for (int c : {1, 2, 4})
+      for (int r : {1, 2})
+        if (moe_down_half_compiled(dtype, c, r)) any_half = true;
+    if (!any_half) continue;
+    const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+    const char* name = nvfp4 ? "NVFP4" : block_type(dtype).name;
     KernelOptions base_opts = opts(TL);
     if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
-    for (const int K : {512, 256, 128}) {
-      for (const int H : {2048, 27, 131}) {
+    for (const int K : hc.ks) {
+      for (const int H : hc.hs) {
+        if (K > tables::kMoeDownHalfMaxK && H != 131) continue;  // K > 512 fallback check on odd H = 131
         seed("moe_down_half_warp_weights", dtype, K, H);
         const int ld_act = K + 3;
         const size_t n_w = size_t(E) * H * K;
@@ -3257,11 +3359,11 @@ void test_moe_down_half_warp() {
           scales_stride = size_t(H) * K / 16;
         } else {
           const BlockType& bt = block_type(dtype);
-          const std::vector<uint8_t> raw = random_blocks(bt, n_w / 32);
+          const BlockLayout l = blocks_layout(dtype);
+          const std::vector<uint8_t> raw = random_blocks(bt, n_w / size_t(l.values));
           for (size_t i = 0; i < n_w; ++i) w_f64[i] = ops::ggml::value(dtype, raw.data(), i);
           dn.blk = up_blocks(dtype, raw, E * H);
           dn.blk.q8 = true;
-          const BlockLayout l = blocks_layout(dtype);
           data_stride = size_t(H) * K / l.values * l.stride;
           scales_stride = size_t(H) * K / l.values * l.scales * sizeof(uint16_t);
         }
@@ -3274,8 +3376,9 @@ void test_moe_down_half_warp() {
         for (int g = 0; g < E / G; ++g) {
           uint8_t* b = dev<uint8_t>(group_bytes);
           CK(cuda_copy(b, w_data + size_t(g) * G * data_stride, G * data_stride, cudaMemcpyDeviceToDevice));
-          CK(cuda_copy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
-                       cudaMemcpyDeviceToDevice));
+          if (scales_stride > 0)
+            CK(cuda_copy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
+                         cudaMemcpyDeviceToDevice));
           CK(cuda_copy(b + rs_off, rs + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
           bases[size_t(g)] = b;
         }
@@ -3289,9 +3392,10 @@ void test_moe_down_half_warp() {
         float* pairs_out = dev<float>(words + kPad);
         float* sum_out = dev<float>(size_t(R) * H);
         // Each pair's down row (down_buf) from rows [r0, r0 + rows), the weighted sum aside; kPad words past them.
-        auto run = [&](int r0, int rows, int cfg, bool grouped) {
+        auto run = [&](int r0, int rows, int cfg, int half_cfg, bool grouped, int grouped_in = 0) {
           KernelOptions o = base_opts;
           o.moe_dp4a = cfg;
+          o.moe_down_half = half_cfg;
           Launch l = TL;
           l.opt = &o;
           MoeScratch s = sc;
@@ -3302,14 +3406,24 @@ void test_moe_down_half_warp() {
           if (grouped) {
             if (!moe_grouped_dp4a_takes(dn, rows, top_k, K, &s, l)) return Vec{};
             moe_bank_down_grouped(act + p0 * ld_act, ld_act, dn, gt, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H,
-                                  false, &s, l);
+                                  false, &s, l, nullptr, grouped_in);
           } else {
-            moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l);
+            moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l,
+                     nullptr, grouped_in);
           }
           return down(pairs_out, n + kPad);
         };
+        auto check_tail = [&](const Vec& got, size_t n, const std::string& label) {
+          bool tail = got.size() == n + kPad;
+          for (size_t i = n; tail && i < got.size(); ++i) tail = std::isnan(got[i]);
+          if (!tail) {
+            std::printf("  FAIL %-48s\n", (label + ": wrote past the rows").c_str());
+            ++g_fail;
+          }
+          return tail;
+        };
         std::vector<Vec> alone(R);
-        for (int r = 0; r < R; ++r) alone[size_t(r)] = run(r, 1, -1, false);
+        for (int r = 0; r < R; ++r) alone[size_t(r)] = run(r, 1, -1, -1, false);
         // float64 on the 8-bit inputs: rs[e] sum_k w[e, n, k] x8[k].
         Vec want(words);
         for (int p = 0; p < M; ++p) {
@@ -3331,30 +3445,56 @@ void test_moe_down_half_warp() {
           Vec each;
           for (int r = 0; r < rows; ++r)
             each.insert(each.end(), alone[size_t(r)].begin(), alone[size_t(r)].begin() + ptrdiff_t(top_k) * H);
-          const Vec got = run(0, rows, -1, false);
+          const Vec got = run(0, rows, -1, -1, false);
           const std::string rt = tag + " R=" + std::to_string(rows);
-          // Nothing past the pairs' rows: the padding keeps its 0xff bytes.
-          bool tail = got.size() == n + kPad;
-          for (size_t i = n; tail && i < got.size(); ++i) tail = std::isnan(got[i]);
+          const bool tail = check_tail(got, n, rt);
           std::printf("  %-4s %-48s\n", tail ? "ok" : "FAIL", (rt + ": nothing past the rows").c_str());
-          if (!tail) ++g_fail;
           const Vec rows_got(got.begin(), got.begin() + ptrdiff_t(n));
           expect_bits(rt + " == each row alone", rows_got, each);
           expect(rt + " vs float64", rows_got, Vec(want.begin(), want.begin() + ptrdiff_t(n)), 5e-5);
-          // The forced configurations keep the full-warp tile (moe_dp4a_tile): the same bits.
-          for (int v = 0; v < kMoeDp4aConfigCount; ++v) {
-            if (v == tables::kMoeDp4aOriginal || !moe_dp4a_compiled(dtype, v, false, rows, true)) continue;
-            const Vec forced = run(0, rows, v, false);
-            expect_bits(rt + " == full warp " + moe_dp4a_name(v), rows_got,
-                        Vec(forced.begin(), forced.begin() + ptrdiff_t(n)));
-          }
-          const Vec grp = run(0, rows, -1, true);
+          // Full-warp explicit off switch (moe_down_half=off).
+          const Vec off_got = run(0, rows, 0, 0, false);
+          expect_bits(rt + " == full warp off", rows_got, Vec(off_got.begin(), off_got.begin() + ptrdiff_t(n)));
+          // Default grouped (ExpertGroupTable, grouped_in=0 -> PDL_PRELOAD=false for rows > 1).
+          const Vec grp = run(0, rows, -1, -1, true, 0);
           if (grp.empty()) {
             std::printf("  FAIL %-48s\n", (rt + ": grouped experts not taken").c_str());
             ++g_fail;
           } else {
+            check_tail(grp, n, rt + " grouped");
             expect_bits(rt + " grouped (G=" + std::to_string(G) + ") == unified",
                         Vec(grp.begin(), grp.begin() + ptrdiff_t(n)), rows_got);
+          }
+          // Every compiled half-warp C in {1, 2, 4}: unified (grouped_in=0 -> PDL_PRELOAD=false for R>1;
+          // grouped_in=4 -> PDL_PRELOAD=true reusing sc.tasks) and grouped (ExpertGroupTable + PDL_PRELOAD=true).
+          // When K > 512, moe_down_half=1|2|4 cleanly falls back to full-warp with identical bits.
+          for (const int c : {1, 2, 4}) {
+            if (!moe_down_half_compiled(dtype, c, rows)) continue;
+            const std::string ct = rt + " half=" + moe_down_half_name(c);
+            const Vec h0 = run(0, rows, -1, c, false, 0);
+            check_tail(h0, n, ct);
+            expect_bits(ct + " == default", Vec(h0.begin(), h0.begin() + ptrdiff_t(n)), rows_got);
+            if (rows > 1) {
+              const Vec h_pdl = run(0, rows, -1, c, false, 4);
+              check_tail(h_pdl, n, ct + " pdl");
+              expect_bits(ct + " pdl == default", Vec(h_pdl.begin(), h_pdl.begin() + ptrdiff_t(n)), rows_got);
+            }
+            const Vec h_grp = run(0, rows, -1, c, true, rows > 1 ? 4 : 0);
+            if (h_grp.empty()) {
+              std::printf("  FAIL %-48s\n", (ct + ": grouped experts not taken").c_str());
+              ++g_fail;
+            } else {
+              check_tail(h_grp, n, ct + " grouped");
+              expect_bits(ct + " grouped (G=" + std::to_string(G) + ") == default",
+                          Vec(h_grp.begin(), h_grp.begin() + ptrdiff_t(n)), rows_got);
+            }
+          }
+          // The forced configurations keep the full-warp tile (moe_dp4a_tile): the same bits.
+          for (int v = 0; v < kMoeDp4aConfigCount; ++v) {
+            if (v == tables::kMoeDp4aOriginal || !moe_dp4a_compiled(dtype, v, false, rows, true)) continue;
+            const Vec forced = run(0, rows, v, -1, false);
+            expect_bits(rt + " == full warp " + moe_dp4a_name(v), rows_got,
+                        Vec(forced.begin(), forced.begin() + ptrdiff_t(n)));
           }
         }
         for (const uint8_t* b : bases) CK(cudaFree(const_cast<uint8_t*>(b)));
@@ -3364,7 +3504,7 @@ void test_moe_down_half_warp() {
           CK(cudaFree(const_cast<uint8_t*>(dn.s)));
         } else {
           CK(cudaFree(const_cast<uint8_t*>(dn.blk.data)));
-          CK(cudaFree(const_cast<uint16_t*>(dn.blk.scales)));
+          if (dn.blk.scales) CK(cudaFree(const_cast<uint16_t*>(dn.blk.scales)));
         }
       }
     }
@@ -4226,6 +4366,1057 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   CK(cudaFree(d_zero_ew));
 }
 
+// The routed gate|up's dp4a tile on NVFP4 planes in 8 bits (k_moe_blocks_q8_dp4a_q8out) with two units a lane in
+// flight at 2..16 rows (KernelOptions::moe_gu_units2) against one: a round's groups in 8 bits byte for byte at rows
+// 1..16, routes drawn at random, tied (every row the same experts: tasks of four rows) and half tied, and
+// moe_route_counted's pregrouped tasks on tied logits; stacked and separate gate|up, flat and paged planes, SwiGLU,
+// SiTU with the fast and the exact activation and the gateless ReLU2 (the activations the kernel takes), with and
+// without the groups' sums.  Then two units' 16-row groups, dequantized, against float64 on the inputs rounded to 8
+// bits as the kernel takes them.
+void test_moe_gu_units2() {
+  std::printf("moe gate|up, two units a lane (moe_gu_units2) vs one\n");
+  auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+  auto upload_u8 = [](const uint8_t* h, size_t n) {
+    uint8_t* d = dev<uint8_t>(n);
+    CK(cuda_copy(d, h, n, cudaMemcpyHostToDevice));
+    return d;
+  };
+  // NVFP4 planes of `rows` rows of K: random codes, scales other than NaN; f64 the weights they give.
+  auto planes = [](size_t rows, int K, std::vector<uint8_t>& q, std::vector<uint8_t>& s, Vec& f64) {
+    const size_t n = rows * size_t(K);
+    q.resize(n / 2);
+    s.resize(n / 16);
+    for (auto& b : q) b = uint8_t(rng() & 0xFFu);
+    for (auto& b : s) {
+      do b = uint8_t(rng() & 0xFFu);
+      while ((b & 0x7Fu) == 0x7Fu);
+    }
+    static constexpr double kE2m1[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    f64.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      const uint32_t code = (q[i / 2] >> (4 * (i & 1))) & 0xFu;
+      f64[i] = (code & 8u ? -1.0 : 1.0) * kE2m1[code & 7u] * ops::e4m3_to_double(s[i / 16]);
+    }
+  };
+  auto same_bytes = [](const void* a, const void* b, size_t n) {
+    std::vector<uint8_t> ha(n), hb(n);
+    CK(cuda_copy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+    return std::memcmp(ha.data(), hb.data(), n) == 0;
+  };
+  struct Shape {
+    int H, I, E, G, top_k;
+  };
+  for (const Shape& sh :
+       {Shape{2048, 512, 16, 4, 8}, Shape{512, 1152, 8, 2, 4}, Shape{2304, 96, 12, 4, 4}, Shape{256, 64, 8, 2, 3}}) {
+    const int H = sh.H, I = sh.I, E = sh.E, G = sh.G, top_k = sh.top_k;
+    constexpr int Rmax = 16;
+    const int Mmax = Rmax * top_k;
+    seed("moe_gu_units2", H, I, E, top_k);
+    std::vector<uint8_t> g_q, g_s, u_q, u_s;
+    Vec g_f64, u_f64;
+    planes(size_t(E) * I, H, g_q, g_s, g_f64);
+    planes(size_t(E) * I, H, u_q, u_s, u_f64);
+    const size_t q_e = size_t(I) * (H / 2), s_e = size_t(I) * (H / 16);
+    std::vector<uint8_t> gu_q(2 * E * q_e), gu_s(2 * E * s_e);  // stacked: an expert's I gate rows, then its I up rows
+    for (int e = 0; e < E; ++e) {
+      std::memcpy(&gu_q[2 * e * q_e], &g_q[e * q_e], q_e);
+      std::memcpy(&gu_q[(2 * e + 1) * q_e], &u_q[e * q_e], q_e);
+      std::memcpy(&gu_s[2 * e * s_e], &g_s[e * s_e], s_e);
+      std::memcpy(&gu_s[(2 * e + 1) * s_e], &u_s[e * s_e], s_e);
+    }
+    Vec rsg_h(E), rsu_h(E);
+    for (int e = 0; e < E; ++e) {
+      rsg_h[e] = 0.25 + 0.0625 * double(rng() % 21);
+      rsu_h[e] = 0.25 + 0.0625 * double(rng() % 21);
+    }
+    float* d_rsg = up(rsg_h);
+    float* d_rsu = up(rsu_h);
+    ExpertMat w_g{}, w_u{}, w_gu{};
+    w_g.n_experts = w_u.n_experts = w_gu.n_experts = E;
+    w_g.N = w_u.N = I;
+    w_gu.N = 2 * I;
+    w_g.q = upload_u8(g_q.data(), g_q.size());
+    w_g.s = upload_u8(g_s.data(), g_s.size());
+    w_g.rs = d_rsg;
+    w_u.q = upload_u8(u_q.data(), u_q.size());
+    w_u.s = upload_u8(u_s.data(), u_s.size());
+    w_u.rs = d_rsu;
+    w_gu.q = upload_u8(gu_q.data(), gu_q.size());
+    w_gu.s = upload_u8(gu_s.data(), gu_s.size());
+    w_gu.rs = d_rsg;
+    // Paged: E / G groups, each its G experts' gate, up and stacked planes and gains at 256-byte offsets.
+    const size_t g_s_off = align256(G * q_e), g_rs_off = align256(g_s_off + G * s_e);
+    const size_t u_q_off = align256(g_rs_off + G * sizeof(float)), u_s_off = align256(u_q_off + G * q_e);
+    const size_t u_rs_off = align256(u_s_off + G * s_e), gu_q_off = align256(u_rs_off + G * sizeof(float));
+    const size_t gu_s_off = align256(gu_q_off + 2 * G * q_e), grp_bytes = align256(gu_s_off + 2 * G * s_e);
+    std::vector<const uint8_t*> bases(E / G);
+    std::vector<float> rsg_f(rsg_h.begin(), rsg_h.end()), rsu_f(rsu_h.begin(), rsu_h.end());
+    for (int g = 0; g < E / G; ++g) {
+      uint8_t* b = dev<uint8_t>(grp_bytes);
+      CK(cuda_copy(b, &g_q[g * G * q_e], G * q_e, cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + g_s_off, &g_s[g * G * s_e], G * s_e, cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + g_rs_off, &rsg_f[g * G], G * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + u_q_off, &u_q[g * G * q_e], G * q_e, cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + u_s_off, &u_s[g * G * s_e], G * s_e, cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + u_rs_off, &rsu_f[g * G], G * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + gu_q_off, &gu_q[2 * g * G * q_e], 2 * G * q_e, cudaMemcpyHostToDevice));
+      CK(cuda_copy(b + gu_s_off, &gu_s[2 * g * G * s_e], 2 * G * s_e, cudaMemcpyHostToDevice));
+      bases[g] = b;
+    }
+    const uint8_t** d_bases = dev<const uint8_t*>(bases.size());
+    CK(cuda_copy(d_bases, bases.data(), bases.size() * sizeof(void*), cudaMemcpyHostToDevice));
+    const ExpertGroupTable gt_g{d_bases, 0, g_s_off, g_rs_off, G, 1};
+    const ExpertGroupTable gt_u{d_bases, u_q_off, u_s_off, u_rs_off, G, 1};
+    const ExpertGroupTable gt_gu{d_bases, gu_q_off, gu_s_off, g_rs_off, G, 1};
+
+    MoeScratch sc{};
+    sc.chunk_rows = Rmax;
+    sc.max_experts = E;
+    sc.max_top_k = top_k;
+    sc.pairs = dev<int>(Mmax);
+    sc.tasks = dev<MoeTask>(Mmax + E);
+    sc.n_tasks = dev<int>(8);
+    sc.stage_elems = std::max(size_t(Rmax) * H, size_t(Mmax) * I);
+    sc.q8_a = dev<int8_t>(sc.stage_elems);
+    sc.q8_d = dev<float>(sc.stage_elems / 32);
+    sc.q8_s = dev<float>(sc.stage_elems / 16);
+    const Vec x_h = randv(size_t(Rmax) * H, 0.005);
+    float* x = up(x_h);
+    KernelOptions ko = opts(TL);
+    ko.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+    ko.moe_dp4a = -1;
+    Launch L = TL;
+    L.opt = &ko;
+    L.round_rows = true;
+    float* q8_one = dev<float>(size_t(Mmax) * I);
+    float* q8_two = dev<float>(size_t(Mmax) * I);
+    int* d_ids = dev<int>(Mmax);
+
+    struct Weights {
+      const char* name;
+      const ExpertMat* w;
+      const ExpertMat* w_up;
+      const ExpertGroupTable* gt;
+      const ExpertGroupTable* gt_up;
+    };
+    const Weights gated[] = {{"stacked", &w_gu, nullptr, nullptr, nullptr},
+                             {"stacked paged", &w_gu, nullptr, &gt_gu, nullptr},
+                             {"separate", &w_g, &w_u, nullptr, nullptr},
+                             {"separate paged", &w_g, &w_u, &gt_g, &gt_u}};
+    const Weights gateless[] = {{"gateless", &w_g, nullptr, nullptr, nullptr},
+                                {"gateless paged", &w_g, nullptr, &gt_g, nullptr}};
+    const MoeAct swiglu{FLYX_MOE_SWIGLU}, situ{FLYX_MOE_SITU, 6.f, 8.f}, relu2{FLYX_MOE_RELU2};
+    struct Case {
+      const Weights* wt;
+      MoeAct mact;
+      const char* act;
+      int situ_mode;
+    };
+    std::vector<Case> cases;
+    for (const Weights& wt : gated) {
+      cases.push_back({&wt, swiglu, "SwiGLU", kSituFast});
+      cases.push_back({&wt, situ, "SiTU fast", kSituFast});
+      cases.push_back({&wt, situ, "SiTU exact", kSituExact});
+    }
+    for (const Weights& wt : gateless) cases.push_back({&wt, relu2, "ReLU2", kSituFast});
+    // One round both ways (grouped_in: the route's tasks); true when two units' bytes are one's.
+    auto round_both = [&](const Weights& wt, const MoeAct& mact, int rows, bool sums, int grouped_in) {
+      const int M = rows * top_k;
+      ko.moe_gu_units2 = false;
+      CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
+      const MoeQ8Out a = moe_q8_out_in(q8_one, M, I, sums);
+      moe_bank_gate_up_q8out(x, H, *wt.w, d_ids, rows, top_k, I, H, mact, a, &sc, L, false, BankRange{}, wt.w_up, wt.gt,
+                             wt.gt_up, grouped_in);
+      ko.moe_gu_units2 = true;
+      CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
+      const MoeQ8Out b = moe_q8_out_in(q8_two, M, I, sums);
+      moe_bank_gate_up_q8out(x, H, *wt.w, d_ids, rows, top_k, I, H, mact, b, &sc, L, false, BankRange{}, wt.w_up, wt.gt,
+                             wt.gt_up, grouped_in);
+      CK(cudaDeviceSynchronize());
+      return same_bytes(a.q8_a, b.q8_a, size_t(M) * I) &&
+             same_bytes(a.q8_d, b.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
+             (!sums || same_bytes(a.q8_s, b.q8_s, size_t(M) * (I / 16) * sizeof(float)));
+    };
+    const std::string stag = "units2 " + std::to_string(H) + "x" + std::to_string(I) + " E=" + std::to_string(E) +
+                             " top_k=" + std::to_string(top_k);
+
+    // Routes: random; tied (every row the experts tied(0..top_k-1)); half tied (the first top_k / 2 tied).
+    auto tied = [&](int k) { return (5 * k + 3) % E; };
+    const char* route_names[] = {"random", "tied", "half tied"};
+    std::vector<int> ids_h[3];
+    for (int ri = 0; ri < 3; ++ri) {
+      ids_h[ri].resize(size_t(Mmax));
+      for (int r = 0; r < Rmax; ++r) {
+        std::vector<int> row;
+        const int n_tied = ri == 0 ? 0 : (ri == 1 ? top_k : top_k / 2);
+        for (int k = 0; k < n_tied; ++k) row.push_back(tied(k));
+        std::vector<int> perm(E);
+        for (int e = 0; e < E; ++e) perm[e] = e;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        for (int e : perm)
+          if (int(row.size()) < top_k && std::find(row.begin(), row.end(), e) == row.end()) row.push_back(e);
+        std::copy(row.begin(), row.end(), ids_h[ri].begin() + r * top_k);
+      }
+    }
+    for (int ri = 0; ri < 3; ++ri) {
+      CK(cuda_copy(d_ids, ids_h[ri].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+      int rounds = 0;
+      std::string first_bad;
+      for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const Case& c = cases[ci];
+        ko.moe_situ = c.situ_mode;
+        for (int rows = 1; rows <= Rmax; ++rows, ++rounds) {
+          const bool sums = (rows + int(ci)) % 2 == 1;
+          if (!round_both(*c.wt, c.mact, rows, sums, 0) && first_bad.empty())
+            first_bad =
+                std::string(c.wt->name) + " " + c.act + " R=" + std::to_string(rows) + (sums ? " with sums" : "");
+        }
+      }
+      const bool ok = first_bad.empty();
+      std::printf("  %-4s %-56s %s\n", ok ? "ok" : "FAIL",
+                  (stag + " " + route_names[ri] + ": " + std::to_string(rounds) + " rounds == one").c_str(),
+                  ok ? "bit-identical" : ("BIT MISMATCH at " + first_bad).c_str());
+      if (!ok) ++g_fail;
+    }
+
+    // moe_route_counted's pregrouped tasks (bm = 4) on logits of five levels: ties the route breaks by expert index.
+    {
+      Vec logits_h(size_t(Rmax) * E);
+      for (auto& v : logits_h) v = 0.5 * double(int(rng() % 5));
+      float* d_logits = up(logits_h);
+      float* r_w = dev<float>(Mmax);
+      uint32_t* r_hist = dev<uint32_t>(E);
+      bool ok = true, pregrouped = true;
+      for (const int rows : {2, 3, 5, 8, 13, 16}) {
+        const bool pre = moe_route_counted(d_logits, nullptr, rows, E, top_k, false, true, 1e-20f, 1.f, d_ids, r_w,
+                                           r_hist, L, &sc, 4);
+        pregrouped = pregrouped && pre;
+        for (const Case& c : cases) {
+          ko.moe_situ = c.situ_mode;
+          ok = round_both(*c.wt, c.mact, rows, rows % 3 == 0, pre ? 4 : 0) && ok;
+        }
+      }
+      std::printf("  %-4s %-56s %s\n", ok && pregrouped ? "ok" : "FAIL",
+                  (stag + " moe_route_counted(bm=4) tasks == one").c_str(),
+                  ok ? (pregrouped ? "bit-identical" : "NOT PREGROUPED") : "BIT MISMATCH");
+      if (!ok || !pregrouped) ++g_fail;
+      for (void* p : std::initializer_list<void*>{d_logits, r_w, r_hist}) CK(cudaFree(p));
+    }
+
+    // Gate 4 row invariance (R = 1 == R in {2, 3, 4, 8, 12, 16}) for both U = 1 and U = 2 across tied and half-tied
+    // routes with half-group sums enabled: directly cross-checks BT = 1 (C = 1, 2-pass cached-act / streaming,
+    // DIRECT_R1 U = 2 and multi-row nb = 1 U = 1 & U = 2) against BT = 2 (C = 2, 1-pass: gated U = 1 PING_PONG,
+    // U = 2 & gateless raw[U][NC]) and BT = 4 (partial nb = 3 & full nb = 4: pair-streaming C = 1 2-pass gated for
+    // U = 1 and C = 2 1-pass gateless for U = 1 & U = 2; gated U = 2 C = 2 1-pass PING_PONG).
+    {
+      float* q8_r1 = dev<float>(size_t(top_k) * I);
+      const Case inv_cases[] = {
+          {&gated[0], swiglu, "stacked SwiGLU", kSituFast},
+          {&gated[3], situ, "separate paged SiTU exact", kSituExact},
+          {&gateless[1], relu2, "gateless paged ReLU2", kSituFast},
+      };
+      bool ok = true;
+      std::string first_bad;
+      for (const int ri : {1, 2}) {
+        CK(cuda_copy(d_ids, ids_h[ri].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+        for (const Case& c : inv_cases) {
+          ko.moe_situ = c.situ_mode;
+          ko.moe_gu_units2 = false;
+          const MoeQ8Out ref_q = moe_q8_out_in(q8_one, Mmax, I, true);
+          const MoeQ8Out one_q = moe_q8_out_in(q8_r1, top_k, I, true);
+          for (int r = 0; r < Rmax; ++r) {
+            moe_bank_gate_up_q8out(x + size_t(r) * H, H, *c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, one_q,
+                                   &sc, L, false, BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+            CK(cuda_copy(ref_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(ref_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d,
+                         size_t(top_k) * (I / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(ref_q.q8_s + size_t(r) * top_k * (I / 16), one_q.q8_s,
+                         size_t(top_k) * (I / 16) * sizeof(float), cudaMemcpyDeviceToDevice));
+          }
+          for (const bool u2 : {false, true}) {
+            ko.moe_gu_units2 = u2;
+            for (const int rows : {1, 2, 3, 4, 8, 12, 16}) {
+              const int M = rows * top_k;
+              CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
+              const MoeQ8Out got_q = moe_q8_out_in(q8_two, M, I, true);
+              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, got_q, &sc, L, false,
+                                     BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              CK(cudaDeviceSynchronize());
+              const bool same = same_bytes(got_q.q8_a, ref_q.q8_a, size_t(M) * I) &&
+                                same_bytes(got_q.q8_d, ref_q.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
+                                same_bytes(got_q.q8_s, ref_q.q8_s, size_t(M) * (I / 16) * sizeof(float));
+              if (!same) {
+                ok = false;
+                if (first_bad.empty())
+                  first_bad = std::string(route_names[ri]) + " " + c.act + " u2=" + std::to_string(int(u2)) +
+                              " R=" + std::to_string(rows);
+              }
+            }
+          }
+        }
+      }
+      std::printf("  %-4s %-56s %s\n", ok ? "ok" : "FAIL",
+                  (stag + " row invariance R=1..16 (U=1 & U=2)").c_str(),
+                  ok ? "bit-identical" : ("BIT MISMATCH at " + first_bad).c_str());
+      if (!ok) ++g_fail;
+      CK(cudaFree(q8_r1));
+    }
+
+    // Active PDL Rule 5 verification (write_late poisoning all producer-written buffers) for both U = 1 and U = 2:
+    //   A) DIRECT_R1: poisons q8_a, q8_d, eidx;
+    //   B) !DIRECT_R1 R=16 grouped_in=4: poisons q8_a, q8_d, tasks, n_tasks, pairs on half-tied routes (BT=1/2/4).
+    if (H == 2048 || H == 256) {
+      int8_t* d_q8a_src = dev<int8_t>(size_t(Rmax) * H);
+      float* d_q8d_src = dev<float>(size_t(Rmax) * (H / 32));
+      int* d_ids_src = dev<int>(Mmax);
+      MoeTask* d_tasks_src = dev<MoeTask>(Mmax + E);
+      int* d_ntasks_src = dev<int>(8);
+      int* d_pairs_src = dev<int>(Mmax);
+      CK(cuda_copy(d_ids_src, ids_h[2].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+
+      moe_stage_q8(x, H, H, Rmax, sc, false, TL.st);
+      CK(cudaDeviceSynchronize());
+      CK(cuda_copy(d_q8a_src, sc.q8_a, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(d_q8d_src, sc.q8_d, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+
+      // Populate valid bm=4 grouped tasks for half-tied routes (ids_h[2]) so Test B can write them late.
+      ko.moe_situ = kSituFast;
+      ko.moe_gu_units2 = false;
+      const MoeQ8Out tmp_q = moe_q8_out_in(q8_one, Mmax, I, false);
+      moe_bank_gate_up_q8out(x, H, *gated[0].w, d_ids_src, Rmax, top_k, I, H, swiglu, tmp_q, &sc, L, true);
+      CK(cudaDeviceSynchronize());
+      CK(cuda_copy(d_tasks_src, sc.tasks, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(d_ntasks_src, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToDevice));
+      CK(cuda_copy(d_pairs_src, sc.pairs, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
+
+      KernelOptions ko_late = ko;
+      Launch L_late = late_launch(&ko_late);
+      L_late.round_rows = true;
+
+      const Case pdl_cases[] = {
+          {&gated[0], swiglu, "stacked SwiGLU", kSituFast},
+          {&gated[3], situ, "separate paged SiTU exact", kSituExact},
+          {&gateless[1], relu2, "gateless paged ReLU2", kSituFast},
+      };
+
+      bool pdl_ok = true;
+      std::string pdl_bad;
+      auto check_q8 = [&](const MoeQ8Out& a, const MoeQ8Out& b, int M, bool sums) {
+        return same_bytes(a.q8_a, b.q8_a, size_t(M) * I) &&
+               same_bytes(a.q8_d, b.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
+               (!sums || same_bytes(a.q8_s, b.q8_s, size_t(M) * (I / 16) * sizeof(float)));
+      };
+
+      for (const bool u2 : {false, true}) {
+        ko.moe_gu_units2 = u2;
+        ko_late.moe_gu_units2 = u2;
+        for (const Case& c : pdl_cases) {
+          ko.moe_situ = c.situ_mode;
+          ko_late.moe_situ = c.situ_mode;
+          const bool sums = (c.situ_mode == kSituExact);
+
+          // Reference for R = 1 on d_ids_src.
+          CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(H), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
+          CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
+          const MoeQ8Out ref1 = moe_q8_out_in(q8_one, top_k, I, sums);
+          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, ref1, &sc, L, true, BankRange{},
+                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          CK(cudaDeviceSynchronize());
+
+          // Test A: DIRECT_R1 with q8_a, q8_d, eidx all written late.
+          {
+            CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
+            const MoeQ8Out got = moe_q8_out_in(q8_two, top_k, I, sums);
+            const LateSpan sp[3] = {{sc.q8_a, d_q8a_src, size_t(H)},
+                                    {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)},
+                                    {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
+            write_late(sp, 3, late_stream());
+            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got, &sc, L_late, true, BankRange{},
+                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+            CK(cudaStreamSynchronize(late_stream()));
+            if (!check_q8(ref1, got, top_k, sums)) {
+              pdl_ok = false;
+              if (pdl_bad.empty()) pdl_bad = std::string("A(R1 write_late) ") + c.act + " u2=" + std::to_string(int(u2));
+            }
+          }
+
+          // Test B: !DIRECT_R1 (R = 16, grouped_in = 4) with q8_a, q8_d, tasks, n_tasks, pairs all written late.
+          {
+            CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(sc.tasks, d_tasks_src, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(sc.n_tasks, d_ntasks_src, sizeof(int), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
+            CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
+            const MoeQ8Out ref16 = moe_q8_out_in(q8_one, Mmax, I, sums);
+            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, ref16, &sc, L, true,
+                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+            CK(cudaDeviceSynchronize());
+
+            CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
+            const MoeQ8Out got = moe_q8_out_in(q8_two, Mmax, I, sums);
+            const LateSpan sp[5] = {{sc.q8_a, d_q8a_src, size_t(Rmax) * H},
+                                    {sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float)},
+                                    {sc.tasks, d_tasks_src, size_t(Mmax + E) * sizeof(MoeTask)},
+                                    {sc.n_tasks, d_ntasks_src, sizeof(int)},
+                                    {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
+            write_late(sp, 5, late_stream());
+            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, got, &sc, L_late, true,
+                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+            CK(cudaStreamSynchronize(late_stream()));
+            if (!check_q8(ref16, got, Mmax, sums)) {
+              pdl_ok = false;
+              if (pdl_bad.empty()) pdl_bad = std::string("B(R16 write_late) ") + c.act + " u2=" + std::to_string(int(u2));
+            }
+          }
+        }
+      }
+      std::printf("  %-4s %-56s %s\n", pdl_ok ? "ok" : "FAIL",
+                  (stag + " PDL write_late (R=1 & R=16)").c_str(),
+                  pdl_ok ? "bit-identical" : ("BIT MISMATCH at " + pdl_bad).c_str());
+      if (!pdl_ok) ++g_fail;
+      for (void* p : std::initializer_list<void*>{d_q8a_src, d_q8d_src, d_ids_src, d_tasks_src, d_ntasks_src,
+                                                  d_pairs_src})
+        CK(cudaFree(p));
+    }
+
+    // Gate 1: R = 1 (BT = 1, C = 1 2-pass cached-act), tied R = 2 (BT = 2, C = 2 1-pass), and 16-row groups
+    // (BT = 1, 2, 4), dequantized, against float64 (gate and up on the inputs rounded to 8 bits, the gains, the
+    // activation); a group's 8 bits round each value by at most half a step of its largest / 127.
+    if (H == 2048 || H == 512 || H == 2304) {
+      Vec x_q8 = x_h;
+      for (int r = 0; r < Rmax; ++r) round_q8_inplace(&x_q8[size_t(r) * H], H);
+      struct F64Case {
+        const Weights* wt;
+        MoeAct mact;
+        const char* label;
+        bool u2;
+        int ri;
+        int rows;
+      };
+      const F64Case f64_cases[] = {
+          {&gated[0], swiglu, "SwiGLU", false, 0, 1},
+          {&gateless[1], relu2, "ReLU2", false, 1, 1},
+          {&gated[0], swiglu, "SwiGLU", false, 1, 2},
+          {&gated[0], swiglu, "SwiGLU", false, 0, Rmax},
+          {&gated[3], situ, "SiTU", true, 0, Rmax},
+          {&gateless[1], relu2, "ReLU2", true, 1, Rmax},
+      };
+      for (const F64Case& fc : f64_cases) {
+        const int M = fc.rows * top_k;
+        CK(cuda_copy(d_ids, ids_h[fc.ri].data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
+        ko.moe_situ = kSituExact;
+        ko.moe_gu_units2 = fc.u2;
+        CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
+        const MoeQ8Out b = moe_q8_out_in(q8_two, M, I, false);
+        moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, b, &sc, L, false, BankRange{},
+                               fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> qa(size_t(M) * I);
+        std::vector<float> qd(size_t(M) * (I / 32));
+        CK(cuda_copy(qa.data(), b.q8_a, qa.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(qd.data(), b.q8_d, qd.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        Vec got(size_t(M) * I), want(size_t(M) * I);
+        Vec gv(static_cast<size_t>(I)), uv(static_cast<size_t>(I));
+        for (int p = 0; p < M; ++p) {
+          const int r = p / top_k, e = ids_h[fc.ri][size_t(p)];
+          ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
+          if (fc.mact.kind != FLYX_MOE_RELU2)
+            ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
+          const double rs_u = fc.wt->w_up ? rsu_h[e] : rsg_h[e];
+          for (int i = 0; i < I; ++i) {
+            const double gval = gv[i] * rsg_h[e];
+            if (fc.mact.kind == FLYX_MOE_RELU2) {
+              want[size_t(p) * I + i] = ops::relu2(gval);
+            } else {
+              const double uval = uv[i] * rs_u;
+              want[size_t(p) * I + i] =
+                  fc.mact.kind == FLYX_MOE_SITU
+                      ? ops::situ(gval, uval, double(moe_situ_beta(fc.mact)), double(moe_situ_linear_beta(fc.mact)))
+                      : ops::silu(gval) * uval;
+            }
+            got[size_t(p) * I + i] = double(qa[size_t(p) * I + i]) * double(qd[size_t(p) * (I / 32) + i / 32]);
+          }
+        }
+        expect(stag + " R=" + std::to_string(fc.rows) + " " + fc.wt->name + " " + fc.label + " vs float64", got, want,
+               5e-3);
+      }
+    }
+
+    for (const uint8_t* b : bases) CK(cudaFree(const_cast<uint8_t*>(b)));
+    for (void* p : std::initializer_list<void*>{d_bases, d_rsg, d_rsu, const_cast<uint8_t*>(w_g.q),
+                                                const_cast<uint8_t*>(w_g.s), const_cast<uint8_t*>(w_u.q),
+                                                const_cast<uint8_t*>(w_u.s), const_cast<uint8_t*>(w_gu.q),
+                                                const_cast<uint8_t*>(w_gu.s), sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a,
+                                                sc.q8_d, sc.q8_s, x, q8_one, q8_two, d_ids})
+      CK(cudaFree(p));
+  }
+}
+
+// 0-ULP UnitLocal/Q8Local support in k_moe_blocks_q8_dp4a_q8out across all five 256-value kMoeDp4aTypes with shared
+// Q8 LUTs (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS; FIQ2_S exercises 8-lane warp shuffles inside unit_codes and
+// unit_factors, FIQ2_S/IQ2_XS exercise SUB=16): verifies moe_dp4a_q8out_takes, 0-ULP parity against
+// k_moe_blocks_q8_dp4a + moe_stage_q8 (gated SwiGLU/SiTU fast & exact, stacked & separate, flat & paged, gateless
+// ReLU2 plain & capped, with and without half-group sums), Gate 4 row-count invariance across every R = 1..16
+// (explicitly including w7 and w15) on tied and half-tied routes, Gate 1 against float64 across K = 256, 512, 2048,
+// 2560 and I = 64, 512, and active PDL Rule 5 verification via write_late (including end-to-end gu_q8out ->
+// pdl_preload moe_bank_down_grouped).
+void test_moe_q8out_unitlocal() {
+  std::printf("moe q8out UnitLocal (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS)\n");
+  expect_dependents_start_early();
+  auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+  auto same_bytes = [](const void* a, const void* b, size_t n) {
+    std::vector<uint8_t> ha(n), hb(n);
+    CK(cuda_copy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+    return std::memcmp(ha.data(), hb.data(), n) == 0;
+  };
+  auto check_q8 = [&](const MoeQ8Out& a, const MoeQ8Out& b, int M, int I, bool sums) {
+    return same_bytes(a.q8_a, b.q8_a, size_t(M) * I) &&
+           same_bytes(a.q8_d, b.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
+           (!sums || same_bytes(a.q8_s, b.q8_s, size_t(M) * (I / 16) * sizeof(float)));
+  };
+
+  constexpr int dtypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS,
+                            FLYX_DT_GGML_IQ2_XXS};
+  struct Shape {
+    int H, I, E, G, top_k;
+  };
+  const Shape shapes[] = {
+      {256, 64, 8, 2, 4},    // units=8 (1 8-lane group), I=64
+      {512, 512, 8, 2, 4},   // units=16 (2 8-lane groups), I=512 (half-warp down K=512)
+      {2048, 512, 8, 2, 4},  // Qwen4 exact K=2048 (units=64 == 32*CACHE_U), I=512
+      {2560, 64, 8, 2, 4},   // units=80 > 32*2 (streaming fallback gated, CACHE_U=3 partial tail gateless)
+  };
+
+  for (const int dtype : dtypes) {
+    const BlockType& bt = block_type(dtype);
+    const BlockLayout lo = blocks_layout(dtype);
+    for (const Shape& sh : shapes) {
+      const int H = sh.H, I = sh.I, E = sh.E, G = sh.G, top_k = sh.top_k;
+      constexpr int Rmax = 16;
+      const int Mmax = Rmax * top_k;
+      const bool has_dn = (I % lo.values == 0);
+      seed("moe_q8out_unitlocal", dtype, H, I, E, top_k);
+
+      const size_t n_w = size_t(E) * size_t(I) * size_t(H);
+      const std::vector<uint8_t> g_raw = random_blocks(bt, n_w / size_t(lo.values));
+      const std::vector<uint8_t> u_raw = random_blocks(bt, n_w / size_t(lo.values));
+      const size_t file_e = size_t(I) * size_t(H / lo.values) * size_t(lo.bytes);
+      std::vector<uint8_t> gu_raw(2 * size_t(E) * file_e);
+      for (int e = 0; e < E; ++e) {
+        std::memcpy(&gu_raw[2 * size_t(e) * file_e], &g_raw[size_t(e) * file_e], file_e);
+        std::memcpy(&gu_raw[(2 * size_t(e) + 1) * file_e], &u_raw[size_t(e) * file_e], file_e);
+      }
+
+      Vec g_f64(n_w), u_f64(n_w);
+      for (size_t i = 0; i < n_w; ++i) {
+        g_f64[i] = ops::ggml::value(dtype, g_raw.data(), i);
+        u_f64[i] = ops::ggml::value(dtype, u_raw.data(), i);
+      }
+
+      Vec rsg_h(E), rsu_h(E);
+      for (int e = 0; e < E; ++e) {
+        rsg_h[e] = 0.25 + 0.0625 * double(rng() % 21);
+        rsu_h[e] = 0.25 + 0.0625 * double(rng() % 21);
+      }
+      float* d_rsg = up(rsg_h);
+      float* d_rsu = up(rsu_h);
+
+      ExpertMat w_g{}, w_u{}, w_gu{}, w_dn{};
+      w_g.n_experts = w_u.n_experts = w_gu.n_experts = E;
+      w_g.N = w_u.N = I;
+      w_gu.N = 2 * I;
+      w_g.blk = up_blocks(dtype, g_raw, E * I);
+      w_g.blk.q8 = true;
+      w_g.rs = d_rsg;
+      w_u.blk = up_blocks(dtype, u_raw, E * I);
+      w_u.blk.q8 = true;
+      w_u.rs = d_rsu;
+      w_gu.blk = up_blocks(dtype, gu_raw, 2 * E * I);
+      w_gu.blk.q8 = true;
+      w_gu.rs = d_rsg;
+      if (has_dn) {
+        const size_t n_dn = size_t(E) * size_t(H) * size_t(I);
+        const std::vector<uint8_t> dn_raw = random_blocks(bt, n_dn / size_t(lo.values));
+        w_dn.n_experts = E;
+        w_dn.N = H;
+        w_dn.blk = up_blocks(dtype, dn_raw, E * H);
+        w_dn.blk.q8 = true;
+        w_dn.rs = d_rsg;
+      }
+
+      const size_t q_e = size_t(I) * size_t(H / lo.values) * size_t(lo.stride);
+      const size_t s_e = size_t(I) * size_t(H / lo.values) * size_t(lo.scales) * sizeof(uint16_t);
+      const size_t dn_q_e = has_dn ? size_t(H) * size_t(I / lo.values) * size_t(lo.stride) : 0;
+      const size_t dn_s_e = has_dn ? size_t(H) * size_t(I / lo.values) * size_t(lo.scales) * sizeof(uint16_t) : 0;
+
+      const size_t g_s_off = align256(G * q_e);
+      const size_t g_rs_off = align256(g_s_off + G * s_e);
+      const size_t u_q_off = align256(g_rs_off + G * sizeof(float));
+      const size_t u_s_off = align256(u_q_off + G * q_e);
+      const size_t u_rs_off = align256(u_s_off + G * s_e);
+      const size_t gu_q_off = align256(u_rs_off + G * sizeof(float));
+      const size_t gu_s_off = align256(gu_q_off + 2 * G * q_e);
+      const size_t dn_q_off = align256(gu_s_off + 2 * G * s_e);
+      const size_t dn_s_off = align256(dn_q_off + G * dn_q_e);
+      const size_t grp_bytes = align256(dn_s_off + G * dn_s_e);
+
+      std::vector<const uint8_t*> bases(E / G);
+      std::vector<float> rsg_f(rsg_h.begin(), rsg_h.end()), rsu_f(rsu_h.begin(), rsu_h.end());
+      for (int g = 0; g < E / G; ++g) {
+        uint8_t* b = dev<uint8_t>(grp_bytes);
+        CK(cuda_copy(b, w_g.blk.data + size_t(g) * G * q_e, G * q_e, cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(b + g_s_off, reinterpret_cast<const uint8_t*>(w_g.blk.scales) + size_t(g) * G * s_e, G * s_e,
+                     cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(b + g_rs_off, &rsg_f[g * G], G * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(b + u_q_off, w_u.blk.data + size_t(g) * G * q_e, G * q_e, cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(b + u_s_off, reinterpret_cast<const uint8_t*>(w_u.blk.scales) + size_t(g) * G * s_e, G * s_e,
+                     cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(b + u_rs_off, &rsu_f[g * G], G * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cuda_copy(b + gu_q_off, w_gu.blk.data + 2 * size_t(g) * G * q_e, 2 * G * q_e, cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(b + gu_s_off, reinterpret_cast<const uint8_t*>(w_gu.blk.scales) + 2 * size_t(g) * G * s_e,
+                     2 * G * s_e, cudaMemcpyDeviceToDevice));
+        if (has_dn) {
+          CK(cuda_copy(b + dn_q_off, w_dn.blk.data + size_t(g) * G * dn_q_e, G * dn_q_e, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(b + dn_s_off, reinterpret_cast<const uint8_t*>(w_dn.blk.scales) + size_t(g) * G * dn_s_e,
+                       G * dn_s_e, cudaMemcpyDeviceToDevice));
+        }
+        bases[g] = b;
+      }
+      const uint8_t** d_bases = dev<const uint8_t*>(bases.size());
+      CK(cuda_copy(d_bases, bases.data(), bases.size() * sizeof(void*), cudaMemcpyHostToDevice));
+      const ExpertGroupTable gt_g{d_bases, 0, g_s_off, g_rs_off, G, 1};
+      const ExpertGroupTable gt_u{d_bases, u_q_off, u_s_off, u_rs_off, G, 1};
+      const ExpertGroupTable gt_gu{d_bases, gu_q_off, gu_s_off, g_rs_off, G, 1};
+      const ExpertGroupTable gt_dn{d_bases, dn_q_off, dn_s_off, g_rs_off, G, 1};
+
+      MoeScratch sc{};
+      sc.chunk_rows = Rmax;
+      sc.max_experts = E;
+      sc.max_top_k = top_k;
+      sc.pairs = dev<int>(Mmax);
+      sc.tasks = dev<MoeTask>(Mmax + E);
+      sc.n_tasks = dev<int>(8);
+      sc.down_buf = dev<float>(size_t(Mmax) * size_t(std::max(H, I)));
+      sc.stage_elems = std::max(size_t(Rmax) * H, size_t(Mmax) * I);
+      sc.q8_a = dev<int8_t>(sc.stage_elems);
+      sc.q8_d = dev<float>(sc.stage_elems / 32);
+      sc.q8_s = dev<float>(sc.stage_elems / 16);
+
+      const Vec x_h = randv(size_t(Rmax) * H, 0.05);
+      float* x = up(x_h);
+      float* d_ew = up(randv(size_t(Mmax), 0.5));
+      float* q8_got = dev<float>(size_t(Mmax) * I);
+      float* q8_ref = dev<float>(size_t(Mmax) * I);
+      float* q8_r1 = dev<float>(size_t(top_k) * I);
+      float* ref_raw = dev<float>(size_t(Mmax) * I);
+      float* ref_act = dev<float>(size_t(Mmax) * I);
+      float* ref_down = dev<float>(size_t(Rmax) * H);
+      float* got_down = dev<float>(size_t(Rmax) * H);
+      int* d_ids = dev<int>(Mmax);
+
+      KernelOptions ko = opts(TL);
+      ko.moe_dp4a = -1;
+      Launch L = TL;
+      L.opt = &ko;
+      L.round_rows = true;
+
+      KernelOptions ko_ref = opts(TL);
+      ko_ref.moe_dp4a = 0;  // forces k_moe_blocks_q8_dp4a (original tile)
+      Launch L_ref = TL;
+      L_ref.opt = &ko_ref;
+      L_ref.round_rows = true;
+
+      const std::string stag = std::string("q8out ") + bt.name + " " + std::to_string(H) + "x" + std::to_string(I);
+
+      // Verify moe_dp4a_q8out_takes accepts all 5 UnitLocal types (stacked, separate, gateless) and respects moe_dp4a.
+      const bool takes_ok = moe_dp4a_q8out_takes(w_gu, 1, top_k, I, H, &sc, L, nullptr, FLYX_MOE_SWIGLU) &&
+                            moe_dp4a_q8out_takes(w_g, Rmax, top_k, I, H, &sc, L, &w_u, FLYX_MOE_SITU) &&
+                            moe_dp4a_q8out_takes(w_g, Rmax, top_k, I, H, &sc, L, nullptr, FLYX_MOE_RELU2) &&
+                            !moe_dp4a_q8out_takes(w_gu, 1, top_k, I, H, &sc, L_ref, nullptr, FLYX_MOE_SWIGLU);
+      std::printf("  %-4s %-56s\n", takes_ok ? "ok" : "FAIL", (stag + " moe_dp4a_q8out_takes").c_str());
+      if (!takes_ok) ++g_fail;
+
+      // Routes: random (0), tied (1: forces full nb=4 and nb=2/3 boundaries), half-tied (2: mixes nb=1,2,3,4).
+      auto tied = [&](int k) { return (5 * k + 3) % E; };
+      const char* route_names[] = {"random", "tied", "half-tied"};
+      std::vector<int> ids_h[3];
+      for (int ri = 0; ri < 3; ++ri) {
+        ids_h[ri].resize(size_t(Mmax));
+        for (int r = 0; r < Rmax; ++r) {
+          std::vector<int> row;
+          const int n_tied = ri == 0 ? 0 : (ri == 1 ? top_k : top_k / 2);
+          for (int k = 0; k < n_tied; ++k) row.push_back(tied(k));
+          std::vector<int> perm(E);
+          for (int e = 0; e < E; ++e) perm[e] = e;
+          std::shuffle(perm.begin(), perm.end(), rng);
+          for (int e : perm)
+            if (int(row.size()) < top_k && std::find(row.begin(), row.end(), e) == row.end()) row.push_back(e);
+          std::copy(row.begin(), row.end(), ids_h[ri].begin() + r * top_k);
+        }
+      }
+
+      struct Weights {
+        const char* name;
+        const ExpertMat* w;
+        const ExpertMat* w_up;
+        const ExpertGroupTable* gt;
+        const ExpertGroupTable* gt_up;
+      };
+      const Weights w_stk{"stacked", &w_gu, nullptr, nullptr, nullptr};
+      const Weights w_stk_p{"stacked paged", &w_gu, nullptr, &gt_gu, nullptr};
+      const Weights w_sep_p{"separate paged", &w_g, &w_u, &gt_g, &gt_u};
+      const Weights w_gl{"gateless", &w_g, nullptr, nullptr, nullptr};
+      const Weights w_gl_p{"gateless paged", &w_g, nullptr, &gt_g, nullptr};
+
+      const MoeAct swiglu{FLYX_MOE_SWIGLU};
+      const MoeAct situ{FLYX_MOE_SITU, 6.f, 8.f};
+      const MoeAct relu2_plain{FLYX_MOE_RELU2, 0.f, 0.f};
+      const MoeAct relu2_lim{FLYX_MOE_RELU2, 0.f, 16.f};
+
+      struct Case {
+        const Weights* wt;
+        MoeAct mact;
+        const char* act;
+        int situ_mode;
+      };
+      const Case parity_cases[] = {
+          {&w_stk, swiglu, "SwiGLU fast", kSituFast},
+          {&w_stk_p, swiglu, "SwiGLU exact", kSituExact},
+          {&w_sep_p, situ, "SiTU fast", kSituFast},
+          {&w_sep_p, situ, "SiTU exact", kSituExact},
+          {&w_gl, relu2_plain, "ReLU2", kSituFast},
+          {&w_gl_p, relu2_lim, "ReLU2 lim=16", kSituFast},
+      };
+
+      // 1. 0-ULP parity: gu_q8out == k_moe_blocks_q8_dp4a (+ moe_act_rows) + moe_stage_q8.
+      {
+        CK(cuda_copy(d_ids, ids_h[2].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+        bool ok = true;
+        std::string first_bad;
+        const std::vector<bool> sum_modes = (I % 128 == 0) ? std::vector<bool>{false, true} : std::vector<bool>{false};
+        for (const Case& c : parity_cases) {
+          ko.moe_situ = c.situ_mode;
+          ko_ref.moe_situ = c.situ_mode;
+          const bool gl = c.mact.kind == FLYX_MOE_RELU2;
+          for (const int rows : {1, 2, 3, 4, 7, 8, 15, 16}) {
+            const int M = rows * top_k;
+            if (gl) {
+              moe_gate_up(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, false, ref_raw, I, &sc, L_ref, false);
+              moe_act_rows(ref_raw, I, I, c.mact, d_ids, ref_act, I, M, TL.st);
+            } else {
+              moe_gate_up(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, true, ref_act, I, &sc, L_ref, false, nullptr,
+                          nullptr, c.wt->w_up);
+            }
+            for (const bool sums : sum_modes) {
+              CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
+              const MoeQ8Out rq = moe_q8_out_in(q8_ref, M, I, sums);
+              const MoeScratch rsc = moe_down_scratch(sc, rq, M, I);
+              moe_stage_q8(ref_act, I, I, M, rsc, sums, TL.st);
+
+              CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
+              const MoeQ8Out gq = moe_q8_out_in(q8_got, M, I, sums);
+              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, gq, &sc, L, false, BankRange{},
+                                     c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              CK(cudaDeviceSynchronize());
+              if (!check_q8(gq, rq, M, I, sums)) {
+                ok = false;
+                if (first_bad.empty())
+                  first_bad = std::string(c.wt->name) + " " + c.act + " R=" + std::to_string(rows) +
+                              (sums ? " sums" : "");
+              }
+            }
+          }
+        }
+        std::printf("  %-4s %-56s %s\n", ok ? "ok" : "FAIL", (stag + " == blocks_q8 + stage_q8").c_str(),
+                    ok ? "bit-identical" : ("BIT MISMATCH at " + first_bad).c_str());
+        if (!ok) ++g_fail;
+      }
+
+      // 2. Gate 4 row-count invariance across every R = 1..16 (explicitly including w7 and w15) on random, tied & half-tied.
+      {
+        const Case inv_cases[] = {
+            {&w_stk, swiglu, "stacked SwiGLU", kSituFast},
+            {&w_sep_p, situ, "separate paged SiTU exact", kSituExact},
+            {&w_gl_p, relu2_plain, "gateless paged ReLU2", kSituFast},
+        };
+        bool ok = true;
+        std::string first_bad;
+        for (const int ri : {0, 1, 2}) {
+          CK(cuda_copy(d_ids, ids_h[ri].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+          for (const Case& c : inv_cases) {
+            ko.moe_situ = c.situ_mode;
+            const MoeQ8Out ref_q = moe_q8_out_in(q8_ref, Mmax, I, true);
+            const MoeQ8Out one_q = moe_q8_out_in(q8_r1, top_k, I, true);
+            for (int r = 0; r < Rmax; ++r) {
+              moe_bank_gate_up_q8out(x + size_t(r) * H, H, *c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, one_q,
+                                     &sc, L, false, BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              CK(cuda_copy(ref_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I,
+                           cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(ref_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d,
+                           size_t(top_k) * (I / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+              CK(cuda_copy(ref_q.q8_s + size_t(r) * top_k * (I / 16), one_q.q8_s,
+                           size_t(top_k) * (I / 16) * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
+            for (int rows = 1; rows <= Rmax; ++rows) {
+              const int M = rows * top_k;
+              CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
+              const MoeQ8Out got_q = moe_q8_out_in(q8_got, M, I, true);
+              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, got_q, &sc, L, false,
+                                     BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              CK(cudaDeviceSynchronize());
+              if (!check_q8(got_q, ref_q, M, I, true)) {
+                ok = false;
+                if (first_bad.empty())
+                  first_bad = std::string(route_names[ri]) + " " + c.act + " R=" + std::to_string(rows);
+              }
+            }
+          }
+        }
+        std::printf("  %-4s %-56s %s\n", ok ? "ok" : "FAIL", (stag + " Gate 4 R=1..16 (w7/w15)").c_str(),
+                    ok ? "bit-identical" : ("BIT MISMATCH at " + first_bad).c_str());
+        if (!ok) ++g_fail;
+      }
+
+      // 3. Gate 1 vs float64 on Q8-rounded inputs across R = 1, 2 (tied), 7 (w7), 15 (w15), 16.
+      {
+        Vec x_q8 = x_h;
+        for (int r = 0; r < Rmax; ++r) round_q8_inplace(&x_q8[size_t(r) * H], H);
+        struct F64Case {
+          const Weights* wt;
+          MoeAct mact;
+          const char* label;
+          int ri;
+          int rows;
+        };
+        const F64Case f64_cases[] = {
+            {&w_stk, swiglu, "SwiGLU", 2, 1},
+            {&w_stk, swiglu, "SwiGLU", 1, 2},
+            {&w_sep_p, situ, "SiTU", 1, 7},
+            {&w_gl_p, relu2_plain, "ReLU2", 1, 15},
+            {&w_gl_p, relu2_lim, "ReLU2 lim=16", 2, Rmax},
+        };
+        for (const F64Case& fc : f64_cases) {
+          const int M = fc.rows * top_k;
+          CK(cuda_copy(d_ids, ids_h[fc.ri].data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
+          ko.moe_situ = kSituExact;
+          CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
+          const MoeQ8Out gq = moe_q8_out_in(q8_got, M, I, false);
+          moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, gq, &sc, L, false, BankRange{},
+                                 fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
+          CK(cudaDeviceSynchronize());
+          std::vector<int8_t> qa(size_t(M) * I);
+          std::vector<float> qd(size_t(M) * (I / 32));
+          CK(cuda_copy(qa.data(), gq.q8_a, qa.size(), cudaMemcpyDeviceToHost));
+          CK(cuda_copy(qd.data(), gq.q8_d, qd.size() * sizeof(float), cudaMemcpyDeviceToHost));
+          Vec got(size_t(M) * I), want(size_t(M) * I);
+          Vec gv(static_cast<size_t>(I)), uv(static_cast<size_t>(I));
+          for (int p = 0; p < M; ++p) {
+            const int r = p / top_k, e = ids_h[fc.ri][size_t(p)];
+            ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
+            if (fc.mact.kind != FLYX_MOE_RELU2)
+              ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
+            const double rs_u = fc.wt->w_up ? rsu_h[e] : rsg_h[e];
+            for (int i = 0; i < I; ++i) {
+              const double gval = gv[i] * rsg_h[e];
+              if (fc.mact.kind == FLYX_MOE_RELU2) {
+                want[size_t(p) * I + i] = ops::relu2(gval, double(fc.mact.b));
+              } else {
+                const double uval = uv[i] * rs_u;
+                want[size_t(p) * I + i] =
+                    fc.mact.kind == FLYX_MOE_SITU
+                        ? ops::situ(gval, uval, double(moe_situ_beta(fc.mact)), double(moe_situ_linear_beta(fc.mact)))
+                        : ops::silu(gval) * uval;
+              }
+              got[size_t(p) * I + i] = double(qa[size_t(p) * I + i]) * double(qd[size_t(p) * (I / 32) + i / 32]);
+            }
+          }
+          expect(stag + " R=" + std::to_string(fc.rows) + " " + fc.label + " vs f64", got, want, 5e-3);
+        }
+      }
+
+      // 4. Active PDL Rule 5 verification (write_late poisoning all producer-written buffers) for s_local prefill
+      //    before pdl_wait(), plus end-to-end gu_q8out -> pdl_preload moe_bank_down_grouped when has_dn (I=512).
+      if (H == 2048 || H == 256) {
+        int8_t* d_q8a_src = dev<int8_t>(size_t(Rmax) * H);
+        float* d_q8d_src = dev<float>(size_t(Rmax) * (H / 32));
+        int* d_ids_src = dev<int>(Mmax);
+        MoeTask* d_tasks_src = dev<MoeTask>(Mmax + E);
+        int* d_ntasks_src = dev<int>(8);
+        int* d_pairs_src = dev<int>(Mmax);
+        CK(cuda_copy(d_ids_src, ids_h[2].data(), size_t(Mmax) * sizeof(int), cudaMemcpyHostToDevice));
+
+        moe_stage_q8(x, H, H, Rmax, sc, false, TL.st);
+        CK(cudaDeviceSynchronize());
+        CK(cuda_copy(d_q8a_src, sc.q8_a, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(d_q8d_src, sc.q8_d, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+
+        // Populate valid bm=4 grouped tasks for half-tied routes (ids_h[2]) so Tests B/C can write them late.
+        ko.moe_situ = kSituFast;
+        const MoeQ8Out tmp_q = moe_q8_out_in(q8_ref, Mmax, I, false);
+        moe_bank_gate_up_q8out(x, H, *w_stk.w, d_ids_src, Rmax, top_k, I, H, swiglu, tmp_q, &sc, L, true);
+        CK(cudaDeviceSynchronize());
+        CK(cuda_copy(d_tasks_src, sc.tasks, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(d_ntasks_src, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToDevice));
+        CK(cuda_copy(d_pairs_src, sc.pairs, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
+
+        KernelOptions ko_late = ko;
+        Launch L_late = late_launch(&ko_late);
+        L_late.round_rows = true;
+
+        const Case pdl_cases[] = {
+            {&w_stk, swiglu, "stacked SwiGLU", kSituFast},
+            {&w_sep_p, situ, "separate paged SiTU exact", kSituExact},
+            {&w_gl_p, relu2_plain, "gateless paged ReLU2", kSituFast},
+        };
+
+        bool pdl_ok = true;
+        std::string pdl_bad;
+        for (const Case& c : pdl_cases) {
+          ko.moe_situ = c.situ_mode;
+          ko_late.moe_situ = c.situ_mode;
+          const bool sums = (c.situ_mode == kSituExact);
+
+          // Test A: DIRECT_R1 with q8_a, q8_d, eidx all written late while s_local loads ahead of pdl_wait().
+          CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(H), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
+          CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
+          const MoeQ8Out ref1 = moe_q8_out_in(q8_ref, top_k, I, sums);
+          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, ref1, &sc, L, true, BankRange{},
+                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          CK(cudaDeviceSynchronize());
+
+          CK(cudaMemsetAsync(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
+          const MoeQ8Out got1 = moe_q8_out_in(q8_got, top_k, I, sums);
+          const LateSpan sp1[3] = {{sc.q8_a, d_q8a_src, size_t(H)},
+                                   {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)},
+                                   {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
+          write_late(sp1, 3, late_stream());
+          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got1, &sc, L_late, true, BankRange{},
+                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          CK(cudaStreamSynchronize(late_stream()));
+          if (!check_q8(ref1, got1, top_k, I, sums)) {
+            pdl_ok = false;
+            if (pdl_bad.empty()) pdl_bad = std::string("A(R1) ") + c.act;
+          }
+
+          // Test B: !DIRECT_R1 (R=16, grouped_in=4) with q8_a, q8_d, tasks, n_tasks, pairs all written late.
+          CK(cuda_copy(sc.q8_a, d_q8a_src, size_t(Rmax) * H, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.tasks, d_tasks_src, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.n_tasks, d_ntasks_src, sizeof(int), cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
+          CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
+          const MoeQ8Out ref16 = moe_q8_out_in(q8_ref, Mmax, I, sums);
+          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, ref16, &sc, L, true, BankRange{},
+                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+          CK(cudaDeviceSynchronize());
+
+          CK(cudaMemsetAsync(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
+          const MoeQ8Out got16 = moe_q8_out_in(q8_got, Mmax, I, sums);
+          const LateSpan sp16[5] = {{sc.q8_a, d_q8a_src, size_t(Rmax) * H},
+                                    {sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float)},
+                                    {sc.tasks, d_tasks_src, size_t(Mmax + E) * sizeof(MoeTask)},
+                                    {sc.n_tasks, d_ntasks_src, sizeof(int)},
+                                    {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
+          write_late(sp16, 5, late_stream());
+          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, got16, &sc, L_late, true,
+                                 BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+          CK(cudaStreamSynchronize(late_stream()));
+          if (!check_q8(ref16, got16, Mmax, I, sums)) {
+            pdl_ok = false;
+            if (pdl_bad.empty()) pdl_bad = std::string("B(R16) ") + c.act;
+          }
+        }
+
+        // Test C: end-to-end write_late -> gu_q8out -> pdl_preload moe_bank_down_grouped (default & half=2).
+        if (has_dn) {
+          ko.moe_situ = kSituFast;
+          ko_ref.moe_situ = kSituFast;
+          ko_late.moe_situ = kSituFast;
+          for (const int rows : {1, Rmax}) {
+            const int M = rows * top_k;
+            const int* ids_use = (rows == 1) ? d_ids : d_ids_src;
+            if (rows == 1) CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
+            // Non-PDL reference: k_moe_blocks_q8_dp4a + moe_stage_q8 + moe_down.
+            moe_gate_up(x, H, w_g, ids_use, rows, top_k, I, H, swiglu, true, ref_act, I, &sc, L_ref, false, nullptr,
+                        nullptr, &w_u);
+            const MoeQ8Out ref_q = moe_q8_out_in(q8_ref, M, I, false);
+            const MoeScratch ref_dn_sc = moe_down_scratch(sc, ref_q, M, I);
+            moe_stage_q8(ref_act, I, I, M, ref_dn_sc, false, TL.st);
+            CK(cudaMemset(ref_down, 0xee, size_t(rows) * H * sizeof(float)));
+            moe_down(ref_act, I, w_dn, ids_use, d_ew, rows, top_k, H, I, ref_down, H, false, &ref_dn_sc, L_ref, nullptr,
+                     0, nullptr, nullptr, {}, /*q8_ready=*/true);
+            CK(cudaDeviceSynchronize());
+
+            for (const int half_c : {-1, 2}) {
+              if (half_c > 0 && !moe_down_half_compiled(dtype, half_c, rows)) continue;
+              ko_late.moe_down_half = half_c;
+              CK(cudaMemsetAsync(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
+              CK(cudaMemsetAsync(sc.down_buf, 0xff, size_t(M) * H * sizeof(float), late_stream()));
+              CK(cudaMemsetAsync(got_down, 0xff, size_t(rows) * H * sizeof(float), late_stream()));
+              const MoeQ8Out got_q = moe_q8_out_in(q8_got, M, I, false);
+              if (rows == 1) {
+                const LateSpan sp[3] = {{sc.q8_a, d_q8a_src, size_t(H)},
+                                        {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)},
+                                        {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
+                write_late(sp, 3, late_stream());
+              } else {
+                const LateSpan sp[5] = {{sc.q8_a, d_q8a_src, size_t(Rmax) * H},
+                                        {sc.q8_d, d_q8d_src, size_t(Rmax) * (H / 32) * sizeof(float)},
+                                        {sc.tasks, d_tasks_src, size_t(Mmax + E) * sizeof(MoeTask)},
+                                        {sc.n_tasks, d_ntasks_src, sizeof(int)},
+                                        {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
+                write_late(sp, 5, late_stream());
+              }
+              const int grp = moe_bank_gate_up_q8out(x, H, w_g, ids_use, rows, top_k, I, H, swiglu, got_q, &sc, L_late,
+                                                     true, BankRange{}, &w_u, &gt_g, &gt_u, rows > 1 ? 4 : 0);
+              const MoeScratch dn_sc = moe_down_scratch(sc, got_q, M, I);
+              moe_bank_down_grouped(ref_act, I, w_dn, gt_dn, ids_use, d_ew, rows, top_k, H, I, got_down, H, false,
+                                    &dn_sc, L_late, nullptr, grp, {BankRange{}, false}, /*q8_ready=*/true);
+              CK(cudaStreamSynchronize(late_stream()));
+              if (!same_bytes(got_down, ref_down, size_t(rows) * H * sizeof(float))) {
+                pdl_ok = false;
+                if (pdl_bad.empty())
+                  pdl_bad = "C(R" + std::to_string(rows) + " half=" + std::to_string(half_c) + ")";
+              }
+            }
+          }
+          ko_late.moe_down_half = -1;
+        }
+
+        std::printf("  %-4s %-56s %s\n", pdl_ok ? "ok" : "FAIL",
+                    (stag + " PDL write_late (R=1, R=16, down)").c_str(),
+                    pdl_ok ? "bit-identical" : ("BIT MISMATCH at " + pdl_bad).c_str());
+        if (!pdl_ok) ++g_fail;
+
+        for (void* p :
+             std::initializer_list<void*>{d_q8a_src, d_q8d_src, d_ids_src, d_tasks_src, d_ntasks_src, d_pairs_src})
+          CK(cudaFree(p));
+      }
+
+      for (const uint8_t* b : bases) CK(cudaFree(const_cast<uint8_t*>(b)));
+      for (const ExpertMat& w : {w_g, w_u, w_gu}) {
+        CK(cudaFree(const_cast<uint8_t*>(w.blk.data)));
+        if (w.blk.scales) CK(cudaFree(const_cast<uint16_t*>(w.blk.scales)));
+      }
+      if (has_dn) {
+        CK(cudaFree(const_cast<uint8_t*>(w_dn.blk.data)));
+        if (w_dn.blk.scales) CK(cudaFree(const_cast<uint16_t*>(w_dn.blk.scales)));
+      }
+      for (void* p : std::initializer_list<void*>{d_bases, d_rsg, d_rsu, sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf,
+                                                  sc.q8_a, sc.q8_d, sc.q8_s, x, d_ew, q8_got, q8_ref, q8_r1, ref_raw,
+                                                  ref_act, ref_down, got_down, d_ids})
+        CK(cudaFree(p));
+    }
+  }
+}
+
 void test_inkling2_moe() {
   {
     const std::vector<int> ids = {2, 5, 0, 3, 4, 1};
@@ -4247,25 +5438,7 @@ void test_inkling2_moe() {
     counts.assign(ids.size(), UINT32_MAX);
     CK(cuda_copy(d, invalid_ids.data(), invalid_ids.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(cuda_copy(histogram, counts.data(), counts.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    int* resident = dev<int>(ids.size());
-    // The handoff uses mapped host pointers in production. Exercise both output planes and the grid-stride tail.
-    const std::vector<float> input(257, -3.25f);
-    float* source = dev<float>(input.size());
-    float* copy = dev<float>(input.size());
-    int* physical = dev<int>(ids.size());
-    CK(cuda_copy(source, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
-    moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, invalid, 0,
-                  {resident, 3, physical, source, copy, int(input.size())});
-    std::vector<float> downloaded(input.size());
-    CK(cuda_copy(downloaded.data(), copy, downloaded.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    if (downloaded != input || down_i(physical, ids.size()) != std::vector<int>({-1, -1, 3, 2, 2, 4}))
-      throw std::runtime_error("expert handoff activation or physical ID");
-    cudaFree(source);
-    cudaFree(copy);
-    cudaFree(physical);
-    if (down_i(resident, ids.size()) != std::vector<int>({0, 0, 0, 2, 2, 0}))
-      throw std::runtime_error("bounded resident routes");
-    cudaFree(resident);
+    moe_place_ids(d, int(ids.size()), int(permutation.size()), slots, histogram, invalid, 0);
     int flag = 0;
     CK(cuda_copy(&flag, invalid, sizeof(flag), cudaMemcpyDeviceToHost));
     CK(cuda_copy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
@@ -4353,6 +5526,8 @@ void test_inkling2_moe() {
   test_moe_dp4a_variants();
   test_moe_down_half_warp();
   test_nvfp4_moe_q8_mma_and_gather();
+  test_moe_gu_units2();
+  test_moe_q8out_unitlocal();
   test_moe_bf16_unaligned();
   std::printf("inkling2 moe (route, situ, gate_up, down)\n");
   {
@@ -7480,6 +8655,210 @@ void a4_quantizers_case(int K, int rows, int pad, const Launch& L) {
   for (void* p : {(void*)dx, (void*)dx16f, (void*)dx16}) cudaFree(p);
 }
 
+// A shared expert's gate and up GEMM on the rows stage_x_both stages: moe_quant_a4_4over6_i8's per-row INT8 rows in
+// L.scratch, then gemm_blocks_i8_row_staged, give gemm_blocks' bits on the same float32 rows (its float32 -> per-row
+// INT8 path), added to y or not.  Against float64: those 8-bit rows times the Q8_0 weights' per-row INT8 form, as
+// i8_row_repack_w_q8_0 rounds it (d = max |s_b|, each code rn(q * rn(s_b * rn(1 / d))), float32 steps).
+void i8_staged_case(int rows, int N, int K, const Launch& base) {
+  const std::string tag = "rows=" + std::to_string(rows) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
+  seed("gemm_blocks_i8_row_staged", rows, N, K);
+  Vec x = randv(size_t(rows) * K, 1.0);
+  std::fill_n(x.begin() + ptrdiff_t(rows / 2) * K, K, 0.0);  // a zero row: its scale 0, every code 0
+  const Vec y0 = randv(size_t(rows) * N, 1.0);
+  const std::vector<float> y0f(y0.begin(), y0.end());
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  const BlockLayout bl = blocks_layout(bt.dtype);
+  const size_t nb = size_t(N) * (K / 32);
+  const std::vector<uint8_t> raw = random_blocks(bt, nb);
+  std::vector<uint8_t> codes(nb * bl.stride);
+  std::vector<uint16_t> scales(nb * bl.scales);
+  blocks_pack(bt.dtype, raw.data(), nb, codes.data(), scales.data());
+  std::vector<int8_t> wq(size_t(N) * K);
+  Vec wd(static_cast<size_t>(N));
+  for (int n = 0; n < N; ++n) {
+    const uint16_t* s = scales.data() + size_t(n) * (K / 32);
+    float d = 0.f;
+    for (int b = 0; b < K / 32; ++b) d = std::max(d, std::fabs(float(from_f16(s[b]))));
+    const float inv = d > 0.f ? 1.f / d : 0.f;
+    wd[size_t(n)] = d;
+    for (int k = 0; k < K; ++k) {
+      const float r = float(from_f16(s[k / 32])) * inv;
+      const float v = float(int8_t(codes[size_t(n) * K + k])) * r;
+      wq[size_t(n) * K + k] = int8_t(std::clamp(int(std::nearbyint(v)), -128, 127));
+    }
+  }
+  float* dx = up(x);
+  uint8_t* dw = dev<uint8_t>(codes.size());
+  uint16_t* dws = dev<uint16_t>(scales.size());
+  CK(cuda_copy(dw, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+  CK(cuda_copy(dws, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+  BlockMat W{};
+  W.data = dw;
+  W.scales = dws;
+  W.rows = N;
+  W.dtype = FLYX_DT_GGML_Q8_0;
+  W.q8 = true;
+  const size_t sc_bytes = scratch_bytes(rows, K);
+  void* sc_mem = dev<uint8_t>(sc_bytes);
+  Scratch sc = scratch_in(sc_mem, sc_bytes, rows, K);
+  KernelOptions ko = opts(base);
+  ko.q8_tma = true;
+  ko.tuning = -1;  // gemm_i8_row_takes without a GPU's table: 512 rows and more
+  Launch L = base;
+  L.opt = &ko;
+  L.scratch = &sc;
+  uint8_t* planes = dev<uint8_t>(moe_a4_fast_bytes(rows, K, 1));
+  float *y_ref = dev<float>(y0f.size()), *y = dev<float>(y0f.size());
+  const auto flag = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  flag(gemm_blocks_i8_row_f32_takes(W, K, rows, L), "gemm_blocks takes its per-row INT8 path " + tag);
+  // float64's sums over K of the rows' codes times the weights' (one quantization: the same bytes every time)
+  moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
+  CK(cudaDeviceSynchronize());
+  std::vector<int8_t> xq(size_t(rows) * K);
+  std::vector<float> xs(static_cast<size_t>(rows));
+  CK(cuda_copy(xq.data(), sc.q8, xq.size(), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(xs.data(), sc.row_scale, xs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  Vec dots(y0f.size());
+  for (int r = 0; r < rows; ++r)
+    for (int n = 0; n < N; ++n) {
+      const int8_t *a = xq.data() + size_t(r) * K, *w = wq.data() + size_t(n) * K;
+      int64_t sum = 0;
+      for (int k = 0; k < K; ++k) sum += int32_t(a[k]) * int32_t(w[k]);
+      dots[size_t(r) * N + n] = double(sum) * double(xs[size_t(r)]) * wd[size_t(n)];
+    }
+  for (bool acc : {false, true}) {
+    for (float* p : {y_ref, y}) CK(cuda_copy(p, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    gemm_blocks(dx, K, W, K, y_ref, N, rows, acc, L);
+    // the rows gemm_blocks left in L.scratch overwritten: the staged GEMM reads the quantizer's alone
+    CK(cudaMemset(sc.q8, 0x5a, xq.size()));
+    CK(cudaMemset(sc.row_scale, 0x5a, xs.size() * sizeof(float)));
+    moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
+    const bool staged = gemm_blocks_i8_row_staged(W, K, y, N, rows, acc, L);
+    const Vec got = down(y, y0f.size());
+    Vec want = dots;
+    if (acc)
+      for (size_t i = 0; i < want.size(); ++i) want[i] += double(y0f[i]);
+    const std::string how = (acc ? " added to y " : " ") + tag;
+    flag(staged, "gemm_blocks_i8_row_staged takes" + how);
+    expect_bits("on moe_quant_a4_4over6_i8's rows == gemm_blocks" + how, got, down(y_ref, y0f.size()));
+    expect("gemm_blocks_i8_row_staged vs float64" + how, got, want, 1e-5);
+  }
+  for (void* p : {(void*)dx, (void*)dw, (void*)dws, sc_mem, (void*)planes, (void*)y_ref, (void*)y}) cudaFree(p);
+}
+
+// moe_quant_a4_4over6_i8, both roundings of x from one read: its planes moe_quant_a4_4over6's and its per-row INT8 rows
+// and scales i8_row_quant_f32's, byte for byte, with ties, a negative zero, a zero row, an infinity and NaNs (among
+// finite values, and a row of them alone) in the rows.
+void a4_i8_case(int K, int rows, int pad, const Launch& L) {
+  seed("moe_quant_a4_4over6_i8", K, rows, pad);
+  const int ldx = K + pad;
+  Vec x = randv(size_t(rows) * ldx, 1.0);
+  const double ties[8] = {0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 6.0 * 448.0, -0.0};
+  std::copy(ties, ties + 8, x.begin());
+  const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+  if (rows > 1) x[size_t(ldx) + 3] = nan;
+  if (rows > 2) std::fill_n(x.begin() + 2 * ptrdiff_t(ldx), K, 0.0);
+  if (rows > 3) x[3 * size_t(ldx) + size_t(K / 2)] = -inf;
+  if (rows > 4) std::fill_n(x.begin() + 4 * ptrdiff_t(ldx), K, nan);
+  float* dx = up(x);
+  const size_t bytes = moe_a4_fast_bytes(rows, K, 1), codes = size_t(rows) * K;
+  uint8_t *planes = dev<uint8_t>(bytes), *planes_ref = dev<uint8_t>(bytes);
+  int8_t *q8 = dev<int8_t>(codes), *q8_ref = dev<int8_t>(codes);
+  float *scale = dev<float>(size_t(rows)), *scale_ref = dev<float>(size_t(rows));
+  moe_quant_a4_4over6(dx, ldx, rows, K, planes_ref, L);
+  for (int r = 0; r < rows; ++r)
+    i8_row_quant_f32(dx + size_t(r) * ldx, 1, K, q8_ref + size_t(r) * K, scale_ref + r, L.st);
+  moe_quant_a4_4over6_i8(dx, ldx, rows, K, planes, q8, scale, L);
+  CK(cudaDeviceSynchronize());
+  const auto same = [](const void* a, const void* b, size_t n) {
+    std::vector<uint8_t> ha(n), hb(n);
+    CK(cuda_copy(ha.data(), a, n, cudaMemcpyDeviceToHost));
+    CK(cuda_copy(hb.data(), b, n, cudaMemcpyDeviceToHost));
+    return ha == hb;
+  };
+  const bool p_ok = same(planes, planes_ref, bytes), q_ok = same(q8, q8_ref, codes),
+             s_ok = same(scale, scale_ref, size_t(rows) * sizeof(float));
+  if (!p_ok || !q_ok || !s_ok)
+    std::printf("  FAIL moe_quant_a4_4over6_i8 K=%d rows=%d pad=%d:%s%s%s\n", K, rows, pad,
+                p_ok ? "" : " planes not moe_quant_a4_4over6's", q_ok ? "" : " codes not i8_row_quant_f32's",
+                s_ok ? "" : " row scales not i8_row_quant_f32's");
+  g_fail += !p_ok + !q_ok + !s_ok;
+  for (void* p : {(void*)dx, (void*)planes, (void*)planes_ref, (void*)q8, (void*)q8_ref, (void*)scale, (void*)scale_ref})
+    cudaFree(p);
+}
+
+// moe_group_pairs, a prompt pass's routed pairs grouped into tasks of bm pairs by one block and (where
+// moe_group_cluster_takes E) by a cluster of blocks: from both, the host's tasks (each expert's tiles in ascending
+// expert order) and each expert's range holding exactly the pairs routed to it (first >= 0: a bank's experts
+// [first, first + E) of E_all); a cluster moe_group_cluster_takes refuses, refused.  A quarter of the pairs on three
+// hot experts, as a prompt's skew gives them.
+bool group_pairs_case(int M, int E, int bm, int first, int E_all) {
+  seed("moe_group_pairs", M, E, bm, first, E_all);
+  std::vector<int> ids(static_cast<size_t>(M));
+  for (int& e : ids) e = rng() % 4 == 0 ? int(rng() % 3) : int(rng() % unsigned(E_all));
+  const int lo = std::max(first, 0);
+  std::vector<std::vector<int>> of(static_cast<size_t>(E));
+  for (int i = 0; i < M; ++i)
+    if (unsigned(ids[size_t(i)] - lo) < unsigned(E)) of[size_t(ids[size_t(i)] - lo)].push_back(i);
+  std::vector<MoeTask> want;
+  std::vector<int> base(static_cast<size_t>(E));
+  for (int e = 0, p = 0; e < E; p += int(of[size_t(e)].size()), ++e) {
+    base[size_t(e)] = p;
+    const int c = int(of[size_t(e)].size());
+    for (int off = 0; off < c; off += bm) want.push_back(MoeTask{e, p + off, std::min(bm, c - off)});
+  }
+  int* d_ids = dev<int>(size_t(M));
+  CK(cuda_copy(d_ids, ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice));
+  MoeScratch sc{};
+  sc.pairs = dev<int>(size_t(M));
+  sc.tasks = dev<MoeTask>(want.size() + 1);
+  sc.n_tasks = dev<int>(1);
+  bool ok = true;
+  for (bool cluster : {false, true}) {
+    if (cluster && !moe_group_cluster_takes(E)) {
+      bool refused = false;
+      try {
+        moe_group_pairs(d_ids, M, E, bm, first, &sc, 0, true);
+      } catch (const std::logic_error&) {
+        refused = true;
+      }
+      if (!refused)
+        std::printf("  FAIL moe_group_pairs (cluster) E=%d: launched where moe_group_cluster_takes refuses it\n", E);
+      ok = ok && refused;
+      continue;
+    }
+    CK(cudaMemset(sc.pairs, 0xff, size_t(M) * sizeof(int)));
+    CK(cudaMemset(sc.tasks, 0xff, (want.size() + 1) * sizeof(MoeTask)));
+    CK(cudaMemset(sc.n_tasks, 0xff, sizeof(int)));
+    moe_group_pairs(d_ids, M, E, bm, first, &sc, 0, cluster);
+    CK(cudaDeviceSynchronize());
+    int n = -1;
+    std::vector<MoeTask> got(want.size());
+    std::vector<int> pairs(static_cast<size_t>(M));
+    CK(cuda_copy(&n, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(got.data(), sc.tasks, got.size() * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(pairs.data(), sc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+    bool same = n == int(want.size());
+    for (size_t t = 0; same && t < want.size(); ++t)
+      same = got[t].expert == want[t].expert && got[t].p0 == want[t].p0 && got[t].nb == want[t].nb;
+    for (int e = 0; same && e < E; ++e) {
+      const std::vector<int>& mine = of[size_t(e)];
+      std::vector<int> range(pairs.begin() + base[size_t(e)], pairs.begin() + base[size_t(e)] + ptrdiff_t(mine.size()));
+      std::sort(range.begin(), range.end());
+      same = range == mine;
+    }
+    if (!same)
+      std::printf("  FAIL moe_group_pairs (%s) M=%d E=%d bm=%d first=%d: not the host's tasks and pairs\n",
+                  cluster ? "cluster" : "one block", M, E, bm, first);
+    ok = ok && same;
+  }
+  for (void* p : {(void*)d_ids, (void*)sc.pairs, (void*)sc.tasks, (void*)sc.n_tasks}) cudaFree(p);
+  return ok;
+}
+
 // GGML block experts over K past 4,096 (gate|up on rows of 6,144 values), in a pass of 40 rows under moe_mmq=0: the
 // wide kernel where the device's shared memory holds a task's 16 rows of all of K (moe_blocks_impl.cuh moe_wide_room:
 // H100's and B200's, not a 99 KB GPU's), the 16-row MMA kernel elsewhere, the rounds' bits either way.  The pass's
@@ -7566,6 +8945,22 @@ void test_moe_prompt_fast() {
   std::printf("moe prompt-pass fast kernels (same bits as the defaults)\n");
   Launch TL;
   TL.st = 0;
+  {
+    bool ok = true;
+    for (const auto& [M, E, bm, first, E_all] :
+         {std::array{131072, 256, 128, -1, 256}, std::array{200000, 256, 128, -1, 256},
+          std::array{16800, 300, 64, -1, 300}, std::array{20000, 1100, 128, -1, 1100},
+          std::array{4100, 4, 64, 8, 32}, std::array{1100, 128, 64, -1, 128}, std::array{20000, 4090, 128, -1, 4090}})
+      ok = group_pairs_case(M, E, bm, first, E_all) && ok;
+    std::printf("  %-4s moe_group_pairs: one block's tasks%s the host's, each expert's range its pairs\n",
+                ok ? "ok" : "FAIL", moe_group_cluster_takes(4090) ? " and a cluster's" : "");
+    g_fail += !ok;
+    // 20,000 experts: the cluster's 60,000 counts a block are past any GPU's shared memory (no pass groups that many:
+    // a plan takes at most 4,096 experts)
+    const bool refused = !moe_group_cluster_takes(20000);
+    std::printf("  %-4s moe_group_cluster_takes: no cluster for 20,000 experts\n", refused ? "ok" : "FAIL");
+    g_fail += !refused;
+  }
   if (moe_w4a4_supported()) {
     KernelOptions fp4 = opts(TL);
     fp4.moe_nvfp4 = 2;
@@ -7577,6 +8972,15 @@ void test_moe_prompt_fast() {
         for (int pad : {0, 4}) a4_quantizers_case(K, rows, pad, LF);
     std::printf("  moe_quant_a4, moe_quant_a4_4over6 against the host's rounding, float32 and bf16 rows: K 64 to %d\n",
                 kMoeA4MaxK);
+    for (int K : {64, 512, 1152, 1536, 2048, 2560, 4096, 8192, kMoeA4MaxK})
+      for (int rows : {1, 5, 37})
+        for (int pad : {0, 4}) a4_i8_case(K, rows, pad, LF);
+    std::printf("  moe_quant_a4_4over6_i8: moe_quant_a4_4over6's planes and i8_row_quant_f32's rows, K 64 to %d\n",
+                kMoeA4MaxK);
+    // a Qwen4-35B-A3B shared expert's gate and up at the fewest rows the path takes; tiles cut in rows, columns and K
+    if (gemm_i8_row_tma_supported())
+      for (const auto& [rows, N, K] : {std::array{512, 1024, 2048}, std::array{777, 264, 320}})
+        i8_staged_case(rows, N, K, LF);
     {  // outside their contract they throw: no other form takes such rows
       const int K = 512;
       float* d_x = dev<float>(size_t(2) * K);
@@ -10684,98 +12088,101 @@ void test_inkling2_accept_seqs() {
 
 // shortconv_fold_seqs: a round's commit of several sequences in one launch against shortconv_fold a sequence, byte
 // for byte: every window slot of every layer of every sequence.  1, 5 and kRoundSeqs sequences (more refused) of 3
-// layers of 448 channels, their last rounds from different slots, 1 to 16 accepted rows (fewer than the
-// convolution's history: the window's own rows move up) and a sequence whose round did nothing (its windows
-// untouched).  And against the fold on the host: the slot after the last round's holds the last conv - 1 of the
-// window's rows and the accepted replay rows, the other slots what they held.
+// layers of 448 channels, convolutions of 4, 25 and kMaxShortConv taps, their last rounds from different slots, 1 to
+// 16 accepted rows (fewer than the convolution's history and more: the window's own rows move up, or the replay's
+// rows fill it) and a sequence whose round did nothing (its windows untouched).  And against the fold on the host:
+// the slot after the last round's holds the last conv - 1 of the window's rows and the accepted replay rows, the
+// other slots what they held.
 void test_inkling2_shortconv_fold_seqs() {
   std::printf("inkling2 shortconv_fold_seqs\n");
-  constexpr int kLayers = 3, kChannels = 448, kConv = 4, kHist = kConv - 1, kReplayRows = 16;
-  const size_t w_stride = size_t(kHist) * kChannels, r_stride = size_t(kReplayRows) * kChannels;
-  const size_t win_floats = FLYX_ROUND_SLOTS * w_stride, rep_floats = kGdnReplaySlots * r_stride;
-  for (int n : {1, 5, kRoundSeqs}) {
-    seed("inkling2_shortconv_fold_seqs", n);
-    std::vector<DevParams> hp(static_cast<size_t>(n));
-    std::vector<DevParams*> P(static_cast<size_t>(n));
-    std::vector<std::vector<float>> win0(size_t(n) * kLayers), rep0(size_t(n) * kLayers);
-    std::vector<float*> d_rep(size_t(n) * kLayers), d_win[2];
-    std::vector<ShortConvLayer*> d_layers[2];
-    for (int i = 0; i < n; ++i) {
-      DevParams& p = hp[size_t(i)];
-      p.round = 4 + i;
-      p.last_round = p.round - 1;
-      p.last_slot = flyx_round_slot(p.last_round);
-      p.last_n = (i * 7 + n) % kReplayRows;  // 0 .. 15 drafts accepted: 1 .. 16 rows
-      p.position = 60 + 11 * i;
-      p.noop = n > 1 && i == 2;
-      P[size_t(i)] = up_plane(std::vector<DevParams>{p});
-      for (int l = 0; l < kLayers; ++l) {
-        win0[size_t(i) * kLayers + l] = as_f32(randv(win_floats, 0.5));
-        rep0[size_t(i) * kLayers + l] = as_f32(randv(rep_floats, 0.4));
-        d_rep[size_t(i) * kLayers + l] = up_plane(rep0[size_t(i) * kLayers + l]);
-      }
-    }
-    for (int copy : {0, 1})
+  constexpr int kLayers = 3, kChannels = 448, kReplayRows = 16;
+  const size_t r_stride = size_t(kReplayRows) * kChannels, rep_floats = kGdnReplaySlots * r_stride;
+  for (const int conv : {4, 25, kMaxShortConv})
+    for (int n : {1, 5, kRoundSeqs}) {
+      const int hist = conv - 1;
+      const size_t w_stride = size_t(hist) * kChannels, win_floats = FLYX_ROUND_SLOTS * w_stride;
+      seed("inkling2_shortconv_fold_seqs", n, conv);
+      std::vector<DevParams> hp(static_cast<size_t>(n));
+      std::vector<DevParams*> P(static_cast<size_t>(n));
+      std::vector<std::vector<float>> win0(size_t(n) * kLayers), rep0(size_t(n) * kLayers);
+      std::vector<float*> d_rep(size_t(n) * kLayers), d_win[2];
+      std::vector<ShortConvLayer*> d_layers[2];
       for (int i = 0; i < n; ++i) {
-        std::vector<ShortConvLayer> layers(kLayers);
+        DevParams& p = hp[size_t(i)];
+        p.round = 4 + i;
+        p.last_round = p.round - 1;
+        p.last_slot = flyx_round_slot(p.last_round);
+        p.last_n = (i * 7 + n) % kReplayRows;  // 0 .. 15 drafts accepted: 1 .. 16 rows
+        p.position = 60 + 11 * i;
+        p.noop = n > 1 && i == 2;
+        P[size_t(i)] = up_plane(std::vector<DevParams>{p});
         for (int l = 0; l < kLayers; ++l) {
-          d_win[copy].push_back(up_plane(win0[size_t(i) * kLayers + l]));
-          layers[size_t(l)] = {d_win[copy].back(), d_rep[size_t(i) * kLayers + l]};
+          win0[size_t(i) * kLayers + l] = as_f32(randv(win_floats, 0.5));
+          rep0[size_t(i) * kLayers + l] = as_f32(randv(rep_floats, 0.4));
+          d_rep[size_t(i) * kLayers + l] = up_plane(rep0[size_t(i) * kLayers + l]);
         }
-        d_layers[copy].push_back(up_plane(layers));
       }
-    std::vector<FoldSeq> table(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-      shortconv_fold(d_layers[0][size_t(i)], kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast,
-                     kChannels, kConv, P[size_t(i)], 0, &P[size_t(i)]->last_n, true, 0);
-      table[size_t(i)] = {d_layers[1][size_t(i)], P[size_t(i)]};
-    }
-    shortconv_fold_seqs(table.data(), n, kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast, kChannels,
-                        kConv, true, 0);
-    CK(cudaDeviceSynchronize());
-    std::vector<uint8_t> got[2];
-    for (int copy : {0, 1})
-      for (float* w : d_win[copy]) {
-        const std::vector<uint8_t> part = device_bytes(w, win_floats * sizeof(float));
-        got[copy].insert(got[copy].end(), part.begin(), part.end());
-      }
-    const std::string tag = std::to_string(n) + " sequences";
-    seqs_expect("shortconv_fold_seqs == a launch a sequence, " + tag, got[1] == got[0]);
-    bool model = true;
-    for (int i = 0; i < n; ++i)
-      for (int l = 0; l < kLayers; ++l) {
-        const DevParams& p = hp[size_t(i)];
-        std::vector<float> want = win0[size_t(i) * kLayers + l];
-        const std::vector<float>& rep = rep0[size_t(i) * kLayers + l];
-        if (!p.noop) {
-          const size_t in = size_t(p.last_slot) * w_stride, out = size_t(flyx_round_slot(p.last_slot + 1)) * w_stride;
-          const size_t rp = size_t(p.last_round % kGdnReplaySlots) * r_stride;
-          const int nr = p.last_n + 1;
-          for (int k = 0; k < kHist; ++k)
-            for (int c = 0; c < kChannels; ++c) {
-              const int src = nr - kHist + k;
-              want[out + size_t(k) * kChannels + c] =
-                  src < 0 ? win0[size_t(i) * kLayers + l][in + size_t(kHist + src) * kChannels + c]
-                          : rep[rp + size_t(src) * kChannels + c];
-            }
+      for (int copy : {0, 1})
+        for (int i = 0; i < n; ++i) {
+          std::vector<ShortConvLayer> layers(kLayers);
+          for (int l = 0; l < kLayers; ++l) {
+            d_win[copy].push_back(up_plane(win0[size_t(i) * kLayers + l]));
+            layers[size_t(l)] = {d_win[copy].back(), d_rep[size_t(i) * kLayers + l]};
+          }
+          d_layers[copy].push_back(up_plane(layers));
         }
-        std::vector<float> have(win_floats);
-        CK(cuda_copy(have.data(), d_win[1][size_t(i) * kLayers + l], win_floats * sizeof(float),
-                     cudaMemcpyDeviceToHost));
-        model = model && std::memcmp(have.data(), want.data(), win_floats * sizeof(float)) == 0;
+      std::vector<FoldSeq> table(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) {
+        shortconv_fold(d_layers[0][size_t(i)], kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast,
+                       kChannels, conv, P[size_t(i)], 0, &P[size_t(i)]->last_n, true, 0);
+        table[size_t(i)] = {d_layers[1][size_t(i)], P[size_t(i)]};
       }
-    seqs_expect("shortconv_fold_seqs: every window the fold on the host, " + tag, model);
-    for (int copy : {0, 1}) {
-      for (float* w : d_win[copy]) CK(cudaFree(w));
-      for (ShortConvLayer* q : d_layers[copy]) CK(cudaFree(q));
+      shortconv_fold_seqs(table.data(), n, kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast, kSlotLast, kChannels,
+                          conv, true, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<uint8_t> got[2];
+      for (int copy : {0, 1})
+        for (float* w : d_win[copy]) {
+          const std::vector<uint8_t> part = device_bytes(w, win_floats * sizeof(float));
+          got[copy].insert(got[copy].end(), part.begin(), part.end());
+        }
+      const std::string tag = std::to_string(n) + " sequences, conv " + std::to_string(conv);
+      seqs_expect("shortconv_fold_seqs == a launch a sequence, " + tag, got[1] == got[0]);
+      bool model = true;
+      for (int i = 0; i < n; ++i)
+        for (int l = 0; l < kLayers; ++l) {
+          const DevParams& p = hp[size_t(i)];
+          std::vector<float> want = win0[size_t(i) * kLayers + l];
+          const std::vector<float>& rep = rep0[size_t(i) * kLayers + l];
+          if (!p.noop) {
+            const size_t in = size_t(p.last_slot) * w_stride, out = size_t(flyx_round_slot(p.last_slot + 1)) * w_stride;
+            const size_t rp = size_t(p.last_round % kGdnReplaySlots) * r_stride;
+            const int nr = p.last_n + 1;
+            for (int k = 0; k < hist; ++k)
+              for (int c = 0; c < kChannels; ++c) {
+                const int src = nr - hist + k;
+                want[out + size_t(k) * kChannels + c] =
+                    src < 0 ? win0[size_t(i) * kLayers + l][in + size_t(hist + src) * kChannels + c]
+                            : rep[rp + size_t(src) * kChannels + c];
+              }
+          }
+          std::vector<float> have(win_floats);
+          CK(cuda_copy(have.data(), d_win[1][size_t(i) * kLayers + l], win_floats * sizeof(float),
+                       cudaMemcpyDeviceToHost));
+          model = model && std::memcmp(have.data(), want.data(), win_floats * sizeof(float)) == 0;
+        }
+      seqs_expect("shortconv_fold_seqs: every window the fold on the host, " + tag, model);
+      for (int copy : {0, 1}) {
+        for (float* w : d_win[copy]) CK(cudaFree(w));
+        for (ShortConvLayer* q : d_layers[copy]) CK(cudaFree(q));
+      }
+      for (float* r : d_rep) CK(cudaFree(r));
+      for (DevParams* q : P) CK(cudaFree(q));
     }
-    for (float* r : d_rep) CK(cudaFree(r));
-    for (DevParams* q : P) CK(cudaFree(q));
-  }
   const std::vector<FoldSeq> more(kRoundSeqs + 1);
   const bool bounded = refused([&] {
-    shortconv_fold_seqs(more.data(), int(more.size()), kLayers, w_stride, r_stride, kSlotLast, kSlotAfterLast,
-                        kSlotLast, kChannels, kConv, true, 0);
+    shortconv_fold_seqs(more.data(), int(more.size()), kLayers, size_t(3) * kChannels, r_stride, kSlotLast,
+                        kSlotAfterLast, kSlotLast, kChannels, 4, true, 0);
   });
   seqs_expect("shortconv_fold_seqs: " + std::to_string(more.size()) + " sequences refused", bounded);
 }

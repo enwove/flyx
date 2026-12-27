@@ -456,6 +456,30 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
     ev.quote = std::make_shared<const PrefillQuote>(std::move(q));
     return ev;
   };
+  auto try_spill_streamed_kv = [&](const WalkPlan& base_wp, int fallback_stage_ahead, bool accept_if_feasible,
+                                   EvaluatedPlan* cur_ev, WalkPlan* out_wp) -> bool {
+    WalkPlan wp_pg_kv = base_wp;
+    bool flipped = false;
+    for (const auto& o : m.objects) {
+      if (o.kind == ObjectKind::kv_exact && wp_pg_kv.keep[size_t(o.id)] == Keep::streamed &&
+          wp_pg_kv.host_pageable[size_t(o.id)] == 0) {
+        wp_pg_kv.host_pageable[size_t(o.id)] = 1;
+        flipped = true;
+      }
+    }
+    if (!flipped) return false;
+    if (wp_pg_kv.stage_ahead <= 0) wp_pg_kv.stage_ahead = fallback_stage_ahead;
+    EvaluatedPlan ev_pg_kv = eval_wp(wp_pg_kv);
+    if (accept_if_feasible && ev_pg_kv.feasible) {
+      *cur_ev = std::move(ev_pg_kv);
+      return true;
+    }
+    if (ev_pg_kv.meas.walked && ev_pg_kv.meas.pinned_peak_bytes < cur_ev->meas.pinned_peak_bytes) {
+      if (out_wp) *out_wp = std::move(wp_pg_kv);
+      *cur_ev = std::move(ev_pg_kv);
+    }
+    return false;
+  };
 
   // 0. If live runtime HostSlabs have already locked each object's host tier (pinned vs pageable),
   //    honor those exact tiers directly in ONE walk (zero tier mismatches, zero host-tier re-search).
@@ -472,6 +496,19 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       wp.stage_ahead = std::max(pull_ahead, 1);
     }
     EvaluatedPlan ev = eval_wp(wp);
+    auto try_host_fallback = [&](WalkPlan&& cand_wp) -> bool {
+      EvaluatedPlan cand_ev = eval_wp(cand_wp);
+      if (cand_ev.feasible) {
+        ev = std::move(cand_ev);
+        return true;
+      }
+      if (cand_ev.meas.walked && (cand_ev.meas.private_ram_bytes < ev.meas.private_ram_bytes ||
+                                  cand_ev.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes)) {
+        wp = std::move(cand_wp);
+        ev = std::move(cand_ev);
+      }
+      return false;
+    };
     // If keeping host copies on phase=0 resident weights overflowed pinned or RAM budget, reclaim their host
     // backing via OwnershipPolicy::single_copy (exact M3 tight-RAM behavior on 384K-1M contexts).
     if (!ev.feasible && ev.meas.walked && input.moves_off_device_in_other_phase.empty() &&
@@ -484,15 +521,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
           any_flipped = true;
         }
       }
-      if (any_flipped) {
-        EvaluatedPlan ev_sc = eval_wp(wp_sc);
-        if (ev_sc.feasible) return ev_sc;
-        if (ev_sc.meas.walked && (ev_sc.meas.private_ram_bytes < ev.meas.private_ram_bytes ||
-                                  ev_sc.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes)) {
-          wp = std::move(wp_sc);
-          ev = std::move(ev_sc);
-        }
-      }
+      if (any_flipped && try_host_fallback(std::move(wp_sc))) return ev;
     }
     // If host pinned/RAM budgets refused the plan (e.g., tight host RAM with stage_ahead=2 staging ring or
     // decode using Strata host_read KV while prefill has ample idle VRAM), first try halving stage_ahead to 1
@@ -502,13 +531,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       if (wp.stage_ahead > 1) {
         WalkPlan wp_sa1 = wp;
         wp_sa1.stage_ahead = 1;
-        EvaluatedPlan ev_sa1 = eval_wp(wp_sa1);
-        if (ev_sa1.feasible) return ev_sa1;
-        if (ev_sa1.meas.walked && (ev_sa1.meas.private_ram_bytes < ev.meas.private_ram_bytes ||
-                                   ev_sa1.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes)) {
-          wp = std::move(wp_sa1);
-          ev = std::move(ev_sa1);
-        }
+        if (try_host_fallback(std::move(wp_sa1))) return ev;
       }
       uint64_t all_kv_bytes = 0;
       bool any_non_res_kv = false;
@@ -526,25 +549,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
       }
       // M1+M3: Try spilling streamed kv_exact write-backs to PageablePool FIRST (0 pinned KV bytes, 0 fixed-VA
       // VRAM conflict with decode layout's shared phase pool!).
-      if (any_non_res_kv) {
-        WalkPlan wp_pg_kv = wp;
-        bool flipped = false;
-        for (const auto& o : m.objects) {
-          if (o.kind == ObjectKind::kv_exact && wp_pg_kv.keep[size_t(o.id)] == Keep::streamed &&
-              wp_pg_kv.host_pageable[size_t(o.id)] == 0) {
-            wp_pg_kv.host_pageable[size_t(o.id)] = 1;
-            flipped = true;
-          }
-        }
-        if (flipped) {
-          if (wp_pg_kv.stage_ahead <= 0) wp_pg_kv.stage_ahead = 1;
-          EvaluatedPlan ev_pg_kv = eval_wp(wp_pg_kv);
-          if (ev_pg_kv.feasible) return ev_pg_kv;
-          if (ev_pg_kv.meas.walked && ev_pg_kv.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes) {
-            ev = std::move(ev_pg_kv);
-          }
-        }
-      }
+      if (any_non_res_kv && try_spill_streamed_kv(wp, 1, /*accept_if_feasible=*/true, &ev, nullptr)) return ev;
       // Only promote kv_exact to VRAM-resident in prefill if decode also keeps it resident (or no decode layout
       // was provided), avoiding fixed-VA KV pins colliding with a Strata decode shared pool at 384K-1M.
       if (any_non_res_kv && (input.decode_resident_in_other_phase.empty() || all_kv_decode_resident) &&
@@ -725,23 +730,7 @@ EvaluatedPlan evaluate_residency(const WalkIndex& index, const std::vector<int>&
   // M1+M3: When streamed kv_exact overflows pinned_bytes (384K-1M), move streamed kv_exact to PageablePool first
   // so weights can stay pinned and prefill keeps wide 16K shapes without pinned OOM.
   if (!all_pinned.meas.pinned_fits) {
-    bool flipped_kv = false;
-    WalkPlan wp_pg_kv = wp;
-    for (const auto& o : m.objects) {
-      if (o.kind == ObjectKind::kv_exact && wp_pg_kv.keep[size_t(o.id)] == Keep::streamed &&
-          wp_pg_kv.host_pageable[size_t(o.id)] == 0) {
-        wp_pg_kv.host_pageable[size_t(o.id)] = 1;
-        flipped_kv = true;
-      }
-    }
-    if (flipped_kv) {
-      if (wp_pg_kv.stage_ahead <= 0) wp_pg_kv.stage_ahead = std::max(pull_ahead, 1);
-      EvaluatedPlan ev_pg_kv = eval_wp(wp_pg_kv);
-      if (ev_pg_kv.meas.walked && ev_pg_kv.meas.pinned_peak_bytes < all_pinned.meas.pinned_peak_bytes) {
-        wp = std::move(wp_pg_kv);
-        all_pinned = std::move(ev_pg_kv);
-      }
-    }
+    try_spill_streamed_kv(wp, std::max(pull_ahead, 1), /*accept_if_feasible=*/false, &all_pinned, &wp);
   }
   if (all_pinned.meas.pinned_fits || streamed_weights.empty()) {
     // No pageable weights needed: canonicalize stage_ahead to 0 when nothing is pageable.
@@ -2152,9 +2141,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     out.walks_evaluated = budget->walks_used - walk_start;
     out.budget_exhausted = budget->exhausted;
   };
-  auto fail = [&](const std::string& msg) {
+  auto fail = [&](const std::string& msg, ResidencyFailKind kind = ResidencyFailKind::none) {
     sync_walks();
     out.ok = false;
+    out.fail_kind = kind;
     out.error = msg;
     return out;
   };
@@ -2163,9 +2153,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   // A refused manifest states no objects or steps and nothing is walked or priced from one -- including one that
   // unexpectedly carries data. Refuse before any walk, keeping its reason; this is no proof that none fits.
   if (!m.refusal.empty()) {
-    ResidencySolverResult refused = fail("solve_prefill_residency: manifest refused: " + m.refusal);
-    refused.fail_kind = ResidencyFailKind::other;
-    return refused;
+    return fail("solve_prefill_residency: manifest refused: " + m.refusal, ResidencyFailKind::other);
   }
   if (m.steps.empty()) return fail("solve_prefill_residency: manifest has no steps");
   if (input.speeds.step_compute_ms.size() != m.steps.size())
@@ -2240,6 +2228,16 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
       }
     }
   }
+  auto refuse_depths = [&](const char* kind_name, const std::vector<int>& cands, const std::string& reason) {
+    std::ostringstream ss;
+    ss << "solve_prefill_residency: " << kind_name << " candidates {";
+    for (size_t i = 0; i < cands.size(); ++i) {
+      if (i > 0) ss << ", ";
+      ss << cands[i];
+    }
+    ss << "} " << reason << ": no explicit depth is legal and none is substituted";
+    return fail(ss.str(), ResidencyFailKind::other);
+  };
   pull_aheads.erase(std::remove_if(pull_aheads.begin(), pull_aheads.end(),
                                    [&](int pa) { return pa < 1 || pa > pull_limit; }),
                     pull_aheads.end());
@@ -2247,22 +2245,15 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (!input.candidate_pull_ahead.empty()) {
       // Every explicit depth is illegal for this shape: refuse it (naming the limiting segment) rather than
       // silently substituting depth 1, which was never asked for.
-      std::ostringstream ss;
-      ss << "solve_prefill_residency: pull_ahead candidates {";
-      for (size_t i = 0; i < input.candidate_pull_ahead.size(); ++i) {
-        if (i > 0) ss << ", ";
-        ss << input.candidate_pull_ahead[i];
-      }
-      ss << "} are all outside [1, " << pull_limit << "] (source manifest: " << m.steps.size() << " steps";
+      std::ostringstream why;
+      why << "are all outside [1, " << pull_limit << "] (source manifest: " << m.steps.size() << " steps";
       if (pricing && tightest_pass >= 0) {
         const PrefillPass& tp = pricing->pass(tightest_pass);
-        ss << "; pass " << tp.index << " [" << tp.pos << ", " << tp.end()
-           << "): " << pricing->manifest(tightest_pass)->steps.size() << " steps";
+        why << "; pass " << tp.index << " [" << tp.pos << ", " << tp.end()
+            << "): " << pricing->manifest(tightest_pass)->steps.size() << " steps";
       }
-      ss << "): no explicit depth is legal and none is substituted";
-      ResidencySolverResult refused = fail(ss.str());
-      refused.fail_kind = ResidencyFailKind::other;
-      return refused;
+      why << ")";
+      return refuse_depths("pull_ahead", input.candidate_pull_ahead, why.str());
     }
     pull_aheads.push_back(1);  // the defaults filtered by a limit that is always >= 1: depth 1 stands
   }
@@ -2280,16 +2271,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   // that was never asked for.
   if (!input.candidate_stage_ahead.empty() &&
       std::all_of(stage_aheads.begin(), stage_aheads.end(), [](int sa) { return sa < 0; })) {
-    std::ostringstream ss;
-    ss << "solve_prefill_residency: stage_ahead candidates {";
-    for (size_t i = 0; i < input.candidate_stage_ahead.size(); ++i) {
-      if (i > 0) ss << ", ";
-      ss << input.candidate_stage_ahead[i];
-    }
-    ss << "} are all negative (0 = pull_ahead): no explicit depth is legal and none is substituted";
-    ResidencySolverResult refused = fail(ss.str());
-    refused.fail_kind = ResidencyFailKind::other;
-    return refused;
+    return refuse_depths("stage_ahead", input.candidate_stage_ahead, "are all negative (0 = pull_ahead)");
   }
   stage_aheads.erase(std::remove_if(stage_aheads.begin(), stage_aheads.end(), [](int sa) { return sa < 0; }),
                      stage_aheads.end());
@@ -2501,9 +2483,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                               "ring depth; host tiers, ownership and KV placement by policy)"
                         : "no feasible plan found by " + out.search_method +
                               " in its restricted domain (not a proof that none fits " + budgets_of + ")";
-    ResidencySolverResult failed = fail("solve_prefill_residency: " + what + " (" + last_infeasible_reason + ")");
-    failed.fail_kind = last_fail_kind;
-    return failed;
+    return fail("solve_prefill_residency: " + what + " (" + last_infeasible_reason + ")", last_fail_kind);
   }
 
   out.ok = true;
@@ -2554,15 +2534,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (k == Keep::resident) {
       out.resident_weight_bytes += o.bytes;
       ++out.resident_weight_objects;
-    } else if (k == Keep::streamed) {
-      const bool pg = size_t(o.id) < out.walk_plan.host_pageable.size() && out.walk_plan.host_pageable[size_t(o.id)] != 0;
-      if (pg) {
-        out.streamed_pageable_weight_bytes += o.bytes;
-        ++out.streamed_pageable_weight_objects;
-      } else {
-        out.streamed_pinned_weight_bytes += o.bytes;
-        ++out.streamed_pinned_weight_objects;
-      }
+    } else if (k == Keep::streamed && size_t(o.id) < out.walk_plan.host_pageable.size() &&
+               out.walk_plan.host_pageable[size_t(o.id)] != 0) {
+      out.streamed_pageable_weight_bytes += o.bytes;
     }
   }
 

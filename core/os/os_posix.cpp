@@ -18,6 +18,10 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 
 #include <cstdio>
 #include <fstream>
@@ -30,13 +34,25 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
+#if !defined(__APPLE__)
 extern char** environ;
+#endif
 
 namespace flyx::os {
 
 namespace {
+
+char** process_environ() {
+#if defined(__APPLE__)
+  char*** ep = _NSGetEnviron();
+  return ep ? *ep : nullptr;
+#else
+  return environ;
+#endif
+}
 
 void set_err(std::string* err, const std::string& msg) {
   if (err) *err = msg;
@@ -389,13 +405,26 @@ std::vector<std::string> utf8_arguments(int argc, char** argv) { return std::vec
 void raw_utf8_stdio() {}
 
 std::string executable_dir() {
+#if defined(__APPLE__)
+  uint32_t size = 0;
+  _NSGetExecutablePath(nullptr, &size);
+  if (size == 0) return ".";
+  std::string buf(size, '\0');
+  if (_NSGetExecutablePath(buf.data(), &size) != 0) return ".";
+  std::string s(buf.c_str());
+  char resolved[PATH_MAX];
+  if (realpath(s.c_str(), resolved)) s = resolved;
+  const auto k = s.rfind('/');
+  return k == std::string::npos ? "." : (k == 0 ? "/" : s.substr(0, k));
+#else
   char buf[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
   if (n <= 0) return ".";
   buf[n] = 0;
   std::string s(buf);
-  auto k = s.rfind('/');
-  return k == std::string::npos ? "." : s.substr(0, k);
+  const auto k = s.rfind('/');
+  return k == std::string::npos ? "." : (k == 0 ? "/" : s.substr(0, k));
+#endif
 }
 
 std::string getenv_str(const char* name, const std::string& fallback) {
@@ -624,26 +653,6 @@ bool is_wsl() {
   return release.find("microsoft") != std::string::npos || release.find("wsl") != std::string::npos;
 }
 
-// Starts a program with its standard streams on /dev/null and reaps it on a thread of its own: false when it did not
-// start.
-bool spawn_detached(const std::vector<std::string>& args) {
-  std::vector<char*> argv;
-  for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  for (int fd = 0; fd < 3; ++fd) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
-  posix_spawn_file_actions_destroy(&fa);
-  if (rc != 0) return false;
-  std::thread([pid] {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
-}
-
 // Runs a program to its end with what it writes to standard output in *out: its exit status, 127 when it did not
 // start (as a shell says of a program it does not find), -1 when it ended some other way.
 int run_for_output(const std::vector<std::string>& args, std::string* out) {
@@ -660,7 +669,7 @@ int run_for_output(const std::vector<std::string>& args, std::string* out) {
   posix_spawn_file_actions_addclose(&fa, p[0]);
   posix_spawn_file_actions_addclose(&fa, p[1]);
   pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), process_environ());
   posix_spawn_file_actions_destroy(&fa);
   close(p[1]);
   if (rc != 0) {
@@ -677,15 +686,25 @@ int run_for_output(const std::vector<std::string>& args, std::string* out) {
 }
 
 // capture_stderr: the sink, and the descriptor standard error had before (-1: no capture).
-std::mutex g_capture_mu;
-std::function<void(const std::string&)> g_capture_sink;
-int g_original_stderr = -1;
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
+// outlive static destructors.
+struct CaptureState {
+  std::mutex mu;
+  std::function<void(const std::string&)> sink;
+  int original_stderr = -1;
+};
+
+CaptureState& capture_state() {
+  static auto* const state = new CaptureState();
+  return *state;
+}
 
 void deliver(const std::string& line) {
   std::function<void(const std::string&)> sink;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    sink = g_capture_sink;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    sink = state.sink;
   }
   if (sink) sink(line);
 }
@@ -704,15 +723,152 @@ void write_all(int fd, const char* p, size_t n) {
 
 bool gpu_memory_paged() { return is_wsl(); }
 
-bool open_url(const std::string& url) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) return false;  // the browser would be the server's
+std::string find_executable_in(const std::string& name, const std::string& sibling_dir, const std::string& path_env) {
+  if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) return {};
+  auto check_dir = [&](std::string_view dir) -> std::string {
+    if (dir.empty() || dir[0] != '/') return {};
+    std::string cand(dir);
+    if (cand.back() != '/') cand.push_back('/');
+    cand += name;
+    struct stat st {};
+    if (stat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+        (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0 && access(cand.c_str(), X_OK) == 0)
+      return cand;
+    return {};
+  };
+  if (std::string hit = check_dir(sibling_dir); !hit.empty()) return hit;
+  size_t pos = 0;
+  while (pos <= path_env.size()) {
+    const size_t sep = path_env.find(':', pos);
+    const std::string_view seg = sep == std::string::npos ? std::string_view(path_env).substr(pos)
+                                                          : std::string_view(path_env).substr(pos, sep - pos);
+    if (std::string hit = check_dir(seg); !hit.empty()) return hit;
+    if (sep == std::string::npos) break;
+    pos = sep + 1;
+  }
+  return {};
+}
+
+std::string find_executable(const std::string& name) {
+  return find_executable_in(name, executable_dir(), getenv_str(env::kPath));
+}
+
+bool has_desktop_session() {
+  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) return false;
 #if defined(__APPLE__)
-  return spawn_detached({"open", url});
+  return true;
 #else
-  if (is_wsl()) return spawn_detached({"explorer.exe", url});  // Windows' default browser
-  if (!env_exists(env::kDisplay) && !env_exists(env::kWaylandDisplay)) return false;
-  return spawn_detached({"xdg-open", url});
+  return !getenv_str(env::kDisplay).empty() || !getenv_str(env::kWaylandDisplay).empty();
 #endif
+}
+
+bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::string>& args,
+                        const std::vector<std::pair<std::string, std::string>>& env_overrides,
+                        const std::vector<std::string>& env_unset, std::string* err) {
+  if (exe_path.empty()) {
+    set_err(err, "executable path is empty");
+    return false;
+  }
+  std::vector<std::string> full_args;
+  full_args.reserve(args.size() + 1);
+  full_args.push_back(exe_path);
+  for (const auto& a : args) full_args.push_back(a);
+  std::vector<char*> argv;
+  argv.reserve(full_args.size() + 1);
+  for (auto& a : full_args) argv.push_back(a.data());
+  argv.push_back(nullptr);
+
+  auto valid_key = [](std::string_view k) {
+    return !k.empty() && k.find('=') == std::string_view::npos && k.find('\0') == std::string_view::npos;
+  };
+  auto valid_val = [](std::string_view v) { return v.find('\0') == std::string_view::npos; };
+  std::vector<std::pair<std::string_view, std::string_view>> valid_overrides;
+  valid_overrides.reserve(env_overrides.size());
+  for (const auto& [k, v] : env_overrides) {
+    if (valid_key(k) && valid_val(v)) valid_overrides.emplace_back(k, v);
+  }
+  auto should_skip = [&](std::string_view key) {
+    for (const auto& u : env_unset)
+      if (valid_key(u) && key == u) return true;
+    for (const auto& kv : valid_overrides)
+      if (key == kv.first) return true;
+    return false;
+  };
+  std::vector<std::string> env_storage;
+  if (char** ep = process_environ()) {
+    for (char** p = ep; *p; ++p) {
+      const std::string_view entry(*p);
+      const size_t eq = entry.find('=');
+      const std::string_view key = eq == std::string_view::npos ? entry : entry.substr(0, eq);
+      if (!should_skip(key)) env_storage.emplace_back(entry);
+    }
+  }
+  for (size_t i = 0; i < valid_overrides.size(); ++i) {
+    const auto& [k, v] = valid_overrides[i];
+    bool overridden_later = false;
+    for (size_t j = i + 1; j < valid_overrides.size(); ++j) {
+      if (valid_overrides[j].first == k) {
+        overridden_later = true;
+        break;
+      }
+    }
+    if (!overridden_later) {
+      std::string entry;
+      entry.reserve(k.size() + 1 + v.size());
+      entry.append(k);
+      entry.push_back('=');
+      entry.append(v);
+      env_storage.push_back(std::move(entry));
+    }
+  }
+  std::vector<char*> envp;
+  envp.reserve(env_storage.size() + 1);
+  for (auto& e : env_storage) envp.push_back(e.data());
+  envp.push_back(nullptr);
+
+  posix_spawn_file_actions_t fa;
+  int rc = posix_spawn_file_actions_init(&fa);
+  if (rc != 0) {
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+  for (int fd = 0; fd < 3; ++fd) {
+    rc = posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
+    if (rc != 0) {
+      posix_spawn_file_actions_destroy(&fa);
+      set_err(err, exe_path + ": " + strerror(rc));
+      return false;
+    }
+  }
+  posix_spawnattr_t attr;
+  rc = posix_spawnattr_init(&attr);
+  if (rc != 0) {
+    posix_spawn_file_actions_destroy(&fa);
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+  rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+  if (rc == 0) rc = posix_spawnattr_setpgroup(&attr, 0);
+  if (rc != 0) {
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+
+  pid_t pid = 0;
+  rc = posix_spawn(&pid, exe_path.c_str(), &fa, &attr, argv.data(), envp.data());
+  posix_spawnattr_destroy(&attr);
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) {
+    set_err(err, exe_path + ": " + strerror(rc));
+    return false;
+  }
+  std::thread([pid] {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  }).detach();
+  return true;
 }
 
 Picked pick_folder(const std::string& title, const std::string& start, std::string* path, std::string* err) {
@@ -746,9 +902,10 @@ Picked pick_folder(const std::string& title, const std::string& start, std::stri
 }
 
 bool capture_stderr(std::function<void(const std::string& line)> sink) {
-  std::lock_guard<std::mutex> lock(g_capture_mu);
-  if (g_original_stderr >= 0) {
-    g_capture_sink = std::move(sink);
+  CaptureState& state = capture_state();
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (state.original_stderr >= 0) {
+    state.sink = std::move(sink);
     return true;
   }
   int p[2];
@@ -765,8 +922,8 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   std::setvbuf(stderr, nullptr, _IONBF, 0);
   fcntl(saved, F_SETFD, FD_CLOEXEC);
   fcntl(p[0], F_SETFD, FD_CLOEXEC);
-  g_original_stderr = saved;
-  g_capture_sink = std::move(sink);
+  state.original_stderr = saved;
+  state.sink = std::move(sink);
   std::thread([fd = p[0]] {
     std::string line;
     char buf[4096];
@@ -791,8 +948,9 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
 void write_original_stderr(const std::string& text) {
   int fd = STDERR_FILENO;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    if (g_original_stderr >= 0) fd = g_original_stderr;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    if (state.original_stderr >= 0) fd = state.original_stderr;
   }
   write_all(fd, text.data(), text.size());
 }

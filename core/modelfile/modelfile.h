@@ -136,6 +136,11 @@ std::vector<std::string> gguf_part_paths(const std::string& path, int parts);
 GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path = {});
 // A bounded prefix supplied by a Hub range request. An incomplete metadata table leaves valid false.
 GgufPeek gguf_peek_prefix(std::string prefix);
+// How many of a GGUF's first bytes its key/value metadata takes (what gguf_peek_prefix needs to be valid), by the
+// bytes `prefix` holds of them: that many where they hold it all; where it runs on past them, more than prefix.size():
+// the least it takes, the end of the item they stop inside (a count, a string or an array of fixed-size values, by its
+// length); 0 where they are no header gguf_peek_prefix reads (its magic, a count, a type or a string's length wrong).
+uint64_t gguf_metadata_bytes(std::string_view prefix);
 // Where a model file says it comes from, read from its header alone: the Hub repository it is (a .flyx file's
 // "source": "repo", as flyx_convert --repo writes it; a GGUF never says which repository holds it) and the
 // repositories it names as its bases (a GGUF's GgufPeek::base_models, general.source.repo_url included; a .flyx file's

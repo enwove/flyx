@@ -191,7 +191,7 @@ class Scheduler {
     return max_sessions_;
   }
   int queued() const;
-  // Empty while the device works.  Once a failed request found the device's context failed (Engine::device_failed),
+  // Empty while the device works.  Once a failed request found the device lost (Engine::device_failed),
   // the message that request, every later one and /health answer with (503): nothing runs until flyx restarts.  Any
   // thread.
   std::string device_failure() const {

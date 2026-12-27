@@ -617,8 +617,8 @@ TransitionTiming HardwareSpeeds::price_transition_components(const TransitionByt
   }
   // H2D and D2H share no PCIe direction (full duplex), but every pageable byte, either way, crosses the one CPU copy.
   const uint64_t bounce_bytes = tr.h2d_pageable_bytes + tr.d2h_pageable_bytes;
-  const double cpu_bounce_ms = bounce_bytes > 0 ? double(bounce_bytes) / r_copy_raw : 0.0;
-  const double xfer_ms = std::max({out.decode_copy_back_ms + out.kv_reload_ms, out.d2h_ms, cpu_bounce_ms});
+  out.cpu_bounce_ms = bounce_bytes > 0 ? double(bounce_bytes) / r_copy_raw : 0.0;
+  const double xfer_ms = std::max({out.decode_copy_back_ms + out.kv_reload_ms, out.d2h_ms, out.cpu_bounce_ms});
   out.total_ms = xfer_ms + out.vmm_ms + out.stage_ring_alloc_ms;
   return out;
 }

@@ -742,11 +742,15 @@ __device__ __forceinline__ float block4_sum(float v) {
 // 4over6 coalesced: same layout and row reduction as k_nvfp4_rows_coalesced (InT float or bf16), one FP4 term per
 // 16-value block.  The row scale is 6 * 256 / max|x|; each block compares the e4m3 scale of bmax / 6 (candidate 6) and
 // of 1.5 bmax / 6 (candidate 4) by reconstructing both and picking the smaller squared error.  All four lanes of a block
-// reduce the same error and choose the same scale and codes.
-template <int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float>
+// reduce the same error and choose the same scale and codes.  I8 (float rows): the same read also writes the rows'
+// per-row INT8 form into q8 [rows][K] and q8_scale [rows], i8_row_quant_f32's bytes: its row maximum is this one (a
+// maximum of magnitudes from zero, whatever the order), then q8_scale_of, and q8_of_rcp or q8_of of each value.
+template <int MAX_ITERS, int WPR, int ROWS_PER_CTA, typename InT = float, bool I8 = false>
 __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     k_moe_quant_a4_4over6(const InT* __restrict__ x, int ldx, int rows, int K, uint8_t* __restrict__ q,
-                          uint8_t* __restrict__ s, float* __restrict__ inv) {
+                          uint8_t* __restrict__ s, float* __restrict__ inv, int8_t* __restrict__ q8,
+                          float* __restrict__ q8_scale) {
+  static_assert(!I8 || std::is_same_v<InT, float>, "per-row INT8 beside the planes from float32 rows");
   pdl_trigger();
   pdl_wait();
   const int tid = int(threadIdx.x);
@@ -793,6 +797,12 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
 
   const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange46, amax) : 1.f;
   if (w == 0 && lane == 0) inv[r] = __fdiv_rn(1.f, gs);
+  float dg = 0.f, rcp = 0.f;
+  if constexpr (I8) {
+    dg = q8_scale_of(amax);
+    rcp = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+    if (w == 0 && lane == 0) q8_scale[r] = dg;
+  }
 
   uint16_t* q_out = reinterpret_cast<uint16_t*>(q + size_t(r) * (K >> 1));
   uint8_t* s_out = s + size_t(r) * (K >> 4);
@@ -815,6 +825,18 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
     if (live) {
       q_out[vec] = pick4 ? c4 : c6;
       if (t == 0) s_out[ch * 8 + g] = pick4 ? sc4 : sc6;
+      if constexpr (I8) {
+        const float v[4] = {f.x, f.y, f.z, f.w};
+        uint32_t codes = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          bool ok = rcp > 0.f;
+          int n = q8_of_rcp(v[j], rcp, ok);
+          if (!ok) n = q8_of(v[j], dg);
+          codes |= uint32_t(uint8_t(int8_t(n))) << (8 * j);
+        }
+        reinterpret_cast<uint32_t*>(q8 + size_t(r) * K)[vec] = codes;
+      }
     }
   }
 }
@@ -963,16 +985,17 @@ void quant_a4_terms(const InT* x, int ldx, int rows, int K, uint8_t* planes, con
   });
 }
 
-template <typename InT>
-void quant_a4_4over6(const InT* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
+template <typename InT, bool I8 = false>
+void quant_a4_4over6(const InT* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L, int8_t* q8 = nullptr,
+                     float* q8_scale = nullptr) {
   if (rows <= 0) return;
   quant_a4_block(x, ldx, K, [&](auto iters, auto warps, auto block_rows) {
     constexpr int IT = decltype(iters)::value, W = decltype(warps)::value, B = decltype(block_rows)::value;
     const size_t codes = size_t(rows) * (K / 2), scales = size_t(rows) * (K / 16);
     uint8_t* s = planes + (codes + 255) / 256 * 256;
     float* inv = reinterpret_cast<float*>(s + (scales + 255) / 256 * 256);
-    launch_dependent(k_moe_quant_a4_4over6<IT, W, B, InT>, dim3(ceil_div(rows, B)), dim3(32 * W * B), L, x, ldx, rows,
-                     K, planes, s, inv);
+    launch_dependent(k_moe_quant_a4_4over6<IT, W, B, InT, I8>, dim3(ceil_div(rows, B)), dim3(32 * W * B), L, x, ldx,
+                     rows, K, planes, s, inv, q8, q8_scale);
   });
 }
 
@@ -1072,6 +1095,13 @@ void moe_quant_a4_4over6(const float* x, int ldx, int rows, int K, uint8_t* plan
 
 void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
   quant_a4_4over6(x, ldx, rows, K, planes, L);
+}
+
+void moe_quant_a4_4over6_i8(const float* x, int ldx, int rows, int K, uint8_t* planes, int8_t* q8, float* q8_scale,
+                            const Launch& L) {
+  if (!q8 || !q8_scale || (reinterpret_cast<uintptr_t>(q8) & 3))
+    throw std::logic_error("moe_quant_a4_4over6_i8: per-row INT8 rows on 4-byte boundaries and their scales");
+  quant_a4_4over6<float, true>(x, ldx, rows, K, planes, L, q8, q8_scale);
 }
 
 }  // namespace flyx::cuda

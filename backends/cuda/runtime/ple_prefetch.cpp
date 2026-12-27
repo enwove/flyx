@@ -3,7 +3,6 @@
 #include "backends/cuda/runtime/ple_prefetch.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <variant>
@@ -177,6 +176,24 @@ void PlePrefetcher::issue_into(Lane& lane, PassRows& dst, const std::vector<int3
   dst.active = true;
 }
 
+void PlePrefetcher::issue_hashed(Lane& lane, PassRows& dst, const PleBlock& b, int32_t pos0, const int32_t* tokens,
+                                 int32_t n, const int32_t* prev_tokens, int32_t given, int32_t history,
+                                 const int* ends, int n_ends, bool early) {
+  ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
+  ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens, n,
+                      prev_tokens, given, ids_.data());
+  if (early) {
+    dst.prefetched_tokens.assign(tokens, tokens + n);
+    if (history > 0) dst.prefetched_prev.assign(prev_tokens + (given - history), prev_tokens + given);
+  }
+  issue_into(lane, dst, ids_, pos0, n, ends, n_ends);
+  dst.generation = ++generation_;
+  if (early) {
+    dst.early_prefetched = true;
+    dst.content = input_digest(dst.prefetched_tokens, dst.prefetched_prev);
+  }
+}
+
 bool PlePrefetcher::matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                                   const int32_t* prev_tokens, int32_t given) noexcept {
   if (!p.active || !p.early_prefetched || n <= 0 || pos0 < p.pos0) return false;
@@ -208,7 +225,6 @@ bool PlePrefetcher::ensure_collected(Lane& lane, PassRows& p, int64_t end) noexc
   while (need < p.slice_ends.size() && p.slice_ends[need - 1] < end) ++need;
   if (p.collected < need) {
     p.collected = need;
-    const auto t0 = std::chrono::steady_clock::now();
     try {
       lane.store->collect_slices(p.batch, need);
     } catch (...) {
@@ -219,8 +235,6 @@ bool PlePrefetcher::ensure_collected(Lane& lane, PassRows& p, int64_t end) noexc
       ++stats_.dropped_failed;
     }
     ++stats_.consumer_waits;
-    stats_.consumer_wait_ns +=
-        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
   }
   return !failed_->load(std::memory_order_acquire);
 }
@@ -447,27 +461,28 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
     const Offer o = lane_offer(lane, history, b.dims.ngram, pos0, tokens, n, prev_tokens, given);
     // 1. Full: `pass` (or `pass` and its contiguous lookahead) holds every row: no re-hash, no re-read.
     if (o.cover == Cover::kFull) continue;
-    // 2. Prefix: keep `pass` untouched and queue only the uncovered tail [pass.end_pos(), pos0 + n) into `next`.
+    // 2. Prefix: keep `pass` untouched and queue only the uncovered tail [pass.end_pos(), pos0 + n) into `next`.  A
+    //    `next` that already holds the tail's first rows stays as it is, nothing more queued, while `pass` and `next`
+    //    hold more rows from pos0 than the prompt's widest pass so far: a pass no wider ends before `next` does, `next`
+    //    stays until it is promoted, and the rows past it are queued then; dropping it would wait for its reads in
+    //    flight only to read its rows again.  Where they hold no more, `next` takes the whole tail: a pass that wide
+    //    could run past it (and read the rest at its own start) or end where it ends, leaving nothing to promote.
     if (o.cover == Cover::kPrefix) {
       const int32_t prefix_n = o.covered;
       const int32_t tail_pos = pos0 + prefix_n;
       const int32_t tail_n = n - prefix_n;
       const int32_t tail_history = std::min(tail_pos, b.dims.ngram - 1);
-      lane.next.reset();
       try {
         build_tail_prev(pos0, tokens, prefix_n, prev_tokens, given, tail_history, &tail_prev);
+        if (lane.next.pos0 == tail_pos && lane.next.rows < tail_n && prefix_n + lane.next.rows > widest_pass_ &&
+            matches_range(lane.next, tail_history, tail_pos, tokens + prefix_n, lane.next.rows,
+                          tail_history > 0 ? tail_prev.data() : nullptr, tail_history))
+          continue;
+        lane.next.reset();
         const std::vector<int> tail_ends = build_early_ends(tail_n);
-        ids_.resize(size_mul(size_t(tail_n), size_t(lane.heads)));
-        ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), tail_pos,
-                            tokens + prefix_n, tail_n, tail_history > 0 ? tail_prev.data() : nullptr, tail_history,
-                            ids_.data());
-        lane.next.prefetched_tokens.assign(tokens + prefix_n, tokens + n);
-        if (tail_history > 0) lane.next.prefetched_prev = tail_prev;
-        issue_into(lane, lane.next, ids_, tail_pos, tail_n, tail_ends.empty() ? nullptr : tail_ends.data(),
-                   int(tail_ends.size()));
-        lane.next.early_prefetched = true;
-        lane.next.generation = ++generation_;
-        lane.next.content = input_digest(lane.next.prefetched_tokens, lane.next.prefetched_prev);
+        issue_hashed(lane, lane.next, b, tail_pos, tokens + prefix_n, tail_n,
+                     tail_history > 0 ? tail_prev.data() : nullptr, tail_history, tail_history,
+                     tail_ends.empty() ? nullptr : tail_ends.data(), int(tail_ends.size()), true);
         ++stats_.early_issued;
       } catch (...) {
         lane.next.reset();
@@ -478,15 +493,7 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
     lane.next.reset();
     lane.pass.reset();
     try {
-      ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
-      ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
-                          n, prev_tokens, given, ids_.data());
-      lane.pass.prefetched_tokens.assign(tokens, tokens + n);
-      if (history > 0) lane.pass.prefetched_prev.assign(prev_tokens + (given - history), prev_tokens + given);
-      issue_into(lane, lane.pass, ids_, pos0, n, ends, n_ends);
-      lane.pass.early_prefetched = true;
-      lane.pass.generation = ++generation_;
-      lane.pass.content = input_digest(lane.pass.prefetched_tokens, lane.pass.prefetched_prev);
+      issue_hashed(lane, lane.pass, b, pos0, tokens, n, prev_tokens, given, history, ends, n_ends, true);
       ++stats_.early_issued;
     } catch (...) {
       lane.pass.reset();
@@ -500,6 +507,7 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
   Offer taken;  // the lanes' offers merged as offer() merges them, each taken before its lane issues anything
   taken.kind = interfaces::PrefetchKind::kPleTable;
   if (lanes_.empty() || !tokens || n <= 0) return taken;  // no lane: no offer (rows 0)
+  widest_pass_ = std::max(widest_pass_, n);
   taken.pos0 = pos0;
   taken.rows = n;
   // The sub-passes' row ends (sub_bounds[1 ..]) where they cut the pass in ascending slices; else one slice.
@@ -520,8 +528,6 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
     merge_offer(taken, o, &lp == &lanes_.front());
     if (o.cover == Cover::kFull) {
       ++stats_.early_full_hits;
-      stats_.offered_rows += uint64_t(o.covered);
-      stats_.offered_lease_bytes += o.host_lease_bytes;
       continue;
     }
     // Keep a matching `pass` prefix and issue only the uncovered tail [pass.end_pos(), pos0 + n) into `next` (e.g.,
@@ -541,20 +547,10 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
           }
         }
         if (tail_ends.empty()) tail_ends = build_early_ends(tail_n);
-        ids_.resize(size_mul(size_t(tail_n), size_t(lane.heads)));
-        ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), tail_pos,
-                            tokens + prefix_n, tail_n, tail_history > 0 ? tail_prev.data() : nullptr, tail_history,
-                            ids_.data());
-        lane.next.prefetched_tokens.assign(tokens + prefix_n, tokens + n);
-        if (tail_history > 0) lane.next.prefetched_prev = tail_prev;
-        issue_into(lane, lane.next, ids_, tail_pos, tail_n, tail_ends.empty() ? nullptr : tail_ends.data(),
-                   int(tail_ends.size()));
-        lane.next.early_prefetched = true;
-        lane.next.generation = ++generation_;
-        lane.next.content = input_digest(lane.next.prefetched_tokens, lane.next.prefetched_prev);
+        issue_hashed(lane, lane.next, b, tail_pos, tokens + prefix_n, tail_n,
+                     tail_history > 0 ? tail_prev.data() : nullptr, tail_history, tail_history,
+                     tail_ends.empty() ? nullptr : tail_ends.data(), int(tail_ends.size()), true);
         ++stats_.early_tail_issues;
-        stats_.offered_rows += uint64_t(o.covered);
-        stats_.offered_lease_bytes += o.host_lease_bytes;
         continue;
       } catch (...) {
         lane.next.reset();
@@ -566,11 +562,7 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
     if (given < history) continue;
     ++stats_.misses;
     try {
-      ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
-      ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
-                          n, prev_tokens, given, ids_.data());
-      issue_into(lane, lane.pass, ids_, pos0, n, ends, n_ends);
-      lane.pass.generation = ++generation_;
+      issue_hashed(lane, lane.pass, b, pos0, tokens, n, prev_tokens, given, history, ends, n_ends, false);
     } catch (...) {
       lane.pass.reset();  // the block fetches its rows itself (materialize), and reports a failure there
     }
@@ -605,6 +597,7 @@ void PlePrefetcher::end_prefill() noexcept {
     if (lane->pass.has_storage()) lane->pass.reset();
   }
   if (!ids_.empty()) std::vector<int32_t>().swap(ids_);
+  widest_pass_ = 0;
 }
 
 // A pass's rows hashed on the device, from its window: copied to the host once the stream reaches them, then read.
@@ -661,7 +654,7 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
     CK(cudaMemcpyAsync(slot.device, slot.host, n * stride, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(slot.copied, st));
     ple_decode(slot.device, stride, b.dtype, D, nullptr, int(n), ps.v.b.ple_embed + size_t(dst_row_off + r) * Z, st,
-               b.scale);
+               b.scale, &ps.v.L);
   }
 }
 
@@ -730,7 +723,8 @@ void PlePrefetcher::materialize_round(const Pass& ps, const PleBlock& b) {
   CK(cudaEventRecord(lane.ready, side_));
   CK(cudaStreamWaitEvent(st, lane.ready, 0));
   lane.round_open = false;
-  ple_decode(slot.device, lane.stride, b.dtype, b.dims.row_width, nullptr, int(n), ps.v.b.ple_embed, st, b.scale);
+  ple_decode(slot.device, lane.stride, b.dtype, b.dims.row_width, nullptr, int(n), ps.v.b.ple_embed, st, b.scale,
+             &ps.v.L);
 }
 
 void PlePrefetcher::end_pass(const Pass& ps) {
@@ -803,7 +797,7 @@ void PlePrefetcher::decode_preloaded(const Pass& ps, const PleBlock& b) {
   const int R = ps.rows;
   if (R < 1 || R > kPleRoundRows) throw std::logic_error("cuda: a round of " + std::to_string(R) + " PLE rows");
   ple_decode(lane.slots[0].device, lane.stride, b.dtype, b.dims.row_width, nullptr, R * lane.heads, ps.v.b.ple_embed,
-             ps.v.L.st, b.scale);
+             ps.v.L.st, b.scale, &ps.v.L);
 }
 
 }  // namespace flyx::cuda

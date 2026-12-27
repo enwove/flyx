@@ -21,6 +21,13 @@ struct KernelOptions;  // options.cuh
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ2_S,
                                         FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL,
                                         FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
+// All block types k_moe_blocks_q8_dp4a_half supports (K <= 512): the 32-value tables-free types (Q4_0, Q5_0, Q8_0,
+// IQ4_NL, NVFP4) plus the remaining 256-value kMoeDp4aTypes (Q4_K, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S).
+// tools/codegen/gen_gemm_tables.py's MOE_DP4A_HALF_TYPES says the same.
+inline constexpr int kMoeDp4aHalfTypes[] = {FLYX_DT_GGML_Q4_0,    FLYX_DT_GGML_Q5_0,    FLYX_DT_GGML_Q8_0,
+                                            FLYX_DT_GGML_IQ4_NL,  FLYX_DT_GGML_NVFP4,   FLYX_DT_GGML_Q4_K,
+                                            FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S,   FLYX_DT_GGML_IQ2_XXS,
+                                            FLYX_DT_GGML_IQ2_XS,  FLYX_DT_GGML_IQ2_S};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -193,10 +200,13 @@ struct L2Ranges {
 bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 // Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
 // launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
-// l2_warm's pieces from KernelOptions::ahead_blocks blocks at most, as many as the GPU's bus keeps up with; the
-// kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched: no
-// blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
-bool blocks_ahead(const L2Ranges& r, const Launch& L);
+// l2_warm's pieces from `blocks` blocks at most, as many as the GPU's bus keeps up with (the backend: the count of the
+// GPU's table or the options for the weights asked, KernelOptions::ahead_blocks a relative attention group's input
+// projections', gdn_ahead_blocks a gated delta net's output projection's, mixer_ahead_blocks a gated delta net or
+// attention block's input projection's); the kernel ends once its pieces are in, so the stream is one no other work
+// queues on.  False, nothing launched: no blocks to ask from (0), a GPU before sm_90,
+// no bytes.  Changes no result.
+bool blocks_ahead(const L2Ranges& r, const Launch& L, int blocks);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
 // normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (the MoE block's router_bias_on_logits,
@@ -255,8 +265,11 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
 // `dtype`, op kind (`fused_gate_up`) and row band (`rows == 1` vs `rows > 1`) on the loaded device architecture (with
 // FLYX_TUNE_CANDIDATES every one of kMoeDp4aTypes for all ops/rows, else the fused gate|up rules reached on this
 // architecture); moe_gate_up_dp4a: the configuration the rules (moe_gate_up) give a fused gate|up GEMM of `rows` rows
-// of block type `dtype` on a GPU of tuning table `tuning`.  Down GEMMs and unfused projections take the original
-// tiles, unless KernelOptions::moe_dp4a says otherwise.
+// of block type `dtype` on a GPU of tuning table `tuning`; moe_down_dp4a: the full-warp configuration the rules
+// (moe_down) give a down GEMM of `rows` rows and inner dimension `K` (skipping half-warp rules); moe_down_half: the
+// half-warp output columns per half-warp C in {1, 2, 4} the rules give for `K <= kMoeDownHalfMaxK` (keeping C = 2 on
+// original 32-value tables-free types), or 0 for full-warp; moe_down_half_compiled: whether this build compiles
+// k_moe_blocks_q8_dp4a_half<dtype, C> for `rows` (`rows == 1` vs `rows > 1`) on the loaded device architecture.
 struct MoeDp4aConfig {
   int columns, units;
 };
@@ -265,7 +278,10 @@ extern const int kMoeDp4aConfigCount;
 const char* moe_dp4a_name(int cfg);
 bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, bool is_down = false);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
-int moe_down_dp4a(int tuning, int dtype, int rows);
+int moe_down_dp4a(int tuning, int dtype, int rows, int K = INT_MAX);
+int moe_down_half(int tuning, int dtype, int rows, int K);
+const char* moe_down_half_name(int cfg);
+bool moe_down_half_compiled(int dtype, int c, int rows = 2);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
@@ -453,17 +469,6 @@ void moe_weighted_sum_norm(const float* down_buf, const float* ew, int top_k, in
                            bool accumulate, const int* eidx, const float* bias, const NextNorm& norm, int rows, int r0,
                            int total_rows, const Launch& L);
 
-// Cold slots use a valid temporary expert until the CPU result replaces them.
-struct ResidentRoutes {
-  int* ids = nullptr;
-  int experts = 0;
-  int* host_ids = nullptr;
-  const float* input = nullptr;
-  float* host_input = nullptr;
-  int width = 0;
-  uint32_t* ticket = nullptr;
-  uint32_t generation = 0;
-};
 // A round's plan for gathering only its host-resident experts (ids: physical experts of `pairs` pairs, at most
 // kGatherPlanPairs).  Pair p keeps its id where resident[id], or once `copies` copies are taken; else its expert's
 // copy is `rank`, the experts' order of first occurrence, and p's id becomes split + rank.  copy_slot[p]: the copy pair
@@ -592,12 +597,22 @@ void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
-void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
-                   ResidentRoutes resident = {});
+void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st);
+// A prompt pass's grouping of its M routed pairs (eidx [M]; first >= 0: only those of experts [first, first + E), a
+// bank's) into sc's tasks of bm pairs (option moe_group_wide): one block of 1024 threads, or a cluster of such blocks
+// (passes take it where moe_group_cluster_takes(E)).  The same tasks either way; each expert's pairs fill its range in
+// an order of their own.  Explicit paths for tests; a cluster moe_group_cluster_takes refuses throws std::logic_error.
+void moe_group_pairs(const int* eidx, int M, int E, int bm, int first, const MoeScratch* sc, cudaStream_t st,
+                     bool cluster);
+// Whether the cluster groups E experts' pairs: sm_90 or later, a block's 3 E counts within the shared memory it may opt
+// in to, and a device that holds the cluster's eight blocks at once (a MIG slice may not).  Decided once for each E
+// (single-GPU backend).
+bool moe_group_cluster_takes(int E);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
-// nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.
-enum class MoeStaged : int { none = 0, a4, bf16, q8, q8_mins };
+// nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the
+// 8-bit rows without or with their 16-value sums.
+enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;

@@ -103,8 +103,8 @@ class SharedTokens {
     return (weight * guess + (known ? accepted_[drafter][size_t(i)] : 0.0)) /
            (weight + (known ? tested_[drafter][size_t(i)] : 0.0));
   }
-  // Prompt lookup's drafts put to the test and those missed over the engine's sessions' lookup rounds
-  // (RoundChooser: where a reply's start): false before any.
+  // Prompt lookup's drafts put to the test over the engine's sessions' rounds (RoundChooser's: each weighed by how
+  // likely a draft at its copy's length is to be missed) and those missed, where a reply starts: false before any.
   bool lookup_seen(double* look, double* miss) const {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) return false;
@@ -112,8 +112,8 @@ class SharedTokens {
     *miss = miss_;
     return true;
   }
-  // A lookup round put `tested` drafts to the test and missed `missed`: the counts kept `keep`, from `look0`, `miss0`
-  // before any.
+  // A round put drafts weighing `tested` to the test and missed `missed`: the counts kept `keep`, from `look0`,
+  // `miss0` before any.
   void lookup_add(double tested, double missed, double keep, double look0, double miss0) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) look_ = look0, miss_ = miss0;
@@ -171,7 +171,8 @@ class RoundCostModel {
 // chain of 1 chosen for 148 rounds of 151 at 32K tokens).  So where the chosen chain's deepest draft is accepted at
 // least kWiderAccept of the time (by the moving average, after kWiderSeen rounds' worth of counts there: low
 // acceptance, prose, never probes), the drafter's next wider chain drafts once in its place (a forced round: a fixed
-// width), at most once every kWiderProbe rounds while its cost stays untaught.  A width never changes the output.
+// width), backing off exponentially from kWiderProbe up to kWiderProbeMax while its cost stays untaught (resetting
+// once learned or preferred).  A width never changes the output.
 //
 // A drafter's tree (FLYX_DRAFT_TREE) is its chain of a trunk's drafts and
 // branches: a trunk of trunks[i] drafts every round (EAGLE-4's), or as many as
@@ -226,7 +227,7 @@ class SpecController {
   // each plain round contributes that share of its measured cost).  Initial drafting before the first fallback to
   // plain sits outside this retry budget: about 2.5% of a 256-token request at 0% acceptance.
   static constexpr double kRetryShare = 0.05;
-  static constexpr int kWiderProbe = 16;
+  static constexpr int kWiderProbe = 16, kWiderProbeMax = 128;
   static constexpr double kWiderAccept = 0.5, kWiderSeen = 4.0;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
@@ -315,6 +316,8 @@ class SpecController {
   SharedTokens* shared_ = nullptr;             // the engine's sessions' trees' branches
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
   std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
+  // per round: wider_probe backoff in rounds (0: unprobed; else kWiderProbe..kWiderProbeMax)
+  std::vector<int> wider_probe_gap_;
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                   // per drafter: rounds chosen since it last drafted

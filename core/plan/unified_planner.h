@@ -73,12 +73,12 @@ struct WorkBatch {
   // Of the decode rounds, the share that draft (draft_steps steps of a drafter each: a block drafter's one pass, a
   // sequential drafter's step a draft): what the drafter's weights its draft step alone reads save a round held on the
   // device.  Its context step runs every round, a plain one too (ResourceObject::read_by_context), but where the
-  // backend keeps a round's taps for a later round (context_kept_rows > 0, flyx_backend_abilities): a part whose
-  // context may wait (ResourceObject::context_may_wait) is read by the rounds that draft, and by one of the others
-  // in context_kept_rows rows.
+  // backend keeps a round's taps for a later round (context_read_rows > 0, flyx_backend_abilities): a part whose
+  // context may wait (ResourceObject::context_may_wait) is read by the rounds that draft, and by the others once in
+  // context_read_rows of their rows (1 + round_width a round).
   double draft_share = 1.0;
   int draft_steps = 1;
-  int context_kept_rows = 0;
+  int context_read_rows = 0;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
   bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_hybrid=1)
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
@@ -396,6 +396,9 @@ struct PlanRequest {
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
   PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
+  // the caller's alone).  Every count gives the same plan to the bit.
+  int quote_threads = 1;
   // Optional diagnostics for this call only. Never part of a cached plan.
   std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
   // Opt in only for an immutable tree and builder for which session_id only stamps object keys.
@@ -421,7 +424,8 @@ inline constexpr double kLayoutGraphRecaptureMs = 25.0;
 // holds on the device that `from` does not, copied from where `from` keeps them in host memory (each weight either
 // leaves off the device keeps its host copy), the device memory mapped for them as an expert exchange maps it, the MLPs
 // `to` runs on the CPU that `from` does not, laid out for the CPU's kernel (their bytes from `fits`, at
-// HardwareSpeeds::dense_cpu_repack_bytes_per_ms), and the graphs' recapture.  Both carry their manifests.
+// HardwareSpeeds::dense_cpu_repack_bytes_per_ms) after the CPU's bounce of the pageable copies and beside the copies'
+// transfer, and the graphs' recapture.  Both carry their manifests.
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
                       const std::vector<DenseCpuFit>& fits);
 
@@ -629,7 +633,7 @@ class UnifiedPlanner {
     bool speculation = false;
     double draft_share = 1.0;    // WorkBatch::draft_share
     int draft_steps = 1;         // WorkBatch::draft_steps
-    int context_kept_rows = 0;   // WorkBatch::context_kept_rows
+    int context_read_rows = 0;   // WorkBatch::context_read_rows
     bool allow_host_compute = false;
     bool force_host_compute = false;
     bool host_tiers_fixed = false;

@@ -78,17 +78,17 @@ inline bool has_adapters(const flyx_lora* l, int n) {
   return false;
 }
 
-// An attention block's linears in upload order: q, [gate if FLYX_GATE_SEPARATE], k, v, o (the first n - 1 read the
+// An attention block's linears in upload order: q, k, v, [gate if FLYX_GATE_SEPARATE], o (the first n - 1 read the
 // block's normed input and stack into a_in, matching w_in; the last is o).
 inline int attn_loras(const flyx_attn_block& x, flyx_lora out_l[5], int in[5], int out[5]) {
   const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
   if (x.gate == FLYX_GATE_SEPARATE) {
     out_l[0] = x.lora[FLYX_LIN_Q];
-    out_l[1] = x.gate_lora;
-    out_l[2] = x.lora[FLYX_LIN_K];
-    out_l[3] = x.lora[FLYX_LIN_V];
+    out_l[1] = x.lora[FLYX_LIN_K];
+    out_l[2] = x.lora[FLYX_LIN_V];
+    out_l[3] = x.gate_lora;
     out_l[4] = x.lora[FLYX_LIN_O];
-    const int ii[5] = {H, H, H, H, q}, oo[5] = {q, q, kv, kv, H};
+    const int ii[5] = {H, H, H, H, q}, oo[5] = {q, kv, kv, q, H};
     for (int i = 0; i < 5; ++i) in[i] = ii[i], out[i] = oo[i];
     return 5;
   }

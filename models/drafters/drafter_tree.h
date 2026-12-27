@@ -49,7 +49,7 @@ struct DrafterWeightPart {
   bool read_by_context = true;
   // A context step of a round may wait for a later round that drafts (DFlash2's and DSpine's: a row's context reads
   // that row's taps alone), so a backend that keeps a round's taps (flyx_backend_abilities::context_kept_rows) reads
-  // this part in the rounds that draft, and once every so many rows.
+  // this part in the rounds that draft, and once every so many rows (context_read_rows).
   bool context_may_wait = false;
   // The drafter's prefill context step reads the target's head_weights (head.norm in non-HC MTP and kv-shared MTP).
   bool context_reads_target_head = false;

@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <random>
-#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,7 +19,6 @@ using interfaces::ObjectKind;
 using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
-using plan::ClobberAction;
 using plan::PoolLayout;
 using plan::PoolLayoutRequest;
 using plan::StepArenaWrite;
@@ -268,37 +266,19 @@ void clobbers() {
   PoolLayout l = plan::build_pool_layout(m, req);
   plan::tag_dual_copy(l, 4 * kMiB);  // slots 0..3 dual-copy
   const std::vector<StepArenaWrite> writes = {
-      {0, 0, kMiB + kMiB / 2},                       // slots 0 and 1 at step 0
-      {3, 5 * kMiB, 5 * kMiB + 1},                   // slot 5 at step 3 ...
-      {1, 0, 3 * kMiB},                              // slots 0..2: slot 2 first at step 1
-      {2, 5 * kMiB + kMiB / 2, 5 * kMiB + kMiB / 2 + 256},  // ... but first at step 2 (listed later)
+      {3, 5 * kMiB, 5 * kMiB + 1},                   // slot 5, its first byte
+      {0, 0, kMiB + kMiB / 2},                       // slots 0 and 1
+      {1, 0, 3 * kMiB},                              // slots 0..2
+      {2, 5 * kMiB + kMiB / 2, 5 * kMiB + kMiB / 2 + 256},  // slot 5 again
       {4, 7 * kMiB - 256, 7 * kMiB},                 // the top of slot 6 only, not slot 7
       {5, 4 * kMiB, 4 * kMiB},                       // empty: ignored
   };
   const auto c = plan::clobber_list(l, writes);
   auto obj = [&](uint64_t mib) { return slot_object(l, mib * kMiB); };
-  check(c.size() == 5, "exactly the five slots the arena reaches are listed");
-  if (c.size() == 5) {
-    check(c[0].object_id == obj(0) && c[0].first_write_step == 0 && c[0].action == ClobberAction::drop &&
-              c[1].object_id == obj(1) && c[1].first_write_step == 0 && c[1].action == ClobberAction::drop &&
-              c[2].object_id == obj(2) && c[2].first_write_step == 1 && c[2].action == ClobberAction::drop,
-          "dual-copy slots below D_dual are dropped at their first write step");
-    check(c[3].object_id == obj(5) && c[3].first_write_step == 2 && c[3].action == ClobberAction::evict &&
-              c[4].object_id == obj(6) && c[4].first_write_step == 4 && c[4].action == ClobberAction::evict,
-          "single-copy slots above D_dual are evicted; the earliest step wins whatever the list order");
-  }
-  bool survivors = true;
-  for (uint64_t mib : {3, 4, 7, 8, 9})
-    for (const auto& e : c) survivors = survivors && e.object_id != obj(mib);
-  check(survivors, "slots no write reaches stay warm and are not listed");
+  check(c == std::vector<int>({obj(0), obj(1), obj(2), obj(5), obj(6)}),
+        "exactly the five slots the arena reaches, by slot offset whatever the writes' order; the slots no write "
+        "reaches stay warm and are not listed");
   check(plan::clobber_list(l, {}).empty(), "a pass without arena writes clobbers nothing");
-  bool threw = false;
-  try {
-    (void)plan::clobber_list(l, {{-1, 0, 1}});
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  check(threw, "a negative step is refused");
 }
 
 void promotions() {

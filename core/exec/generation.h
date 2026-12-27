@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -356,6 +357,10 @@ class Generation {
   // undo the rest and choose it again under the mask.
   bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
   // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
+  bool require_decode_home(const char* fallback_err = nullptr);
+  bool prepare_score_chunk(int begin, int end, const char* unified_err,
+                           std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
+                           int* chunk_rows);
   bool run_score();
   bool run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp);
   bool run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,
@@ -475,6 +480,9 @@ class Generation {
   // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
   // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // The schedule's next pass's bind, compiled while the pass before it runs (PlanAllocator::compile_ahead); the pass
+  // holds the CompilingAhead inside resource_plan_mu, so the compile is joined before that lock is let go.
+  exec::PlanAllocator::CompilingAhead compile_next_pass_ahead();
   // What decides where the remaining prompt's passes end, besides their planned shape.
   plan::PrefillPassInputs prefill_pass_inputs() const;
   plan::PrefillPassLimitsReader pass_limits_reader();

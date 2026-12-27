@@ -29,11 +29,8 @@
 // per-row INT8.
 #include <cuda.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <mutex>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -682,38 +679,11 @@ __global__ void __launch_bounds__(32 * kRowWarps) k_i8_row_quant_f32(const float
   }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-EncodeFn encode_fn() {
-  static const EncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return EncodeFn(nullptr);
-    }
-    return reinterpret_cast<EncodeFn>(q);
-  }();
-  return f;
-}
 // Codes [rows][K] (bytes), boxes of box_rows rows x 64 bytes swizzled by 64 bytes; rows past the matrix read as zeros.
 bool map_codes(TmaMap* m, const void* base, int K, int rows, int box_rows) {
-  const EncodeFn f = encode_fn();
-  if (!f) return false;
-  CUtensorMap cm;
-  const cuuint64_t dim[2] = {cuuint64_t(K), cuuint64_t(rows)}, stride[1] = {cuuint64_t(K)};
-  const cuuint32_t box[2] = {cuuint32_t(kBK), cuuint32_t(box_rows)}, es[2] = {1, 1};
-  if (f(&cm, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, stride, box, es,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(m, &cm, sizeof(*m));
-  return true;
+  return tma_encode_2d_u8(m, base, uint64_t(K), uint64_t(rows), uint32_t(kBK), uint32_t(box_rows),
+                          CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 }
-
-constexpr int kMaxDevices = 64;
 
 // y (float32, onto it or not) or y16 (OUT_BF16), the tile chosen by the wave estimate unless forced.
 template <bool OUT_BF16>
@@ -751,49 +721,28 @@ bool launch_i8_row(const int8_t* A, const float* a_rs, const int8_t* W, const fl
 }  // namespace
 
 bool gemm_i8_row_tma_supported() {
-  // Per device, as gemm_q8_0_tma_supported: 0 not probed yet, 1 no, 2 yes.
-  static std::atomic<int8_t> known[kMaxDevices] = {};
-  static std::mutex mu;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-    cudaGetLastError();
-    return false;
-  }
-  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
-  std::lock_guard<std::mutex> lock(mu);
-  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
-  const bool ok = [dev] {
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    // Image 0 the wide tile's kernels (and the fused down/inject ones), image 1 the narrow tile's, each given the
-    // shared memory it launches with.
-    return gemm_q8_0_tma_probe_ok(
-        major, minor, [] { return encode_fn() != nullptr; },
-        [](int i) {
-          cudaFuncAttributes a{};
-          auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
-          return i == 0 ? has(k_gemm_i8_row_128x256<false>) && has(k_gemm_i8_row_128x256<true>) &&
-                              has(k_gemm_i8_row_hc_down_split<false>) && has(k_gemm_i8_row_hc_down_split<true>)
-                        : has(k_gemm_i8_row_64x128<false>) && has(k_gemm_i8_row_64x128<true>);
-        },
-        [](int i) {
-          auto set = [](auto k, size_t sm) {
-            return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
-          };
-          return i == 0 ? set(k_gemm_i8_row_128x256<false>, kSmemWide) && set(k_gemm_i8_row_128x256<true>, kSmemWide) &&
-                              set(k_gemm_i8_row_hc_down_split<false>, kSmemDownSplit) &&
-                              set(k_gemm_i8_row_hc_down_split<true>, kSmemDownSplit)
-                        : set(k_gemm_i8_row_64x128<false>, kSmemNarrow) &&
-                              set(k_gemm_i8_row_64x128<true>, kSmemNarrow);
-        },
-        [] { cudaGetLastError(); });
-  }();
-  known[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+  // Per device, as gemm_q8_0_tma_supported.
+  // Image 0 the wide tile's kernels (and the fused down/inject ones), image 1 the narrow tile's, each given the
+  // shared memory it launches with.
+  static Sm120aProbeCache cache;
+  return cache.probe_tma(
+      [](int i) {
+        cudaFuncAttributes a{};
+        auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
+        return i == 0 ? has(k_gemm_i8_row_128x256<false>) && has(k_gemm_i8_row_128x256<true>) &&
+                            has(k_gemm_i8_row_hc_down_split<false>) && has(k_gemm_i8_row_hc_down_split<true>)
+                      : has(k_gemm_i8_row_64x128<false>) && has(k_gemm_i8_row_64x128<true>);
+      },
+      [](int i) {
+        auto set = [](auto k, size_t sm) {
+          return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
+        };
+        return i == 0 ? set(k_gemm_i8_row_128x256<false>, kSmemWide) && set(k_gemm_i8_row_128x256<true>, kSmemWide) &&
+                            set(k_gemm_i8_row_hc_down_split<false>, kSmemDownSplit) &&
+                            set(k_gemm_i8_row_hc_down_split<true>, kSmemDownSplit)
+                      : set(k_gemm_i8_row_64x128<false>, kSmemNarrow) &&
+                            set(k_gemm_i8_row_64x128<true>, kSmemNarrow);
+      });
 }
 
 bool i8_row_repack_w_q8_0(const uint8_t* W, const uint16_t* w_scale, int N, int K, int8_t* W_out, float* w_row_scale,

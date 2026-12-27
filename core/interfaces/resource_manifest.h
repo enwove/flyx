@@ -119,7 +119,7 @@ struct ResourceObject {
   bool read_by_context = false;
   // ... unless a round's context step of them may wait for a later round that drafts (WeightBlock::context_may_wait):
   // where the backend keeps a round's taps for it (flyx_backend_abilities::context_kept_rows), the rounds that draft
-  // read them, and a round of no drafts once in so many rows.
+  // read them, and the rounds of no drafts once in so many of their rows (flyx_backend_abilities::context_read_rows).
   bool context_may_wait = false;
 };
 
@@ -421,6 +421,9 @@ struct ManifestRequest {
   int sub_rows = 0;         // layer-by-layer: rows of one sub-batch; 0: the pass's
   int64_t context = 0;      // KV positions the sessions holds at the end of the request (cap)
   int64_t pos_begin = 0;    // prefill: starting KV position for this pass (0 for fresh prompt; >0 for continuation chunks/turns)
+  // Prefill: where the prompt begins whose passes, up to this one, share its bind: the K/V spans also hold every
+  // position those passes read (a sliding window's earlier rows).  -1: this pass's own reads.
+  int64_t prompt_begin = -1;
   uint64_t session_id = 0;  // 0: primary/default session; >0: session id stamped onto ObjectScope::session objects
   int round_rows = 0;       // decode: rows of one round (width + 1)
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)

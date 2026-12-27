@@ -98,6 +98,10 @@ class PagePool {
   // Pre-create idle handles at load so serving makes zero cuMemCreate calls up to `bytes`.
   // Does not touch lent_bytes_ or peak_lent_bytes_.
   void prewarm(size_t bytes, VmmStats* stats = nullptr);
+  // Makes `bytes` of handles idle (free or at rest): the holder gives back what they lack first, as for
+  // acquire_granules, and the rest are created, refused past cap_bytes as acquire_granules is.  A caller about to make
+  // changes it cannot undo takes what a later acquire needs first, so that acquire finds them idle.
+  void reserve_idle(size_t bytes, VmmStats* stats = nullptr);
 
   // Release idle handles back to the driver until free_bytes() <= target_free_bytes.
   void trim(size_t target_free_bytes = 0, VmmStats* stats = nullptr);
@@ -147,6 +151,8 @@ class PagePool {
   // Has the holder give back what `need_bytes` past the idle handles (free or at rest) asks for (none held, or none
   // past them: no call).
   void ask_holder(size_t need_bytes, VmmStats* stats);
+  // One new handle, refused past cap_bytes_ as the driver refuses where memory is short.
+  uint64_t create_one_locked(VmmStats* stats);
 
   bool host_ = false;
   int device_ = 0;

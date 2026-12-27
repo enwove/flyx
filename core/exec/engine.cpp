@@ -46,6 +46,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
+#include "core/plan/file_fit.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pool_layout.h"
@@ -59,6 +60,37 @@
 namespace flyx {
 
 namespace {
+
+// Where --ple auto keeps a table it can read from its file (plan::auto_table_placement): whole in host memory where
+// that and the page-locked memory hold it beside every weight and the host memory the K/V may take (`host_kv`), so a
+// pass reads its rows there rather than from the file, else read from the file through its row cache.  On WDDM memory
+// the page-locked room the load leaves is not known before the open (on native Windows the device memory it allocates
+// counts against the commit limit page-locked memory comes from), so the table stays in its file there.
+int auto_file_table_placement(const flyx_model_desc& d, uint64_t table_bytes, const flyx_device_info& dev,
+                              const plan::FitRoom& room, uint64_t host_kv) {
+  if (plan::wddm_device_memory(os::gpu_memory_paged(), dev.reserve_floor)) return FLYX_PLE_DISK;
+  uint64_t total = 0;
+  for (int i = 0; i < d.n_weights; ++i)
+    for (const flyx_tensor_view* t : {d.weights[i].t, d.weights[i].scale, d.weights[i].scale2})
+      if (t) total += t->nbytes;
+  return plan::auto_table_placement({total, table_bytes, 0}, room, host_kv);
+}
+
+// The host memory the QSA layers' K/V takes where the backend hosts it (flyx_backend_api::qsa_host_bytes_per_position,
+// under the open's options and K/V format), for `sessions` sessions of `ctx` positions: none where the backend hosts no
+// QSA layer, all of it where it cannot size them.
+uint64_t qsa_host_kv_bytes(const flyx_backend_api& api, const flyx_model_desc& d, const char* options, int32_t kv_format,
+                           int ctx, int sessions) {
+  if (!api.qsa_host_bytes_per_position) return 0;
+  flyx_open_options o{};
+  o.options = options;
+  o.max_ctx = ctx;
+  o.kv_format = kv_format;
+  uint64_t per_position = 0;
+  if (api.qsa_host_bytes_per_position(&d, &o, &per_position) != 0) return UINT64_MAX;
+  const uint64_t positions = uint64_t(std::max(ctx, 1)) * uint64_t(std::max(sessions, 1));
+  return per_position > UINT64_MAX / positions ? UINT64_MAX : per_position * positions;
+}
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -247,7 +279,7 @@ void Engine::close_model() {
   }
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
-  context_kept_rows_ = 0;
+  context_read_rows_ = 0;
   draft_share_ = 1.0;
   draft_layouts_apart_ = false;
   draft_layouts_[0] = draft_layouts_[1] = {};
@@ -284,8 +316,7 @@ void apply_environment(EngineOptions* o) {
   if (o->activations.empty()) o->activations = os::getenv_str(env::kActivations);
   const std::string env_opts = os::getenv_str(env::kBackendOptions);
   if (!env_opts.empty()) o->backend_options = o->backend_options.empty() ? env_opts : env_opts + "," + o->backend_options;
-  if (!o->chat_native_given)
-    if (const auto v = os::env_bool(env::kChatNative)) o->chat_native = *v;
+  if (const auto v = os::env_bool(env::kChatNative)) o->chat_native = *v;
   if (!o->lookup_given)
     if (const auto v = os::env_bool(env::kLookup)) o->lookup = *v;
   if (!o->draft_trees_given)
@@ -295,8 +326,7 @@ void apply_environment(EngineOptions* o) {
     }
   if (!o->adaptive_given)
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
-  if (!o->learn_costs_given)
-    if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
+  if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
   if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
@@ -746,7 +776,7 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
 
   // The drafters' weights where the placement keeps them (plan::price_drafter_reads): every round reads those their
   // context step reads, a plain or a lookup round too, but those whose context step may wait where the backend keeps
-  // the taps (context_kept_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
+  // the taps (context_read_rows_): a round of no drafts reads them once in so many of its rows.  A drafted round reads
   // every part in each of its steps, and each step the routed experts of a drafter's own expert layer (an MTP's) it
   // touches.
   // A manifest with none (a drafter whose weights the target's description holds): its MoE MTP's from the
@@ -780,8 +810,8 @@ Engine::LayoutRoundPrices Engine::price_layout_rounds(const plan::UnifiedPlan& d
   };
 
   auto undrafted_context_ms = [&](int rows) {
-    if (context_kept_rows_ <= 0) return drafter.context_ms;
-    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_kept_rows_);
+    if (context_read_rows_ <= 0) return drafter.context_ms;
+    return drafter.context_ms - drafter.waiting_ms + drafter.waiting_ms * double(rows) / double(context_read_rows_);
   };
   LayoutRoundPrices out;
   for (size_t i = 0; i < plans_.widths.size(); ++i) {
@@ -958,7 +988,7 @@ bool Engine::time_load_rounds(std::string* err) {
                                               plain_round(), scratch_keep_, &scratch_short_)) {
     return round_refused(rc, err);
   }
-  // A round can find the device's context failed with no status saying so here: a round whose failure keeps its
+  // A round can find the device lost with no status saying so here: a round whose failure keeps its
   // stand-in passes on its own status.  Nothing more runs on such a device.
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts).
@@ -1689,13 +1719,15 @@ void Engine::note_graph_sessions() {
 }
 
 plan::RuntimeStateSnapshot::GraphRoom Engine::graph_room_state(size_t sessions) const {
-  const flyx_seq_size& size = full_session_.size;
+  const exec::CommittedSessionBills bills = committed_session_bills();
+  const uint64_t graph_device = bills.known ? bills.graph_device : full_session_.size.graph_device;
+  const uint64_t graph_batch_device = bills.known ? bills.graph_batch_device : full_session_.size.graph_batch_device;
   const uint64_t n = std::max<uint64_t>(sessions, uint64_t(std::max(1, sessions_.committed())));
   plan::RuntimeStateSnapshot::GraphRoom room;
-  room.own = n * size.graph_device;
-  room.batch = n * size.graph_batch_device;
-  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * size.graph_device;
-  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * size.graph_batch_device;
+  room.own = n * graph_device;
+  room.batch = n * graph_batch_device;
+  room.own_taken = uint64_t(std::max(0, graph_own_sessions_most_.load())) * graph_device;
+  room.batch_taken = uint64_t(std::max(0, graph_batch_sessions_most_.load())) * graph_batch_device;
   return room;
 }
 
@@ -2221,6 +2253,45 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (kv_default) opt_.kv = kv_flag_of(initial_kv);
 
   const auto* ple = interfaces::ple_table(file_);
+  const uint64_t ple_host_room =
+      plan::ple_host_room(os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
+  // Auto keeps a table with no file to read whole on the host, and one it can read where auto_file_table_placement
+  // says (DISK reads rows through a row cache of ple_hot_bytes, none at 0).
+  int ple_placement = opt_.ple_placement;
+  if (ple && ple_placement == FLYX_PLE_AUTO && !ple->read_at) {
+    ple_placement = FLYX_PLE_HOST;
+  } else if (ple && ple_placement == FLYX_PLE_AUTO) {
+    plan::FitRoom room;
+    room.host = ple_host_room;
+    room.ple_hot_bytes = opt_.ple_hot_bytes;
+    // What the load may pin: --backend-opt pinned_host_mb where given, never more than the backend says the process
+    // may still pin, and none where it cannot tell and nothing is given.
+    uint64_t pinned_usage = 0, pinned_cap = 0;
+    const bool pinned_known = host_pinned(&pinned_usage, &pinned_cap);
+    if (placement_.pinned_host_mb >= 0)
+      room.pinned = std::min<uint64_t>(uint64_t(placement_.pinned_host_mb), UINT64_MAX >> 20) << 20;
+    else if (!pinned_known)
+      room.pinned = 0;
+    if (pinned_known && pinned_cap)
+      room.pinned = std::min(room.pinned, pinned_cap - std::min(pinned_cap, pinned_usage));
+    // The host memory the K/V may take after the open, as the options plan it: --kv-ram's bytes, which bound the host
+    // K/V of every session; else what the load leaves, where positions past --kv-gpu go to host memory (--kv-ram auto)
+    // or a context read through its low-bit copy keeps its exact K/V there (--kv-method strata, or auto's switch set
+    // inside the context); else, unless --kv-ram 0 keeps every position on the GPU, the K/V of the QSA layers the
+    // backend may host, for every session the load holds at the whole context.  Not counted: the K/V a layout puts in
+    // host memory where a context's K/V outgrows the GPU on its own, which only the open sizes.
+    const bool kv_tier_on_host = tiers.gpu >= 0 && tiers.gpu < target_ctx && tiers.ram < 0;
+    const bool kv_copy_read = tiers.force_indexed(target_ctx).value_or(false);
+    uint64_t host_kv = 0;
+    if (tiers.ram > 0)
+      host_kv = uint64_t(tiers.ram);
+    else if (kv_tier_on_host || kv_copy_read)
+      host_kv = UINT64_MAX;
+    else if (tiers.ram != 0)
+      host_kv = qsa_host_kv_bytes(*api_, model_->desc(), clean_backend_opts.c_str(), int32_t(opt_.kv_format()),
+                                  target_ctx, sessions_.limit() > 0 ? sessions_.limit() : kDefaultSessions);
+    ple_placement = auto_file_table_placement(model_->desc(), ple->nbytes, device_, room, host_kv);
+  }
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (unified_manifest_load_) {
@@ -2231,20 +2302,19 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
     if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
       open_text += ",qsa_rows_cap=0";
+    // A table auto keeps in host memory but the backend finds no page-locked room for at bind is read from its file, as
+    // auto places one past the page-locked room, rather than copied whole into pageable memory (--ple host's copy).
+    if (ple && ple->read_at && opt_.ple_placement == FLYX_PLE_AUTO && ple_placement == FLYX_PLE_HOST &&
+        interfaces::backend_opt_get(open_text, "ple_unpinned").empty())
+      open_text += ",ple_unpinned=file";
   }
   flyx_open_options open_oo{};
   open_oo.options = open_text.c_str();
   open_oo.max_ctx = target_ctx;
   open_oo.verbose = opt_.verbose;
-  open_oo.ple_placement = opt_.ple_placement;
+  open_oo.ple_placement = ple_placement;
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
-  open_oo.ple_host_room = plan::ple_host_room(
-      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
-  // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
-  // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file
-  // to read stays whole on the host.
-  if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
-    open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+  open_oo.ple_host_room = ple_host_room;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
   open_oo.auto_from = tiers.open_auto_from();
   open_oo.kv_format = int32_t(opt_.kv_format());
@@ -2302,7 +2372,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
   if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0)
-    context_kept_rows_ = ab.context_kept_rows;
+    context_read_rows_ = ab.context_read_rows;
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -2344,6 +2414,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
   decode_shape_.round_width = compute_unified_decode_round_width();
+  decode_shape_.lookup_width = 0;
+  for (const int k : plans_.given_widths)
+    if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
 
   // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
@@ -3573,11 +3646,23 @@ void Engine::clear_unified_runtime() {
   unified_planner_.clear_cache();
   plan_allocator_.clear();
   backend_weight_bytes_by_key_.clear();
+  {
+    std::lock_guard<std::mutex> lock(workspace_floors_mu_);
+    workspace_floors_.clear();
+  }
   unified_manifest_ready_ = false;
   invalidate_session_bills();
 }
 
-interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
+std::optional<interfaces::ResourceManifest> Engine::build_adjusted_manifest_quoted(
+    const interfaces::ManifestRequest& req) const {
+  bool unquoted = false;
+  interfaces::ResourceManifest m = adjusted_manifest(req, &unquoted);
+  if (unquoted) return std::nullopt;
+  return m;
+}
+
+interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::ManifestRequest& req, bool* unquoted) const {
   if (!model_) return {};
   interfaces::ManifestGenOptions opts{};
   opts.force_q8_workspace = exec::draft_needs_q8_workspace(
@@ -3594,19 +3679,43 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
   // no hook (or no open model to ask) leaves the manifest as generated, and a refusal is the manifest's refusal.
   if (bm_ && flyx_backend_has_prefill_workspace_minimum(api_)) {
     const exec::PrefillWorkspaceMinimumFn minimum =
-        [this](int32_t rows, int32_t enclosing_rows, int32_t step_kind, uint64_t* out_bytes) {
-          return api_->prefill_workspace_minimum(bm_, rows, enclosing_rows, step_kind, out_bytes);
+        [this, unquoted](int32_t rows, int32_t enclosing_rows, int32_t step_kind, uint64_t* out_bytes) {
+          const std::tuple<int32_t, int32_t, int32_t> key{rows, enclosing_rows, step_kind};
+          {
+            std::lock_guard<std::mutex> lock(workspace_floors_mu_);
+            if (const auto it = workspace_floors_.find(key); it != workspace_floors_.end()) {
+              *out_bytes = it->second;
+              return 0;
+            }
+          }
+          if (unquoted) {
+            *unquoted = true;
+            return -1;
+          }
+          const int rc = api_->prefill_workspace_minimum(bm_, rows, enclosing_rows, step_kind, out_bytes);
+          if (rc == 0) {
+            std::lock_guard<std::mutex> lock(workspace_floors_mu_);
+            workspace_floors_.emplace(key, *out_bytes);
+          }
+          return rc;
         };
     std::string why;
     if (!exec::apply_prefill_workspace_minimums(m, bound, minimum, &why)) {
+      // A quoted build calls no backend: it leaves a refusal to the caller's own build, which gives the backend's
+      // message with it.
+      if (unquoted) {
+        *unquoted = true;
+        return {};
+      }
       const char* detail = api_->last_error ? api_->last_error() : nullptr;
       // A refusal states no objects or steps (resource_manifest.h): return only the refusal, never the generated
       // manifest stamped with it, so nothing prices, walks or publishes the refused shape's data.
       return exec::refused_manifest(why + (detail && *detail ? std::string(": ") + detail : std::string()));
     }
   }
-  // The bytes the backend bound for an object where they exceed the model's (a weight's padded layout), its uses' read
-  // and in-place bytes scaled with them.
+  // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
+  // smaller when adapters are carved outside paged slabs or weights are natively packed), its uses' read and in-place
+  // bytes scaled with them.
   auto take_backend_bytes = [this](interfaces::ResourceManifest& m) {
     if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return;
     std::vector<uint64_t> old_bytes(m.objects.size(), 0);
@@ -3616,7 +3725,10 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       old_bytes[i] = o.bytes;
       const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
       auto it = backend_weight_bytes_by_key_.find(k);
-      const bool exact = (o.kind == interfaces::ObjectKind::drafter_weights);
+      const bool exact = o.kind == interfaces::ObjectKind::embed_weights ||
+                         o.kind == interfaces::ObjectKind::head_weights ||
+                         o.kind == interfaces::ObjectKind::dense_weights ||
+                         o.kind == interfaces::ObjectKind::drafter_weights;
       if (it != backend_weight_bytes_by_key_.end() &&
           (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
         o.bytes = it->second;
@@ -3659,15 +3771,33 @@ bool Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
   for (size_t i = 0; i < n; ++i) {
     const auto& fo = flat.objects[i];
     if (actual_bytes[i] == 0) continue;
-    const bool exact = (fo.kind == FLYX_RES_OBJ_DRAFTER_WEIGHTS);
-    if (!exact && actual_bytes[i] <= fo.bytes) continue;
-    if (exact && actual_bytes[i] == fo.bytes) continue;
+    const bool exact = fo.kind == FLYX_RES_OBJ_EMBED_WEIGHTS || fo.kind == FLYX_RES_OBJ_HEAD_WEIGHTS ||
+                       fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS || fo.kind == FLYX_RES_OBJ_DRAFTER_WEIGHTS;
     const uint64_t k = fo.key;
     if (k == 0) continue;
+    if (!exact) {
+      if (actual_bytes[i] <= fo.bytes) continue;
+      uint64_t& slot = backend_weight_bytes_by_key_[k];
+      if (actual_bytes[i] > slot) {
+        slot = actual_bytes[i];
+        changed = true;
+      }
+      continue;
+    }
+    // Keep existing entries synchronized if a later probe reports actual_bytes[i] == fo.bytes after an earlier
+    // probe recorded a different size for the same key.
+    if (actual_bytes[i] == fo.bytes) {
+      if (auto it = backend_weight_bytes_by_key_.find(k);
+          it != backend_weight_bytes_by_key_.end() && it->second != actual_bytes[i]) {
+        it->second = actual_bytes[i];
+        changed = true;
+      }
+      continue;
+    }
     uint64_t& slot = backend_weight_bytes_by_key_[k];
-    if (exact || actual_bytes[i] > slot) {
-      if (slot != actual_bytes[i]) changed = true;
+    if (slot != actual_bytes[i]) {
       slot = actual_bytes[i];
+      changed = true;
     }
   }
   return changed;
@@ -3817,6 +3947,9 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     return std::nullopt;
   };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
+  ctx.build_manifest_ahead = [this](const interfaces::ManifestRequest& mr) {
+    return build_adjusted_manifest_quoted(mr);
+  };
   ctx.reusable_tree_manifest = model_ && model_->model_tree();
   return ctx;
 }
@@ -3905,6 +4038,16 @@ void Engine::clear_active_decode_heat() {
 bool Engine::ingest_router_hits(bool is_decode, bool mid_decode, int pass_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  // A decode on a layout with every expert on the device moves none: its routes come off the counters (the next
+  // prompt's reading is its own) and shift no heat; nor do the routes a mid-decode check took in while the reply's
+  // layout lacked experts (a decode budget grows where another session lets go of memory), which left in the table
+  // would weigh in the next prompt's layout.
+  if (is_decode && plan_allocator_.keeps_every_expert()) {
+    (void)read_router_hits(/*commit=*/true);
+    const uint64_t version = expert_heat_.version();
+    expert_heat_.clear_active_decode();
+    return expert_heat_.version() != version;
+  }
   const double ingest_t0 = os::now_ms();
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {
@@ -3967,7 +4110,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.force_kv_indexed = kv_config_.force_indexed(opt_.max_ctx);
   wb.kv_indexer = kv_config_.indexer;
   wb.speculation = has_drafter();
-  wb.context_kept_rows = context_kept_rows_;
+  wb.context_read_rows = context_read_rows_;
   // A sequential drafter's round runs a step a draft; a block drafter's, one pass.
   for (int d = 0; wb.speculation && d < model_->drafters(); ++d)
     if (model_->drafts_sequentially(d)) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.round_width);

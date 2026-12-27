@@ -330,15 +330,16 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                        l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}),
                   /*read_by_ctx=*/false);
       }
-      // Selector codebooks (sel_pred + sel_succ): accessed only in draft selector_walk/selector_tree (1 pred row +
-      // sel_topk succ rows per draft step), never in prefill context.  Splitting them into their own decode-only part
-      // with sparse_read_bytes_per_step lets the planner keep them GPU-resident when VRAM is ample and place them in
-      // pinned host_read when VRAM is tight.
+      // Selector codebooks (sel_pred + sel_succ): read only by a draft round's selector walk or tree, never in prefill
+      // context.  Splitting them into their own decode-only part with sparse_read_bytes_per_step lets the planner
+      // keep them GPU-resident when VRAM is ample and place them in pinned host_read when VRAM is tight.
       if (has_selector_codebooks) {
         DrafterWeightPart cb =
             make_header(b, "DFlash2 selector codebooks", sum({df.sel_pred, df.sel_succ}), /*read_by_ctx=*/false);
-        // k_selector_walk / k_selector_tree always store and read sel_pred and sel_succ as bf16 [vocab, sel_rank]:
-        // each draft step touches 1 pred row and sel_topk succ rows.
+        // sel_pred and sel_succ are bf16 [vocab, sel_rank].  Read in place from host memory, a draft step reads 1
+        // pred row and sel_topk succ rows of them, the price below; on the device a backend may read rows more than
+        // once (the CUDA backend's walk that scores every step's pairs at once, which takes codebooks on the device
+        // alone).
         const uint64_t row_bytes = uint64_t(df.sel_rank) * sizeof(uint16_t);
         const uint64_t pred_row = (df.sel_pred >= 0 && bytes(df.sel_pred) > 0) ? row_bytes : 0;
         const uint64_t succ_row = (df.sel_succ >= 0 && bytes(df.sel_succ) > 0) ? row_bytes : 0;
@@ -404,11 +405,12 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
   // keeps only the last ring of a prefill pass's rows, so the manifest may size the pass's taps by that ring.
   bool window_ctx_only = true;
   int window_ctx = 0;
-  // A drafter cache as the description states it: DFlash2's and DSpine's layers stacked in one state, a DSpark layer's
-  // its own; its part the state's drafter ordinal, the owner index of its paged planes.
-  auto add_kv = [&](int state, int n_kv, int head_dim, int window, int layers) {
+  // A drafter cache as the description states it: DFlash2's and DSpine's layers stacked in one state (honoring
+  // req.kv_format), a DSpark layer's binary16 its own; its part the state's drafter ordinal, the owner index of its
+  // paged planes.
+  auto add_kv = [&](int state, int n_kv, int head_dim, int window, int layers, bool allow_scaled) {
     common::ModelTreeBuilder::add_drafter_kv_state(dr, n_kv, head_dim, window, layers,
-                                                   interfaces::drafter_kv_ordinal(d, state));
+                                                   interfaces::drafter_kv_ordinal(d, state), allow_scaled);
   };
   auto merge_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int layers, int top_k, int vocab) {
     any = true;
@@ -427,7 +429,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       const auto& df = blk.dflash2;
       merge_dims(df.hidden, df.n_heads, df.n_kv, df.head_dim, df.inter, df.layers, df.block, vocab_out);
       stage_taps = std::max(stage_taps, df.n_taps);
-      add_kv(df.kv, df.n_kv, df.head_dim, df.window, df.layers);
+      add_kv(df.kv, df.n_kv, df.head_dim, df.window, df.layers, /*allow_scaled=*/true);
       if (df.window > 0 && df.layers > 0) window_ctx = std::max(window_ctx, df.window);
       else window_ctx_only = false;
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
@@ -435,7 +437,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       window_ctx_only = false;
       merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block, vocab_out);
       stage_taps = std::max(stage_taps, sp.n_taps);
-      add_kv(sp.kv, sp.n_kv, sp.head_dim, sp.window, sp.layers);
+      add_kv(sp.kv, sp.n_kv, sp.head_dim, sp.window, sp.layers, /*allow_scaled=*/true);
     } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
       const auto& e = blk.eagle4;
       window_ctx_only = false;
@@ -491,7 +493,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
       for (int i = 0; i < sp.layers; ++i) {
         const flyx_dspark_layer_block& y = d.blocks[sp.first_layer + i].dspark_layer;
-        add_kv(y.kv, sp.n_kv, sp.head_dim, y.window, 1);
+        add_kv(y.kv, sp.n_kv, sp.head_dim, y.window, 1, /*allow_scaled=*/false);
       }
     }
   }

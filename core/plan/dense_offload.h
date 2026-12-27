@@ -141,10 +141,13 @@ struct DenseChoiceRequest {
   // rest_ring_cost_ms, two slots of the largest CPU object's rest, when it runs an MLP on the CPU.
   double arena_cost_ms = 0.0;
   double rest_ring_cost_ms = 0.0;
-  // Uncaptured per-round kernel launch overhead paid whenever a choice streams dense weights or runs dense MLPs on
-  // the CPU (which disables CUDA round graphs and on-device adaptive stopping); 0 when every overflow object stays
-  // host_read or on a CPU-only backend.
+  // Per-round graph launch overhead whenever a choice streams dense weights or runs dense MLPs on the CPU:
+  // - graph_loss_ms: flat ungraphed launch penalty when round graphs are disabled (e.g., pageable expert staging
+  //   active, or a backend without segmented round graphs); 0 when segmented round graphs are active or on CPU.
+  // - segment_launch_ms: per-extra-segment launch overhead under segmented CUDA graphs (1 extra segment per streamed
+  //   ring entry, plus 2 per CPU-MLP cut: its attention segment and trailing resume after eager CPU MLP).
   double graph_loss_ms = 0.0;
+  double segment_launch_ms = 0.0;
   bool allow_auto_cpu = false;     // WorkBatch::allow_host_compute
   bool force_cpu = false;          // WorkBatch::force_host_compute
   bool force_streamed = false;     // every object not forced onto the CPU streamed (RuntimeStateSnapshot::decode_stream_all)

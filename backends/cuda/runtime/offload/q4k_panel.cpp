@@ -420,8 +420,63 @@ void q4k_panel_gemm_cuda_exact_mt(const Q4KPanelMatrix& W, const Q8CudaSB* const
   });
 }
 
-Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_bytes) {
+namespace {
+
+template <class RunGemm>
+Q4KPanelRates measure_q4k_rates_common(int rows, size_t raw_bytes, int hidden, CpuIsa limit, bool transpose,
+                                       RunGemm&& run_gemm) {
+  constexpr int kBatch = kQ4KPanelMaxM;
+  const int n_sb = hidden / 256;
+  std::vector<float> xs(size_t(kBatch) * size_t(hidden));
+  for (int m = 0; m < kBatch; ++m)
+    for (int k = 0; k < hidden; ++k)
+      xs[size_t(m) * size_t(hidden) + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
+  std::vector<Q8CudaSB> a_buf(size_t(kBatch) * size_t(n_sb));
+  const Q8CudaSB* a_ptrs[kBatch];
+  for (int m = 0; m < kBatch; ++m) {
+    quantize_q8_cuda(xs.data() + size_t(m) * size_t(hidden), a_buf.data() + size_t(m) * size_t(n_sb), hidden, limit);
+    a_ptrs[m] = a_buf.data() + size_t(m) * size_t(n_sb);
+  }
+  std::vector<Q8CudaT8> t_buf;
+  if (transpose) {
+    t_buf.resize(q4k_rows_transposed_blocks(kBatch, hidden));
+    q4k_rows_transpose(a_ptrs, kBatch, hidden, t_buf.data());
+  }
+  auto best_of_3 = [](auto&& fn) {
+    double best_s = 0.0;
+    for (int pass = 0; pass < 4; ++pass) {
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      if (pass > 0 && (best_s == 0.0 || s < best_s)) best_s = s;
+    }
+    return best_s;
+  };
   Q4KPanelRates out{};
+  // 1. Cold-DRAM M=1 raw Q4_K streaming bandwidth (GB/s): best of 3 timed passes after 1 warmup.
+  std::vector<float> y(size_t(rows), 0.f);
+  const double best_bw_s = best_of_3([&] { run_gemm(a_ptrs, nullptr, 1, y.data()); });
+  if (best_bw_s > 0.0) out.bw_gbs = double(raw_bytes) / best_bw_s / 1e9;
+  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
+  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
+  std::vector<float> y_batch;
+  try {
+    y_batch.assign(size_t(kBatch) * size_t(rows), 0.f);
+  } catch (const std::bad_alloc&) {
+    return out;
+  }
+  const Q8CudaT8* t_ptr = transpose ? t_buf.data() : nullptr;
+  const double best_comp_s = best_of_3([&] { run_gemm(a_ptrs, t_ptr, kBatch, y_batch.data()); });
+  const double total_flops = 2.0 * double(rows) * double(kBatch) * double(hidden);
+  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
+  volatile float keep = y[0] + y_batch[0];
+  (void)keep;
+  return out;
+}
+
+}  // namespace
+
+Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_bytes) {
   threads = std::max(1, threads);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   constexpr int kHidden = 2048;
@@ -437,7 +492,7 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
   try {
     mat.allocate_panels();
   } catch (const std::bad_alloc&) {
-    return out;
+    return {};
   }
 
   ColdPool pool(threads, 200);
@@ -465,52 +520,14 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
     else init_range(0);
   }
 
-  constexpr int kBatch = kQ4KPanelMaxM;
-  std::vector<float> xs(size_t(kBatch) * kHidden);
-  for (int m = 0; m < kBatch; ++m)
-    for (int k = 0; k < kHidden; ++k) xs[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
-  std::vector<Q8CudaSB> a_buf(size_t(kBatch) * kNSB);
-  const Q8CudaSB* a_ptrs[kBatch];
-  for (int m = 0; m < kBatch; ++m) {
-    quantize_q8_cuda(xs.data() + size_t(m) * kHidden, a_buf.data() + size_t(m) * kNSB, kHidden, limit);
-    a_ptrs[m] = a_buf.data() + size_t(m) * kNSB;
-  }
-
-  // 1. Cold-DRAM M=1 raw Q4_K streaming bandwidth (GB/s): best of 3 timed passes after 1 warmup.
-  std::vector<float> y(size_t(mat.rows), 0.f);
-  double best_bw_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    q4k_panel_gemm_cuda_exact_mt(mat, a_ptrs, 1, y.data(), mat.rows, &pool, isa);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_bw_s == 0.0 || s < best_bw_s)) best_bw_s = s;
-  }
-  if (best_bw_s > 0.0) out.bw_gbs = double(mat.raw_bytes()) / best_bw_s / 1e9;
-
-  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
-  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
-  std::vector<float> y_batch;
-  try {
-    y_batch.assign(size_t(kBatch) * size_t(mat.rows), 0.f);
-  } catch (const std::bad_alloc&) {
-    return out;
-  }
-  double best_comp_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    q4k_panel_gemm_cuda_exact_mt(mat, a_ptrs, kBatch, y_batch.data(), mat.rows, &pool, isa);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
-  }
-  const double total_flops = 2.0 * double(mat.rows) * double(kBatch) * double(kHidden);
-  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
-  volatile float keep = y[0] + y_batch[0];
-  (void)keep;
-  return out;
+  return measure_q4k_rates_common(
+      mat.rows, mat.raw_bytes(), kHidden, limit, /*transpose=*/false,
+      [&](const Q8CudaSB* const* a, const Q8CudaT8*, int M, float* y) {
+        q4k_panel_gemm_cuda_exact_mt(mat, a, M, y, mat.rows, &pool, isa);
+      });
 }
 
 Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_bytes) {
-  Q4KPanelRates out{};
   threads = std::max(1, threads);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   constexpr int kHidden = 2048;
@@ -523,7 +540,7 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
   try {
     W.resize(size_t(n_rows) * kRowBytes);
   } catch (const std::bad_alloc&) {
-    return out;
+    return {};
   }
   ColdPool pool(threads, 200);
   const auto run = [&](int n, const std::function<void(int)>& fn) {
@@ -544,58 +561,15 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
       }
   });
 
-  constexpr int kBatch = 8;
-  std::vector<float> xs(size_t(kBatch) * kHidden);
-  for (int m = 0; m < kBatch; ++m)
-    for (int k = 0; k < kHidden; ++k) xs[size_t(m) * kHidden + size_t(k)] = 0.0625f * float(((m * 7 + k) & 15) - 8);
-  std::vector<Q8CudaSB> a_buf(size_t(kBatch) * kNSB);
-  const Q8CudaSB* a_ptrs[kBatch];
-  for (int m = 0; m < kBatch; ++m) {
-    quantize_q8_cuda(xs.data() + size_t(m) * kHidden, a_buf.data() + size_t(m) * kNSB, kHidden, limit);
-    a_ptrs[m] = a_buf.data() + size_t(m) * kNSB;
-  }
-  std::vector<Q8CudaT8> t_buf(q4k_rows_transposed_blocks(kBatch, kHidden));
-  q4k_rows_transpose(a_ptrs, kBatch, kHidden, t_buf.data());
-
-  // 1. Cold-DRAM M=1 raw Q4_K streaming bandwidth (GB/s): best of 3 timed passes after 1 warmup.
-  std::vector<float> y(size_t(n_rows), 0.f);
-  double best_bw_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    run(n_pieces, [&](int p) {
-      const int r0 = p * kPiece;
-      q4k_rows_cuda_exact(W.data(), kRowBytes, kHidden, a_ptrs, nullptr, 1, y.data(), size_t(n_rows), r0,
-                          std::min(n_rows, r0 + kPiece), isa);
-    });
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_bw_s == 0.0 || s < best_bw_s)) best_bw_s = s;
-  }
-  if (best_bw_s > 0.0) out.bw_gbs = double(W.size()) / best_bw_s / 1e9;
-
-  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
-  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
-  std::vector<float> y_batch;
-  try {
-    y_batch.assign(size_t(kBatch) * size_t(n_rows), 0.f);
-  } catch (const std::bad_alloc&) {
-    return out;
-  }
-  double best_comp_s = 0.0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto t0 = std::chrono::steady_clock::now();
-    run(n_pieces, [&](int p) {
-      const int r0 = p * kPiece;
-      q4k_rows_cuda_exact(W.data(), kRowBytes, kHidden, a_ptrs, t_buf.data(), kBatch, y_batch.data(), size_t(n_rows),
-                          r0, std::min(n_rows, r0 + kPiece), isa);
-    });
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    if (pass > 0 && (best_comp_s == 0.0 || s < best_comp_s)) best_comp_s = s;
-  }
-  const double total_flops = 2.0 * double(n_rows) * double(kBatch) * double(kHidden);
-  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
-  volatile float keep = y[0] + y_batch[0];
-  (void)keep;
-  return out;
+  return measure_q4k_rates_common(
+      n_rows, W.size(), kHidden, limit, /*transpose=*/true,
+      [&](const Q8CudaSB* const* a, const Q8CudaT8* T, int M, float* y) {
+        run(n_pieces, [&](int p) {
+          const int r0 = p * kPiece;
+          q4k_rows_cuda_exact(W.data(), kRowBytes, kHidden, a, T, M, y, size_t(n_rows), r0,
+                              std::min(n_rows, r0 + kPiece), isa);
+        });
+      });
 }
 
 float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaSB* a, int cols) {

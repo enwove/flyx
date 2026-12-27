@@ -252,6 +252,12 @@ bool capture(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaGraph_t* out, Gr
   Nodes prev;
   const bool drafted = p->stop_mode == FLYX_STOP_BLOCK ? capture_block_draft(g, r, ver, &prev)
                                                          : capture_step_draft(g, r, ver, &prev);
+  // The fold the round before it left (Pass::fold_ahead), beside the drafting, done before any verify branch.
+  if (drafted && r.ps.fold_ahead) {
+    Nodes fold_nodes;
+    if (!g.capture_into(g.root, {}, [&] { fold_left(s, s->st); }, &fold_nodes)) return false;
+    prev.insert(prev.end(), fold_nodes.begin(), fold_nodes.end());
+  }
   // Row 0's token (P->anchor) and n-gram history window are already known before drafting runs: prefetch row 0's
   // off-device PLE pages in parallel with drafting so only rows 1..decided-1 remain when drafting finishes.
   bool anchor_prefetched = false;

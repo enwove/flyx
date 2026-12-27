@@ -99,7 +99,7 @@ const Q8Set* q8_avx512_vnni();
 void quantize_q8_0_avx2(const float* x, ColdQ8* out, int groups);
 
 // cold_dot_avx2.cpp and cold_dot_avx512.cpp.
-void round_groups_avx2(const float* input, ColdQ8* bytes, float* floats, int cols);
+void round_groups_avx2(const float* input, ColdQ8* bytes, int cols);
 FloatKernels float_avx2(int dtype);    // every cold_float_kernel type (cols a multiple of 8)
 FloatKernels float_avx512(int dtype);  // NVFP4, Q2_0, MXFP4, IQ4_NL (cols a multiple of 64)
 QuantKernels iq_avx2(int dtype);       // IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS against ColdQ8

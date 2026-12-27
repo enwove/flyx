@@ -2,6 +2,7 @@
 // Unit tests for flyx-server HTTP security guards: DNS rebinding Host validation, proxy forwarding isolation,
 // keyless LAN management scoping, local-or-keyed restriction (POST /v1/hub/config), and Windows UNC/device path guards.
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -258,6 +259,13 @@ void test_dns_rebinding_and_lan_hosts() {
     check(!browser_request_safe(loop_s, rebind), "loopback DNS rebinding Host is refused by browser_request_safe");
     auto good = make_req("127.0.0.1", "127.0.0.1", 8080, "localhost:8080", "http://localhost:8080", "same-origin");
     check(browser_request_safe(loop_s, good), "loopback localhost Host passes browser_request_safe");
+    // Cross-site navigations to / and removed /dashboard routes are rejected (no page_visit bypass).
+    for (const char* p : {"/", "/dashboard", "/dashboard/"}) {
+      auto nav = make_req("127.0.0.1", "127.0.0.1", 8080, "127.0.0.1:8080", "", "cross-site");
+      nav.path = p;
+      nav.set_header("Sec-Fetch-Mode", "navigate");
+      check(!browser_request_safe(loop_s, nav), std::string("cross-site navigate to ") + p + " is rejected");
+    }
   }
   {
     // With API key configured, custom reverse-proxy Host domain is permitted (key protects the endpoint).
@@ -815,31 +823,6 @@ void test_error_envelopes() {
         "send_anthropic_error: an error event of type and message");
 }
 
-void test_gzip_embedded() {
-  check(accepts_gzip("gzip"), "accepts_gzip plain gzip");
-  check(accepts_gzip("br, deflate, GZIP;q=0.5"), "accepts_gzip case-insensitive with nonzero q");
-  check(accepts_gzip("deflate, gzip ; q=1.0"), "accepts_gzip whitespace around q");
-  check(!accepts_gzip(""), "accepts_gzip rejects empty");
-  check(!accepts_gzip("br, deflate, zstd"), "accepts_gzip rejects absent gzip");
-  check(!accepts_gzip("x-gzip2, br"), "accepts_gzip rejects partial token");
-  check(!accepts_gzip("gzip;q=0, deflate"), "accepts_gzip rejects q=0");
-  check(!accepts_gzip("gzip;q=0.000"), "accepts_gzip rejects q=0.000");
-
-  // RFC 1952 gzip of "hello flyx dashboard" (20 bytes, level 9, zero MTIME, OS=0xff).
-  static const unsigned char kHelloGz[] = {
-      0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x48, 0xcb,
-      0xa9, 0xac, 0x50, 0x48, 0x49, 0x2c, 0xce, 0x48, 0xca, 0x4f, 0x2c, 0x4a, 0x01, 0x00, 0xed, 0xb7, 0x39, 0x22,
-      0x14, 0x00, 0x00, 0x00};
-  std::string out;
-  check(gunzip_embedded(kHelloGz, sizeof(kHelloGz), 20, &out) && out == "hello flyx dashboard",
-        "gunzip_embedded inflates valid RFC 1952 stream");
-  std::vector<unsigned char> bad_crc(kHelloGz, kHelloGz + sizeof(kHelloGz));
-  bad_crc[bad_crc.size() - 8] ^= 0x01;
-  check(!gunzip_embedded(bad_crc.data(), bad_crc.size(), 20, &out), "gunzip_embedded rejects corrupted CRC32");
-  check(!gunzip_embedded(kHelloGz, sizeof(kHelloGz), 19, &out), "gunzip_embedded rejects mismatched raw_size");
-  check(!gunzip_embedded(kHelloGz, 10, 20, &out), "gunzip_embedded rejects truncated stream");
-}
-
 void test_classify_job_error() {
   using K = ClassifiedJobError::Kind;
   {
@@ -928,6 +911,117 @@ void test_conversation_id() {
         "messages conversation_id length-separates opaque session and agent ids");
 }
 
+void test_parse_int32_and_token_array() {
+  using flyx::ojson;
+  int32_t v = -99;
+  check(parse_int32_value(ojson(0), &v) && v == 0, "parse_int32_value accepts 0");
+  check(parse_int32_value(ojson(-1), &v) && v == -1, "parse_int32_value accepts -1");
+  check(parse_int32_value(ojson(INT32_MAX), &v) && v == INT32_MAX, "parse_int32_value accepts INT32_MAX");
+  check(parse_int32_value(ojson(INT32_MIN), &v) && v == INT32_MIN, "parse_int32_value accepts INT32_MIN");
+  check(parse_int32_value(ojson(static_cast<uint64_t>(INT32_MAX)), &v) && v == INT32_MAX,
+        "parse_int32_value accepts unsigned INT32_MAX");
+  for (const ojson& bad : {ojson(true), ojson(false), ojson(nullptr), ojson("1"), ojson(1.5), ojson::array(),
+                           ojson::object(), ojson(static_cast<uint64_t>(INT32_MAX) + 1ULL), ojson(UINT64_MAX),
+                           ojson(static_cast<int64_t>(INT32_MIN) - 1), ojson(static_cast<int64_t>(INT32_MAX) + 1)}) {
+    check(!parse_int32_value(bad, &v), "parse_int32_value rejects " + bad.dump());
+  }
+
+  std::vector<int32_t> toks;
+  std::string err;
+  check(parse_token_array(ojson::array({0, 5, INT32_MAX}), "prompt_tokens", 0, &toks, &err) &&
+            toks == std::vector<int32_t>({0, 5, INT32_MAX}),
+        "parse_token_array parses valid non-negative int32 token array");
+  err.clear();
+  check(!parse_token_array(ojson::array(), "prompt_tokens", 0, &toks, &err) &&
+            err == "prompt_tokens must be a non-empty array of non-negative integers",
+        "parse_token_array rejects empty array");
+  err.clear();
+  check(!parse_token_array(ojson("abc"), "prompt_tokens", 0, &toks, &err) &&
+            err == "prompt_tokens must be a non-empty array of non-negative integers",
+        "parse_token_array rejects non-array");
+  err.clear();
+  check(!parse_token_array(ojson::array({1, 2, 3}), "toks", 2, &toks, &err) &&
+            err == "toks exceeds maximum length of 2",
+        "parse_token_array enforces max_len");
+  for (const ojson& bad_arr : {ojson::array({1, -1}), ojson::array({true}), ojson::array({false}),
+                               ojson::array({UINT64_MAX})}) {
+    err.clear();
+    check(!parse_token_array(bad_arr, "prompt_tokens", 0, &toks, &err) &&
+              err == "prompt_tokens entries must be non-negative 32-bit integers",
+          "parse_token_array rejects invalid entry " + bad_arr.dump());
+  }
+}
+
+void test_openai_job_error_and_prefill_prompt() {
+  using flyx::ojson;
+  {
+    flyx::JobEvent ev{flyx::JobEvent::kError, "too long", {}, {}, 0};
+    ev.prompt_tokens = 5000;
+    ev.prompt_limit = 4096;
+    httplib::Response res;
+    send_openai_job_error(res, ev, "prompt_tokens");
+    check(res.status == 400 &&
+              ojson::parse(res.body) ==
+                  openai_error_body("This model's maximum context length is 4096 tokens. However, your prompt_tokens "
+                                    "resulted in 5000 tokens. Please reduce the length of the prompt_tokens.",
+                                    "invalid_request_error", "prompt_tokens", "context_length_exceeded"),
+          "send_openai_job_error formats context_length_exceeded with prompt field name");
+  }
+  {
+    httplib::Response res;
+    send_openai_cancel_error(res, /*superseded=*/true);
+    check(res.status == 409 && ojson::parse(res.body) == openai_error_body(kSupersededMessage, "conflict_error"),
+          "send_openai_cancel_error sends 409 conflict_error when superseded");
+    send_openai_cancel_error(res, /*superseded=*/false);
+    check(res.status == 503 && ojson::parse(res.body) == openai_error_body(kCancelledMessage, "server_error"),
+          "send_openai_cancel_error sends 503 server_error when cancelled");
+  }
+
+  Server s{};
+  httplib::Request req;
+  req.set_header("x-flyx-session-id", "prefill-sess");
+  {
+    flyx::Request in;
+    const char* what = nullptr;
+    std::string err;
+    const ojson body = {{"prompt_tokens", ojson::array({5, 17})}, {"prefix_reuse", false}};
+    check(parse_prefill_prompt(&s, req, body, "score", &in, &what, &err) && in.label == "score" && !in.chat &&
+              in.tokens == std::vector<int32_t>({5, 17}) && !in.prefix_reuse && !in.split_output &&
+              in.gen.prefill_only && in.gen.max_new_tokens == 0 && !in.session_key.empty() && what &&
+              std::string(what) == "prompt_tokens",
+          "parse_prefill_prompt initializes Request for prompt_tokens with prefix_reuse=false");
+  }
+  {
+    flyx::Request in;
+    const char* what = nullptr;
+    std::string err;
+    const ojson body = {{"prompt", "hello"}};
+    check(parse_prefill_prompt(&s, req, body, "activations", &in, &what, &err) && in.label == "activations" &&
+              !in.chat && in.text == "hello" && in.prefix_reuse && what && std::string(what) == "prompt",
+          "parse_prefill_prompt initializes Request for prompt with default prefix_reuse=true");
+  }
+  struct PrefillBadCase {
+    const char* label;
+    ojson body;
+    const char* want_err;
+  };
+  for (const PrefillBadCase& tc : std::vector<PrefillBadCase>{
+           {"missing input", ojson::object(), "specify exactly one of 'prompt_tokens', 'prompt', or 'messages'"},
+           {"multiple inputs", ojson{{"prompt", "hi"}, {"prompt_tokens", ojson::array({1})}},
+            "specify exactly one of 'prompt_tokens', 'prompt', or 'messages'"},
+           {"empty prompt", ojson{{"prompt", ""}}, "prompt must be a non-empty string"},
+           {"bool prompt_token", ojson{{"prompt_tokens", ojson::array({true})}},
+            "prompt_tokens entries must be non-negative 32-bit integers"},
+           {"bad prefix_reuse", ojson{{"prompt", "hi"}, {"prefix_reuse", 1}}, "prefix_reuse must be a boolean"},
+       }) {
+    flyx::Request in;
+    const char* what = nullptr;
+    std::string err;
+    check(!parse_prefill_prompt(&s, req, tc.body, "score", &in, &what, &err) && err == tc.want_err,
+          std::string("parse_prefill_prompt rejects ") + tc.label);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -944,8 +1038,9 @@ int main() {
   test_read_ignore_eos();
   test_append_json_string();
   test_error_envelopes();
-  test_gzip_embedded();
   test_classify_job_error();
   test_conversation_id();
+  test_parse_int32_and_token_array();
+  test_openai_job_error_and_prefill_prompt();
   return flyx::test::finish("http_util_test");
 }

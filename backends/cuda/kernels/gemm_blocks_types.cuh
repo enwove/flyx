@@ -54,6 +54,9 @@ namespace {
 using namespace ggml;
 using Tables = BlockTables;
 
+// Two blocks of threads on an SM where a block's shared memory allows it (the registers are then held to half).
+constexpr size_t kSmemOfTwo = 49 * 1024;
+
 // ---- loads, bytes, binary16 pairs ---------------------------------------------------------------
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ uint2 ld64(const uint8_t* p) { return *reinterpret_cast<const uint2*>(p); }
@@ -1124,7 +1127,8 @@ struct FQ4_K {
   }
   template <class L>
   static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
-    const unsigned mask = __activemask();
+    const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
     const int shift = 4 * (G & 1);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -1137,8 +1141,8 @@ struct FQ4_K {
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float d1, float* f, float* m) {
-    const unsigned mask = __activemask();
     const int base = (threadIdx.x & 31) & ~7;
+    const unsigned mask = 0xFFu << base;
     uint32_t s[3];
     s[0] = __shfl_sync(mask, u.s, base);
     s[1] = __shfl_sync(mask, u.s, base + 1);

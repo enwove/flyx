@@ -639,12 +639,8 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
   }
   check(prom_head == 1 && prom_l3 == 1,
         "head (0 MiB) and L3 (2 MiB) both land at decode offsets and carry FLYX_RES_PIECE_PROMOTE");
-  check(flat.clobbers.size() == 2, "exactly the two decode slots inside [0, 4 MiB) appear in clobbers[]");
-  if (flat.clobbers.size() == 2) {
-    check(flat.clobbers[0].object == hd && flat.clobbers[0].action == FLYX_RES_CLOBBER_DROP &&
-              flat.clobbers[1].object == l3 && flat.clobbers[1].action == FLYX_RES_CLOBBER_EVICT,
-          "head is clobbered as DROP (dual-copy) and L3 as EVICT (single-copy); L2..L0 survive untouched");
-  }
+  check(flat.clobbers == std::vector<int32_t>({hd, l3}),
+        "exactly the two decode slots inside [0, 4 MiB) appear in clobbers[]: head and L3; L2..L0 survive untouched");
 }
 
 // The planner packs promoted (pinned) blocks by the union of their address ranges: it merges touching and

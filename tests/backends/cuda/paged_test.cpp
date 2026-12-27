@@ -25,6 +25,7 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/drafter_kv.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
@@ -5793,6 +5794,165 @@ void test_host_transfer_low_pin_fallback() {
   EXPECT(accounted.load() == 0);
 }
 
+// A page-locked allocation the driver refuses as already mapped (Windows: its next ones, at the address it picks
+// again, are refused the same way) is pages of the engine's own, registered: a pass's staging ring carries bytes to
+// the device and back exactly, its pages go back with it, pages refused at their address too are set aside for
+// others, and with neither to be had a ring is refused as host memory while a transient buffer is done without.
+// Only memory the host does not have counts as a failed pinned allocation; a refused address does not.
+void test_host_transfer_refused_address() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  constexpr int kEveryCall = 1 << 20;
+  struct AskTheDriverAgain {
+    ~AskTheDriverAgain() {
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      HostTransferEngine::host_register_fault_for_test(0, 0);
+    }
+  } ask_the_driver_again;
+  auto known_to_cuda = [](const void* p) {
+    cudaPointerAttributes a{};
+    const cudaError_t e = cudaPointerGetAttributes(&a, p);
+    (void)cudaGetLastError();
+    return e == cudaSuccess && a.type != cudaMemoryTypeUnregistered;
+  };
+  const std::string already_mapped = "(" + std::to_string(int(cudaErrorAlreadyMapped)) + ")";
+  std::atomic<int64_t> accounted{0};
+  for (bool use_wc : {false, true}) {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); }, use_wc);
+    const size_t kRing = 24 * kMiB + 1000u;  // not whole pages
+    std::vector<uint8_t> src(kRing), back(kRing, 0);
+    for (size_t i = 0; i < kRing; ++i) src[i] = uint8_t((i * 167u + 29u) & 0xFFu);
+    uint8_t* dev = nullptr;
+    CK(cudaMalloc(reinterpret_cast<void**>(&dev), kRing));
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    try {
+      // 1. The ring's address refused: registered pages, which the driver copies from and to as it does its own.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      uint8_t* ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.pass_stage_bytes() == kRing && eng.own_pinned_buffers_for_test() == 1);
+      EXPECT(known_to_cuda(ring));
+      EXPECT(accounted.load() == int64_t(kRing) && eng.total_accounted_pinned_bytes() == kRing);
+      std::memcpy(ring, src.data(), kRing);
+      CK(cudaMemcpyAsync(dev, ring, kRing, cudaMemcpyHostToDevice, stream));
+      CK(cudaStreamSynchronize(stream));
+      CK(cudaMemcpy(back.data(), dev, kRing, cudaMemcpyDeviceToHost));
+      EXPECT(std::memcmp(src.data(), back.data(), kRing) == 0);
+      std::memset(ring, 0, kRing);
+      CK(cudaMemcpyAsync(ring, dev, kRing, cudaMemcpyDeviceToHost, stream));
+      CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), ring, kRing) == 0);
+      EXPECT(eng.allocate_pass_stage_ring(kRing) == ring);  // the ring kept: nothing asked of the driver
+      eng.release_pass_stage_ring();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0 && !known_to_cuda(ring));
+
+      // 2. The pages' address refused too: set aside, the ring registered at another.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorAlreadyMapped, 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 1 && known_to_cuda(ring));
+      eng.release_pass_stage_ring();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures == 0);
+
+      // 3. Neither to be had (no memory for the pages, or every address refused): the ring refused as host memory,
+      // saying both answers, nothing left behind.  Memory refused counts as a failed pinned allocation; addresses
+      // refused do not.
+      for (const cudaError_t registered : {cudaErrorMemoryAllocation, cudaErrorAlreadyMapped}) {
+        const uint64_t failures = eng.staging_stats().pin_alloc_failures;
+        HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+        HostTransferEngine::host_register_fault_for_test(registered, kEveryCall);
+        std::string why;
+        try {
+          (void)eng.allocate_pass_stage_ring(kRing);
+        } catch (const OutOfHostMemory& e) {
+          why = e.what();
+        }
+        HostTransferEngine::host_register_fault_for_test(0, 0);
+        const size_t said_allocated = why.find("allocated, ");
+        const size_t said_registered = why.find("; registered, ");
+        EXPECT(said_allocated != std::string::npos && said_registered != std::string::npos &&
+               why.find(already_mapped, said_allocated) < said_registered &&
+               why.find("(" + std::to_string(int(registered)) + ")", said_registered) != std::string::npos);
+        EXPECT(eng.pass_stage_buf() == nullptr && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+        const uint64_t counted = eng.staging_stats().pin_alloc_failures - failures;
+        EXPECT(counted == (registered == cudaErrorMemoryAllocation ? 1u : 0u));
+      }
+      // Every address was refused: under this limit no more are set aside, and the next ring whose allocation is
+      // refused as already mapped is refused at once, though the driver would register pages now.  Under a new limit
+      // the pages are tried again.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      std::string at_once;
+      try {
+        (void)eng.allocate_pass_stage_ring(kRing);
+      } catch (const OutOfHostMemory& e) {
+        at_once = e.what();
+      }
+      EXPECT(at_once.find(already_mapped) != std::string::npos && at_once.find("registered, ") == std::string::npos);
+      EXPECT(eng.pass_stage_buf() == nullptr && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      eng.set_transient_pin_limit(TransientPinBudget::kUnlimited);
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 1);
+      eng.release_pass_stage_ring();
+      // Another answer to the registration is an error as any other, not a refusal.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorInvalidValue, 1);
+      bool as_host_memory = false, as_error = false;
+      try {
+        (void)eng.allocate_pass_stage_ring(kRing);
+      } catch (const OutOfHostMemory&) {
+        as_host_memory = true;
+      } catch (const CudaError&) {
+        as_error = true;
+      }
+      EXPECT(as_error && !as_host_memory && eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      // A ring the driver has no memory for is the host's shortage too (not the device's): no pages tried.
+      const uint64_t before_short = eng.staging_stats().pin_alloc_failures;
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorMemoryAllocation, 2);
+      EXPECT(throws_type<OutOfHostMemory>([&] { (void)eng.allocate_pass_stage_ring(kRing); }));
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures == before_short + 1);
+      ring = eng.allocate_pass_stage_ring(kRing);
+      EXPECT(ring != nullptr && eng.own_pinned_buffers_for_test() == 0 && known_to_cuda(ring));
+      eng.release_pass_stage_ring();
+
+      // 4. A transient buffer (the staging lease): registered pages the same way, and with neither to be had the
+      // copy goes without staging, exact.
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, 1);
+      {
+        auto lease = eng.lease_staging(4 * kMiB);
+        EXPECT(lease && eng.own_pinned_buffers_for_test() == 1 && known_to_cuda(lease.data()));
+      }
+      eng.release_transient_bounces();
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && eng.transient_pinned_bytes() == 0 && accounted.load() == 0);
+      eng.reset_staging_stats();
+      HostTransferEngine::pinned_alloc_fault_for_test(cudaErrorAlreadyMapped, kEveryCall);
+      HostTransferEngine::host_register_fault_for_test(cudaErrorMemoryAllocation, kEveryCall);
+      {
+        auto lease = eng.lease_staging(4 * kMiB);
+        EXPECT(!lease && lease.fallback_reason() == StagingFallback::pin_alloc_failed);
+      }
+      CK(cudaMemsetAsync(dev, 0, kRing, stream));
+      EXPECT(copy_h2d_host_aware(eng, dev, src.data(), HostTier::pageable, kRing, stream).source_released);
+      CK(cudaStreamSynchronize(stream));
+      HostTransferEngine::pinned_alloc_fault_for_test(0, 0);
+      HostTransferEngine::host_register_fault_for_test(0, 0);
+      CK(cudaMemcpy(back.data(), dev, kRing, cudaMemcpyDeviceToHost));
+      EXPECT(std::memcmp(src.data(), back.data(), kRing) == 0);
+      EXPECT(eng.staging_stats().pin_alloc_failures > 0 && eng.transient_pinned_bytes() == 0);
+      EXPECT(eng.own_pinned_buffers_for_test() == 0 && accounted.load() == 0);
+    } catch (...) {
+      (void)cudaStreamDestroy(stream);
+      (void)cudaFree(dev);
+      throw;
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(dev));
+  }
+  EXPECT(accounted.load() == 0);
+}
+
 // PR4: the staging lease never waits for itself and never waits without bound. A thread holding the lease that
 // copies again (a relocation cycle's copy) gets an empty lease at once and copies unstaged; release_transient_bounces
 // from the holder frees nothing it still uses; a copy while another thread holds the lease finishes unstaged after the
@@ -7065,9 +7225,19 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(probed_sk[size_t(emb_oid)] >= tok_data.size() * 2);
   EXPECT(probed_sk[size_t(dense_oid)] > 0);
   for (int e = 0; e < E; ++e) EXPECT(probed_sk[size_t(exp_oids[e])] == grp_bytes);
+  for (size_t i = 0; i < man.objects.size(); ++i)
+    if (probed_sk[i] > 0) man.objects[i].bytes = probed_sk[i];
+  for (auto& step : man.steps)
+    for (auto& u : step.uses)
+      if (u.object >= 0 && size_t(u.object) < probed_sk.size() && probed_sk[size_t(u.object)] > 0)
+        u.bytes = probed_sk[size_t(u.object)];
+  const auto wr_p2 = flyx::plan::walk(man, wp);
+  EXPECT(wr_p2.valid);
+  const auto arena_p2 = flyx::plan::plan_stream_arena(man, wp, wr_p2);
+  EXPECT(arena_p2.valid);
 
   // 4. place_weights on both skeleton (Disk->Final materialize) and reference.
-  auto flat_p2_sk = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  auto flat_p2_sk = flyx::plan::flatten_resource_plan(man, wr_p2, req, 0, nullptr, &wp, &arena_p2);
   std::vector<uint64_t> post_sk(man.objects.size(), 0);
   flyx_res_layout lay_p2_sk = flat_p2_sk.make_layout();
   lay_p2_sk.out_object_bytes = post_sk.data();
@@ -7374,7 +7544,22 @@ void test_paged_separate_gate_up(bool swap_groups) {
   req.phase = ManifestPhase::prefill;
   req.rows = req.pass_rows = 4;
 
-  auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  std::vector<uint64_t> probed(man.objects.size(), 0);
+  flyx_res_layout res_p3 = flat_p3.make_layout();
+  res_p3.out_object_bytes = probed.data();
+  EXPECT(api->reserve_resources(ms, &res_p3) == 0);
+  for (size_t i = 0; i < man.objects.size(); ++i)
+    if (probed[i] > 0) man.objects[i].bytes = probed[i];
+  for (auto& step : man.steps)
+    for (auto& u : step.uses)
+      if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+        u.bytes = probed[size_t(u.object)];
+  const auto wr_p2 = flyx::plan::walk(man, wp);
+  EXPECT(wr_p2.valid);
+  const auto arena_p2 = flyx::plan::plan_stream_arena(man, wp, wr_p2);
+  EXPECT(arena_p2.valid);
+  auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr_p2, req, 0, nullptr, &wp, &arena_p2);
   const flyx_res_layout lay_p2 = flat_p2.make_layout();
   EXPECT(api->place_weights(ms, &lay_p2) == 0);
   {
@@ -7554,6 +7739,303 @@ void test_paged_separate_gate_up(bool swap_groups) {
   const auto late_r1 = run1(s_late.get(), 1, 1);
   ms->cpu_workers()->resume();
   EXPECT(late_r1 == ref_r1);
+}
+
+// LoRA adapters (both BF16 PEFT and 4-bit patch-packed-1) are carved in AdapterCarve (m->arena), not in paged
+// weight slabs. Verify probe_packed_weight_bytes shrinks manifest dense_weights and head_weights to exact slab
+// bytes excluding adapter_sizing::block_bytes, materialize_from_disk allocates zero dead adapter tail slack,
+// migrated re-probing preserves exact slab_bytes, and bound adapter pointers live inside ms->arena.
+void test_lora_paged_slab_excludes_adapter_bytes() {
+  using namespace flyx::interfaces;
+  constexpr int H = 256, I = 512, V = 128;
+  constexpr int R_MLP = 16, R_HEAD = 16;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct CloseGuard {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* m = nullptr;
+    ~CloseGuard() {
+      if (m) api->close(m);
+    }
+  };
+  auto run_case = [&](bool packed4) {
+    std::vector<std::vector<uint8_t>> bufs;
+    std::vector<flyx_tensor_view> views;
+    bufs.reserve(16);
+    views.reserve(16);
+    auto add_bf16 = [&](const char* name, int64_t r, int64_t c, uint16_t val) -> int32_t {
+      const size_t n = size_t(r) * size_t(c);
+      std::vector<uint8_t> raw(n * sizeof(uint16_t));
+      for (size_t i = 0; i < n; ++i) std::memcpy(raw.data() + i * 2, &val, 2);
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_BF16;
+      tv.ndim = 2;
+      tv.shape[0] = r;
+      tv.shape[1] = c;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto add_f32_vec = [&](const char* name, int64_t n, float val) -> int32_t {
+      std::vector<uint8_t> raw(size_t(n) * sizeof(float));
+      for (int64_t i = 0; i < n; ++i) std::memcpy(raw.data() + size_t(i) * 4, &val, 4);
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_F32;
+      tv.ndim = 1;
+      tv.shape[0] = n;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto add_packed4 = [&](const char* name, int64_t rows, int64_t cols, uint8_t code_byte) -> int32_t {
+      const size_t nb = size_t(flyx_lora_packed_scale_blocks(cols));
+      const size_t rb = size_t(flyx_lora_packed_row_bytes(FLYX_DT_LORA_Q4_64, cols));
+      std::vector<uint8_t> raw(size_t(rows) * rb, 0);
+      const uint16_t scale_one = 0x3F80u;  // 1.0 in BF16
+      for (int64_t r = 0; r < rows; ++r) {
+        uint8_t* row = raw.data() + size_t(r) * rb;
+        for (size_t b = 0; b < nb; ++b) std::memcpy(row + b * 2, &scale_one, 2);
+        std::memset(row + nb * 2, int(code_byte), rb - nb * 2);
+      }
+      bufs.push_back(std::move(raw));
+      flyx_tensor_view tv{};
+      tv.name = name;
+      tv.dtype = FLYX_DT_LORA_Q4_64;
+      tv.ndim = 2;
+      tv.shape[0] = rows;
+      tv.shape[1] = cols;
+      tv.data = bufs.back().data();
+      tv.nbytes = uint64_t(bufs.back().size());
+      views.push_back(tv);
+      return int32_t(views.size() - 1);
+    };
+    auto make_lora = [&](const char* name_a, const char* name_b, int rank, int in_dim, int out_dim) -> flyx_lora {
+      flyx_lora l{};
+      l.rank = rank;
+      l.scale = 0.5f;
+      l.a8 = -1;
+      l.b8 = -1;
+      l.rank8 = 0;
+      if (packed4) {
+        l.a = add_packed4(name_a, rank, in_dim, 0x12u);
+        l.b = add_packed4(name_b, rank, out_dim, 0x21u);
+      } else {
+        l.a = add_bf16(name_a, rank, in_dim, 0x3B00u);
+        l.b = add_bf16(name_b, out_dim, rank, 0x3B00u);
+      }
+      return l;
+    };
+
+    const int32_t w_tok = add_bf16("tok", V, H, 0x3C00u);
+    const int32_t w_norm = add_f32_vec("norm", H, 1.f);
+    const int32_t w_gate = add_bf16("mlp.gate", I, H, 0x3B00u);
+    const int32_t w_up = add_bf16("mlp.up", I, H, 0x3B00u);
+    const int32_t w_down = add_bf16("mlp.down", H, I, 0x3B00u);
+
+    flyx_block blocks[3]{};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed.hidden = H;
+    blocks[0].embed.vocab = V;
+    blocks[0].embed.table = w_tok;
+    blocks[0].embed.has_norm = 0;
+    blocks[0].embed.norm = {-1, 0, 0.0, 1e-6};
+
+    blocks[1].kind = FLYX_BLOCK_MLP;
+    blocks[1].mlp.hidden = H;
+    blocks[1].mlp.inter = I;
+    blocks[1].mlp.norm = {w_norm, 0, 0.0, 1e-6};
+    blocks[1].mlp.gate = w_gate;
+    blocks[1].mlp.up = w_up;
+    blocks[1].mlp.down = w_down;
+    blocks[1].mlp.act = FLYX_MOE_SWIGLU;
+    blocks[1].mlp.lora[0] = make_lora("mlp.gate.lora_a", "mlp.gate.lora_b", R_MLP, H, I);
+    blocks[1].mlp.lora[1] = make_lora("mlp.up.lora_a", "mlp.up.lora_b", R_MLP, H, I);
+    blocks[1].mlp.lora[2] = make_lora("mlp.down.lora_a", "mlp.down.lora_b", R_MLP, I, H);
+
+    blocks[2].kind = FLYX_BLOCK_HEAD;
+    blocks[2].head.hidden = H;
+    blocks[2].head.vocab = V;
+    blocks[2].head.norm = {w_norm, 0, 0.0, 1e-6};
+    blocks[2].head.w = w_tok;  // tied to embedding table
+    blocks[2].head.vocab_out = V;
+    blocks[2].head.lora = make_lora("head.lora_a", "head.lora_b", R_HEAD, H, V);
+
+    std::vector<flyx_weight> weights;
+    weights.reserve(views.size());
+    for (const auto& v : views) weights.push_back(flyx_weight{&v, nullptr, nullptr, 0, 0});
+
+    flyx_model_desc d{};
+    d.vocab = V;
+    d.hidden = H;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks;
+    d.n_blocks = 3;
+
+    const uint64_t dense_adapter_bytes = adapter_sizing::block_bytes(d, 1);
+    const uint64_t head_adapter_bytes = adapter_sizing::block_bytes(d, 2);
+    EXPECT(dense_adapter_bytes > 0);
+    EXPECT(head_adapter_bytes > 0);
+
+    flyx_open_options sk_opts{};
+    CloseGuard sk_g{api, nullptr};
+    const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
+    if (sk_rc != 0 || !sk_g.m) {
+      std::fprintf(stderr, "lora skeleton open (packed4=%d) failed rc=%d err=%s\n", int(packed4), sk_rc,
+                   api->last_error ? api->last_error() : "(null)");
+    }
+    EXPECT(sk_rc == 0 && sk_g.m != nullptr);
+    if (!sk_g.m) return;
+    flyx_bmodel* ms = sk_g.m;
+    EXPECT(ms->skeleton != nullptr);
+    EXPECT(ms->bytes >= dense_adapter_bytes + head_adapter_bytes);
+
+    // Mirror decoder_tree.cpp: manifest object bytes include adapter_sizing::block_bytes for adapted blocks.
+    const uint64_t tok_bytes = adapter_sizing::align256(views[size_t(w_tok)].nbytes);
+    const uint64_t norm_bytes = adapter_sizing::align256(views[size_t(w_norm)].nbytes);
+    const uint64_t dense_base_bytes =
+        norm_bytes + adapter_sizing::align256(views[size_t(w_gate)].nbytes) +
+        adapter_sizing::align256(views[size_t(w_up)].nbytes) + adapter_sizing::align256(views[size_t(w_down)].nbytes);
+    const uint64_t dense_bytes = dense_base_bytes + dense_adapter_bytes;
+    const uint64_t head_bytes = norm_bytes + head_adapter_bytes;
+
+    ResourceManifest man;
+    auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {ok, idx};
+      o.bytes = bytes;
+      return man.add_object(o);
+    };
+    const int emb_oid = add_obj("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+    const int dense_oid = add_obj("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0, dense_bytes);
+    const int head_oid = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 1, head_bytes);
+
+    ResourceStep s0, s1, s2;
+    s0.kind = StepKind::embed;
+    s0.name = "embed";
+    s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    s1.kind = StepKind::layer;
+    s1.name = "L0";
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.uses.push_back({dense_oid, 0, dense_bytes, Access::read, 0, 0, 0, 0});
+    s2.kind = StepKind::head;
+    s2.name = "head";
+    s2.uses.push_back({head_oid, 0, head_bytes, Access::read, 0, 0, 0, 0});
+    man.steps = {s0, s1, s2};
+
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+    wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
+    const auto wr = flyx::plan::walk(man, wp);
+    EXPECT(wr.valid);
+    const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+    EXPECT(arena.valid);
+    ManifestRequest req{};
+    req.phase = ManifestPhase::prefill;
+    req.rows = req.pass_rows = 4;
+
+    // 1. reserve_resources (phase=3): probe exact slab bytes excluding adapter bytes.
+    auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+    std::vector<uint64_t> probed_sk(man.objects.size(), 0);
+    flyx_res_layout res_p3 = flat_p3.make_layout();
+    res_p3.out_object_bytes = probed_sk.data();
+    EXPECT(api->reserve_resources(ms, &res_p3) == 0);
+    EXPECT(ms->skeleton != nullptr);
+    EXPECT(probed_sk[size_t(emb_oid)] == tok_bytes);
+    EXPECT(probed_sk[size_t(dense_oid)] > 0 &&
+           probed_sk[size_t(dense_oid)] <= man.objects[size_t(dense_oid)].bytes - dense_adapter_bytes);
+    EXPECT(probed_sk[size_t(head_oid)] > 0 &&
+           probed_sk[size_t(head_oid)] <= man.objects[size_t(head_oid)].bytes - head_adapter_bytes);
+
+    // 2. place_weights (phase=2) using exact probed sizes (matching Engine::build_adjusted_manifest).
+    ResourceManifest man_adj = man;
+    for (size_t i = 0; i < man_adj.objects.size(); ++i)
+      if (probed_sk[i] > 0) man_adj.objects[i].bytes = probed_sk[i];
+    for (auto& step : man_adj.steps)
+      for (auto& u : step.uses)
+        if (u.object >= 0 && size_t(u.object) < probed_sk.size() && probed_sk[size_t(u.object)] > 0)
+          u.bytes = probed_sk[size_t(u.object)];
+    const auto wr_p2 = flyx::plan::walk(man_adj, wp);
+    EXPECT(wr_p2.valid);
+    const auto arena_p2 = flyx::plan::plan_stream_arena(man_adj, wp, wr_p2);
+    EXPECT(arena_p2.valid);
+    auto flat_p2 = flyx::plan::flatten_resource_plan(man_adj, wr_p2, req, 0, nullptr, &wp, &arena_p2);
+    std::vector<uint64_t> post_sk(man_adj.objects.size(), 0);
+    flyx_res_layout lay_p2 = flat_p2.make_layout();
+    lay_p2.out_object_bytes = post_sk.data();
+    EXPECT(api->place_weights(ms, &lay_p2) == 0);
+    EXPECT(ms->skeleton == nullptr);
+    EXPECT(ms->paged_weights != nullptr && ms->paged_weights->migrated);
+    for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
+
+    // 3. Verify DenseObject slab_bytes/packed_bytes (zero dead adapter tail slack) and ObjectTable logical_bytes.
+    const PagedWeightsState& wst = *ms->paged_weights;
+    const auto dit = wst.phys_to_dense.find(0);
+    EXPECT(dit != wst.phys_to_dense.end());
+    EXPECT(wst.head_obj_idx >= 0);
+    if (dit != wst.phys_to_dense.end() && wst.head_obj_idx >= 0) {
+      const DenseObject& dense_obj = wst.dense_objs[dit->second];
+      const DenseObject& head_obj = wst.dense_objs[size_t(wst.head_obj_idx)];
+      EXPECT(dense_obj.slab_bytes == probed_sk[size_t(dense_oid)]);
+      EXPECT(dense_obj.packed_bytes == dense_obj.slab_bytes);
+      EXPECT(head_obj.slab_bytes == probed_sk[size_t(head_oid)]);
+      EXPECT(head_obj.packed_bytes == head_obj.slab_bytes);
+      EXPECT(ms->paged->objects().get(dense_obj.tid).logical_bytes == probed_sk[size_t(dense_oid)]);
+      EXPECT(ms->paged->objects().get(head_obj.tid).logical_bytes == probed_sk[size_t(head_oid)]);
+    }
+
+    // 4. Re-probing after migration with original inflated manifest sizes reproduces exact shrunken sizes.
+    std::vector<flyx_res_object> reprobe = flat_p3.objects;
+    paged::probe_packed_weight_bytes(ms, &reprobe);
+    EXPECT(reprobe.size() == probed_sk.size());
+    for (size_t i = 0; i < reprobe.size(); ++i) {
+      EXPECT(reprobe[i].bytes == probed_sk[i]);
+      EXPECT(reprobe[i].max_bytes == probed_sk[i]);
+    }
+
+    // 5. Verify bound adapter pointers live inside ms->arena (and ms->bytes accounts for the adapter carve).
+    auto in_adapter_carve = [&](const void* p) -> bool {
+      if (!p) return false;
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+      if (ms->arena.pieces.va != 0 && ms->arena.used > 0) {
+        const uintptr_t lo = uintptr_t(ms->arena.pieces.va);
+        if (addr >= lo && addr < lo + ms->arena.used) return true;
+      }
+      for (const auto& [base, sz] : ms->allocs) {
+        const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+        if (addr >= lo && addr < lo + sz) return true;
+      }
+      return false;
+    };
+    const auto& mlp_b = std::get<MlpBlock>(ms->blocks[1]);
+    const auto& head_b = std::get<HeadBlock>(ms->blocks[2]);
+    if (packed4) {
+      EXPECT(mlp_b.lora.packed && mlp_b.lora.max_rank == R_MLP);
+      EXPECT(in_adapter_carve(mlp_b.lora.a_in_p.q4) && in_adapter_carve(mlp_b.lora.a_in_p.s4));
+      EXPECT(in_adapter_carve(mlp_b.lora.a_out_p.q4) && in_adapter_carve(mlp_b.lora.a_out_p.s4));
+      for (int j = 0; j < 3; ++j)
+        EXPECT(in_adapter_carve(mlp_b.lora.b_p[j].q4) && in_adapter_carve(mlp_b.lora.b_p[j].s4));
+      EXPECT(head_b.lora.packed && head_b.lora.max_rank == R_HEAD);
+      EXPECT(in_adapter_carve(head_b.lora.a_out_p.q4) && in_adapter_carve(head_b.lora.a_out_p.s4));
+      EXPECT(in_adapter_carve(head_b.lora.b_p[0].q4) && in_adapter_carve(head_b.lora.b_p[0].s4));
+    } else {
+      EXPECT(!mlp_b.lora.packed && mlp_b.lora.max_rank == R_MLP);
+      EXPECT(in_adapter_carve(mlp_b.lora.a_in) && in_adapter_carve(mlp_b.lora.a_out));
+      for (int j = 0; j < 3; ++j) EXPECT(in_adapter_carve(mlp_b.lora.b[j]));
+      EXPECT(!head_b.lora.packed && head_b.lora.max_rank == R_HEAD);
+      EXPECT(in_adapter_carve(head_b.lora.a_out) && in_adapter_carve(head_b.lora.b[0]));
+    }
+    EXPECT(ms->bytes >= dense_adapter_bytes + head_adapter_bytes);
+  };
+  run_case(/*packed4=*/false);
+  run_case(/*packed4=*/true);
 }
 
 // ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:
@@ -8228,6 +8710,93 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   rt.enter_decode(*flat1.c_pass());
   EXPECT(rt.host_pool().created_bytes() <= 2 * g);
   EXPECT(rt.plan_pinned_peak_bytes() == 2 * g);
+  rt.clear();
+}
+
+// A prefill pass's plan counts the rows it writes back to the host, not the pinned copy a resident weight keeps.  The
+// next pass's publish keeps the scratch the pass mapped for them: it would map it again in that pass.
+static void test_prefill_publish_keeps_pass_scratch_warm() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.host_pool().granule();
+  ResourceManifest m;
+  ResourceObject wo;
+  wo.name = "w";
+  wo.kind = ObjectKind::dense_weights;
+  wo.owner = {OwnerKind::layer, 0};
+  wo.bytes = 8 * g;
+  wo.key = default_object_key(ObjectKind::dense_weights, wo.owner, 0);
+  const int w = m.add_object(wo);
+  auto add_rows = [&](const char* name, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::row_result;
+    o.owner = {ok, idx};
+    o.bytes = 2 * g;
+    o.slices = 2;
+    o.persistent = false;
+    return m.add_object(std::move(o));
+  };
+  const int h0 = add_rows("embedding output", OwnerKind::model, 0);
+  const int h1 = add_rows("output of visit 0", OwnerKind::visit, 0);
+  // Layer by layer over two slices: each slice's rows wait on the host while the other slice runs.
+  auto mk = [&](StepKind k, int v, int sl, std::vector<StepUse> uses) {
+    ResourceStep st;
+    st.kind = k;
+    st.visit = v;
+    st.physical_layer = v;
+    st.slice = sl;
+    st.rows = 32;
+    st.uses = std::move(uses);
+    return st;
+  };
+  m.steps = {
+      mk(StepKind::embed, -1, 0, {{h0, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::embed, -1, 1, {{h0, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::layer, 0, 0,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 0, g, Access::read, 0, 0, 0, 0},
+          {h1, 0, g, Access::write, g, 0, 0, 0}}),
+      mk(StepKind::layer, 0, 1,
+         {{w, 0, 8 * g, Access::read, 0, 0, 0, 0}, {h0, 1, g, Access::read, 0, 0, g, 0},
+          {h1, 1, g, Access::write, g, 0, g, g}}),
+      mk(StepKind::head, -1, 0, {{h1, 0, g, Access::read, 0, 0, 0, 0}}),
+      mk(StepKind::head, -1, 1, {{h1, 1, g, Access::read, 0, 0, g, 0}}),
+  };
+  m.visits = 1;
+
+  WalkPlan wp = floor_plan(m);
+  wp.keep[size_t(w)] = Keep::resident;
+  wp.host_pageable.assign(m.objects.size(), 0);
+  const WalkResult wr = walk(m, wp);
+  EXPECT(wr.valid && wr.d2h_total > 0);
+  EXPECT(wr.host_peak_bytes < 8 * g);  // the rows alone: the weight's host copy is not the pass's
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = req.pass_rows = 64;
+  req.sub_rows = 32;
+  const FlatResourcePlan flat = flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  publish_flat(rt, flat);
+
+  // The weight's pinned copy, as loading leaves it.
+  const int tid_w = rt.find_object_by_key(m.objects[size_t(w)].key);
+  EXPECT(tid_w >= 0);
+  rt.objects().ensure_host_backing_range(tid_w, 0, 8 * g, HostTier::pinned);
+  rt.objects().add_host_valid_range(tid_w, 0, 8 * g);
+  publish_flat(rt, flat);
+  // The pass's scratch for its rows on the host; then the next pass's publish.
+  rt.objects().prewarm_transient_pinned_scratch(g);
+  const size_t created = rt.host_pool().created_bytes();
+  EXPECT(created > 8 * g);
+  const VmmStats before = rt.load_vmm_stats();
+  publish_flat(rt, flat);
+  EXPECT(rt.load_vmm_stats().release_calls == before.release_calls);
+  EXPECT(rt.load_vmm_stats().unmap_granules == before.unmap_granules);
+  EXPECT(rt.host_pool().created_bytes() == created);
+  EXPECT(rt.objects().weight_pinned_host_bytes() == 8 * g);
   rt.clear();
 }
 
@@ -8990,6 +9559,293 @@ static void test_decode_dropping_the_stage_ring_counts_its_room_once() {
   rt.clear();
 }
 
+// A publish that moves a pool slot in place, gives back the pool's mapped tail under a tight device ceiling and pins a
+// new object on its own VA maps the pin with the granules the tail gave back: it creates none, and the pool lends no
+// more at its peak than the plan before it (`mapped`).  `refused`: the tail gives back less than the pin maps and the
+// pool may create nothing, so the publish is refused, before the relocation, with the decode plan whole.
+// The others have the driver refuse the pin's mapping, once the copies inside the pool have run and the pool holds its
+// tail for the pin; the decode plan's slots are bound again, and what its weights lost is settled:
+//   `refused_late`: the tail is still mapped, so its two slots stand over their own bytes, layer 2's only copy among
+//     them; the slot the move wrote over is read from host memory again.
+//   `refused_late_tail_unmapped`: the pool had taken the tail's granules, so its two slots come back on other pages
+//     and are read again too (layer 2 has a host copy here).
+//   `lost_with_the_tail`: the same while the pool holds layer 2's only copy.
+//   `lost_under_a_move`: the prefill keeps layer 3 too, the pool its only copy: it moves to the pool's bottom and
+//     layer 2 onto its slot, inside what the pool keeps mapped.
+//   `lost_after_promotion`: the prefill brings layer 0 into the pool from page-locked memory, which the copy then
+//     releases; the decode plan reads it from there.
+enum class LateHold {
+  mapped,
+  refused,
+  refused_late,
+  refused_late_tail_unmapped,
+  lost_with_the_tail,
+  lost_under_a_move,
+  lost_after_promotion,
+};
+
+static void check_new_fixed_hold_after_the_pool_tail(LateHold what) {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+  constexpr int kLayers = 5;
+  ResourceManifest m;
+  for (int i = 0; i < kLayers; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0xBD500ull + uint64_t(i);
+    o.name = "tail_to_fixed_" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = w_b;
+    m.objects.push_back(o);
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(i);
+    st.visit = st.physical_layer = i;
+    st.rows = 16;
+    st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+  m.visits = kLayers;
+
+  ManifestRequest req_pf{}, req_dec{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  WalkPlan wp_load = floor_plan(m);
+  wp_load.keep.assign(kLayers, Keep::host_read);
+  FlatResourcePlan flat_load = flatten_resource_plan(m, walk(m, wp_load), req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 12 * g;
+  place_flat(rt, flat_load);
+
+  std::vector<int> tids(kLayers);
+  std::vector<std::vector<uint8_t>> want(kLayers);
+  for (int i = 0; i < kLayers; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m.objects[size_t(i)].key);
+    want[size_t(i)].resize(w_b);
+    for (size_t b = 0; b < w_b; ++b) want[size_t(i)][b] = uint8_t(b * 29 + (b >> 12) * 5 + size_t(i) * 61);
+    rt.objects().ensure_host_backing_range(tids[size_t(i)], 0, w_b, HostTier::pinned);
+    std::memcpy(rt.objects().get(tids[size_t(i)]).host_ptr(), want[size_t(i)].data(), w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+  }
+
+  // Decode: layers 1..4 in the pool's [0, 8g) (4 at 0, 3 at 2g, 2 at 4g, 1 at 6g); layer 0 read from host memory.
+  WalkPlan wp_dec = floor_plan(m);
+  wp_dec.keep.assign(kLayers, Keep::resident);
+  wp_dec.keep[0] = Keep::host_read;
+  PoolLayoutRequest dec_objects;
+  dec_objects.objects = {1, 2, 3, 4};
+  const PoolLayout dec_layout = build_pool_layout(m, dec_objects);
+  const PoolSlotLayout* dec_2 = flyx::test::slot_of(dec_layout, 2);
+  EXPECT(dec_2 && dec_2->offset == 4 * g);
+  publish_flat(rt, flatten_resource_plan(m, walk(m, wp_dec), req_dec, 0, nullptr, &wp_dec, nullptr, &dec_layout));
+  EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+  for (int i = 1; i < kLayers; ++i) {
+    CK(cudaMemcpy(rt.objects().current_device_ptr(tids[size_t(i)], 0, w_b), want[size_t(i)].data(), w_b,
+                  cudaMemcpyHostToDevice));
+    rt.mark_runtime_populated(tids[size_t(i)], w_b);
+  }
+  // A pageable copy may still be landing when the publish's own streams relocate into its range (layer 2 onto layer
+  // 4's [0, 2g)).
+  CK(cudaDeviceSynchronize());
+  const bool refused = what == LateHold::refused;
+  const bool refused_late = what != LateHold::mapped && !refused;
+  const bool tail_unmapped =
+      what == LateHold::refused_late_tail_unmapped || what == LateHold::lost_with_the_tail;
+  const bool lost = what == LateHold::lost_with_the_tail || what == LateHold::lost_under_a_move ||
+                    what == LateHold::lost_after_promotion;
+  // Layer 2's only copy is the pool's: moving its slot is a device-to-device relocation, made in place.  A weight held
+  // on the host too moves the same way while its slot is valid.
+  const bool single_copy = what != LateHold::refused_late_tail_unmapped;
+  std::vector<int> only_in_pool;
+  if (single_copy) only_in_pool.push_back(2);
+  if (what == LateHold::lost_under_a_move) only_in_pool.push_back(3);
+  for (int i : only_in_pool) rt.objects().release_host_backing(tids[size_t(i)]);
+  EXPECT(rt.objects().get(tids[2]).has_host_copy() == !single_copy);
+
+  // Prefill: layer 2 moves to the pool's bottom, layer 0 is pinned on its own VA, the others are read from host
+  // memory.  Under a 6g ceiling beside layer 0's 2g the pool keeps 4g mapped: 4g of its tail go back, 2g of which
+  // layer 0 maps.  `lost_under_a_move` keeps layer 3 below layer 2; `lost_after_promotion` has layer 0 in the pool,
+  // above layer 2, in place of the pin.
+  const bool promoted = what == LateHold::lost_after_promotion;
+  WalkPlan wp_pf = floor_plan(m);
+  wp_pf.keep.assign(kLayers, Keep::host_read);
+  wp_pf.ownership.assign(kLayers, OwnershipPolicy::keep_host_for_streaming);
+  wp_pf.host_tier.assign(kLayers, int8_t(FLYX_RES_HOST_PINNED));
+  PoolLayoutRequest pf_objects;
+  pf_objects.objects = {0, 2};
+  if (what == LateHold::lost_under_a_move) pf_objects.objects.push_back(3);
+  for (int i : pf_objects.objects) wp_pf.keep[size_t(i)] = Keep::resident;
+  if (promoted) only_in_pool.push_back(0);  // once the publish has copied it there
+  for (int i : only_in_pool) {
+    wp_pf.ownership[size_t(i)] = OwnershipPolicy::single_copy;
+    wp_pf.host_tier[size_t(i)] = int8_t(FLYX_RES_HOST_NONE);
+  }
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  pf_objects.fixed_va.assign(kLayers, 0);
+  pf_objects.fixed_va[0] = promoted ? 0 : 1;
+  const PoolLayout pf_layout = build_prefill_resident_slots(m, pf_objects, 0);
+  const PoolSlotLayout* pf_2 = flyx::test::slot_of(pf_layout, 2);
+  if (what == LateHold::lost_under_a_move) {
+    const PoolSlotLayout* pf_3 = flyx::test::slot_of(pf_layout, 3);
+    EXPECT(pf_3 && pf_3->offset == 0 && pf_2 && pf_2->offset == 2 * g);
+  } else {
+    EXPECT(pf_2 && pf_2->offset == 0);
+  }
+  if (promoted) {
+    const PoolSlotLayout* pf_0 = flyx::test::slot_of(pf_layout, 0);
+    EXPECT(pf_0 && pf_0->offset == 2 * g);
+  }
+  const FlatResourcePlan flat_pf =
+      flatten_resource_plan(m, wr_pf, req_pf, 0, nullptr, &wp_pf, nullptr, &pf_layout, &dec_layout);
+  std::vector<uint8_t> got(w_b);
+  const size_t dec_offset[kLayers] = {0, 6 * g, 4 * g, 2 * g, 0};
+  const auto slot_bytes = [&](int layer) -> const std::vector<uint8_t>& {
+    CK(cudaMemcpy(got.data(), rt.resident_device_ptr(tids[size_t(layer)]), w_b, cudaMemcpyDeviceToHost));
+    return got;
+  };
+  if (refused) {
+    // Under a 9g ceiling the pool keeps 7g mapped: its tail gives back 1g of the 2g layer 0 maps, and the pool, with
+    // nothing idle, may not create the other.
+    rt.device_pool().trim(0);
+    rt.device_pool().set_cap_bytes(rt.device_pool().created_bytes());
+    std::string refusal;
+    try {
+      publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/9 * g);
+    } catch (const OutOfDeviceMemory& e) {
+      refusal = e.what();
+    }
+    EXPECT(refusal.find("paged pool cap reached") != std::string::npos);
+    // The decode plan is whole: every slot where it was with its own bytes, and the host copies kept.
+    EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+    for (int i = 1; i < kLayers; ++i) {
+      const int tid = tids[size_t(i)];
+      EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
+      EXPECT(rt.is_pool_contents_valid(tid, w_b));
+      EXPECT(slot_bytes(i) == want[size_t(i)]);
+      EXPECT(rt.objects().get(tid).has_host_copy() == (i != 2));
+    }
+    rt.device_pool().set_cap_bytes(std::numeric_limits<size_t>::max());
+  }
+  if (refused_late) {
+    // The refusal comes once the copies inside the pool have settled and the pool holds its tail; the pool takes the
+    // tail's granules first where the case says so, as it does for a pin it then fails to map.
+    const std::string refusal = "the pin's mapping refused (test)";
+    rt.set_late_hold_fault_for_test([&rt, tail_unmapped, refusal] {
+      if (tail_unmapped) rt.device_pool().trim(0);
+      throw OutOfDeviceMemory(refusal);
+    });
+    std::string out_of_memory, state_lost;
+    try {
+      publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/6 * g);
+    } catch (const OutOfDeviceMemory& e) {
+      out_of_memory = e.what();
+    } catch (const DeviceStateLost& e) {
+      state_lost = e.what();
+    }
+    rt.set_late_hold_fault_for_test({});
+    if (lost) {
+      // A weight the decode plan reads has no copy left: the refusal is named, and nothing is served from here.
+      EXPECT(out_of_memory.empty());
+      EXPECT(state_lost.find(refusal) != std::string::npos);
+      rt.clear();
+      return;
+    }
+    EXPECT(out_of_memory == refusal);
+    // The decode plan's slots are bound where they were.  Layer 4's holds layer 2's bytes, and the tail's two are
+    // other pages where the pool took its granules: those are valid no longer and have their host copies.
+    EXPECT(rt.stream_arena_mapped_bytes() == 8 * g);
+    for (int i = 1; i < kLayers; ++i) {
+      const int tid = tids[size_t(i)];
+      const bool stands = i == 3 || (i != 4 && !tail_unmapped);
+      EXPECT(rt.resident_device_ptr(tid) == rt.objects().stream_arena_ptr() + dec_offset[i]);
+      EXPECT(rt.is_pool_contents_valid(tid, w_b) == stands);
+      EXPECT(stands || rt.objects().get(tid).has_host_copy());
+      if (stands) EXPECT(slot_bytes(i) == want[size_t(i)]);
+    }
+    EXPECT(slot_bytes(4) == want[2]);
+    if (!tail_unmapped) {
+      // The decode plan's bind reads layer 4 from host memory again, over layer 2's bytes.
+      std::array<uint8_t*, kLayers> bound{};
+      std::vector<PagedDenseTestBinding> dense;
+      for (int i = 0; i < kLayers; ++i) {
+        PagedDenseTestBinding d;
+        d.tid = tids[size_t(i)];
+        d.kind = int(ObjectClass::dense_weights);
+        d.layer_index = i;
+        d.packed_bytes = w_b;
+        d.target_ptr = &bound[size_t(i)];
+        dense.push_back(d);
+      }
+      install_paged_weight_bindings_for_test(&bm, dense, {});
+      bind_paged_weights(&bm);
+      CK(cudaDeviceSynchronize());
+      for (int i = 1; i < kLayers; ++i) {
+        EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_b));
+        EXPECT(slot_bytes(i) == want[size_t(i)]);
+      }
+    }
+  }
+  const size_t peak_before = rt.device_pool().peak_lent_bytes();
+  rt.reset_load_vmm_stats();
+  publish_flat(rt, flat_pf, /*preserve_resident_kv=*/false, /*live_device_ceiling=*/(refused ? 9 : 6) * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == (refused ? 7 : 4) * g);
+  EXPECT(rt.is_resident_object(tids[0]));
+  EXPECT(rt.objects().current_device_ptr(tids[0]) == rt.objects().get(tids[0]).fixed_device_ptr());
+  EXPECT(rt.resident_device_ptr(tids[2]) == rt.objects().stream_arena_ptr());
+  if (tail_unmapped) {
+    // Layer 2's slot was valid no longer: nothing is moved from it, and its new slot waits for the bind's copy.
+    EXPECT(rt.last_load_diag().reloc_count == 0);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_b));
+  } else {
+    EXPECT(rt.last_load_diag().reloc_count == 1);
+    EXPECT(rt.load_vmm_stats().create_calls == (refused ? 1u : 0u));
+    if (what == LateHold::mapped) EXPECT(rt.device_pool().peak_lent_bytes() == peak_before);
+    EXPECT(slot_bytes(2) == want[2]);
+  }
+  rt.clear();
+}
+
+static void test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::mapped);
+}
+
+static void test_refused_fixed_hold_after_the_pool_tail_moves_nothing() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused);
+}
+
+static void test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late);
+}
+
+static void test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::refused_late_tail_unmapped);
+}
+
+static void test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_with_the_tail);
+}
+
+static void test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_under_a_move);
+}
+
+static void test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal() {
+  check_new_fixed_hold_after_the_pool_tail(LateHold::lost_after_promotion);
+}
+
 // Regression (multi-turn HTTP 500 "drafter ... DFlash2 selector codebooks is session-resident with no host copy"): a
 // single-copy weight that only decode reads (a drafter part never in prefill's manifest, like DFlash2's selector
 // codebooks) loses its host copy on turn 1's decode publish.  Turn 2's prefill leaves it in the shared pool's high zone
@@ -9135,6 +9991,63 @@ static void test_high_zone_decode_only_weight_survives_prefill_bind() {
   std::vector<uint8_t> readback(w_b);
   CK(cudaMemcpy(readback.data(), rt.resident_device_ptr(dec_only), w_b, cudaMemcpyDeviceToHost));
   EXPECT(std::all_of(readback.begin(), readback.end(), [](uint8_t b) { return b == 0xC0; }));
+  rt.clear();
+}
+
+// DFlash2's selector codebooks tell their block where they are (DFlashBlock::sel_host, bind_paged_weights): a decode
+// plan that reads them in place from host memory (host_read) binds the block to their host copy and its walks to the
+// step kernel (flyx_seq::walk_table: no table), whose reads are the planner's price of them (a pred row and the
+// candidates' succ rows a draft step); one that keeps them resident binds the device copy and gives the walks the
+// session's table; and back.
+static void test_dflash2_codebooks_bind_tells_their_place() {
+  if (!flyx::cuda::vmm_supported()) return;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const uint64_t key = 0xDF2C0ull;
+  auto decode_plan = [&](bool resident) {
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "drafter 0 DFlash2 selector codebooks", FLYX_RES_OBJ_DRAFTER_WEIGHTS, key, g,
+                    resident ? 1 : 0, /*persistent=*/0, /*max_bytes=*/0,
+                    resident ? FLYX_RES_KEEP_RESIDENT : FLYX_RES_KEEP_HOST_READ);
+    flat.objects.back().host_tier = uint8_t(FLYX_RES_HOST_PINNED);
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0, /*phase=*/1u);
+    return flat;
+  };
+  const auto on_host = decode_plan(false), on_device = decode_plan(true);
+  publish_flat(rt, on_host);
+  const int tid = rt.find_object_by_key(key);
+  EXPECT(tid >= 0);
+  if (tid < 0) return;
+  rt.objects().ensure_host_backing(tid, g, HostTier::pinned);
+  std::memset(rt.objects().get(tid).host_ptr(), 0x5C, g);
+  rt.objects().add_host_valid_range(tid, 0, g);
+  bm.blocks.emplace_back(DFlashBlock{});
+  uint8_t* bound = nullptr;
+  PagedDenseTestBinding codebooks;
+  codebooks.tid = tid;
+  codebooks.kind = int(ObjectClass::drafter_weights);
+  codebooks.packed_bytes = g;
+  codebooks.target_ptr = &bound;
+  codebooks.dflash2_block = 0;
+  install_paged_weight_bindings_for_test(&bm, {codebooks}, {});
+  const DFlashBlock& b = std::get<DFlashBlock>(bm.blocks[0]);
+  flyx_seq seq;
+  float table = 0.f;
+  seq.walk_pairs = &table;
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && bound == rt.objects().get(tid).host_ptr());
+  EXPECT(b.sel_host && seq.walk_table(b) == nullptr);
+  publish_flat(rt, on_device);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_resident_object(tid) && bound != rt.objects().get(tid).host_ptr());
+  EXPECT(!b.sel_host && seq.walk_table(b) == &table);
+  publish_flat(rt, on_host);
+  bind_paged_weights(&bm);
+  EXPECT(rt.is_host_read_object(tid) && b.sel_host && seq.walk_table(b) == nullptr);
+  seq.walk_pairs = nullptr;
   rt.clear();
 }
 
@@ -9606,8 +10519,9 @@ void test_expert_cache_turn_beside_a_capture() {
 }
 
 // Rounds of latent blocks whose cache copies run beside their projections (expert_cache_beside, as moe_layer's): a
-// graph captured over n of them has 2n - 1 branches, within the kExpertCacheBesideForks a block that the round graphs'
-// room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
+// graph captured over n of them has 2n - 1 branches, and 3n - 1 where the copies come in two parts (the gate|up
+// GEMM waiting for the first, the down GEMM for the rest), within the kExpertCacheBesideForks a block that the round
+// graphs' room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
   uint8_t* scratch = nullptr;
@@ -9620,25 +10534,31 @@ void test_expert_cache_beside_forks() {
   t.bytes = size_t(1) << 20;
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
   cudaStream_t st = nullptr, side = nullptr;
-  cudaEvent_t fork = nullptr, join = nullptr;
+  cudaEvent_t fork = nullptr, join = nullptr, first_join = nullptr;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
   CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
-  cudaGraph_t graph = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_beside(t, ids, 2, st, side, fork, join);
-    CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
-    CK(cudaStreamWaitEvent(st, join, 0));
-    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its first expert GEMM)
+  CK(cudaEventCreateWithFlags(&first_join, cudaEventDisableTiming));
+  for (const size_t first : {size_t(0), t.bytes / 2}) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int b = 0; b < kBlocks; ++b) {
+      expert_cache_beside(t, ids, 2, st, side, fork, join, first, first ? first_join : nullptr);
+      CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
+      CK(cudaStreamWaitEvent(st, first ? first_join : join, 0));
+      CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
+      if (first) CK(cudaStreamWaitEvent(st, join, 0));
+      CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
+    }
+    CK(cudaStreamEndCapture(st, &graph));
+    const GraphSize size = graph_size(graph, graph_prices(120));
+    EXPECT(size.forks == (first ? 3 : 2) * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
+    (void)cudaGraphDestroy(graph);
   }
-  CK(cudaStreamEndCapture(st, &graph));
-  const GraphSize size = graph_size(graph, graph_prices(120));
-  EXPECT(size.forks == 2 * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
-  (void)cudaGraphDestroy(graph);
   (void)cudaEventDestroy(fork);
   (void)cudaEventDestroy(join);
+  (void)cudaEventDestroy(first_join);
   (void)cudaStreamDestroy(st);
   (void)cudaStreamDestroy(side);
   (void)cudaFree(scratch);
@@ -10039,10 +10959,7 @@ void test_settled_weights_fall_back_to_the_whole_publish() {
     evict.steps[0].release_offset = uint32_t(evict.pieces.size());
     evict.steps[0].release_count = 1;
     evict.pieces.push_back(hand_piece(SettledModel::kHead, m.g, 0, slot));
-    flyx_res_clobber c{};
-    c.object = SettledModel::kHead;
-    c.action = FLYX_RES_CLOBBER_EVICT;
-    evict.clobbers.push_back(c);
+    evict.clobbers.push_back(SettledModel::kHead);
     evict.header.stream_arena_offset = slot;
     evict.header.stream_arena_bytes = m.g;
     evict.rebind_pointers();
@@ -10220,7 +11137,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   const uint32_t mask = object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::head_weights) |
                         object_class_bit(ObjectClass::workspace);
 
-  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes) {
+  // `moved`: L3 and L1 sit in each other's slots of the layout core plans the pass against, as after a pass of the
+  // prompt that left them away from their decode slots, and the pass first writes the two slots at different steps.
+  // L3 goes to pinned memory, alone in its segment: it leaves from the bytes it holds, ahead of the first write there.
+  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes, bool moved = false) {
     PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
     const size_t ws_bytes = g;
 
@@ -10247,7 +11167,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       s.visit = l;
       s.physical_layer = l;
       s.rows = 8;
-      s.workspace_ops.push_back({"ws", ws_bytes, {}});
+      // `moved`: layer 2's workspace takes arena bytes the steps before it leave alone.
+      s.workspace_ops.push_back({"ws", moved && l == 2 ? 2 * w_bytes : ws_bytes, {}});
       s.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(s));
     }
@@ -10338,6 +11259,10 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     wp_pre.host_pageable[size_t(o_head)] = 0;
     wp_pre.host_tier.assign(m.objects.size(), int8_t(force_pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED));
     wp_pre.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
+    if (moved) {
+      wp_pre.host_pageable[size_t(o_l3)] = 0;
+      wp_pre.host_tier[size_t(o_l3)] = int8_t(FLYX_RES_HOST_PINNED);
+    }
     wp_pre.pull_ahead = 1;
     wp_pre.stage_ahead = force_pageable ? 1 : 0;
     const WalkResult wr_pre = walk(m, wp_pre);
@@ -10352,8 +11277,14 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     req_pre.phase = ManifestPhase::prefill;
     req_pre.rows = 8;
     req_pre.pass_rows = 8;
-    auto flat_pre =
-        flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &dlay, /*emit_promotions=*/false);
+    PoolLayout core_layout = dlay;
+    if (moved) {
+      for (PoolSlotLayout& s : core_layout.slots) {
+        if (s.object_id == o_l3 || s.object_id == o_l1) s.object_id = s.object_id == o_l3 ? o_l1 : o_l3;
+      }
+    }
+    auto flat_pre = flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &core_layout,
+                                          /*emit_promotions=*/false);
     EXPECT(!flat_pre.clobbers.empty());
 
     // Enter prefill: async eviction must arm without upfront sync!
@@ -10361,7 +11292,29 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     const auto& diag = rt.last_load_diag();
     EXPECT(diag.async_evict_count >= 1);
     EXPECT(diag.async_evict_segments >= 1);
-    if (force_pageable) {
+    if (moved) {
+      EXPECT(diag.async_evict_pinned_count == 1 && diag.async_evict_segments == 2);
+      // The first step of the pass that writes into the bytes a weight holds.
+      auto first_write = [&](int obj) {
+        const PoolSlotLayout* held = flyx::test::slot_of(dlay, obj);
+        auto meets = [&](size_t at, size_t bytes) {
+          return at != kNoArenaOffset && bytes > 0 && at < held->offset + held->bytes && held->offset < at + bytes;
+        };
+        const StepLists& lists = rt.lists();
+        for (const auto& p : lists.pull_before_first) {
+          if (meets(p.arena_offset, p.bytes)) return size_t(0);
+        }
+        for (size_t si = 0; si < lists.steps.size(); ++si) {
+          const auto& st = lists.steps[si];
+          bool written = meets(st.workspace_arena_offset, st.workspace_bytes);
+          for (const auto& p : st.allocate) written = written || meets(p.arena_offset, p.bytes);
+          for (const auto& p : st.pull_for_next) written = written || meets(p.arena_offset, p.bytes);
+          if (written) return si;
+        }
+        return lists.steps.size();
+      };
+      EXPECT(first_write(o_l3) < first_write(o_l1) && first_write(o_l1) < rt.lists().steps.size());
+    } else if (force_pageable) {
       EXPECT(diag.async_evict_pageable_count == diag.async_evict_count);
       EXPECT(rt.transfer_engine().d2h_ring_bytes() ==
              size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes);
@@ -10416,7 +11369,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       const int tid = tids[size_t(idx)];
       const auto& rec = rt.objects().get(tid);
       EXPECT(rec.has_host_backing() && rec.host_range_valid(0, w_bytes));
-      EXPECT(rec.host_tier == (force_pageable ? HostTier::pageable : HostTier::pinned));
+      const bool pageable = force_pageable && !(moved && idx == o_l3);
+      EXPECT(rec.host_tier == (pageable ? HostTier::pageable : HostTier::pinned));
       EXPECT(crc32_buf(rec.host_ptr(), w_bytes) == want_crc[size_t(idx)]);
     }
     for (int idx : survivor_objs) {
@@ -10437,6 +11391,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   // Part 3: abort_pass() drains single-copy evictions losslessly (both pinned and pageable!).
   run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/true, 2 * g);
   run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/true, 10 * g);
+  // Part 4: weights away from the slots core's layout gives them (issue 638).
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, 2 * g, /*moved=*/true);
 }
 
 // Cut 3d: final-pass in-place promotion (FLYX_RES_PIECE_PROMOTE).
@@ -10995,6 +11951,74 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   verify_materialize(32, 16, tokens.data() + 32, tokens.data() + 24, 8);
   verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
   seq.ple_prefetch.end_prefill();
+
+  // Case W: a lookahead wider than `pass` + `next` (the unified loop's, a fixed window sliding over passes narrower
+  // than it) keeps `next` where it already holds the tail's first rows and the two hold more rows than the widest pass
+  // so far: nothing cancelled, no row read twice.  Once `next` is promoted, the rows past it are queued.
+  store->reset_stats();
+  const uint64_t cancelled_w = flyx::backends::PackedRows::cancelled_batches_for_test();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 8, nullptr, 0);
+  verify_materialize(0, 8, tokens.data(), nullptr, 0);
+  seq.ple_prefetch.finish_prefill_pass(8);
+  seq.ple_prefetch.prefetch_prompt(&m, 8, tokens.data() + 8, 32, tokens.data(), 8);
+  EXPECT(store->stats().batches == 2);  // `next` [32, 40)
+  seq.ple_prefetch.begin_prefill(&m, 8, tokens.data() + 8, 8, tokens.data(), 8);
+  verify_materialize(8, 8, tokens.data() + 8, tokens.data(), 8);
+  seq.ple_prefetch.finish_prefill_pass(16);
+  seq.ple_prefetch.prefetch_prompt(&m, 16, tokens.data() + 16, 32, tokens.data() + 8, 8);
+  EXPECT(store->stats().batches == 2);  // [16, 48): `next` [32, 40) kept, [40, 48) not yet queued
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.begin_prefill(&m, 16, tokens.data() + 16, 16, tokens.data() + 8, 8);
+  verify_materialize(16, 16, tokens.data() + 16, tokens.data() + 8, 8);
+  seq.ple_prefetch.finish_prefill_pass(32);  // promotes `next` [32, 40)
+  seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [40, 64) into `next`
+  seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 16, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 3);  // [32, 48) across the promoted `pass` and the new `next`
+  verify_materialize(32, 16, tokens.data() + 32, tokens.data() + 24, 8);
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_w);
+  seq.ple_prefetch.end_prefill();
+
+  // Where the two hold no more rows than the widest pass, `next` takes the window's whole tail (its first rows read
+  // again): the pass that reaches past `pass` finds its rows read ahead, whether it ends where the narrow `next` ended
+  // ([24, 36)) or runs past it ([24, 38)), and `next` is promoted after it, so the pass after that finds its rows read
+  // ahead too.
+  for (const int32_t cross : {12, 14}) {
+    store->reset_stats();
+    seq.ple_prefetch.reset_stats();
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+    seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 4, nullptr, 0);
+    verify_materialize(0, 4, tokens.data(), nullptr, 0);
+    seq.ple_prefetch.finish_prefill_pass(4);
+    seq.ple_prefetch.prefetch_prompt(&m, 4, tokens.data() + 4, 32, tokens.data(), 4);
+    EXPECT(store->stats().batches == 2);  // `next` [32, 36)
+    seq.ple_prefetch.begin_prefill(&m, 4, tokens.data() + 4, 14, tokens.data(), 4);  // the widest pass: 14 rows
+    verify_materialize(4, 14, tokens.data() + 4, tokens.data(), 4);
+    seq.ple_prefetch.finish_prefill_pass(18);
+    seq.ple_prefetch.prefetch_prompt(&m, 18, tokens.data() + 18, 32, tokens.data() + 10, 8);
+    EXPECT(store->stats().batches == 2);  // 14 + 4 rows from 18, more than 14: `next` [32, 36) kept
+    seq.ple_prefetch.begin_prefill(&m, 18, tokens.data() + 18, 6, tokens.data() + 10, 8);
+    verify_materialize(18, 6, tokens.data() + 18, tokens.data() + 10, 8);
+    seq.ple_prefetch.finish_prefill_pass(24);
+    seq.ple_prefetch.prefetch_prompt(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
+    EXPECT(store->stats().batches == 3);  // 8 + 4 rows from 24, no more than 14: `next` [32, 56)
+    const Offer crossing = seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, cross, tokens.data() + 16, 8);
+    EXPECT(crossing.cover == PlePrefetcher::Cover::kFull && store->stats().batches == 3);
+    verify_materialize(24, cross, tokens.data() + 24, tokens.data() + 16, 8);
+    const int32_t after = 24 + cross;
+    seq.ple_prefetch.finish_prefill_pass(after);  // promotes `next` [32, 56)
+    EXPECT(seq.ple_prefetch.offer(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8).cover ==
+           PlePrefetcher::Cover::kFull);
+    seq.ple_prefetch.prefetch_prompt(&m, after, tokens.data() + after, 32, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);  // [56, after + 32) into `next`
+    seq.ple_prefetch.begin_prefill(&m, after, tokens.data() + after, 12, tokens.data() + after - 8, 8);
+    EXPECT(store->stats().batches == 4);
+    verify_materialize(after, 12, tokens.data() + after, tokens.data() + after - 8, 8);
+    EXPECT(seq.ple_prefetch.stats().early_full_hits == 5 && seq.ple_prefetch.stats().early_tail_issues == 0 &&
+           seq.ple_prefetch.stats().misses == 0);
+    seq.ple_prefetch.end_prefill();
+  }
 
   // Case P: the backend's entry (prefetch_inputs, ABI 131) with FLYX_PREFETCH_PLE beside EMBED and VISION (which have
   // nothing to read here) reads ahead the rows a pass then takes whole.  Tokens past the vocabulary and negative ones
@@ -11632,103 +12656,200 @@ void test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind() {
   EXPECT(seq.n_tree_kv == -1);
 }
 
-// A drafter cache's planes (FLYX_RES_OWNER_DRAFTER, parts 2 x ordinal + side, its two layers stacked in each) beside a
-// visit's: paged_drafter_kv_planes binds them by owner in the session's own layout (unbound for a drafter the manifest
-// declares none of, refused where their VA cannot hold the cache), a visit's steps rebind the visit's cache alone and a
-// drafter's steps the drafter's alone, each to its objects' bases.
+// A drafter cache's planes (FLYX_RES_OWNER_DRAFTER, parts 2 x ordinal + side, its two layers stacked in each —
+// binary16, FP8, and NVFP4) beside a visit's: paged_drafter_kv_planes binds them by owner in the session's own layout
+// (unbound for a drafter the manifest declares none of, refused where their VA cannot hold the cache), a visit's steps
+// rebind the visit's cache alone and a drafter's steps the drafter's alone (data and scales), draft_ref /
+// draft_ctx_cache address every layer's data and scales, and ensure_direct_kv_mapped / paged_round_backed /
+// ensure_active_paged_kv / trim_paged_kv_tail cover every stacked layer's data and scale granules.
 void test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps() {
   using namespace flyx::interfaces;
-  flyx_bmodel bm;
-  bm.opened_epoch.store(1, std::memory_order_relaxed);
-  bm.wide_rows = 8;
-  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
-  PagedRuntime& rt = *bm.paged;
+  using flyx::kv_storage::KvFormat;
+  for (const KvFormat fmt : {KvFormat::binary16, KvFormat::fp8, KvFormat::nvfp4}) {
+    flyx_bmodel bm;
+    bm.opened_epoch.store(1, std::memory_order_relaxed);
+    bm.wide_rows = 8;
+    bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+    PagedRuntime& rt = *bm.paged;
 
-  constexpr int kCap = 1024, kLayers = 2, kNkv = 2, kHd = 64;
-  const size_t row = size_t(kNkv) * kHd * sizeof(uint16_t);  // binary16
-  const size_t plane = size_t(kLayers) * kCap * row;
-  ResourceManifest m;
-  auto add = [&](const char* name, OwnerKind owner, int part, uint64_t bytes) {
-    ResourceObject o;
-    o.name = name;
-    o.kind = ObjectKind::kv_exact;
-    o.owner = {owner, 0};
-    o.part = part;
-    o.bytes = bytes;
-    o.persistent = true;
-    return m.add_object(o);
-  };
-  const int vk = add("visit K", OwnerKind::visit, 0, size_t(kCap) * row);
-  const int vv = add("visit V", OwnerKind::visit, 1, size_t(kCap) * row);
-  const int dk = add("drafter K/V 0 K", OwnerKind::drafter, drafter_kv_part(0, 0), plane);
-  const int dv = add("drafter K/V 0 V", OwnerKind::drafter, drafter_kv_part(0, 1), plane);
-  m.visits = 1;
-  ResourceStep layer;
-  layer.kind = StepKind::layer;
-  layer.visit = 0;
-  layer.physical_layer = 0;
-  layer.rows = 1;
-  layer.uses = {{vk, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0},
-                {vv, 0, size_t(kCap) * row, Access::read_write, 0, 0, 0, 0}};
-  ResourceStep round;
-  round.kind = StepKind::drafter_round;
-  round.rows = 1;
-  for (const int id : {dk, dv})
-    for (int l = 0; l < kLayers; ++l)
-      round.uses.push_back({id, 0, size_t(kCap) * row, Access::read_write, 0, 0, l * size_t(kCap) * row, 0});
-  m.steps = {layer, round};
-  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
-  wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
-  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
-  EXPECT(wr.valid);
-  ManifestRequest req;
-  req.phase = ManifestPhase::decode;
-  req.rows = req.pass_rows = 1;
-  place_flat(rt, flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp));
+    constexpr int kLayers = 2, kNkv = 32, kHd = 32, kActive = 64;
+    const bool scaled = fmt != KvFormat::binary16;
+    const size_t row = size_t(flyx::kv_storage::row_bytes(kNkv, kHd, fmt));
+    const size_t scale_row = size_t(flyx::kv_storage::scale_row_bytes(kNkv, fmt));
+    const size_t row_all = row + scale_row;
+    const size_t gran = rt.device_pool().granule();
+    // For scaled formats pick kCap = 2 * gran / scale_row (so data_layer, scale_layer = 2 * gran, and scale_off are
+    // all exact multiples of gran, placing each layer's data/scales and each scale layer's tail in distinct granules).
+    const int kCap = scaled ? int(std::max<size_t>(1024, (2 * gran) / scale_row)) : 1024;
+    const size_t data_layer = size_t(kCap) * row;
+    const size_t scale_layer = size_t(kCap) * scale_row;
+    const size_t scale_off = size_t(kLayers) * data_layer;
+    const size_t plane = size_t(kLayers) * size_t(kCap) * row_all;
+    const size_t visit_plane = size_t(kCap) * row_all;
 
-  const PagedKvPlanes planes = paged_drafter_kv_planes(&bm, 0, int64_t(kLayers) * kCap, row, 0);
-  EXPECT(planes.bound && planes.k_id >= 0 && planes.v_id >= 0 && planes.k_id != planes.v_id);
-  EXPECT(planes.bound && rt.objects().get(planes.k_id).owner_kind == FLYX_RES_OWNER_DRAFTER &&
-         rt.objects().get(planes.k_id).part == 0 && rt.objects().get(planes.v_id).part == 1);
-  EXPECT(planes.k == rt.objects().current_device_base_ptr(planes.k_id) && planes.ks == nullptr);
-  EXPECT(!paged_drafter_kv_planes(&bm, 1, int64_t(kLayers) * kCap, row, 0).bound);
-  const size_t va = rt.objects().get(planes.k_id).va_bytes;
-  EXPECT(throws_type<std::runtime_error>(
-      [&] { (void)paged_drafter_kv_planes(&bm, 0, int64_t(va / row) + 1, row, 0); }));
-  const PagedKvPlanes visit = paged_kv_planes(&bm, 0, kCap, row, false, 0, false, /*own_layout=*/true, 0);
-  EXPECT(visit.bound);
+    ResourceManifest m;
+    auto add = [&](const char* name, OwnerKind owner, int part, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = ObjectKind::kv_exact;
+      o.owner = {owner, 0};
+      o.part = part;
+      o.bytes = bytes;
+      o.persistent = true;
+      return m.add_object(o);
+    };
+    const int vk = add("visit K", OwnerKind::visit, 0, visit_plane);
+    const int vv = add("visit V", OwnerKind::visit, 1, visit_plane);
+    const int dk = add("drafter K/V 0 K", OwnerKind::drafter, drafter_kv_part(0, 0), plane);
+    const int dv = add("drafter K/V 0 V", OwnerKind::drafter, drafter_kv_part(0, 1), plane);
+    m.visits = 1;
+    ResourceStep layer;
+    layer.kind = StepKind::layer;
+    layer.visit = 0;
+    layer.physical_layer = 0;
+    layer.rows = 1;
+    for (const int id : {vk, vv}) {
+      layer.uses.push_back({id, 0, size_t(kActive) * row, Access::read_write, 0, 0, 0, 0});
+      if (scaled)
+        layer.uses.push_back({id, 0, size_t(kActive) * scale_row, Access::read_write, 0, 0, data_layer, 0});
+    }
+    ResourceStep round;
+    round.kind = StepKind::drafter_round;
+    round.rows = 1;
+    for (const int id : {dk, dv}) {
+      for (int l = 0; l < kLayers; ++l)
+        round.uses.push_back({id, 0, size_t(kActive) * row, Access::read_write, 0, 0, size_t(l) * data_layer, 0});
+      if (scaled)
+        for (int l = 0; l < kLayers; ++l)
+          round.uses.push_back({id, 0, size_t(kActive) * scale_row, Access::read_write, 0, 0,
+                                scale_off + size_t(l) * scale_layer, 0});
+    }
+    m.steps = {layer, round};
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
+    const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = req.pass_rows = 1;
+    req.kv_format = fmt;
+    const flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    place_flat(rt, flat);
 
-  flyx_seq seq;
-  seq.m = &bm;
-  seq.cap = kCap;
-  seq.paged_kv_mode = FLYX_PAGED_KV_OWNER;
-  auto cache = [&](const PagedKvPlanes& p, int layers) {
-    KvBuf kb;
-    kb.paged_k_id = p.k_id;
-    kb.paged_v_id = p.v_id;
-    kb.layers = layers;
-    kb.layer_stride = size_t(kCap) * kNkv * kHd;
-    kb.nkv = kNkv;
-    kb.row = row;
-    kb.cap = kCap;
-    kb.paged_kv_hd = kHd;
-    return kb;
-  };
-  KvBuf target = cache(visit, 1);
-  target.paged_visit = 0;
-  KvBuf draft = cache(planes, kLayers);
-  draft.paged_drafter = 0;
-  draft.lead_rows = bm.wide_rows;
-  seq.kv = {target, draft};
+    const PagedKvPlanes planes =
+        paged_drafter_kv_planes(&bm, 0, int64_t(kLayers) * kCap, row, scaled, scale_row, 0);
+    EXPECT(planes.bound && planes.k_id >= 0 && planes.v_id >= 0 && planes.k_id != planes.v_id);
+    EXPECT(planes.bound && rt.objects().get(planes.k_id).owner_kind == FLYX_RES_OWNER_DRAFTER &&
+           rt.objects().get(planes.k_id).part == 0 && rt.objects().get(planes.v_id).part == 1);
+    EXPECT(planes.k == rt.objects().current_device_base_ptr(planes.k_id));
+    if (scaled) {
+      EXPECT(planes.k_scale_off == scale_off && planes.v_scale_off == scale_off);
+      EXPECT(planes.ks == reinterpret_cast<float*>(planes.k + scale_off));
+      EXPECT(planes.vs == reinterpret_cast<float*>(planes.v + scale_off));
+    } else {
+      EXPECT(planes.k_scale_off == 0 && planes.v_scale_off == 0 && planes.ks == nullptr && planes.vs == nullptr);
+    }
+    EXPECT(!paged_drafter_kv_planes(&bm, 1, int64_t(kLayers) * kCap, row, scaled, scale_row, 0).bound);
+    const size_t va = rt.objects().get(planes.k_id).va_bytes;
+    EXPECT(throws_type<std::runtime_error>(
+        [&] { (void)paged_drafter_kv_planes(&bm, 0, int64_t(va / row_all) + 1, row, scaled, scale_row, 0); }));
+    const PagedKvPlanes visit =
+        paged_kv_planes(&bm, 0, kCap, row, scaled, scale_row, false, /*own_layout=*/true, 0);
+    EXPECT(visit.bound);
 
-  rebind_step_kv_pointers(&bm, &seq, 0);
-  EXPECT(seq.kv[0].k == visit.k && seq.kv[0].v == visit.v);
-  EXPECT(seq.kv[1].k == nullptr && seq.kv[1].v == nullptr);  // a visit's step leaves the drafter's cache
-  seq.kv[0].k = seq.kv[0].v = nullptr;
-  rebind_step_drafter_kv_pointers(&bm, &seq);
-  EXPECT(seq.kv[1].k == planes.k && seq.kv[1].v == planes.v);
-  EXPECT(seq.kv[0].k == nullptr && seq.kv[0].v == nullptr);  // a drafter's step leaves the visit's cache
-  EXPECT(seq.binds_paged_slots());
+    flyx_seq seq;
+    seq.m = &bm;
+    seq.cap = kCap;
+    seq.paged_kv_mode = FLYX_PAGED_KV_OWNER;
+    auto cache = [&](const PagedKvPlanes& p, int layers) {
+      KvBuf kb;
+      kb.paged_k_id = p.k_id;
+      kb.paged_v_id = p.v_id;
+      kb.paged_k_scale_off = p.k_scale_off;
+      kb.paged_v_scale_off = p.v_scale_off;
+      kb.layers = layers;
+      kb.layer_slots = size_t(kCap);
+      kb.nkv = kNkv;
+      kb.row = row;
+      kb.fmt = fmt;
+      kb.cap = kCap;
+      kb.paged_kv_hd = kHd;
+      return kb;
+    };
+    KvBuf target = cache(visit, 1);
+    target.paged_visit = 0;
+    KvBuf draft = cache(planes, kLayers);
+    draft.paged_drafter = 0;
+    draft.lead_rows = bm.wide_rows;
+    seq.kv = {target, draft};
+
+    rebind_step_kv_pointers(&bm, &seq, 0);
+    EXPECT(seq.kv[0].k == visit.k && seq.kv[0].v == visit.v && seq.kv[0].ks == visit.ks && seq.kv[0].vs == visit.vs);
+    EXPECT(seq.kv[1].k == nullptr && seq.kv[1].v == nullptr && seq.kv[1].ks == nullptr && seq.kv[1].vs == nullptr);
+    seq.kv[0].k = seq.kv[0].v = nullptr;
+    seq.kv[0].ks = seq.kv[0].vs = nullptr;
+    rebind_step_drafter_kv_pointers(&bm, &seq);
+    EXPECT(seq.kv[1].k == planes.k && seq.kv[1].v == planes.v && seq.kv[1].ks == planes.ks &&
+           seq.kv[1].vs == planes.vs);
+    EXPECT(seq.kv[0].k == nullptr && seq.kv[0].v == nullptr && seq.kv[0].ks == nullptr && seq.kv[0].vs == nullptr);
+    EXPECT(seq.binds_paged_slots());
+
+    // Per-layer views (draft_ref, draft_ctx_cache) match stacked data & scale offsets.
+    const DraftCtxCache dcc = seq.kv[1].draft_ctx_cache();
+    EXPECT(dcc.k == planes.k && dcc.v == planes.v && dcc.ks == planes.ks && dcc.vs == planes.vs &&
+           dcc.layer_bytes == data_layer && dcc.scale_layer_stride == size_t(kCap) * kNkv && dcc.fmt == fmt);
+    for (int l = 0; l < kLayers; ++l) {
+      const KvRef r = seq.kv[1].draft_ref(l);
+      EXPECT(r.fmt == fmt && r.k == planes.k + size_t(l) * data_layer && r.v == planes.v + size_t(l) * data_layer);
+      if (scaled) {
+        EXPECT(r.scaled() && r.ks == planes.ks + size_t(l) * size_t(kCap) * kNkv &&
+               r.vs == planes.vs + size_t(l) * size_t(kCap) * kNkv);
+      } else {
+        EXPECT(!r.scaled() && r.ks == nullptr && r.vs == nullptr && r.saturate);
+      }
+    }
+
+    // Direct mapping (ensure_direct_kv_mapped) maps every stacked layer's data AND scale spans (distinct granules).
+    rebind_step_kv_pointers(&bm, &seq, 0);
+    EXPECT(ensure_direct_kv_mapped(&bm, &seq, nullptr, /*active_end=*/32));
+    const size_t direct_slots = 32 + size_t(draft.lead_rows);
+    for (const int tid : {planes.k_id, planes.v_id}) {
+      for (int l = 0; l < kLayers; ++l) {
+        EXPECT(rt.objects().device_range_resident_or_bound(tid, size_t(l) * data_layer, direct_slots * row));
+        if (scaled)
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer,
+                                                             direct_slots * scale_row));
+      }
+      if (scaled) EXPECT(!rt.objects().device_range_resident_or_bound(tid, scale_off + gran, scale_row));
+    }
+    rt.release_direct_kv_holds();
+
+    // Published decode plan: paged_round_backed, ensure_active_paged_kv, and trim_paged_kv_tail cover all layers'
+    // data and scale spans.
+    publish_flat(rt, flat);
+    sync_paged_kv_pointers(&bm, &seq);
+    std::string why;
+    seq.position = 0;
+    EXPECT(paged_round_backed(&bm, &seq, &why, 8));
+    if (scaled) {
+      const int mid_pos = kCap / 2 + 16;
+      seq.position = mid_pos;
+      seq.paged_backed_epoch = 0;
+      EXPECT(!paged_round_backed(&bm, &seq, &why, 8));
+      EXPECT(ensure_active_paged_kv(&bm, &seq, mid_pos + 16, nullptr));
+      EXPECT(paged_round_backed(&bm, &seq, &why, 8));
+      EXPECT(trim_paged_kv_tail(&bm, &seq, 1));
+      for (const int tid : {planes.k_id, planes.v_id}) {
+        for (int l = 0; l < kLayers; ++l) {
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, size_t(l) * data_layer, row));
+          EXPECT(rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer, scale_row));
+          EXPECT(!rt.objects().device_range_resident_or_bound(tid, scale_off + size_t(l) * scale_layer + gran,
+                                                              scale_row));
+        }
+      }
+    }
+    rt.clear();
+  }
 }
 
 // Reclaiming single-copy host spans freed after bind_active_class_objects() releases dead load-staging
@@ -11837,6 +12958,901 @@ static void test_post_bind_single_copy_host_pool_reclaim() {
   EXPECT(rt.load_vmm_stats().unmap_granules == unmap_before);
 }
 
+// Partitioning unit test for decode_dense_plan_segments(): verifies K=1, K=2, all streamed, cpu_split (with
+// eager_cpu_mlp cuts for rows <= FLYX_MAX_ROWS and graphed MLP for wide rows > FLYX_MAX_ROWS), leading DFlash2
+// drafter in segment 0, streamed node 0 (no empty [0, 0) segment), and trailing eager MLP (emits trailing
+// copy_ring_tail segment).
+static void test_decode_dense_plan_segments_partitioning() {
+  flyx_bmodel bm;
+  bm.blocks.resize(10);
+  bm.blocks[0].emplace<DFlashBlock>();
+  bm.blocks[1].emplace<EmbedBlock>();
+  bm.blocks[2].emplace<AttnBlock>();
+  bm.blocks[3].emplace<MlpBlock>();
+  bm.blocks[4].emplace<AttnBlock>();
+  bm.blocks[5].emplace<MlpBlock>();
+  bm.blocks[6].emplace<AttnBlock>();
+  bm.blocks[7].emplace<MlpBlock>();
+  bm.blocks[8].emplace<HeadBlock>();
+
+  bm.paged_weights.reset(new PagedWeightsState);
+  PagedWeightsState& wst = *bm.paged_weights;
+  wst.migrated = true;
+  wst.dense_objs.resize(3);
+  for (size_t l = 0; l < 3; ++l) {
+    wst.dense_objs[l].kind = ObjectClass::dense_weights;
+    wst.dense_objs[l].layer_index = int(l);
+    wst.block_to_dense[int(2 + 2 * l)] = l;
+    wst.block_to_dense[int(3 + 2 * l)] = l;
+  }
+
+  auto make_plan_with = [&](std::initializer_list<flyx_node> nodes) {
+    flyx_plan p{};
+    p.m = &bm;
+    p.phase = FLYX_PHASE_ROUND;
+    for (const flyx_node& nd : nodes) {
+      p.nodes.push_back(nd);
+      p.block.push_back(nd.block >= 0 && size_t(nd.block) < bm.blocks.size() ? &bm.blocks[size_t(nd.block)] : nullptr);
+      p.impl.push_back(nullptr);
+    }
+    return p;
+  };
+
+  // Standard 3-layer plan with leading DFlash2: [DRAFT 0, Embed 1, L0(2,3), L1(4,5), L2(6,7), Head 8, ACCEPT, COMMIT].
+  const flyx_plan dflash_plan = make_plan_with({
+      {FLYX_NODE_DRAFT, 0, 3, 0},
+      {FLYX_NODE_RUN, 1, 0, 0},
+      {FLYX_NODE_RUN, 2, 0, 0},
+      {FLYX_NODE_RUN, 3, 0, 0},
+      {FLYX_NODE_RUN, 4, 0, 0},
+      {FLYX_NODE_RUN, 5, 0, 0},
+      {FLYX_NODE_RUN, 6, 0, 0},
+      {FLYX_NODE_RUN, 7, 0, 0},
+      {FLYX_NODE_RUN, 8, 0, 0},
+      {FLYX_NODE_ACCEPT, -1, 0, 0},
+      {FLYX_NODE_COMMIT, -1, 0, 0},
+  });
+
+  // 1) K = 1 (L1 streamed) with leading DFlash2: Segment 0 covers [0, 4) (DFlash2 + Embed + L0),
+  //    Segment 1 covers [4, 11) (L1 + resident L2 + Head + Accept + Commit + copy_ring).
+  bm.paged_streamed_dense_decode = true;
+  bm.paged_any_cpu_dense_decode = false;
+  wst.dense_ring.member = {1};
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 4);
+    EXPECT(segs.size() == 2);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 4 && segs[0].acquire_block == -1 && !segs[0].eager_cpu_mlp &&
+           !segs[0].copy_ring_tail);
+    EXPECT(segs[1].begin == 4 && segs[1].end == 11 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 0 &&
+           !segs[1].eager_cpu_mlp && segs[1].copy_ring_tail);
+  }
+
+  // 2) K = 2 (L0 and L2 streamed; L1 resident folds into L0's segment): S = 3.
+  wst.dense_ring.member = {0, 2};
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
+    EXPECT(segs.size() == 3);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == -1);
+    EXPECT(segs[1].begin == 2 && segs[1].end == 6 && segs[1].acquire_block == 2 && segs[1].ring_slot_step == 0);
+    EXPECT(segs[2].begin == 6 && segs[2].end == 11 && segs[2].acquire_block == 6 && segs[2].ring_slot_step == 1 &&
+           segs[2].copy_ring_tail);
+  }
+
+  // 3) All 3 layers streamed: S = 1 + 3 = 4.
+  wst.dense_ring.member = {0, 1, 2};
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
+    EXPECT(segs.size() == 4);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == -1);
+    EXPECT(segs[1].begin == 2 && segs[1].end == 4 && segs[1].acquire_block == 2 && segs[1].ring_slot_step == 0);
+    EXPECT(segs[2].begin == 4 && segs[2].end == 6 && segs[2].acquire_block == 4 && segs[2].ring_slot_step == 1);
+    EXPECT(segs[3].begin == 6 && segs[3].end == 11 && segs[3].acquire_block == 6 && segs[3].ring_slot_step == 2 &&
+           segs[3].copy_ring_tail);
+  }
+
+  // 4) cpu_split on L1 (in ring.member, Mlp block 5 has paged_cpu_mlp = true) + L2 streamed:
+  //    [0,4) graphed -> [4,5) Attn1 graphed (acq 4, step 0) -> [5,6) Mlp1 eager -> [6,11) L2+tail graphed (acq 6, step 1).
+  wst.dense_ring.member = {1, 2};
+  bm.paged_any_cpu_dense_decode = true;
+  std::get<MlpBlock>(bm.blocks[5]).paged_cpu_mlp = true;
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
+    EXPECT(segs.size() == 4);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 4 && segs[0].acquire_block == -1 && !segs[0].eager_cpu_mlp);
+    EXPECT(segs[1].begin == 4 && segs[1].end == 5 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 0 &&
+           !segs[1].eager_cpu_mlp);
+    EXPECT(segs[2].begin == 5 && segs[2].end == 6 && segs[2].acquire_block == -1 && segs[2].eager_cpu_mlp &&
+           !segs[2].copy_ring_tail);
+    EXPECT(segs[3].begin == 6 && segs[3].end == 11 && segs[3].acquire_block == 6 && segs[3].ring_slot_step == 1 &&
+           !segs[3].eager_cpu_mlp && segs[3].copy_ring_tail);
+
+    // Wide round (rows > FLYX_MAX_ROWS): MLP runs on GPU, so no eager_cpu_mlp cut is emitted.
+    const auto wide = decode_dense_plan_segments(&bm, &dflash_plan, FLYX_MAX_ROWS + 1);
+    EXPECT(wide.size() == 3);
+    for (const auto& sg : wide) EXPECT(!sg.eager_cpu_mlp);
+  }
+  std::get<MlpBlock>(bm.blocks[5]).paged_cpu_mlp = false;
+  bm.paged_any_cpu_dense_decode = false;
+
+  // 5) Synthetic plan with node 0 itself streamed: NO empty [0, 0) segment emitted.
+  const flyx_plan node0_streamed = make_plan_with({
+      {FLYX_NODE_RUN, 2, 0, 0},
+      {FLYX_NODE_RUN, 3, 0, 0},
+      {FLYX_NODE_RUN, 4, 0, 0},
+      {FLYX_NODE_RUN, 5, 0, 0},
+      {FLYX_NODE_ACCEPT, -1, 0, 0},
+  });
+  wst.dense_ring.member = {0, 1};
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &node0_streamed, 1);
+    EXPECT(segs.size() == 2);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == 2 && segs[0].ring_slot_step == 0);
+    EXPECT(segs[1].begin == 2 && segs[1].end == 5 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 1 &&
+           segs[1].copy_ring_tail);
+  }
+
+  // 6) Synthetic plan ending on an eager CPU MLP node: emits a trailing [N, N) graphed segment for copy_ring_tail.
+  bm.paged_streamed_dense_decode = false;
+  bm.paged_any_cpu_dense_decode = true;
+  std::get<MlpBlock>(bm.blocks[3]).paged_cpu_mlp = true;
+  const flyx_plan tail_mlp = make_plan_with({
+      {FLYX_NODE_RUN, 1, 0, 0},
+      {FLYX_NODE_RUN, 2, 0, 0},
+      {FLYX_NODE_RUN, 3, 0, 0},
+  });
+  {
+    const auto segs = decode_dense_plan_segments(&bm, &tail_mlp, 1);
+    EXPECT(segs.size() == 3);
+    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && !segs[0].eager_cpu_mlp && !segs[0].copy_ring_tail);
+    EXPECT(segs[1].begin == 2 && segs[1].end == 3 && segs[1].eager_cpu_mlp && !segs[1].copy_ring_tail);
+    EXPECT(segs[2].begin == 3 && segs[2].end == 3 && !segs[2].eager_cpu_mlp && segs[2].copy_ring_tail);
+  }
+}
+
+namespace {
+
+// Self-contained tiny multi-layer dense Q4_K SwiGLU model fixture (Embed + L x (Attn + Mlp) + tied Head) for
+// end-to-end segmented decode-dense-ring CUDA graph tests (pure streamed, cpu_split, and ring relocation).
+struct TinyDenseQ4KFixture {
+  static constexpr int H = 256, I = 256, NH = 4, NKV = 2, HD = 64, V = 16;
+  int n_layers = 0;
+  std::vector<std::vector<uint16_t>> bf16_bufs;
+  std::vector<std::vector<float>> f32_bufs;
+  std::vector<std::vector<uint8_t>> q4k_bufs;
+  std::vector<std::string> names;
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  std::vector<flyx_state> states;
+  std::vector<flyx_block> blocks;
+  std::vector<flyx_node> round_nodes;
+  flyx_model_desc desc{};
+
+  explicit TinyDenseQ4KFixture(int layers) : n_layers(layers) {
+    bf16_bufs.reserve(size_t(1 + 4 * layers));
+    f32_bufs.reserve(size_t(1 + 2 * layers));
+    q4k_bufs.reserve(size_t(3 * layers));
+    names.reserve(size_t(2 + 9 * layers));
+    views.reserve(size_t(2 + 9 * layers));
+    weights.reserve(size_t(2 + 9 * layers));
+
+    auto add_bf16 = [&](std::string name, int rows, int cols, uint32_t seed) -> int32_t {
+      std::vector<uint16_t> buf(size_t(rows) * size_t(cols));
+      for (size_t i = 0; i < buf.size(); ++i) {
+        // Finite small BF16 magnitudes around +/-0.03..0.15 varying deterministically by layer & index.
+        const uint32_t h = uint32_t((i * 2654435761u) ^ (seed * 2246822519u));
+        const uint16_t sign = (h & 1u) ? 0x8000u : 0x0000u;
+        const uint16_t mag = uint16_t(0x3D00u + ((h >> 8) & 0x00FFu));  // ~0.03125 .. 0.125
+        buf[i] = uint16_t(sign | mag);
+      }
+      bf16_bufs.push_back(std::move(buf));
+      names.push_back(std::move(name));
+      flyx_tensor_view tv{};
+      tv.name = names.back().c_str();
+      tv.dtype = FLYX_DT_BF16;
+      tv.ndim = 2;
+      tv.shape[0] = rows;
+      tv.shape[1] = cols;
+      tv.data = bf16_bufs.back().data();
+      tv.nbytes = bf16_bufs.back().size() * sizeof(uint16_t);
+      views.push_back(tv);
+      weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int32_t(weights.size() - 1);
+    };
+
+    auto add_norm = [&](std::string name, int n, float base) -> int32_t {
+      std::vector<float> buf(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) buf[size_t(i)] = base + 0.01f * float(i % 13);
+      f32_bufs.push_back(std::move(buf));
+      names.push_back(std::move(name));
+      flyx_tensor_view tv{};
+      tv.name = names.back().c_str();
+      tv.dtype = FLYX_DT_F32;
+      tv.ndim = 1;
+      tv.shape[0] = n;
+      tv.data = f32_bufs.back().data();
+      tv.nbytes = f32_bufs.back().size() * sizeof(float);
+      views.push_back(tv);
+      weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int32_t(weights.size() - 1);
+    };
+
+    auto add_q4k = [&](std::string name, int rows, int cols, uint32_t seed) -> int32_t {
+      const size_t blk_bytes = size_t(flyx_block_bytes(FLYX_DT_GGML_Q4_K));
+      const size_t n_sb = size_t(cols / 256);
+      std::vector<uint8_t> buf(size_t(rows) * n_sb * blk_bytes, 0);
+      for (int r = 0; r < rows; ++r) {
+        for (size_t sb = 0; sb < n_sb; ++sb) {
+          uint8_t* p = buf.data() + (size_t(r) * n_sb + sb) * blk_bytes;
+          // d = 0x2C00 (0.0625 fp16), dmin = 0x2800 (0.03125 fp16)
+          const uint16_t d = 0x2C00u, dmin = 0x2800u;
+          std::memcpy(p, &d, 2);
+          std::memcpy(p + 2, &dmin, 2);
+          for (int k = 0; k < 12; ++k) p[4 + k] = uint8_t(1u + ((seed + uint32_t(r * 7 + k * 3)) & 31u));
+          for (int k = 0; k < 128; ++k) p[16 + k] = uint8_t((seed * 13u + uint32_t(r * 17 + k * 5)) & 0xFFu);
+        }
+      }
+      q4k_bufs.push_back(std::move(buf));
+      names.push_back(std::move(name));
+      flyx_tensor_view tv{};
+      tv.name = names.back().c_str();
+      tv.dtype = FLYX_DT_GGML_Q4_K;
+      tv.ndim = 2;
+      tv.shape[0] = rows;
+      tv.shape[1] = cols;
+      tv.data = q4k_bufs.back().data();
+      tv.nbytes = q4k_bufs.back().size();
+      views.push_back(tv);
+      weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_Q8, 0});
+      return int32_t(weights.size() - 1);
+    };
+
+    const int32_t w_tok = add_bf16("tok", V, H, 101u);
+    const int32_t w_head_norm = add_norm("head.norm", H, 1.0f);
+
+    states.resize(size_t(layers));
+    blocks.resize(size_t(2 + 2 * layers));
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed.hidden = H;
+    blocks[0].embed.vocab = V;
+    blocks[0].embed.table = w_tok;
+    blocks[0].embed.has_norm = 0;
+    blocks[0].embed.norm = {-1, 0, 0.0, 1e-6};
+
+    for (int l = 0; l < layers; ++l) {
+      const std::string pfx = "L" + std::to_string(l) + ".";
+      const uint32_t sbase = 1000u + uint32_t(l) * 100u;
+      const int32_t wn_a = add_norm(pfx + "attn.norm", H, 0.9f + 0.05f * float(l));
+      const int32_t wq = add_bf16(pfx + "attn.q", NH * HD, H, sbase + 1u);
+      const int32_t wk = add_bf16(pfx + "attn.k", NKV * HD, H, sbase + 2u);
+      const int32_t wv = add_bf16(pfx + "attn.v", NKV * HD, H, sbase + 3u);
+      const int32_t wo = add_bf16(pfx + "attn.o", H, NH * HD, sbase + 4u);
+      const int32_t wn_m = add_norm(pfx + "mlp.norm", H, 1.0f + 0.04f * float(l));
+      const int32_t wg = add_q4k(pfx + "mlp.gate", I, H, sbase + 5u);
+      const int32_t wu = add_q4k(pfx + "mlp.up", I, H, sbase + 6u);
+      const int32_t wd = add_q4k(pfx + "mlp.down", H, I, sbase + 7u);
+
+      flyx_state& st = states[size_t(l)];
+      st.kind = FLYX_STATE_KV;
+      st.draft = 0;
+      st.layers = 1;
+      st.n_kv = NKV;
+      st.head_dim = HD;
+      st.window = 0;
+
+      flyx_block& ba = blocks[size_t(1 + 2 * l)];
+      ba.kind = FLYX_BLOCK_ATTN;
+      ba.attn.hidden = H;
+      ba.attn.n_heads = NH;
+      ba.attn.n_kv = NKV;
+      ba.attn.head_dim = HD;
+      ba.attn.rot_dim = HD;
+      ba.attn.gate = FLYX_GATE_NONE;
+      ba.attn.theta = 10000.0;
+      ba.attn.norm = {wn_a, 0, 0.0, 1e-6};
+      ba.attn.q_norm = {-1, 0, 0.0, 1e-6};
+      ba.attn.k_norm = {-1, 0, 0.0, 1e-6};
+      ba.attn.post_norm = {-1, 0, 0.0, 1e-6};
+      ba.attn.q = wq;
+      ba.attn.k = wk;
+      ba.attn.v = wv;
+      ba.attn.o = wo;
+      ba.attn.kv = l;
+      ba.attn.q_b = ba.attn.k_b = ba.attn.v_b = ba.attn.o_b = ba.attn.sinks = -1;
+      ba.attn.gate_w = -1;
+      ba.attn.index_q = ba.attn.index_k = ba.attn.index_state = ba.attn.index_w = -1;
+      ba.attn.index_q_norm = {-1, 0, 0.0, 1e-6};
+      ba.attn.index_k_norm = {-1, 0, 0.0, 1e-6};
+      ba.attn.index_q_in = {0, -1, -1, 0, 0.0, 1e-6};
+      ba.attn.index_k_out = {0, -1, -1, 0, 0.0, 1e-6};
+
+      flyx_block& bm = blocks[size_t(2 + 2 * l)];
+      bm.kind = FLYX_BLOCK_MLP;
+      bm.mlp.hidden = H;
+      bm.mlp.inter = I;
+      bm.mlp.norm = {wn_m, 0, 0.0, 1e-6};
+      bm.mlp.gate = wg;
+      bm.mlp.up = wu;
+      bm.mlp.down = wd;
+      bm.mlp.act = FLYX_MOE_SWIGLU;
+      bm.mlp.post_norm = {-1, 0, 0.0, 1e-6};
+      bm.mlp.per_layer_norm = {-1, 0, 0.0, 1e-6};
+      bm.mlp.out_scale = -1;
+      bm.mlp.per_layer_input = bm.mlp.per_layer_index = bm.mlp.per_layer_gate = bm.mlp.per_layer_proj = -1;
+    }
+
+    flyx_block& bh = blocks.back();
+    bh.kind = FLYX_BLOCK_HEAD;
+    bh.head.hidden = H;
+    bh.head.vocab = V;
+    bh.head.norm = {w_head_norm, 0, 0.0, 1e-6};
+    bh.head.w = w_tok;
+    bh.head.vocab_out = V;
+
+    for (int bi = 0; bi < int(blocks.size()); ++bi) round_nodes.push_back({FLYX_NODE_RUN, bi, 0, 0});
+    round_nodes.push_back({FLYX_NODE_ACCEPT, -1, 0, 0});
+    round_nodes.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
+
+    desc.hidden = H;
+    desc.vocab = V;
+    desc.n_weights = int32_t(weights.size());
+    desc.weights = weights.data();
+    desc.n_states = int32_t(states.size());
+    desc.states = states.data();
+    desc.n_blocks = int32_t(blocks.size());
+    desc.blocks = blocks.data();
+  }
+
+  flyx::interfaces::ResourceManifest make_manifest() const {
+    using namespace flyx::interfaces;
+    ResourceManifest man;
+    auto add_obj = [&](const std::string& name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {ok, idx};
+      o.bytes = bytes;
+      return man.add_object(o);
+    };
+    const int emb_oid = add_obj("embed", ObjectKind::embed_weights, OwnerKind::model, 0, 256ull << 10);
+    std::vector<int> layer_oids;
+    for (int l = 0; l < n_layers; ++l) {
+      layer_oids.push_back(add_obj("L" + std::to_string(l) + ".dense", ObjectKind::dense_weights, OwnerKind::layer, l,
+                                   512ull << 10));
+    }
+    const int head_oid = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 1, 256ull << 10);
+    ResourceStep s_emb;
+    s_emb.kind = StepKind::embed;
+    s_emb.name = "embed";
+    s_emb.uses.push_back({emb_oid, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+    man.steps.push_back(std::move(s_emb));
+    for (int l = 0; l < n_layers; ++l) {
+      ResourceStep sl;
+      sl.kind = StepKind::layer;
+      sl.name = "L" + std::to_string(l);
+      sl.visit = l;
+      sl.physical_layer = l;
+      sl.uses.push_back({layer_oids[size_t(l)], 0, 512ull << 10, Access::read, 0, 0, 0, 0});
+      man.steps.push_back(std::move(sl));
+    }
+    ResourceStep s_head;
+    s_head.kind = StepKind::head;
+    s_head.name = "head";
+    s_head.uses.push_back({head_oid, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+    man.steps.push_back(std::move(s_head));
+    man.visits = n_layers;
+    return man;
+  }
+};
+
+struct TinyDenseRuntime {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_bmodel* m = nullptr;
+  flyx_plan* rd = nullptr;
+  flyx::interfaces::ResourceManifest man;
+  std::vector<uint64_t> cpu_mlp_bytes;
+
+  void check_ok(int rc) const {
+    if (rc != 0) throw std::runtime_error(api->last_error ? api->last_error() : "backend error");
+  }
+
+  void open_and_materialize(const TinyDenseQ4KFixture& fx, const char* opt_str) {
+    flyx_open_options opts{};
+    opts.max_ctx = 64;
+    opts.options = opt_str;
+    check_ok(api->open(&fx.desc, &opts, &m));
+    man = fx.make_manifest();
+
+    // Reserve with all-resident prefill layout & large pool VA so phase-1 ring spans and relocation offsets always fit.
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+    wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
+    wp.ownership.assign(man.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
+    wp.host_pageable.assign(man.objects.size(), 0);
+    const auto wr0 = flyx::plan::walk(man, wp);
+    EXPECT(wr0.valid);
+    flyx::interfaces::ManifestRequest req{};
+    req.phase = flyx::interfaces::ManifestPhase::prefill;
+    req.rows = req.pass_rows = 4;
+    auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr0, req, 0, nullptr, &wp);
+    std::vector<uint64_t> probed(man.objects.size(), 0);
+    flyx_res_layout res_p3 = flat_p3.make_layout();
+    res_p3.device_pool_va_bytes = std::max<uint64_t>(res_p3.device_pool_va_bytes, 16ull << 20);
+    res_p3.out_object_bytes = probed.data();
+    check_ok(api->reserve_resources(m, &res_p3));
+    for (size_t i = 0; i < man.objects.size(); ++i)
+      if (probed[i] > 0) man.objects[i].bytes = probed[i];
+    for (auto& step : man.steps)
+      for (auto& u : step.uses)
+        if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+          u.bytes = probed[size_t(u.object)];
+
+    const auto wr2 = flyx::plan::walk(man, wp);
+    EXPECT(wr2.valid);
+    auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr2, req, 0, nullptr, &wp);
+    cpu_mlp_bytes.assign(man.objects.size(), 0);
+    flyx_res_layout lay_p2 = flat_p2.make_layout();
+    lay_p2.device_pool_va_bytes = std::max<uint64_t>(lay_p2.device_pool_va_bytes, 16ull << 20);
+    lay_p2.out_object_cpu_mlp_bytes = cpu_mlp_bytes.data();
+    check_ok(api->place_weights(m, &lay_p2));
+
+    flyx_program prog{};
+    prog.phase = FLYX_PHASE_ROUND;
+    prog.max_rows = 1;
+    prog.n_nodes = int32_t(fx.round_nodes.size());
+    prog.nodes = fx.round_nodes.data();
+    check_ok(api->lower(m, &prog, &rd));
+  }
+
+  int publish_decode_rc(const std::vector<flyx::plan::Keep>& layer_keep,
+                        const std::vector<int32_t>& layer_compute,
+                        uint64_t extra_ring_offset = 0,
+                        uint64_t device_budget_bytes = 0) {
+    using namespace flyx::plan;
+    WalkPlan wp = floor_plan(man);
+    wp.keep.assign(man.objects.size(), Keep::resident);
+    wp.ownership.assign(man.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    wp.host_pageable.assign(man.objects.size(), 0);
+    wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
+    uint64_t max_ring_bytes = 0;
+    PoolLayoutRequest lreq;
+    for (const auto& o : man.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == flyx::interfaces::ObjectKind::dense_weights && o.owner.index >= 0 &&
+          size_t(o.owner.index) < layer_keep.size()) {
+        wp.keep[id] = layer_keep[size_t(o.owner.index)];
+        wp.compute_target[id] = layer_compute[size_t(o.owner.index)];
+        if (wp.keep[id] == Keep::streamed) {
+          max_ring_bytes = std::max(max_ring_bytes, o.bytes);
+        } else if (wp.keep[id] == Keep::host_read && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) {
+          max_ring_bytes = std::max(max_ring_bytes, o.bytes - std::min(o.bytes, cpu_mlp_bytes[id]));
+        }
+      }
+      if (wp.keep[id] == Keep::resident && o.bytes > 0) lreq.objects.push_back(o.id);
+    }
+    const WalkResult wr = walk(man, wp);
+    EXPECT(wr.valid);
+    const PoolLayout dec_layout = build_pool_layout(man, lreq);
+    EXPECT(dec_layout.valid);
+    StreamArenaPlan arena;
+    arena.arena_bytes = max_ring_bytes > 0 ? 2 * ((max_ring_bytes + 255) / 256 * 256) : 0;
+    const uint64_t base_off = (dec_layout.end_bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+    arena.move_to(base_off + extra_ring_offset);
+    flyx::interfaces::ManifestRequest req{};
+    req.phase = flyx::interfaces::ManifestPhase::decode;
+    req.rows = req.pass_rows = 1;
+    auto flat_dec = flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena, &dec_layout, &dec_layout);
+    flat_dec.header.device_budget_bytes = device_budget_bytes;
+    return api->enter_decode(m, flat_dec.c_pass());
+  }
+
+  void publish_decode(const std::vector<flyx::plan::Keep>& layer_keep,
+                      const std::vector<int32_t>& layer_compute,
+                      uint64_t extra_ring_offset = 0) {
+    check_ok(publish_decode_rc(layer_keep, layer_compute, extra_ring_offset, 0));
+  }
+
+  struct DecodeRun {
+    std::vector<int32_t> tokens;
+    std::vector<float> last_logits;
+    flyx_graph_stats stats{};
+    size_t seg_count = 0;
+    bool has_eager_mlp_seg = false;
+  };
+
+  DecodeRun run_rounds(int n_rounds, float temperature, uint64_t seed) {
+    flyx_seq* raw = nullptr;
+    check_ok(api->seq_new(m, 32, &raw));
+    std::unique_ptr<flyx_seq, decltype(api->seq_free)> seq(raw, api->seq_free);
+    DecodeRun out;
+    out.last_logits.resize(TinyDenseQ4KFixture::V, 0.f);
+    for (int step = 0; step < n_rounds; ++step) {
+      flyx_gen_params gen{};
+      gen.temperature = temperature;
+      gen.top_p = 1.f;
+      gen.top_k = temperature > 0.f ? 8 : 0;
+      gen.seed = seed;
+      gen.limit = 32;
+      flyx_round_result rr{};
+      check_ok(api->launch(rd, seq.get(), &gen));
+      check_ok(api->read(seq.get(), &rr));
+      EXPECT(rr.n_tokens == 1);
+      out.tokens.push_back(rr.tokens[0]);
+      if (step + 1 == n_rounds) check_ok(api->logits(seq.get(), 0, out.last_logits.data()));
+    }
+    check_ok(api->graph_stats(seq.get(), &out.stats));
+    if (!seq->graph.empty()) {
+      const auto& rg = seq->graph.begin()->second;
+      out.seg_count = rg.segs.size();
+      for (const auto& sg : rg.segs) out.has_eager_mlp_seg = out.has_eager_mlp_seg || sg.eager_cpu_mlp;
+    }
+    return out;
+  }
+
+  ~TinyDenseRuntime() {
+    if (rd) api->plan_free(rd);
+    if (m) api->close(m);
+  }
+};
+
+}  // namespace
+
+// End-to-end pure streamed decode-dense-ring segmented CUDA graphs (K = 1, K = 2, all 3 layers streamed):
+// verifies from_graph > 0, without_graph == 0, exact segment count (1 + K), 0-ULP greedy and fixed-seed sampled
+// parity against both graphs=0 (eager ring) and 100%-resident execution, plus dry seq_size() / count_round_graphs()
+// while paged_streamed_dense_decode == true.
+static void test_decode_dense_ring_segmented_graphs_parity() {
+  if (!flyx::cuda::vmm_supported()) return;
+  using flyx::plan::Keep;
+  TinyDenseQ4KFixture fx(3);
+
+  TinyDenseRuntime graphed, eager;
+  graphed.open_and_materialize(fx, "moe_situ=exact");
+  eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+
+  const std::vector<int32_t> all_gpu(3, FLYX_RES_COMPUTE_GPU);
+  // Resident baseline (graphs=1).
+  graphed.publish_decode({Keep::resident, Keep::resident, Keep::resident}, all_gpu);
+  EXPECT(!graphed.m->paged_streamed_dense_decode);
+  const auto res_greedy = graphed.run_rounds(4, 0.f, 0);
+  const auto res_sampled = graphed.run_rounds(4, 0.8f, 42ull);
+  EXPECT(res_greedy.stats.from_graph == 4 && res_greedy.stats.without_graph == 0 && res_greedy.seg_count == 0);
+
+  struct Case {
+    std::vector<Keep> keeps;
+    size_t expect_segs;
+  };
+  const Case cases[] = {
+      {{Keep::resident, Keep::streamed, Keep::resident}, 2},  // K = 1
+      {{Keep::streamed, Keep::resident, Keep::streamed}, 3},  // K = 2
+      {{Keep::streamed, Keep::streamed, Keep::streamed}, 4},  // all 3 streamed
+  };
+
+  for (const Case& c : cases) {
+    graphed.publish_decode(c.keeps, all_gpu);
+    eager.publish_decode(c.keeps, all_gpu);
+    EXPECT(graphed.m->paged_streamed_dense_decode && !graphed.m->paged_any_cpu_dense_decode);
+    EXPECT(graphed.m->rounds_capture(FLYX_ROUND_GRAPHS_OWN));
+
+    // Verify seq_size() -> count_round_graphs() -> flat_round_graph_size() succeeds while dense_ring is active.
+    {
+      flyx_seq_layout lay{};
+      lay.max_ctx = 32;
+      lay.device_positions = 32;
+      lay.method = FLYX_KV_READ_ALL;
+      lay.paged_kv = FLYX_PAGED_KV_OFF;
+      flyx_seq_size sz{};
+      graphed.check_ok(graphed.api->seq_size(graphed.m, &lay, &sz));
+      EXPECT(sz.graph_device > 0);
+    }
+
+    const auto g_greedy = graphed.run_rounds(4, 0.f, 0);
+    const auto e_greedy = eager.run_rounds(4, 0.f, 0);
+    EXPECT(g_greedy.stats.from_graph == 4 && g_greedy.stats.without_graph == 0);
+    EXPECT(g_greedy.seg_count == c.expect_segs && !g_greedy.has_eager_mlp_seg);
+    EXPECT(e_greedy.stats.from_graph == 0 && e_greedy.stats.without_graph == 4);
+    EXPECT(g_greedy.tokens == e_greedy.tokens && g_greedy.tokens == res_greedy.tokens);
+    EXPECT(std::memcmp(g_greedy.last_logits.data(), e_greedy.last_logits.data(),
+                       g_greedy.last_logits.size() * sizeof(float)) == 0);
+    EXPECT(std::memcmp(g_greedy.last_logits.data(), res_greedy.last_logits.data(),
+                       g_greedy.last_logits.size() * sizeof(float)) == 0);
+
+    const auto g_sampled = graphed.run_rounds(4, 0.8f, 42ull);
+    const auto e_sampled = eager.run_rounds(4, 0.8f, 42ull);
+    EXPECT(g_sampled.stats.from_graph == 4 && g_sampled.stats.without_graph == 0);
+    EXPECT(g_sampled.seg_count == c.expect_segs);
+    EXPECT(g_sampled.tokens == e_sampled.tokens && g_sampled.tokens == res_sampled.tokens);
+    EXPECT(std::memcmp(g_sampled.last_logits.data(), e_sampled.last_logits.data(),
+                       g_sampled.last_logits.size() * sizeof(float)) == 0);
+  }
+}
+
+// End-to-end cpu_split + streamed dense decode with segmented CUDA graphs: Layer 0 resident, Layer 1 cpu_split
+// (Attn rides ring, Q4_K SwiGLU MLP executes eagerly via DenseCpuMlpRuntime), Layer 2 streamed. Verifies eager MLP
+// segment cut + graphed resident/attention segments, from_graph > 0, without_graph == 0, and 0-ULP parity vs graphs=0.
+static void test_decode_dense_ring_cpu_split_segmented_graphs_parity() {
+  if (!flyx::cuda::vmm_supported()) return;
+  using flyx::plan::Keep;
+  TinyDenseQ4KFixture fx(3);
+
+  TinyDenseRuntime graphed, eager;
+  graphed.open_and_materialize(fx, "moe_situ=exact");
+  eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+
+  const std::vector<Keep> keeps = {Keep::resident, Keep::host_read, Keep::streamed};
+  const std::vector<int32_t> targets = {FLYX_RES_COMPUTE_GPU, FLYX_RES_COMPUTE_CPU, FLYX_RES_COMPUTE_GPU};
+  graphed.publish_decode(keeps, targets);
+  eager.publish_decode(keeps, targets);
+  EXPECT(graphed.m->paged_streamed_dense_decode && graphed.m->paged_any_cpu_dense_decode);
+  EXPECT(graphed.m->rounds_capture(FLYX_ROUND_GRAPHS_OWN));
+
+  const auto g_greedy = graphed.run_rounds(4, 0.f, 0);
+  const auto e_greedy = eager.run_rounds(4, 0.f, 0);
+  // Segments: [Embed, L0], [L1.attn], [L1.mlp eager], [L2, Head, Accept, Commit, copy_ring] -> 4 segments.
+  EXPECT(g_greedy.stats.from_graph == 4 && g_greedy.stats.without_graph == 0);
+  EXPECT(g_greedy.seg_count == 4 && g_greedy.has_eager_mlp_seg);
+  EXPECT(g_greedy.tokens == e_greedy.tokens);
+  EXPECT(std::memcmp(g_greedy.last_logits.data(), e_greedy.last_logits.data(),
+                     g_greedy.last_logits.size() * sizeof(float)) == 0);
+
+  const auto g_sampled = graphed.run_rounds(4, 0.8f, 99ull);
+  const auto e_sampled = eager.run_rounds(4, 0.8f, 99ull);
+  EXPECT(g_sampled.stats.from_graph == 4 && g_sampled.stats.without_graph == 0);
+  EXPECT(g_sampled.tokens == e_sampled.tokens);
+  EXPECT(std::memcmp(g_sampled.last_logits.data(), e_sampled.last_logits.data(),
+                     g_sampled.last_logits.size() * sizeof(float)) == 0);
+}
+
+// Ring VA relocation (shifting decode_ring_span().ptr while dense_objs residency stays identical) MUST bump
+// opened_epoch (decode_sig_changed) so cached segmented graphs are evicted and recaptured cleanly at the new ring VA.
+static void test_decode_dense_ring_relocation_bumps_opened_epoch() {
+  if (!flyx::cuda::vmm_supported()) return;
+  using flyx::plan::Keep;
+  TinyDenseQ4KFixture fx(2);
+
+  TinyDenseRuntime rt, eager;
+  rt.open_and_materialize(fx, "moe_situ=exact");
+  eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+
+  const std::vector<Keep> keeps = {Keep::resident, Keep::streamed};
+  const std::vector<int32_t> all_gpu(2, FLYX_RES_COMPUTE_GPU);
+  rt.publish_decode(keeps, all_gpu, /*extra_ring_offset=*/0);
+  eager.publish_decode(keeps, all_gpu, /*extra_ring_offset=*/0);
+  EXPECT(rt.m->paged_streamed_dense_decode);
+  const uint8_t* const base0 = rt.m->paged_weights->dense_ring.base;
+  EXPECT(base0 != nullptr);
+
+  auto make_seq = [](TinyDenseRuntime& r) {
+    flyx_seq* raw = nullptr;
+    r.check_ok(r.api->seq_new(r.m, 32, &raw));
+    return std::unique_ptr<flyx_seq, decltype(r.api->seq_free)>(raw, r.api->seq_free);
+  };
+  auto seq = make_seq(rt);
+  auto eseq = make_seq(eager);
+
+  auto launch_one = [](TinyDenseRuntime& r, flyx_seq* s, std::vector<float>* logits_out) {
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 32;
+    flyx_round_result rr{};
+    r.check_ok(r.api->launch(r.rd, s, &gen));
+    r.check_ok(r.api->read(s, &rr));
+    if (logits_out) {
+      logits_out->assign(TinyDenseQ4KFixture::V, 0.f);
+      r.check_ok(r.api->logits(s, 0, logits_out->data()));
+    }
+    return rr.tokens[0];
+  };
+
+  std::vector<float> logits0, e_logits0;
+  const int32_t tok0 = launch_one(rt, seq.get(), &logits0);
+  const int32_t e_tok0 = launch_one(eager, eseq.get(), &e_logits0);
+  flyx_graph_stats gs0{};
+  rt.check_ok(rt.api->graph_stats(seq.get(), &gs0));
+  EXPECT(gs0.captured == 1 && gs0.from_graph == 1 && gs0.without_graph == 0);
+  EXPECT(tok0 == e_tok0 && std::memcmp(logits0.data(), e_logits0.data(), logits0.size() * sizeof(float)) == 0);
+  const uint64_t ep0 = rt.m->opened_epoch.load(std::memory_order_relaxed);
+
+  // Re-publish identical plan with same offset: opened_epoch must stay steady (no spurious recapture).
+  rt.publish_decode(keeps, all_gpu, /*extra_ring_offset=*/0);
+  EXPECT(rt.m->paged_weights->dense_ring.base == base0);
+  EXPECT(rt.m->opened_epoch.load(std::memory_order_relaxed) == ep0);
+
+  // Re-publish identical residency with shifted ring offset (+4096 B): MUST bump opened_epoch and recapture
+  // on the very next round (without rewinding seq, so restart_gen stays constant and opened_epoch alone fires).
+  rt.publish_decode(keeps, all_gpu, /*extra_ring_offset=*/4096);
+  EXPECT(rt.m->paged_weights->dense_ring.base == base0 + 4096);
+  EXPECT(rt.m->opened_epoch.load(std::memory_order_relaxed) == ep0 + 1);
+
+  std::vector<float> logits1, e_logits1;
+  const int32_t tok1 = launch_one(rt, seq.get(), &logits1);
+  const int32_t e_tok1 = launch_one(eager, eseq.get(), &e_logits1);
+  flyx_graph_stats gs1{};
+  rt.check_ok(rt.api->graph_stats(seq.get(), &gs1));
+  EXPECT(gs1.captured == 2 && gs1.from_graph == 2 && gs1.without_graph == 0);
+  EXPECT(tok1 == e_tok1 && std::memcmp(logits1.data(), e_logits1.data(), logits1.size() * sizeof(float)) == 0);
+
+  // Failed publish after release_pageable_stage() quiesced the ring (device_budget_bytes = 1 -> FLYX_ERR_OOM):
+  // MUST re-arm the surviving decode plan's dense ring so subsequent rounds and seq_size() still succeed cleanly.
+  const int fail_rc = rt.publish_decode_rc({Keep::streamed, Keep::streamed}, all_gpu, /*extra_ring_offset=*/0,
+                                           /*device_budget_bytes=*/1);
+  EXPECT(fail_rc != 0);
+  EXPECT(rt.m->paged_streamed_dense_decode && rt.m->paged_weights->dense_ring.base == base0 + 4096);
+  {
+    flyx_seq_layout lay{};
+    lay.max_ctx = 32;
+    lay.device_positions = 32;
+    lay.method = FLYX_KV_READ_ALL;
+    lay.paged_kv = FLYX_PAGED_KV_OFF;
+    flyx_seq_size sz{};
+    rt.check_ok(rt.api->seq_size(rt.m, &lay, &sz));
+    EXPECT(sz.graph_device > 0);
+  }
+  std::vector<float> logits2, e_logits2;
+  const int32_t tok2 = launch_one(rt, seq.get(), &logits2);
+  const int32_t e_tok2 = launch_one(eager, eseq.get(), &e_logits2);
+  flyx_graph_stats gs2{};
+  rt.check_ok(rt.api->graph_stats(seq.get(), &gs2));
+  EXPECT(gs2.from_graph == 3 && gs2.without_graph == 0);
+  EXPECT(tok2 == e_tok2 && std::memcmp(logits2.data(), e_logits2.data(), logits2.size() * sizeof(float)) == 0);
+}
+
+// End-to-end coverage of segmented decode-dense-ring CUDA graphs under:
+//  1) in_flight == 2 pipelining (two rounds queued concurrently on one stream),
+//  2) 2-sequence launch_batch serial fallback,
+//  3) fusion=0 (Gate 2) with cpu_split + streamed dense decode,
+//  4) L = 1 cpu_split make_graph_room fit after load-time single-graph count_round_graphs().
+static void test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room() {
+  if (!flyx::cuda::vmm_supported()) return;
+  using flyx::plan::Keep;
+
+  // 1) in_flight == 2 pipelining + 2) 2-sequence launch_batch serial fallback on 3-layer streamed model.
+  {
+    TinyDenseQ4KFixture fx(3);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx, "moe_situ=exact");
+    eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+
+    const std::vector<Keep> keeps = {Keep::streamed, Keep::resident, Keep::streamed};
+    const std::vector<int32_t> all_gpu(3, FLYX_RES_COMPUTE_GPU);
+    graphed.publish_decode(keeps, all_gpu);
+    eager.publish_decode(keeps, all_gpu);
+
+    // 1) in_flight == 2 steady-state pipelining (4 rounds: launch 0, launch 1, read 0, launch 2, read 1, ...).
+    {
+      const auto ref = eager.run_rounds(4, 0.f, 0);
+      flyx_seq* raw = nullptr;
+      graphed.check_ok(graphed.api->seq_new(graphed.m, 32, &raw));
+      std::unique_ptr<flyx_seq, decltype(graphed.api->seq_free)> seq(raw, graphed.api->seq_free);
+      flyx_gen_params gen{};
+      gen.top_p = 1.f;
+      gen.limit = 32;
+      std::vector<int32_t> pipe_toks;
+      graphed.check_ok(graphed.api->launch(graphed.rd, seq.get(), &gen));
+      for (int step = 0; step < 4; ++step) {
+        if (step + 1 < 4) graphed.check_ok(graphed.api->launch(graphed.rd, seq.get(), &gen));
+        flyx_round_result rr{};
+        graphed.check_ok(graphed.api->read(seq.get(), &rr));
+        EXPECT(rr.n_tokens == 1);
+        pipe_toks.push_back(rr.tokens[0]);
+      }
+      std::vector<float> pipe_logits(TinyDenseQ4KFixture::V, 0.f);
+      graphed.check_ok(graphed.api->logits(seq.get(), 0, pipe_logits.data()));
+      flyx_graph_stats gs{};
+      graphed.check_ok(graphed.api->graph_stats(seq.get(), &gs));
+      EXPECT(gs.from_graph == 4 && gs.without_graph == 0);
+      EXPECT(pipe_toks == ref.tokens);
+      EXPECT(std::memcmp(pipe_logits.data(), ref.last_logits.data(), pipe_logits.size() * sizeof(float)) == 0);
+    }
+
+    // 2) 2-sequence launch_batch serial fallback (distinct seeds across 4 rounds).
+    {
+      auto run_batch2 = [](TinyDenseRuntime& rt, std::vector<int32_t>* out_a, std::vector<int32_t>* out_b,
+                           std::vector<float>* log_a, std::vector<float>* log_b, flyx_graph_stats* st_a,
+                           flyx_graph_stats* st_b) {
+        flyx_seq *ra = nullptr, *rb = nullptr;
+        rt.check_ok(rt.api->seq_new(rt.m, 32, &ra));
+        rt.check_ok(rt.api->seq_new(rt.m, 32, &rb));
+        std::unique_ptr<flyx_seq, decltype(rt.api->seq_free)> sa(ra, rt.api->seq_free);
+        std::unique_ptr<flyx_seq, decltype(rt.api->seq_free)> sb(rb, rt.api->seq_free);
+        flyx_gen_params ga{}, gb{};
+        ga.temperature = 0.8f;
+        ga.top_p = 1.f;
+        ga.top_k = 8;
+        ga.seed = 101ull;
+        ga.limit = 32;
+        gb = ga;
+        gb.seed = 202ull;
+        flyx_plan* plans[2] = {rt.rd, rt.rd};
+        flyx_seq* seqs[2] = {sa.get(), sb.get()};
+        const flyx_gen_params* gens[2] = {&ga, &gb};
+        for (int step = 0; step < 4; ++step) {
+          rt.check_ok(rt.api->launch_batch(plans, seqs, gens, 2));
+          flyx_round_result rra{}, rrb{};
+          rt.check_ok(rt.api->read(sa.get(), &rra));
+          rt.check_ok(rt.api->read(sb.get(), &rrb));
+          out_a->push_back(rra.tokens[0]);
+          out_b->push_back(rrb.tokens[0]);
+        }
+        log_a->assign(TinyDenseQ4KFixture::V, 0.f);
+        log_b->assign(TinyDenseQ4KFixture::V, 0.f);
+        rt.check_ok(rt.api->logits(sa.get(), 0, log_a->data()));
+        rt.check_ok(rt.api->logits(sb.get(), 0, log_b->data()));
+        rt.check_ok(rt.api->graph_stats(sa.get(), st_a));
+        rt.check_ok(rt.api->graph_stats(sb.get(), st_b));
+      };
+      std::vector<int32_t> ga_t, gb_t, ea_t, eb_t;
+      std::vector<float> ga_l, gb_l, ea_l, eb_l;
+      flyx_graph_stats ga_s{}, gb_s{}, ea_s{}, eb_s{};
+      run_batch2(graphed, &ga_t, &gb_t, &ga_l, &gb_l, &ga_s, &gb_s);
+      run_batch2(eager, &ea_t, &eb_t, &ea_l, &eb_l, &ea_s, &eb_s);
+      EXPECT(ga_s.from_graph == 4 && ga_s.without_graph == 0);
+      EXPECT(gb_s.from_graph == 4 && gb_s.without_graph == 0);
+      EXPECT(ga_t == ea_t && gb_t == eb_t);
+      EXPECT(std::memcmp(ga_l.data(), ea_l.data(), ga_l.size() * sizeof(float)) == 0);
+      EXPECT(std::memcmp(gb_l.data(), eb_l.data(), gb_l.size() * sizeof(float)) == 0);
+    }
+  }
+
+  // 3) fusion=0 (Gate 2) with cpu_split + streamed dense decode.
+  {
+    TinyDenseQ4KFixture fx(3);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx, "fusion=0,moe_situ=exact");
+    eager.open_and_materialize(fx, "graphs=0,fusion=0,moe_situ=exact");
+
+    const std::vector<Keep> keeps = {Keep::resident, Keep::host_read, Keep::streamed};
+    const std::vector<int32_t> targets = {FLYX_RES_COMPUTE_GPU, FLYX_RES_COMPUTE_CPU, FLYX_RES_COMPUTE_GPU};
+    graphed.publish_decode(keeps, targets);
+    eager.publish_decode(keeps, targets);
+    EXPECT(graphed.m->paged_streamed_dense_decode && graphed.m->paged_any_cpu_dense_decode);
+
+    const auto g_run = graphed.run_rounds(4, 0.f, 0);
+    const auto e_run = eager.run_rounds(4, 0.f, 0);
+    EXPECT(g_run.stats.from_graph == 4 && g_run.stats.without_graph == 0);
+    EXPECT(g_run.seg_count == 4 && g_run.has_eager_mlp_seg);
+    EXPECT(g_run.tokens == e_run.tokens);
+    EXPECT(std::memcmp(g_run.last_logits.data(), e_run.last_logits.data(),
+                       g_run.last_logits.size() * sizeof(float)) == 0);
+  }
+
+  // 4) L = 1 cpu_split make_graph_room fit: count_round_graphs() runs while 100%-resident (single graph), then
+  //    Layer 0 switches to cpu_split (3 graphed segments + 1 eager MLP cut) and must fit inside graph_keep() with
+  //    zero eager fallback.
+  {
+    TinyDenseQ4KFixture fx1(1);
+    TinyDenseRuntime graphed, eager;
+    graphed.open_and_materialize(fx1, "moe_situ=exact");
+    eager.open_and_materialize(fx1, "graphs=0,moe_situ=exact");
+
+    // Count whole-round single graph via seq_size() while all-resident.
+    graphed.publish_decode({Keep::resident}, {FLYX_RES_COMPUTE_GPU});
+    EXPECT(!graphed.m->paged_streamed_dense_decode && !graphed.m->paged_any_cpu_dense_decode);
+    {
+      flyx_seq_layout lay{};
+      lay.max_ctx = 32;
+      lay.device_positions = 32;
+      lay.method = FLYX_KV_READ_ALL;
+      lay.paged_kv = FLYX_PAGED_KV_OFF;
+      flyx_seq_size sz{};
+      graphed.check_ok(graphed.api->seq_size(graphed.m, &lay, &sz));
+      EXPECT(sz.graph_device > 0);
+    }
+
+    // Switch L0 to cpu_split -> [Embed], [L0.Attn], [L0.Mlp eager], [Head+Accept+Commit+copy_ring] = 4 segments
+    // (3 graphed = 2 extra segments past load-time single-graph count).
+    graphed.publish_decode({Keep::host_read}, {FLYX_RES_COMPUTE_CPU});
+    eager.publish_decode({Keep::host_read}, {FLYX_RES_COMPUTE_CPU});
+    EXPECT(graphed.m->paged_streamed_dense_decode && graphed.m->paged_any_cpu_dense_decode);
+
+    const auto g_run = graphed.run_rounds(4, 0.f, 0);
+    const auto e_run = eager.run_rounds(4, 0.f, 0);
+    EXPECT(g_run.stats.from_graph == 4 && g_run.stats.without_graph == 0);
+    EXPECT(g_run.seg_count == 4 && g_run.has_eager_mlp_seg);
+    EXPECT(g_run.tokens == e_run.tokens);
+    EXPECT(std::memcmp(g_run.last_logits.data(), e_run.last_logits.data(),
+                       g_run.last_logits.size() * sizeof(float)) == 0);
+  }
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -11920,6 +13936,7 @@ int main() {
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
   run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
   run("test_host_transfer_low_pin_fallback", test_host_transfer_low_pin_fallback);
+  run("test_host_transfer_refused_address", test_host_transfer_refused_address);
   run("test_host_transfer_lease_reentrant_and_bounded", test_host_transfer_lease_reentrant_and_bounded);
   run("test_host_transfer_ring_reuse_across_streams", test_host_transfer_ring_reuse_across_streams);
   run("test_abort_pass_commits_bounced_write_back", test_abort_pass_commits_bounced_write_back);
@@ -11936,6 +13953,7 @@ int main() {
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   run("test_paged_separate_gate_up_cpu_cold_parity", [] { test_paged_separate_gate_up(false); });
   run("test_paged_separate_gate_up_graph_swap", [] { test_paged_separate_gate_up(true); });
+  run("test_lora_paged_slab_excludes_adapter_bytes", test_lora_paged_slab_excludes_adapter_bytes);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",
@@ -11944,16 +13962,32 @@ int main() {
   run("test_abi120_device_budget_and_live_host_tier_feedback",
       test_abi120_device_budget_and_live_host_tier_feedback);
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
+  run("test_prefill_publish_keeps_pass_scratch_warm", test_prefill_publish_keeps_pass_scratch_warm);
   run("test_prefill_arena_in_a_free_range", test_prefill_arena_in_a_free_range);
   run("test_decode_publish_keeps_the_prompts_arena", test_decode_publish_keeps_the_prompts_arena);
   run("test_expert_swap_publish_reuses_the_swapped_memory", test_expert_swap_publish_reuses_the_swapped_memory);
   run("test_prompt_passes_keep_the_stage_ring", test_prompt_passes_keep_the_stage_ring);
   run("test_decode_dropping_the_stage_ring_counts_its_room_once",
       test_decode_dropping_the_stage_ring_counts_its_room_once);
+  run("test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back",
+      test_new_fixed_hold_takes_the_granules_the_pool_tail_gave_back);
+  run("test_refused_fixed_hold_after_the_pool_tail_moves_nothing",
+      test_refused_fixed_hold_after_the_pool_tail_moves_nothing);
+  run("test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again",
+      test_fixed_hold_refused_after_the_move_reads_the_overwritten_slot_again);
+  run("test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again",
+      test_fixed_hold_refused_after_the_tail_was_unmapped_reads_its_slots_again);
+  run("test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal",
+      test_fixed_hold_refused_after_an_only_copy_went_with_the_tail_is_fatal);
+  run("test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal",
+      test_fixed_hold_refused_after_a_move_onto_an_only_copy_is_fatal);
+  run("test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal",
+      test_fixed_hold_refused_after_a_promotion_released_its_source_is_fatal);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_high_zone_decode_only_weight_survives_prefill_bind",
       test_high_zone_decode_only_weight_survives_prefill_bind);
+  run("test_dflash2_codebooks_bind_tells_their_place", test_dflash2_codebooks_bind_tells_their_place);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
@@ -11983,6 +14017,13 @@ int main() {
   run("test_post_bind_single_copy_host_pool_reclaim", test_post_bind_single_copy_host_pool_reclaim);
   run("test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps",
       test_drafter_kv_planes_bind_by_owner_and_rebind_at_drafter_steps);
+  run("test_decode_dense_plan_segments_partitioning", test_decode_dense_plan_segments_partitioning);
+  run("test_decode_dense_ring_segmented_graphs_parity", test_decode_dense_ring_segmented_graphs_parity);
+  run("test_decode_dense_ring_cpu_split_segmented_graphs_parity",
+      test_decode_dense_ring_cpu_split_segmented_graphs_parity);
+  run("test_decode_dense_ring_relocation_bumps_opened_epoch", test_decode_dense_ring_relocation_bumps_opened_epoch);
+  run("test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room",
+      test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

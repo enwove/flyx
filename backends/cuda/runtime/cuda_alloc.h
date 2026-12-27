@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <source_location>
+#include <string>
 
 #include "backends/cuda/runtime/alloc_audit.h"
 
@@ -46,6 +47,16 @@ inline cudaError_t cuda_alloc_pinned(T** p, size_t bytes, unsigned flags = cudaH
 // cudaHostRegister of [p, p + bytes) with `flags`.
 inline cudaError_t cuda_register_host(void* p, size_t bytes, unsigned flags) {
   return cudaHostRegister(p, bytes, flags);
+}
+
+// A refused call's answer for an error message: the runtime's text and its number.
+inline std::string cuda_refusal(cudaError_t e) {
+  return std::string(cudaGetErrorString(e)) + " (" + std::to_string(int(e)) + ")";
+}
+
+// The driver refused the address of page-locked memory, not the memory: pages at another address may serve.
+inline bool cuda_address_refused(cudaError_t e) {
+  return e == cudaErrorAlreadyMapped || e == cudaErrorHostMemoryAlreadyRegistered;
 }
 
 }  // namespace flyx::cuda

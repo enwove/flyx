@@ -1468,16 +1468,16 @@ void check_source(const std::string& m, const flyx_model_desc& d, const Qwen4Tru
 // the round partials (64 splits over the round's rows, QSA's 32 inside them) and the decode MoE stage.  In a prefill
 // pass PLE's embedded and input rows share slot a and the HC norm sits in slot b, apart from h (at slot b's base
 // A prefill pass's HC norm sits after non-GDN slot a beside the MoE overlay (h apart, overlaying GDN/attention), or
-// past h's rows in slot b otherwise; QSA's index_proj sits in slot a right after R * act beside the overlay (in the
-// prefix otherwise); a round takes the PLE rows and index_proj after the GEMM staging and keeps its HC norm in the
-// session arena (hc_pass_carry_bytes).
+// past h's rows in slot b otherwise; QSA's index_proj and the pass's selections sit in slot a right after R * act
+// beside the overlay (in the prefix otherwise); a round takes the PLE rows and index_proj after the GEMM staging and
+// keeps its HC norm in the session arena (hc_pass_carry_bytes) and its selections in the session.
 uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   namespace os = interfaces::op_sizing;
   const int H = t.hidden;
   const int streams = t.hc ? t.streams : 1;
   const int W = streams * H;
   int proj = 0, act = 0, q = 0, gdn_o = 0, k = 0;
-  int ple_embed = 0, ple_input = 0, index_proj = 0;
+  int ple_embed = 0, ple_input = 0, index_proj = 0, index_keep = 0;
   int attn_state = 0, split_state = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   flyx_dtype moe_dtype = FLYX_DT_F32;
@@ -1497,7 +1497,10 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
       ks({L.ple_heads * L.ple_row_width});
     }
     if (L.attention) {
-      if (L.qsa) index_proj = std::max(index_proj, (1 + L.index_heads) * L.index_dim);
+      if (L.qsa) {
+        index_proj = std::max(index_proj, (1 + L.index_heads) * L.index_dim);
+        if (L.index_group > 0) index_keep = std::max(index_keep, L.index_budget / L.index_group);
+      }
       proj = std::max(proj, L.mixer_in);
       act = std::max(act, L.n_heads * L.head_dim);
       q = std::max(q, L.n_heads * L.head_dim);
@@ -1542,6 +1545,7 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
     take(r * uint64_t(ple_input) * sizeof(float));
   }
   if (index_proj > 0 && !overlay) take(r * uint64_t(index_proj) * sizeof(float));
+  if (prefill && index_keep > 0 && !overlay) take(r * uint64_t(index_keep) * sizeof(int32_t));
   // The experts' execution buffers (each 256-aligned from their base) and slots p, a and b: in a prefill pass the
   // former overlay the latter, h apart (one take of the larger); in a round all of them in sequence.
   const auto a = [](uint64_t bytes) { return os::align_up(bytes, os::kBufferAlignBytes); };
@@ -1593,8 +1597,8 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   uint64_t slots = 0;
   if (overlay) {
     uint64_t a_bytes = a(slot_a * sizeof(float));
-    if (index_proj > 0)
-      a_bytes = std::max(a_bytes, a(r * uint64_t(act) * sizeof(float)) + a(r * uint64_t(index_proj) * sizeof(float)));
+    const uint64_t qsa_bytes = a(r * uint64_t(index_proj) * sizeof(float)) + a(r * uint64_t(index_keep) * sizeof(int32_t));
+    if (qsa_bytes) a_bytes = std::max(a_bytes, a(r * uint64_t(act) * sizeof(float)) + qsa_bytes);
     const uint64_t b_bytes = a(slot_b_non_h * sizeof(float));
     const uint64_t hc_bytes = hc_norm ? a(hc_a_floats * sizeof(float)) + a(hc_norm * sizeof(float)) : 0;
     slots = p_bytes + std::max(a_bytes + b_bytes, hc_bytes);

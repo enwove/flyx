@@ -167,7 +167,7 @@ struct PrefillWorkspaceSpec {
   bool mtp = false, glu = false, target_glu = false, q8 = false, f32_rows = false;
   bool has_feats = false;
   int ple_embed = 0, ple_input = 0, ple_heads = 0;
-  int hc_streams = 0, index_proj = 0;
+  int hc_streams = 0, index_proj = 0, index_keep = 0;
   int max_bank = 0, max_loop_rank = 0;
   int rel_q = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
@@ -259,6 +259,7 @@ struct PrefillWorkspaceLayout {
   BufferSpan ckv{};
   BufferSpan tap_stage{};
   BufferSpan index_proj{};
+  BufferSpan index_selected{};
   BufferSpan mcat{};
   BufferSpan mhn{};
   BufferSpan mx{};
@@ -327,6 +328,7 @@ struct PrefillWorkspaceLayout {
     bump(ckv);
     bump(tap_stage);
     bump(index_proj);
+    bump(index_selected);
     bump(mcat);
     bump(mhn);
     bump(mx);
@@ -445,7 +447,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.scratch_rows = s_rows;
     out.scratch_k_max = km;
     out.scratch = cur.take_bytes(bytes);
-    if (s_rows > FLYX_MAX_ROWS && spec.decode_once_codes_bytes > 0 && spec.decode_once_scales_bytes > 0) {
+    if (s_rows > FLYX_MAX_ROWS && spec.decode_once_scales_bytes > 0) {  // codes may be none (in the blocks)
       out.w_stage_q8 = cur.take_bytes(spec.decode_once_codes_bytes);
       out.w_stage_scale = cur.take_bytes(spec.decode_once_scales_bytes);
     }
@@ -617,6 +619,8 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   if (ctrl_in_gu) out.loop_msg = cur.take_floats(size_t(4) * size_t(R) * size_t(H));
   carve_scratch_k(s_rows, spec.k_max);
   if (spec.index_proj > 0 && !moe_overlay) out.index_proj = cur.take_floats(size_t(R) * size_t(spec.index_proj));
+  if (spec.index_keep > 0 && !moe_overlay)
+    out.index_selected = cur.take_bytes(size_t(R) * size_t(spec.index_keep) * sizeof(int));
   carve_lora();
 
   const size_t part = spec.part_floats;
@@ -645,12 +649,6 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   const size_t gdp_at = spec.gdp_token_floats > 0 ? WorkspaceCursor::align_f(spec.gdp_token_floats) : 0;
   const size_t gdp_floats = spec.gdp_pseudo_floats + spec.gdp_out_floats;
   const size_t pre_floats = std::max(spec.gdn_pre_floats, gdp_floats > 0 ? gdp_at + gdp_floats : size_t(0));
-  auto place_gdp = [&](BufferSpan base_a) {
-    out.gdp_pseudo =
-        WorkspaceCursor::at_nonzero(base_a, gdp_at * sizeof(float), spec.gdp_pseudo_floats * sizeof(float));
-    out.gdp_out = WorkspaceCursor::at_nonzero(base_a, (gdp_at + spec.gdp_pseudo_floats) * sizeof(float),
-                                              spec.gdp_out_floats * sizeof(float));
-  };
   const int mcat_rows = spec.hc_streams > 0 ? std::max(R, spec.hc_streams) : R;
   size_t slot_p = size_t(R) * size_t(spec.proj);
   if (spec.mtp) slot_p = std::max(slot_p, WorkspaceCursor::align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
@@ -673,35 +671,10 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   const size_t slot_b_non_h = std::max(size_t(R) * size_t(spec.gdn_o), q_off + attn_aux);
   const size_t slot_b =
       std::max({size_t(R) * size_t(H), slot_b_non_h, hc_norm_floats ? h_span + hc_norm_floats : size_t(0)});
-
-  if (moe_overlay) {
-    out.h = cur.take_floats(size_t(R) * size_t(H));
-    out.moe_idx = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
-    if (spec.lora_moe) out.lora_ids = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
-    out.bind_lora_ids_clear = true;
-    out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
-    carve_latent();
-
-    // Branch A: MoE execution buffers, 256-aligned from overlay base.
-    const detail::MoeExecLayout moe_exec = detail::compute_moe_exec_layout(spec, R);
-    // Branch B: slots p, a, and b without h (index_proj in a after R * act; hc_norm overlaid after non-GDN a).
-    const size_t p_bytes = WorkspaceCursor::align256(slot_p * sizeof(float));
-    const size_t act_only_bytes = WorkspaceCursor::align256(size_t(R) * size_t(spec.act) * sizeof(float));
-    const size_t index_proj_bytes = WorkspaceCursor::align256(size_t(R) * size_t(spec.index_proj) * sizeof(float));
-    const size_t a_bytes = std::max(WorkspaceCursor::align256(slot_a * sizeof(float)),
-                                    index_proj_bytes ? act_only_bytes + index_proj_bytes : size_t(0));
-    const size_t b_bytes = WorkspaceCursor::align256(slot_b_non_h * sizeof(float));
-    const size_t hc_a_bytes = WorkspaceCursor::align256(hc_a_floats * sizeof(float));
-    const size_t hc_norm_bytes = WorkspaceCursor::align256(hc_norm_floats * sizeof(float));
-    const size_t non_moe_bytes =
-        p_bytes + std::max(a_bytes + b_bytes, hc_norm_bytes ? hc_a_bytes + hc_norm_bytes : size_t(0));
-    const BufferSpan overlay = cur.take_bytes(std::max(moe_exec.total_bytes, non_moe_bytes));
-
-    detail::place_moe_exec_in_union(overlay, moe_exec, R, /*nonzero_guard=*/true, &out);
-
-    const BufferSpan base_p = WorkspaceCursor::at_nonzero(overlay, 0, p_bytes);
-    const BufferSpan base_a = WorkspaceCursor::at_nonzero(overlay, p_bytes, a_bytes);
-    const BufferSpan base_b = WorkspaceCursor::at_nonzero(overlay, p_bytes + a_bytes, b_bytes);
+  // Bind slots p (proj / mcat / mhn / ckv), a (act / gdn_pre / gdp / mx / cx / ple), and b
+  // (gdn_o / qbuf / part / attn_state / split_state). When h_in_b is false (moe_overlay), out.h was carved ahead of
+  // the union and an invalid base_b sets gdn_qbuf_fallback_h instead of binding slot b.
+  auto bind_generic_slots = [&](BufferSpan base_p, BufferSpan base_a, BufferSpan base_b, bool h_in_b) {
     out.proj = base_p;
     if (spec.mtp) {
       out.mcat = base_p;
@@ -711,16 +684,16 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     }
     if (spec.has_feats) out.ckv = base_p;
     out.act = base_a;
-    if (spec.index_proj > 0)
-      out.index_proj = WorkspaceCursor::at_nonzero(overlay, p_bytes + act_only_bytes, index_proj_bytes);
     out.bind_gdn_pre = true;
-    place_gdp(base_a);
+    out.gdp_pseudo =
+        WorkspaceCursor::at_nonzero(base_a, gdp_at * sizeof(float), spec.gdp_pseudo_floats * sizeof(float));
+    out.gdp_out = WorkspaceCursor::at_nonzero(base_a, (gdp_at + spec.gdp_pseudo_floats) * sizeof(float),
+                                              spec.gdp_out_floats * sizeof(float));
     if (spec.mtp) out.mx = base_a;
     if (spec.has_feats) out.cx = base_a;
     if (spec.ple_heads > 0) out.ple_embed = out.ple_input = base_a;
-    if (spec.hc_streams > 0)
-      out.hc_norm = WorkspaceCursor::at_nonzero(overlay, p_bytes + hc_a_bytes, hc_norm_bytes);
-    if (base_b.valid()) {
+    if (h_in_b) out.h = base_b;
+    if (h_in_b || base_b.valid()) {
       out.gdn_o = base_b;
       out.qbuf = base_b;
       out.part = WorkspaceCursor::at_offset(base_b, q_off * sizeof(float), part * sizeof(float));
@@ -737,6 +710,47 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     }
     out.part_cap_floats = part;
     out.bind_part_cap = true;
+  };
+
+  if (moe_overlay) {
+    out.h = cur.take_floats(size_t(R) * size_t(H));
+    out.moe_idx = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
+    if (spec.lora_moe) out.lora_ids = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
+    out.bind_lora_ids_clear = true;
+    out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
+    carve_latent();
+
+    // Branch A: MoE execution buffers, 256-aligned from overlay base.
+    const detail::MoeExecLayout moe_exec = detail::compute_moe_exec_layout(spec, R);
+    // Branch B: slots p, a, and b without h (index_proj and index_selected in a after R * act; hc_norm overlaid
+    // after non-GDN a).
+    const size_t p_bytes = WorkspaceCursor::align256(slot_p * sizeof(float));
+    const size_t act_only_bytes = WorkspaceCursor::align256(size_t(R) * size_t(spec.act) * sizeof(float));
+    const size_t index_proj_bytes = WorkspaceCursor::align256(size_t(R) * size_t(spec.index_proj) * sizeof(float));
+    const size_t index_selected_bytes = WorkspaceCursor::align256(size_t(R) * size_t(spec.index_keep) * sizeof(int));
+    const size_t index_bytes = index_proj_bytes + index_selected_bytes;
+    const size_t a_bytes = std::max(WorkspaceCursor::align256(slot_a * sizeof(float)),
+                                    index_bytes ? act_only_bytes + index_bytes : size_t(0));
+    const size_t b_bytes = WorkspaceCursor::align256(slot_b_non_h * sizeof(float));
+    const size_t hc_a_bytes = WorkspaceCursor::align256(hc_a_floats * sizeof(float));
+    const size_t hc_norm_bytes = WorkspaceCursor::align256(hc_norm_floats * sizeof(float));
+    const size_t non_moe_bytes =
+        p_bytes + std::max(a_bytes + b_bytes, hc_norm_bytes ? hc_a_bytes + hc_norm_bytes : size_t(0));
+    const BufferSpan overlay = cur.take_bytes(std::max(moe_exec.total_bytes, non_moe_bytes));
+
+    detail::place_moe_exec_in_union(overlay, moe_exec, R, /*nonzero_guard=*/true, &out);
+
+    const BufferSpan base_p = WorkspaceCursor::at_nonzero(overlay, 0, p_bytes);
+    const BufferSpan base_a = WorkspaceCursor::at_nonzero(overlay, p_bytes, a_bytes);
+    const BufferSpan base_b = WorkspaceCursor::at_nonzero(overlay, p_bytes + a_bytes, b_bytes);
+    bind_generic_slots(base_p, base_a, base_b, /*h_in_b=*/false);
+    if (spec.index_proj > 0)
+      out.index_proj = WorkspaceCursor::at_nonzero(overlay, p_bytes + act_only_bytes, index_proj_bytes);
+    if (spec.index_keep > 0)
+      out.index_selected =
+          WorkspaceCursor::at_nonzero(overlay, p_bytes + act_only_bytes + index_proj_bytes, index_selected_bytes);
+    if (spec.hc_streams > 0)
+      out.hc_norm = WorkspaceCursor::at_nonzero(overlay, p_bytes + hc_a_bytes, hc_norm_bytes);
     out.total_bytes = cur.at;
     return out;
   }
@@ -793,36 +807,9 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   const BufferSpan base_p = cur.take_floats(slot_p);
   const BufferSpan base_a = cur.take_floats(slot_a);
   const BufferSpan base_b = cur.take_floats(slot_b);
-  out.proj = base_p;
-  if (spec.mtp) {
-    out.mcat = base_p;
-    out.mhn = WorkspaceCursor::at_offset(
-        base_p, WorkspaceCursor::align_f(size_t(mcat_rows) * 2 * size_t(H)) * sizeof(float),
-        size_t(R) * size_t(H) * sizeof(float));
-  }
-  if (spec.has_feats) out.ckv = base_p;
-  out.act = base_a;
-  out.bind_gdn_pre = true;
-  place_gdp(base_a);
-  if (spec.mtp) out.mx = base_a;
-  if (spec.has_feats) out.cx = base_a;
-  if (spec.ple_heads > 0) out.ple_embed = out.ple_input = base_a;
+  bind_generic_slots(base_p, base_a, base_b, /*h_in_b=*/true);
   if (spec.hc_streams > 0)
     out.hc_norm = WorkspaceCursor::at_offset(base_b, h_span * sizeof(float), hc_norm_floats * sizeof(float));
-  out.h = base_b;
-  out.gdn_o = base_b;
-  out.qbuf = base_b;
-  out.part = WorkspaceCursor::at_offset(base_b, q_off * sizeof(float), part * sizeof(float));
-  out.part_cap_floats = part;
-  out.bind_part_cap = true;
-  if (spec.attn_state > 0) {
-    const size_t st_off = separate_state ? (q_off + part_span) : q_off;
-    out.attn_state = WorkspaceCursor::at_offset(base_b, st_off * sizeof(float), state_floats * sizeof(float));
-  }
-  if (spec.split_state > 0) {
-    out.split_state =
-        WorkspaceCursor::at_offset(base_b, (q_off + part_span) * sizeof(float), split_st * sizeof(float));
-  }
   out.total_bytes = cur.at;
   return out;
 }

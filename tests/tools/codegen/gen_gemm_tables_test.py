@@ -84,7 +84,7 @@ if text:
           "the GPU that inherits has none of its own and names its parent", skus[1])
     rounds = entries(text, "kBlocksRound")
     own = [r for r in rounds if r.startswith("{0,")]
-    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0}}"],
+    check(own[:2] == [f"{{0, FLYX_DT_GGML_Q4_K, 7, 8, 0, {INF}, -1, 1, 0}}", f"{{0, -1, 1, 1, 0, {INF}, 0, 0, 0}}"],
           "the GPU's round rules, its type's exception first", own[:2])
     check(len(own) == 6 and not any(r.startswith("{1,") for r in rounds),
           "every rule of the GPU's own, none of another's")
@@ -121,46 +121,6 @@ for invalid in [child.replace('inherit = "b"', ''), child.replace("inherit = tru
     _, err = generate({"a": OWN, "b": INHERITS, "c": invalid})
     check(err is not None, "reject ambiguous or missing inherited round rules", invalid)
 
-FLASH = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 128
-keys = 1024
-hb = 2
-"""
-text, err = generate({"a": OWN + FLASH, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == ["{0, 24, 4, 256, 128, 1024, 2, 1, 511, 0}"],
-      "a staged FP8 attention rule names one SKU and one shape", err)
-
-FLASH_RANGE = """
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [1, 176]
-keys = 32832
-hb = 2
-partial_history = true
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = [177, 272]
-keys = 32832
-hb = 3
-"""
-text, err = generate({"a": OWN + FLASH_RANGE, "b": INHERITS})
-check(text and entries(text, "kFlashGqa") == [
-          "{0, 24, 4, 256, 0, 32832, 2, 1, 176, 1}",
-          "{0, 24, 4, 256, 0, 32832, 3, 177, 272, 0}",
-      ],
-      "grouped attention rules support measured row-count crossover ranges and partial_history opt-in", err)
-
 GDN_RULE = """
 [gdn]
 round_max_rows = 3
@@ -176,13 +136,12 @@ for bad_gdn, says in (
     (GDN_RULE.replace("round_max_rows = 3", "round_max_rows = 9"), "within 1..8"),
     (GDN_RULE.replace("prep_group_step = 2", "prep_group_step = 3"), "prep_group_step"),
     (GDN_RULE.replace("gated_norm_group_step = 2", "gated_norm_group_step = 8"), "gated_norm_group_step"),
-    (FLASH + "partial_history = 1\n", "partial_history takes true or false"),
     ("[[gdn_round]]\nnv = 0\nround_max_rows = 8\n", "nv must be within 1..256"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 9\n", "within 1..8"),
     ("[[gdn_round]]\nnv = 32\nround_max_rows = 8\n[[gdn_round]]\nnv = 32\nround_max_rows = 4\n", "duplicate gdn_round"),
 ):
     _, err = generate({"a": OWN + bad_gdn})
-    check(err is not None and says in err, f"refused invalid gdn/flash_gqa rule ({says})", err)
+    check(err is not None and says in err, f"refused invalid gdn rule ({says})", err)
 
 GDN_ROUND = """
 [[gdn_round]]
@@ -210,21 +169,88 @@ max_warps = 8
 min_blocks = 2
 """
 text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1}", "{0, 5, 6, 6, 2}", "{0, 9, 12, 8, 2}"]
+check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8, 1, 1, 0}",
+                                                   "{0, 5, 6, 6, 2, 2, 6, 1, 1, 0}",
+                                                   "{0, 9, 12, 8, 2, 2, 8, 1, 1, 0}"]
       and "kAttentionRowsCount = 3;" in text,
-      "attention rows allow gaps and emit no rules for the inheriting SKU", err)
+      "attention rows allow gaps, take two stages, min(8, max_warps) rows a block, kv=fp8, warps_a_row=1 and hd=0 "
+      "where they do not say, and emit no rules for the inheriting SKU", err)
+with open(os.path.join(ROOT, "backends/cuda/variants/attention_rows.h"), encoding="utf-8") as f:
+    named = re.search(r"kAttentionRowsConfigs\[\] = \{(.*?)\};", f.read(), re.S)
+compiled = tuple(tuple(int(v) for v in c.split(",")) for c in re.findall(r"\{([\d, ]+)\}", named.group(1))) if named else ()
+check(compiled == gen.ATTENTION_ROWS_CONFIGS, "variants/attention_rows.h dispatches the configurations a table may name",
+      (compiled, gen.ATTENTION_ROWS_CONFIGS))
 text, err = generate({"a": 'sku = "a"\nattention_rows = []\n', "b": INHERITS})
-check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
+check(text and entries(text, "kAttentionRows") == ["{-1, 0, 0, 0, 0, 0, 0, 0, 0, 0}"] and "kAttentionRowsCount = 0;" in text,
       "an empty attention table emits zero selectable rules", err)
+ATTENTION_ROWS_NVFP4_G16 = """
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [1, 4]
+max_warps = 8
+min_blocks = 0
+stages = 3
+
+[[attention_rows]]
+kv = "nvfp4"
+warps_a_row = 2
+hd = 128
+rows = [5, 16]
+max_warps = 16
+min_blocks = 0
+stages = 2
+
+[[attention_rows]]
+kv = "fp8"
+warps_a_row = 2
+hd = 128
+rows = [5, 16]
+max_warps = 16
+min_blocks = 1
+stages = 3
+"""
+text, err = generate({"a": OWN + ATTENTION_ROWS + ATTENTION_ROWS_NVFP4_G16, "b": INHERITS})
+check(text and entries(text, "kAttentionRows") == [
+          "{0, 1, 4, 8, 1, 2, 8, 1, 1, 0}",
+          "{0, 5, 6, 6, 2, 2, 6, 1, 1, 0}",
+          "{0, 9, 12, 8, 2, 2, 8, 1, 1, 0}",
+          "{0, 1, 4, 8, 0, 3, 8, 2, 2, 128}",
+          "{0, 5, 16, 16, 0, 2, 8, 2, 2, 128}",
+          "{0, 5, 16, 16, 1, 3, 8, 1, 2, 128}",
+      ] and "kAttentionRowsCount = 6;" in text,
+      "NVFP4 and FP8 WR=2 (G=16) hd=128 max_warps=16 rules coexist with FP8 WR=1 rules without overlap and default "
+      "rows_a_block to 8", err)
 for before, after, error in [
     ("[9, 12]", "[6, 12]", "overlapping attention_rows range"),
     ("[9, 12]", "[9, 17]", "row range within 1..16"),
     ("[9, 12]", "[true, 12]", "row range within 1..16"),
     ("max_warps = 6", "max_warps = 4", "is not compiled"),
     ("min_blocks = 1", "min_blocks = true", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nstages = 5", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nrows_a_block = 7", "is not compiled"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps = 8", "may take stages, rows_a_block, kv, warps_a_row and hd"),
+    ("min_blocks = 1", 'min_blocks = 1\nkv = "binary16"', 'kv takes "fp8" or "nvfp4"'),
+    ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = 3", "warps_a_row takes 1 or 2"),
+    ("min_blocks = 1", "min_blocks = 1\nwarps_a_row = true", "warps_a_row takes 1 or 2"),
+    ("min_blocks = 1", "min_blocks = 1\nhd = 512", "hd takes 32, 64, 128 or 256"),
+    ("min_blocks = 1", "min_blocks = 1\nhd = 0", "hd takes 32, 64, 128 or 256"),
+    ("min_blocks = 1", "min_blocks = 1\n[[attention_rows]]\nrows = [2, 3]\nmax_warps = 8\nmin_blocks = 1\nhd = 128",
+     "overlapping attention_rows range"),
 ]:
     _, err = generate({"a": OWN + ATTENTION_ROWS.replace(before, after)})
-    check(err is not None and error in err, f"refused attention rows rule with {after}", err)
+    check(err is not None and error in err, f"refused attention rows rule with {after!r}", err)
+for bad_wide, error in [
+    ('kv = "nvfp4"\nwarps_a_row = 2\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 0\n',
+     "max_warps > 8 requires hd = 32, 64 or 128"),
+    ('kv = "nvfp4"\nwarps_a_row = 2\nhd = 256\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 0\n',
+     "max_warps > 8 requires hd = 32, 64 or 128"),
+    ('kv = "nvfp4"\nwarps_a_row = 2\nhd = 128\nrows = [5, 16]\nmax_warps = 16\nmin_blocks = 2\n',
+     "is not compiled"),
+]:
+    _, err = generate({"a": OWN + "\n[[attention_rows]]\n" + bad_wide})
+    check(err is not None and error in err, f"refused invalid max_warps=16 rule ({error})", err)
 
 PREFILL_SHAPES = """
 [[rel_flash_heads]]
@@ -333,7 +359,6 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [17, 728]
-hb = 2
 splits = 7
 
 [[flash_gqa_split]]
@@ -342,14 +367,50 @@ nkv = 4
 hd = 256
 prefix_min = 8192
 rows = [729, 1048576]
-hb = 2
 splits = 2
 """
 text, err = generate({"a": OWN + FLASH_SPLIT, "b": INHERITS})
 check(text and entries(text, "kFlashGqaSplit") == [
-          "{0, 24, 4, 256, 8192, 17, 728, 2, 7}",
-          "{0, 24, 4, 256, 8192, 729, 1048576, 2, 2}",
+          "{0, 24, 4, 256, 8192, 17, 728, 7}",
+          "{0, 24, 4, 256, 8192, 729, 1048576, 2}",
       ], "grouped split-KV attention emits non-overlapping row bands per SKU and shape", err)
+ROUND_SPLITS = """
+[[round_splits]]
+nh = 24
+nkv = 4
+hd = 256
+splits = 85
+
+[[round_splits]]
+nh = 16
+nkv = 2
+hd = 256
+splits = 64
+"""
+text, err = generate({"a": OWN + ROUND_SPLITS, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 256, 64}"]
+      and "kRoundSplitsRuleCount = 2;" in text,
+      "a round's key splits name one SKU and one head shape (none for the table that inherits it)", err)
+text, err = generate({"a": OWN, "b": INHERITS})
+check(text and entries(text, "kRoundSplitsRules") == ["{-1, 0, 0, 0, 0}"] and "kRoundSplitsRuleCount = 0;" in text,
+      "no round_splits rule: none to select", err)
+text, err = generate({"a": OWN + ROUND_SPLITS.replace("hd = 256\nsplits = 64", "hd = 512\nsplits = 36", 1)})
+check(text and entries(text, "kRoundSplitsRules") == ["{0, 24, 4, 256, 85}", "{0, 16, 2, 512, 36}"],
+      "fewer than 64 key splits at head dim 512, where no strata or EAGLE-4 partials go into a round's", err)
+for before, after, error in [
+    ("splits = 64", "splits = 64\n[[round_splits]]\nnh = 16\nnkv = 2\nhd = 256\nsplits = 96",
+     "duplicate round_splits rule"),
+    ("splits = 85", "splits = 129", "2 to 128 splits"),
+    ("splits = 85", "splits = 1", "2 to 128 splits"),
+    ("splits = 85", "splits = 63", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 128\nsplits = 48", "64 splits or more at head dims up to 256"),
+    ("hd = 256\nsplits = 85", "hd = 96\nsplits = 85", "a head dim the rows kernel takes"),
+    ("nh = 24", "nh = 26", "whole groups of query heads"),
+    ("splits = 85", "splits = true", "integers nh, nkv, hd and splits"),
+    ("splits = 85", "splits = 85\nrows = [1, 16]", "integers nh, nkv, hd and splits"),
+]:
+    _, err = generate({"a": OWN + ROUND_SPLITS.replace(before, after, 1)})
+    check(err is not None and error in err, f"refused round_splits rule with {after!r}", err)
 REL_FLASH_BLOCK = """
 [[rel_flash_block]]
 nh = 24
@@ -404,7 +465,7 @@ check(text is not None, "a table naming a staged configuration generates", err)
 if text:
     compiled = re.search(r"X\((\d+), 2, 4, 0, 16, 1, 1\)", text)
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 2, 2,")]
-    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0}}")),
+    check(bool(compiled and rule and rule[0].endswith(f", {compiled.group(1)}, 0, 0}}")),
           "its rule runs that configuration", rule)
 
 # The tensor cores with the streams split among blocks: kernel 3, no dp4a configuration.
@@ -412,7 +473,7 @@ text, err = generate({"a": STAGED.replace('rows = [9, 16], tensor_cores = "rows"
 check(text is not None, "a table naming the split kernel generates", err)
 if text:
     rule = [r for r in entries(text, "kBlocksRound") if r.startswith("{0, -1, 9, 16,")]
-    check(bool(rule and rule[0].endswith(", -1, 3}")), "its rule runs kernel 3", rule)
+    check(bool(rule and rule[0].endswith(", -1, 3, 0}")), "its rule runs kernel 3", rule)
 
 # How kernels launch by GPU (programmatic dependent launch, the 1..16-row GEMM's carveout, a bf16 experts' pass's
 # k-tiles), each flag on its own: a table's own, else the one it inherits, else off.
@@ -509,6 +570,33 @@ if text:
     check(blocks == ["11", "0", "6", "0", "0"],
           "ahead_blocks: the table's own, none inherited, an inheriting table's own, none, a table's 0", blocks)
 
+# From how many blocks a gated delta net's output projection is asked of L2 ahead of it, by GPU: a table's own count,
+# apart from its relative attention groups' (ahead_blocks), else none (0): no table inherits one, and a table that
+# names ahead_blocks alone names none.
+text, err = generate({"a": 'sku = "a"\nahead_blocks = 8\ngdn_ahead_blocks = 8\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nahead_blocks = 8\n', "d": 'sku = "d"\ngdn_ahead_blocks = 4\n'})
+check(text is not None, "tables that say gdn_ahead_blocks generate", err)
+if text:
+    gdn = entries(text, "kGdnAheadBlocks")[0].split(", ")
+    attn = entries(text, "kAheadBlocks")[0].split(", ")
+    check(gdn == ["8", "0", "0", "4"] and attn == ["8", "0", "8", "0"],
+          "gdn_ahead_blocks: the table's own, none inherited, none beside ahead_blocks alone, a table's own alone",
+          (gdn, attn))
+
+# From how many blocks a gated delta net or attention block's input projection is asked of L2 ahead of it, by GPU: a
+# table's own count, apart from the other two (gdn_ahead_blocks, ahead_blocks), else none (0): no table inherits one,
+# and a table that names gdn_ahead_blocks alone names none.
+text, err = generate({"a": 'sku = "a"\ngdn_ahead_blocks = 8\nmixer_ahead_blocks = 8\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\ngdn_ahead_blocks = 8\n',
+                      "d": 'sku = "d"\nmixer_ahead_blocks = 4\n'})
+check(text is not None, "tables that say mixer_ahead_blocks generate", err)
+if text:
+    mixer = entries(text, "kMixerAheadBlocks")[0].split(", ")
+    gdn = entries(text, "kGdnAheadBlocks")[0].split(", ")
+    check(mixer == ["8", "0", "0", "4"] and gdn == ["8", "0", "8", "0"],
+          "mixer_ahead_blocks: the table's own, none inherited, none beside gdn_ahead_blocks alone, a table's own "
+          "alone", (mixer, gdn))
+
 # The rows of a wide round a launch of a packed GEMM in 8 bits takes, by GPU: a table's own, else none (0: 16 rows a
 # launch): no table inherits them; the split kernel that takes them (bit 12 of a type's tensor-core kernels) is
 # compiled for a bucket of architectures where a table that the bucket's cubin runs says so (bucket_accepts).
@@ -569,6 +657,94 @@ if text:
     widest = entries(text, "kRoundSandwichQ8")[0].split(", ")
     check(widest == ["2816", "0", "4096"],
           "round_sandwich_q8: the table's own, none inherited, an inheriting table's own", widest)
+
+# The rows from which a round's Hyper-Connection down projection takes its K in slices, and up to which its up
+# projection takes 4 rows a block: a table's own, else none (0): no table inherits them.
+text, err = generate({"a": 'sku = "a"\nhc_down_slices = 2\nhc_up_rows4 = 8\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nhc_up_rows4 = 6\n'})
+check(text is not None, "tables that say hc_down_slices and hc_up_rows4 generate", err)
+if text:
+    slices = entries(text, "kHcDownSlices")[0].split(", ")
+    rows4 = entries(text, "kHcUpRows4")[0].split(", ")
+    check(slices == ["2", "0", "0"] and rows4 == ["8", "0", "6"],
+          "hc_down_slices and hc_up_rows4: the table's own, none inherited, an inheriting table's own", (slices, rows4))
+
+# Whether a round's side stream goes ahead of the stream it forks from, by GPU: a table's own switch, else off (0): no
+# table inherits it (a schedule timed on one GPU stays that GPU's).
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nside_ahead = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nside_ahead = true\n', "d": 'sku = "d"\nside_ahead = false\n',
+                      "e": 'sku = "e"\n'})
+check(text is not None, "tables that say side_ahead generate", err)
+if text:
+    ahead = entries(text, "kSideAhead")[0].split(", ")
+    check(ahead == ["1", "0", "1", "0", "0"],
+          "side_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", ahead)
+
+# Whether a DFlash2 session holds its selector walk's table of scores, by GPU: a table's own switch, else none (0:
+# the walk a step at a time): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nselector_pairs = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nselector_pairs = true\n',
+                      "d": 'sku = "d"\nselector_pairs = false\n'})
+check(text is not None, "tables that say selector_pairs generate", err)
+if text:
+    pairs = entries(text, "kSelectorPairs")[0].split(", ")
+    check(pairs == ["1", "0", "1", "0"],
+          "selector_pairs: the table's own, none inherited, an inheriting table's own, a table's false", pairs)
+
+# Whether the partitioned draft selector reads a scanner's row over 4 threads, each with up to 16 loads in flight, by
+# GPU: a table's own switch, else one thread of 2 (0): no table inherits it, not even one of the architecture the
+# table serves.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nselect_loads16 = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nselect_loads16 = true\n',
+                      "d": 'sku = "d"\nselect_loads16 = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say select_loads16 generate", err)
+if text:
+    loads = entries(text, "kSelectLoads16")[0].split(", ")
+    check(loads == ["1", "0", "1", "0", "0"],
+          "select_loads16: the table's own, none inherited, an inheriting table's own, a table's false, none", loads)
+
+# Whether a target's Q8_0 head is held as planes, by GPU: a table's own switch, else the file's layout (0): no table
+# inherits it, and a table's false is the file's layout too.
+text, err = generate({"a": 'sku = "a"\nhead_screen = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\ninherit = "a"\nhead_screen = false\n',
+                      "d": 'sku = "d"\ninherit = "b"\nhead_screen = true\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say head_screen generate", err)
+if text:
+    screen = entries(text, "kHeadScreen")[0].split(", ")
+    check(screen == ["1", "0", "0", "1", "0"],
+          "head_screen: the table's own, none inherited, an inheriting table's false, its own, none", screen)
+
+# Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight, by GPU: a table's own
+# switch, else one unit a lane (0): no table inherits it.
+text, err = generate({"a": 'sku = "a"\nmoe_gu_units2 = true\n', "b": 'sku = "b"\ninherit = "a"\n',
+                      "c": 'sku = "c"\nmoe_gu_units2 = false\n'})
+check(text is not None, "tables that say moe_gu_units2 generate", err)
+if text:
+    units2 = entries(text, "kMoeGuUnits2")[0].split(", ")
+    check(units2 == ["1", "0", "0"], "moe_gu_units2: the table's own, none inherited, a table's false", units2)
+
+# Whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows before it waits for
+# their down projection, by GPU: a table's own switch, else after the wait (0): no table inherits it (a schedule timed
+# on one GPU stays that GPU's), and a table's false is after the wait too.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\nscatter_ahead = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\nscatter_ahead = true\n',
+                      "d": 'sku = "d"\nscatter_ahead = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say scatter_ahead generate", err)
+if text:
+    scatter = entries(text, "kScatterAhead")[0].split(", ")
+    check(scatter == ["1", "0", "1", "0", "0"],
+          "scatter_ahead: the table's own, none inherited, an inheriting table's own, a table's false, none", scatter)
+
+# Whether a drafted round's context step runs beside its drafting, by GPU: a table's own switch, else ahead of it (0):
+# no table inherits it.
+text, err = generate({"a": 'sku = "a"\narchitectures = ["12.0"]\ncontext_beside = true\n',
+                      "b": 'sku = "b"\ninherit = "a"\n', "c": 'sku = "c"\ninherit = "a"\ncontext_beside = true\n',
+                      "d": 'sku = "d"\ncontext_beside = false\n', "e": 'sku = "e"\n'})
+check(text is not None, "tables that say context_beside generate", err)
+if text:
+    beside = entries(text, "kContextBeside")[0].split(", ")
+    check(beside == ["1", "0", "1", "0", "0"],
+          "context_beside: the table's own, none inherited, an inheriting table's own, a table's false, none", beside)
 
 # The rows times controllers from which a block of loop_control's gate kernel takes two outputs and four, by GPU: a
 # table's own counts, else none (0): no table inherits them.
@@ -953,8 +1129,9 @@ moe_down = [
     check(dn_t is not None, "a table with MoE down rules generates (including Q8_0)", dn_err)
     if dn_t:
         own_dn = [r for r in entries(dn_t, "kMoeDown") if r.startswith("{0,")]
-        check(own_dn == [f"{{0, FLYX_DT_GGML_Q8_0, 1, 1, {moe[(2, 2)]}}}",
-                         f"{{0, FLYX_DT_GGML_Q8_0, 1, {INF}, {moe[(4, 1)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
+        check(own_dn == [f"{{0, FLYX_DT_GGML_Q8_0, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+                         f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}"],
               "kMoeDown emits the GPU's down rules in order", own_dn)
         dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", dn_t, re.S).group(1)
         dn_rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", dn_body)]
@@ -964,9 +1141,11 @@ moe_down = [
                   (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
               "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
 
-    # MOE_DP4A_TYPES parity with launchers/moe.cuh (kMoeDp4aTypes[] and has_moe_dp4a_variants) and IQ3_S dispatch.
+    # MOE_DP4A_TYPES, MOE_DP4A_HALF_DEFAULT_TYPES, and MOE_DP4A_HALF_TYPES parity with C++ headers.
     with open(os.path.join(ROOT, "backends/cuda/kernels/launchers/moe.cuh"), encoding="utf-8") as f:
         moe_cuh = f.read()
+    with open(os.path.join(ROOT, "backends/cuda/variants/moe_down.h"), encoding="utf-8") as f:
+        moe_down_h = f.read()
     m_arr = re.search(r"kMoeDp4aTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
     arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_arr.group(1))) if m_arr else frozenset()
     m_fn = re.search(r"has_moe_dp4a_variants\(int dtype\)\s*\{(.*?)\}", moe_cuh, re.S)
@@ -974,6 +1153,16 @@ moe_down = [
     check(gen.MOE_DP4A_TYPES == arr_types and gen.MOE_DP4A_TYPES == fn_types,
           "MOE_DP4A_TYPES matches launchers/moe.cuh kMoeDp4aTypes and has_moe_dp4a_variants",
           (sorted(gen.MOE_DP4A_TYPES), sorted(arr_types), sorted(fn_types)))
+    m_half_arr = re.search(r"kMoeDp4aHalfTypes\[\]\s*=\s*\{(.*?)\};", moe_cuh, re.S)
+    half_arr_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_half_arr.group(1))) if m_half_arr else frozenset()
+    m_half_def = re.search(r"is_moe_dp4a_half_default_type\(int dtype\)\s*\{(.*?)\}", moe_down_h, re.S)
+    half_def_types = frozenset(re.findall(r"FLYX_DT_GGML_([A-Z0-9_]+)", m_half_def.group(1))) if m_half_def else frozenset()
+    check(gen.MOE_DP4A_HALF_TYPES == half_arr_types,
+          "MOE_DP4A_HALF_TYPES matches launchers/moe.cuh kMoeDp4aHalfTypes",
+          (sorted(gen.MOE_DP4A_HALF_TYPES), sorted(half_arr_types)))
+    check(gen.MOE_DP4A_HALF_DEFAULT_TYPES == half_def_types,
+          "MOE_DP4A_HALF_DEFAULT_TYPES matches variants/moe_down.h is_moe_dp4a_half_default_type",
+          (sorted(gen.MOE_DP4A_HALF_DEFAULT_TYPES), sorted(half_def_types)))
 
     MOE_IQ3_S = """
 sku = "a"
@@ -999,9 +1188,9 @@ moe_down = [
                          f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(2, 1)]}}}",
                          f"{{0, -1, 1, {INF}, {original}}}"],
               "kMoeGateUp emits IQ3_S rules in order followed by original fallback", own_gu)
-        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {moe[(1, 2)]}}}",
-                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {moe[(4, 1)]}}}",
-                         f"{{0, -1, 1, {INF}, {original}}}"],
+        check(own_dn == [f"{{0, FLYX_DT_GGML_IQ3_S, 1, 1, {INF}, {moe[(1, 2)]}, 0}}",
+                         f"{{0, FLYX_DT_GGML_IQ3_S, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+                         f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}"],
               "kMoeDown emits IQ3_S rules in order followed by original fallback", own_dn)
         gu_reach = moe_reach(iq3s_t)
         dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", iq3s_t, re.S).group(1)
@@ -1017,10 +1206,14 @@ moe_down = [
                   for i in range(7)),
               "IQ3_S kReachMoeDownDp4a adds sm_120/any reachability while preserving 0x1 fallback on other GPUs")
         # Default / unconfigured SKU lookup for IQ3_S resolves to original tiles (0x0 / kMoeDp4aOriginal).
-        def moe_lookup(arr, sku_id, dt_tok, rows):
+        def moe_lookup(arr, sku_id, dt_tok, rows, k=INF):
             for e in entries(iq3s_t, arr):
                 parts = [p.strip() for p in e.strip("{}").split(",")]
                 if int(parts[0]) == sku_id and (parts[1] == dt_tok or parts[1] == "-1") and int(parts[2]) <= rows <= int(parts[3]):
+                    if arr == "kMoeDown":
+                        if k > int(parts[4]):
+                            continue
+                        return int(parts[5])
                     return int(parts[4])
             return -1
         check(moe_lookup("kMoeGateUp", 0, "FLYX_DT_GGML_IQ3_S", 1) == moe[(1, 1)] and
@@ -1030,6 +1223,102 @@ moe_down = [
               moe_lookup("kMoeGateUp", -1, "FLYX_DT_GGML_IQ3_S", 1) == original and
               moe_lookup("kMoeDown", -1, "FLYX_DT_GGML_IQ3_S", 8) == original,
               "IQ3_S lookup selects SKU rules for configured GPU and original fallback for unconfigured GPUs")
+
+    # MoE down half-warp rules (half = 1 | 2 | 4, optional k_max <= 512) and kReachMoeDownHalf reachability.
+    def moe_down_half_reach(t):
+        body = re.search(rf"kReachMoeDownHalf\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
+        rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
+        assert len(rows) == 14
+        return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]
+
+    def moe_down_reach(t):
+        body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", t, re.S).group(1)
+        rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", body)]
+        assert len(rows) == 14
+        return [[rows[2 * i], rows[2 * i + 1]] for i in range(7)]
+
+    check(f"kMoeDownHalfMaxK = {gen.MOE_HALF_MAX_K};" in base, "kMoeDownHalfMaxK = 512 is emitted")
+    base_half = moe_down_half_reach(base)
+    check(all(base_half[bi][band][di] == ((1 << 2) if dt in gen.MOE_DP4A_HALF_DEFAULT_TYPES else 0)
+              for bi in range(7) for band in (0, 1) for di, dt in enumerate(gen.GGML_TYPES)),
+          "defaults kReachMoeDownHalf keeps only C = 2 on MOE_DP4A_HALF_DEFAULT_TYPES and 0 elsewhere")
+
+    MOE_DOWN_HALF = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+moe_down = [
+  { types = ["IQ3_XXS"], rows = [1, 1], half = 2 },
+  { types = ["IQ3_XXS"], half = 4 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 2, units = 2 },
+  { types = ["IQ3_XXS"], columns = 4, units = 1 },
+  { types = ["Q4_K"], k_max = 256, half = 1 },
+  { types = ["Q4_K"], k_max = 512, half = 4 },
+  { types = ["Q4_K"], k_max = 512, columns = 1, units = 1 },
+  { types = ["Q4_K"], columns = 4, units = 1 },
+  { types = ["Q4_0"], rows = [2, 16], half = 4 },
+  { types = ["Q4_0"], columns = 0, units = 0 },
+  { types = ["NVFP4"], rows = [1, 1], columns = 2, units = 2 },
+  { types = ["NVFP4"], k_max = 512, half = 4 },
+  { types = ["NVFP4"], columns = 0, units = 0 },
+  { columns = 0, units = 0 },
+]
+"""
+    half_t, half_err = generate({"a": MOE_DOWN_HALF, "b": 'sku = "b"\narchitectures = ["8.9"]\n',
+                                 "c": 'sku = "c"\ninherit = "a"\narchitectures = ["9.0"]\n'})
+    check(half_t is not None, "a table with moe_down half-warp and k_max rules generates", half_err)
+    if half_t:
+        own_h = [r for r in entries(half_t, "kMoeDown") if r.startswith("{0,")]
+        check(own_h == [
+            "{0, FLYX_DT_GGML_IQ3_XXS, 1, 1, 512, -1, 2}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_IQ3_XXS, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 256, -1, 1}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, 512, {moe[(1, 1)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_Q4_K, 1, {INF}, {INF}, {moe[(4, 1)]}, 0}}",
+            "{0, FLYX_DT_GGML_Q4_0, 2, 16, 512, -1, 4}",
+            f"{{0, FLYX_DT_GGML_Q4_0, 1, {INF}, {INF}, {original}, 0}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, 1, {INF}, {moe[(2, 2)]}, 0}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, {INF}, 512, -1, 4}}",
+            f"{{0, FLYX_DT_GGML_NVFP4, 1, {INF}, {INF}, {original}, 0}}",
+            f"{{0, -1, 1, {INF}, {INF}, {original}, 0}}",
+        ], "kMoeDown emits half-warp rules (implicit/explicit k_max, cfg -1) and full-warp fallbacks", own_h)
+        hr = moe_down_half_reach(half_t)
+        dr = moe_down_reach(half_t)
+        # sm_90 (bucket 3, inherited by c), sm_120 (bucket 5, a), and any (bucket 6) reach a's rules; sm_80/86/89/100 do not.
+        reached_buckets = {3, 5, 6}
+        iq3_i = gen.GGML_TYPES.index("IQ3_XXS")
+        q4k_i = gen.GGML_TYPES.index("Q4_K")
+        q40_i = gen.GGML_TYPES.index("Q4_0")
+        nv_i = gen.GGML_TYPES.index("NVFP4")
+        for bi in range(7):
+            on = bi in reached_buckets
+            check(hr[bi][0][iq3_i] == ((1 << 2) if on else 0) and hr[bi][1][iq3_i] == ((1 << 4) if on else 0),
+                  f"bucket {bi}: IQ3_XXS kReachMoeDownHalf splits r=1 (C=2) and r>=2 (C=4)", (hr[bi][0][iq3_i], hr[bi][1][iq3_i]))
+            check(hr[bi][0][q4k_i] == (((1 << 1) | (1 << 4)) if on else 0) and
+                  hr[bi][1][q4k_i] == (((1 << 1) | (1 << 4)) if on else 0),
+                  f"bucket {bi}: Q4_K kReachMoeDownHalf reaches both k_max=256 (C=1) and k_max=512 (C=4)")
+            check(hr[bi][0][q40_i] == (1 << 2) and hr[bi][1][q40_i] == ((1 << 2) | ((1 << 4) if on else 0)),
+                  f"bucket {bi}: Q4_0 keeps default C=2 at r=1 and adds C=4 at r>=2")
+            check(hr[bi][0][nv_i] == (1 << 2) and hr[bi][1][nv_i] == ((1 << 2) | ((1 << 4) if on else 0)),
+                  f"bucket {bi}: NVFP4 r=1 full-warp 2x2 shadows half=4 (keeps default C=2 only); r>=2 adds C=4")
+            # Full-warp reachability includes both K > 512 fallbacks and moe_down_half=off fallbacks (Q4_K 1x1 at K<=512).
+            want_iq3_r1 = (1 << original) | ((1 << moe[(2, 2)]) if on else 0)
+            want_iq3_r2 = (1 << original) | ((1 << moe[(4, 1)]) if on else 0)
+            want_q4k_dn = (1 << original) | (((1 << moe[(1, 1)]) | (1 << moe[(4, 1)])) if on else 0)
+            check(dr[bi][0][iq3_i] == want_iq3_r1 and dr[bi][1][iq3_i] == want_iq3_r2 and
+                  dr[bi][0][q4k_i] == want_q4k_dn and dr[bi][1][q4k_i] == want_q4k_dn,
+                  f"bucket {bi}: kReachMoeDownDp4a keeps K>512 and moe_down_half=off full-warp fallbacks compiled")
+        # Built-archs pruning: building only sm_89 keeps sm_120-only half-warp rules out of the any bucket (bucket 6).
+        ada_only, ada_err = generate({"a": MOE_DOWN_HALF, "b": 'sku = "b"\narchitectures = ["8.9"]\n'}, "89-real")
+        check(ada_only is not None, "moe_down half-warp table generates with --archs 89-real", ada_err)
+        if ada_only:
+            ahr = moe_down_half_reach(ada_only)
+            check(ahr[6][0][iq3_i] == 0 and ahr[6][1][iq3_i] == 0 and ahr[6][0][q4k_i] == 0 and ahr[6][1][q4k_i] == 0 and
+                  ahr[5][1][iq3_i] == (1 << 4),
+                  "89-real build keeps sm_120-only half-warp rules out of kArchBucketAny (bucket 6)")
 # The bf16 MXFP4 expert passes' tasks (mxfp4_bf16_pass): the first rule whose pass rows and rows an expert averages hold
 # a pass; tasks of 32, 64 or 128 rows, 0 the two classes; the defaults have rules (two classes from 896 rows up to 240
 # rows an expert, one size by 112 / 160); a table's list can end with the defaults' rules ({ defaults = true }); a table
@@ -1248,13 +1537,71 @@ refusals = {
         f'{{ types = ["IQ2_S", "IQ2_XS"], columns = 1, units = 1 }}, {MOE_REST}]\n', "a type is named once"),
     "a MoE rule with a key it does not take": (
         "[rules]\nmoe_gate_up = [{ columns = 0, units = 0, n_max = 64 }]\n", "maybe rows, and columns and units"),
+    "half in moe_gate_up": (
+        f'[rules]\nmoe_gate_up = [{{ types = ["IQ3_XXS"], half = 4 }}, {MOE_REST}]\n', "only valid in moe_down"),
+    "k_max in moe_gate_up": (
+        f'[rules]\nmoe_gate_up = [{{ types = ["IQ3_XXS"], k_max = 512, columns = 1, units = 1 }}, {MOE_REST}]\n',
+        "maybe rows, and columns and units"),
+    "moe_down half on unsupported Q2_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q2_K"], half = 2 }}, {{ types = ["Q2_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q3_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q3_K"], half = 4 }}, {{ types = ["Q3_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q5_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q5_K"], half = 1 }}, {{ types = ["Q5_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q6_K": (
+        f'[rules]\nmoe_down = [{{ types = ["Q6_K"], half = 2 }}, {{ types = ["Q6_K"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q4_1": (
+        f'[rules]\nmoe_down = [{{ types = ["Q4_1"], half = 2 }}, {{ types = ["Q4_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported Q5_1": (
+        f'[rules]\nmoe_down = [{{ types = ["Q5_1"], half = 2 }}, {{ types = ["Q5_1"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on unsupported IQ4_XS": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ4_XS"], half = 4 }}, {{ types = ["IQ4_XS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half on untyped rule": (
+        f"[rules]\nmoe_down = [{{ half = 2 }}, {MOE_REST}]\n", "support k_moe_blocks_q8_dp4a_half"),
+    "moe_down half combined with columns and units": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 4, columns = 4, units = 1 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 4, units = 1 }}, {MOE_REST}]\n', "not both"),
+    "moe_down half with invalid value 3": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 3 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with invalid value 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 0 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with boolean true": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = true }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "takes 1, 2 or 4"),
+    "moe_down half with k_max above 512": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 513, half = 4 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "require k_max within 1..512"),
+    "moe_down half with k_max 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 0, half = 4 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "require k_max within 1..512"),
+    "moe_down full-warp with k_max 0": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 0, columns = 4, units = 1 }}, '
+        f'{{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n', "k_max must be an integer"),
+    "moe_down group ending with half rule (no full-warp catch-all)": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], half = 4 }}, {MOE_REST}]\n', "end with a rule for the rest"),
+    "moe_down group ending with k_max-bounded full-warp rule": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 512, columns = 4, units = 1 }}, {MOE_REST}]\n',
+        "end with a rule for the rest"),
+    "moe_down Q4_0 non-original full-warp fallback after half": (
+        f'[rules]\nmoe_down = [{{ types = ["Q4_0"], half = 4 }}, {{ types = ["Q4_0"], columns = 4, units = 1 }}, {MOE_REST}]\n',
+        "beside the original tiles"),
+    "moe_down rule missing both half and columns/units": (
+        f'[rules]\nmoe_down = [{{ types = ["IQ3_XXS"], k_max = 512 }}, {{ types = ["IQ3_XXS"], columns = 0, units = 0 }}, {MOE_REST}]\n',
+        "names columns and units, or half"),
     "host-copy edges wider than the host copies": (PLACEMENT.replace("edge_host = 2", "edge_host = 7"), "invalid strata_placement"),
     "two placements for one strata layout": (PLACEMENT + PLACEMENT, "duplicate strata_placement"),
     "a placement key it does not take": (PLACEMENT + "scan_halves = true\n", "strata_placement takes"),
     "round defaults before an exception": (f"[rules]\nblocks_round = [{{ defaults = true }}, {override}]\n", "must end"),
     "a false default marker": ("[rules]\nblocks_round = [{ defaults = false }]\n", "must end"),
-    "a grouped attention configuration that is not compiled": (FLASH.replace("hb = 2", "hb = 4"), "not compiled"),
-    "two grouped attention winners for one shape": (FLASH + FLASH.replace("hb = 2", "hb = 6"), "duplicate flash_gqa"),
     "split-KV configuration with too many partitions": (FLASH_SPLIT.replace("splits = 7", "splits = 9"), "not compiled"),
     "split-KV configuration with overlapping shape": (FLASH_SPLIT + FLASH_SPLIT, "overlapping flash_gqa_split"),
     "a relative attention block the option does not name": (
@@ -1304,6 +1651,12 @@ refusals = {
     "prefetch_experts past every bank": ('prefetch_experts = 257\n', "prefetch_experts takes a count"),
     "ahead_blocks that is no count": ('ahead_blocks = 1.5\n', "ahead_blocks takes a count"),
     "ahead_blocks past the blocks a launch asks from": ('ahead_blocks = 65\n', "ahead_blocks takes a count"),
+    "gdn_ahead_blocks that is no count": ('gdn_ahead_blocks = true\n', "gdn_ahead_blocks takes a count"),
+    "gdn_ahead_blocks past the blocks a launch asks from": ('gdn_ahead_blocks = 65\n',
+                                                            "gdn_ahead_blocks takes a count"),
+    "mixer_ahead_blocks that is no count": ('mixer_ahead_blocks = true\n', "mixer_ahead_blocks takes a count"),
+    "mixer_ahead_blocks past the blocks a launch asks from": ('mixer_ahead_blocks = 65\n',
+                                                              "mixer_ahead_blocks takes a count"),
     "loop_gate_two that is no count": ('loop_gate_two = "rows"\n', "loop_gate_two takes a count"),
     "loop_gate_four past the rows of three controllers": ('loop_gate_four = 193\n', "loop_gate_four takes a count"),
     "loop_gate_four under loop_gate_two": ('loop_gate_two = 12\nloop_gate_four = 8\n',
@@ -1315,9 +1668,17 @@ refusals = {
     "attn_far_pairs that is no count": ('attn_far_pairs = "2^20"\n', "attn_far_pairs takes a count"),
     "attn_far_pairs past a pass's pairs": (f'attn_far_pairs = {(1 << 30) + 1}\n', "attn_far_pairs takes a count"),
     "blocks_round_wide that is a count": ('blocks_round_wide = 32\n', "blocks_round_wide takes true or false"),
+    "selector_pairs that is a count": ('selector_pairs = 1\n', "selector_pairs takes true or false"),
+    "select_loads16 that is a count": ('select_loads16 = 16\n', "select_loads16 takes true or false"),
+    "head_screen that is a count": ('head_screen = 1\n', "head_screen takes true or false"),
+    "scatter_ahead that is a count": ('scatter_ahead = 1\n', "scatter_ahead takes true or false"),
     "rel_round_wide_least past a row's blocks": ('rel_round_wide_least = 65\n', "rel_round_wide_least takes a count"),
     "round_sandwich_q8 that is no count": ('round_sandwich_q8 = true\n', "round_sandwich_q8 takes a count"),
     "round_sandwich_q8 past a row's values": ('round_sandwich_q8 = 8193\n', "round_sandwich_q8 takes a count"),
+    "hc_down_slices that is no count": ('hc_down_slices = true\n', "hc_down_slices takes a count"),
+    "hc_up_rows4 past a round's rows": ('hc_up_rows4 = 17\n', "hc_up_rows4 takes a count"),
+    "side_ahead that is a count": ('side_ahead = 1\n', "side_ahead takes true or false"),
+    "context_beside that is a count": ('context_beside = 1\n', "context_beside takes true or false"),
     "bf16_rows rules that leave rows uncovered": (
         "[rules]\nbf16_rows = [{ rows = [17, 48], nt = 2, chunks = 16, unroll = 4, parts = 3 }]\n",
         "cover rows 17..64 once"),
@@ -1341,8 +1702,8 @@ refusals = {
                                              "compiled configuration"),
     "a K partition per shape broken": ("[rules]\nblocks_q8_runs = [{ runs = 1 }, { n_max = 5120, runs = 2 }]\n",
                                        "rising n_max"),
-    "blocks_decode_once with unsupported MINS=1 type": (
-        '[[blocks_decode_once]]\ntypes = ["Q4_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
+    "blocks_decode_once with an unsupported type": (
+        '[[blocks_decode_once]]\ntypes = ["Q2_K"]\nn = 5120\nk = 17408\nmin_rows = 512\n', "non-empty subset"),
     "blocks_decode_once with min_rows below 17": (
         '[[blocks_decode_once]]\ntypes = ["IQ3_XXS"]\nmin_rows = 16\n', "min_rows must be an int"),
     "blocks_decode_once with k not divisible by 256": (
@@ -1433,9 +1794,50 @@ if text is not None:
           (floats, expected_floats))
     sid = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5070ti")
     check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 1, 4, 8, 1}}", f"{{{sid}, 5, 6, 6, 2}}", f"{{{sid}, 7, 8, 8, 2}}",
-              f"{{{sid}, 9, 12, 6, 2}}", f"{{{sid}, 13, 16, 8, 2}}",
-          ], "RTX 5070 Ti emits the five measured FP8 decode ranges")
+              f"{{{sid}, 1, 4, 8, 1, 2, 8, 1, 1, 0}}", f"{{{sid}, 5, 6, 6, 2, 2, 6, 1, 1, 0}}",
+              f"{{{sid}, 7, 8, 8, 2, 2, 8, 1, 1, 0}}", f"{{{sid}, 9, 12, 6, 2, 2, 6, 1, 1, 0}}",
+              f"{{{sid}, 13, 16, 8, 2, 2, 8, 1, 1, 0}}",
+              f"{{{sid}, 1, 4, 8, 1, 2, 8, 2, 1, 256}}", f"{{{sid}, 5, 6, 6, 2, 2, 6, 2, 1, 256}}",
+              f"{{{sid}, 7, 8, 8, 2, 2, 8, 2, 1, 256}}", f"{{{sid}, 9, 12, 6, 2, 2, 6, 2, 1, 256}}",
+              f"{{{sid}, 13, 16, 8, 2, 2, 8, 2, 1, 256}}",
+              f"{{{sid}, 5, 6, 6, 2, 2, 6, 1, 2, 128}}",
+              f"{{{sid}, 5, 6, 6, 2, 2, 6, 2, 2, 128}}", f"{{{sid}, 7, 16, 8, 2, 2, 8, 2, 2, 128}}",
+          ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 32, 2, 128, 70}}", f"{{{sid}, 16, 2, 256, 70}}",
+          ], "RTX 5070 Ti emits its measured FP8/NVFP4 WR=1/WR=2 decode ranges and 70-split Muse/Qwen4 rules")
+    check(entries(text, "kBlocksRoundWide")[0].split(", ")[sid] == "32" and
+          entries(text, "kGdnAheadBlocks")[0].split(", ")[sid] == "8" and
+          entries(text, "kMixerAheadBlocks")[0].split(", ")[sid] == "4" and
+          entries(text, "kHeadScreen")[0].split(", ")[sid] == "1" and
+          entries(text, "kScatterAhead")[0].split(", ")[sid] == "1" and
+          entries(text, "kSideAhead")[0].split(", ")[sid] == "1" and
+          entries(text, "kContextBeside")[0].split(", ")[sid] == "1" and
+          entries(text, "kHcDownSlices")[0].split(", ")[sid] == "0" and
+          entries(text, "kHcUpRows4")[0].split(", ")[sid] == "0" and
+          entries(text, "kMoeGuUnits2")[0].split(", ")[sid] == "0" and
+          entries(text, "kSelectLoads16")[0].split(", ")[sid] == "0",
+          "RTX 5070 Ti emits its measured GPU-only decode switches and leaves omitted switches off")
+    committed_half = moe_down_half_reach(text)
+    sm120_b, any_b = gen.ARCH_BUCKETS.index(120), gen.ARCH_BUCKETS.index(0)
+    for dt, want_r1, want_r2 in (("Q4_K", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ3_XXS", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ3_S", 1 << 1, (1 << 2) | (1 << 4)),
+                                 ("IQ2_XXS", 1 << 2, 1 << 4),
+                                 ("IQ2_XS", 1 << 2, 1 << 4),
+                                 ("IQ2_S", 1 << 2, 1 << 4)):
+        di = gen.GGML_TYPES.index(dt)
+        check(committed_half[sm120_b][0][di] == want_r1 and committed_half[sm120_b][1][di] == want_r2 and
+              committed_half[any_b][0][di] == want_r1 and committed_half[any_b][1][di] == want_r2 and
+              all(committed_half[bi][0][di] == 0 and committed_half[bi][1][di] == 0
+                  for bi in range(len(gen.ARCH_BUCKETS)) if bi not in (sm120_b, any_b)),
+              f"RTX 5070 Ti moe_down half reachability for {dt} stays scoped to sm_120 and any buckets")
+    s90 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
+    check([r for r in entries(text, "kAttentionRows") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 1, 4, 8, 0, 3, 8, 1, 1, 0}}", f"{{{s90}, 5, 8, 6, 2, 2, 8, 1, 1, 0}}",
+              f"{{{s90}, 9, 12, 6, 2, 2, 6, 1, 1, 0}}", f"{{{s90}, 13, 16, 6, 2, 2, 8, 1, 1, 0}}",
+          ] and [r for r in entries(text, "kRoundSplitsRules") if r.startswith(f"{{{s90},")] == [
+              f"{{{s90}, 24, 4, 256, 85}}",
+          ], "RTX 5090 emits its measured FP8 round launches and Qwen3.8's 85 key splits")
     # The prompt-pass rules name the shapes they were measured on whole (prefill_shapes.h compares every field): the
     # lookups below are the header's, on the committed table's rows.
     def rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows):
@@ -1475,8 +1877,8 @@ if text is not None:
     check(route_pass_rows_a_block(sid, 128, 2048, True, 1024) == 0 and route_pass_rows_a_block(sid, 64, 2304, True, 1024) == 0,
           "RTX 5070 Ti: another router shape keeps the kernel's own cuts")
     check([r for r in entries(text, "kFlashGqaSplit") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 2, 7}}",
-              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2, 2}}",
+              f"{{{sid}, 24, 4, 256, 6144, 17, 736, 7}}",
+              f"{{{sid}, 24, 4, 256, 6144, 737, 1048576, 2}}",
           ], "RTX 5070 Ti emits the two measured FP8 split-KV prefill bands")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 3, 28, 2, 12, 2}}",
@@ -1484,39 +1886,29 @@ if text is not None:
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 32, 8}}",
           ], "RTX 5070 Ti emits its measured nv=32 [[gdn_round]] override")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid},")] == [
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 1, 176, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 3, 177, 272, 1}}",
-              f"{{{sid}, 24, 4, 256, 0, 32832, 2, 273, 1048576, 1}}",
-          ], "RTX 5070 Ti enables partial_history on its measured [[flash_gqa]] bands")
     sid_5090 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [gdn] override rules")
     check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
-    rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
-    check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
-          "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
-    sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] == [
-              f"{{{sid_5060}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
-    sid_5060ti = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060ti")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060ti},")] == [
-              f"{{{sid_5060ti}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
-              f"{{{sid_5060ti}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
-          ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
-    check(len(do_5070) == 88 and len(do_all) == 88,
-          "RTX 5070 Ti alone emits its 88 measured decode-once shape rules", (len(do_5070), len(do_all)))
+    check(len(do_5070) == 93, "RTX 5070 Ti emits its 93 measured decode-once shape rules", len(do_5070))
+    do_owners = sorted({int(r[1:r.index(",")]) for r in do_all})
+    do_measured = [i for i, match in enumerate(skus) if raw_tables[match.group(1)].get("blocks_decode_once")]
+    check(do_owners == do_measured, "decode-once rules come only from the GPUs whose own table measured some",
+          (do_owners, do_measured))
     check(not any(r.startswith((f"{{{sid}, FLYX_DT_GGML_IQ2_XS, 34816, 5120,", f"{{{sid}, FLYX_DT_GGML_IQ1_M, 34816, 5120,"))
                   for r in do_5070),
           "RTX 5070 Ti has no decode-once rule for IQ2_XS or IQ1_M at 34816 x 5120 (not measured)")
     check(f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 34816, 5120, 385}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 5120, 17408, 513}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ3_S, 39936, 6656, 512}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_XXS, 4608, 6656, 384}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ3_S, 4608, 6656, 384}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_IQ2_S, 4608, 6656, 768}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_Q4_K, 4608, 6656, 1536}}" in do_5070 and
+          f"{{{sid}, FLYX_DT_GGML_Q5_K, 4608, 6656, 1536}}" in do_5070 and
           f"{{{sid}, FLYX_DT_GGML_IQ4_XS, 12288, 2048, 257}}" in do_5070,
           "RTX 5070 Ti keeps distinct crossovers across 27B, Muse, and Qwen4 shapes", do_5070[:6])
     names = {}
@@ -1632,19 +2024,19 @@ if iq_t:
     cfg16_c1 = int(re.search(r"X\((\d+), 16, 1, 0, 16, 1, 1\)", iq_t).group(1))
     cfg12_c4 = int(re.search(r"X\((\d+), 12, 4, 0, 16, 1, 1\)", iq_t).group(1))
     expected_head = [
-        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7}",
-        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5}",
-        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7}",
-        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0}}",
-        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0}}",
-        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0}}",
+        "{0, FLYX_DT_GGML_IQ2_S, 5, 6, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ2_S, 9, 12, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 7, 8, 0, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ2_XS, 13, 16, 0, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 5, 6, 2048, 5120, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_IQ3_XXS, 9, 16, 2048, 5120, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 7, 8, 6144, 12288, -1, 5, 0}",
+        "{0, FLYX_DT_GGML_IQ3_S, 9, 16, 6144, 12288, -1, 7, 0}",
+        "{0, FLYX_DT_GGML_Q6_K, 7, 8, 0, 5120, -1, 5, 0}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 9, 12, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q8_0, 13, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_IQ2_S, 9, 12, 5120, {INF}, {cfg12_c4}, 0, 0}}",
+        f"{{0, FLYX_DT_GGML_Q5_1, 9, 16, 0, 5120, {cfg16_c1}, 0, 0}}",
     ]
     check(own_r[:len(expected_head)] == expected_head,
           "emitted kBlocksRound tuples match kernel IDs (5 warps, 7 warps8) and 12/16-row dp4a configs",
@@ -1688,6 +2080,48 @@ round_refusals = {
 for what, (rule, says) in round_refusals.items():
     _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
     check(err is not None and says in err, "refused: " + what, err)
+
+# A type's round rule a table marks as its GPU's own (own = true): emitted with own 1 (round_rule takes it only where
+# the table is the GPU's own), the rules after it serving the GPUs that take the list otherwise (a table that inherits
+# it, a GPU that runs it as its architecture's), so a release build compiles both configurations; a table that takes
+# the list with { inherit = true } leaves the parent's own rule out.
+cand_cfgs = [gen.round_key(c) for c in gen._load_toml(CANDIDATES)["blocks_round"]]
+two = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 2, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+unit = cand_cfgs.index(gen.round_key({"rows": 8, "columns": 0, "ahead": 0, "warps": 16, "staged": 1, "parts": 2}))
+OWN_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 2, ahead = 0, warps = 16, staged = 1, '
+            'parts = 2, own = true }')
+NEXT_RULE = ('{ types = ["Q8_0"], rows = [5, 8], n_max = 2048, columns = 0, ahead = 0, warps = 16, staged = 1, '
+             'parts = 2 }')
+OWN_ROUNDS = (f'sku = "a"\ndevices = ["GPU A"]\n[rules]\n'
+              f'blocks_round = [{OWN_RULE}, {NEXT_RULE}, {{ defaults = true }}]\n')
+own_t, err = generate({"a": OWN_ROUNDS, "b": INHERITS})
+check(own_t is not None, "a table with a round rule of its GPU's own generates", err)
+if own_t:
+    rounds = entries(own_t, "kBlocksRound")
+    check(rounds[:2] == [f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {two}, 0, 1}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 5, 8, 0, 2048, {unit}, 0, 0}}"] and
+          [r for r in rounds if r.endswith(", 1}")] == rounds[:1],
+          "the own rule is emitted with own 1, every other rule with 0", rounds[:2])
+    dp4a_q8 = reach_mat(own_t, "kReachRoundDp4a")[gen.ARCH_BUCKETS.index(120)][gen.GGML_TYPES.index("Q8_0")]
+    check(bool(dp4a_q8 & (1 << two)) and bool(dp4a_q8 & (1 << unit)),
+          "a release build compiles the own rule's configuration and the one after it", hex(dp4a_q8))
+own_child = 'sku = "c"\ninherit = "a"\n[rules]\nblocks_round = [' + override + ', { inherit = true }]\n'
+child_t, err = generate({"a": OWN_ROUNDS, "c": own_child})
+check(child_t is not None, "a table that takes a list with an own rule by { inherit = true } generates", err)
+if child_t:
+    rounds = entries(child_t, "kBlocksRound")
+    a_rules, c_rules = [r for r in rounds if r.startswith("{0,")], [r for r in rounds if r.startswith("{1,")]
+    check(c_rules[0].startswith("{1, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and
+          c_rules[1:] == [r.replace("{0,", "{1,", 1) for r in a_rules[1:]],
+          "it leaves the parent's own rule out and keeps every other in order", c_rules[:3])
+for what, rule in (("own on a rule for every type", '{ rows = [5, 8], columns = 2, ahead = 0, own = true }'),
+                   ("own that is not true or false", OWN_RULE.replace("own = true", 'own = "yes"'))):
+    _, err = generate({"a": f'sku = "a"\n[rules]\nblocks_round = [{rule}, {{ defaults = true }}]\n'})
+    check(err is not None and "own takes true or false" in err, "refused: " + what, err)
+err = defaults_refused(lambda t: t.replace('{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows" }',
+                                          '{ types = ["Q8_0"], rows = [7, 8], n_max = 6144, tensor_cores = "rows", '
+                                          'own = true }', 1))
+check(err is not None and "own takes true or false" in err, "refused: an own round rule in the defaults", err)
 
 # Exhaustive mirror of bench/microbench/tune.cu's kRoundClasses + round_candidates + print_round_rule: every rule
 # cuda_bench tune blocks_round can emit for any row class and candidate must be accepted by gen_gemm_tables.py.

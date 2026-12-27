@@ -78,7 +78,7 @@ bool mlp_pass_glu_takes(const Lin& w_gu, const Lin& w_down, int H, int I, const 
 
 void mlp_pass_glu(const Lin& w_gu, int H, int I, int rows, int act, const Launch& in, const Launch& L) {
   log_shape(L.opt, "blocks", 2 * I, H, rows);
-  gemm_q8_0_pass_glu(w_gu.blk[0], H, I, L.scratch->q8, L.scratch->q8_scale, rows, act, in);
+  gemm_blocks_pass_glu(w_gu.blk[0], H, I, L.scratch->q8, L.scratch->q8_scale, rows, act, in);
 }
 
 void gemm_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L, bool asked) {
@@ -165,13 +165,17 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
     gemm(x, ldx, h.w, h.vocab, h.hidden, y, h.vocab, rows, false, L);
 }
 
+bool gemm_router_takes(const Lin& W, int N, int rows, const Launch& L) {
+  return N > 128 && (W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows);
+}
+
 // A sparse MoE's router of more than 128 outputs where gemm reads its exact float32 weights (linear_f32: a round's
 // rows, a pass of 16 or fewer): the same sums from router_f32, whose kernel asks for its weights before it waits for
 // the rows.  False, and nothing launched, for any other weight or pass and for a router of 128 outputs or fewer:
 // the router is gemm's then (128 or fewer: linear_f32's k_linear_f32_split, eight warps an output and another order
 // of sums than router_f32's).
 bool gemm_router(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy, int rows, const Launch& L) {
-  if (N <= 128 || !(W.round.f32 || W.round.b16) || !(rows <= 16 || L.round_rows)) return false;
+  if (!gemm_router_takes(W, N, rows, L)) return false;
   log_shape(L.opt, "f32", N, K, rows);
   router_f32(x, ldx, W.round, N, K, y, ldy, rows, L);
   return true;

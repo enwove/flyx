@@ -71,21 +71,11 @@ WorkingSetFloorResult set_working_set_floor(size_t min_bytes) {
   // MmResidentAvailablePages budget.
   const size_t target_max = std::max(size_t(cur_max), target_min + (size_t(512) << 20));
   if (SetProcessWorkingSetSizeEx(proc, target_min, target_max,
-                                 QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE)) {
+                                 QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) ||
+      SetProcessWorkingSetSizeEx(proc, target_min, target_max, 0)) {
     res.ok = true;
     res.hard_min = false;
-    res.applied_min_bytes = target_min;
-    return res;
   }
-  const DWORD flags_err = GetLastError();
-  if (SetProcessWorkingSetSizeEx(proc, target_min, target_max, 0)) {
-    res.ok = true;
-    res.hard_min = false;
-    res.applied_min_bytes = target_min;
-    res.os_error = uint32_t(flags_err);
-    return res;
-  }
-  res.os_error = uint32_t(GetLastError());
   return res;
 }
 

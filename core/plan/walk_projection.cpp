@@ -294,7 +294,8 @@ bool same_walk_plan(const WalkPlan& a, const WalkPlan& b) {
   if (a.cold_splits.size() != b.cold_splits.size()) return false;
   if (!a.cold_splits.empty() && std::memcmp(a.cold_splits.data(), b.cold_splits.data(),
                                             a.cold_splits.size() * sizeof(flyx_cold_split))) return false;
-  return a.pull_ahead == b.pull_ahead && a.stage_ahead == b.stage_ahead && a.keep == b.keep &&
+  return a.pull_ahead == b.pull_ahead && a.stage_ahead == b.stage_ahead &&
+         a.disable_own_graphs == b.disable_own_graphs && a.keep == b.keep &&
          a.hold_between_uses == b.hold_between_uses && a.host_pageable == b.host_pageable &&
          a.host_file_backed == b.host_file_backed &&
          a.moves_off_device_in_other_phase == b.moves_off_device_in_other_phase &&
@@ -402,6 +403,7 @@ PassProjection project_by_index_map(const WalkSource& src, const ResourceManifes
   out.wp.cold_splits = sw.cold_splits;
   out.wp.pull_ahead = sw.pull_ahead;
   out.wp.stage_ahead = sw.stage_ahead;
+  out.wp.disable_own_graphs = sw.disable_own_graphs;
 
   const char* bad = nullptr;
   if (src.manifest) {

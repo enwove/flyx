@@ -30,7 +30,8 @@
 //                  inside one, and restored; continuing from an earlier point; an edited prompt; prompts below and past
 //                  the indexer's top_k, extended; stop strings;
 //   test_fusion    CUDA, gate 2: the generic regions (fusion=0) give the fused regions' logits bit for bit, in prompt
-//                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too;
+//                  passes and in plain rounds, and so their tokens; and the MTP's rounds, their drafts' margins too,
+//                  also after a prompt of more than 1,024 tokens in one pass;
 //   test_offload   CUDA, gate 4 across residency, in a run of its own: the experts read in place from host memory
 //                  (expert_path=mapped) and in paged groups, and the dense and head weights streamed, in prompt passes
 //                  and in rounds, give the resident ones' tokens, the logits of each pass's last row and of the rounds,
@@ -1092,7 +1093,8 @@ Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds, int pass 
 // prompt and the long one's (past a pass and the indexer's top_k), and that one over and over past 1,024 tokens in one
 // pass (sm_120 takes a Q8_0 projection's rows in a pass of 512 or more to per-row INT8: the fused producers leave them
 // as fusion=0's GEMMs read them), and so their tokens; and the MTP's rounds, whose drafts' margins are the only
-// numbers of theirs a round gives.
+// numbers of theirs a round gives, after those prompts too (past 1,024 tokens: the MTP's context, its norm for its
+// attention, in that one pass).
 void test_fusion(const FileSet& set) {
   const auto& cases = set.golden->at("cases");
   const auto long_prompt = ints(long_case(set).at("prompt"));
@@ -1117,20 +1119,25 @@ void test_fusion(const FileSet& set) {
   fused = load(set, wf);
   generic = load(set, wg);
   same_trail(fused.get(), generic.get(), wide, int(wide.size()));
-  fused = load(set, options(set, "cuda", true, Mode::kMtp));
-  generic = load(set, options(set, "cuda", false, Mode::kMtp));
-  for (const Json* c : {&cases.at(0), &long_case(set)}) {
-    const auto prompt = ints(c->at("prompt"));
+  auto same_rounds = [&](Engine* f, Engine* g, const std::vector<int32_t>& prompt) {
     std::vector<flyx_round_result> a, b;
-    const auto tokens = fresh(fused.get(), prompt, 24, {}, &a).tokens;
-    const bool as_fused = fresh(generic.get(), prompt, 24, {}, &b).tokens == tokens;
+    const auto tokens = fresh(f, prompt, 24, {}, &a).tokens;
+    const bool as_fused = fresh(g, prompt, 24, {}, &b).tokens == tokens;
     size_t same = 0;
     for (size_t i = 1; i < a.size() && i < b.size(); ++i) same += same_round(a[i], b[i]);
     check(as_fused && a.size() > 1 && a.size() == b.size() && same == a.size() - 1,
           set.label() + " fusion (" + std::to_string(prompt.size()) + " tokens): fusion=0 gives the MTP's rounds, " +
               "their drafts' margins bit for bit (" + std::to_string(same) + " of " + std::to_string(a.size()) +
               " less the prefill)");
-  }
+  };
+  fused = load(set, options(set, "cuda", true, Mode::kMtp));
+  generic = load(set, options(set, "cuda", false, Mode::kMtp));
+  for (const Json* c : {&cases.at(0), &long_case(set)}) same_rounds(fused.get(), generic.get(), ints(c->at("prompt")));
+  EngineOptions mf = options(set, "cuda", true, Mode::kMtp), mg = options(set, "cuda", false, Mode::kMtp);
+  for (EngineOptions* o : {&mf, &mg}) o->prefill_chunk = o->max_ctx = 2048;
+  fused = load(set, mf);
+  generic = load(set, mg);
+  same_rounds(fused.get(), generic.get(), wide);
 }
 
 // ---- expert offload (CUDA, gate 4 across residency)

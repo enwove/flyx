@@ -115,7 +115,7 @@ Left left_of(flyx_seq* s) {
   const cuda::Eagle4Block& b = eagle4_of(m);
   const cuda::KvBuf& kv = s->kv[size_t(b.attn.kv)];
   const cuda::StepDrafterScratch& sd = s->drafter.step;
-  const size_t plane = kv.layer_stride / (size_t(b.attn.nkv) * size_t(b.attn.hd)) * kv.row;  // its one layer's bytes
+  const size_t plane = kv.layer_bytes();  // its one layer's bytes
   Left x;
   read_device(s->drafts, size_t(m->wide_rows), &x.drafts);
   read_device(s->draft_margin, FLYX_MAX_ROWS, &x.margins);

@@ -4,8 +4,7 @@ with --suffix the same as its message written out; token ids as given), every pr
 the record (a round whose last token, the end token, was a draft marked so), the drafted run's answers those of plain
 decoding, its rounds read by kind (bench/ab/rounds_by_kind.py), the record on stdout with --json alone, a bad line
 refused by its number before any prompt runs, and an output file that cannot be written before the model loads; the
-built-in prompts' --json as before; --cycle's rounds past the engine's refused at load; both
-records preserve the empty load_adjustments field.
+built-in prompts' --json; --cycle's rounds past the engine's refused at load.
 
     python tests/apps/flyx-cli/bench_prompts_test.py FLYX ASSETS TEMPLATE   (TEMPLATE: tests/core/render/templates/
                                                                             qwen3.5.jinja, the tiny model's has none)
@@ -31,9 +30,10 @@ BS = chr(92)
 QUESTION = "What is 2 + 3?"
 SUFFIX_ARG = BS + "nAnswer in " + BS + "boxed{}."  # as typed: \n a newline, \b kept
 SUFFIX = "\nAnswer in " + BS + "boxed{}."
-# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: a lookup round drafts
-# all of it after the first token, the end token last, and accepts it (tiny.flyx's own answer, found by a search;
-# a new tiny model needs another).
+# A prompt whose answer, on the tiny model, is a stretch the prompt holds, then 0, an end token: a lookup round there
+# drafts what follows from the prompt, and one that reaches the end token accepts it as a draft (tiny.flyx's own
+# answer, found by a search; a new tiny model needs another).  How many lookup rounds pay on cpu_ref follows the CPU's
+# measured round costs: none on a loaded machine.
 STOP_PROMPT = [438, 358, 741, 368, 506, 355, 204, 327, 349, 135, 299, 603, 211, 307, 94]
 STOP_ANSWER = [319, 319, 106, 106, 106, 106, 106] + [407] * 8 + [0]
 
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
         f.write(json.dumps({"messages": [{"role": "user", "content": QUESTION + SUFFIX}]}) + "\r\n")
         f.write(json.dumps({"ids": [1, 5, 6, 7]}) + "\n")
         f.write(json.dumps({"ids": STOP_PROMPT + STOP_ANSWER + STOP_PROMPT}) + "\n")
-    # 64 tokens: the tiny model's answers come to repeat themselves, and lookup rounds accept their drafts
+    # 64 tokens: the tiny model's answers come to repeat themselves, and lookup rounds that pay accept their drafts
     common = ["bench", MODEL, "--prompts", prompt_set, "--suffix", SUFFIX_ARG, "--backend", "cpu_ref",
               "--chat-template", TEMPLATE, "-n", "64"]
     drafted, plain = os.path.join(tmp, "drafted.json"), os.path.join(tmp, "plain.json")
@@ -71,16 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8", "nvfp4") and rec["eos_ids"], "what the run used")
-    check(all("plan" in p and p["plan"] is None for p in rec["prompts"]),
-          "retired plan field stays null on every prompt")
-    check(rec.get("load_adjustments") == [], "the load's adjustments in the record: none here",
-          rec.get("load_adjustments"))
-    # and whether the per-request plans run, the moves they made during each prompt (a prompt after a move runs on
-    # another split): off here, no experts to move, so none.
-    check(isinstance(rec.get("plans_off"), str) and rec["plans_off"] and all(p.get("plan_changes") == [] for p in ps),
-          "the per-request plans in the record: off, and why; no prompt's moves", (rec.get("plans_off"),
-                                                                                  [p.get("plan_changes") for p in ps]))
-    accepted = 0
+    accepted = verified = 0
     for p in ps:
         stopped = p["finish"] == "stop"
         check(len(p["trace"]) == p["rounds"] and all(len(step) == 5 and -1 <= step[3] < len(rec["rounds"])
@@ -97,19 +88,31 @@ with tempfile.TemporaryDirectory() as tmp:
               f"prompt {p['i']}: the rounds gave those tokens, each its accepted drafts and one more, a draft last "
               "only in the last")
         accepted += sum(a for _, a, _, _, _ in p["trace"])
-    check(accepted > 0, "the drafted run accepted drafts")
+        verified += sum(v for _, _, _, _, v in p["trace"])
+    # How many of them it accepts follows the rounds the CPU's costs pay for: the tiny model's MTP drafts are seldom
+    # right, and a loaded machine may take no lookup round.
+    check(verified > 0, f"the drafted run verified drafts ({verified}, {accepted} of them accepted)")
     check(len(rec["round_drafters"]) == len(rec["rounds"]) == len(rec["widths"])
           and all(d >= -1 and (d == -1) == (name == str(w))
                   for d, name, w in zip(rec["round_drafters"], rec["rounds"], rec["widths"])),
           "each round offered: its drafter beside its name and width, -1 plain decoding's",
           (rec["round_drafters"], rec["rounds"], rec["widths"]))
-    # bench/ab/rounds_by_kind.py reads the record: every round one kind, its time the gap between two reads.
+    # bench/ab/rounds_by_kind.py reads the record: every round one kind, its time the gap between two reads, the
+    # record's lookup rounds (the round -1), as many as paid, under the lookup kinds.
     _, rate, _, _, counted, kinds, _ = rounds_by_kind.summarize([drafted], 0)[0]
+    lookups = sum(step[3] == -1 for p in ps for step in p["trace"])
     check(counted == sum(p["rounds"] for p in ps) == sum(k[0] for k in kinds.values()) and rate > 0
-          and any(k.startswith("lookup ") for k in kinds),
-          "rounds_by_kind: every round of the record under one kind, the lookup rounds among them", sorted(kinds))
-    check(ps[3]["ids"] == STOP_ANSWER and [step[:3] for step in ps[3]["trace"]] == [[15, 14, 1]],
-          "the end token accepted as a draft: the round's 15 tokens, 14 accepted drafts, its last token a draft",
+          and sum(k[0] for kind, k in kinds.items() if kind.startswith("lookup ")) == lookups,
+          f"rounds_by_kind: every round of the record under one kind, its {lookups} lookup rounds under theirs",
+          sorted(kinds))
+    # The stop prompt's last round gives the drafts it accepted and one token more, the end token; a lookup round that
+    # verified a draft past those it accepted reached the end token in the copy and gave it as a draft.
+    last = ps[3]["trace"][-1] if ps[3]["trace"] else [0, 0, 0, 0, 0]
+    reached = last[3] == -1 and last[4] > last[1]
+    check(ps[3]["ids"] == STOP_ANSWER and last[0] == last[1] + 1 and (last[2] == 1 or not reached),
+          "the end token: the answer the prompt holds, its last round's tokens the drafts it accepted and the end "
+          "token, " + ("a lookup round's draft" if reached else "that round's own or a drafter's (no lookup round "
+                                                                  "reached it)"),
           (ps[3]["ids"], ps[3]["trace"]))
     plain_rec = json.load(open(plain, encoding="utf8"))
     check([p["ids"] for p in ps] == [p["ids"] for p in plain_rec["prompts"]], "the drafted answers are plain's")
@@ -167,13 +170,8 @@ with tempfile.TemporaryDirectory() as tmp:
         builtin = None
     check(builtin is not None and len(builtin["prompts"]) == 3 and "decode_tok_s" in builtin,
           "the built-in prompts: --json still the record alone on stdout", r.stdout[:200])
-    check(builtin is not None and builtin.get("load_adjustments") == [] and builtin.get("ctx") == 4096,
-          "the built-in prompts' record: the load's adjustments (none) and the context it ran at",
-          None if builtin is None else (builtin.get("load_adjustments"), builtin.get("ctx")))
-    check(builtin is not None and isinstance(builtin.get("plans_off"), str) and
-          all(p.get("plan_changes") == [] for p in builtin["prompts"]),
-          "the built-in prompts' record: the per-request plans off, no prompt's moves",
-          None if builtin is None else (builtin.get("plans_off"), [p.get("plan_changes") for p in builtin["prompts"]]))
+    check(builtin is not None and builtin.get("ctx") == 4096, "the built-in prompts' record: the context it ran at",
+          None if builtin is None else builtin.get("ctx"))
     out = os.path.join(tmp, "builtin.json")
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,
@@ -184,7 +182,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(MODEL, "rb") as src, open(unnamed, "wb") as dst:
         dst.write(src.read().replace(b'"max_pos": 4096', b'"max_pos": 0   ', 1))
     r = flyx("bench", unnamed, "--backend", "cpu_ref", "--kv-ram", "0.02", "-n", "4", "--json")
-    check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096,
+    check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096
+          and json.loads(r.stdout)["ctx_wanted"] == 16777216,
           "a missing training length uses the hardware budget up to the supported limit", r.stderr[:200])
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "--strict", "-n", "8", "--json")
     check(r.returncode == 2 and "unknown option --strict" in r.stderr,

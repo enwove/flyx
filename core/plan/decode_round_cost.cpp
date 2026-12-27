@@ -170,12 +170,15 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
           : (sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms
                                                : HardwareSpeeds::conservative_defaults().stage_bytes_per_ms);
 
-  // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round runs step by step with no
-  // captured graph, its copies beside its steps (dense_offload.h dense_ring_round_ms).
+  // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round captures segmented CUDA
+  // graphs across ring-acquire and eager CPU-MLP cuts (paying per-segment launch overhead unless pageable cold-expert
+  // staging disables graphs altogether), its copies beside its steps (dense_offload.h dense_ring_round_ms).
   const DenseRates dense_rates = DenseRates::of(sp);
   std::vector<DenseRingPiece> ring;
   int carried = -1;
   bool off_gpu = false;
+  int extra_segments = 0;
+  bool any_pageable_stage = false;
 
   double total = 0.0, gpu_only = 0.0;
   for (size_t s = 0; s < m.steps.size(); ++s) {
@@ -281,10 +284,14 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
         w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(r) * d.flops_per_row);
       }
-      if (o->id != carried) piece.copy_ms = streamed ? p.streamed_copy_ms() : p.rest_dma_ms;
+      if (o->id != carried) {
+        piece.copy_ms = streamed ? p.streamed_copy_ms() : p.rest_dma_ms;
+        extra_segments += streamed ? 1 : 2;
+      }
       carried = o->id;
       off_gpu = true;
     }
+    if (rr.staged_ms > 0.0) any_pageable_stage = true;
     const double compute_ms = sp.price_step_compute_ms(w, r);
     step_ms += compute_ms;
     if (dense_host_b > 0.0) {
@@ -312,8 +319,14 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     piece.holds_link = dense_host_b + rr.pinned_b > 0.0;
     ring.push_back(piece);
   }
-  if (off_gpu)
-    total += std::max(0.0, dense_ring_round_ms(ring) - total) + double(ring.size()) * sp.gpu_launch_overhead_ms;
+  const bool no_own_graphs = any_pageable_stage || (wp && wp->disable_own_graphs);
+  if (off_gpu) {
+    const double launch_ms = no_own_graphs ? double(ring.size()) * sp.gpu_launch_overhead_ms
+                                           : double(extra_segments) * 2.0 * sp.gpu_launch_overhead_ms;
+    total += std::max(0.0, dense_ring_round_ms(ring) - total) + launch_ms;
+  } else if (wp && wp->disable_own_graphs) {
+    total += double(ring.size()) * sp.gpu_launch_overhead_ms;
+  }
   out.ms = total;
   out.cold_ms = std::max(0.0, total - gpu_only);
   out.ok = true;

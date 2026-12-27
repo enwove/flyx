@@ -53,8 +53,8 @@ def _without_inherited(env):
     return {k: v for k, v in env.items() if not (_shell_setting(k) and os.environ.get(k) == v)}
 
 
-# The dashboard URL is connectable even when the listen address is a wildcard.
-_LISTENING = re.compile(rb"listening on http://[^\s,]+, the dashboard at (http://[^\s/]+)/")
+# The local API URL is connectable even when the listen address is a wildcard.
+_LISTENING = re.compile(rb"listening on http://\S+ \(local API at (http://[^\s)]+)\)")
 
 
 def serve(exe, cwd, env, model=(), on_ready=None, *, ctx=128, options=(), expect_name="test model", stderr=False):
@@ -63,7 +63,7 @@ def serve(exe, cwd, env, model=(), on_ready=None, *, ctx=128, options=(), expect
     starts without one), calls on_ready(origin), and ends it.  What the server writes to stderr goes on to this
     process's stderr, or is returned where `stderr` is true."""
     command = [exe, "serve", *model, "--backend", "cpu_ref", "--ctx", str(ctx), "--port", "0",
-               "--no-monitor", "--no-browser", *options]
+               "--no-monitor", "--ui", "none", *options]
     server = subprocess.Popen(command, cwd=cwd, env=_without_inherited(env), stderr=subprocess.PIPE)
     said, origin, listening = [], [], threading.Event()
 

@@ -22,7 +22,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <mutex>
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -264,86 +263,39 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_tc_tma(const __grid_consta
   }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-EncodeFn encode_fn() {
-  static const EncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return EncodeFn(nullptr);
-    }
-    return reinterpret_cast<EncodeFn>(q);
-  }();
-  return f;
-}
 // bf16 rows m [rows][K] as bytes, in boxes of `box` rows x a k-tile, 64-byte swizzled; bytes past the matrix read as
 // zeros.
 bool map_rows(TmaDesc* d, const bf16* m, int rows, int K, int box) {
-  const EncodeFn f = encode_fn();
-  if (!f) return false;
-  CUtensorMap cm;
-  const cuuint64_t dim[2] = {cuuint64_t(K) * 2, cuuint64_t(rows)}, pitch[1] = {cuuint64_t(K) * 2};
-  const cuuint32_t boxes[2] = {cuuint32_t(kRowBytes), cuuint32_t(box)}, es[2] = {1, 1};
-  if (f(&cm, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<bf16*>(m), dim, pitch, boxes, es,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(d, &cm, sizeof(*d));
-  return true;
+  return tma_encode_2d_u8(d, m, uint64_t(K) * 2, uint64_t(rows), uint32_t(kRowBytes), uint32_t(box),
+                          CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 }
 
-constexpr int kMaxDevices = 64;
-// gemm_tc_tma_supported's answers by device (0 not probed yet, 1 no, 2 yes) and the test hook's fault.
-std::atomic<int8_t> g_known[kMaxDevices] = {};
+// gemm_tc_tma_supported's answers by device and the test hook's fault.
+Sm120aProbeCache g_probe;
 std::atomic<bool> g_probe_fault{false};
-std::mutex g_probe_mu;
 
 }  // namespace
 
 bool gemm_tc_tma_supported() {
   // Per device, as gemm_q8_0_tma_supported: the shared-memory attribute the probe sets is the current device's.
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-    cudaGetLastError();
-    return false;
-  }
-  if (const int8_t k = g_known[dev].load(std::memory_order_acquire)) return k == 2;
-  std::lock_guard<std::mutex> lock(g_probe_mu);
-  if (const int8_t k = g_known[dev].load(std::memory_order_relaxed)) return k == 2;
-  const bool ok = [dev] {
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    // Image 0: the plain kernel, 1: the GLU one.  An image runs with the registers setmaxnreg moves: with fewer a
-    // thread at launch the consumers' setmaxnreg.inc would wait for registers no warp gives up.
-    return gemm_q8_0_tma_probe_ok(
-        major, minor, [] { return encode_fn() != nullptr; },
-        [](int i) {
-          cudaFuncAttributes a{};
-          const cudaError_t e = i == 0 ? cudaFuncGetAttributes(&a, k_gemm_tc_tma<false>)
-                                       : cudaFuncGetAttributes(&a, k_gemm_tc_tma<true>);
-          return !g_probe_fault.load(std::memory_order_relaxed) && e == cudaSuccess && a.numRegs >= kLaunchRegs;
-        },
-        [](int i) {
-          return i == 0 ? set_dynamic_smem(k_gemm_tc_tma<false>, kSmem) : set_dynamic_smem(k_gemm_tc_tma<true>, kSmem);
-        },
-        [] { cudaGetLastError(); });
-  }();
-  g_known[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+  // Image 0: the plain kernel, 1: the GLU one.  An image runs with the registers setmaxnreg moves: with fewer a
+  // thread at launch the consumers' setmaxnreg.inc would wait for registers no warp gives up.
+  return g_probe.probe_tma(
+      [](int i) {
+        cudaFuncAttributes a{};
+        const cudaError_t e = i == 0 ? cudaFuncGetAttributes(&a, k_gemm_tc_tma<false>)
+                                     : cudaFuncGetAttributes(&a, k_gemm_tc_tma<true>);
+        return !g_probe_fault.load(std::memory_order_relaxed) && e == cudaSuccess && a.numRegs >= kLaunchRegs;
+      },
+      [](int i) {
+        return i == 0 ? set_dynamic_smem(k_gemm_tc_tma<false>, kSmem) : set_dynamic_smem(k_gemm_tc_tma<true>, kSmem);
+      });
 }
 
 void gemm_tc_tma_probe_fault_for_test(bool fault) {
-  std::lock_guard<std::mutex> lock(g_probe_mu);
+  std::lock_guard<std::mutex> lock(g_probe.mu);
   g_probe_fault.store(fault, std::memory_order_relaxed);
-  for (std::atomic<int8_t>& k : g_known) k.store(0, std::memory_order_release);
+  for (std::atomic<int8_t>& k : g_probe.known) k.store(0, std::memory_order_release);
 }
 
 bool gemm_tc_tma(const bf16* a, const bf16* W, int N, int K, float* y, int ldy, int M, bool accumulate,

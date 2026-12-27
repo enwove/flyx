@@ -44,7 +44,7 @@ int cold_dot_bench(int argc, char** argv) {
     const char* name;
     bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
-    bool fast = false;  // the hybrid workers' whole-expert dots on split planes (cold_split_f32_dot, Gate 4)
+    bool fast = false;  // the hybrid workers' whole-expert dots on split planes (cold_split_q8_project)
     bool vnni = true;   // false: the vpmaddubsw kernels on a CPU with AVX-VNNI or AVX-512 VNNI
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
@@ -96,18 +96,14 @@ int cold_dot_bench(int argc, char** argv) {
     const size_t expert = size_t(rows) * stride;
     const size_t banks = std::max<size_t>(1, (256u << 20) / expert);
     if (type.fast) {
-      // The hybrid workers' whole-expert dots over split planes for all 9 fast hybrid dtypes.
       const int align = cold_split_block_align(type.dtype);
       if (!cold_split_dot_type(type.dtype) || align <= 0 || cols % align != 0) continue;
       const size_t p_stride = cold_row_payload_bytes(type.dtype, cols);
       const size_t s_stride = cold_row_scale_bytes(type.dtype, cols);
       const size_t p_expert = size_t(rows) * p_stride, s_expert = size_t(rows) * s_stride;
       std::vector<uint8_t> payload(banks * p_expert), scales(banks * s_expert);
-      std::vector<float> fin(size_t(count) * cols);
       for (size_t j = 0; j < p_expert; ++j) payload[j] = uint8_t(rng());
       std::fill_n(scales.data(), s_expert, uint8_t(0x38));
-      for (size_t r = 0; r < size_t(count); ++r)
-        for (int i = 0; i < cols; ++i) fin[size_t(r) * cols + i] = input[size_t(r) * cols + i];
       for (size_t n = 1; n < banks; ++n) {
         std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
         std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);

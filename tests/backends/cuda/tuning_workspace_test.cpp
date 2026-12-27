@@ -1,12 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for GPU-scoped GDN/FlashGQA tuning isolation and prefix-reachable
-// split-KV workspace sizing + VMM-aligned linear upper-envelope quoting.
-#include <algorithm>
+// split-KV workspace sizing.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <string>
-#include <vector>
 
 #include "backends/cuda/variants/attention_rows.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
@@ -32,8 +29,6 @@ int find_sku(const char* name) {
   }
   return -1;
 }
-
-uint64_t align_up(uint64_t v, uint64_t g) { return (v + g - 1) / g * g; }
 
 void test_non_target_gpu_isolation() {
   using namespace flyx::cuda;
@@ -66,10 +61,13 @@ void test_non_target_gpu_isolation() {
     check(gdn_gated_norm_row_step(sku, 12) == 1 && gdn_gated_norm_row_step(sku, 63) == 1 &&
               gdn_gated_norm_row_step(sku, 64) == 4,
           "non-target GPU gdn_gated_norm step unchanged at 12/63/64");
-    // attention_rows defaults unchanged on non-target GPUs.
-    for (int r = 1; r <= 16; ++r) {
-      const auto ar = attention_rows_config(sku, r);
-      check(ar.max_warps == 8 && ar.min_blocks == 0, "non-target GPU retains default attention_rows launch bounds");
+    // The rows kernel's default launch and the generic key splits of a round where a table names none (the RTX
+    // 5090's own below).
+    if (sku != s_5090) {
+      for (int r = 1; r <= 16; ++r)
+        check(attention_rows_config(sku, r) == kAttentionRowsDefault,
+              "non-target GPU retains the default attention_rows launch");
+      check(round_splits_rule(sku, 24, 4, 256) == 0, "non-target GPU names no round splits");
     }
     // split-KV disabled on non-target GPUs.
     check(!flash_gqa_split_has_reachable(sku, 24, 4, 256, 4096, 32784), "non-target GPU has no split-KV rules");
@@ -77,18 +75,102 @@ void test_non_target_gpu_isolation() {
           "non-target GPU reserves 0 split-KV partials");
   }
 
-  // Non-target GPUs keep partial_history == 0 on all [[flash_gqa]] entries; RTX 5070 Ti enables it.
-  int saw_5070 = 0, saw_5090 = 0;
-  for (const auto& r : tables::kFlashGqa) {
-    if (r.sku == s_5070ti) {
-      ++saw_5070;
-      check(r.partial_history == 1, "RTX 5070 Ti [[flash_gqa]] enables partial_history");
-    } else if (r.sku >= 0) {
-      if (r.sku == s_5090) ++saw_5090;
-      check(r.partial_history == 0, "non-target GPU [[flash_gqa]] keeps partial_history == 0");
-    }
+  // The RTX 5090's own launches of the rows kernel by a round's rows, and its key splits for Qwen3.8's attention (24
+  // query heads over 4 K/V heads of 256 dims) alone.
+  for (int r = 1; r <= 16; ++r) {
+    const AttentionRowsConfig want = r <= 4    ? AttentionRowsConfig{8, 0, 3, 8}
+                                     : r <= 8  ? AttentionRowsConfig{6, 2, 2, 8}
+                                     : r <= 12 ? AttentionRowsConfig{6, 2, 2, 6}
+                                               : AttentionRowsConfig{6, 2, 2, 8};
+    check(attention_rows_config(s_5090, r) == want, "RTX 5090 takes its measured attention_rows launches");
   }
-  check(saw_5070 == 3 && saw_5090 >= 1, "verified [[flash_gqa]] entries on RTX 5070 Ti and RTX 5090");
+  // Existing FP8 WR=1 rules on RTX 5090 stay isolated from NVFP4 and WR=2 (G=16) shapes; RTX 5070 Ti takes its
+  // measured FP8/NVFP4 WR=1 (hd=256) and WR=2 (hd=128) rules while staying isolated on unmeasured shapes.
+  check(attention_rows_warps_per_row(24, 4) == 1 && attention_rows_warps_per_row(16, 2) == 1 &&
+            attention_rows_warps_per_row(32, 2) == 2 && attention_rows_warps_per_row(32, 0) == 0,
+        "attention_rows_warps_per_row computes WR = ceil(G / 8)");
+  for (int r = 1; r <= 16; ++r) {
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to NVFP4 WR=2 (G=16) shapes");
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to FP8 WR=2 (G=16) shapes");
+    check(attention_rows_config(s_5090, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == kAttentionRowsDefault,
+          "RTX 5090 FP8 WR=1 table rules do not leak to NVFP4 WR=1 shapes");
+
+    const AttentionRowsConfig want_5070ti_wr1 = r <= 4    ? AttentionRowsConfig{8, 1, 2, 8}
+                                                : r <= 6  ? AttentionRowsConfig{6, 2, 2, 6}
+                                                : r <= 8  ? AttentionRowsConfig{8, 2, 2, 8}
+                                                : r <= 12 ? AttentionRowsConfig{6, 2, 2, 6}
+                                                          : AttentionRowsConfig{8, 2, 2, 8};
+    const AttentionRowsConfig want_5070ti_fp8_wr2 =
+        (r >= 5 && r <= 6) ? AttentionRowsConfig{6, 2, 2, 6} : kAttentionRowsDefault;
+    const AttentionRowsConfig want_5070ti_nvfp4_wr2 = r <= 4   ? kAttentionRowsDefault
+                                                      : r <= 6 ? AttentionRowsConfig{6, 2, 2, 6}
+                                                               : AttentionRowsConfig{8, 2, 2, 8};
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 1, 256) == want_5070ti_wr1,
+          "RTX 5070 Ti takes its measured FP8 WR=1 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 1, 256) == want_5070ti_wr1,
+          "RTX 5070 Ti takes its measured NVFP4 WR=1 hd=256 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 2, 128) == want_5070ti_fp8_wr2,
+          "RTX 5070 Ti takes its measured FP8 WR=2 hd=128 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 2, 128) == want_5070ti_nvfp4_wr2,
+          "RTX 5070 Ti takes its measured NVFP4 WR=2 hd=128 attention_rows launches");
+    check(attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 1, 128) == kAttentionRowsDefault &&
+              attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::nvfp4, 2, 256) == kAttentionRowsDefault &&
+              attention_rows_config(s_5070ti, r, flyx::kv_storage::KvFormat::fp8, 2, 256) == kAttentionRowsDefault,
+          "RTX 5070 Ti attention_rows rules do not leak to unmeasured (kv, wr, hd) shapes");
+  }
+  check(attention_rows_cfg_of(0) == kAttentionRowsDefault &&
+            attention_rows_cfg_of(6) == AttentionRowsConfig{16, 0, 2, 8},
+        "attention_rows_cfg_of maps index 0 to default and 6 to {16, 0, 2, 8}");
+  // Compile-validation contract for rows_attention_cfg: release builds (tune_candidates=false) reject any non-default
+  // override that is not compiled across every applicable (kv, hd) pair (including FP8-table configs like 8w0b3s and
+  // head-dim-scoped NVFP4 configs that omit hd=32/64), while FLYX_TUNE_CANDIDATES=ON accepts every named config
+  // (skipping hd > 128 for max_warps > 8).
+  for (int i = 1; i <= kAttentionRowsConfigCount; ++i) {
+    const AttentionRowsConfig c = attention_rows_cfg_of(i);
+    for (int hd : {32, 64, 128})
+      check(attention_rows_cfg_takes_hd(c, hd), "every attention_rows config accepts hd <= 128");
+    check(attention_rows_cfg_takes_hd(c, 256) == (c.max_warps <= 8),
+          "only max_warps <= 8 attention_rows configs accept hd == 256");
+    check(!attention_rows_cfg_takes_hd(c, 512) && !attention_rows_cfg_takes_hd(c, 0),
+          "attention_rows_cfg_takes_hd rejects non-supported head dims");
+    check(!attention_rows_cfg_compiled_all(i, 120, false),
+          "release build rejects non-default rows_attention_cfg when NVFP4 is not compiled across every hd");
+    check(attention_rows_cfg_compiled_all(i, 120, true),
+          "FLYX_TUNE_CANDIDATES=ON accepts every named rows_attention_cfg across applicable (kv, hd)");
+  }
+  check(attention_rows_cfg_compiled_for(1, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(1, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(2, flyx::kv_storage::KvFormat::nvfp4, 64, 120, false) &&
+            attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 256, 120, false) &&
+            !attention_rows_cfg_compiled_for(3, flyx::kv_storage::KvFormat::nvfp4, 64, 120, false),
+        "rtx5070ti NVFP4 attention_rows configs compile on sm_120 strictly for their named head dims");
+  check(attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 128, 120, false) &&
+            attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::fp8, 32, 120, false) &&
+            !attention_rows_cfg_compiled_for(4, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
+        "rtx5090 8w0b3s compiles on sm_120 for FP8 (wildcard hd) but not NVFP4");
+  check(attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 256, 120, true) &&
+            !attention_rows_cfg_compiled_for(6, flyx::kv_storage::KvFormat::nvfp4, 128, 120, false),
+        "16w0b2s requires FLYX_TUNE_CANDIDATES=ON and hd <= 128");
+  for (int cfg : {-1, 0}) {
+    check(attention_rows_cfg_compiled_all(cfg, 120, false) && attention_rows_cfg_compiled_all(cfg, 120, true),
+          "auto and default rows_attention_cfg are always compiled");
+  }
+  check(!attention_rows_cfg_compiled_all(-2, 120, true) &&
+            !attention_rows_cfg_compiled_all(kAttentionRowsConfigCount + 1, 120, true),
+        "out-of-range rows_attention_cfg indices are rejected");
+  check(round_splits_rule(s_5090, 24, 4, 256) == 85, "RTX 5090 splits Qwen3.8's attention rounds 85 ways");
+  check(round_splits_rule(s_5070ti, 32, 2, 128) == 70 && round_splits_rule(s_5070ti, 16, 2, 256) == 70,
+        "RTX 5070 Ti splits Muse (32:2 hd=128) and Qwen4 (16:2 hd=256) attention rounds 70 ways");
+  check(round_splits_rule(s_5090, 16, 2, 256) == 0 && round_splits_rule(s_5090, 24, 4, 128) == 0 &&
+            round_splits_rule(s_5090, 32, 2, 128) == 0 && round_splits_rule(s_5070ti, 24, 4, 256) == 0 &&
+            round_splits_rule(s_h100, 32, 2, 128) == 0,
+        "round splits only for the shape and GPU a table names");
 }
 
 void test_split_kv_reachability_and_quote() {
@@ -118,50 +200,6 @@ void test_split_kv_reachability_and_quote() {
         "max_ctx=6200 allows 56 rows at prefix 6144");
   check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 57, 6144, 6200).splits == 0,
         "max_ctx=6200 rejects 57 rows at prefix 6144 (exceeds max_ctx)");
-
-  // 3. Linear upper-envelope quoting across realistic Qwen3.8-27B prefill workspace with 2 MiB VMM alignment.
-  constexpr uint64_t kVmmGran = 2ull * 1024 * 1024;  // 2 MiB CUDA VMM granularity
-  constexpr uint64_t kBaseFixed = 4ull * 1024 * 1024;
-  constexpr uint64_t kBasePerRow = 52ull * 1024;     // ~52 KiB/row non-partial prefill buffers
-  constexpr uint64_t kInputsPerRow = 1024;
-
-  for (int max_ctx : {6200, 8192, 16384, 32784}) {
-    const int w_max = std::min(16384, std::max(4096, max_ctx));
-    auto raw_set = [&](int w) -> uint64_t {
-      const size_t base_part = flash_gqa_split_floats(std::min(w, 16), nh, hd, 8);
-      const size_t split_part = flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, w, max_ctx);
-      const uint64_t part_bytes = uint64_t(std::max(base_part, split_part)) * sizeof(float);
-      return kBaseFixed + uint64_t(w) * kBasePerRow + part_bytes;
-    };
-    auto unaligned = [&](int w) -> uint64_t { return raw_set(w) + uint64_t(w) * kInputsPerRow; };
-    auto aligned = [&](int w) -> uint64_t { return align_up(raw_set(w), kVmmGran) + uint64_t(w) * kInputsPerRow; };
-
-    std::vector<int> crit{16, 17, 256, 512, 1024, 2048, 4096};
-    flash_gqa_split_append_critical_widths(s_5070ti, nh, nkv, hd, w_max, max_ctx, crit);
-    uint64_t fixed = 0, per_row = 0;
-    prefill_linear_upper_envelope(crit, w_max, kVmmGran, unaligned, aligned, &fixed, &per_row);
-
-    // Must never under-quote ANY integer width in [1, w_max], including VMM alignment and band boundaries.
-    bool all_ok = true;
-    for (int w = 1; w <= w_max; ++w) {
-      const uint64_t quoted = fixed + uint64_t(w) * per_row;
-      const uint64_t actual = aligned(w);
-      if (quoted < actual) {
-        std::fprintf(stderr, "FAIL: under-quoted at max_ctx=%d w=%d: quoted=%llu < actual=%llu\n", max_ctx, w,
-                     static_cast<unsigned long long>(quoted), static_cast<unsigned long long>(actual));
-        all_ok = false;
-        break;
-      }
-    }
-    check(all_ok, "linear envelope upper-bounds VMM-aligned actual workspace at every width 1..w_max");
-
-    // Verify specific required band boundaries explicitly.
-    for (int w : {16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
-      if (w <= w_max) {
-        check(fixed + uint64_t(w) * per_row >= aligned(w), "band boundary upper-bounded");
-      }
-    }
-  }
 }
 
 }  // namespace

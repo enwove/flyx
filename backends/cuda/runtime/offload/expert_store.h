@@ -23,7 +23,6 @@ inline CpuIsa cpu_isa_limit(int bits) {
 
 using QuantDot = float (*)(const uint8_t*, const ColdQ8*, int);
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
-void round_cold_q8(float* input, int cols, CpuIsa limit);
 
 using FloatDot = float (*)(const uint8_t*, const float*, int);
 
@@ -96,7 +95,6 @@ inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 3
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
 
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
-float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
 
 }  // namespace flyx::cuda

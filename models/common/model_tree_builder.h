@@ -60,6 +60,7 @@ struct UnfoldedVisit {
   const interfaces::ModuleNode* ffn_node = nullptr;   // ModuleKind::moe or ModuleKind::mlp
   int active_loop_rank = 0;
   bool has_kv = false;
+  int kv_cache = -1;  // its place in SessionKvGeometry::cache_home: a description lists its caches as its visits hold them
   interfaces::KvCache kv_spec{};
   bool has_kv_draft = false;
   interfaces::KvCache kv_draft_spec{};
@@ -76,6 +77,7 @@ struct UnfoldedTree {
   const interfaces::ModuleNode* head_node = nullptr;
   const interfaces::ModuleNode* drafter_node = nullptr;
   std::vector<UnfoldedVisit> visits;
+  int kv_caches = 0;  // the visits that hold one
   std::map<int, const interfaces::ModuleNode*> phys_layer_nodes;
   int core_start_visit = -1;
 };
@@ -158,11 +160,11 @@ class ModelTreeBuilder {
   static void add_dense_weights(interfaces::ModuleNode& node, std::string name, uint64_t bytes,
                                 flyx_dtype dtype = FLYX_DT_BF16, int part = 0);
 
-  // Attach a drafter K/V cache ("drafter K/V i", part i its drafter ordinal: core/interfaces/drafter_kv.h): binary16,
-  // `layers` caches stacked in one plane (a DFlash2's or DSpine's layers; a DSpark layer's alone), of `window` rows
-  // (0: full context).
+  // Attach a drafter K/V cache ("drafter K/V i", part i its drafter ordinal: core/interfaces/drafter_kv.h):
+  // `layers` caches stacked in one plane (a DFlash2's or DSpine's layers, following req.kv_format when `allow_scaled`
+  // is true; a DSpark layer's binary16 alone), of `window` rows (0: full context).
   static void add_drafter_kv_state(interfaces::ModuleNode& drafter, int n_kv, int head_dim, int window, int layers,
-                                   int ordinal);
+                                   int ordinal, bool allow_scaled = false);
 
   // Declare a feature tap the drafter reads (encode_feature_tap in the port's part).
   static void add_feature_tap_input(interfaces::ModuleNode& drafter, std::string name, int hidden, int after_visits,

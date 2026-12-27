@@ -32,7 +32,7 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX** est un moteur d'inférence LLM local sans dépendance qui tient dans un seul `.exe` Windows de ~77 Mo — décodage spéculatif rapide, contexte long natif, optimisé par GPU, aucune configuration requise. Exécutez les modèles GGUF pris en charge tels quels et servez-les à votre navigateur, vos scripts et vos agents de code via des APIs compatibles OpenAI et Anthropic.
+**FLYX** est un moteur d'inférence LLM local sans dépendance doté d'une console de bureau native rendue sur CPU (`flyx-ui`, 0 Mio de VRAM / ~14 Mo de RAM) — décodage spéculatif rapide, contexte long natif, optimisé par GPU, aucune configuration requise. Exécutez les modèles GGUF pris en charge tels quels et servez-les à la console native, vos scripts et vos agents de code via des APIs compatibles OpenAI et Anthropic.
 
 ## À la une
 
@@ -44,8 +44,8 @@
 - **`v0.2.3`** — Contexte long plus rapide, paquets `.flyx`, Qwen4Exp, entrée d'images pour Inkling-2-Mini et entrée de documents.
 
 <p align="center">
-  <img src="../media/dashboard-light.png" width="900" alt="Tableau de bord web intégré de FLYX affichant le débit en direct, les sessions à contexte long, l'utilisation VRAM et RAM ainsi que les requêtes récentes d'agents">
-  <br><sub>Tableau de bord web intégré : gestion des modèles, chat, débit en direct, répartition mémoire et intégration d'agents en un clic.</sub>
+  <img src="../media/dashboard-light.png" width="900" alt="Console de bureau native CPUI de FLYX (flyx-ui) affichant le débit en direct, les sessions à contexte long, l'utilisation VRAM et RAM ainsi que les requêtes récentes d'agents">
+  <br><sub>Console de bureau native CPUI (<code>flyx-ui</code>, 0 Mio de VRAM / ~14 Mo de RAM) : gestion des modèles, chat, débit en direct, répartition mémoire et intégration d'agents en un clic.</sub>
 </p>
 
 ## Fonctionnalités clés
@@ -53,8 +53,8 @@
 - **Une génération jusqu'à 6× plus rapide** — Décodage spéculatif intégré (MTP, DFlash2, DSpark et recherche dans le prompt) : sur une RTX 5090, **712.1 tok/s** avec Qwen4-35B-A3B (`NVFP4 + DFlash2` ; **625.6 tok/s** sur H100 SXM) et **405.6 tok/s** avec Muse-Glimmer-1.5-30B (`UD-IQ2_M + DFlash2` ; **228.4 tok/s** sur une RTX 5070 Ti 16 Go) ([Performances](#performances)).
 - **Jusqu'à 1M de contexte natif sur un PC grand public** — Exécute Inkling-2-Mini avec 1M de contexte sur 16 Go de VRAM + 32 Go de RAM.
 - **Optimisé par GPU, zéro option manuelle** — Embarque des tables d'optimisation de kernels mesurées pour 23 GPUs NVIDIA et ajuste automatiquement la longueur de contexte, la précision K/V et la répartition GPU/RAM selon la mémoire disponible. Plus besoin de deviner le nombre de couches déchargées, la taille de lot ou le type de cache.
-- **Sans installation, sans dépendance, ~77 Mo** — Les runtimes CUDA et C++ sont liés statiquement ; seul le pilote NVIDIA (≥ 580) est requis. Aucun CUDA Toolkit, Python ou Docker nécessaire. Un seul `.exe` de ~77 Mo sous Windows (double-clic pour lancer), ou une archive tar.gz sous Linux.
-- **Tableau de bord web intégré et moniteur terminal** — S'ouvre directement sur une interface web (7 langues) avec des indications guidées pour rechercher/télécharger des modèles Hugging Face ou locaux, discuter (texte et images), lire la documentation API localisée et suivre en direct le débit, la répartition VRAM/RAM, les sessions, les requêtes et les journaux ([guide du moniteur](../monitor.md)).
+- **Sans installation, sans dépendance** — Les runtimes CUDA et C++ sont liés statiquement ; seul le pilote NVIDIA (≥ 580) est requis. Aucun CUDA Toolkit, Python ou Docker nécessaire. Distribué sous forme d'archive ZIP Windows autonome (`flyx.exe` + `flyx-ui.exe`, recommandée pour le bureau), d'un `.exe` portable sans interface (CLI/API) d'environ 77 Mo, ou d'une archive tar.gz Linux (`flyx` + `flyx-ui`).
+- **Console de bureau native CPUI et moniteur terminal** — `flyx serve` lance automatiquement `flyx-ui` (0 Mio de VRAM / ~14 Mo de RAM, 7 langues) avec des indications guidées pour rechercher/télécharger des modèles Hugging Face ou locaux, discuter (texte et images), lire la documentation API localisée et suivre en direct le débit, la répartition VRAM/RAM, les sessions, les requêtes et les journaux ([guide du moniteur](../monitor.md)).
 - **Intégration en un clic avec les agents de code** — Prend en charge OpenAI (Chat Completions, Responses) et Anthropic Messages avec appels d'outils et réutilisation multi-tours du préfixe. Lancez **Claude Code** ou **Codex CLI** directement dans votre dossier de projet depuis **Intégration** (Windows), ou copiez les commandes prêtes à l'emploi pour **DeepSeek Harness, OpenCode et Pi**.
 - **Précision vérifiée** — Chaque kernel GPU est testé par rapport à une référence `float64` ; le cache K/V FP8 par défaut reste entre **KL 0.0009–0.0016** par rapport au 16-bit sur 27B ; le décodage spéculatif est **strictement identique token par token** au décodage ordinaire ([numérique](../design/numerics.md)).
 
@@ -92,7 +92,7 @@ Vitesse de décodage en tokens/s (`v0.4.1`, greedy, cache K/V FP8), vérifiée s
 
 Téléchargez la dernière version sur [GitHub Releases](https://github.com/enwove/flyx/releases) — seul un pilote NVIDIA (≥ 580) est requis :
 
-- **Windows :** Double-cliquez sur `flyx-0.4.2-windows-x86_64-cuda13.exe` (ou exécutez `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` dans PowerShell). Le serveur démarre et ouvre automatiquement le tableau de bord (en choisissant un autre port libre si `8080` est occupé).
+- **Windows :** Téléchargez et extrayez l'archive ZIP (`flyx-0.4.2-windows-x86_64-cuda13.zip`, recommandée pour le bureau — contient `bin\flyx.exe` et `bin\flyx-ui.exe`) puis lancez `.\bin\flyx.exe serve` (ou ouvrez `bin\flyx-ui.exe`). Le serveur démarre et lance automatiquement la console native `flyx-ui` (en choisissant un autre port libre si `8080` est occupé). Un exécutable autonome `.exe` (`flyx-0.4.2-windows-x86_64-cuda13.exe`) est également fourni pour un usage CLI/API portable sans interface.
 - **Linux / WSL2 :** Extrayez l'archive et lancez :
 
 ```sh
@@ -112,13 +112,13 @@ flyx serve unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS
 flyx run unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL --image photo.png --chat -p "Describe the image."
 ```
 
-Ouvrez le tableau de bord sur `http://127.0.0.1:8080` → sélectionnez ou téléchargez un modèle dans **Modèle** → lancez **Claude Code / Codex** directement (ou copiez la commande d'un autre agent) depuis **Intégration**.
+Dans la console `flyx-ui` → sélectionnez ou téléchargez un modèle dans **Modèle** → lancez **Claude Code / Codex** directement (ou copiez la commande d'un autre agent) depuis **Intégration**.
 
 | Client / Point de terminaison | URL de base |
 |---|---|
 | SDKs OpenAI (Chat Completions, Responses, Completions) | `http://127.0.0.1:8080/v1` |
 | SDKs Anthropic et Claude Code (`ANTHROPIC_BASE_URL`) | `http://127.0.0.1:8080` |
-| Tableau de bord web | `http://127.0.0.1:8080/` |
+| Console native (`flyx-ui`) | Lancée automatiquement par `flyx serve` (`flyx-ui --url http://127.0.0.1:8080`) |
 | Télémétrie JSON (`flyx monitor`) | `http://127.0.0.1:8080/v1/telemetry` |
 
 <details>
@@ -163,11 +163,11 @@ print(reply["content"])
 | Dimension | Pris en charge | Notes |
 |---|---|---|
 | Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, texte et vision), Muse Glimmer 1.5 (`muse-glimmer`, 30B dense, texte et vision, DFlash2 et StrataFlux 2 bits), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, MoE clairsemé), gpt-oss-20b / 120b (`gpt-oss`, MoE clairsemé, GGUF), Gemma 4 31B / 12B, 26B-A4B (MoE clairsemé), E2B / E4B (`gemma4`, GGUF et `.flyx` ; son assistant comme drafter MTP), Llama (MiniCPM5-1B) | Llama uniquement depuis `.flyx` ; Gemma 4 sur CUDA : 12B, 31B, 26B-A4B et leurs assistants ; E2B / E4B pour l'instant sur la référence CPU uniquement ([détails](../models.md#gemma-4-on-cuda)) |
-| Drafters spéculatifs | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, recherche dans le prompt | MTP et DSpark s'attachent automatiquement ; DFlash2, DFlash, DSpine et EAGLE-4 sont des fichiers compagnons (`--drafter-file`, ou **Draft with it** dans le tableau de bord) |
+| Drafters spéculatifs | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, recherche dans le prompt | MTP et DSpark s'attachent automatiquement ; DFlash2, DFlash, DSpine et EAGLE-4 sont des fichiers compagnons (`--drafter-file`, ou **Draft with it** dans `flyx-ui`) |
 | Vision | Entrée d'images avec un projecteur `mmproj`, récupéré automatiquement depuis le dépôt Hub du modèle | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | Formats de modèle | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4) ; `.flyx` (BF16, NVFP4 ; format 2 avec adaptateurs LoRA propres à la cible, V-LoRA, exécutés sans fusion) | Placez tous les fragments d’un GGUF dans le même dossier. |
 | GPUs | Séries RTX 30 / 40 / 50, L4, L40S, A100, H100 (`sm_80`–`sm_120` ; `sm_100` dans la version Linux) | Un GPU par processus (`CUDA_VISIBLE_DEVICES`) ; pilote ≥ 580 |
-| Plateformes | Windows (MSVC natif), Linux, WSL2 | `.exe` unique / ZIP / wheel sous Windows ; tar.gz / wheel `manylinux` sous Linux |
+| Plateformes | Windows (MSVC natif), Linux, WSL2 | ZIP (`flyx.exe` + `flyx-ui.exe`) / `.exe` sans interface / wheel sous Windows ; tar.gz (`flyx` + `flyx-ui`) / wheel `manylinux` sous Linux |
 
 ## Documentation
 

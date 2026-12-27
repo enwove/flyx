@@ -2,16 +2,16 @@
 // How a pass's evictions leave the device, in plain C++ (tested without a GPU:
 // tests/backends/cuda/runtime/paged/evict_schedule_test.cpp).
 //
-// A pass's plan lists the slot bytes its steps clobber (EvictClobber); the ones still holding an object that must live
-// on in host memory are evictions.  Their D2H copies go in segments of at least min_segment_bytes (one event each),
-// each to one host tier:
+// A prompt pass overwrites slot bytes that still hold weights whose only copy is on the device (EvictClobber): they
+// leave for host memory while the pass runs.  Each takes the first step of the pass that writes into the bytes its
+// object holds (set_first_write_steps, from the pass's translated writes).  Their D2H copies go in segments of at
+// least min_segment_bytes (one event each), each to one host tier:
 //   - pinned: a direct D2H into the object's pinned host span, when the pinned pool has room for it;
 //   - pageable: staged into pinned memory before copying into the object's pageable span.
-// A segment's fence step is the earliest first write of its items: every write into its bytes, from that step on, waits
-// for the segment's event, so no item is overwritten before its bytes have left.  validate_evict_fences checks a
-// translated pass against that: a step's write into an evicted range before its segment's fence, a preload into one
-// that does not wait for it, a read of an evicted object's host copy that does not wait for it.  EvictFenceTracker
-// keeps the segments in flight across passes (each pass arms its own; a completion is matched to its pass).
+// A segment's fence step is the earliest first write of its items, and the segments leave in that order: the bytes the
+// pass writes first are copied out first.  EvictFenceTracker keeps the segments in flight across passes (each pass
+// arms its own; a completion is matched to its pass): a write into bytes a pending segment reads waits for its event
+// (pending_overlapping), a read of an evicted object's host copy for the segment that carries it (pending_for_object).
 #pragma once
 
 #include <algorithm>
@@ -19,9 +19,12 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <numeric>
 #include <tuple>
 #include <utility>
 #include <vector>
+
+#include "backends/cuda/runtime/paged/span_overlap.h"
 
 namespace flyx::cuda::paged {
 
@@ -29,13 +32,12 @@ enum class EvictTier : uint8_t { pinned, pageable };
 
 inline constexpr size_t kEvictMinSegmentBytes = size_t(64) << 20;
 
-// One range of slot bytes a pass's steps overwrite (core's clobbers): an eviction when its object must be saved first.
+// One eviction: the slot bytes its object holds, which the pass's steps overwrite.
 struct EvictClobber {
   int object_id = -1;
   size_t slot_offset = 0;
   size_t slot_bytes = 0;
   int first_write_step = 0;
-  bool is_evict = false;
   EvictTier dst_tier = EvictTier::pinned;
 };
 
@@ -59,8 +61,6 @@ struct EvictGroupingParams {
 };
 
 namespace evict_detail {
-
-inline bool overlaps(size_t a_lo, size_t a_hi, size_t b_lo, size_t b_hi) { return a_lo < b_hi && b_lo < a_hi; }
 
 inline void finish_segment(EvictSegment* seg) {
   std::vector<EvictRun> ranges;
@@ -96,10 +96,8 @@ inline bool clobber_order(const EvictClobber& a, const EvictClobber& b) {
 // (an item that does not fit goes pageable and a later smaller one may still fit); the rest go through the pageable
 // ring.  Returns the pinned bytes given out.
 inline size_t assign_evict_tiers(std::vector<EvictClobber>* clobbers, size_t pinned_room_bytes) {
-  std::vector<size_t> order;
-  for (size_t i = 0; i < clobbers->size(); ++i) {
-    if ((*clobbers)[i].is_evict) order.push_back(i);
-  }
+  std::vector<size_t> order(clobbers->size());
+  std::iota(order.begin(), order.end(), size_t(0));
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
     return evict_detail::clobber_order((*clobbers)[a], (*clobbers)[b]);
   });
@@ -125,7 +123,7 @@ inline std::vector<EvictSegment> build_evict_segments(const std::vector<EvictClo
   for (const EvictTier tier : {EvictTier::pinned, EvictTier::pageable}) {
     std::vector<EvictClobber> items;
     for (const EvictClobber& c : clobbers) {
-      if (c.is_evict && c.slot_bytes > 0 && c.dst_tier == tier) items.push_back(c);
+      if (c.slot_bytes > 0 && c.dst_tier == tier) items.push_back(c);
     }
     std::sort(items.begin(), items.end(), evict_detail::clobber_order);
     std::vector<EvictSegment> tier_segments;
@@ -161,7 +159,7 @@ inline std::vector<EvictSegment> build_evict_segments(const std::vector<EvictClo
   return out;
 }
 
-// The segments' runs, for the overlap queries a pass's translation and its preloads make.
+// The segments' runs, for the overlap queries a pass's writes make.
 class EvictFenceIndex {
  public:
   EvictFenceIndex() = default;
@@ -198,90 +196,19 @@ class EvictFenceIndex {
   std::vector<size_t> max_hi_;  // the largest hi of runs_[0..i]
 };
 
-enum class EvictAccessKind : uint8_t {
-  step_write,     // a step's kernel or copy writing arena bytes (ordered by the step's fence waits)
-  preload_write,  // an asynchronous preload into arena bytes (prepare_tail_decode_preload): not ordered by steps
-  host_read,      // a read of an object's host copy (a pending host-valid lookup)
-};
-
-struct EvictAccess {
-  EvictAccessKind kind = EvictAccessKind::step_write;
-  int step = 0;
-  size_t lo = 0;
-  size_t hi = 0;
-  int object_id = -1;  // host_read: whose host copy
-  std::vector<size_t> waited_segments;  // the segment events it waits on explicitly
-};
-
-enum class EvictFenceError : uint8_t {
-  write_before_fence,    // a step write into a segment's bytes before its fence step, not waiting on it
-  preload_not_waited,    // a preload into a segment's bytes that does not wait on it
-  host_read_not_waited,  // a read of an evicted object's host copy that does not wait on its segment
-  item_before_fence,     // a segment item first written before the segment's fence (a malformed segment)
-  segments_overlap,      // two segments evicting the same bytes
-};
-
-struct EvictFenceViolation {
-  static constexpr size_t kNone = std::numeric_limits<size_t>::max();
-  EvictFenceError error = EvictFenceError::write_before_fence;
-  size_t access_index = kNone;
-  size_t segment_index = kNone;
-  int step = 0;
-  size_t lo = 0;
-  size_t hi = 0;
-  int object_id = -1;
-};
-
-inline bool evict_waits_on(const EvictAccess& a, size_t segment) {
-  return std::find(a.waited_segments.begin(), a.waited_segments.end(), segment) != a.waited_segments.end();
-}
-
-// Translate-time check of a pass's accesses against its segments.  Empty when the pass is safe.
-inline std::vector<EvictFenceViolation> validate_evict_fences(const std::vector<EvictSegment>& segments,
-                                                              const std::vector<EvictAccess>& accesses) {
-  std::vector<EvictFenceViolation> out;
-  for (size_t s = 0; s < segments.size(); ++s) {
-    for (const EvictClobber& c : segments[s].items) {
-      if (c.first_write_step < segments[s].fence_step) {
-        out.push_back({EvictFenceError::item_before_fence, EvictFenceViolation::kNone, s, c.first_write_step,
-                       c.slot_offset, c.slot_offset + c.slot_bytes, c.object_id});
-      }
-    }
-    for (size_t t = s + 1; t < segments.size(); ++t) {
-      if (!evict_detail::overlaps(segments[s].lo, segments[s].hi, segments[t].lo, segments[t].hi)) continue;
-      for (const EvictRun& a : segments[s].runs) {
-        for (const EvictRun& b : segments[t].runs) {
-          if (evict_detail::overlaps(a.lo, a.hi, b.lo, b.hi)) {
-            out.push_back({EvictFenceError::segments_overlap, EvictFenceViolation::kNone, t, segments[t].fence_step,
-                           std::max(a.lo, b.lo), std::min(a.hi, b.hi), -1});
-          }
-        }
-      }
-    }
-  }
-  const EvictFenceIndex index(segments);
-  for (size_t i = 0; i < accesses.size(); ++i) {
-    const EvictAccess& a = accesses[i];
-    if (a.kind == EvictAccessKind::host_read) {
-      for (size_t s = 0; s < segments.size(); ++s) {
-        bool evicts = false;
-        for (const EvictClobber& c : segments[s].items) evicts = evicts || c.object_id == a.object_id;
-        if (evicts && !evict_waits_on(a, s)) {
-          out.push_back({EvictFenceError::host_read_not_waited, i, s, a.step, a.lo, a.hi, a.object_id});
-        }
-      }
-      continue;
-    }
-    for (size_t s : index.overlapping(a.lo, a.hi)) {
-      if (evict_waits_on(a, s)) continue;
-      if (a.kind == EvictAccessKind::preload_write) {
-        out.push_back({EvictFenceError::preload_not_waited, i, s, a.step, a.lo, a.hi, a.object_id});
-      } else if (a.step < segments[s].fence_step) {
-        out.push_back({EvictFenceError::write_before_fence, i, s, a.step, a.lo, a.hi, a.object_id});
-      }
-    }
-  }
-  return out;
+// Gives each eviction the first step of the pass that writes into its slot bytes (`writes`: the pass's writes into the
+// arena, each of at least a byte, with its step), and `unwritten_step` (past the pass's last step) where none does:
+// an eviction in no step's way, behind the others.
+inline void set_first_write_steps(std::vector<EvictClobber>* clobbers, const std::vector<StepSpan>& writes,
+                                  int unwritten_step) {
+  // max_overlapping_step on negated steps: the greatest of them is the earliest step.
+  std::vector<StepSpan> negated = writes;
+  for (StepSpan& w : negated) w.step = -w.step;
+  std::vector<SpanRange> slots;
+  slots.reserve(clobbers->size());
+  for (const EvictClobber& c : *clobbers) slots.push_back({c.slot_offset, c.slot_offset + c.slot_bytes});
+  const std::vector<int> earliest = max_overlapping_step(negated, slots, -unwritten_step);
+  for (size_t i = 0; i < clobbers->size(); ++i) (*clobbers)[i].first_write_step = -earliest[i];
 }
 
 struct EvictSegmentRef {

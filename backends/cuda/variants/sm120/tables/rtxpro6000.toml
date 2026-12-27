@@ -5,8 +5,6 @@
 # Gemma 4 E2B's and E4B's heads in W12 (`cuda_bench place`) and a rule of Q8_0 passes of more than 128 rows on more
 # than 2048 columns; every other shape and family the RTX 5090's.
 # 2026-11-25, RTX PRO 6000 Blackwell Server Edition 96 GB, 600 W, driver 620.70.06, CUDA 13.4.
-# Verified on Qwen3-8B (BF16) with DSpine at 15 drafts (docs/benchmarks.md section 3, the same answers): GSM8K 617.6 to
-# 642.6 tok/s, HumanEval 490.8 to 505.0 against the RTX 5090's table.
 sku = "rtxpro6000"
 devices = ["NVIDIA RTX PRO 6000 Blackwell Server Edition"]
 inherit = "rtx5090"
@@ -283,7 +281,7 @@ mxfp4_bf16_pass = [{ defaults = true }]
 # Q8_0 linears' prompt passes on gemm_q8_0_pass's tiles from 257 rows, past 256 (the defaults: from 256).  gpt-oss-20b's
 # MXFP4 attention (Q8_0) with inputs in 8 bits, lp.jsonl's prompt cut to N tokens in one pass (flyx bench --activations
 # q8 -n 1 --no-spec, the settings alternating), prefill ms with the pass from 256 rows against without it, RTX PRO 6000
-# Server (Modal, driver 620.70.06): 6 runs, 224 tokens 13.52 / 13.68, 256 15.46 / 14.64 (from 288 rows: 14.67), 288
+# Server (driver 620.70.06): 6 runs, 224 tokens 13.52 / 13.68, 256 15.46 / 14.64 (from 288 rows: 14.67), 288
 # 16.18 / 16.76 (from 288: 16.10), 320 16.78 / 17.92, 352 17.81 / 18.75; 4 runs, 128 12.48 / 12.39 (from 128: 13.54),
 # 1,024 28.47 / 30.72, 4,096 92.29 / 101.25.  Again after a 512-token prompt (4 runs): 256 tokens 15.47 with the pass,
 # 5.2% less without; 288 15.62, 7.1% more without; the pass from 192 rows 7.7% slower at 224 tokens.

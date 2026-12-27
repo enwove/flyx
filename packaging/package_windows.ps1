@@ -5,14 +5,16 @@
 #   powershell -ExecutionPolicy Bypass -File packaging\package_windows.ps1 [-Assets DIR] [-BuildDir DIR] [-Jobs N] [-Exe]
 #
 #   dist\flyx-<version>-windows-x86_64-cuda13.zip
-#       bin\flyx.exe (the command line; `flyx serve` the HTTP API), lib\flyx.dll (C API, flyx.lib to link it),
-#       lib\flyx\ backends, include\, python\; needs only Windows and the NVIDIA driver (>= 580)
+#       bin\flyx.exe (the command line; `flyx serve` the HTTP API), bin\flyx-ui.exe (native desktop console),
+#       lib\flyx.dll (C API, flyx.lib to link it), lib\flyx\ backends, include\, python\; needs only Windows
+#       and the NVIDIA driver (>= 580)
 #   dist\flyx-<version>-py3-none-win_amd64.whl
 #       the ctypes binding with the same DLLs inside (no torch)
 #   dist\flyx-<version>-windows-x86_64-cuda13.exe  (with -Exe)
-#       single-file standalone executable with both backends linked in; double-clicking opens the dashboard
+#       single-file portable headless CLI/API executable with both backends linked in
 #
-# Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja and Python 3.11+.  The CUDA 13.0 compiler is
+# Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja, Python 3.11+, and Rust/Cargo (for
+# bin\flyx-ui.exe).  The CUDA 13.0 compiler is
 # taken from a virtual environment ($env:FLYX_WIN_VENV, default ~\.venvs\flyx-win) and installed into it from PyPI's
 # wheels when it is not there.  The smoke test unpacks the zip into an empty directory, checks the DLLs it needs
 # (Windows' own), and with -Assets (a directory holding tiny.flyx, from a test build: <build>/assets) runs the CLI on
@@ -72,19 +74,30 @@ try {
   $P = Join-Path $Test $Name
 
   Write-Host "== smoke test"
-  foreach ($required in 'bin\flyx.exe', 'lib\flyx.dll', 'lib\flyx.lib', 'lib\flyx\libflyx-cpu_ref.dll',
-                        'lib\flyx\libflyx-cuda.dll', 'include\flyx\flyx.h', 'python\flyx\__init__.py', 'LICENSE', 'NOTICE') {
+  foreach ($required in 'bin\flyx.exe', 'bin\flyx-ui.exe', 'lib\flyx.dll', 'lib\flyx.lib',
+                        'lib\flyx\libflyx-cpu_ref.dll', 'lib\flyx\libflyx-cuda.dll', 'include\flyx\flyx.h',
+                        'python\flyx\__init__.py', 'LICENSE', 'NOTICE') {
     if (-not (Test-Path -LiteralPath (Join-Path $P $required) -PathType Leaf)) { throw "package is missing $required" }
   }
   # CUDA and the C/C++ runtimes are linked in. The backend loads the driver and NVML when it starts; DXGI tells it
   # what the process holds of the GPU (backend ABI 37); USERENV supplies CreateEnvironmentBlock (os_windows.cpp);
   # VERSION is linked into flyx_core (CMakeLists.txt, since #70).
-  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-.*)\.dll$'
+  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-(?!crt-).*)\.dll$'
+  # bin\flyx-ui.exe links the CRT statically (+crt-static) and uses built-in Windows GUI/system DLLs only.
+  $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
+  $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
   foreach ($f in Get-ChildItem -LiteralPath $P -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
     $deps = dumpbin /nologo /dependents $f.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
     if ($LASTEXITCODE -or -not $deps) { throw "could not inspect imports of $($f.Name)" }
-    $other = $deps | Where-Object { $_ -notmatch $system -and $_ -ne 'flyx.dll' }
-    if ($other) { throw "$($f.Name) needs: $($other -join ', ')" }
+    if ($f.Name -ieq 'flyx-ui.exe') {
+      $bad = $deps | Where-Object { $_ -match $uiForbidden }
+      if ($bad) { throw "$($f.Name) has forbidden imports: $($bad -join ', ')" }
+      $other = $deps | Where-Object { $_ -notmatch $uiSystem }
+      if ($other) { throw "$($f.Name) needs: $($other -join ', ')" }
+    } else {
+      $other = $deps | Where-Object { $_ -notmatch $system -and $_ -ne 'flyx.dll' }
+      if ($other) { throw "$($f.Name) needs: $($other -join ', ')" }
+    }
   }
   Write-Host "  ok   only Windows' own DLLs are needed"
   if ($Assets) {

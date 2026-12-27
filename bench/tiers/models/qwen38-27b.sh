@@ -5,7 +5,7 @@
 # MODEL: the name the card tables give it (default: this file's name).
 MODEL=Qwen3.8-27B
 # PPL_BASIS: models with the same one are ranked against each other by ppl in a merged card table (tiers_table.py
-# --cards): Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds
+# cards): Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B share one vocabulary and its merges (the 27B's tokenizer adds
 # audio tokens no text uses), and run_tiers.sh adds the KL texts' hash.
 PPL_BASIS=qwen3.5-vocab
 # SMALLER: the repository flyx-tiers.json names for a card too small for this model (8 GB, 12 GB with a desktop)
@@ -13,10 +13,10 @@ SMALLER=Enwove/Qwen3.5-9B-flyx
 #
 # TIERS: one line per quantization tier, "name repo file". The file is fetched into $MODELS/<repo>/<file>. Every
 # tier is timed with every configuration in DRAFTERS and compared with the reference for KL. unsloth's tiers from 2 to
-# 4 bits: on 2026-12-02 (RTX 5070, 5070 Ti, 4090, 5090) they gave every card from a headless 12 GB one up its two
-# tiers. Left out after measuring: UD-IQ2_XXS and UD-IQ2_XS (a 12 GB card with a desktop: 79 tok/s at best, Qwen3.5-9B
-# serves it), akopytko's NVFP4 (KL 0.035 against UD-IQ4_XS's 0.013, no faster on any card), GSQ-RCO's IQ3 tiers
-# (IQ3_XXS: KL 0.095 against unsloth's 0.061) and cdiamond's NVFP4 (2026-11-29).
+# 4 bits: they give every card from a headless 12 GB one up its two tiers (RTX 5070, 5070 Ti, 4090, 5090). Measured
+# and left out: UD-IQ2_XXS and UD-IQ2_XS (a 12 GB card with a desktop: 79 tok/s at best, Qwen3.5-9B serves it),
+# akopytko's NVFP4 (KL 0.035 against UD-IQ4_XS's 0.013, no faster on any card), GSQ-RCO's IQ3 tiers (IQ3_XXS: KL
+# 0.095 against unsloth's 0.061) and cdiamond's NVFP4.
 TIERS=(
   "IQ2_S          unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ2_S.gguf"
   "IQ3_XXS        unsloth/Qwen3.8-27B-GGUF                    Qwen3.8-27B-UD-IQ3_XXS.gguf"
@@ -35,8 +35,7 @@ DRAFTER_REPOS=(z-lab/Qwen3.8-27B-DFlash2 tencent/Qwen3.8-27B-DSpine-b16)
 # Every tier above but UD-IQ2_S has its MTP layer inside the GGUF (blk.N.nextn.*); UD-IQ2_S's mtp runs fail. For a tier
 # without one, give the MTP file (unsloth's MTP/mtp-*.gguf) with --drafter-file in the mtp line. No chooser (auto, or
 # --drafter-file z-lab's DFlash2 beside MTP): a packed file records drafters by name. EAGLE-4
-# (EAGLE-Corp/Qwen3.8-27B-EAGLE4) was not in the 2026-11-30 run the published tables come from; add it here to measure
-# it.
+# (EAGLE-Corp/Qwen3.8-27B-EAGLE4) is not in the published tables; add it here to measure it.
 DRAFTERS=(plain mtp dflash2 dspine)
 drafter_flags() {
   case $1 in
@@ -49,9 +48,8 @@ drafter_flags() {
 }
 
 # The cards fit loads every tier for: 12 GB and up (an 8 GB card is Qwen3.5-9B's, SMALLER), no 20 GB card (none is
-# common: the 2026-11-30 run's was a workstation card). The rest are run_tiers.sh's defaults (RAM_SIZES 16 32 48 64
-# GiB ranked at RANK_RAM 32, MIN_CTX 32768, MIN_TOK_S 100, VRAM_OTHERS 2.5 GiB held by Windows and other programs, no
-# MAX_KL); set them here to change them.
+# common). The rest are run_tiers.sh's defaults (RAM_SIZES 16 32 48 64 GiB ranked at RANK_RAM 32, MIN_CTX 32768,
+# MIN_TOK_S 100, VRAM_OTHERS 2.5 GiB held by Windows and other programs, no MAX_KL); set them here to change them.
 VRAM_SIZES=(12 16 24 32)
 
 # Load checks, not timed: "name repo file", one short greedy prompt each, the output kept for reading (PrismML's

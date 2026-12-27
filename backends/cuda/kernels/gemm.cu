@@ -237,6 +237,12 @@ int gemm_tuning_prefetch_experts(int tuning) {
 int gemm_tuning_ahead_blocks(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
 }
+int gemm_tuning_gdn_ahead_blocks(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kGdnAheadBlocks[tuning] : 0;
+}
+int gemm_tuning_mixer_ahead_blocks(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kMixerAheadBlocks[tuning] : 0;
+}
 int gemm_tuning_round_wide(int tuning) {
   const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBlocksRoundWide[tuning] : 0;
   return rows > 16 ? rows : 16;
@@ -246,6 +252,33 @@ int gemm_tuning_rel_round_wide_least(int tuning) {
 }
 int gemm_tuning_round_sandwich_q8(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kRoundSandwichQ8[tuning] : 0;
+}
+int gemm_tuning_hc_down_slices(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kHcDownSlices[tuning] : 0;
+}
+int gemm_tuning_hc_up_rows4(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kHcUpRows4[tuning] : 0;
+}
+bool gemm_tuning_context_beside(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kContextBeside[tuning] != 0;
+}
+bool gemm_tuning_side_ahead(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSideAhead[tuning] != 0;
+}
+bool gemm_tuning_selector_pairs(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSelectorPairs[tuning] != 0;
+}
+bool gemm_tuning_select_loads16(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kSelectLoads16[tuning] != 0;
+}
+bool gemm_tuning_head_screen(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kHeadScreen[tuning] != 0;
+}
+bool gemm_tuning_moe_gu_units2(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kMoeGuUnits2[tuning] != 0;
+}
+bool gemm_tuning_scatter_ahead(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount && tables::kScatterAhead[tuning] != 0;
 }
 
 bool gemm_tuning_skinny_l1(int tuning) {

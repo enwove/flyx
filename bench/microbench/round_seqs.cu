@@ -8,8 +8,8 @@
 // into float32 rows.  For each: the kernels a layer and us a layer either way (graphs of 6 GDN layers and of 2
 // attention blocks, the mean of REPS replays (200)), and whether the one launch left the bytes that the launches a
 // sequence leave in the output rows ('=', or '!').  A GDN round of more rows than the one kernel takes
-// (gdn_round_fits) has no line, nor has an attention that one launch does not take (attention_seqs_takes: FP8 caches
-// under a GPU's table that gives their rows' launch warps and blocks of its own).
+// (gdn_round_fits) has no line, nor has an attention that one launch does not take (attention_seqs_takes: FP8 or
+// NVFP4 caches under a GPU's table that gives their rows' launch a configuration of its own).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -92,25 +92,26 @@ void bench_seqs(int argc, char** argv) {
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
   const GdnBufs bufs = GdnBufs::round(FLYX_MAX_ROWS, d);
   const int slots = ctx + 3 * seqs + rows;
+  const int splits = round_splits(g_bench_opts, m.nh, m.nkv, m.hd);  // a round's key splits of the shape on this GPU
   rope_register(kTheta, kRot);
-  MoeBenchBuffers mem;
+  Buffers mem;
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   // The round's rows, which every layer reads, and the float32 rows each way writes.
-  const float* proj = rand_f(mem, size_t(total) * ld_g, 11, -1.f, 2.f);
-  const float* cw = rand_f(mem, size_t(C) * d.ck, 12, -0.3f, 0.6f);
-  const float* a_log = rand_f(mem, d.nv, 13, -1.f, 2.f);
-  const float* dt = rand_f(mem, d.nv, 14, -1.f, 2.f);
-  const float* gw = rand_f(mem, d.dv, 15, 0.5f, 1.f);
-  const float* qkv = rand_f(mem, size_t(total) * ld_a, 16, -1.f, 2.f);
-  const float* qn = rand_f(mem, m.hd, 17, 0.5f, 1.f);
-  const float* kn = rand_f(mem, m.hd, 18, 0.5f, 1.f);
+  const float* proj = mem.floats(size_t(total) * ld_g, 11, -1.f, 2.f);
+  const float* cw = mem.floats(size_t(C) * d.ck, 12, -0.3f, 0.6f);
+  const float* a_log = mem.floats(d.nv, 13, -1.f, 2.f);
+  const float* dt = mem.floats(d.nv, 14, -1.f, 2.f);
+  const float* gw = mem.floats(d.dv, 15, 0.5f, 1.f);
+  const float* qkv = mem.floats(size_t(total) * ld_a, 16, -1.f, 2.f);
+  const float* qn = mem.floats(m.hd, 17, 0.5f, 1.f);
+  const float* kn = mem.floats(m.hd, 18, 0.5f, 1.f);
   float* q = mem.zeroed<float>(size_t(total) * qd);
-  float* part = mem.zeroed<float>(attention_partial_floats(total, m.nh, m.hd, kRoundSplits));
+  float* part = mem.zeroed<float>(attention_partial_floats(total, m.nh, m.hd, splits));
   float* const y[2] = {mem.zeroed<float>(size_t(total) * vd), mem.zeroed<float>(size_t(total) * vd)};
   float* const o[2] = {mem.zeroed<float>(size_t(total) * qd), mem.zeroed<float>(size_t(total) * qd)};
   // The rows of the passes that write the caches' keys before the round: sequence i's from row i on.
-  const float* pre = rand_f(mem, size_t(kPrefixRows + kRoundSeqs) * ld_a, 19, -1.f, 2.f);
+  const float* pre = mem.floats(size_t(kPrefixRows + kRoundSeqs) * ld_a, 19, -1.f, 2.f);
   float* pre_q = mem.zeroed<float>(size_t(kPrefixRows) * qd);
   DevParams* P0 = mem.zeroed<DevParams>(1);  // position 0
   std::vector<Seq> ss(seqs);
@@ -123,8 +124,8 @@ void bench_seqs(int argc, char** argv) {
     CK(cudaMemcpy(s.P, &p, sizeof p, cudaMemcpyHostToDevice));
     for (int l = 0; l < kGdnLayers; ++l) {
       const uint32_t seed = 100u + 4u * uint32_t(i * kGdnLayers + l);
-      s.S.push_back(rand_f(mem, FLYX_ROUND_SLOTS * s_stride, seed, -0.05f, 0.1f));
-      s.W.push_back(rand_f(mem, FLYX_ROUND_SLOTS * w_stride, seed + 1, -0.5f, 1.f));
+      s.S.push_back(mem.floats(FLYX_ROUND_SLOTS * s_stride, seed, -0.05f, 0.1f));
+      s.W.push_back(mem.floats(FLYX_ROUND_SLOTS * w_stride, seed + 1, -0.5f, 1.f));
       s.B.push_back(mem.zeroed<float>(size_t(kGdnReplaySlots) * bufs.slot_stride));
     }
     for (int b = 0; b < kAttnBlocks; ++b) {
@@ -170,9 +171,10 @@ void bench_seqs(int argc, char** argv) {
       for (const Seq& s : ss) {
         float* sq = q + size_t(s.first) * qd;
         attn_prep(qkv + size_t(s.first) * ld_a, ld_a, 0, qd, qd + kd, qn, kn, 0.f, 1e-6f, kTheta, kRot, m.nh, m.nkv,
-                  m.hd, s.rows, s.P, kPosPosition, false, sq, s.kv[b], st);
+                  m.hd, s.rows, s.P, kPosPosition, false, sq, s.kv[b], st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr,
+                  0.f, nullptr, &L);
         attention(sq, s.kv[b], m.nh, m.nkv, m.hd, s.rows, true, 0, scale, s.P, nullptr, 0,
-                  out + size_t(s.first) * qd, qd, part, kRoundSplits, L);
+                  out + size_t(s.first) * qd, qd, part, splits, L);
       }
   };
   auto attn_table = [&](int b) {  // an attention block's sequences
@@ -185,7 +187,7 @@ void bench_seqs(int argc, char** argv) {
       const std::vector<AttnSeq> t = attn_table(b);
       attn_prep_seqs(t.data(), seqs, qkv, ld_a, 0, qd, qd + kd, qn, kn, 0.f, 1e-6f, kTheta, kRot, m.nh, m.nkv, m.hd,
                      q, st);
-      attention_seqs(t.data(), seqs, q, m.nh, m.nkv, m.hd, scale, nullptr, 0, out, qd, part, kRoundSplits, L);
+      attention_seqs(t.data(), seqs, q, m.nh, m.nkv, m.hd, scale, nullptr, 0, out, qd, part, splits, L);
     }
   };
 

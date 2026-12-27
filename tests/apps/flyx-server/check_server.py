@@ -698,9 +698,9 @@ def telemetry_checks(cl: Client, model: str):
 
 
 def dashboard_checks(cl: Client):
-    """GET /: the dashboard to a browser, the endpoints as JSON to anything else; GET /dashboard: the same page; its
-    files (and the libraries it imports) under /dashboard/, as scripts; nothing outside them."""
-    print("dashboard")
+    """GET /: always returns JSON endpoints (even with Accept: text/html) without /dashboard; removed /dashboard* and
+    /favicon.ico routes return 404."""
+    print("root & removed web dashboard routes")
 
     def fetch(path, accept="*/*"):
         c = cl._conn()
@@ -708,26 +708,21 @@ def dashboard_checks(cl: Client):
         r = c.getresponse()
         return r.status, r.getheader("Content-Type", ""), r.read().decode("utf-8", "replace")
 
-    for path, accept in (("/", "text/html,application/xhtml+xml,*/*;q=0.8"), ("/dashboard", "*/*"), ("/dashboard/", "*/*")):
-        st, ct, body = fetch(path, accept)
-        check(st == 200 and ct.startswith("text/html") and "/dashboard/app.js" in body and body.rstrip().endswith("</html>"),
-              f"GET {path} for {accept.split(',')[0]}: the page", f"{st} {ct}")
-    for path in ("/dashboard/app.js", "/dashboard/lib/telemetry.js", "/dashboard/vendor/preact.module.js",
-                 "/dashboard/vendor/hooks.module.js", "/dashboard/vendor/htm.module.js"):
-        st, ct, body = fetch(path)
-        check(st == 200 and ct.startswith("text/javascript") and len(body) > 100, f"GET {path}: a script", f"{st} {ct}")
-    st, ct, _ = fetch("/dashboard/style.css")
-    check(st == 200 and ct.startswith("text/css"), "GET /dashboard/style.css: the stylesheet", f"{st} {ct}")
-    for path in ("/dashboard/nothing.js", "/dashboard/../CMakeLists.txt", "/dashboard/%2e%2e/CMakeLists.txt"):
+    for accept in ("*/*", "text/html,application/xhtml+xml,*/*;q=0.8"):
+        st, ct, body = fetch("/", accept)
+        try:
+            j = json.loads(body)
+        except ValueError:
+            j = {}
+        check(st == 200 and ct.startswith("application/json") and j.get("name") == "flyx" and
+              "/v1/telemetry" in j.get("endpoints", []) and "/dashboard" not in j.get("endpoints", []),
+              f"GET / for {accept.split(',')[0]}: JSON endpoints without /dashboard", f"{st} {ct} {body[:200]}")
+    for path in ("/dashboard", "/dashboard/", "/dashboard/app.js", "/dashboard/nothing.js", "/favicon.ico"):
+        st, _, _ = fetch(path)
+        check(st == 404, f"GET {path}: 404", str(st))
+    for path in ("/dashboard/../CMakeLists.txt", "/dashboard/%2e%2e/CMakeLists.txt"):
         st, _, _ = fetch(path)
         check(st in (400, 404), f"GET {path}: refused", str(st))
-    st, j = cl.get("/")
-    check(st == 200 and "/dashboard" in j.get("endpoints", []) and "/v1/telemetry" in j.get("endpoints", []),
-          "GET / for a script: the endpoints as JSON", json.dumps(j)[:200])
-    # The Integration reference lists every endpoint the server names, so the two cannot drift apart.
-    _, _, docs = fetch("/dashboard/pages/integration.js")
-    undocumented = [e for e in j.get("endpoints", []) if f'<span class="path">{e}' not in docs]
-    check(not undocumented, "the Integration reference names every endpoint", f"missing: {undocumented}")
 
 
 def model_panel_checks(cl: Client, model: str):

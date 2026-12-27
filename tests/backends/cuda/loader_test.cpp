@@ -43,6 +43,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "backends/common/abi_checks.h"
 #include "core/interfaces/adapter_sizing.h"
@@ -919,32 +920,63 @@ int own_table_of(int tuning, int arch_cc) {
 // The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
 // names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
 // count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
-// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the
-// blocks of its wide rounds' relative attention: its table's.
+// 5090's).  A gated delta net's output projection asks from a count of its own (gemm_tuning_gdn_ahead_blocks): 8 on
+// the RTX 5090 and RTX 5070 Ti, whose gated delta nets' rounds were timed with it, none on the Server Edition, whose
+// table names ahead_blocks alone (timed on relative attention groups), and none on the GPUs above; so does a gated
+// delta net or attention block's input projection after a MoE block (gemm_tuning_mixer_ahead_blocks), 8 on the
+// RTX 5090 and 4 on the RTX 5070 Ti.
+// And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide) and the blocks of its
+// wide rounds' relative attention: its table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
-  require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+  const int rtx5070ti = gemm_tuning_named("rtx5070ti");
+  require(rtx5090 >= 0 && rtx5070ti >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_ahead_blocks(rtx5070ti) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
           "the tables' blocks that ask L2 ahead");
+  require(gemm_tuning_gdn_ahead_blocks(rtx5090) == 8 && gemm_tuning_gdn_ahead_blocks(rtx5070ti) == 8 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask a gated delta net's output projection of L2 ahead");
+  require(gemm_tuning_mixer_ahead_blocks(rtx5090) == 8 && gemm_tuning_mixer_ahead_blocks(rtx5070ti) == 4 &&
+              gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_mixer_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_mixer_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask a mixer's input projection of L2 ahead");
   auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
   const char* const unnamed = "An sm_120 GPU no table names";
   bool by_arch = false;
   int arch_cc = -1;
   require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
               gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
-              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0 &&
+              gemm_tuning_mixer_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
           "a GPU that runs the RTX 5090's table as its architecture's asks none");
   require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
-              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8 &&
+              gemm_tuning_mixer_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
           "the RTX 5090 asks from its own table's blocks");
+  require(gemm_tuning_auto("NVIDIA GeForce RTX 5070 Ti", 120, 120, &arch_cc, every) == rtx5070ti && arch_cc == 0 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 0 &&
+              gemm_tuning_gdn_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 8 &&
+              gemm_tuning_mixer_ahead_blocks(own_table_of(rtx5070ti, arch_cc)) == 4,
+          "the RTX 5070 Ti asks from its own table's blocks");
   // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
   // else 16.
   require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
+              gemm_tuning_round_wide(rtx5070ti) == kRoundWideRows &&
               gemm_tuning_round_wide(gemm_tuning_named("rtx5070")) == 16 &&
               gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
           "the tables' rows a launch of a wide round takes");
@@ -952,6 +984,7 @@ void tuning_ahead_blocks() {
   require(gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 5 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
+              gemm_tuning_rel_round_wide_least(rtx5070ti) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5070")) == 0 &&
               gemm_tuning_rel_round_wide_least(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_rel_round_wide_least(-1) == 0,
@@ -963,6 +996,26 @@ void tuning_ahead_blocks() {
               gemm_tuning_round_sandwich_q8(gemm_tuning_named("h100sxm")) == 0 &&
               gemm_tuning_round_sandwich_q8(-1) == 0,
           "the tables' widest row of a one-row round's sandwich norm in one launch");
+  // The rows from which a round's Hyper-Connection down projection takes its K in slices, and up to which its up
+  // projection takes 4 rows a block: the RTX 5090's own, else none (a GPU that runs its table as its architecture's
+  // too).
+  require(gemm_tuning_hc_down_slices(rtx5090) == 2 && gemm_tuning_hc_up_rows4(rtx5090) == 8 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_hc_up_rows4(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_hc_up_rows4(gemm_tuning_named("rtxpro6000")) == 0 &&
+              gemm_tuning_hc_down_slices(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_hc_down_slices(own_table_of(rtx5090, 120)) == 0 &&
+              gemm_tuning_hc_up_rows4(own_table_of(rtx5090, 120)) == 0 && gemm_tuning_hc_down_slices(-1) == 0 &&
+              gemm_tuning_hc_up_rows4(-1) == 0,
+          "the tables' rows of a round's Hyper-Connection launches");
+  // Whether the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows keeps two units a lane in flight: the RTX 5090's own, else
+  // one (a GPU that runs its table as its architecture's too).
+  require(gemm_tuning_moe_gu_units2(rtx5090) && !gemm_tuning_moe_gu_units2(gemm_tuning_named("rtx5070")) &&
+              !gemm_tuning_moe_gu_units2(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_moe_gu_units2(gemm_tuning_named("h100sxm")) &&
+              !gemm_tuning_moe_gu_units2(own_table_of(rtx5090, 120)) && !gemm_tuning_moe_gu_units2(-1),
+          "the tables' units a lane of a round's routed gate|up");
   const int pro6000 = gemm_tuning_named("rtxpro6000");
   require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
               arch_cc == 0,
@@ -1356,10 +1409,46 @@ void drafter_dimensions() {
   b.dspine.code = 256;
   b.dspine.rank = kDSpineMaxRank;
   std::string why;
-  require(supported(&m, b, &why), "the widest portable DSpine rank opens");
+  require(b.kv == -1 && m.states.kv.empty() && supported(&m, b, &why),
+          "the widest portable DSpine rank opens (default kv=-1 with empty states.kv)");
   b.dspine.rank += 8;
   require(!supported(&m, b, &why), "a rank beyond portable shared memory is refused");
   b.dspine.rank = 128;
+
+  // supported(DFlashBlock) with populated scaled KvSpec: accepts supported shapes/options and refuses incompatible ones.
+  for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+    DFlashBlock df;
+    df.hidden = df.target_hidden = 64;
+    df.nh = 8, df.nkv = 2, df.hd = 64;
+    df.n_taps = 1, df.block = 4, df.sel_topk = 4, df.kv = 0, df.window = 0;
+    flyx_bmodel m_ok;
+    m_ok.hidden = 64;
+    m_ok.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 full-context cache accepted");
+    df.window = 1024;
+    m_ok.states.kv[0].window = 1024;
+    require(supported(&m_ok, df, &why), "supported: scaled DFlash2 sliding-window cache accepted with rows_mma");
+
+    BackendOptions cores;
+    cores.kernels.rows_mma = false;
+    flyx_bmodel m_cores(cores);
+    m_cores.hidden = 64;
+    m_cores.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 1024});
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 sliding-window cache refused without rows_mma");
+    df.window = 0;
+    m_cores.states.kv[0].window = 0;
+    require(supported(&m_cores, df, &why), "supported: scaled DFlash2 full-context GQA shape accepted without rows_mma");
+    df.nh = 24;  // G = 12: not in gqa_compiled
+    require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 G=12 refused without rows_mma");
+    df.nh = 8;
+
+    BackendOptions per_head;
+    per_head.kernels.attention = kAttnPerHead;
+    flyx_bmodel m_ph(per_head);
+    m_ph.hidden = 64;
+    m_ph.states.kv.push_back(KvSpec{4, df.nkv, df.hd, fmt, true, 0});
+    require(!supported(&m_ph, df, &why), "supported: scaled DFlash2 cache refused under attention=head");
+  }
   DFlashLayer l;
   l.attn_proj.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, 1, true}};
   m.blocks = {b, l};
@@ -1437,7 +1526,8 @@ void sign_head_widths() {
 }
 
 // An FP8 cache is refused at load where its kernels do not take the attention's shape, head dim 512 (Gemma 4's global
-// layers) among them, with the shapes an FP8 cache takes.
+// layers) among them, with the shapes an FP8 cache takes, and to a block with sinks past head dim 64, whose prompt
+// passes no kernel takes.
 void fp8_cache_shapes() {
   flyx_bmodel m;
   KvSpec k;
@@ -1464,6 +1554,15 @@ void fp8_cache_shapes() {
   require(!supported(&m, a, &why) && why.find("an FP8 KV cache needs") != std::string::npos &&
               why.find("5 (40 over 8) at head dim 128") != std::string::npos,
           ("an FP8 cache of 5 query heads a KV head is refused, naming the block's shape: " + why).c_str());
+  // sinks (gpt-oss's): at head dim 128 refused (binary16 caches: the default K/V's), at 64 taken (k_flash_prefill's)
+  float sink = 0.f;
+  a.sinks = &sink;
+  a.nh = 32;
+  require(!supported(&m, a, &why) && why.find("with sinks") != std::string::npos &&
+              why.find("head dim 128") != std::string::npos,
+          ("an FP8 cache of a block with sinks at head dim 128 is refused: " + why).c_str());
+  a.hd = m.states.kv[0].hd = 64;
+  require(supported(&m, a, &why), "an FP8 cache of a block with sinks at head dim 64 (gpt-oss's)");
 }
 
 // A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
@@ -1694,39 +1793,90 @@ void nvfp4_cache_shapes_and_refusals() {
               (std::string("NVFP4 qsa_host_bytes_per_position refuses ") + bad + ": " + api->last_error()).c_str());
     }
   }
-  // bind_states: target global -> nvfp4, DFlash2/EAGLE-4 -> binary16, MTP -> nvfp4 unless draft_kv16.
+  // bind_states: target global, multi-layer DFlash2 / DSpine, and MTP follow FP8 / NVFP4 when supported (unless
+  // draft_kv16), while EAGLE-4, DSpark, unsupported shapes, and incompatible options fall back to binary16.
   {
-    flyx_state states[4]{};
+    flyx_state states[6]{};
     // 0: target global
     states[0].kind = FLYX_STATE_KV, states[0].layers = 1, states[0].n_kv = 2, states[0].head_dim = 128, states[0].draft = 0;
-    // 1: DFlash2 drafter
-    states[1].kind = FLYX_STATE_KV, states[1].layers = 1, states[1].n_kv = 2, states[1].head_dim = 128, states[1].draft = 1;
+    // 1: multi-layer DFlash2 drafter (full context)
+    states[1].kind = FLYX_STATE_KV, states[1].layers = 4, states[1].n_kv = 2, states[1].head_dim = 128, states[1].draft = 1;
     // 2: EAGLE-4 drafter
     states[2].kind = FLYX_STATE_KV, states[2].layers = 1, states[2].n_kv = 2, states[2].head_dim = 128, states[2].draft = 1;
     // 3: MTP draft layer
     states[3].kind = FLYX_STATE_KV, states[3].layers = 1, states[3].n_kv = 2, states[3].head_dim = 128, states[3].draft = 1;
-    flyx_block blks[3]{};
-    blks[0].kind = FLYX_BLOCK_DFLASH2, blks[0].dflash2.kv = 1;
+    // 4: multi-layer DSpine drafter
+    states[4].kind = FLYX_STATE_KV, states[4].layers = 3, states[4].n_kv = 2, states[4].head_dim = 64, states[4].draft = 1;
+    // 5: DSpark layer
+    states[5].kind = FLYX_STATE_KV, states[5].layers = 1, states[5].n_kv = 2, states[5].head_dim = 128, states[5].draft = 1;
+
+    flyx_block blks[5]{};
+    blks[0].kind = FLYX_BLOCK_DFLASH2, blks[0].dflash2.kv = 1, blks[0].dflash2.n_heads = 16, blks[0].dflash2.n_kv = 2,
+    blks[0].dflash2.head_dim = 128, blks[0].dflash2.window = 0;
     blks[1].kind = FLYX_BLOCK_EAGLE4, blks[1].eagle4.kv = 2;
     blks[2].kind = FLYX_BLOCK_ATTN, blks[2].attn.kv = 3, blks[2].attn.n_heads = 16, blks[2].attn.n_kv = 2,
     blks[2].attn.head_dim = 128;
+    blks[3].kind = FLYX_BLOCK_DSPINE, blks[3].dspine.kv = 4, blks[3].dspine.n_heads = 8, blks[3].dspine.n_kv = 2,
+    blks[3].dspine.head_dim = 64, blks[3].dspine.window = 0;
+    blks[4].kind = FLYX_BLOCK_DSPARK_LAYER, blks[4].dspark_layer.kv = 5;
     flyx_model_desc d{};
-    d.states = states, d.n_states = 4, d.blocks = blks, d.n_blocks = 3;
+    d.states = states, d.n_states = 6, d.blocks = blks, d.n_blocks = 5;
 
-    flyx_bmodel m;
-    m.kv_format = kv_storage::KvFormat::nvfp4;
-    bind_states(&m, d);
-    require(m.states.kv.size() == 4 && m.states.kv[0].nvfp4() && !m.states.kv[1].scaled() &&
-                !m.states.kv[2].scaled() && m.states.kv[3].nvfp4(),
-            "bind_states: target & MTP take NVFP4 while DFlash2/EAGLE-4 stay binary16");
+    for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+      flyx_bmodel m;
+      m.kv_format = fmt;
+      bind_states(&m, d);
+      require(m.states.kv.size() == 6 && m.states.kv[0].fmt == fmt && m.states.kv[1].fmt == fmt &&
+                  !m.states.kv[2].scaled() && m.states.kv[3].fmt == fmt && m.states.kv[4].fmt == fmt &&
+                  !m.states.kv[5].scaled(),
+              "bind_states: target, stacked DFlash2/DSpine & MTP take scaled KV while EAGLE-4/DSpark stay binary16");
 
-    BackendOptions d16;
-    d16.draft_kv16 = true;
-    flyx_bmodel m16(d16);
-    m16.kv_format = kv_storage::KvFormat::nvfp4;
-    bind_states(&m16, d);
-    require(m16.states.kv[0].nvfp4() && !m16.states.kv[3].scaled(),
-            "bind_states: draft_kv16 keeps MTP binary16 under NVFP4");
+      BackendOptions d16;
+      d16.draft_kv16 = true;
+      flyx_bmodel m16(d16);
+      m16.kv_format = fmt;
+      bind_states(&m16, d);
+      require(m16.states.kv[0].fmt == fmt && !m16.states.kv[1].scaled() && !m16.states.kv[3].scaled() &&
+                  !m16.states.kv[4].scaled(),
+              "bind_states: draft_kv16 keeps stacked DFlash2/DSpine and MTP binary16");
+
+      BackendOptions per_head;
+      per_head.kernels.attention = kAttnPerHead;
+      flyx_bmodel mph(per_head);
+      mph.kv_format = fmt;
+      bind_states(&mph, d);
+      require(!mph.states.kv[1].scaled() && !mph.states.kv[4].scaled(),
+              "bind_states: attention=head falls back stacked DFlash2/DSpine to binary16");
+    }
+
+    // Sliding-window DFlash2 and non-GQA-compiled G=12 DFlash2: scaled with rows_mma=true, binary16 with rows_mma=false.
+    blks[0].dflash2.window = 1024;
+    blks[3].dspine.n_heads = 24, blks[3].dspine.n_kv = 2, blks[3].dspine.head_dim = 128;  // G = 12 (not in gqa_compiled)
+    states[4].head_dim = 128;
+    for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
+      flyx_bmodel m_mma;
+      m_mma.kv_format = fmt;
+      bind_states(&m_mma, d);
+      require(m_mma.states.kv[1].fmt == fmt && m_mma.states.kv[4].fmt == fmt,
+              "bind_states: sliding-window DFlash2 and G=12 DSpine take scaled KV when rows_mma is enabled");
+
+      BackendOptions cores;
+      cores.kernels.rows_mma = false;
+      flyx_bmodel m_cores(cores);
+      m_cores.kv_format = fmt;
+      bind_states(&m_cores, d);
+      require(!m_cores.states.kv[1].scaled() && !m_cores.states.kv[4].scaled(),
+              "bind_states: sliding-window DFlash2 and G=12 DSpine fall back to binary16 when rows_mma is off");
+    }
+
+    // Unsupported head_dim=512 DFlash2 falls back to binary16.
+    blks[0].dflash2.window = 0;
+    blks[0].dflash2.head_dim = 512;
+    states[1].head_dim = 512;
+    flyx_bmodel m512;
+    m512.kv_format = kv_storage::KvFormat::nvfp4;
+    bind_states(&m512, d);
+    require(!m512.states.kv[1].scaled(), "bind_states: head_dim=512 DFlash2 falls back to binary16");
   }
 }
 
@@ -2011,14 +2161,14 @@ void variable_rank_adapters_sizing() {
               attn_a.max_rank == max_padded_rank(attn_l, 4),
           "shape_adapters(attn) matches adapter_sizing");
 
-  // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, gate, k, v, o) with mixed ranks and rank-0 k.
-  const flyx_lora sep_l[5] = {mk(3, 2.f), mk(5, 1.25f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
+  // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
+  const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
   const Adapters sep_a = shape_adapters(sep_l, 5);
   require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
           "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
-  require(sep_a.rank[0] == 8 && sep_a.rank[1] == 8 && sep_a.rank[2] == 0 && sep_a.rank[3] == 16 && sep_a.rank[4] == 16 &&
-              sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 16 && sep_a.u_off[3] == 16 &&
-              sep_a.scale[0] == 2.f && sep_a.scale[1] == 1.25f && sep_a.scale[3] == 0.5f && sep_a.scale[4] == 1.5f,
+  require(sep_a.rank[0] == 8 && sep_a.rank[1] == 0 && sep_a.rank[2] == 16 && sep_a.rank[3] == 8 && sep_a.rank[4] == 16 &&
+              sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
+              sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
   require(sep_a.in_rank == in_padded_rank(sep_l, 4) && sep_a.out_rank == out_padded_rank(sep_l[4]) &&
               sep_a.max_rank == max_padded_rank(sep_l, 5),
@@ -2639,14 +2789,12 @@ void batched_attention() {
     paged_moe.paged_all_resident = false;
     blk = paged_moe;
     const void* key = &std::get<MoeBlock>(blk);
-    // No policy/mechanics registered -> default plan_work has run_cpu_path=true -> refused.
+    // No policy/mechanics registered -> default plan_work has hand_to_hybrid=true -> refused.
     require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
     m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
     require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
     m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
     require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::cpu, 255});
-    require(!batch_takes(&p), "a paged CPU MoeBlock (cpu) is not batched");
     p.m = nullptr;
   }
 
@@ -3437,6 +3585,11 @@ void backend_abilities_report() {
   model.prefill_launch_rows = 4096;
   require(flyx_backend_query_abilities(api, &model, &abilities) == 0 && abilities.prefill_launch_rows == 4096,
           "a model whose kernels launch fewer rows: theirs");
+  require(abilities.context_kept_rows == 0 && abilities.context_read_rows == 0, "no kept taps: none kept or read");
+  model.kept_tap_rows = 4 * FLYX_MAX_WIDE_ROWS;
+  require(flyx_backend_query_abilities(api, &model, &abilities) == 0 &&
+              abilities.context_kept_rows == 4 * FLYX_MAX_WIDE_ROWS && abilities.context_read_rows == FLYX_MAX_ROWS,
+          "kept taps: their rows, a read of the drafter's context weights a FLYX_MAX_ROWS of them (settle_kept)");
 }
 
 // Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's
@@ -3952,6 +4105,44 @@ void q8_0_pass_rules() {
   }
 }
 
+// A round's rules on GGML block weights by GPU (gemm_blocks_round_default, _kernel): a rule a table marks as its GPU's
+// own (own = true) holds only where that table is the GPU's own (own_table).  The RTX 5090's Q8_0 rounds of 5-8 rows
+// on up to 2048 columns (two columns a warp, two warps a column set) and of 9-16 rows on 5120-12288 columns (the split
+// kernel) were timed there alone: the RTX 5070 and both RTX PRO 6000s, whose tables take the RTX 5090's rounds, and an
+// sm_120 GPU that runs the RTX 5090's table as its architecture's keep the rules after them (the type's unit of columns
+// a warp; the rows in the MMA's first operand, which a group of an attention's 8600 columns runs on the split kernel:
+// gemm_blocks_round.cu group_kernel).
+void round_rules_own() {
+  struct Gpu {
+    const char* table;
+    int arch_cc;  // 0: the GPU's own table; else the architecture whose table it runs
+    bool own;     // whether the RTX 5090's own rules hold there
+  };
+  for (const Gpu& g : {Gpu{"rtx5090", 0, true}, Gpu{"rtx5090", 120, false}, Gpu{"rtx5070", 0, false},
+                       Gpu{"rtxpro6000", 0, false}, Gpu{"rtxpro6000ws", 0, false}}) {
+    const int tuning = gemm_tuning_named(g.table), own = own_table_of(tuning, g.arch_cc);
+    const std::string what = std::string(g.table) + (g.arch_cc ? " as sm_120's table" : "");
+    require(tuning >= 0, (what + ": the table exists").c_str());
+    for (int rows = 5; rows <= 8; ++rows)
+      for (int n : {256, 512, 1024, 2048}) {
+        const int kernel = gemm_blocks_round_default_kernel(tuning, own, FLYX_DT_GGML_Q8_0, n, rows);
+        const int cfg = gemm_blocks_round_default(tuning, own, FLYX_DT_GGML_Q8_0, n, rows);
+        const BlocksRoundConfig& c = kBlocksRoundConfigs[cfg < 0 ? 0 : cfg];
+        require(kernel == 0 && cfg >= 0 && c.rows == 8 && c.columns == (g.own ? 2 : 0) && c.ahead == 0 &&
+                    c.warps == 16 && c.staged == 1 && c.parts == 2,
+                (what + ": Q8_0 rounds of " + std::to_string(rows) + " rows on " + std::to_string(n) + " columns, " +
+                 (g.own ? "two columns a warp" : "the type's unit of columns a warp"))
+                    .c_str());
+      }
+    for (int rows = 9; rows <= 16; ++rows)
+      for (int n : {5121, 6144, 8600, 9216, 12288})
+        require(gemm_blocks_round_default_kernel(tuning, own, FLYX_DT_GGML_Q8_0, n, rows) == (g.own ? 3 : 1),
+                (what + ": Q8_0 rounds of " + std::to_string(rows) + " rows on " + std::to_string(n) + " columns, " +
+                 (g.own ? "the split kernel" : "the rows in the MMA's first operand"))
+                    .c_str());
+  }
+}
+
 // RowNeeds::moe_mxfp4 (a pass's rows through the experts at once, on the MXFP4 pass kernels: MoeScratch::mxfp4_passes)
 // for bound blocks of gpt-oss's alone: a qwen4exp-shaped MXFP4 layer (SwiGLU, gate and up run apart) and SiTU experts
 // keep the GGML blocks' kernels in chunks of 256 rows, as a model with one such layer among gpt-oss's does.
@@ -4260,16 +4451,17 @@ void generic_prefill_moe_overlay() {
   }
 }
 
-// A prefill pass's HC norm, PLE rows and QSA index_proj in the generic carve (carve_prefill_workspace): PLE's embedded
-// and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first
-// writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's index_proj sits in
-// slot a right after R * act and hc_norm sits after non-GDN slot a (apart from h, proj and non-GDN slot a, overlaying
-// GDN and attention), while without the overlay index_proj stays in the prefix and hc_norm sits past h's rows in slot
-// b.  On the overlay test's hybrid attention + GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads
-// of 128, 4 index heads of 128), described on the host: addresses are offsets.
+// A prefill pass's HC norm, PLE rows and QSA index_proj and selections in the generic carve (carve_prefill_workspace):
+// PLE's embedded and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h
+// before it first writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's
+// index_proj sits in slot a right after R * act, its selections right after it, and hc_norm sits after non-GDN slot a
+// (apart from h, proj and non-GDN slot a, overlaying GDN and attention), while without the overlay index_proj and the
+// selections stay in the prefix and hc_norm sits past h's rows in slot b.  On the overlay test's hybrid attention +
+// GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads of 128, 4 index heads of 128, 512 groups
+// kept), described on the host: addresses are offsets.
 void generic_prefill_hc_ple_slots() {
   static const uint8_t payload[16] = {};
-  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128;
+  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128, KEEP = 512;
   auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
   auto describe = [&](flyx_bmodel& m, bool experts) {
     AttnBlock a;
@@ -4309,6 +4501,7 @@ void generic_prefill_hc_ple_slots() {
     m.need.ple_embed = Z;
     m.need.ple_input = W + 1;
     m.need.index_proj = IX;
+    m.need.index_keep = KEEP;
     m.need.proj = std::max(m.need.proj, W);
     m.need.act = std::max(m.need.act, W);
   };
@@ -4326,11 +4519,12 @@ void generic_prefill_hc_ple_slots() {
     const size_t h_bytes = size_t(R) * H * 4, norm_bytes = size_t(R) * W * 4;
     const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * 4);
     const size_t index_proj_bytes = size_t(R) * size_t(n.index_proj) * 4;
+    const size_t selected_bytes = size_t(R) * size_t(n.index_keep) * 4;
     const size_t hc_a_bytes =
         align256(std::max({size_t(R) * size_t(n.act), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4);
     const size_t slot_a_bytes = std::max(
         std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4,
-        experts ? act_only_bytes + index_proj_bytes : size_t(0));
+        experts ? act_only_bytes + align256(index_proj_bytes) + selected_bytes : size_t(0));
     require(b.ple_embed == b.act && b.ple_input == b.act && b.pre.base == b.act,
             (what + ": PLE's embedded and input rows share slot a with the activations").c_str());
     require(apart(u(b.act), slot_a_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
@@ -4347,26 +4541,38 @@ void generic_prefill_hc_ple_slots() {
                 apart(u(b.index_proj), index_proj_bytes, u(b.act), act_only_bytes) &&
                 apart(u(b.index_proj), index_proj_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
             (what + ": index_proj inside the carve, apart from h, proj, act and qbuf").c_str());
+    require(b.index_selected && u(b.index_selected) % 256 == 0 && u(b.index_selected) + selected_bytes <= end &&
+                apart(u(b.index_selected), selected_bytes, u(b.h), h_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.index_selected), selected_bytes, u(b.act), act_only_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.index_proj), index_proj_bytes) &&
+                apart(u(b.index_selected), selected_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
+            (what + ": the QSA selections inside the carve, apart from h, proj, act, index_proj and qbuf").c_str());
     if (experts) {
       require(u(b.hc_norm) == u(b.act) + hc_a_bytes && u(b.h) < u(b.moe_gu),
               (what + ": hc_norm right after non-GDN slot a, h apart below the overlay").c_str());
       require(u(b.index_proj) == u(b.act) + act_only_bytes,
               (what + ": index_proj in slot a right after R * act").c_str());
+      require(u(b.index_selected) == u(b.index_proj) + align256(index_proj_bytes),
+              (what + ": the QSA selections in slot a right after index_proj").c_str());
     } else {
       require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + align256(h_bytes),
               (what + ": hc_norm past h's rows in slot b").c_str());
       require(u(b.index_proj) + index_proj_bytes <= u(b.proj),
               (what + ": index_proj in prefix before slot p").c_str());
+      require(u(b.index_selected) + selected_bytes <= u(b.proj),
+              (what + ": the QSA selections in prefix before slot p").c_str());
     }
-    // Without the HC norm, PLE rows and index_proj the carve is no larger.
+    // Without the HC norm, PLE rows, index_proj and the selections the carve is no larger.
     flyx_bmodel plain;
     describe(plain, experts);
     plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input =
-        plain.need.index_proj = 0;
+        plain.need.index_proj = plain.need.index_keep = 0;
     const size_t plain_total =
         carve_prefill_workspace(&plain, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, nullptr);
-    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes + index_proj_bytes,
-            (what + ": HC norm, PLE rows and index_proj cost less than their own takes").c_str());
+    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes +
+                                                              index_proj_bytes + selected_bytes,
+            (what + ": HC norm, PLE rows, index_proj and the selections cost less than their own takes").c_str());
   }
 
   // Wide index_proj overflowing GDN widens slot a inside the overlay, keeping index_proj strictly apart from qbuf.
@@ -4504,11 +4710,10 @@ void layer_major_carried_enclosing_rows() {
   }
 }
 
-// prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
-// staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
-// 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
-// model is described on the host: no device memory is made, no kernel launched.  A short context reaches none of the
-// rules' bands (4,096 positions < prefix_min 6,144: the bytes of a GPU with no rule), 6,200 only the first 56 rows.
+// Dry sizing (prefill_rows_bytes) on an FP8 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a
+// GPU whose table has split-KV rules.  The model is described on the host: no device memory is made, no kernel
+// launched.  A short context reaches none of the rules' bands (4,096 positions < prefix_min 6,144: the bytes of a GPU
+// with no rule), 6,200 only the first 56 rows.
 void prefill_quote_dry_sizing() {
   int target = -1, other = -1;
   for (int i = 0; i < tables::kSkuCount; ++i) {
@@ -4547,27 +4752,11 @@ void prefill_quote_dry_sizing() {
     flyx_bmodel m(with_rules_opt), nontarget(without_rules_opt);
     describe(m, max_ctx);
     describe(nontarget, max_ctx);
-    uint64_t fixed = 0, per_row = 0;
-    prefill_rows_quote(&m, &fixed, &per_row);
     const int w_max = std::min(kMaxPrefillRows, std::max(4096, max_ctx));
-    // Where split-KV is unreachable (4,096 positions) the quote is the two-point chord every GPU's workspace gets, which
-    // the rules did not touch; where a band is reachable the quote is the upper envelope over the band's boundaries.
     const bool reachable = flash_gqa_split_partial_floats(target, nh, nkv, hd, w_max, max_ctx) > 0;
     require(reachable == (max_ctx > 4096), "split-KV is reachable from the first band's prefix (6,144) up");
-    int under_at = 0;
-    uint64_t under_by = 0;
-    for (int w = 1; reachable && w <= w_max && !under_at; ++w) {
-      const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
-      if (quoted < real) under_at = w, under_by = real - quoted;
-    }
-    if (under_at)
-      std::fprintf(stderr, "max_ctx %d: the quote %llu + w x %llu is %llu bytes short at %d rows\n", max_ctx,
-                   static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
-                   static_cast<unsigned long long>(under_by), under_at);
-    require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
     for (const int w : {1, 8, 16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
       if (w > w_max) continue;
-      if (reachable) require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
       // What the target's rules add to a GPU without them: nothing where no pass reaches a band, else at most the
       // widest reachable pass's partials.
       const size_t with_rules = prefill_rows_bytes(&m, w), without = prefill_rows_bytes(&nontarget, w);
@@ -4603,10 +4792,9 @@ void describe_decode_once_mlp(flyx_bmodel& m, int lora_rank = 0) {
   m.need.q8 = true;
 }
 
-// prefill_rows_quote against the real dry sizing at every width of a model whose weights take decode-once at the
-// 5070 Ti's crossovers (385 rows for gate|up, 513 for down): the staging (191 MiB) is a step the line through 256 and
-// 1,024 rows does not follow, and the quote must bound the bytes at each width, short contexts included (4,096
-// positions reach none of split-KV's bands).  The model is described on the host: no device memory, no kernel.
+// Dry sizing (prefill_rows_bytes) of a model whose weights take decode-once at the 5070 Ti's crossovers (385 rows for
+// gate|up, 513 for down): the staging (191 MiB) steps in at gate|up's crossover, once.  The model is described on the
+// host: no device memory, no kernel.
 void decode_once_quote_dry_sizing() {
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
@@ -4621,32 +4809,7 @@ void decode_once_quote_dry_sizing() {
   describe_decode_once_mlp(defaults);
   const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
                           gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-  uint64_t fixed = 0, per_row = 0;
-  prefill_rows_quote(&m, &fixed, &per_row);
-  const int w_max = std::min(kMaxPrefillRows, std::max(4096, m.max_ctx));
-  int under_at = 0;
-  uint64_t under_by = 0;
-  for (int w = 1; w <= w_max && !under_at; ++w) {
-    const uint64_t quoted = fixed + uint64_t(w) * per_row, real = prefill_rows_bytes(&m, w);
-    if (quoted < real) under_at = w, under_by = real - quoted;
-  }
-  if (under_at)
-    std::fprintf(stderr, "the quote %llu + w x %llu is %llu bytes short at %d rows\n",
-                 static_cast<unsigned long long>(fixed), static_cast<unsigned long long>(per_row),
-                 static_cast<unsigned long long>(under_by), under_at);
-  require(!under_at, "prefill_rows_quote bounds prefill_rows_bytes at every width from 1 to the widest pass");
-  {  // The dense every-width sweep may raise fixed only by the granule bulge it finds over the sparse envelope,
-     // never by absorbing a plateau-faked slope (that inflated fixed by ~2.9 GB at 16384 rows).
-    uint64_t sparse_fixed = 0, sparse_row = 0;
-    prefill_linear_upper_envelope({256, 512, 1024, 2048, 4096}, w_max, vmm_granularity(),
-                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); },
-                                  [&](int w) { return uint64_t(prefill_rows_bytes(&m, w)); }, &sparse_fixed,
-                                  &sparse_row);
-    require(fixed <= sparse_fixed + 16 * vmm_granularity(),
-            "dense quote fixed stays within the granule bulge of the sparse envelope");
-  }
   for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
-    require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
     const size_t extra = prefill_rows_bytes(&m, w) - prefill_rows_bytes(&defaults, w);
     require((w < min_gu) == (extra == 0) && (w < min_gu || extra + vmm_granularity() > stage_gu),
             "the staging of gate|up is in the real bytes from its crossover on and only there");
@@ -5082,6 +5245,203 @@ void native_nvfp4_head() {
   require(h.w && !h.wn.q && bytes == widened, "a clustered assistant head keeps its bf16 rows");
 }
 
+// FLYX_GATE_SEPARATE stacks w_in as [q | k | v | gate] so shared-quant q/k/v merge into one contiguous BlockMat run
+// (2 segments [Q4_K(q+k+v), IQ3_XXS(gate)] instead of 3), while fused-gate layouts (FLYX_GATE_AFTER_Q,
+// FLYX_GATE_PER_HEAD) keep [q | gate | k | v], and dense + packed LoRA metadata follow [q, k, v, gate, o].
+void separate_gate_qkv_packing() {
+  constexpr int H = 256, NH = 4, NKV = 2, HD = 64, Q = NH * HD, KV = NKV * HD;
+  std::deque<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  auto add_blk = [&](const char* name, int32_t dt, int rows, int cols) {
+    const int32_t bv = flyx_block_values(dt), bb = flyx_block_bytes(dt);
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dt;
+    v.ndim = 2;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.nbytes = uint64_t(rows) * uint64_t(cols / bv) * uint64_t(bb);
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_Q8, 0});
+    return int(weights.size()) - 1;
+  };
+  auto add_mat = [&](const char* name, int32_t dt, int rows, int cols) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dt;
+    v.ndim = 2;
+    v.shape[0] = rows;
+    v.shape[1] = cols;
+    v.nbytes = flyx_dtype_is_lora_packed(dt) ? uint64_t(rows) * uint64_t(flyx_lora_packed_row_bytes(dt, cols))
+                                             : uint64_t(rows) * uint64_t(cols) * 2ull;
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+    return int(weights.size()) - 1;
+  };
+  auto add_vec = [&](const char* name, int n) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = FLYX_DT_F32;
+    v.ndim = 1;
+    v.shape[0] = n;
+    v.nbytes = uint64_t(n) * sizeof(float);
+    views.push_back(v);
+    weights.push_back(flyx_weight{&views.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+    return int(weights.size()) - 1;
+  };
+
+  const int w_norm = add_vec("attn_norm.weight", H);
+  const int w_qnorm = add_vec("attn_q_norm.weight", HD);
+  const int w_knorm = add_vec("attn_k_norm.weight", HD);
+  const int w_q = add_blk("attn_q.weight", FLYX_DT_GGML_Q4_K, Q, H);
+  const int w_q_fused = add_blk("attn_q_fused.weight", FLYX_DT_GGML_Q4_K, 2 * Q, H);
+  const int w_k = add_blk("attn_k.weight", FLYX_DT_GGML_Q4_K, KV, H);
+  const int w_v = add_blk("attn_v.weight", FLYX_DT_GGML_Q4_K, KV, H);
+  const int w_gate = add_blk("attn_gate.weight", FLYX_DT_GGML_IQ3_XXS, Q, H);
+  const int w_o = add_blk("attn_output.weight", FLYX_DT_GGML_Q4_K, H, Q);
+
+  flyx_state kv{};
+  kv.kind = FLYX_STATE_KV;
+  kv.layers = 1;
+  kv.n_kv = NKV;
+  kv.head_dim = HD;
+
+  auto make_attn = [&](int gate_mode, int rope_kind, int rot_dim) {
+    flyx_block blk{};
+    blk.kind = FLYX_BLOCK_ATTN;
+    flyx_attn_block& a = blk.attn;
+    a.hidden = H;
+    a.n_heads = NH;
+    a.n_kv = NKV;
+    a.head_dim = HD;
+    a.rot_dim = rot_dim;
+    a.gate = gate_mode;
+    a.theta = 10000.0;
+    a.norm = flyx_norm{w_norm, 0, 0.0, 1e-6};
+    a.q_norm = flyx_norm{w_qnorm, 0, 0.0, 1e-6};
+    a.k_norm = flyx_norm{w_knorm, 0, 0.0, 1e-6};
+    a.post_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.q = (gate_mode == FLYX_GATE_AFTER_Q || gate_mode == FLYX_GATE_PER_HEAD) ? w_q_fused : w_q;
+    a.k = w_k;
+    a.v = w_v;
+    a.o = w_o;
+    a.kv = 0;
+    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
+    a.index_q = a.index_k = a.index_state = a.index_w = -1;
+    a.index_q_norm = a.index_k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
+    a.index_q_in = a.index_k_out = flyx_vnorm{0, -1, -1, 0, 0.0, 0.0};
+    a.rope_kind = rope_kind;
+    a.gate_w = gate_mode == FLYX_GATE_SEPARATE ? w_gate : -1;
+    for (int i = 0; i < 4; ++i) a.lora[i] = flyx_lora{-1, -1, 0, 0.f, -1, -1, 0, 0};
+    a.gate_lora = flyx_lora{-1, -1, 0, 0.f, -1, -1, 0, 0};
+    return blk;
+  };
+  auto bind_attn = [&](flyx_block blk) -> AttnBlock {
+    flyx_model_desc desc{};
+    desc.hidden = H;
+    desc.vocab = 64;
+    desc.n_weights = int32_t(weights.size());
+    desc.weights = weights.data();
+    desc.n_states = 1;
+    desc.states = &kv;
+    desc.n_blocks = 1;
+    desc.blocks = &blk;
+    BackendOptions opts;
+    flyx_bmodel m(opts);
+    m.hidden = H;
+    const StateMap sm = bind_states(&m, desc);
+    WeightLoader loader(&m, desc);
+    SlabSink sink{};
+    sink.measure_only = true;
+    m.slab_sink = &sink;
+    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr, -1,
+                                    nullptr);
+    m.slab_sink = nullptr;
+    return std::get<AttnBlock>(bound);
+  };
+
+  // 1. Muse Glimmer separate gate (both sliding interleaved RoPE and global NoPE): q|k|v merge into one Q4_K run.
+  for (int rot : {HD, 0}) {
+    const AttnBlock a = bind_attn(make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, rot));
+    require(a.gate && a.separate_gate, "FLYX_GATE_SEPARATE sets gate and separate_gate");
+    require(a.w_in.blk.size() == 2 && a.w_in.blk[0].dtype == FLYX_DT_GGML_Q4_K && a.w_in.blk[0].rows == Q + 2 * KV &&
+                a.w_in.blk[1].dtype == FLYX_DT_GGML_IQ3_XXS && a.w_in.blk[1].rows == Q,
+            "FLYX_GATE_SEPARATE merges q|k|v into one Q4_K segment followed by IQ3_XXS gate (2 segments, not 3)");
+    require(a.k_off() == Q && a.v_off() == Q + KV && a.gate_off() == Q + 2 * KV && a.n_in() == 2 * Q + 2 * KV,
+            "FLYX_GATE_SEPARATE column offsets match [q | k | v | gate]");
+  }
+
+  // 2. Dense BF16 LoRA on FLYX_GATE_SEPARATE: upload order [q, k, v, gate, o] matches w_in.
+  {
+    flyx_block blk = make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, HD);
+    auto bf16_lora = [&](int r, int in_d, int out_d, float s) {
+      return flyx_lora{add_mat("a", FLYX_DT_BF16, r, in_d), add_mat("b", FLYX_DT_BF16, out_d, r), r, s, -1, -1, 0, 0};
+    };
+    blk.attn.lora[FLYX_LIN_Q] = bf16_lora(3, H, Q, 2.f);
+    blk.attn.lora[FLYX_LIN_V] = bf16_lora(16, H, KV, 0.5f);
+    blk.attn.gate_lora = bf16_lora(5, H, Q, 1.25f);
+    blk.attn.lora[FLYX_LIN_O] = bf16_lora(9, Q, H, 1.5f);
+    const AttnBlock a = bind_attn(blk);
+    require(!a.lora.packed && a.lora.n_in == 4 && a.lora.in_rank == 32 && a.lora.out_rank == 16 &&
+                a.out_lora_index() == 4,
+            "FLYX_GATE_SEPARATE dense LoRA totals");
+    require(a.lora.rank[0] == 8 && a.lora.rank[1] == 0 && a.lora.rank[2] == 16 && a.lora.rank[3] == 8 &&
+                a.lora.rank[4] == 16 && a.lora.u_off[0] == 0 && a.lora.u_off[1] == 8 && a.lora.u_off[2] == 8 &&
+                a.lora.u_off[3] == 24 && a.lora.scale[0] == 2.f && a.lora.scale[2] == 0.5f &&
+                a.lora.scale[3] == 1.25f && a.lora.scale[4] == 1.5f,
+            "FLYX_GATE_SEPARATE dense LoRA follows [q, k, v, gate, o] order");
+  }
+
+  // 3. Packed 4-bit + 8-bit LoRA on FLYX_GATE_SEPARATE: upload order [q, k, v, gate, o] matches w_in.
+  {
+    flyx_block blk = make_attn(FLYX_GATE_SEPARATE, FLYX_ROPE_INTERLEAVED, HD);
+    auto p48_lora = [&](int r4, int r8, int in_d, int out_d, float s) {
+      if (r4 == 0)
+        return flyx_lora{add_mat("a8", FLYX_DT_LORA_Q8_64, r8, in_d), add_mat("b8", FLYX_DT_LORA_Q8_64, r8, out_d), r8,
+                         s, -1, -1, 0, 0};
+      const int a4 = add_mat("a4", FLYX_DT_LORA_Q4_64, r4, in_d), b4 = add_mat("b4", FLYX_DT_LORA_Q4_64, r4, out_d);
+      if (r8 == 0) return flyx_lora{a4, b4, r4, s, -1, -1, 0, 0};
+      return flyx_lora{a4, b4, r4, s, add_mat("a8", FLYX_DT_LORA_Q8_64, r8, in_d),
+                       add_mat("b8", FLYX_DT_LORA_Q8_64, r8, out_d), r8, 0};
+    };
+    blk.attn.lora[FLYX_LIN_Q] = p48_lora(3, 1, H, Q, 2.f);
+    blk.attn.lora[FLYX_LIN_V] = p48_lora(0, 2, H, KV, 0.5f);
+    blk.attn.gate_lora = p48_lora(5, 0, H, Q, 1.25f);
+    blk.attn.lora[FLYX_LIN_O] = p48_lora(4, 1, Q, H, 1.5f);
+    const AttnBlock a = bind_attn(blk);
+    require(a.lora.packed && a.lora.n_in == 4 && a.lora.in_rank4 == 8 && a.lora.in_rank8 == 3 && a.lora.in_rank == 11 &&
+                a.lora.out_rank4 == 4 && a.lora.out_rank8 == 1 && a.out_lora_index() == 4,
+            "FLYX_GATE_SEPARATE packed LoRA totals");
+    require(a.lora.rank4[0] == 3 && a.lora.rank8[0] == 1 && a.lora.rank[1] == 0 && a.lora.rank4[2] == 0 &&
+                a.lora.rank8[2] == 2 && a.lora.rank4[3] == 5 && a.lora.rank8[3] == 0 && a.lora.u_off4[0] == 0 &&
+                a.lora.u_off4[1] == 3 && a.lora.u_off4[2] == 3 && a.lora.u_off4[3] == 3 && a.lora.u_off8[0] == 0 &&
+                a.lora.u_off8[1] == 1 && a.lora.u_off8[2] == 1 && a.lora.u_off8[3] == 3,
+            "FLYX_GATE_SEPARATE packed LoRA follows [q, k, v, gate, o] order");
+  }
+
+  // 4. Fused gate layouts (FLYX_GATE_AFTER_Q, FLYX_GATE_PER_HEAD) keep [q | gate | k | v] untouched.
+  for (int gm : {int(FLYX_GATE_AFTER_Q), int(FLYX_GATE_PER_HEAD)}) {
+    const AttnBlock a = bind_attn(make_attn(gm, FLYX_ROPE_PLAIN, HD));
+    require(a.gate && !a.separate_gate && a.w_in.blk.size() == 1 && a.w_in.blk[0].rows == 2 * Q + 2 * KV &&
+                a.k_off() == 2 * Q && a.v_off() == 2 * Q + KV && a.gate_off() == Q && a.n_in() == 2 * Q + 2 * KV,
+            "fused gate modes keep [q | gate | k | v] layout untouched");
+  }
+
+  // 5. Ungated attention and v_from_k offset invariants.
+  {
+    const AttnBlock a = bind_attn(make_attn(FLYX_GATE_NONE, FLYX_ROPE_PLAIN, HD));
+    require(!a.gate && !a.separate_gate && a.k_off() == Q && a.v_off() == Q + KV && a.n_in() == Q + 2 * KV,
+            "ungated attention offsets untouched");
+    AttnBlock sep_vfk = a;
+    sep_vfk.gate = true;
+    sep_vfk.separate_gate = true;
+    sep_vfk.v_from_k = true;
+    require(sep_vfk.k_off() == Q && sep_vfk.v_off() == Q && sep_vfk.gate_off() == Q + KV &&
+                sep_vfk.n_in() == 2 * Q + KV,
+            "separate gate + v_from_k offsets keep gate after k");
+  }
+}
+
 void held_labels() {
   Lin dense, fp4, q8, q4k, unbound;
   dense.w = reinterpret_cast<bf16*>(uintptr_t(16));  // only the pointers' presence is read
@@ -5179,6 +5539,13 @@ void env_aliases() {
     o.expert_hybrid = want ? 0 : 1;
     std::string err;
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
+  }
+  // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
+  // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
+  require(BackendOptions{}.ple_unpinned == -1, "ple_unpinned left to the open's placement by default");
+  for (const auto& [text, want] : {std::pair{"ple_unpinned=copy", 0}, std::pair{"ple_unpinned=file", 1}}) {
+    const BackendOptions o = resolved(text, {});
+    require(o.ple_unpinned == want && describe(o) == text, text);
   }
 
   // moe_nvfp4_rounds names the NVFP4 rounds' kernels; auto, the default, leaves them to the load
@@ -5328,12 +5695,146 @@ void env_aliases() {
     }
   }
 
+  // moe_down_half: default (-1), off (0), and 1|2|4 (when compiled across all half-capable types and row bands).
+  {
+    require(KernelOptions{}.moe_down_half == -1, "moe_down_half defaults to -1");
+    const BackendOptions def = resolved("moe_down_half=default", {});
+    require(def.kernels.moe_down_half == -1 && describe(def) == "defaults", "moe_down_half=default");
+    const BackendOptions off = resolved("moe_down_half=off", {});
+    require(off.kernels.moe_down_half == 0 && describe(off) == "moe_down_half=off", "moe_down_half=off");
+    const BackendOptions reset = resolved("moe_down_half=off,moe_down_half=default", {});
+    require(reset.kernels.moe_down_half == -1 && describe(reset) == "defaults", "moe_down_half reset to default");
+    for (const auto& [text, want] : {std::pair{"moe_down_half=1", 1}, std::pair{"moe_down_half=2", 2},
+                                     std::pair{"moe_down_half=4", 4}}) {
+      BackendOptions o;
+      std::string err;
+      const bool ok = parse_options(text, &o, &err);
+      bool all_compiled = true;
+      for (int dtype : kMoeDp4aHalfTypes)
+        for (int r : {1, 2}) all_compiled = all_compiled && moe_down_half_compiled(dtype, want, r);
+#if FLYX_TUNE_CANDIDATES
+      require(all_compiled && ok && o.kernels.moe_down_half == want && describe(o) == text,
+              (std::string(text) + ": " + err).c_str());
+#else
+      if (all_compiled)
+        require(ok && o.kernels.moe_down_half == want && describe(o) == text, (std::string(text) + ": " + err).c_str());
+      else
+        require(!ok && err.find("FLYX_TUNE_CANDIDATES=ON") != std::string::npos, (std::string(text) + ": " + err).c_str());
+#endif
+    }
+
+    // Synthetic MoeDownRule table lookup: K <= 512 half-warp selection, K > 512 fallback, moe_down_half=off skipping
+    // half-warp rules, default C = 2 preservation on 32-value tables-free types, and option override precedence.
+    constexpr int kInf = std::numeric_limits<int>::max();
+    constexpr int kOrig = tables::kMoeDp4aOriginal;
+    constexpr int kCfg2x2 = 4, kCfg4x1 = 5;
+    static_assert(FLYX_MOE_DP4A_COUNT > kCfg4x1, "synthetic configs assume standard moe_dp4a indices");
+    constexpr tables::MoeDownRule kSyn[] = {
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, 1, 512, -1, 2},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, 1, kInf, kCfg2x2, 0},
+        {0, FLYX_DT_GGML_IQ3_XXS, 1, kInf, kInf, kCfg4x1, 0},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, 256, -1, 1},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_Q4_K, 1, kInf, kInf, kCfg4x1, 0},
+        {0, FLYX_DT_GGML_Q4_0, 1, kInf, 512, -1, 4},
+        {0, FLYX_DT_GGML_Q4_0, 1, kInf, kInf, kOrig, 0},
+        {0, FLYX_DT_GGML_Q8_0, 1, 1, kInf, kCfg2x2, 0},
+        {0, FLYX_DT_GGML_Q8_0, 1, kInf, kInf, kOrig, 0},
+        {0, -1, 1, kInf, kInf, kOrig, 0},
+    };
+    constexpr size_t kSynN = sizeof(kSyn) / sizeof(kSyn[0]);
+    // IQ3_XXS: r=1 -> half2, r>=2 -> half4 at K<=512; K>512 falls back to 2x2 / 4x1; off skips half rules.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 513) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 1152) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 1152, true).cfg == kCfg2x2 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 1152, true).cfg == kCfg4x1 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 1, 512, false).cfg == kCfg2x2 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, false).cfg == kCfg4x1,
+            "moe_down synthetic IQ3_XXS half-warp + K>512 + off fallback");
+    // Q4_K: k_max=256 -> half1, k_max=512 -> half4, K>512 -> full-warp 4x1.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 256) == 1 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 513) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_K, 4, 512, false).cfg == kCfg4x1,
+            "moe_down synthetic Q4_K tiered k_max=256/512");
+    // Q4_0 (32-value tables-free): table half4 overrides default C=2 at K<=512, K>512 falls back to original.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 512) == 4 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 513) == 0 &&
+                moe_down_match_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q4_0, 4, 512, false).cfg == kOrig,
+            "moe_down synthetic Q4_0 half4 + original fallback");
+    // Q8_0: explicit r=1 full-warp 2x2 disables default half2; r>=2 original keeps default half2 at K<=512.
+    require(moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 1, 512) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 513) == 0 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_NVFP4, 1, 512) == 2 &&
+                moe_down_half_from_rules(kSyn, kSynN, 0, FLYX_DT_GGML_Q2_K, 1, 512) == 0,
+            "moe_down synthetic Q8_0 explicit full-warp vs default half2 preservation");
+    // Override precedence: default (-1), off (0), forced 1|2|4, forced moe_dp4a.
+    require(moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, false, kCfg4x1) == 4 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, 0, false, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, 0, false, kOrig) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, 1, false, kCfg4x1) == 1 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 513, 4, false, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, true, kOrig) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_IQ3_XXS, 8, 512, -1, true, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, -1, true, kOrig) == 2 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, -1, true, kCfg4x1) == 0 &&
+                moe_down_resolve_half(kSyn, kSynN, 0, FLYX_DT_GGML_Q8_0, 8, 512, 4, true, kCfg4x1) == 4,
+            "moe_down_resolve_half override precedence (default, off, 1|2|4, forced moe_dp4a, K>512)");
+
+    // Live generated tables: reachability and compile queries across all SKUs, buckets, types, rows, and K.
+    for (int c : {-1, 0, 3, 8})
+      for (int r : {1, 2}) require(!moe_down_half_compiled(FLYX_DT_GGML_Q8_0, c, r), "invalid half C not compiled");
+    for (int dtype : {FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_Q3_K, FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q4_1,
+                      FLYX_DT_GGML_Q5_1}) {
+      for (int c : {1, 2, 4})
+        for (int r : {1, 2}) require(!moe_down_half_compiled(dtype, c, r), "unsupported dtype never half-compiled");
+      require(moe_down_half(-1, dtype, 1, 512) == 0 && moe_down_half(-1, dtype, 8, 512) == 0,
+              "unsupported dtype resolves half=0");
+    }
+    for (int dtype : {FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_NVFP4})
+      for (int r : {1, 2})
+        require(moe_down_half_compiled(dtype, 2, r) && moe_down_half(-1, dtype, r, 512) == 2 &&
+                    moe_down_half(-1, dtype, r, 513) == 0,
+                "default-half types keep C=2 compiled and selected at K<=512, 0 at K>512");
+    for (int tuning = -1; tuning < tables::kSkuCount; ++tuning) {
+      const int tbl_arch = tuning < 0 ? 0 : tables::kSkuArch[tuning];
+      for (int dtype : kMoeDp4aHalfTypes) {
+        const int di = tables::ggml_type_index(dtype);
+        for (int r : {1, 2, 8, 16}) {
+          const int band = r == 1 ? 0 : 1;
+          for (int k : {128, 256, 512, 513, 1152}) {
+            const int cfg_dn = moe_down_dp4a(tuning, dtype, r, k);
+            const int half_c = moe_down_half(tuning, dtype, r, k);
+            require(cfg_dn >= 0 && cfg_dn < kMoeDp4aConfigCount, "moe_down_dp4a valid config index");
+            require(k <= tables::kMoeDownHalfMaxK || half_c == 0, "moe_down_half returns 0 for K > 512");
+            require(half_c == 0 || half_c == 1 || half_c == 2 || half_c == 4, "moe_down_half returns 0/1/2/4");
+            for (int b = 0; b < tables::kArchBucketCount; ++b) {
+              if (!tables::bucket_runs(b, tbl_arch)) continue;
+              require(di >= 0 && (tables::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn)) != 0,
+                      "kReachMoeDownDp4a covers every table moe_down full-warp rule");
+              if (half_c > 0)
+                require((tables::kReachMoeDownHalf[b][band][di] & (1u << half_c)) != 0,
+                        "kReachMoeDownHalf covers every table moe_down half-warp rule");
+            }
+          }
+        }
+      }
+    }
+  }
+
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=",
-                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
-                          "round_wide=64", "round_wide="}) {
+                          "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=", "moe_down_half=0",
+                          "moe_down_half=3", "moe_down_half=8", "moe_down_half=",
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "gdn_ahead_blocks=65",
+                          "gdn_ahead_blocks=-1", "gdn_ahead_blocks=", "mixer_ahead_blocks=65", "mixer_ahead_blocks=-1",
+                          "mixer_ahead_blocks=", "round_wide=24", "round_wide=0", "round_wide=64", "round_wide=",
+                          "ple_unpinned=1", "ple_unpinned="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
@@ -5621,10 +6122,21 @@ void resource_oom_and_retry() {
     const auto wr = flyx::plan::walk(man, wp);
     ManifestRequest req{};
     req.phase = ManifestPhase::decode, req.rows = 1, req.pass_rows = 1, req.round_rows = 1;
-    auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    auto flat3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    std::vector<uint64_t> probed(man.objects.size(), 0);
+    flyx_res_layout res_lay = flat3.make_layout();
+    res_lay.out_object_bytes = probed.data();
+    require(api->reserve_resources(m, &res_lay) == 0, "reserve tiny model for resource_oom_and_retry");
+    for (size_t i = 0; i < man.objects.size(); ++i)
+      if (probed[i] > 0) man.objects[i].bytes = probed[i];
+    for (auto& st : man.steps)
+      for (auto& u : st.uses)
+        if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+          u.bytes = probed[size_t(u.object)];
+    const auto wr2 = flyx::plan::walk(man, wp);
+    auto flat = flyx::plan::flatten_resource_plan(man, wr2, req, 0, nullptr, &wp, nullptr);
     const flyx_res_layout lay = flat.make_layout();
-    require(api->reserve_resources(m, &lay) == 0 && api->place_weights(m, &lay) == 0 &&
-                api->enter_decode(m, flat.c_pass()) == 0,
+    require(api->place_weights(m, &lay) == 0 && api->enter_decode(m, flat.c_pass()) == 0,
             "materialize tiny model for resource_oom_and_retry");
   }
 
@@ -5854,16 +6366,54 @@ void host_arena_hosted(const char* path) {
       mreq.expert_group = 1;
       mreq.speculation = false;
       const auto gm = model->generate_tree_manifest(mreq);
-      const auto& man = gm.manifest;
+      auto man = gm.manifest;
       require(!man.objects.empty(), (label + ": non-empty manifest").c_str());
       auto wp = flyx::plan::floor_plan(man);
       wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
       const auto wr = flyx::plan::walk(man, wp);
       const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
-      prefill_plan = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
+      std::vector<uint64_t> probed(man.objects.size(), 0);
+      {
+        auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
+        flyx_res_layout res_layout = flat3.make_layout();
+        res_layout.out_object_bytes = probed.data();
+        require(api->reserve_resources(m, &res_layout) == 0,
+                (label + ": reserve_resources: " + api->last_error()).c_str());
+      }
+      auto is_weight_kind = [](ObjectKind k) {
+        return k == ObjectKind::embed_weights || k == ObjectKind::dense_weights || k == ObjectKind::head_weights ||
+               k == ObjectKind::expert_group || k == ObjectKind::drafter_weights;
+      };
+      std::map<uint64_t, uint64_t> probed_by_key;
+      for (size_t i = 0; i < man.objects.size(); ++i) {
+        if (!is_weight_kind(man.objects[i].kind) || probed[i] == 0) continue;
+        const uint64_t k = man.objects[i].key
+                               ? man.objects[i].key
+                               : default_object_key(man.objects[i].kind, man.objects[i].owner, man.objects[i].part);
+        probed_by_key[k] = probed[i];
+      }
+      auto apply_probed = [&](ResourceManifest& rm) {
+        for (auto& o : rm.objects) {
+          if (!is_weight_kind(o.kind)) continue;
+          const uint64_t k = o.key ? o.key : default_object_key(o.kind, o.owner, o.part);
+          if (auto it = probed_by_key.find(k); it != probed_by_key.end()) o.bytes = it->second;
+        }
+        for (auto& st : rm.steps) {
+          for (auto& u : st.uses) {
+            if (u.object >= 0 && size_t(u.object) < rm.objects.size() && u.offset == 0 &&
+                is_weight_kind(rm.objects[size_t(u.object)].kind)) {
+              const auto& o = rm.objects[size_t(u.object)];
+              const uint64_t k = o.key ? o.key : default_object_key(o.kind, o.owner, o.part);
+              if (auto it = probed_by_key.find(k); it != probed_by_key.end()) u.bytes = it->second;
+            }
+          }
+        }
+      };
+      apply_probed(man);
+      const auto wr2 = flyx::plan::walk(man, wp);
+      const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
+      prefill_plan = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
       const flyx_res_layout pf_layout = prefill_plan.make_layout();
-      require(api->reserve_resources(m, &pf_layout) == 0,
-              (label + ": reserve_resources: " + api->last_error()).c_str());
       require(api->place_weights(m, &pf_layout) == 0,
               (label + ": place_weights: " + api->last_error()).c_str());
       require(api->enter_prefill(m, prefill_plan.c_pass()) == 0,
@@ -5871,7 +6421,8 @@ void host_arena_hosted(const char* path) {
       ManifestRequest dreq = mreq;
       dreq.phase = ManifestPhase::decode;
       dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
-      const auto dgm = model->generate_tree_manifest(dreq);
+      auto dgm = model->generate_tree_manifest(dreq);
+      apply_probed(dgm.manifest);
       auto dwp = flyx::plan::floor_plan(dgm.manifest);
       dwp.keep.assign(dgm.manifest.objects.size(), flyx::plan::Keep::resident);
       const auto dwr = flyx::plan::walk(dgm.manifest, dwp);
@@ -6172,9 +6723,10 @@ BackendOptions taken(const char* table, const char* text, int arch_cc) {
 }
 
 // What a GPU table sets in the options (take_table_counts), each count where no option gives it: its guessed experts
-// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks) and a wide round's launches
-// (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that runs it as its
-// architecture's; as the open settles them with a table named (resolve_tuning); and what the options' line says.
+// (guess_experts, prefetch_experts), its blocks that ask L2 ahead (ahead_blocks, gdn_ahead_blocks, mixer_ahead_blocks)
+// and a wide round's launches (blocks_round_wide, rel_round_wide_least); on the GPUs the table names, not on a GPU that
+// runs it as its architecture's; as the open settles them with a table named (resolve_tuning); and what the options'
+// line says.
 void tuning_table_counts() {
   // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
   require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
@@ -6201,6 +6753,41 @@ void tuning_table_counts() {
               describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
               describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
           "ahead_blocks given by option, and said where given");
+  // And its count for a gated delta net's output projection (gdn_ahead_blocks), apart from ahead_blocks: the RTX PRO
+  // 6000 Blackwell Server Edition's table names ahead_blocks alone, so it asks none ahead of that projection; the RTX
+  // 5090's asks from 8, a GPU that runs its table as its architecture's from none; an option given stands against
+  // either, and the options' line says it.
+  require(taken("rtxpro6000", nullptr, 0).kernels.ahead_blocks == 8 &&
+              taken("rtxpro6000", nullptr, 0).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtx5090", nullptr, 0).kernels.gdn_ahead_blocks == 8 &&
+              taken("rtx5090", nullptr, 120).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtxpro6000", "gdn_ahead_blocks=8", 0).kernels.gdn_ahead_blocks == 8 &&
+              taken("rtx5090", "gdn_ahead_blocks=0", 0).kernels.gdn_ahead_blocks == 0 &&
+              taken("rtx5090", "ahead_blocks=0", 0).kernels.gdn_ahead_blocks == 8,
+          "a table's count for a gated delta net's output projection: its own, apart from ahead_blocks");
+  require(!resolved(nullptr, {}).gdn_ahead_blocks_given && resolved(nullptr, {}).kernels.gdn_ahead_blocks == 0 &&
+              resolved("gdn_ahead_blocks=0", {}).gdn_ahead_blocks_given &&
+              resolved("gdn_ahead_blocks=64", {}).kernels.gdn_ahead_blocks == 64 &&
+              !resolved("gdn_ahead_blocks=8", {}).ahead_blocks_given &&
+              describe(resolved("gdn_ahead_blocks=0", {})) == "gdn_ahead_blocks=0",
+          "gdn_ahead_blocks given by option, and said where given");
+  // And its count for a gated delta net or attention block's input projection after a MoE block (mixer_ahead_blocks),
+  // apart from the other two: the RTX 5090's asks from 8, the Server Edition's (ahead_blocks alone) and a GPU that runs
+  // the RTX 5090's table as its architecture's from none; an option given stands against either, and the options'
+  // line says it.
+  require(taken("rtxpro6000", nullptr, 0).kernels.mixer_ahead_blocks == 0 &&
+              taken("rtx5090", nullptr, 0).kernels.mixer_ahead_blocks == 8 &&
+              taken("rtx5090", nullptr, 120).kernels.mixer_ahead_blocks == 0 &&
+              taken("rtxpro6000", "mixer_ahead_blocks=8", 0).kernels.mixer_ahead_blocks == 8 &&
+              taken("rtx5090", "mixer_ahead_blocks=0", 0).kernels.mixer_ahead_blocks == 0 &&
+              taken("rtx5090", "gdn_ahead_blocks=0", 0).kernels.mixer_ahead_blocks == 8,
+          "a table's count for a mixer's input projection: its own, apart from gdn_ahead_blocks");
+  require(!resolved(nullptr, {}).mixer_ahead_blocks_given && resolved(nullptr, {}).kernels.mixer_ahead_blocks == 0 &&
+              resolved("mixer_ahead_blocks=0", {}).mixer_ahead_blocks_given &&
+              resolved("mixer_ahead_blocks=64", {}).kernels.mixer_ahead_blocks == 64 &&
+              !resolved("mixer_ahead_blocks=8", {}).gdn_ahead_blocks_given &&
+              describe(resolved("mixer_ahead_blocks=0", {})) == "mixer_ahead_blocks=0",
+          "mixer_ahead_blocks given by option, and said where given");
   // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
   // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
   // the split kernel's rows (a release build, for code that runs no GPU table that names blocks_round_wide:
@@ -6239,18 +6826,25 @@ void tuning_table_counts() {
               (!wide_launch || wide(taken("rtx5090", "round_wide=32", 120)) == Wide{kRoundWideRows, 0}),
           "a wide round's table values: the GPUs the table names, no option given");
   // As open_model settles the options (resolve_tuning, then take_table_counts) with a table named:
-  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
-  // loaded code refuses its name: that table's cell is left out.
+  // the named table's counts, whichever GPU runs the test (and the blocks that ask a gated delta net's output
+  // projection, and a mixer's input projection, of L2 ahead: the RTX 5090's 8 / 8 and RTX 5070 Ti's 8 / 4, none under
+  // the Server Edition's table, which names ahead_blocks alone).
+  // A release build without a table's kernels for the loaded code refuses its name: that table's cell is left out.
   {
     struct Settled {
       const char* text;
       Wide wide;
+      int gdn_ahead, mixer_ahead;
     };
     int checked = 0, held = 0;
-    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}},
-                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}},
-                             Settled{"tuning=rtxpro6000ws", {16, 0}}, Settled{"tuning=rtx5090", {kRoundWideRows, 5}},
-                             Settled{"tuning=defaults", {16, 0}}}) {
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", {kRoundWideRows, 5}, 0, 0},
+                             Settled{"tuning=rtxpro6000,round_wide=16", {16, 5}, 0, 0},
+                             Settled{"tuning=rtxpro6000,gdn_ahead_blocks=8", {kRoundWideRows, 5}, 8, 0},
+                             Settled{"tuning=rtxpro6000,mixer_ahead_blocks=8", {kRoundWideRows, 5}, 0, 8},
+                             Settled{"tuning=rtxpro6000ws", {16, 0}, 0, 0},
+                             Settled{"tuning=rtx5090", {kRoundWideRows, 5}, 8, 8},
+                             Settled{"tuning=rtx5070ti", {kRoundWideRows, 0}, 8, 4},
+                             Settled{"tuning=defaults", {16, 0}, 0, 0}}) {
       BackendOptions o = resolved(c.text, {});
       std::string why;
       if (!resolve_tuning(&o, &why)) {
@@ -6259,7 +6853,8 @@ void tuning_table_counts() {
       }
       take_table_counts(&o);
       ++checked;
-      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide;
+      held += o.kernels.tuning_arch == 0 && wide(o) == c.wide && o.kernels.gdn_ahead_blocks == c.gdn_ahead &&
+              o.kernels.mixer_ahead_blocks == c.mixer_ahead;
     }
     require(checked > 0 && held == checked, "a named table's counts as the open settles them");
   }
@@ -6272,6 +6867,159 @@ void tuning_table_counts() {
   require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
               said.find("guess_k=") == std::string::npos,
           ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
+}
+
+// A round's side stream goes ahead of the stream it forks from (BackendOptions::side_ahead: at the device's greatest
+// priority, its graphs with their kernels' priorities, a MoE round's shared expert on it from the layer's input read)
+// on the GPUs whose own tables name it, the ones those rounds were timed on (the RTX 5090 and RTX 5070 Ti): no other
+// table names it, the tables that inherit the RTX 5090's take none, and neither does a GPU that runs a table as its
+// architecture's nor a GPU without a table, which keep the side stream at the default priority and the shared expert
+// after the routing.  An option given stands on any GPU, and the options' line says it.  create_side makes its stream
+// at the priority asked.
+void tuning_side_ahead() {
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_side_ahead(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": the side stream ahead on the GPUs it was timed on alone").c_str());
+    require(!gemm_tuning_side_ahead(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: the side stream not ahead").c_str());
+  }
+  require(!gemm_tuning_side_ahead(-1), "no table: the side stream not ahead");
+  struct Device {
+    const char* name;
+    int cc;
+    bool ahead;  // the GPU's own table names side_ahead
+  };
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070 Ti", 120, true},
+                          Device{"NVIDIA GeForce RTX 5080", 120, false}, Device{"NVIDIA GeForce RTX 5070", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
+                          Device{"An sm_120 GPU no table names", 120, false}, Device{"NVIDIA B200", 100, false},
+                          Device{"NVIDIA H100 80GB HBM3", 90, false}, Device{"NVIDIA GeForce RTX 4090", 89, false},
+                          Device{"NVIDIA GeForce RTX 3090", 86, false}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.side_ahead == d.ahead && !o.side_ahead_given &&
+                (describe(o).find("side_ahead=1") != std::string::npos) == d.ahead,
+            (std::string(d.name) + (d.ahead ? ": the side stream ahead, said" : ": the side stream not ahead")).c_str());
+    const BackendOptions off = settled_on(d.name, d.cc, "side_ahead=0"), on = settled_on(d.name, d.cc, "side_ahead=1");
+    require(off.side_ahead_given && !off.side_ahead && describe(off).find("side_ahead=0") != std::string::npos &&
+                on.side_ahead_given && on.side_ahead && describe(on).find("side_ahead=1") != std::string::npos,
+            (std::string(d.name) + ": option side_ahead stands, and is said").c_str());
+  }
+  int least = 0, greatest = 0;
+  CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+  for (const bool ahead : {false, true}) {
+    SideStream side;
+    create_side(&side, ahead);
+    int priority = 1;
+    const cudaError_t got = cudaStreamGetPriority(side.st, &priority);
+    destroy_side(side);
+    require(got == cudaSuccess && priority == (ahead ? greatest : 0),
+            ahead ? "create_side ahead: the device's greatest stream priority"
+                  : "create_side: the default stream priority (0)");
+  }
+}
+
+// Whether a MoE round's Hyper-Connection scatter reads its inputs but the routed experts' rows, and computes the shared
+// expert's gate, before it waits for their down projection (BackendOptions::scatter_ahead, hc_moe_scatter_rmsnorm's
+// inputs_ahead) is a schedule of the GPUs whose own tables name it, the ones their rounds were timed on (the RTX 5090
+// and RTX 5070 Ti): no other table names it, and the tables that inherit the RTX 5090's (the RTX PRO 6000 Blackwell's,
+// the RTX 5070's), a GPU that runs a table as its architecture's and a GPU without a table, with programmatic dependent
+// launches or without, read every input after the wait.  An option given stands on any GPU, a 0 against the table's
+// too, and the options' line says what a load runs.
+void tuning_scatter_ahead() {
+  require(!BackendOptions{}.scatter_ahead && !resolved(nullptr, {}).scatter_ahead_given,
+          "the options' own: the scatter's reads after its wait");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_scatter_ahead(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": the scatter's reads ahead of its wait on the GPUs it was timed on alone").c_str());
+    require(!gemm_tuning_scatter_ahead(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: the scatter's reads after its wait").c_str());
+  }
+  require(!gemm_tuning_scatter_ahead(-1), "no table: the scatter's reads after its wait");
+  struct Device {
+    const char* name;
+    int cc;
+    bool ahead;  // the GPU's own table names scatter_ahead
+  };
+  for (const Device& d : {Device{"NVIDIA GeForce RTX 5090", 120, true}, Device{"NVIDIA GeForce RTX 5070 Ti", 120, true},
+                          Device{"NVIDIA GeForce RTX 5070", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, false},
+                          Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, false},
+                          Device{"An sm_120 GPU no table names", 120, false},
+                          Device{"NVIDIA GeForce RTX 5080", 120, false},
+                          Device{"NVIDIA GeForce RTX 5060 Ti", 120, false}, Device{"NVIDIA B200", 100, false},
+                          Device{"NVIDIA H100 80GB HBM3", 90, false}, Device{"NVIDIA GeForce RTX 4090", 89, false},
+                          Device{"NVIDIA GeForce RTX 3090", 86, false}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.scatter_ahead == d.ahead && !o.scatter_ahead_given &&
+                (describe(o).find("scatter_ahead=1") != std::string::npos) == d.ahead,
+            (std::string(d.name) + (d.ahead ? ": the scatter's reads ahead of its wait, said"
+                                            : ": the scatter's reads after its wait"))
+                .c_str());
+    const BackendOptions off = settled_on(d.name, d.cc, "scatter_ahead=0");
+    const BackendOptions on = settled_on(d.name, d.cc, "scatter_ahead=1");
+    require(off.scatter_ahead_given && !off.scatter_ahead &&
+                describe(off).find("scatter_ahead=0") != std::string::npos && on.scatter_ahead_given &&
+                on.scatter_ahead && describe(on).find("scatter_ahead=1") != std::string::npos,
+            (std::string(d.name) + ": option scatter_ahead stands, and is said").c_str());
+  }
+  // The launch flags an inheriting table takes are no reason to take the schedule: pdl is the RTX 5090's on the RTX PRO
+  // 6000 Blackwell's table too, and its rounds still read after the wait.
+  const BackendOptions pro = taken("rtxpro6000", nullptr, 0);
+  require(gemm_tuning_pdl(pro.kernels.tuning) && !pro.scatter_ahead && taken("rtx5090", nullptr, 0).scatter_ahead &&
+              !taken("rtx5090", nullptr, 120).scatter_ahead && !taken(nullptr, nullptr, 0).scatter_ahead &&
+              taken(nullptr, "scatter_ahead=1", 0).scatter_ahead,
+          "scatter_ahead: the RTX 5090's table's own, not with pdl inherited, nor as an architecture's table");
+}
+
+// Whether a target's Q8_0 head is held as planes (option head_screen, head_planes.cuh) is a GPU's own table's
+// (gemm_tuning_head_screen, take_table_counts): the RTX 5090's and RTX 5070 Ti's, where their rounds were timed.  No
+// other table names it, so a GPU that runs the RTX 5090's table as its architecture's, the RTX PRO 6000 Blackwell and
+// a GPU without a table keep the head as the file lays it out; the option given stands on any GPU, a 0 against the
+// table's too; and the options' line says what a load runs.
+void tuning_head_screen() {
+  require(!BackendOptions{}.head_screen && !resolved(nullptr, {}).head_screen_given,
+          "the options' own: the head as the file lays it out");
+  require(gemm_tuning_head_screen(gemm_tuning_named("rtx5090")) &&
+              gemm_tuning_head_screen(gemm_tuning_named("rtx5070ti")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtx5080")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtxpro6000ws")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("rtx5070")) &&
+              !gemm_tuning_head_screen(gemm_tuning_named("h100sxm")) && !gemm_tuning_head_screen(-1),
+          "the tables' head_screen: the RTX 5090's and RTX 5070 Ti's alone");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions rtx5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+  require(rtx5090.kernels.tuning_arch == 0 && rtx5090.head_screen && rtx5070ti.kernels.tuning_arch == 0 &&
+              rtx5070ti.head_screen && unnamed.kernels.tuning == gemm_tuning_named("rtx5090") &&
+              unnamed.kernels.tuning_arch == 120 && !unnamed.head_screen && !pro.head_screen &&
+              !taken(nullptr, nullptr, 0).head_screen,
+          "a Q8_0 head held as planes on the RTX 5090 and RTX 5070 Ti, not on a GPU that runs a table as its "
+          "architecture's, the RTX PRO 6000 Blackwell or a GPU without a table");
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "head_screen=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "head_screen=1");
+  require(off.head_screen_given && !off.head_screen && on.head_screen_given && on.head_screen &&
+              taken(nullptr, "head_screen=1", 0).head_screen,
+          "head_screen given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("head_screen=1") != std::string::npos &&
+              describe(rtx5070ti).find("head_screen=1") != std::string::npos &&
+              describe(off).find("head_screen=0") != std::string::npos &&
+              describe(on).find("head_screen=1") != std::string::npos &&
+              describe(unnamed).find("head_screen") == std::string::npos,
+          ("head_screen in the options' line: where a table or the option sets it (" + said + ")").c_str());
 }
 
 // The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
@@ -6321,17 +7069,19 @@ void tuning_attn_far() {
     int cc;
     const char* table;  // null: none
     int arch;           // the compute capability it runs the table by; 0: by its name
+    bool defaults_line; // true where the table names no other describe()-visible counts/switches
   };
-  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0},
-                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120},
-                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0},
-                          Device{"NVIDIA B200", 100, nullptr, 0},
-                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0},
-                          Device{"NVIDIA L4", 89, "l4", 0},
-                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89},
-                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0},
-                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0},
-                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80}}) {
+  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0, true},
+                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120, true},
+                          Device{"NVIDIA GeForce RTX 5060 Ti", 120, "rtx5060ti", 0, true},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0, false},
+                          Device{"NVIDIA B200", 100, nullptr, 0, true},
+                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0, true},
+                          Device{"NVIDIA L4", 89, "l4", 0, true},
+                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89, true},
+                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0, true},
+                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0, true},
+                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80, true}}) {
     const BackendOptions o = settled_on(d.name, d.cc);
     require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
             (std::string(d.name) + ": the table it runs").c_str());
@@ -6339,8 +7089,11 @@ void tuning_attn_far() {
     int own_round = -1, own_pairs = -1;
     gemm_tuning_attn_far(o.kernels.tuning, &own_round, &own_pairs);
     const int pairs = d.arch ? 0 : own_pairs;
+    const std::string said = describe(o);
     require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == pairs &&
-                (pairs || describe(o) == "defaults"),
+                (d.defaults_line ? (pairs || said == "defaults")
+                                 : (said.find("attn_round_far") == std::string::npos &&
+                                    (pairs || said.find("attn_far_pairs") == std::string::npos))),
             (std::string(d.name) + ": no far tile on tensor cores, a prompt pass's far kernel by its own table alone")
                 .c_str());
     const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96,attn_far_pairs=4096");
@@ -6378,14 +7131,151 @@ void tuning_attn_far() {
           "a count of 1: every pass whose last row has a key beyond the bias extent");
 }
 
+// Whether draft_select_cands' partitioned selector reads a scanner's row over 4 threads, each with up to 16 loads in
+// flight (KernelOptions::select_loads16), is a GPU's own table's switch (gemm_tuning_select_loads16,
+// take_table_counts): the RTX 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the
+// RTX 5090's take none, and neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a
+// table: there a scanner's row is read on one thread of 2.  The option given stands on any GPU, a 0 against the
+// table's too, and the options' line says what a load runs.
+void tuning_select_loads16() {
+  require(!KernelOptions{}.select_loads16 && !resolved(nullptr, {}).select_loads16_given,
+          "the options' own: a scanner of the partitioned selector keeps 2 loads in flight");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_select_loads16(tuning) == (name == "rtx5090"),
+            ("table " + name + ": select_loads16 on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_select_loads16(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: no select_loads16").c_str());
+  }
+  require(!gemm_tuning_select_loads16(-1), "no table: no select_loads16");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  require(rtx5090.kernels.select_loads16 && taken("rtx5090", nullptr, 0).kernels.select_loads16 &&
+              !taken("rtx5090", nullptr, 120).kernels.select_loads16 && !unnamed.kernels.select_loads16 &&
+              !taken(nullptr, nullptr, 0).kernels.select_loads16,
+          "the RTX 5090: its table's select_loads16, as its own table alone");
+  for (const auto& [device, cc] :
+       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5070 Ti", 120},
+        std::pair{"NVIDIA GeForce RTX 5080", 120},
+        std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
+        std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89}, std::pair{"NVIDIA GeForce RTX 3090", 86},
+        std::pair{"NVIDIA A100-PCIE-40GB", 80}})
+    require(!settled_on(device, cc).kernels.select_loads16,
+            (std::string(device) + ": a scanner of the partitioned selector keeps 2 loads in flight").c_str());
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "select_loads16=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "select_loads16=1");
+  require(off.select_loads16_given && !off.kernels.select_loads16 && on.select_loads16_given &&
+              on.kernels.select_loads16 && taken(nullptr, "select_loads16=1", 0).kernels.select_loads16,
+          "select_loads16 given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("select_loads16=1") != std::string::npos &&
+              describe(off).find("select_loads16=0") != std::string::npos &&
+              describe(on).find("select_loads16=1") != std::string::npos &&
+              describe(unnamed).find("select_loads16") == std::string::npos,
+          ("select_loads16 in the options' line: where a table or the option sets it (" + said + ")").c_str());
+}
+
+// Whether a DFlash2 session holds its selector walk's table of scores (KernelOptions::selector_pairs, the table
+// flyx_seq::walk_pairs) is a GPU's own table's switch (gemm_tuning_selector_pairs, take_table_counts): the RTX
+// 5090's, the GPU it was timed on.  No other table names it, the tables that inherit the RTX 5090's (the RTX 5070's)
+// take none, and neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a table:
+// there the walk goes a step at a time.
+void tuning_selector_pairs() {
+  require(!KernelOptions{}.selector_pairs, "the options' own: the selector walk a step at a time");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_selector_pairs(tuning) == (name == "rtx5090"),
+            ("table " + name + ": selector_pairs on the GPU it was timed on alone").c_str());
+    require(!gemm_tuning_selector_pairs(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: no selector_pairs").c_str());
+  }
+  require(!gemm_tuning_selector_pairs(-1), "no table: no selector_pairs");
+  require(settled_on("NVIDIA GeForce RTX 5090", 120).kernels.selector_pairs &&
+              taken("rtx5090", nullptr, 0).kernels.selector_pairs &&
+              !taken("rtx5090", nullptr, 120).kernels.selector_pairs &&
+              !taken(nullptr, nullptr, 0).kernels.selector_pairs,
+          "the RTX 5090: its table's selector_pairs, as its own table alone");
+  for (const auto& [device, cc] :
+       {std::pair{"An sm_120 GPU no table names", 120}, std::pair{"NVIDIA GeForce RTX 5070", 120},
+        std::pair{"NVIDIA GeForce RTX 5080", 120}, std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120},
+        std::pair{"NVIDIA B200", 100}, std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89},
+        std::pair{"NVIDIA GeForce RTX 3090", 86}, std::pair{"NVIDIA A100-PCIE-40GB", 80}})
+    require(!settled_on(device, cc).kernels.selector_pairs,
+            (std::string(device) + ": the selector walk a step at a time").c_str());
+}
+
+// Whether a drafted round's context step on the rows kept runs beside its drafting (KernelOptions::context_beside,
+// kept_context) is a GPU's own table's switch (gemm_tuning_context_beside, take_table_counts): the RTX 5090's and
+// RTX 5070 Ti's, the GPUs it was timed on.  No other table names it, the tables that inherit the RTX 5090's take none,
+// and neither does a GPU that runs the RTX 5090's table as its architecture's nor one without a table: there the step
+// runs ahead of the drafting.  The option given stands on any GPU, a 0 against the table's too, and the options' line
+// says what a load runs.
+void tuning_context_beside() {
+  require(!KernelOptions{}.context_beside && !resolved(nullptr, {}).context_beside_given,
+          "the options' own: the context step ahead of the drafting");
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    require(gemm_tuning_context_beside(tuning) == (name == "rtx5090" || name == "rtx5070ti"),
+            ("table " + name + ": context_beside on the GPUs it was timed on alone").c_str());
+    require(!gemm_tuning_context_beside(own_table_of(tuning, 120)),
+            ("table " + name + " as an architecture's: no context_beside").c_str());
+  }
+  require(!gemm_tuning_context_beside(-1), "no table: no context_beside");
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions rtx5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120);
+  const BackendOptions unnamed = settled_on("An sm_120 GPU no table names", 120);
+  require(rtx5090.kernels.context_beside && taken("rtx5090", nullptr, 0).kernels.context_beside &&
+              !taken("rtx5090", nullptr, 120).kernels.context_beside && rtx5070ti.kernels.context_beside &&
+              taken("rtx5070ti", nullptr, 0).kernels.context_beside &&
+              !taken("rtx5070ti", nullptr, 120).kernels.context_beside && !unnamed.kernels.context_beside &&
+              !taken(nullptr, nullptr, 0).kernels.context_beside,
+          "the RTX 5090 and RTX 5070 Ti: their tables' context_beside, as their own tables alone");
+  for (const auto& [device, cc] :
+       {std::pair{"NVIDIA GeForce RTX 5070", 120}, std::pair{"NVIDIA GeForce RTX 5080", 120},
+        std::pair{"NVIDIA RTX PRO 6000 Blackwell Server Edition", 120}, std::pair{"NVIDIA B200", 100},
+        std::pair{"NVIDIA H100 80GB HBM3", 90}, std::pair{"NVIDIA L4", 89}, std::pair{"NVIDIA GeForce RTX 3090", 86},
+        std::pair{"NVIDIA A100-PCIE-40GB", 80}})
+    require(!settled_on(device, cc).kernels.context_beside,
+            (std::string(device) + ": the context step ahead of the drafting").c_str());
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "context_beside=0");
+  const BackendOptions off_5070ti = settled_on("NVIDIA GeForce RTX 5070 Ti", 120, "context_beside=0");
+  const BackendOptions on = settled_on("An sm_120 GPU no table names", 120, "context_beside=1");
+  require(off.context_beside_given && !off.kernels.context_beside && off_5070ti.context_beside_given &&
+              !off_5070ti.kernels.context_beside && on.context_beside_given && on.kernels.context_beside &&
+              taken(nullptr, "context_beside=1", 0).kernels.context_beside,
+          "context_beside given: it stands against any table's");
+  const std::string said = describe(rtx5090);
+  require(said.find("context_beside=1") != std::string::npos &&
+              describe(rtx5070ti).find("context_beside=1") != std::string::npos &&
+              describe(off).find("context_beside=0") != std::string::npos &&
+              describe(off_5070ti).find("context_beside=0") != std::string::npos &&
+              describe(on).find("context_beside=1") != std::string::npos &&
+              describe(unnamed).find("context_beside") == std::string::npos,
+          ("context_beside in the options' line: where a table or the option sets it (" + said + ")").c_str());
+}
+
 // A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
 // rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
 // cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), the options' own counts of guessed
-// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
-// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the prompt-pass kernel's block
-// is a KV head's group with 64 rows of each head, as on a GPU without a table), the options' own launches of a wide
-// round (blocks_round_wide, rel_round_wide_least).  The RTX 5090 itself, by its name, takes each of them from the
-// same table.
+// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks, gdn_ahead_blocks,
+// mixer_ahead_blocks), the kernel's rule for the loop gate's outputs (loop_gate_two, loop_gate_four), no
+// [[rel_flash_block]] entry (the prompt-pass kernel's block is a KV head's group with 64 rows of each head, as on a
+// GPU without a table), the options' own launches of a wide round (blocks_round_wide, rel_round_wide_least), a draft
+// selector's scanner on one thread of 2 (select_loads16), the DFlash2 selector walk a step at a time (selector_pairs),
+// the context step ahead of the drafting (context_beside).  The RTX 5090 itself, by its name, takes each of them from
+// the same table.
 void tuning_unlisted_device() {
   const int table = gemm_tuning_named("rtx5090");
   const KernelOptions own;  // the options' defaults
@@ -6405,13 +7295,24 @@ void tuning_unlisted_device() {
               unlisted.kernels.prefetch_k == own.prefetch_k,
           "an unlisted GPU: the options' own counts of guessed experts");
   // the blocks that ask L2 ahead
-  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks,
+  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks &&
+              named.kernels.gdn_ahead_blocks == 8 && unlisted.kernels.gdn_ahead_blocks == own.gdn_ahead_blocks &&
+              named.kernels.mixer_ahead_blocks == 8 && unlisted.kernels.mixer_ahead_blocks == own.mixer_ahead_blocks,
           "an unlisted GPU: no block asks L2 ahead");
   // the loop gate's outputs
   require(unlisted.kernels.loop_gate_two == 0 && unlisted.kernels.loop_gate_four == 0,
           "an unlisted GPU: no count for the loop gate's outputs");
   require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
           "the RTX 5090: its table's counts for the loop gate's outputs");
+  // the partitioned draft selector's threads a scanner and their loads in flight
+  require(named.kernels.select_loads16 && !unlisted.kernels.select_loads16,
+          "an unlisted GPU: a draft selector's scanner on one thread of 2; the RTX 5090: its table's 4 threads of 16");
+  // the selector walk's table of scores
+  require(named.kernels.selector_pairs && !unlisted.kernels.selector_pairs,
+          "an unlisted GPU: the selector walk a step at a time; the RTX 5090: its table's selector_pairs");
+  // the context step beside the drafting
+  require(named.kernels.context_beside && !unlisted.kernels.context_beside,
+          "an unlisted GPU: the context step ahead of the drafting; the RTX 5090: its table's context_beside");
   // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
   // launch_rel_flash asks it, of the table the GPU runs and of the launch's own: the table has the entry (0: a head
   // a block), an unlisted GPU does not take it (1: a pass of 4,096 rows on a sliding-window layer and on a
@@ -6427,6 +7328,10 @@ void tuning_unlisted_device() {
                   block(unlisted.kernels, fp8, window) == 1,
               "an unlisted GPU: no [[rel_flash_block]] entry of the table it runs (the group's block of 64 rows)");
     }
+  const BackendOptions rtx5080 = settled_on("NVIDIA GeForce RTX 5080", 120);
+  for (bool fp8 : {false, true})
+    require(block(rtx5080.kernels, fp8, 0) == 0 && rtx5080.kernels.attn_far_pairs == 0,
+            "the RTX 5080: its table's [[rel_flash_block]] entries, a head a block, and no far kernel");
   // (Every own-table key and rule list of the tables is held here, `named` against `unlisted`.)
   // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
   // row and KV head
@@ -6442,7 +7347,8 @@ void tuning_unlisted_device() {
     require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
                 o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
                 o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
-                o.kernels.ahead_blocks == own.ahead_blocks,
+                o.kernels.ahead_blocks == own.ahead_blocks && o.kernels.gdn_ahead_blocks == own.gdn_ahead_blocks &&
+                o.kernels.mixer_ahead_blocks == own.mixer_ahead_blocks,
             (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
   }
 }
@@ -6586,6 +7492,23 @@ void probe_out_of_memory() {
   require(fail_exception(std::runtime_error("a kernel: an illegal address"), "test: ") == FLYX_ERR_DEVICE &&
               device_lost(),
           "an error the context keeps at both waits: FLYX_ERR_DEVICE, latched");
+}
+
+// A publish that left a weight with no copy to read (DeviceStateLost) latches FLYX_ERR_DEVICE as a failed context
+// does, on a device that answers every wait: the GPU holds no plan's contents, so a later call is refused with the
+// first error's message, not tried on them.
+void probe_device_state_lost() {
+  struct Guard {
+    ~Guard() { device_lost_for_test(-1); }
+  } guard;
+  device_lost_for_test(0);
+  const int rc = fail_exception(DeviceStateLost("paged publish: a mapping refused, after the switch"), "test: ");
+  require(rc == FLYX_ERR_DEVICE && device_lost() && g_error.find("restart flyx") != std::string::npos &&
+              g_error.find("a mapping refused") != std::string::npos,
+          "a lost device state: FLYX_ERR_DEVICE, latched, the message naming the first error and the restart");
+  const std::string first = g_error;
+  require(fail_exception(OutOfDeviceMemory("a later refusal"), "test: ") == FLYX_ERR_DEVICE && g_error == first,
+          "a later failure: the first error's message");
 }
 
 // Context-fatal CUDA error codes (including cudaErrorInvalidAddressSpace=717 and cudaErrorInvalidPc=718) must not be
@@ -7405,6 +8328,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_limits();
     bf16_pass_rules();
     q8_0_pass_rules();
+    round_rules_own();
     mxfp4_pass_needs();
     moe_stage_views();
     latent_mxfp4_stage_bounded();
@@ -7417,8 +8341,14 @@ int main(int argc, char** argv) {
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();
+    tuning_head_screen();
     tuning_unlisted_device();
+    tuning_select_loads16();
+    tuning_selector_pairs();
+    tuning_context_beside();
     tuning_table_counts();
+    tuning_side_ahead();
+    tuning_scatter_ahead();
     drafter_dimensions();
     clustered_assistant_head();
     sign_head_widths();
@@ -7472,6 +8402,7 @@ int main(int argc, char** argv) {
     packed_drafter(false);
     packed_drafter(true);
     native_nvfp4_head();
+    separate_gate_qkv_packing();
     tuning_loop_gate();
     held_labels();
     env_aliases();
@@ -7481,6 +8412,7 @@ int main(int argc, char** argv) {
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
+    probe_device_state_lost();
     probe_capability_failure_and_incomplete_disk_record();
     hybrid_scratch_matches_pool();
     per_cache_nonuniform_kv();

@@ -91,6 +91,7 @@ struct Args {
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
+  int solve_quote_threads = 0; // solve-plan --quote-threads N (0: the engine's count)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -114,7 +115,9 @@ constexpr int kPromptSetMaxNew = 512;
                "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"
                "                       Preview a fresh prefill with the runtime planner and export its JSON plan.\n"
                "                       Optional constraints: --max-sub-rows N, --solve-order lbl|pbp,\n"
-               "                       --solve-pass-rows N, --solve-sub-rows N.\n"
+               "                       --solve-pass-rows N, --solve-sub-rows N.  --quote-threads N: the threads\n"
+               "                       a quote computes its passes on (default: as many as the CPU pools keep\n"
+               "                       busy; every count gives the same plan).\n"
                "       flyx serve [MODEL] [options]   (the HTTP API; flyx serve --help lists its options)\n"
                "       flyx --version\n"
                "  MODEL                a .gguf or .flyx file, or a Hugging Face name (org/name:QUANT), fetched into\n"
@@ -259,6 +262,8 @@ Args parse(int argc, char** argv) {
         bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
+    else if (a.cmd == "solve-plan" && s == "--quote-threads")
+      a.solve_quote_threads = apps::whole_flag("--quote-threads", next(), 1, INT_MAX);
     else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
@@ -753,14 +758,7 @@ ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_e
   return {b.rounds - a.rounds, b.pinned + b.hits - a.pinned - a.hits, b.fills - a.fills, b.mapped - a.mapped};
 }
 
-// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
-// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
-// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
-// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
-// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
-// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
-// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
-// record still has the prompts before it, and the error.
+// What both kinds of bench record start with.
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
@@ -769,16 +767,23 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
                            {"device", std::string(e.device().name)},
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
+                           {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},
                            {"round_ms", e.round_ms()},
-                           {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(e, "before")}};
   return record;
 }
 
+// bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
+// token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
+// the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was, the
+// drafts it verified] (the ring's, as `run --rounds` writes them; the round an index into the record's "rounds",
+// "widths" and "round_drafters" (-1: plain decoding's), -1 a lookup round) and when the host had it ("trace_ms",
+// milliseconds after the prefill's token), for scoring the answers and counting rounds the way other implementations
+// count theirs and for a round's time by what it was (bench/ab/rounds_by_kind.py).  When a prompt fails to run, the
+// record still has the prompts before it, and the error.
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
   if (!in) return std::fprintf(stderr, "error: cannot read %s\n", a.prompts.c_str()), 1;
@@ -988,10 +993,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
-                                   {"plan", nullptr},
-                                   {"plan_changes", nlohmann::json::array()},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
-                                   {"forced_shape", nullptr},  // Keep the bench JSON schema stable.
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -1058,8 +1060,7 @@ int cmd_bench(const Args& a) {
                                  {"drafter_rounds", res.drafter_rounds},
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds},
-                                 {"plan_changes", nlohmann::json::array()}});
+                                 {"lookup_rounds", res.lookup_rounds}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
@@ -1080,29 +1081,104 @@ int cmd_bench(const Args& a) {
   return 0;
 }
 
-int cmd_capture(const Args& a) {
-  auto split_csv = [](const std::string& csv) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= csv.size()) {
-      const size_t comma = csv.find(',', pos);
-      const size_t end = comma == std::string::npos ? csv.size() : comma;
-      std::string item = csv.substr(pos, end - pos);
-      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
-      if (!item.empty()) out.push_back(std::move(item));
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return out;
-  };
-  auto parse_i32 = [](const std::string& s, int32_t* out) {
-    long long v = 0;
-    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
-    *out = static_cast<int32_t>(v);
-    return true;
-  };
+std::vector<std::string> split_csv(const std::string& csv) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= csv.size()) {
+    const size_t comma = csv.find(',', pos);
+    const size_t end = comma == std::string::npos ? csv.size() : comma;
+    std::string item = csv.substr(pos, end - pos);
+    while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+    while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+    if (!item.empty()) out.push_back(std::move(item));
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
 
+bool parse_i32(const std::string& s, int32_t* out) {
+  long long v = 0;
+  if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
+  *out = static_cast<int32_t>(v);
+  return true;
+}
+
+int parse_csv_tokens(const std::string& csv, const char* flag, std::vector<int32_t>* out) {
+  for (const std::string& t : split_csv(csv)) {
+    int32_t id = 0;
+    if (!parse_i32(t, &id) || id < 0) {
+      std::fprintf(stderr, "error: invalid %s entry '%s'\n", flag, t.c_str());
+      return 2;
+    }
+    out->push_back(id);
+  }
+  if (out->empty()) {
+    std::fprintf(stderr, "error: %s must be non-empty\n", flag);
+    return 2;
+  }
+  return 0;
+}
+
+int build_prefill_request(const Args& a, Request* rq) {
+  rq->split_output = false;
+  rq->prefix_reuse = !a.cap_no_prefix_reuse;
+  rq->chat_options = a.chat_options;
+  rq->gen.prefill_only = true;
+  rq->gen.max_new_tokens = 0;
+
+  std::string err;
+  if (!a.cap_tokens.empty()) {
+    rq->chat = false;
+    if (const int rc = parse_csv_tokens(a.cap_tokens, "--tokens", &rq->tokens); rc != 0) return rc;
+  } else if (!a.cap_messages.empty()) {
+    rq->chat = true;
+    std::ifstream mf(os::to_path(a.cap_messages));
+    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
+    const ojson jm = ojson::parse(mf, nullptr, false);
+    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
+      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
+    }
+    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq->messages, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq->tools, &err)) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+    if (!a.cap_tools.empty()) {
+      std::ifstream tf(os::to_path(a.cap_tools));
+      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
+      const ojson jt = ojson::parse(tf, nullptr, false);
+      if (jt.is_discarded() || !tools_from_openai(jt, &rq->tools, &err)) {
+        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
+      }
+    }
+  } else {
+    rq->chat = a.chat;
+    if (a.chat) rq->messages = {msg("user", a.prompt)};
+    else rq->text = a.prompt;
+  }
+  return 0;
+}
+
+int run_prefill_command(const Args& a, const Request& rq, GenerateResult* res,
+                        std::unique_ptr<Engine>* eng_out = nullptr) {
+  auto e = load(a);
+  {
+    Session s(e.get());
+    std::string err;
+    if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    PreparedRequest p = prepare(*e, s, rq, false);
+    p.gen.on_prefill = prefill_progress();
+    if (generate(s, p.gen, TextSink(), res, &err) != 0) {
+      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
+    }
+  }
+  if (eng_out) *eng_out = std::move(e);
+  return 0;
+}
+
+int cmd_capture(const Args& a) {
   std::vector<int32_t> layers;
   for (const std::string& tok : split_csv(a.cap_layers)) {
     const size_t dash = tok.find('-', 1);
@@ -1176,65 +1252,11 @@ int cmd_capture(const Args& a) {
   }
 
   Request rq;
-  rq.split_output = false;
-  rq.prefix_reuse = !a.cap_no_prefix_reuse;
-  rq.chat_options = a.chat_options;
-  rq.gen.prefill_only = true;
-  rq.gen.max_new_tokens = 0;
-
-  std::string err;
-  if (!a.cap_tokens.empty()) {
-    rq.chat = false;
-    for (const std::string& t : split_csv(a.cap_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      rq.tokens.push_back(id);
-    }
-    if (rq.tokens.empty()) {
-      std::fprintf(stderr, "error: --tokens must be non-empty\n");
-      return 2;
-    }
-  } else if (!a.cap_messages.empty()) {
-    rq.chat = true;
-    std::ifstream mf(os::to_path(a.cap_messages));
-    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
-    const ojson jm = ojson::parse(mf, nullptr, false);
-    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
-      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
-    }
-    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (!a.cap_tools.empty()) {
-      std::ifstream tf(os::to_path(a.cap_tools));
-      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
-      const ojson jt = ojson::parse(tf, nullptr, false);
-      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
-        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
-      }
-    }
-  } else {
-    rq.chat = a.chat;
-    if (a.chat) rq.messages = {msg("user", a.prompt)};
-    else rq.text = a.prompt;
-  }
+  if (const int rc = build_prefill_request(a, &rq); rc != 0) return rc;
   rq.capture = std::move(spec);
 
-  auto e = load(a);
-  Session s(e.get());
-  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  PreparedRequest p = prepare(*e, s, rq, false);
-  p.gen.on_prefill = prefill_progress();
   GenerateResult res;
-  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
-    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  }
+  if (const int rc = run_prefill_command(a, rq, &res); rc != 0) return rc;
   if (!res.capture) return std::fprintf(stderr, "error: activation capture produced no result\n"), 1;
 
   const ActivationCapturePlan& plan = *res.capture;
@@ -1250,7 +1272,7 @@ int cmd_capture(const Args& a) {
   meta["positions"] = ojson(plan.positions).dump();
   meta["model"] = a.model;
   meta["lora"] = a.engine.lora_file;
-  std::string bytes;
+  std::string bytes, err;
   if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &bytes, &err)) {
     return std::fprintf(stderr, "error: %s\n", err.empty() ? "failed to serialize safetensors" : err.c_str()), 1;
   }
@@ -1266,89 +1288,15 @@ int cmd_capture(const Args& a) {
 }
 
 int cmd_score(const Args& a) {
-  auto split_csv = [](const std::string& csv) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (pos <= csv.size()) {
-      const size_t comma = csv.find(',', pos);
-      const size_t end = comma == std::string::npos ? csv.size() : comma;
-      std::string item = csv.substr(pos, end - pos);
-      while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
-      while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
-      if (!item.empty()) out.push_back(std::move(item));
-      if (comma == std::string::npos) break;
-      pos = comma + 1;
-    }
-    return out;
-  };
-  auto parse_i32 = [](const std::string& s, int32_t* out) {
-    long long v = 0;
-    if (!apps::parse_whole(s, INT32_MIN, INT32_MAX, &v)) return false;
-    *out = static_cast<int32_t>(v);
-    return true;
-  };
-
   Request rq;
-  rq.split_output = false;
-  rq.prefix_reuse = !a.cap_no_prefix_reuse;
-  rq.chat_options = a.chat_options;
-  rq.gen.prefill_only = true;
-  rq.gen.max_new_tokens = 0;
-
-  std::string err;
-  if (!a.cap_tokens.empty()) {
-    rq.chat = false;
-    for (const std::string& t : split_csv(a.cap_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      rq.tokens.push_back(id);
-    }
-    if (rq.tokens.empty()) return std::fprintf(stderr, "error: --tokens must be non-empty\n"), 2;
-  } else if (!a.cap_messages.empty()) {
-    rq.chat = true;
-    std::ifstream mf(os::to_path(a.cap_messages));
-    if (!mf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_messages.c_str()), 1;
-    const ojson jm = ojson::parse(mf, nullptr, false);
-    if (jm.is_discarded() || (!jm.is_array() && (!jm.is_object() || !jm.contains("messages")))) {
-      return std::fprintf(stderr, "error: %s is not valid messages JSON\n", a.cap_messages.c_str()), 1;
-    }
-    if (!messages_from_openai(jm.is_object() ? jm["messages"] : jm, &rq.messages, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (jm.is_object() && jm.contains("tools") && !tools_from_openai(jm["tools"], &rq.tools, &err)) {
-      return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-    }
-    if (!a.cap_tools.empty()) {
-      std::ifstream tf(os::to_path(a.cap_tools));
-      if (!tf) return std::fprintf(stderr, "error: cannot read %s\n", a.cap_tools.c_str()), 1;
-      const ojson jt = ojson::parse(tf, nullptr, false);
-      if (jt.is_discarded() || !tools_from_openai(jt, &rq.tools, &err)) {
-        return std::fprintf(stderr, "error: %s\n", err.empty() ? "invalid tools JSON" : err.c_str()), 1;
-      }
-    }
-  } else {
-    rq.chat = a.chat;
-    if (a.chat) rq.messages = {msg("user", a.prompt)};
-    else rq.text = a.prompt;
-  }
+  if (const int rc = build_prefill_request(a, &rq); rc != 0) return rc;
 
   ScoreSpec spec;
   spec.top_logprobs = a.score_top_logprobs;
   spec.no_prefix_reuse = a.cap_no_prefix_reuse;
   if (!a.score_cont_tokens.empty()) {
     std::vector<int32_t> c;
-    for (const std::string& t : split_csv(a.score_cont_tokens)) {
-      int32_t id = 0;
-      if (!parse_i32(t, &id) || id < 0) {
-        std::fprintf(stderr, "error: invalid --continuation-tokens entry '%s'\n", t.c_str());
-        return 2;
-      }
-      c.push_back(id);
-    }
-    if (c.empty()) return std::fprintf(stderr, "error: --continuation-tokens must be non-empty\n"), 2;
+    if (const int rc = parse_csv_tokens(a.score_cont_tokens, "--continuation-tokens", &c); rc != 0) return rc;
     spec.continuations.push_back(std::move(c));
   } else {
     if (a.score_continuation.empty()) return std::fprintf(stderr, "error: --continuation must be non-empty\n"), 2;
@@ -1356,15 +1304,9 @@ int cmd_score(const Args& a) {
   }
   rq.score = std::move(spec);
 
-  auto e = load(a);
-  Session s(e.get());
-  if (!s.init(&err)) return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  PreparedRequest p = prepare(*e, s, rq, false);
-  p.gen.on_prefill = prefill_progress();
+  std::unique_ptr<Engine> e;
   GenerateResult res;
-  if (generate(s, p.gen, TextSink(), &res, &err) != 0) {
-    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
-  }
+  if (const int rc = run_prefill_command(a, rq, &res, &e); rc != 0) return rc;
   if (!res.score || res.score->results.empty()) return std::fprintf(stderr, "error: score produced no result\n"), 1;
 
   const ScoreResult& sr = *res.score;
@@ -1493,6 +1435,7 @@ int cmd_solve_plan(const Args& a) {
   }
   exec::PrefillPreview preview;
   preview.max_sub_rows = a.solve_max_sub_rows;
+  preview.quote_threads = a.solve_quote_threads;
   if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
     plan::HandPlanShape sh;
     sh.rows = a.solve_rows;
@@ -1558,11 +1501,11 @@ int cmd_solve_plan(const Args& a) {
   std::fprintf(stderr,
                "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
                "ttft=%.1f ms (move_in=%.1f pass=%.1f return_to_decode=%.1f) | "
-               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB\n",
+               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB | solved in %.1f ms\n",
                pass, sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
                solved.walk_plan.pull_ahead, solved.walk_plan.stage_ahead, solved.total_cost_ms, solved.move_in_ms,
                solved.exec_ms, solved.move_to_decode_ms, double(solved.held_peak_bytes) / (1 << 20),
-               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20));
+               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20), step.plan_ms);
   const auto name = a.solve_plan_name.empty() ? "solved-" + std::to_string(sh.rows) : a.solve_plan_name;
   plan::HandPlan hand;
   std::string json, err;
@@ -1611,7 +1554,7 @@ int run_command(int argc, char** argv) {
   }
   if (called_as(argv[0], "flyx-server")) return flyx::server::run(argc, argv);
   // Double-clicking flyx.exe in Windows Explorer starts with no arguments in a console of its own:
-  // launch the server (which opens the web dashboard) instead of flashing usage text and exiting.
+  // launch the server (which opens the native flyx-ui console) instead of flashing usage text and exiting.
   if (argc == 1 && flyx::os::owns_console()) return flyx::server::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return flyx::server::run(argc - 1, argv + 1);
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);

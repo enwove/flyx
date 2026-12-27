@@ -287,7 +287,7 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
     // an unaligned multi-slice cut): sync live KV/ShortConv pointers to ObjectTable's active backing (shared pool if
     // pool-resident, fixed VA otherwise) before mapping any unmapped ranges directly (bind_kv.h).
     sync_paged_kv_pointers(m_, seq_);
-    direct_kv_ = ensure_direct_kv_mapped(m_, seq_, st_, int64_t(seq_->position) + int64_t(pass_rows_));
+    (void)ensure_direct_kv_mapped(m_, seq_, st_, int64_t(seq_->position) + int64_t(pass_rows_));
     // Its workspace in the sequence's own memory where it keeps one for passes this wide (bound_pass_rows sized it for
     // any one pass of as many rows): a prompt pass on the bound decode layout, and as well a calibration pass on the
     // load's scratch sequence or an unaligned cut of no more rows.  A layer-major pass maps its sub-passes' from the

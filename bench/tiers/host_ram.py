@@ -2,9 +2,9 @@
 """The --ram-reserve that leaves flyx R/2 GiB of this machine's RAM: what a machine of R GiB gives it (run_tiers.sh
 fit, speed with CARD, verify).
 
-    python3 bench/tiers/host_ram.py R    prints "--ram-reserve GB"; exit 3 (nothing printed) where this machine has
-                                         less than R/2 GiB available, 1 where its memory could not be read, 2 for
-                                         an R that is no positive number
+    python3 bench/tiers/host_ram.py R    prints "--ram-reserve GB"; exit 3 where this machine has less than R/2 GiB
+                                         available, 1 where its memory could not be read, 2 for an R that is no
+                                         positive number
 
 flyx's room in RAM, for the layers it streams and (--kv-ram auto) the K/V after them, is the available memory less
 --ram-reserve (core/plan/host_keep.cpp host_room_for). Available is read as flyx reads it for pinned memory
@@ -154,6 +154,7 @@ def main(argv):
         return 2
     reserve = ram_reserve(r_gib, *argv[1:3])
     if reserve is None:
+        print(f"less than {r_gib / 2:g} GiB of RAM available", file=sys.stderr)
         return SHORT
     print(f"--ram-reserve {reserve:.2f}")
     return 0

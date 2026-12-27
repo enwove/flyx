@@ -19,8 +19,6 @@
 // REPS (300): the replays timed.  SC_CLUSTER: option sc_cluster (the options' 8).
 #include <cstdio>
 #include <cstdlib>
-#include <sstream>
-#include <string>
 #include <vector>
 
 #include "bench/microbench/bench.cuh"
@@ -54,7 +52,7 @@ struct Visit {
 };
 
 struct Bench {
-  MoeBenchBuffers mem;
+  Buffers mem;
   cudaStream_t st = nullptr, side = nullptr;  // side: the L2 requests beside the round's stream, as a round forks them
   cudaEvent_t fork = nullptr, join = nullptr;
   DevParams* P[kMaxRows];
@@ -74,10 +72,10 @@ struct Bench {
     CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
     for (int i = 0; i < kMaxRows; ++i) P[i] = mem.zeroed<DevParams>(1);
-    post_raw = rand_f(mem, size_t(kMaxRows) * kH, 11, -1.f, 2.f);
-    x[0] = rand_f(mem, size_t(kMaxRows) * kH, 12, -1.f, 2.f);
-    x[1] = rand_f(mem, size_t(kMaxRows) * kH, 13, -1.f, 2.f);
-    bank = rand_f(mem, size_t(kBank + 1) * kMaxRows * kH, 14, -1.f, 2.f);
+    post_raw = mem.floats(size_t(kMaxRows) * kH, 11, -1.f, 2.f);
+    x[0] = mem.floats(size_t(kMaxRows) * kH, 12, -1.f, 2.f);
+    x[1] = mem.floats(size_t(kMaxRows) * kH, 13, -1.f, 2.f);
+    bank = mem.floats(size_t(kBank + 1) * kMaxRows * kH, 14, -1.f, 2.f);
     mix = mem.zeroed<float>(size_t(kQueries) * kMaxRows * kH);
     norm_y = mem.zeroed<float>(size_t(kMaxRows) * kH);
     msc.q8_a = mem.zeroed<int8_t>(size_t(kMaxRows) * kH);
@@ -89,12 +87,12 @@ struct Bench {
     for (int v = 0; v < kVisits; ++v) {
       Visit q{};
       const uint32_t seed = 100u + 16u * uint32_t(v);
-      q.conv_w = rand_f(mem, size_t(kH) * kConv, seed, -0.3f, 0.6f);
-      q.queries = rand_f(mem, size_t(kQueries) * kH, seed + 1, -0.5f, 1.f);
-      q.norm_w = rand_f(mem, kH, seed + 2, 0.5f, 1.f);
+      q.conv_w = mem.floats(size_t(kH) * kConv, seed, -0.3f, 0.6f);
+      q.queries = mem.floats(size_t(kQueries) * kH, seed + 1, -0.5f, 1.f);
+      q.norm_w = mem.floats(kH, seed + 2, 0.5f, 1.f);
       q.host.resize(kMaxRows);
       for (int i = 0; i < kMaxRows; ++i) {
-        q.win[i] = rand_f(mem, FLYX_ROUND_SLOTS * kWinStride, seed + 3 + uint32_t(i), -0.5f, 1.f);
+        q.win[i] = mem.floats(FLYX_ROUND_SLOTS * kWinStride, seed + 3 + uint32_t(i), -0.5f, 1.f);
         q.replay[i] = mem.zeroed<float>(kGdnReplaySlots * (i ? size_t(kChannels) : kReplayStride));
         RelSeq& e = q.host[size_t(i)];
         e.P = P[i];
@@ -110,17 +108,12 @@ struct Bench {
       visits.push_back(q);
     }
     // The projections' weights, more sets than L2 holds.
-    const BlockLayout l = blocks_layout(FLYX_DT_GGML_Q8_0);
-    const size_t bytes = size_t(columns) * kH / l.values * (l.stride + 2 * l.scales);
+    const size_t bytes = block_bytes(FLYX_DT_GGML_Q8_0, columns, kH);
     for (size_t c = 0; c < (512ull << 20) / bytes + 1; ++c) {
       std::vector<BlockMat> w;
       for (int i = 0; i < kRuns; ++i) {
-        const size_t blocks = size_t(kWidths[i]) * kH / l.values;
-        uint8_t* data = mem.zeroed<uint8_t>(blocks * l.stride);
-        uint16_t* scales = mem.zeroed<uint16_t>(blocks * l.scales);
-        k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + uint32_t(c) + 977u * uint32_t(i), 0, 0);
-        k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c) + 977u * uint32_t(i));
-        w.push_back({data, scales, FLYX_DT_GGML_Q8_0, kWidths[i], true});
+        w.push_back(block_matrix(mem, FLYX_DT_GGML_Q8_0, kWidths[i], kH, uint32_t(c) + 977u * uint32_t(i)));
+        w.back().q8 = true;
       }
       weights.push_back(w);
     }
@@ -203,13 +196,7 @@ struct Bench {
 
 void bench_sublayer(int argc, char** argv) {
   header();
-  std::vector<int> row_counts;
-  if (argc > 2) {
-    std::stringstream in(argv[2]);
-    for (std::string part; std::getline(in, part, ',');) row_counts.push_back(std::atoi(part.c_str()));
-  } else {
-    row_counts = {1, 2, 4, 8, 16};
-  }
+  const std::vector<int> row_counts = ints(arg_or(argc, argv, 2, "1,2,4,8,16"));
   const int flush_mb = argc > 3 ? std::atoi(argv[3]) : 12;
   const int reps = argc > 4 ? std::atoi(argv[4]) : 300;
   const int warm = argc > 5 ? std::atoi(argv[5]) : 0;

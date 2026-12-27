@@ -131,6 +131,23 @@ void PagePool::ask_holder(size_t need_bytes, VmmStats* stats) {
   if (give) give(need_bytes, stats);
 }
 
+uint64_t PagePool::create_one_locked(VmmStats* stats) {
+  if (cap_bytes_ < std::numeric_limits<size_t>::max() && created_bytes_ + granule_ > cap_bytes_) {
+    const std::string detail = "paged pool cap reached (" + std::to_string(cap_bytes_) + " B, need +" +
+                               std::to_string(granule_) + " B)";
+    if (host_) throw OutOfHostMemory(detail);
+    throw OutOfDeviceMemory(detail);
+  }
+  const auto t0 = vmm::Clock::now();
+  const uint64_t h = vmm::create(granule_, host_, device_);
+  if (stats) {
+    stats->create_calls += 1;
+    stats->create_ms += vmm::elapsed_ms(t0);
+  }
+  created_bytes_ += granule_;
+  return h;
+}
+
 void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmStats* stats) {
   if (!out) throw std::invalid_argument("paged PagePool::acquire_granules: null output");
   if (count == 0) return;
@@ -169,21 +186,8 @@ void PagePool::acquire_granules(size_t count, std::vector<uint64_t>* out, VmmSta
 
     // 3. Create physical handles for any remaining granules.
     while (taken.size() < count) {
-      if (cap_bytes_ < std::numeric_limits<size_t>::max() && created_bytes_ + granule_ > cap_bytes_) {
-        const std::string detail = "paged pool cap reached (" + std::to_string(cap_bytes_) + " B, need +" +
-                                   std::to_string(granule_) + " B)";
-        if (host_) throw OutOfHostMemory(detail);
-        throw OutOfDeviceMemory(detail);
-      }
-      const auto t0 = vmm::Clock::now();
-      const uint64_t h = vmm::create(granule_, host_, device_);
-      if (stats) {
-        stats->create_calls += 1;
-        stats->create_ms += vmm::elapsed_ms(t0);
-      }
-      created_bytes_ += granule_;
+      taken.push_back(create_one_locked(stats));
       newly_created += granule_;
-      taken.push_back(h);
     }
   } catch (...) {
     for (uint64_t h : taken) {
@@ -286,6 +290,24 @@ void PagePool::prewarm(size_t bytes, VmmStats* stats) {
       free_.push_back(h);
       free_bytes_ += granule_;
       created_bytes_ += granule_;
+      newly_created += granule_;
+    }
+  } catch (...) {
+    if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
+    throw;
+  }
+  if (newly_created > 0) notify_delta_locked(int64_t(newly_created));
+}
+
+void PagePool::reserve_idle(size_t bytes, VmmStats* stats) {
+  const size_t want = vmm::round_up(bytes, granule_);
+  ask_holder(want, stats);  // held granules before new ones, as acquire_granules takes them
+  std::lock_guard<std::mutex> lock(mu_);
+  size_t newly_created = 0;
+  try {
+    while (free_bytes_ < want) {
+      free_.push_back(create_one_locked(stats));
+      free_bytes_ += granule_;
       newly_created += granule_;
     }
   } catch (...) {

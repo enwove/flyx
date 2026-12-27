@@ -9,27 +9,24 @@
 
 namespace flyx::cuda::paged {
 
-bool has_paged_row_results(const flyx_bmodel* m) {
+namespace {
+
+bool has_active_object_class(const flyx_bmodel* m, ObjectClass kind) {
   if (!m || !m->paged) return false;
-  if ((m->paged->active_classes_mask() & object_class_bit(ObjectClass::row_result)) == 0) return false;
+  if ((m->paged->active_classes_mask() & object_class_bit(kind)) == 0) return false;
   const auto& objs = m->paged->objects();
   for (size_t id = 0; id < objs.size(); ++id) {
     const auto& rec = objs.get(int(id));
-    if (rec.active && rec.kind == ObjectClass::row_result) return true;
+    if (rec.active && rec.kind == kind) return true;
   }
   return false;
 }
 
-bool has_paged_feature_taps(const flyx_bmodel* m) {
-  if (!m || !m->paged) return false;
-  if ((m->paged->active_classes_mask() & object_class_bit(ObjectClass::feature_tap)) == 0) return false;
-  const auto& objs = m->paged->objects();
-  for (size_t id = 0; id < objs.size(); ++id) {
-    const auto& rec = objs.get(int(id));
-    if (rec.active && rec.kind == ObjectClass::feature_tap) return true;
-  }
-  return false;
-}
+}  // namespace
+
+bool has_paged_row_results(const flyx_bmodel* m) { return has_active_object_class(m, ObjectClass::row_result); }
+
+bool has_paged_feature_taps(const flyx_bmodel* m) { return has_active_object_class(m, ObjectClass::feature_tap); }
 
 float* resolve_live_row_ptr(const ObjectTable& objs, int tid, size_t slice_offset_bytes, size_t slice_bytes,
                             const char* role) {

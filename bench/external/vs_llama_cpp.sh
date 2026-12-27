@@ -10,7 +10,7 @@
 #
 # Expects: llama.cpp built with CUDA in $LLAMA (llama-bench, llama-server),
 # a BF16 GGUF of Qwen3.5-4B made by llama.cpp's own converter (MTP head
-# included), our model files, and ~6000- and ~500-token prompt files.
+# included) and our model files.
 #   python $LLAMA/convert_hf_to_gguf.py ~/models/Qwen3.5-4B --outtype bf16 \
 #       --outfile ~/models/gguf/qwen35-4b-bf16.gguf
 #   $LLAMA/build/bin/llama-quantize ~/models/gguf/qwen35-4b-bf16.gguf ~/models/gguf/qwen35-4b-nvfp4.gguf NVFP4
@@ -23,8 +23,8 @@ MODEL=${MODEL:-$HOME/models/qwen35-4b.flyx}
 MODEL_NVFP4=${MODEL_NVFP4:-$HOME/models/qwen35-4b-nvfp4.flyx}
 GGUF_DIR=$(dirname "$GGUF")
 BIN=${BIN:-$HOME/flyx-build/bin}
-LONG=${LONG:-$HOME/long.txt}      # ~6000 tokens
-SHORT=${SHORT:-$HOME/p512.txt}    # ~500 tokens
+LONG=${LONG:-bench/prompts/long.txt}    # ~6000 tokens
+SHORT=${SHORT:-bench/prompts/p512.txt}  # ~500 tokens
 PORT=${PORT:-18090}
 OUT=${OUT:-${TMPDIR:-/tmp}/flyx-vs-llama}
 
@@ -80,8 +80,8 @@ for n in 2 3 4 6; do serve "mtp, $n drafts" --spec-type draft-mtp --spec-draft-n
 ours() {  # a model file: decode (plain, MTP, DFlash2) on the same prompts, then prefill
   echo "## flyx $(basename "$1"): bench (same prompts)"
   "$BIN/flyx" bench "$1" -n 256 --no-spec
-  FLYX_DRAFTER=mtp "$BIN/flyx" bench "$1" -n 256
-  FLYX_DRAFTER=dflash2 "$BIN/flyx" bench "$1" -n 256
+  "$BIN/flyx" bench "$1" -n 256 --drafter mtp
+  "$BIN/flyx" bench "$1" -n 256 --drafter dflash2
   echo "## flyx $(basename "$1"): prefill"
   for f in "$SHORT" "$LONG"; do
     for i in 1 2 3; do

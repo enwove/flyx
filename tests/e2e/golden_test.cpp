@@ -2952,11 +2952,17 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
 // tokens the same with the taps kept and without, over plain rounds that keep more rows than the taps hold, drafted
 // rounds after them, two rounds in flight, rounds of two sequences (launch_batch) on kept rows, a rewind into the last
 // round, a checkpoint restored and a prompt continued; and a prompt continued under a prefill plan that streams the
-// drafter's weights, which have no device pages outside its steps (its publish settles the rows kept).
+// drafter's weights, which have no device pages outside its steps (its publish settles the rows kept).  The same
+// script for the fold a drafted round leaves to the next (CUDA: Pass::fold_ahead, backend option fold_ahead=0 folds
+// in the round): every value those of each round folding its own.  And for the context step on the rows kept beside
+// the drafting (CUDA: backend option context_beside=1, a DFlash2 drafter's whose context projections take 8-bit inputs,
+// draft_weights=q8; a DSpine drafter's step runs ahead whatever the option): every value those of the step ahead of
+// the drafting (context_beside=0) on the same weights.
 void kept_taps_like_each_round(const std::string& model, const std::vector<int32_t>& prompt) {
   // Widths chosen every round (-1): the plain round's plan beside the drafted ones.
   auto kept = make(model, "cuda", true, g_block, KvFormat::binary16, "", false, 1024, -1);
   auto each = make(model, "cuda", true, g_block, KvFormat::binary16, "kept_taps=0", false, 1024, -1);
+  auto folded = make(model, "cuda", true, g_block, KvFormat::binary16, "fold_ahead=0", false, 1024, -1);
   auto kept_rows = [](Engine* e) {
     flyx_backend_abilities ab{};
     check(flyx_backend_query_abilities(e->api(), e->bmodel(), &ab) == 0, "kept taps: the backend's abilities");
@@ -2964,13 +2970,20 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
   };
   const int rows = kept_rows(kept.get());
   const std::vector<int>& widths = kept->widths();
+  const std::vector<bool>& trees = kept->round_trees();
   const size_t n = widths.size();
-  size_t plain = n, drafted = n;  // the plain round's plan and the widest drafted one
+  size_t plain = n, drafted = n;  // the plain round's plan and the widest chain drafted one
+  std::vector<size_t> chain_plans;
   for (size_t i = 0; i < n; ++i) {
     if (widths[i] == 0) plain = i;
-    else if (drafted == n || widths[i] > widths[drafted]) drafted = i;
+    else if (!trees[i]) {
+      chain_plans.push_back(i);
+      if (drafted == n || widths[i] > widths[drafted]) drafted = i;
+    }
   }
-  if (rows <= 0 || kept_rows(each.get()) != 0 || plain == n || drafted == n || widths != each->widths()) {
+  std::sort(chain_plans.begin(), chain_plans.end(), [&](size_t a, size_t b) { return widths[a] < widths[b]; });
+  if (rows <= 0 || kept_rows(each.get()) != 0 || plain == n || drafted == n || chain_plans.empty() ||
+      widths != each->widths() || trees != each->round_trees()) {
     check(false, "kept taps: " + std::to_string(rows) + " rows kept, " + std::to_string(kept_rows(each.get())) +
                      " with kept_taps=0, " + std::to_string(n) + " round plans (" +
                      std::string(plain == n ? "no" : "a") + " plain one, " + std::string(drafted == n ? "no" : "a") +
@@ -3018,6 +3031,24 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
     // past the rows the taps hold, then drafted
     ok = ok && rounds(drafted, 1) && rounds(plain, rows + 6) && rounds(drafted, 2) && rounds(plain, 5) &&
          rounds(drafted, 1);
+    // width transitions across all chain drafted plans (e.g. w15 -> w7 -> w3 -> w0 -> w3 -> w7 -> w15), steady-state
+    // narrow replay, active-span settle_kept flushes (< FLYX_MAX_ROWS and > FLYX_MAX_ROWS with remainder), and
+    // two-in-flight shrink/grow transitions
+    const size_t narrow = chain_plans.front();
+    const size_t mid = chain_plans[chain_plans.size() / 2];
+    for (size_t k = chain_plans.size(); ok && k-- > 0;) ok = rounds(chain_plans[k], 1);
+    ok = ok && rounds(plain, 1);
+    for (size_t plan : chain_plans) ok = ok && rounds(plan, 1);
+    ok = ok && rounds(narrow, 2);
+    if (chain_plans.size() >= 3) ok = ok && rounds(mid, 2);
+    ok = ok && rounds(plain, 3) && rounds(narrow, 1);
+    ok = ok && rounds(plain, 21) && rounds(narrow, 1);
+    ok = ok && launch(drafted) && launch(narrow) && read() && read();
+    ok = ok && launch(narrow) && launch(drafted) && read() && read();
+    if (chain_plans.size() >= 3) {
+      ok = ok && launch(drafted) && launch(mid) && read() && read();
+      ok = ok && launch(mid) && launch(narrow) && read() && read();
+    }
     // two in flight, either order
     ok = ok && launch(plain) && launch(drafted) && read() && read() && launch(drafted) && launch(plain) && read() &&
          read();
@@ -3045,7 +3076,7 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
       const int32_t pos = int32_t(stream.size()) - 2;
       out.push_back(api->rewind(s.seq(), pos, stream[size_t(pos)]));
       stream.resize(size_t(pos) + 1);
-      ok = out.back() == 1 && rounds(drafted, 2) && rounds(plain, 4) && rounds(drafted, 1);
+      ok = out.back() == 1 && rounds(drafted, 2) && rounds(plain, 4) && rounds(drafted, 1) && rounds(narrow, 1);
     }
     // a checkpoint, rounds past it, its restore
     if (ok) {
@@ -3059,7 +3090,8 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
         ok = out.back() == at && rounds(drafted, 1) && rounds(plain, 20) && rounds(drafted, 1);
       }
     }
-    // a prompt continued after kept rows
+    // a prompt continued after kept rows (non-multiple-of-16 eager settle_kept flush)
+    if (ok) ok = rounds(plain, 19);
     if (ok) {
       stream.insert(stream.end(), prompt.begin(), prompt.begin() + std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)));
       const std::vector<int32_t> more(stream.end() - std::ptrdiff_t(std::min<size_t>(prompt.size(), 6)) - 1,
@@ -3074,12 +3106,46 @@ void kept_taps_like_each_round(const std::string& model, const std::vector<int32
     if (!ok) out.push_back(-1);
     return out;
   };
-  int with_kept = 0, with_each = 0;
-  const std::vector<int64_t> a = script(kept.get(), &with_kept), b = script(each.get(), &with_each);
+  int with_kept = 0, with_each = 0, with_folded = 0;
+  const std::vector<int64_t> a = script(kept.get(), &with_kept), b = script(each.get(), &with_each),
+                             c = script(folded.get(), &with_folded);
   check(!a.empty() && a.back() != -1 && a == b && with_kept > 10,
         "kept taps: " + std::to_string(with_kept) + " drafted rounds, their drafts, confidences and tokens those of " +
             "every round's context step (" + std::to_string(a.size()) + " values against " +
             std::to_string(b.size()) + ")");
+  check(!a.empty() && a.back() != -1 && a == c,
+        "fold ahead: " + std::to_string(with_kept) + " drafted rounds, their drafts, confidences and tokens those of " +
+            "every round folding its own (" + std::to_string(a.size()) + " values against " +
+            std::to_string(c.size()) + ")");
+  {
+    auto beside = make(model, "cuda", true, g_block, KvFormat::binary16, "context_beside=1", false, 1024, -1);
+    auto ahead = make(model, "cuda", true, g_block, KvFormat::binary16, "context_beside=0", false, 1024, -1);
+    int with_beside = 0, with_ahead = 0;
+    const bool plans = beside->widths() == widths && beside->round_trees() == trees && ahead->widths() == widths &&
+                       ahead->round_trees() == trees;
+    const std::vector<int64_t> d = plans ? script(beside.get(), &with_beside) : std::vector<int64_t>{},
+                               e = plans ? script(ahead.get(), &with_ahead) : std::vector<int64_t>{};
+    check(plans && !d.empty() && d.back() != -1 && d == e && d == b && with_beside > 10,
+          "context beside: " + std::to_string(with_beside) + " drafted rounds on native drafter weights, their drafts, " +
+              "confidences and tokens those of the step ahead of the drafting and kept_taps=0 (" +
+              std::to_string(d.size()) + " values against " + std::to_string(e.size()) +
+              (plans ? ")" : "; other round plans)"));
+  }
+  {
+    auto beside = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=1", false,
+                       1024, -1);
+    auto ahead = make(model, "cuda", true, g_block, KvFormat::binary16, "draft_weights=q8,context_beside=0", false,
+                      1024, -1);
+    int with_beside = 0, with_ahead = 0;
+    const bool plans = beside->widths() == widths && beside->round_trees() == trees && ahead->widths() == widths &&
+                       ahead->round_trees() == trees;
+    const std::vector<int64_t> d = plans ? script(beside.get(), &with_beside) : std::vector<int64_t>{},
+                               e = plans ? script(ahead.get(), &with_ahead) : std::vector<int64_t>{};
+    check(plans && !d.empty() && d.back() != -1 && d == e && with_beside > 10,
+          "context beside: " + std::to_string(with_beside) + " drafted rounds on Q8_0 drafter weights, their drafts, " +
+              "confidences and tokens those of the step ahead of the drafting (" + std::to_string(d.size()) +
+              " values against " + std::to_string(e.size()) + (plans ? ")" : "; other round plans)"));
+  }
   const json streamed_drafter = json::array({{{"kind", "drafter_weights"}, {"keep", "streamed"}}});
   auto continued = [&](Engine* e) {
     Session s(e);
@@ -5006,22 +5072,37 @@ int main(int argc, char** argv) {
     // recurs makes rounds take their drafts from where it appeared before;
     // its rounds verify them with no drafter run, up to 15 at once.  MTP,
     // DFlash2 and no drafter with lookup still give plain decoding's tokens,
-    // greedy and sampled.
+    // greedy and sampled: with the lookup rounds the chooser rates worth their
+    // cost (on cpu_ref how many pay follows the CPU's measured round costs:
+    // none in a loaded ctest run, a dozen in a run alone), and with every
+    // proposal a lookup round whatever the costs say.
     {
       auto mtp_l = make(model, backend, true, "mtp", KvFormat::binary16, "", true);
       auto spec_l = make(model, backend, true, g_block, KvFormat::binary16, "", true);
       auto plain_l = make(model, backend, true, "none", KvFormat::binary16, "", true);  // no drafter: lookup rounds only
       std::vector<int32_t> twice = prompt;  // a prompt that repeats itself
       twice.insert(twice.end(), prompt.begin(), prompt.end());
+      // A session that looks up every proposal: its chooser configured as the generation configures it (core/exec/
+      // generation.cpp), but for its lookup rounds' costs `least`, the least a round may cost (kept until the session
+      // ends): a lookup round pays wherever the sequence holds a proposal, whatever the CPU's load.
+      auto look_up_every_proposal = [](Engine* e, Session& s, const std::vector<double>& least) {
+        std::vector<int> chains(size_t(std::max(e->model().drafters(), 0)));
+        for (size_t d = 0; d < chains.size(); ++d) chains[d] = e->model().block_drafts(int(d));
+        s.rounds().configure(&e->widths(), &e->round_drafters(), &e->round_ms(), &e->lookup_widths(),
+                             &e->round_trunks(), &least, &e->adaptive_checkpoints(), &e->round_ms_per_token(),
+                             e->round_ms_at(), e->round_tokens(), e->round_costs(), nullptr, &chains);
+      };
       for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
         const std::string mode = sp_cfg.temperature > 0 ? "sampled" : "greedy";
-        auto run = [&](Engine* e, int* lookups) {
+        auto run = [&](Engine* e, int* lookups, bool every_proposal = false) {
           GenerateRequest rq;
           rq.prompt = twice;
           rq.max_new_tokens = 64;
           rq.sampling = sp_cfg;
+          const std::vector<double> least(e->lookup_widths().size(), SpecController::kLeastMs);
           Session s(e);
           init_checked(s);
+          if (every_proposal) look_up_every_proposal(e, s, least);
           std::vector<int32_t> toks;
           GenerateResult res;
           if (generate(s, rq, [&](std::string_view, const int32_t* t, int nt) {
@@ -5032,20 +5113,32 @@ int main(int argc, char** argv) {
           if (lookups) *lookups = res.lookup_rounds;
           return toks;
         };
-        int lm = 0, ls = 0, lp = 0;
+        int lm = 0, ls = 0, lp = 0, em = 0, es = 0, ep = 0;
         const auto ref = run(plain.get(), nullptr), a = run(mtp_l.get(), &lm), b = run(spec_l.get(), &ls),
-                   c = run(plain_l.get(), &lp);
-        if (lm + ls + lp == 0) std::printf("       plain: %s\n", str(ref, 64).c_str());
-        check(a == ref && b == ref && c == ref && (mode == "sampled" || (lm > 0 && ls > 0 && lp > 0)),
-              "lookup drafts (" + mode + "): MTP, DFlash2 and no drafter == plain (" + std::to_string(lm) + ", " +
-                  std::to_string(ls) + ", " + std::to_string(lp) + " lookup rounds)");
+                   c = run(plain_l.get(), &lp), ea = run(mtp_l.get(), &em, true), eb = run(spec_l.get(), &es, true),
+                   ec = run(plain_l.get(), &ep, true);
+        const std::string counts = std::to_string(lm) + ", " + std::to_string(ls) + ", " + std::to_string(lp) +
+                                   " lookup rounds rated worth it; " + std::to_string(em) + ", " +
+                                   std::to_string(es) + ", " + std::to_string(ep) + " with every proposal looked up";
+        if (em + es + ep == 0) std::printf("       plain: %s\n", str(ref, 64).c_str());
+        check(a == ref && b == ref && c == ref && ea == ref && eb == ref && ec == ref,
+              "lookup drafts (" + mode + "): MTP, DFlash2 and no drafter == plain (" + counts + ")");
+        if (mode == "greedy")
+          check(em > 0 && es > 0 && ep > 0,
+                "lookup drafts (greedy): every proposal looked up, lookup rounds with MTP, DFlash2 and no drafter (" +
+                    counts + ")");
       }
       // The same request again on the same session: its tokens are cut back
-      // to the prompt, and entries indexed past the cut must not hide the
-      // prompt's own occurrences (the second request found no match at all).
+      // to the prompt, and the lookup index with them, or the first reply's
+      // entries, past the second's end, hide the second's matches and it
+      // finds none.  The session looks up every proposal, so the second
+      // request takes lookup rounds wherever it finds its matches, whatever
+      // the CPU's load.
       {
+        const std::vector<double> least(mtp_l->lookup_widths().size(), SpecController::kLeastMs);
         Session s(mtp_l.get());
         init_checked(s);
+        look_up_every_proposal(mtp_l.get(), s, least);
         GenerateRequest rq;
         rq.prompt = twice;
         rq.max_new_tokens = 64;

@@ -1,14 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA GeForce RTX 5080, written by `cuda_bench tune` (GB/s of weights streamed in brackets).
-# 2026-11-14, RTX 5080 16 GB, driver 580.126.09, power limit 330 W: the round rules (blocks_round) and moe_gate_up, kept.
-# 2026-11-26, RTX 5080 16 GB (vast.ai, power limit 360 W), driver 615.71.09, CUDA 13.0.88, flyx 5fae786,
-# `cuda_bench tune` (every family, no file): the [[gemm]] shapes, [[flash_gqa]] and the families bf16, nvfp4,
-# bf16_rows and blocks this table lacked (the defaults before), and programmatic dependent launch.
-# 8-bit passes stay the defaults' (this GPU's own and their runs of K slowed Qwen3.5-4B's prefill 1-3%), and the
-# tuner's rounds and moe_gate_up were no faster than these.  Against the table before (`flyx bench --prompts`,
-# --ctx 4096 --kv-method exact, in turns; the same tokens in every run): Qwen3.8-27B-UD-IQ3_XXS plain +3.8%, MTP
-# +1.7%; Qwen3.5-4B-Q4_K_M plain +4.0%; Inkling-2-Mini-UD-IQ3_XXS plain +1.3%, with DSpark +0.9%; prefill
-# unchanged.  Most of it is pdl (the old table with pdl=1 alone: 27B plain +3.7%, 4B plain +4.0%).
+# 2026-11-26, RTX 5080 16 GB (360 W), driver 615.71.09, CUDA 13.0.88, flyx 5fae786; the rounds (blocks_round) of more
+# than one row and moe_gate_up 2026-11-14, driver 580.126.09, 330 W.  8-bit passes are the defaults': this GPU's own
+# slowed Qwen3.5-4B's prefill 1-3%.
 sku = "rtx5080"
 devices = ["NVIDIA GeForce RTX 5080"]
 pdl = true
@@ -18,6 +12,29 @@ pdl = true
 # six.  No wider: the 12B (3840) 115.1 -> 114.9, -0.2%, none of six.  No more rows: the 26B-A4B's rounds with its
 # assistant -0.2%, two of six.
 round_sandwich_q8 = 2816
+
+# Inkling-2-Mini's prompt passes (24 query heads over 8 KV heads, head dim 128) take a head a block here: faster than a
+# KV head's group at every pass measured.  `cuda_bench relflash ROWS POSITION` (passes of 32 to 4,096 rows at 1,088 to
+# 132,096; RTX 5080 16 GB, driver 580.178.04, 350 W), a global visit over FP8 caches, ms a launch, a head a block / a
+# KV head's group: 32 rows at 132,096 5.26 / 9.04, 256 7.11 / 12.39, 1,024 21.57 / 24.56, 4,096 72.88 / 86.81; 4,096
+# at 33,792 19.82 / 23.86; over binary16 caches 4,096 at 132,096 74.97 / 87.33.  The far key tiles on their own kernel
+# (attn_far_pairs) beside a head a block lose here (76.41 over FP8 caches).  End to end, the 256K coding prompt of
+# Inkling-2-Mini-UD-IQ3_XXS (`flyx bench MODEL --prompts PROMPT -n 512 --ignore-eos --no-think --ctx 262144
+# --no-vision`, FP8 caches, runs in turns, the same 512 tokens in every run): its prompt 73.8 s with the group, 64.4
+# and 64.4 with a head a block, 65.0 and 64.9 with the far kernel beside it.
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "binary16"
+attn_gqa_block = 0  # a head a block
+
+[[rel_flash_block]]
+nh = 24
+nkv = 8
+hd = 128
+kv = "fp8"
+attn_gqa_block = 0
 
 # Gemma 4 12B's and 26B-A4B's Q4_0 projections (the QAT files' UD-Q4_K_XL) on gemm_q8_0_pass's tiles instead of
 # blocks_q8 (`cuda_bench passtiles Q4_0 30720x3840 3840x15360 8192x3840 8704x3840 3840x4096 3840x8192` and
@@ -207,32 +224,6 @@ rows = [192, 1048576]
 n = 1536
 k = 4096
 rows = [192, 1048576]
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.9246 3.9379 3.9363 3.9358 3.9313 3.9348 median 3.9353
-# HB3 3.8734 3.8722 3.8726 3.8726 3.8742 3.8722 median 3.8726
-# HB6 4.0452 4.0505 4.0509 4.0452 4.0448 4.0489 median 4.0471
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 10.8806 10.8954 10.8470 10.8577 10.8339 10.8089 median 10.8524
-# HB3 14.5506 14.5390 14.5357 14.5316 14.5699 14.5582 median 14.5448
-# HB6 16.0948 16.0989 16.1038 16.0956 16.0989 16.0948 median 16.0973
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 2
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -601,3 +592,199 @@ moe_gate_up = [
   { types = ["IQ3_XXS"], columns = 2, units = 1 },
   { columns = 0, units = 0 },
 ]
+
+# Qwen3.8-27B UD-IQ3_XXS's matrices decoded once a pass (gemm_blocks_decode_once) instead of blocks_q8, from the
+# row counts each was ahead at every larger width measured (`cuda_bench passtiles TYPE` on the shapes below, 2026-12-21,
+# RTX 5080 16 GB (325 W), driver 580.65.06, CUDA 13.0.88, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - mlp gate|up (34816 x 5120), from 1024 rows: IQ3_XXS 1024 2497.7 / 2152.9, 8192 19686.5 / 14443.2; IQ3_S 1024
+#   2639.4 / 2197.5, 8192 20581.6 / 14690.1; IQ4_XS 1024 2580.5 / 2220.2, 8192 20106.4 / 14791.1; IQ2_S 1024 3867.9
+#   / 3354.8, 8192 30489.5 / 23542.8; IQ2_XXS 1024 2300.0 / 2165.6, 8192 18184.7 / 14699.7; IQ2_XS 1024 3854.1 /
+#   3349.1, 8192 30435.6 / 23521.5; IQ1_S 1024 2283.4 / 2155.7, 8192 18015.0 / 14660.2.
+# - mlp gate, up (17408 x 5120), from 1024 rows: IQ3_XXS 1024 1226.3 / 1048.1, 8192 9896.0 / 7256.9; IQ3_S 1024
+#   1285.9 / 1066.7, 8192 10319.4 / 7356.7; IQ4_XS 1024 1249.9 / 1073.3, 8192 10074.9 / 7404.2; IQ2_S 1024 1923.2 /
+#   1645.0, 8192 15246.2 / 11783.7; IQ2_XXS 1024 1103.6 / 1041.7, 8192 9102.2 / 7352.4; IQ2_XS 1024 1915.6 / 1639.2,
+#   8192 15219.8 / 11768.2; IQ1_S 1024 1093.7 / 1036.6, 8192 9017.9 / 7319.4; IQ1_M 1024 1891.0 / 1634.3, 8192
+#   15021.7 / 11740.2.
+# - attention q (12288 x 5120), from 513 rows: IQ3_XXS 1024 922.2 / 759.3, 8192 6996.9 / 5131.5; IQ3_S 1024 960.1 /
+#   772.2, 8192 7297.7 / 5209.2; IQ4_XS 1024 937.6 / 775.7, 8192 7124.4 / 5237.7.
+# - attention q (12288 x 5120), from 1024 rows: IQ2_XXS 1024 840.1 / 757.7, 8192 6435.2 / 5204.1.
+# - attention q|k|v (10240 x 5120), from 385 rows: IQ3_S 1024 782.4 / 623.9, 8192 6098.2 / 4344.0; IQ2_S 1024 1176.2
+#   / 994.2, 8192 9018.5 / 6941.5.
+# - attention q|k|v (10240 x 5120), from 513 rows: IQ3_XXS 1024 750.7 / 612.9, 8192 5874.1 / 4283.0; IQ4_XS 1024
+#   764.2 / 625.7, 8192 5960.7 / 4367.3.
+# - attention q|k|v (10240 x 5120), from 641 rows: IQ2_XXS 1024 676.4 / 605.7, 8192 5372.5 / 4332.3.
+# - attention gate (6144 x 5120), from 129 rows: IQ4_XS 1024 544.9 / 361.1, 8192 4179.4 / 2621.3.
+# - attention gate (6144 x 5120), from 257 rows: IQ3_XXS 1024 515.9 / 347.5, 8192 3937.8 / 2569.6; IQ3_S 1024 541.2
+#   / 356.8, 8192 4131.6 / 2593.9; IQ2_XXS 1024 471.7 / 350.1, 8192 3637.8 / 2602.7.
+# - attention gate (6144 x 5120), from 385 rows: IQ2_S 1024 706.0 / 562.0, 8192 5404.3 / 4165.2.
+# - attention gate (6144 x 5120), from 641 rows: IQ2_XS 1024 663.6 / 556.3, 8192 5097.9 / 4158.9.
+# - attention / gdn out (5120 x 6144), from 257 rows: IQ3_XXS 1024 492.0 / 333.8, 8192 3919.1 / 2534.4; IQ3_S 1024
+#   516.4 / 338.8, 8192 4160.0 / 2565.1; IQ4_XS 1024 521.1 / 344.1, 8192 4189.3 / 2584.5; IQ2_S 1024 688.4 / 555.6,
+#   8192 5439.2 / 4095.0; IQ2_XXS 1024 447.8 / 331.7, 8192 3623.0 / 2558.6.
+# - mlp down (5120 x 17408), from 513 rows: IQ3_XXS 1024 1468.3 / 1087.6, 8192 11634.1 / 7420.6; IQ3_S 1024 1547.0 /
+#   1104.6, 8192 12219.5 / 7505.9; IQ4_XS 1024 1551.7 / 1115.6, 8192 12275.1 / 7554.9; IQ1_S 1024 1399.6 / 1070.4,
+#   8192 11209.2 / 7455.5.
+# - mlp down (5120 x 17408), from 1024 rows: IQ2_S 1024 2007.9 / 1680.2, 8192 15907.6 / 12042.5; IQ2_XXS 1024 1339.1
+#   / 1091.9, 8192 10645.5 / 7487.9; IQ2_XS 1024 1878.1 / 1677.1, 8192 14918.6 / 12026.2; IQ1_M 1024 1886.7 /
+#   1669.5, 8192 14968.1 / 11993.4.
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_S"]
+n = 34816
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_S", "IQ1_M"]
+n = 17408
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS"]
+n = 12288
+k = 5120
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 12288
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S"]
+n = 10240
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ4_XS"]
+n = 10240
+k = 5120
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_XXS"]
+n = 10240
+k = 5120
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 6144
+k = 5120
+min_rows = 129
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ2_XXS"]
+n = 6144
+k = 5120
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ2_S"]
+n = 6144
+k = 5120
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["IQ2_XS"]
+n = 6144
+k = 5120
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ2_S", "IQ2_XXS"]
+n = 5120
+k = 6144
+min_rows = 257
+
+[[blocks_decode_once]]
+types = ["IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ1_S"]
+n = 5120
+k = 17408
+min_rows = 513
+
+[[blocks_decode_once]]
+types = ["IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ1_M"]
+n = 5120
+k = 17408
+min_rows = 1024
+
+# Muse-Glimmer-1.5-30B UD-IQ3_XXS's matrices decoded once a pass, from the row counts each was ahead at every larger
+# width measured (`cuda_bench passtiles TYPE` on the shapes below, 2026-12-22, RTX 5080 16 GB (360 W), driver
+# 620.70.06, CUDA 13.5.79, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - mlp gate|up (39936 x 6656), from 385 rows: IQ3_S 1024 4205.4 / 2958.3, 8192 32632.0 / 20113.6; IQ2_S 1024
+#   5664.1 / 4889.6, 8192 44711.9 / 34581.6; IQ3_XXS 1024 3965.6 / 2970.8, 8192 30871.2 / 20182.8.
+# - mlp gate|up (39936 x 6656), from 2049 rows: Q4_K 2048 7705.7 / 7847.4, 4096 15350.7 / 15069.0, 8192 30800.2 /
+#   29581.0.
+# - mlp down (6656 x 19968), from 385 rows: IQ3_S 1024 2024.4 / 1488.6, 8192 16154.3 / 10266.3.
+# - mlp down (6656 x 19968), from 1025 rows: Q4_K 1024 2089.4 / 2186.6, 8192 17050.7 / 15075.7.
+# - attention out (6656 x 4096), from 193 rows: IQ3_S 1024 407.9 / 271.8, 8192 3303.4 / 2055.2.
+# - attention out (6656 x 4096), from 589 rows: Q4_K 1024 429.8 / 425.5, 8192 3495.8 / 3069.6; Q5_K 1024 449.4 /
+#   426.5, 8192 3668.5 / 3072.5.
+# - attention q, gate (4096 x 6656), from 129 rows: IQ3_S 1024 466.0 / 328.5, 8192 3363.4 / 2048.4; IQ3_XXS 1024
+#   443.7 / 326.6, 8192 3175.9 / 2038.2.
+# - attention q, gate (4096 x 6656), from 589 rows: Q4_K 1024 486.2 / 462.4, 8192 3472.9 / 2996.8; Q5_K 1024 510.8 /
+#   466.6, 8192 3646.2 / 3021.4.
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ2_S", "IQ3_XXS"]
+n = 39936
+k = 6656
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 39936
+k = 6656
+min_rows = 2049
+
+[[blocks_decode_once]]
+types = ["IQ3_S"]
+n = 6656
+k = 19968
+min_rows = 385
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 6656
+k = 19968
+min_rows = 1025
+
+[[blocks_decode_once]]
+types = ["IQ3_S"]
+n = 6656
+k = 4096
+min_rows = 193
+
+[[blocks_decode_once]]
+types = ["Q4_K", "Q5_K"]
+n = 6656
+k = 4096
+min_rows = 589
+
+[[blocks_decode_once]]
+types = ["IQ3_S", "IQ3_XXS"]
+n = 4096
+k = 6656
+min_rows = 129
+
+[[blocks_decode_once]]
+types = ["Q4_K", "Q5_K"]
+n = 4096
+k = 6656
+min_rows = 589
+
+# Qwen4-35B-A3B UD-IQ3_XXS's Q6_K matrices decoded once a pass, from the row count they were ahead at every larger
+# width measured (`cuda_bench passtiles Q6_K` on the shape below, 2026-12-23, RTX 5080 16 GB (350 W), driver
+# 580.178.04, CUDA 13.5.79, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - GDN q|k|v|gate (12288 x 2048), from 129 rows: Q6_K 128 94.8 / 108.3, 192 163.8 / 144.6, 1024 628.1 / 439.2,
+#   8192 4466.8 / 3042.5.
+[[blocks_decode_once]]
+types = ["Q6_K"]
+n = 12288
+k = 2048
+min_rows = 129

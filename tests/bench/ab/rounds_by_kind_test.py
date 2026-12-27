@@ -2,14 +2,13 @@
 """bench/ab/rounds_by_kind.py on records made up here: a record's rounds by what they were (plain decoding's, a
 drafter's by the drafts it verified whichever plan the chooser launched it as, a lookup round's), each kind's share,
 mean and median time from the gaps of "trace_ms", a reply's first rounds left out, the steady rate; several records
-priced at the costs they share; two drafters told apart; a record without the fields refused.
+priced at the costs they share; two drafters told apart; the built-in prompts' record, which has no rounds, refused.
 
     python tests/bench/ab/rounds_by_kind_test.py
 """
 from __future__ import annotations
 
 import contextlib
-import copy
 import io
 import json
 import os
@@ -111,13 +110,8 @@ rows, _ = run([two], 3, call=rounds_by_kind.summarize)
 check(sorted(rows[0][5]) == ["drafter 0: 1", "drafter 1: 1", "drafter 1: 3", "lookup 7", "plain"],
       "two drafters: a kind names its drafter", sorted(rows[0][5]))
 
-for what, spoil, said in (
-        ("no \"trace_ms\"", lambda r: [p.pop("trace_ms") for p in r["prompts"]], "no \"trace_ms\""),
-        ("a trace entry of four fields", lambda r: r["prompts"][1]["trace"][4].pop(), "without its drafts verified"),
-        ("no \"round_drafters\"", lambda r: r.pop("round_drafters"), "no \"round_drafters\"")):
-    bad = copy.deepcopy(record())
-    spoil(bad)
-    code, _ = run([bad])
-    check(isinstance(code, str) and said in code, f"a record with {what} is refused, saying so", code)
+code, _ = run([{"rounds": ROUNDS["rounds"], "widths": ROUNDS["widths"], "prompts": [{"prompt_tokens": 33}]}])
+check(isinstance(code, str) and "not a `flyx bench --prompts --json` record" in code,
+      "the built-in prompts' record is refused, saying so", code)
 
 sys.exit(finish("rounds_by_kind_test"))

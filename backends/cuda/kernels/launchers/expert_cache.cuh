@@ -57,19 +57,25 @@ struct ExpertCacheTables {
 void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st);
 
 // The last plan's copies, read by the shaders from mapped host memory, in one launch of `blocks` blocks
-// (0: kExpertCacheFillBlocks); none: every block leaves at once.
+// (0: kExpertCacheFillBlocks); none: every block leaves at once.  Bytes [lo, hi) of every expert copied (hi 0: up to
+// its last), both multiples of 16.
 constexpr int kExpertCacheFillBlocks = 128;
-// Copies made beside other work on the device (a latent block's projections): fewer blocks, which reach the same rate
-// (16 to 256 blocks alike on the bus) and leave the SMs to that work.
-constexpr int kExpertCacheBesideBlocks = 32;
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0);
+// Copies made beside other work on the device (a latent block's mixer and projections), in fewer blocks than a fill
+// alone: docs/design/weight-offload.md's "Why these defaults" has what 16 rests on.
+constexpr int kExpertCacheBesideBlocks = 16;
+void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0, size_t lo = 0, size_t hi = 0);
 
 // A latent block's round: the plan on `st` (its end recorded on `fork`), then the copies on `side`, beside what `st`
-// runs next, and `join` recorded after them, which the block's first expert GEMM waits for.  A graph captured over
-// such rounds gains kExpertCacheBesideForks branches a block: the plan's to the copies, and the copies' to what `side`
-// runs next (the next block's copies).
-constexpr size_t kExpertCacheBesideForks = 2;
+// runs next, and `join` recorded after them, which the block's first expert GEMM waits for.  With `first` (a multiple
+// of 16 below an expert's bytes: where its down planes start, after its gate|up's), the copies' first `first` bytes
+// an expert go first, `first_join` recorded after them: the gate|up GEMM waits for that alone, and the down GEMM for
+// `join`, while the rest copy beside the gate|up GEMM and its activation.  A graph captured over such rounds gains at
+// most kExpertCacheBesideForks branches a block: the plan's to the copies, the first part's to the gate|up GEMM, and
+// the copies' to what `side` runs next (the next block's copies); and with `first` kExpertCacheBesideKernels kernels
+// past expert_cache_plan's and expert_cache_fill's.
+constexpr size_t kExpertCacheBesideForks = 3;
+constexpr size_t kExpertCacheBesideKernels = 1;
 void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
-                         cudaEvent_t fork, cudaEvent_t join);
+                         cudaEvent_t fork, cudaEvent_t join, size_t first = 0, cudaEvent_t first_join = nullptr);
 
 }  // namespace flyx::cuda

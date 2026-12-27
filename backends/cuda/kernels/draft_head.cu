@@ -19,6 +19,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/launchers/draft.cuh"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
+#include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "ops/sampling/sampling.h"
@@ -376,17 +377,25 @@ k_sign_rough_lut(const float* x, int ldx, const uint32_t* __restrict__ bits, con
 // Each of the kPickThreads logical scanners keeps its kPerThread best rough
 // scores (indices rising: an equal score keeps the lower index).  For small
 // row counts over large vocabularies, k_draft_select_part distributes the 1024
-// logical scanners across kSelPartBlocks warps so the rough-score scan runs
-// across many SMs in parallel before k_draft_select_finish runs radix select
-// over the exact same kPool candidate set.
+// logical scanners across kSelPartBlocks blocks of kSelPartBlockThreads (a warp,
+// or 4 warps where a scanner's row is read over 4 threads) so the rough-score
+// scan runs across many SMs in parallel before k_draft_select_finish runs radix
+// select over the exact same kPool candidate set.
 constexpr int kSelPartBlocks = 32;
 constexpr int kSelPartBlockThreads = 32;
 constexpr int kSelPartThreads = kSelPartBlocks * kSelPartBlockThreads;
 static_assert(kSelPartThreads == kPickThreads,
               "partitioned select must match k_draft_select scanner count for bit-exact candidate sets");
 
-__device__ __forceinline__ int draft_select_scan_thread(const float* row, int ld_rough, int V, int gtid,
-                                                        uint32_t out_k[kPerThread], int out_i[kPerThread]) {
+// A scanner's kPerThread best of the scores it reads: the best first, a better score before a worse and of equal
+// scores the lower index (none: -inf and INT_MAX), whatever order they are read in.  SUB threads share a scanner
+// (thread `sub` of them its float4s sub, sub + SUB, .. and its tail values so), each keeping the best of its own share
+// and inserting them in the order of their indices; draft_select_merge joins the shares.  IN_FLIGHT: a thread's loads
+// in flight, its float4s read that many at a time and the last time what is left of them (the loads of one thread
+// otherwise wait one after another).  The same picks at every count of either.
+template <int IN_FLIGHT, int SUB = 1>
+__device__ __forceinline__ void draft_select_scan_best(const float* row, int ld_rough, int V, int gtid, int sub,
+                                                       float lv[kPerThread], int li[kPerThread]) {
   float l0 = -INFINITY, l1 = -INFINITY, l2 = -INFINITY, l3 = -INFINITY;
   int i0 = INT_MAX, i1 = INT_MAX, i2 = INT_MAX, i3 = INT_MAX;
   auto insert = [&](float a, int v) {  // sorted l0 >= l1 >= l2 >= l3, in registers
@@ -396,22 +405,65 @@ __device__ __forceinline__ int draft_select_scan_thread(const float* row, int ld
     if (l2 > l1) { const float t = l1; l1 = l2, l2 = t; const int u = i1; i1 = i2, i2 = u; }
     if (l1 > l0) { const float t = l0; l0 = l1, l1 = t; const int u = i0; i0 = i1, i1 = u; }
   };
+  constexpr int kStep = SUB * kPickThreads;
   const float4* row4 = reinterpret_cast<const float4*>(row);
   const int V4 = (ld_rough % 4 == 0) ? V / 4 : 0;
-  int v4 = gtid;
-  for (; v4 + kPickThreads < V4; v4 += 2 * kPickThreads) {  // two loads in flight
-    const float4 a = row4[v4], b = row4[v4 + kPickThreads];
-    insert(a.x, 4 * v4), insert(a.y, 4 * v4 + 1), insert(a.z, 4 * v4 + 2), insert(a.w, 4 * v4 + 3);
-    const int vb = 4 * (v4 + kPickThreads);
-    insert(b.x, vb), insert(b.y, vb + 1), insert(b.z, vb + 2), insert(b.w, vb + 3);
+  for (int v4 = gtid + sub * kPickThreads; v4 < V4; v4 += IN_FLIGHT * kStep) {
+    float4 a[IN_FLIGHT];
+#pragma unroll
+    for (int t = 0; t < IN_FLIGHT; ++t)
+      if (v4 + t * kStep < V4) a[t] = row4[v4 + t * kStep];
+#pragma unroll
+    for (int t = 0; t < IN_FLIGHT; ++t) {
+      if (v4 + t * kStep >= V4) break;
+      const int vb = 4 * (v4 + t * kStep);
+      insert(a[t].x, vb), insert(a[t].y, vb + 1), insert(a[t].z, vb + 2), insert(a[t].w, vb + 3);
+    }
   }
-  for (; v4 < V4; v4 += kPickThreads) {
-    const float4 a = row4[v4];
-    insert(a.x, 4 * v4), insert(a.y, 4 * v4 + 1), insert(a.z, 4 * v4 + 2), insert(a.w, 4 * v4 + 3);
+  for (int v = 4 * V4 + gtid + sub * kPickThreads; v < V; v += kStep) insert(row[v], v);
+  lv[0] = l0, lv[1] = l1, lv[2] = l2, lv[3] = l3;
+  li[0] = i0, li[1] = i1, li[2] = i2, li[3] = i3;
+}
+
+// Score a ranks above score b: the greater, of equal ones the lower index.
+__device__ __forceinline__ bool draft_select_above(float a, int ia, float b, int ib) {
+  return a > b || (a == b && ia < ib);
+}
+
+// The kPerThread best of this thread's and lane `lane ^ mask`'s (each in draft_select_scan_best's order), in that
+// order, on both lanes: the first half of their bitonic merge (each of mine against the partner's from its worst),
+// then the sort of that half.
+__device__ __forceinline__ void draft_select_merge(float lv[kPerThread], int li[kPerThread], int mask) {
+  static_assert(kPerThread == 4, "a merge of four");
+  float b[4];
+  int ib[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    b[i] = __shfl_xor_sync(0xffffffffu, lv[i], mask);
+    ib[i] = __shfl_xor_sync(0xffffffffu, li[i], mask);
   }
-  for (int v = 4 * V4 + gtid; v < V; v += kPickThreads) insert(row[v], v);
-  const float lv[4] = {l0, l1, l2, l3};
-  const int li[4] = {i0, i1, i2, i3};
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    if (draft_select_above(b[3 - i], ib[3 - i], lv[i], li[i])) lv[i] = b[3 - i], li[i] = ib[3 - i];
+  auto order = [&](int x, int y) {  // x before y
+    if (draft_select_above(lv[y], li[y], lv[x], li[x])) {
+      const float t = lv[x];
+      lv[x] = lv[y], lv[y] = t;
+      const int u = li[x];
+      li[x] = li[y], li[y] = u;
+    }
+  };
+  order(0, 2), order(1, 3), order(0, 1), order(2, 3);
+}
+
+// draft_select_scan_best of one thread a scanner as the radix select keys its pool (none: key 0, index INT_MAX);
+// returns how many it holds.
+template <int IN_FLIGHT>
+__device__ __forceinline__ int draft_select_scan_thread(const float* row, int ld_rough, int V, int gtid,
+                                                        uint32_t out_k[kPerThread], int out_i[kPerThread]) {
+  float lv[kPerThread];
+  int li[kPerThread];
+  draft_select_scan_best<IN_FLIGHT>(row, ld_rough, V, gtid, 0, lv, li);
   int valid = 0;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
@@ -469,7 +521,7 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_select(float* rough, int
   pdl_trigger();
   uint32_t lk[kPerThread];
   int li[kPerThread];
-  const int valid = draft_select_scan_thread(row, ld_rough, V, tid, lk, li);
+  const int valid = draft_select_scan_thread<2>(row, ld_rough, V, tid, lk, li);  // 64 registers a thread
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
     keys[i * kPickThreads + tid] = lk[i];
@@ -478,22 +530,32 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_select(float* rough, int
   draft_select_radix(keys, pool_i, valid, row, want, cap);
 }
 
-__global__ void __launch_bounds__(kSelPartBlockThreads)
+// kSelPartBlockThreads scanners a block of SUB warps, a few hundred blocks over the GPU, each scanner's float4s of its
+// row (about 60 of Qwen4's) over SUB threads of a warp (lanes SUB s .. SUB s + SUB - 1: scanner s of the warp's), a
+// thread's IN_FLIGHT loads at a time, the last time what is left: 4 threads of 16 where the GPU's own table says
+// (KernelOptions::select_loads16; a thread's 15 or 16 float4s of Qwen4's row all at once), else one of 2.  The same
+// pool at either.
+template <int IN_FLIGHT, int SUB>
+__global__ void __launch_bounds__(kSelPartBlockThreads * SUB)
 k_draft_select_part(const float* rough, int ld_rough, int V, uint32_t* __restrict__ part_keys,
                     int* __restrict__ part_idx) {
-  const int r = blockIdx.y;
-  const int gtid = blockIdx.x * kSelPartBlockThreads + threadIdx.x;
+  static_assert(SUB >= 1 && 32 % SUB == 0 && (SUB & (SUB - 1)) == 0, "a scanner's threads within a warp");
+  const int r = blockIdx.y, sub = threadIdx.x % SUB;
+  const int gtid = blockIdx.x * kSelPartBlockThreads + threadIdx.x / SUB;
   const float* row = rough + size_t(r) * ld_rough;
   uint32_t* pk = part_keys + size_t(r) * kPool;
   int* pi = part_idx + size_t(r) * kPool;
   pdl_wait();
   pdl_trigger();
-  uint32_t lk[kPerThread];
+  float lv[kPerThread];
   int li[kPerThread];
-  (void)draft_select_scan_thread(row, ld_rough, V, gtid, lk, li);
+  draft_select_scan_best<IN_FLIGHT, SUB>(row, ld_rough, V, gtid, sub, lv, li);
+#pragma unroll
+  for (int mask = 1; mask < SUB; mask <<= 1) draft_select_merge(lv, li, mask);
+  if (sub != 0) return;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
-    pk[i * kPickThreads + gtid] = lk[i];
+    pk[i * kPickThreads + gtid] = li[i] == INT_MAX ? 0u : float_order_u32(lv[i]);
     pi[i * kPickThreads + gtid] = li[i];
   }
 }
@@ -522,6 +584,7 @@ k_draft_select_finish(float* rough, int ld_rough, const uint32_t* part_keys, con
 
 // A row's pool keys and indices between k_draft_select_part and k_draft_select_finish (Scratch::q8).
 constexpr size_t kSelPartRowBytes = size_t(kPool) * (sizeof(uint32_t) + sizeof(int));
+static_assert(kSelPartRowBytes == kSelectPoolRowBytes, "the pool a session's scratch holds a row (RowNeeds::select_q8)");
 
 void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
   // Only partition when all rows fit in one Scratch::q8 buffer so CUDA round graphs add at most 1 node and
@@ -529,8 +592,12 @@ void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L,
   if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kSelPartRowBytes) {
     uint32_t* part_keys = reinterpret_cast<uint32_t*>(L.scratch->q8);
     int* part_idx = reinterpret_cast<int*>(part_keys + size_t(rows) * kPool);
-    launch_dependent(k_draft_select_part, dim3(kSelPartBlocks, rows), dim3(kSelPartBlockThreads), L, rough, ld, V,
-                     part_keys, part_idx);
+    if (opts(L).select_loads16)
+      launch_dependent(k_draft_select_part<16, 4>, dim3(kSelPartBlocks, rows), dim3(kSelPartBlockThreads * 4), L,
+                       rough, ld, V, part_keys, part_idx);
+    else
+      launch_dependent(k_draft_select_part<2, 1>, dim3(kSelPartBlocks, rows), dim3(kSelPartBlockThreads), L, rough,
+                       ld, V, part_keys, part_idx);
     launch_dependent(k_draft_select_finish, dim3(rows), dim3(kPickThreads), L, rough, ld, part_keys, part_idx, want,
                      cap);
     return;

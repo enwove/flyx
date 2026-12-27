@@ -125,29 +125,35 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
 
   // A choice's round as the ring runs it: the objects in their order among the round's other work, a streamed object
   // and a CPU object's rest each waiting for its copy, an object read in place holding the link; the ring's room; and
-  // the ungraphed launch overhead whenever streaming or CPU MLPs disable round graphs.
+  // either the flat ungraphed launch penalty (when graphs are disabled) or per-segment launch overhead under segmented
+  // CUDA graphs (1 extra segment per streamed visit, 2 per CPU-MLP visit).
   const double graph_loss_ms = std::max(0.0, req.graph_loss_ms);
+  const double segment_launch_ms = std::max(0.0, req.segment_launch_ms);
   const double after_last = std::max(0.0, req.base_serial_ms - before_sum);
   std::vector<DenseRingPiece> pieces;
   const auto round_of = [&](const std::vector<uint8_t>& streamed, const std::vector<DensePath>& base_path,
                             const std::vector<double>& base_serial) {
     pieces.clear();
-    bool streams = false, cpu = false;
+    int streamed_visits = 0, cpu_visits = 0;
     for (size_t i = 0; i < n; ++i) {
+      const int v = std::max(req.objects[i].visits, 1);
       if (req.objects[i].serial_before_ms > 0.0) pieces.push_back({req.objects[i].serial_before_ms});
       if (streamed[i]) {
         pieces.push_back({price[i].gpu_ms, price[i].streamed_copy_ms()});
-        streams = true;
+        streamed_visits += v;
       } else if (base_path[i] == DensePath::cpu) {
         pieces.push_back({base_serial[i], price[i].rest_dma_ms});
-        cpu = true;
+        cpu_visits += v;
       } else {
         pieces.push_back({base_serial[i], -1.0, /*holds_link=*/true});
       }
     }
     pieces.push_back({after_last});
+    const bool streams = streamed_visits > 0;
+    const bool cpu = cpu_visits > 0;
     const double room = req.arena_held ? 0.0 : streams ? req.arena_cost_ms : cpu ? req.rest_ring_cost_ms : 0.0;
-    const double gl = (streams || cpu) ? graph_loss_ms : 0.0;
+    const double extra_segments = double(streamed_visits) + 2.0 * double(cpu_visits);
+    const double gl = (streams || cpu) ? (graph_loss_ms + extra_segments * segment_launch_ms) : 0.0;
     return dense_ring_round_ms(pieces) + room + gl;
   };
   // The sessions one launch holds at R rows each, of those decoding together: a round of a session as wide as a launch

@@ -788,7 +788,7 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
 def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
                      qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=(), layer_types=None,
                      idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False, qsa_group=4, qsa_budget=8,
-                     q8=False):
+                     q8=False, ctx=128):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -800,8 +800,8 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     routed experts' (ffn_gate_up_exps, "gate_up_exps"), stem + "_" + variant, which must give the same bits.
     norm_topk: Transformers' norm_topk_prob; extra: more keys; layer_types: explicit per-layer attention layout
     emitted via attention.recurrent_layers without full_attention_interval.  q8: also stem + "_q8", every matrix
-    as Q8_0 blocks (_as_blocks: the layout of a quantized release).  Returns the keys, the tensors as written (merged)
-    and the tokenizer's writer, for the files a load refuses."""
+    as Q8_0 blocks (_as_blocks: the layout of a quantized release).  ctx: the file's context_length.  Returns the keys,
+    the tensors as written (merged) and the tokenizer's writer, for the files a load refuses."""
     torch.manual_seed(14142 + experts + dense)
     rng = np.random.default_rng(9100 + experts + dense)
     H, C, R, D, I, DI = 64, 4, hc_rank, 64, 32, idx_dim
@@ -881,7 +881,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     blocks = layers + (1 if mtp else 0)
     keys = [("u32", k, v) for k, v in {
         "embedding_length": H,
-        "context_length": 128,
+        "context_length": ctx,
         "block_count": blocks,
         "attention.head_count": 16,
         "attention.head_count_kv": 2,
@@ -1052,6 +1052,9 @@ def write_qwen4_family(out):
     write_qwen4_size(out, "qwen4_qsa_large_group", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128, qsa_group=128, qsa_budget=256)
     write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_bad_hc_rank", "qwen4", dense=128, hc=True, hc_rank=12)
+    # A prefill pass's hyper-connection kernels (an HC rank of 256: hc_layer's pass_up) on every matrix as Q8_0 blocks,
+    # with room for a pass of 700 rows: qwen4exp_test's q8-fusion.
+    write_qwen4_size(out, "qwen4_hc256", "qwen4", dense=128, hc_rank=256, q8=True, ctx=1024)
     write_qwen4_size(out, "qwen4_unnormed", "qwen4moe", experts=16, norm_topk=False,
                      extra=[("bool", "expert_weights_norm", False), ("u32", "expert_gating_func", 1),
                             ("f32", "expert_weights_scale", 0.0)])

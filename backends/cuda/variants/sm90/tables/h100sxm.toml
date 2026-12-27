@@ -5,32 +5,6 @@
 sku = "h100sxm"
 devices = ["NVIDIA H100 80GB HBM3"]
 
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 4.5770 4.4654 4.4428 4.4428 4.4425 4.4424 median 4.4428
-# HB3 4.7457 4.5848 4.5907 4.5810 4.5909 4.5933 median 4.5908
-# HB6 3.4257 3.4260 3.4030 3.4029 3.4022 3.4035 median 3.4033
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 6
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 9.4877 9.4976 9.4960 9.4976 9.4980 9.4956 median 9.4968
-# HB3 9.1974 9.2093 9.2136 9.2100 9.2056 9.2093 median 9.2093
-# HB6 6.8136 6.8179 6.8117 6.8178 6.8138 6.8154 median 6.8146
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 6
-
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
 n = 10240

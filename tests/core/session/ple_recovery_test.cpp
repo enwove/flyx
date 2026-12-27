@@ -8,6 +8,8 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "core/exec/generation.h"
 #include "core/interfaces/options.h"
+#include "core/os/os.h"
+#include "core/plan/budget.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 
@@ -27,10 +29,13 @@ bool observed_reset = false;
 std::atomic<bool> read_failed{false};
 
 int open_placement = -1;
+std::string open_options;  // the options the engine opened the model with
+uint64_t qsa_bytes = 0;    // the host bytes a position of QSA K/V takes, as the backend reports them (0: its own)
 
 template <class Open>
 int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, Open open) {
   open_placement = opts ? opts->ple_placement : -1;
+  open_options = opts && opts->options ? opts->options : "";
   auto desc = *d;
   std::vector<flyx_weight> weights(d->weights, d->weights + d->n_weights);
   for (int i = 0; i < d->n_blocks; ++i) {
@@ -335,9 +340,13 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   return cuda_backend || late_member_failure(engine, err);
 }
 
-// The engine resolves AUTO itself (from the host's room) and opens
-// with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
-// otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
+// The engine resolves AUTO itself, before the open: a file-backed table this small goes whole into host memory, which
+// holds it beside every weight, but stays in its file on WDDM memory, where page-locked memory has no room for it
+// (pinned_host_mb=0) and where the K/V may take the host memory first (--kv-ram's bytes; positions past --kv-gpu under
+// --kv-ram auto; QSA K/V the backend may host, unless --kv-ram 0).  A table the options keep in host memory that finds
+// no page-locked room is a pageable copy, or read from its file with ple_unpinned=file, which the engine gives CUDA for
+// a table auto keeps there and for none other.  Each load generates, and reads rows from the file only where the table
+// is read from it.
 bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -346,21 +355,65 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
   if (!open_backend(options, &lib, &backend, &device, err)) return false;
   auto delegated = *backend;
   intercept_opens(delegated);
+  delegated.qsa_host_bytes_per_position = [](const flyx_model_desc* d, const flyx_open_options* opts, uint64_t* out) {
+    *out = qsa_bytes;
+    return qsa_bytes || !backend->qsa_host_bytes_per_position ? 0 : backend->qsa_host_bytes_per_position(d, opts, out);
+  };
   flyx_test_delegate(&delegated);
   options.backend = "test-host-kv";
   options.max_ctx = 128;
   options.speculative = false;
+  options.ple_hot_bytes = 0;  // no row cache: a table read from its file reads each row a generation takes there
   fail_after = -1;
-  for (const int placement : {int(FLYX_PLE_AUTO), int(FLYX_PLE_HOST)}) {
-    options.ple_placement = placement;
+  const bool wddm = plan::wddm_device_memory(os::gpu_memory_paged(), device.reserve_floor);
+  const int auto_home = wddm ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+  struct Case {
+    std::string what;
+    int placement, expected;
+    bool reads_file;  // a generation reads the table's rows from its file
+    std::string backend_options;
+    int64_t kv_ram = -1;
+    int kv_gpu = -1;
+    uint64_t qsa = 0;  // a position's QSA K/V the backend reports it may host
+  };
+  const uint64_t ram = os::host_memory().total;
+  const bool cuda = std::string(backend_name) == "cuda";
+  std::vector<Case> cases = {
+      {"auto", FLYX_PLE_AUTO, auto_home, wddm, ""},
+      {"host", FLYX_PLE_HOST, FLYX_PLE_HOST, false, ""},
+      {"auto beside --kv-ram of the machine's RAM", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "", int64_t(ram)},
+      {"auto beside QSA K/V the backend may host, the machine's RAM a position", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "",
+       -1, -1, ram},
+      {"auto beside that QSA K/V under --kv-ram 0, which hosts none", FLYX_PLE_AUTO, auto_home, wddm, "", 0, -1, ram},
+  };
+  if (cuda) {
+    cases.push_back({"auto with nothing to pin", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "pinned_host_mb=0"});
+    cases.push_back({"host with nothing to pin: a pageable copy", FLYX_PLE_HOST, FLYX_PLE_HOST, false,
+                     "pinned_host_mb=0"});
+    cases.push_back({"host with nothing to pin and ple_unpinned=file: its file", FLYX_PLE_HOST, FLYX_PLE_HOST, true,
+                     "pinned_host_mb=0,ple_unpinned=file"});
+  } else {
+    // The reference backend holds every position in its own memory whatever the tiers: this checks the engine's choice.
+    cases.push_back({"auto beside positions past --kv-gpu under --kv-ram auto", FLYX_PLE_AUTO, FLYX_PLE_DISK, true, "",
+                     -1, 64});
+  }
+  for (const Case& c : cases) {
+    options.ple_placement = c.placement;
+    options.backend_options = c.backend_options;
+    options.kv_ram = c.kv_ram;
+    options.kv_gpu = c.kv_gpu;
+    options.kv_method = c.kv_gpu >= 0 ? "exact" : "auto";
     open_placement = -1;
+    qsa_bytes = c.qsa;
     Engine engine;
-    if (!engine.load(file, options, err)) return false;
-    // load_unified resolves FLYX_PLE_AUTO to FLYX_PLE_DISK on file-backed PLE tables for every backend.
-    const int expected = placement == FLYX_PLE_AUTO ? FLYX_PLE_DISK : placement;
-    check(open_placement == expected,
-          "the file-backed table follows the load's default or explicit home (expected " +
-              std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");
+    if (!engine.load(file, options, err)) return *err = c.what + ": " + *err, false;
+    check(open_placement == c.expected, c.what + ": the table opens at " + std::to_string(open_placement) +
+                                            " (expected " + std::to_string(c.expected) + ")");
+    // The engine names the file for CUDA where auto keeps the table in host memory, and nowhere else.
+    const bool file_named = c.backend_options.find("ple_unpinned=file") != std::string::npos ||
+                            (cuda && c.placement == FLYX_PLE_AUTO && c.expected == FLYX_PLE_HOST);
+    check((open_options.find("ple_unpinned=file") != std::string::npos) == file_named,
+          c.what + (file_named ? ": the open reads ple_unpinned=file" : ": no ple_unpinned=file in the open"));
     Session session(&engine);
     if (!session.init(err)) return false;
     GenerateRequest request;
@@ -373,8 +426,11 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
       n += tokens;
       return true;
     };
-    if (generate(session, request, count, &result, err)) return false;
-    check(n == 2, "and it generates");
+    reads = 0;
+    if (generate(session, request, count, &result, err)) return *err = c.what + ": " + *err, false;
+    check(n == 2, c.what + ": it generates");
+    check((reads > 0) == c.reads_file,
+          c.what + (c.reads_file ? ": its rows read from the file" : ": no row read from the file"));
   }
   return true;
 }

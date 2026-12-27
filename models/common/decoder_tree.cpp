@@ -124,8 +124,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       const int q_dim = a.n_heads * a.head_dim;
       const int kv_dim = a.n_kv * a.head_dim;
       const bool dsa = has_dsa_indexer(a);
-      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, a gate of
-      // its own (FLYX_GATE_SEPARATE), k, v and a DSA indexer's key projection, index_dim rows after them.
+      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, k, v, a
+      // gate of its own (FLYX_GATE_SEPARATE), and a DSA indexer's key projection, index_dim rows after them.
       ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim + (dsa ? a.index_dim : 0));
       ws.act = std::max(ws.act, q_dim);
       ws.q = std::max(ws.q, q_dim);
@@ -134,7 +134,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       if (a.window == 0) ws.has_global_attn = true;
       add_decode_once(ws, d,
-                      {a.q, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, a.k, a.v, dsa ? a.index_k : -1}, a.hidden);
+                      {a.q, a.k, a.v, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);
       namespace as = interfaces::adapter_sizing;
       flyx_lora attn_l[5];
@@ -144,9 +144,11 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
                     as::max_rank(d, attn_l, attn_n), a.hidden, q_dim);
       if (dsa) {
         // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
-        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's.
+        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's, and a prompt pass's
+        // selections its own (index_keep positions a row).
         ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
         ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
+        ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
         ws.act = std::max(ws.act, a.hidden);
         ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
         add_decode_once(ws, d, {a.index_q}, a.hidden);
@@ -318,12 +320,6 @@ uint64_t tensor_bytes(const flyx_model_desc& d, int wi) {
 
 uint64_t norm_vector_bytes(const flyx_tensor_view* t) {
   return align256(std::max<uint64_t>(t ? t->nbytes : 0, numel(t) * sizeof(float)));
-}
-
-int max_lora_rank(std::span<const flyx_lora> loras) {
-  int r = 0;
-  for (const auto& l : loras) r = std::max(r, l.rank + (l.rank8 > 0 ? l.rank8 : 0));
-  return r;
 }
 
 uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {

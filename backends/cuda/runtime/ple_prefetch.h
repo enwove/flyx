@@ -83,7 +83,9 @@ class PlePrefetcher {
   // Early prefill prefetch (flyx_backend_api::prefetch_inputs, FLYX_PREFETCH_PLE): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
   // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  When an earlier prefetch already
   // covers a prefix of [pos0, pos0 + n), that prefix stays in flight and only the remaining tail is queued into a
-  // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries.
+  // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries; where that
+  // slot already holds the tail's first rows and the two slots hold more rows from pos0 than the prompt's widest pass
+  // so far, it stays too and the rest waits until it is promoted.
   // begin_prefill reuses matching batches with zero re-hash or re-read.  Best-effort: never throws.
   void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                        const int32_t* prev_tokens, int32_t n_prev) noexcept;
@@ -149,9 +151,6 @@ class PlePrefetcher {
     uint64_t misses = 0;              // lane passes that read their rows anew (range, tokens or history changed)
     uint64_t dropped_failed = 0;      // batches dropped after a failed read
     uint64_t consumer_waits = 0;      // slice waits by the PLE block (each slice is waited for once)
-    uint64_t consumer_wait_ns = 0;
-    uint64_t offered_rows = 0;        // lane rows passes took from read-ahead offers (begin_prefill)
-    uint64_t offered_lease_bytes = 0; // the host bytes those offers' reads held when taken
   };
   const Stats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = {}; }
@@ -232,6 +231,11 @@ class PlePrefetcher {
   // `rows`; one slice where none), and their read issued into `dst`.
   static void issue_into(Lane& lane, PassRows& dst, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows,
                          const int* ends, int n_ends);
+  // Hashes [pos0, pos0 + n) on the host, issues the read into `dst`, stamps `generation`, and (when `early`) keeps
+  // the hashed tokens/history and digest for read-ahead matching.
+  void issue_hashed(Lane& lane, PassRows& dst, const PleBlock& b, int32_t pos0, const int32_t* tokens, int32_t n,
+                    const int32_t* prev_tokens, int32_t given, int32_t history, const int* ends, int n_ends,
+                    bool early);
   static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                             const int32_t* prev_tokens, int32_t given) noexcept;
   // One lane's offer for [pos0, pos0 + n) (history: the n-gram history its rows need, given: what the caller gave):
@@ -264,6 +268,7 @@ class PlePrefetcher {
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
   bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
   Stats stats_;
+  int32_t widest_pass_ = 0;   // the widest pass begin_prefill took since end_prefill (prefetch_prompt's rule)
   uint64_t generation_ = 0;   // the last read's Offer::generation
   std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
 };

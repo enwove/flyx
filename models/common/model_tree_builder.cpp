@@ -188,13 +188,13 @@ void ModelTreeBuilder::add_dense_weights(ModuleNode& node, std::string name, uin
 }
 
 void ModelTreeBuilder::add_drafter_kv_state(ModuleNode& drafter, int n_kv, int head_dim, int window, int layers,
-                                            int ordinal) {
+                                            int ordinal, bool allow_scaled) {
   KvCache kv;
   kv.n_kv = n_kv;
   kv.head_dim = head_dim;
   kv.window = window;
   kv.layers = layers;
-  kv.allow_scaled = false;  // drafter K/V stays binary16
+  kv.allow_scaled = allow_scaled;
   drafter.states.push_back({"drafter K/V " + std::to_string(ordinal), kv, ObjectKind::kv_exact, true, ordinal});
 }
 
@@ -270,6 +270,7 @@ UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
       for (const auto& st : attn->states) {
         if (st.object_kind == ObjectKind::kv_exact && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv = true;
+          uv.kv_cache = out.kv_caches++;
           uv.kv_spec = std::get<KvCache>(st.data);
         } else if (st.object_kind == ObjectKind::kv_draft && std::holds_alternative<KvCache>(st.data)) {
           uv.has_kv_draft = true;
@@ -344,19 +345,17 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   const auto& visits = unfolded.visits;
   const int V = int(visits.size());
   // A bound request's K/V geometry sizes every cache below (KvCache): one that cannot is refused before any object is
-  // stated.  Only the count of the target caches declared here is checked against cache_home: which home each one has
-  // is the backend's (and a model's own manifest's), never inferred here from a layer.
+  // stated.  Which home each one has is the backend's (and a model's own manifest's), never inferred here from a layer.
   //
   // An explicit FLYX_PAGED_KV_OFF geometry (PagedKvMode::off, frozen by its successful dry quote in
   // core/exec/seq_geometry.h) states no visit K/V, draft or recurrent objects below: the quote already priced them
-  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Unknown (the
-  // default), owner and live publish exactly as before, whatever the homes say; a caller that wraps this builder and
-  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering.
+  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Under any other
+  // geometry the same holds for a cache in tiers (KvHome::tiered) and its low-bit copy, which never take the slots; an
+  // arena home alone says nothing (the session's caches may still move to the slots).  A caller that wraps this builder
+  // and filters by home itself afterwards (Qwen4) keeps its own filtering.
   const bool paged_off = req.kv_geometry && req.kv_geometry->paged_kv_off();
   {
-    size_t target_caches = 0;
-    for (const UnfoldedVisit& uv : visits) target_caches += uv.has_kv ? 1 : 0;
-    std::string why = interfaces::kv_geometry_refusal(req, target_caches);
+    std::string why = interfaces::kv_geometry_refusal(req, size_t(unfolded.kv_caches));
     if (!why.empty()) {
       m.refusal = std::move(why);
       return gen;
@@ -431,12 +430,14 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
-  // A drafter cache's K and V plane objects, each its layers stacked: layer l's slots from l x slots x row.
+  // A drafter cache's K and V plane objects, each its layers stacked: layer l's data slots from l x slots x row, and
+  // when scaled (scale_row > 0) layer l's scales from layers x slots x row + l x slots x scale_row.
   struct DrafterKv {
     int k = -1, v = -1;
     int layers = 1;
-    uint64_t slots = 0, row = 0;  // a layer's slots, and a slot's bytes in one plane
+    uint64_t slots = 0, row = 0, scale_row = 0;  // a layer's slots, and a slot's data and scale bytes in one plane
     uint64_t layer_base(int l) const { return uint64_t(l) * slots * row; }
+    uint64_t scale_base(int l) const { return uint64_t(layers) * slots * row + uint64_t(l) * slots * scale_row; }
   };
   std::vector<DrafterKv> drafter_kv;
   int drafter_lead_rows = 0;  // rows past a round's own its block writes (drafter_kv_lead_rows)
@@ -480,21 +481,29 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       c.layers = dkv.layers;
       c.slots = g ? uint64_t(g->draft_ring_slots ? g->draft_ring_slots : g->kv_cap)
                   : uint64_t(std::max<int64_t>(dkv.total_slots(req), 0));
-      c.row = kv_plane_rows(dkv.n_kv, dkv.head_dim, dkv.format(req)).data;
+      const auto [prow, srow] = kv_plane_rows(dkv.n_kv, dkv.head_dim, dkv.format(req));
+      c.row = prow;
+      c.scale_row = srow;
       const bool paged = bound && size_t(ordinal) < bound->draft_home.size() &&
                          bound->draft_home[size_t(ordinal)] == interfaces::KvHome::paged;
       const ObjectOwner owner = paged ? ObjectOwner{OwnerKind::drafter, ordinal} : ObjectOwner{OwnerKind::model, 0};
-      const uint64_t plane_bytes = uint64_t(c.layers) * c.slots * c.row;
+      const uint64_t plane_bytes = uint64_t(c.layers) * c.slots * (c.row + c.scale_row);
       c.k = add_obj(st.name + " K", ObjectKind::kv_exact, owner, plane_bytes, 1, true,
                     interfaces::drafter_kv_part(ordinal, 0));
       c.v = add_obj(st.name + " V", ObjectKind::kv_exact, owner, plane_bytes, 1, true,
                     interfaces::drafter_kv_part(ordinal, 1));
       if (prefill && req.pos_begin > 0 && c.slots > 0) {
-        // Each layer's rows before the pass, written back by the chunks and rounds before it.
-        const uint64_t prior = std::min<uint64_t>(uint64_t(req.pos_begin), c.slots) * c.row;
-        for (const int obj : {c.k, c.v})
+        // Each layer's rows before the pass (data, then scales when scaled), written back by chunks/rounds before it.
+        const uint64_t prior_slots = std::min<uint64_t>(uint64_t(req.pos_begin), c.slots);
+        const uint64_t prior = prior_slots * c.row;
+        const uint64_t prior_scale = prior_slots * c.scale_row;
+        for (const int obj : {c.k, c.v}) {
           for (int l = 0; l < c.layers; ++l)
             m.objects[size_t(obj)].prior_host_valid.push_back({c.layer_base(l), c.layer_base(l) + prior});
+          if (prior_scale > 0)
+            for (int l = 0; l < c.layers; ++l)
+              m.objects[size_t(obj)].prior_host_valid.push_back({c.scale_base(l), c.scale_base(l) + prior_scale});
+        }
       }
       drafter_kv.push_back(c);
     }
@@ -632,15 +641,20 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     return gen;
   }
 
-  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state).  Under an explicit
-  // OFF geometry none is stated (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state), but those the session
+  // keeps in its own memory (see above); the model-owned drafter K/V of section 2 and every other object stand.
+  const auto kv_in_slots = [&](const UnfoldedVisit& uv) {
+    const bool tiered = req.kv_geometry && uv.kv_cache >= 0 &&
+                        req.kv_geometry->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered;
+    return !paged_off && !tiered;
+  };
   std::vector<int> kv_obj(size_t(V), -1), kv_obj_v(size_t(V), -1), kv_draft_obj(size_t(V), -1), sc_obj(size_t(V), -1);
   std::vector<KvCache> kv_draft_specs(static_cast<size_t>(V));
   for (int v = 0; v < V; ++v) {
     const UnfoldedVisit& uv = visits[size_t(v)];
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(uv.physical_layer) + ")";
 
-    if (uv.has_kv && !paged_off) {
+    if (uv.has_kv && kv_in_slots(uv)) {
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
       const kv_storage::KvFormat fmt = uv.kv_spec.format(req);
@@ -663,7 +677,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
     if (req.kv_draft && uv.has_kv_draft && kv_storage::copy_takes(uv.kv_spec.head_dim, uv.kv_spec.format(req))) {
       kv_draft_specs[size_t(v)] = uv.kv_draft_spec;
-      if (!paged_off) {
+      if (kv_in_slots(uv)) {
         kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
                                           uv.kv_draft_spec.capacity_bytes(req), 1, true, 0);
       }
@@ -827,17 +841,22 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.phase = ctx.phase;
     };
     // A drafter cache in a step that reads its positions [0, end) and writes [begin, end): one use a layer of each
-    // plane, so the walk and the paged slots hold each layer's rows in use alone.  A ring's slots wrap: it reads at
-    // most its slots, and its written rows are the last it reads.
+    // plane (plus one scale use a layer when scaled), so the walk and the paged slots hold each layer's rows in use
+    // alone.  A ring's slots wrap: it reads at most its slots, and its written rows are the last it reads.
     auto add_drafter_kv_uses = [&](ResourceStep& st, const DrafterKv& c, int64_t begin, int64_t end) {
       const uint64_t seen = std::min<uint64_t>(c.slots, uint64_t(std::max<int64_t>(end, 0)));
       const int64_t rows = end - std::max<int64_t>(begin, 0);
       const uint64_t written = std::min<uint64_t>(seen, uint64_t(std::max<int64_t>(rows, 0)));
       const Access acc = written > 0 ? Access::read_write : Access::read;
-      for (const int obj : {c.k, c.v})
+      for (const int obj : {c.k, c.v}) {
         for (int l = 0; l < c.layers; ++l)
           st.uses.push_back({obj, 0, seen * c.row, acc, written * c.row, 0, c.layer_base(l),
                              c.layer_base(l) + (seen - written) * c.row});
+        if (c.scale_row > 0)
+          for (int l = 0; l < c.layers; ++l)
+            st.uses.push_back({obj, 0, seen * c.scale_row, acc, written * c.scale_row, 0, c.scale_base(l),
+                               c.scale_base(l) + (seen - written) * c.scale_row});
+      }
     };
     auto add_hv_use = [&](ResourceStep& st, int obj, const HiddenVector& hv, const StepContext& ctx, Access acc) {
       const auto spans = hv.valid_spans(req, ctx, acc != Access::read);

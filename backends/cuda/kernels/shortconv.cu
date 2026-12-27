@@ -542,26 +542,36 @@ const SublayerVariant* sublayer_variant_of(SublayerNorm norm_mode, int n_queries
 }
 
 // A block's fold of 256 channels of layer blockIdx.y of a sequence's layers: k_shortconv_fold's, and
-// k_shortconv_fold_seqs' for its sequence (the same code in both kernels).
+// k_shortconv_fold_seqs' for its sequence (the same code in both kernels).  The window's value k after the fold is
+// value j = nr + k of the old window followed by the round's rows: the old window's j where j < hist, else the
+// round's row j - hist.  Every read comes before the first store (the window may be read and written in one slot),
+// and the reads are issued together (P's fields with the layer's pointers, then each value from where it lies, held
+// in registers): a few round trips to memory, not one a value.
 __device__ __forceinline__ void shortconv_fold_block(const ShortConvLayer* __restrict__ layers, size_t win_stride,
                                                      size_t replay_stride, int in_sel, int out_sel, int replay_sel,
                                                      int channels, int conv, const DevParams* P, int rows,
                                                      const int* rows_dev, int skip_if_noop) {
-  if (skip_if_noop && P->noop) return;
+  constexpr int kHeld = kMaxShortConv - 1;  // a window's values, conv - 1 at most
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) return;
   const ShortConvLayer L = layers[blockIdx.y];
-  const int nr = rows_dev ? (*rows_dev + 1) : rows;
+  const int noop = P->noop, nr = rows_dev ? (*rows_dev + 1) : rows;
+  const int in_slot = slot_of(P, in_sel), out_slot = slot_of(P, out_sel), rep_slot = replay_slot_of(P, replay_sel);
+  if (skip_if_noop && noop) return;
   const int hist = conv - 1;
-  const float* win_in = L.win + size_t(slot_of(P, in_sel)) * win_stride;
-  float* win_out = L.win + size_t(slot_of(P, out_sel)) * win_stride;
-  const float* rep = L.replay + size_t(replay_slot_of(P, replay_sel)) * replay_stride;
-  float old_h[kMaxShortConv];
-  for (int k = 0; k < hist; ++k) old_h[k] = win_in[size_t(k) * channels + c];
-  for (int k = 0; k < hist; ++k) {
-    const int src_r = nr - hist + k;
-    win_out[size_t(k) * channels + c] = src_r < 0 ? old_h[hist + src_r] : rep[size_t(src_r) * channels + c];
-  }
+  const float* win_in = L.win + size_t(in_slot) * win_stride;
+  float* win_out = L.win + size_t(out_slot) * win_stride;
+  const float* rep = L.replay + size_t(rep_slot) * replay_stride;
+  float v[kHeld];
+#pragma unroll
+  for (int k = 0; k < kHeld; ++k)
+    if (k < hist) {
+      const int j = nr + k;
+      v[k] = j < hist ? win_in[size_t(j) * channels + c] : rep[size_t(j - hist) * channels + c];
+    }
+#pragma unroll
+  for (int k = 0; k < kHeld; ++k)
+    if (k < hist) win_out[size_t(k) * channels + c] = v[k];
 }
 
 __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,

@@ -90,6 +90,7 @@ struct TransitionTiming {
   double d2h_ms = 0.0;               // d2h_bytes / r_d2h + d2h_pageable_bytes / min(r_copy, r_d2h)
   double vmm_ms = 0.0;               // vmm_granules * (map + unmap + access)
   double stage_ring_alloc_ms = 0.0;  // stage_ring_alloc_bytes / host_pin_alloc_bytes_per_ms (0 when unmeasured)
+  double cpu_bounce_ms = 0.0;        // (h2d_pageable_bytes + d2h_pageable_bytes) / the CPU copy rate
   // max(decode_copy_back_ms + kv_reload_ms, d2h_ms, CPU bounce of both pageable directions) + vmm_ms +
   // stage_ring_alloc_ms.  PCIe runs H2D and D2H full duplex, but one CPU copy rate bounces every pageable byte.
   double total_ms = 0.0;

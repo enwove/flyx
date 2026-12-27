@@ -24,7 +24,6 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/row_pool.h"
 #include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
@@ -387,11 +386,6 @@ int dense_cpu_mlp_threads(const BackendOptions& o) {
   return o.expert_hybrid_threads > 0 ? effective_hybrid_threads(o) : cpu_static_threads(o.cpu_quota_milli);
 }
 
-size_t row_pool_threads(const BackendOptions& o) {
-  const size_t n = RowPool::default_threads();
-  return o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_static_threads(o.cpu_quota_milli))) : n;
-}
-
 namespace {
 
 int cpu_path_threads(const BackendOptions& o) {
@@ -540,22 +534,7 @@ PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
   if (complete) *complete = rates_complete_for(r, can_map);
   return r;
 }
-std::mutex g_rates_override_mu;
-std::optional<PathRates> g_rates_override;
 }  // namespace
-
-void expert_path_rates_override_for_test(const PathRates* rates) {
-  std::lock_guard lock(g_rates_override_mu);
-  if (rates)
-    g_rates_override = *rates;
-  else
-    g_rates_override.reset();
-}
-
-bool expert_path_rates_overridden() {
-  std::lock_guard lock(g_rates_override_mu);
-  return g_rates_override.has_value();
-}
 
 void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx) {
   std::lock_guard lock(g_probe_worker_hook_mu);
@@ -579,13 +558,6 @@ uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k) {
 }
 
 PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k) {
-  {
-    std::lock_guard lock(g_rates_override_mu);
-    if (g_rates_override) {
-      if (source) *source = "override";
-      return *g_rates_override;
-    }
-  }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, PathRates>> kept;
   const int K = probe_k(expert_k);
@@ -636,13 +608,6 @@ namespace {
 Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, int mode, const char** source) {
   const CpuIsa limit = hybrid_isa(o);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
-  {
-    std::lock_guard lock(g_rates_override_mu);
-    if (g_rates_override) {
-      if (source) *source = "override";
-      return {};
-    }
-  }
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, Q4KPanelRates>> kept;
   const char* suffix = mode == 2 ? "|mlp2" : mode == 1 ? "|rows|cold2" : "|cold2";

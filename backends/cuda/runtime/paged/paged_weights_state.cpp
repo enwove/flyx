@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -12,6 +13,19 @@
 
 namespace flyx::cuda::paged {
 
+namespace {
+
+uint64_t remaining_pinned_budget(const flyx_bmodel* m) {
+  uint64_t room = query_pinned_budget(m->opt);
+  if (m->opt.pinned_host_mb >= 0) {
+    const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
+    room = room > used ? (room - used) : 0;
+  }
+  return room;
+}
+
+}  // namespace
+
 bool is_weight_class(ObjectClass c) {
   return (kWeightClassesMask & object_class_bit(c)) != 0;
 }
@@ -19,11 +33,7 @@ bool is_weight_class(ObjectClass c) {
 size_t available_pinned_room(flyx_bmodel* m, const PagedRuntime& rt) {
   if (!m) return 0;
   const size_t pool_free = rt.host_pool().free_bytes();
-  uint64_t room = query_pinned_budget(m->opt);
-  if (m->opt.pinned_host_mb >= 0) {
-    const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
-    room = room > used ? (room - used) : 0;
-  }
+  const uint64_t room = remaining_pinned_budget(m);
   return pool_free > std::numeric_limits<size_t>::max() - size_t(room)
              ? std::numeric_limits<size_t>::max()
              : (pool_free + size_t(room));
@@ -34,11 +44,7 @@ void check_pinned_room(flyx_bmodel* m, const PagedRuntime& rt, size_t need_bytes
   const size_t pool_free = rt.host_pool().free_bytes();
   const size_t extra = need_bytes > pool_free ? (need_bytes - pool_free) : 0;
   if (extra == 0) return;
-  uint64_t room = query_pinned_budget(m->opt);
-  if (m->opt.pinned_host_mb >= 0) {
-    const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
-    room = room > used ? (room - used) : 0;
-  }
+  const uint64_t room = remaining_pinned_budget(m);
   if (extra > room) {
     throw OutOfHostMemory("paged weight pinned allocation refused: needed " + std::to_string(extra) +
                           " B, pinned budget room " + std::to_string(room) + " B, shortfall " +
@@ -48,6 +54,55 @@ void check_pinned_room(flyx_bmodel* m, const PagedRuntime& rt, size_t need_bytes
     throw OutOfHostMemory("paged weight pinned allocation refused: insufficient commit headroom for " +
                           std::to_string(extra) + " B");
   }
+}
+
+bool PinnedU32Buf::ensure(size_t count) noexcept {
+  if (count <= cap) return true;
+  reset();
+  if (cuda_alloc_pinned(&data, count * sizeof(uint32_t)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  cap = count;
+  return true;
+}
+
+std::unordered_map<int, WeightHostRef> build_weight_host_map(const PagedWeightsState& st, const ObjectTable& tbl) {
+  std::unordered_map<int, WeightHostRef> out;
+  out.reserve(st.dense_objs.size() + st.expert_layers.size() * 16);
+  for (const auto& d : st.dense_objs) {
+    const auto& rec = tbl.get(d.tid);
+    if (const uint8_t* ptr = dense_host_ptr(rec, st.from_test)) {
+      out[d.tid] = {ptr, dense_gpu_accessible(d, rec, st.from_test)};
+    }
+  }
+  for (const auto& el : st.expert_layers) {
+    for (const auto& ge : el.groups) {
+      const auto& rec = tbl.get(ge.tid);
+      const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : dense_host_ptr(rec, st.from_test);
+      if (ptr) out[ge.tid] = {ptr, ge.gpu_accessible};
+    }
+  }
+  return out;
+}
+
+void wait_evictions_before_copy(PagedRuntime& rt, cudaStream_t stream, int tid, size_t pool_offset, size_t bytes,
+                                bool host_gpu_accessible) {
+  if (pool_offset != ObjectRecord::kNoPoolOffset) {
+    rt.wait_evict_fences_for_range(stream, pool_offset, pool_offset + bytes);
+  }
+  if (rt.has_pending_eviction_for_object(tid)) {
+    rt.wait_evict_for_object(tid, stream, /*host_cpu_read=*/!host_gpu_accessible);
+  }
+}
+
+bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el) {
+  if (!el.dev_hosts) return false;
+  std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
+  for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
+  upload_h2d_vec(lanes, el.dev_hosts, host_ptrs);
+  el.last_hosts = std::move(host_ptrs);
+  return true;
 }
 
 // A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's, or
@@ -99,17 +154,12 @@ void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                           cudaStream_t stream) {
   if (bytes == 0) return;
-  if (host_gpu_accessible) {
-    // `stream` is a lane's (inside TransferLanes::issue's work): the copy goes on it as is.
-    uint8_t* const dst = rt.resident_load_target(tid, host_src, bytes);
-    copy_on_stream(dst, host_src, bytes, cudaMemcpyHostToDevice, stream);
-    return;
-  }
-  uint8_t* dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));
+  uint8_t* const dev_dst = host_gpu_accessible ? rt.resident_load_target(tid, host_src, bytes)
+                                               : const_cast<uint8_t*>(rt.resident_device_ptr(tid));
   if (!dev_dst) {
     throw std::logic_error("paged copy_resident_object: null resident device pointer for tid " + std::to_string(tid));
   }
-  rt.transfer_engine().copy_pageable_h2d(dev_dst, host_src, bytes, stream, /*parallel=*/true);
+  copy_resident_bytes(dev_dst, host_src, bytes, host_gpu_accessible, rt.transfer_engine(), stream);
 }
 
 // The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
@@ -273,20 +323,19 @@ std::pair<size_t, size_t> sign_head_plane_bytes(int N, int K) {
 }
 
 size_t advance_paged_sign_head_tail(const flyx_bmodel* m, size_t base_cursor, const PagedSignHeadPlan& plan) {
-  auto align256 = [](size_t v) -> size_t { return (v + 255) & ~size_t(255); };
   size_t cursor = base_cursor;
   for (int hid : plan.head_ids) {
     const auto& h = std::get<HeadBlock>(m->blocks[size_t(hid)]);
     const auto [b_bytes, s_bytes] = sign_head_plane_bytes(h.vocab, h.hidden);
-    cursor = align256(cursor) + b_bytes;
-    cursor = align256(cursor) + s_bytes;
+    cursor = align_up_256(cursor) + b_bytes;
+    cursor = align_up_256(cursor) + s_bytes;
   }
   if (const int at = m->drafters.block_of(DrafterKind::kDSpark); plan.dspark_markov && at >= 0) {
     const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(at)]);
     const auto& h = std::get<HeadBlock>(m->blocks[size_t(ds.head)]);
     const auto [b_bytes, s_bytes] = sign_head_plane_bytes(h.vocab, ds.markov_rank);
-    cursor = align256(cursor) + b_bytes;
-    cursor = align256(cursor) + s_bytes;
+    cursor = align_up_256(cursor) + b_bytes;
+    cursor = align_up_256(cursor) + s_bytes;
   }
   return cursor;
 }

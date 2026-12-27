@@ -9,7 +9,6 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
-#include <bit>
 #include <climits>
 #include <condition_variable>
 #include <cstddef>
@@ -55,7 +54,7 @@ void copy_ring(flyx_seq* s, bool drain = true) { flyx::cuda::copy_ring(s, s->st,
 
 template <class Fn>
 int guarded(Fn&& fn) {
-  if (device_lost()) return fail_device_lost();  // its context failed: nothing more runs on the device
+  if (device_lost()) return fail_device_lost();  // lost earlier: nothing more runs on the device
   try {
     return fn();
   } catch (const std::exception& e) {
@@ -98,8 +97,12 @@ struct Captured {
 };
 
 // The captured graph made one to launch (what that takes of the device's memory: graph_size); the capture freed.
-bool instantiate(Captured& c, cudaGraphExec_t* out) {
-  const bool ok = cudaGraphInstantiate(out, c.graph, 0) == cudaSuccess;
+// With the side stream ahead (BackendOptions::side_ahead) its kernels keep the priority of the stream they were
+// captured on (the side stream's work goes ahead of the blocks waiting beside it); else every kernel runs at the
+// priority of the stream the graph is launched into.
+bool instantiate(Captured& c, cudaGraphExec_t* out, const flyx_bmodel* m) {
+  const unsigned long long flags = m->opt.side_ahead ? cudaGraphInstantiateFlagUseNodePriority : 0;
+  const bool ok = cudaGraphInstantiateWithFlags(out, c.graph, flags) == cudaSuccess;
   cudaGraphDestroy(c.graph);
   c.graph = nullptr;
   if (!ok) cudaGetLastError();
@@ -216,25 +219,25 @@ void unpin_checkpoint_block(flyx_seq* s, flyx_seq::CkpBlock& b) {
 
 // Checkpoint slot c's `block` with room for a checkpoint at `pos`; false where it has none and gets none now: the
 // driver pins no more host memory, or making room would wait and the caller does not (may_wait).  A checkpoint there
-// holds no more of a window than its positions, so a block is pinned for those, to a power of two: a short
-// conversation pins what it holds, not every layer's window.  The block the slot gives up holds the checkpoint the one
-// at pos replaces; it joins the sequence's spares (flyx_seq::ckp_spare), and the slot takes the narrowest spare with
-// room, or a new block (pick_checkpoint_block).  Unpinning waits for the whole device, every stream's work queued
+// holds no more of a window than its positions, so a block is pinned for the positions checkpoint_block_positions
+// gives (every one, or pos to a power of two).  The block the slot gives up holds the checkpoint the one at pos
+// replaces; it joins the sequence's spares (flyx_seq::ckp_spare), and the slot takes the narrowest spare with room, or
+// a new block (pick_checkpoint_block).  Unpinning waits for the whole device, every stream's work queued
 // (cudaFreeHost), so blocks are unpinned only where they would pass what dry_host_bytes counts of them, and only by a
 // caller that waits anyway.  Every copy of a checkpoint goes on the session's stream, so a spare taken again holds no
 // copy but those queued before the next.
 bool ensure_checkpoint_block(flyx_seq* s, int c, size_t block, int pos, bool may_wait) {
-  constexpr unsigned kLeastPositions = 256;
   if (checkpoint_block_ready(s, c, block, pos)) return true;
   const size_t blocks = checkpoint_blocks(s);
   s->ckp_blocks[c].resize(blocks);
   s->ckp_spare.resize(blocks);
   std::vector<flyx_seq::CkpBlock>& spare = s->ckp_spare[block];
   flyx_seq::CkpBlock& own = s->ckp_blocks[c][block];
-  const int positions = int(std::min(std::bit_ceil(std::max(unsigned(pos), kLeastPositions)), 1u << 30));
-  const size_t bytes = checkpoint_block_bytes(s, c, block, positions);
+  const size_t whole = checkpoint_block_bytes(s, c, block, INT_MAX);
+  const int positions = checkpoint_block_positions(pos, checkpoint_block_bytes(s, c, block, 0), whole);
+  const size_t bytes = positions == INT_MAX ? whole : checkpoint_block_bytes(s, c, block, positions);
   flyx_seq::CkpBlock got;
-  got.positions = bytes == checkpoint_block_bytes(s, c, block, INT_MAX) ? INT_MAX : positions;
+  got.positions = bytes == whole ? INT_MAX : positions;
   BlockPick pick;
   if (bytes > 0) {
     std::vector<int> fits;
@@ -301,29 +304,39 @@ bool ensure_checkpoint_slot(flyx_seq* s, int c, CkpPart which, int pos, bool may
   return true;
 }
 
-// Pack just [low, pos) across all stacked layers. At a wrap each plane takes two pitched copies.
-// The checkpoint and the resume both order their other state on this stream.
+// Pack just [low, pos) across all stacked layers (data planes, and scale planes when scaled). At a wrap each plane
+// takes two pitched copies. The checkpoint and the resume both order their other state on this stream.
 void copy_draft_window(flyx_seq* s, int pos, bool save) {
   const auto& d = block<DFlashBlock>(s->m, s->m->drafters.dflash_block());
   const auto& b = s->kv[size_t(d.kv)];
   const auto& k = s->m->states.kv[size_t(d.kv)];
-  const size_t row = size_t(k.nkv) * k.hd * sizeof(kv16);
-  const size_t stride = b.layer_stride * sizeof(kv16);
+  const size_t row = b.row;
+  const size_t stride = b.layer_bytes();
   const size_t pitch = size_t(d.window) * row;
   const int lo = s->dring.low(pos);
-  auto plane = [&](void* device, uint8_t* host) {
+  auto plane = [&](void* device, size_t dev_stride, uint8_t* host, size_t row_bytes, size_t host_pitch) {
     for (int i = lo; i < pos;) {
       const int slot = i % b.ring;
       const int rows = std::min(pos - i, b.ring - slot);
-      auto* dev = static_cast<uint8_t*>(device) + size_t(slot) * row;
-      auto* mem = host + size_t(i - lo) * row;
-      CK(cudaMemcpy2DAsync(save ? mem : dev, save ? pitch : stride, save ? dev : mem, save ? stride : pitch,
-                           size_t(rows) * row, k.layers, cudaMemcpyDefault, s->st));
+      auto* dev = static_cast<uint8_t*>(device) + size_t(slot) * row_bytes;
+      auto* mem = host + size_t(i - lo) * row_bytes;
+      CK(cudaMemcpy2DAsync(save ? mem : dev, save ? host_pitch : dev_stride, save ? dev : mem,
+                           save ? dev_stride : host_pitch, size_t(rows) * row_bytes, k.layers, cudaMemcpyDefault,
+                           s->st));
       i += rows;
     }
   };
-  plane(b.k, s->draft_replay);
-  plane(b.v, s->draft_replay + size_t(k.layers) * pitch);
+  const size_t data_plane = size_t(k.layers) * pitch;
+  plane(b.k, stride, s->draft_replay, row, pitch);
+  plane(b.v, stride, s->draft_replay + data_plane, row, pitch);
+  if (k.scaled()) {
+    const size_t srow = size_t(k.nkv) * sizeof(float);
+    const size_t sstride = b.scale_layer_bytes();
+    const size_t spitch = size_t(d.window) * srow;
+    const size_t scale_plane = size_t(k.layers) * spitch;
+    plane(b.ks, sstride, s->draft_replay + 2 * data_plane, srow, spitch);
+    plane(b.vs, sstride, s->draft_replay + 2 * data_plane + scale_plane, srow, spitch);
+  }
 }
 
 // A cache kept as a ring of slots (KvBuf::swa_ring), cache i of the state table: its sink and the window before pos
@@ -644,6 +657,7 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   p.seq_no = s->seq_no;
   p.rope_delta = s->rope_delta;
   CK(cudaMemcpyAsync(s->P, &p, offsetof(DevParams, oracle_len), cudaMemcpyHostToDevice, s->st));
+  s->fold_due = false;  // P->fold_due with the rest: a fold left before is the state's no more (settle_fold first)
   if (s->kept_taps.taps) {
     kept_context_below(s->P, position, s->st);  // the kept rows before it stay kept
     // The rows past it are gone: no step runs on them (a settle before a prefill plan's publish would read the drafter's
@@ -673,19 +687,37 @@ static void context_whole(flyx_seq* s) {
 
 void settle_kept(flyx_seq* s, int leave) {
   auto& kept = s->kept_taps;
+  leave = std::max(0, leave);
   if (!kept.taps || kept.span <= leave) return;
+  const int need = kept.span - leave;
   Pass ps{nullptr, s, 0, true, false};
   ps.v = rows_of(s);
-  ps.kept_chunks = (kept.span - leave + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
-  kept_context(ps, leave);
+  const int full = need / FLYX_MAX_ROWS;
+  const int rem = need % FLYX_MAX_ROWS;
+  if (rem > 0) {
+    ps.kept_chunks = 1;
+    ps.kept_rows = rem;
+    kept_context(ps, leave + full * FLYX_MAX_ROWS);
+  }
+  if (full > 0) {
+    ps.kept_chunks = full;
+    ps.kept_rows = FLYX_MAX_ROWS;
+    kept_context(ps, leave);
+  }
   kept.span = leave;
+}
+
+void settle_fold(flyx_seq* s) {
+  if (!s->fold_due) return;
+  fold_left(s, s->st);
+  s->fold_due = false;
 }
 
 // Ahead of a round of s's own (flyx_seq::KeptTaps): the kept rows its graph's context step leaves, those before the
 // chunk of a round that drafts, every one where the rows of a round that does not would overrun the taps kept.
 static void settle_ahead(flyx_seq* s, const Pass& ps) {
   if (!ps.keeps_taps) return;
-  if (ps.kept_chunks > 0) settle_kept(s, ps.kept_chunks * FLYX_MAX_ROWS);
+  if (ps.kept_chunks > 0) settle_kept(s, ps.kept_chunks * ps.kept_rows);
   else if (s->kept_taps.span + ps.rows > s->m->kept_tap_rows) settle_kept(s);
 }
 
@@ -1083,6 +1115,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
     // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
     settle_kept(s);
+    settle_fold(s);  // the pass's gated delta nets start from the last round's state
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
@@ -1108,7 +1141,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
                                                    in->n_prev_tokens, boundaries.empty() ? nullptr : boundaries.data(),
                                                    boundaries.empty() ? 0 : int(boundaries.size()) - 1);
     if (!lock.owns_lock()) lock.lock();
-    if (device_lost()) return fail_device_lost();  // the context failed while this pass waited for prefill_mu
+    if (device_lost()) return fail_device_lost();  // the device was lost while this pass waited for prefill_mu
     const int sub_rows = layer_major_rows_of(p);
     if ((!own_bufs && n > s->pass_cap) || (own_bufs && (sub_rows ? std::min(n, sub_rows) : n) > s->max_pass_rows))
       return fail("prefill chunk size out of range for the session's cache rings");
@@ -2047,75 +2080,37 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     std::copy(win_bounds.begin(), win_bounds.end(), meta_host.begin() + (5 * N + n_segs + 1));
     CK(cudaMemcpyAsync(meta, meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, sg.st));
 
-    // Reconstruct device Lin pointers inside a GPU staging slot holding a single contiguous disk blob.
-    auto bind_disk_lin = [&](const VisionLin& vl, unsigned char* dst) -> Lin {
+    // Carve device Lin pointers inside GPU staging slot `dst`, optionally queueing async H2D copies from pinned host.
+    auto bind_staged_lin = [&](const VisionLin& vl, unsigned char* dst, bool copy_host) -> Lin {
       size_t off_s = 0;
-      auto carve = [&](size_t bytes) -> void* {
+      auto carve = [&](size_t bytes, const void* src) -> void* {
         void* q = dst + off_s;
         off_s += align256(bytes);
+        if (copy_host && bytes) CK(cudaMemcpyAsync(q, src, bytes, cudaMemcpyHostToDevice, dma_sg.st));
         return q;
       };
       const size_t ke = size_t(vl.eff_k());
       Lin out{};
-      if (vl.disk_kind == VisionLin::kDiskPacked) {
+      const bool is_packed = copy_host ? vl.w.packed() : (vl.disk_kind == VisionLin::kDiskPacked);
+      const bool is_nvfp4 = copy_host ? (vl.w.q != nullptr) : (vl.disk_kind == VisionLin::kDiskNvfp4);
+      const bool is_bf16 = copy_host ? (vl.w.w != nullptr) : (vl.disk_kind == VisionLin::kDiskBf16);
+      if (is_packed) {
         out.blk.reserve(vl.w.blk.size());
         for (const BlockMat& bm : vl.w.blk) {
           const BlockLayout lo = blocks_layout(bm.dtype);
           const size_t per_row = ke / size_t(lo.values);
           const size_t db = size_t(bm.rows) * per_row * size_t(lo.stride);
           const size_t sb = size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t);
-          auto* d_data = static_cast<uint8_t*>(carve(db));
-          auto* d_scales = static_cast<uint16_t*>(carve(sb));
+          auto* d_data = static_cast<uint8_t*>(carve(db, bm.data));
+          auto* d_scales = static_cast<uint16_t*>(carve(sb, bm.scales));
           out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
         }
-      } else if (vl.disk_kind == VisionLin::kDiskNvfp4) {
-        out.q = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 2));
-        out.s = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 16));
-        out.rs = static_cast<float*>(carve(size_t(vl.N) * sizeof(float)));
-      } else if (vl.disk_kind == VisionLin::kDiskBf16) {
-        out.w = static_cast<bf16*>(carve(size_t(vl.N) * ke * sizeof(bf16)));
-      }
-      return out;
-    };
-
-    // Double-buffered async H2D staging for pinned-host vision linears (0 bytes permanent VRAM).
-    auto stage_host_into = [&](const VisionLin& vl, int slot) -> Lin {
-      unsigned char* dst = stage_base + size_t(slot) * slot_stride;
-      size_t off_s = 0;
-      auto carve = [&](size_t bytes) -> void* {
-        void* q = dst + off_s;
-        off_s += align256(bytes);
-        return q;
-      };
-      const size_t ke = size_t(vl.eff_k());
-      Lin out{};
-      if (vl.w.packed()) {
-        out.blk.reserve(vl.w.blk.size());
-        for (const BlockMat& bm : vl.w.blk) {
-          const BlockLayout lo = blocks_layout(bm.dtype);
-          const size_t per_row = ke / size_t(lo.values);
-          const size_t db = size_t(bm.rows) * per_row * size_t(lo.stride);
-          const size_t sb = size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t);
-          auto* d_data = static_cast<uint8_t*>(carve(db));
-          auto* d_scales = static_cast<uint16_t*>(carve(sb));
-          CK(cudaMemcpyAsync(d_data, bm.data, db, cudaMemcpyHostToDevice, dma_sg.st));
-          if (sb) CK(cudaMemcpyAsync(d_scales, bm.scales, sb, cudaMemcpyHostToDevice, dma_sg.st));
-          out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
-        }
-      } else if (vl.w.q) {
-        const size_t qb = size_t(vl.N) * ke / 2;
-        const size_t sb = size_t(vl.N) * ke / 16;
-        const size_t rsb = size_t(vl.N) * sizeof(float);
-        out.q = static_cast<uint8_t*>(carve(qb));
-        out.s = static_cast<uint8_t*>(carve(sb));
-        out.rs = static_cast<float*>(carve(rsb));
-        CK(cudaMemcpyAsync(out.q, vl.w.q, qb, cudaMemcpyHostToDevice, dma_sg.st));
-        CK(cudaMemcpyAsync(out.s, vl.w.s, sb, cudaMemcpyHostToDevice, dma_sg.st));
-        CK(cudaMemcpyAsync(out.rs, vl.w.rs, rsb, cudaMemcpyHostToDevice, dma_sg.st));
-      } else if (vl.w.w) {
-        const size_t wb = size_t(vl.N) * ke * sizeof(bf16);
-        out.w = static_cast<bf16*>(carve(wb));
-        CK(cudaMemcpyAsync(out.w, vl.w.w, wb, cudaMemcpyHostToDevice, dma_sg.st));
+      } else if (is_nvfp4) {
+        out.q = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 2, vl.w.q));
+        out.s = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 16, vl.w.s));
+        out.rs = static_cast<float*>(carve(size_t(vl.N) * sizeof(float), vl.w.rs));
+      } else if (is_bf16) {
+        out.w = static_cast<bf16*>(carve(size_t(vl.N) * ke * sizeof(bf16), vl.w.w));
       }
       return out;
     };
@@ -2173,9 +2168,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     auto kick_dma = [&](size_t idx) {
       const int s = n_slots == 2 ? int(idx & 1) : 0;
       const VisionLin& vl = *host_lins[idx];
+      if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
+      unsigned char* gpu_dst = stage_base + size_t(s) * slot_stride;
       if (vl.on_disk) {
-        if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
-        unsigned char* gpu_dst = stage_base + size_t(s) * slot_stride;
         const auto [cb, ce] = lin_chunk_range[idx];
         for (size_t c = cb; c < ce; ++c) {
           const int hs = int(c & 1);
@@ -2194,13 +2189,9 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           }
           disk_io.cv.notify_all();
         }
-        staged[s] = bind_disk_lin(vl, gpu_dst);
-        CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
-      } else {
-        if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
-        staged[s] = stage_host_into(vl, s);
-        CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
       }
+      staged[s] = bind_staged_lin(vl, gpu_dst, /*copy_host=*/!vl.on_disk);
+      CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
     };
 
     size_t h_idx = 0;
@@ -2617,14 +2608,15 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
   r->prefix = hosted ? s->position / 16 * 16 : 0;
   copy_for(s, ps.strata, rows, r->prefix);
-  r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3) | (int(ps.choose) << 12));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
   if (ps.want_logprobs) r->key.second |= 1 << 11;                   // separate graph when logprobs kernels are present
   // A sequence that keeps its taps (flyx_seq::KeptTaps): the round keeps its rows', and one that drafts from the block
-  // first runs the context step on the last chunk of positions (settle_ahead: the rows before them), a graph of the
-  // plan's whatever rows wait.
+  // first runs the context step on the last chunk of min(FLYX_MAX_ROWS, rows) positions (settle_ahead: the rows before
+  // them), a graph of the plan's whatever rows wait.
   if (s->kept_taps.taps) {
     ps.keeps_taps = true;
+    ps.kept_rows = std::min(FLYX_MAX_ROWS, std::max(1, ps.rows));
     for (size_t i = 0; i < target_start(p); ++i)
       if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->nodes[i].block == s->m->drafters.dflash_block()) ps.kept_chunks = 1;
   }
@@ -2658,14 +2650,154 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
   r.ps.want_logprobs = g->want_logprobs != 0;
+  r.ps.screen = p->has_draft && !r.ps.pen && !r.ps.relaxed && !r.ps.want_logprobs && r.ps.rows <= kHeadScreenRows;
+  // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
+  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.  Where a target's Q8_0 head is
+  // held as planes (BackendOptions::head_screen), a round that screens it (Pass::screen) chooses either way too: its
+  // one graph serves greedy and sampled requests alike, as seq_commit takes it ahead.
+  if (r.ps.rows <= FLYX_MAX_ROWS && !(r.ps.screen && s->m->opt.head_screen))
+    r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+  // A drafted chain round under the plain rule, of gated delta nets gdn_fold_layers takes, leaves their fold to the
+  // next round (gdn_fold_due).
+  r.ps.fold_ahead = s->m->opt.kernels.fold_ahead && p->has_draft && p->width > 0 && !p->tree && !r.ps.relaxed &&
+                    s->gdn_layers && s->fold_side.st && gdn_fold_layers_take(s->gdn[0].replay.d);
   shape_round(&r, s);
   r.ps.v = rows_of(s);
   return r;
 }
 
+// Accumulates GraphSize across segments of a segmented round graph.
+GraphSize add_graph_size(const GraphSize& a, const GraphSize& b) {
+  GraphSize out;
+  out.kernels = a.kernels + b.kernels;
+  out.copies = a.copies + b.copies;
+  out.sets = a.sets + b.sets;
+  out.others = a.others + b.others;
+  out.params_most = std::max(a.params_most, b.params_most);
+  out.bytes = a.bytes + b.bytes;
+  out.host_copies = a.host_copies + b.host_copies;
+  out.forks = a.forks + b.forks;
+  out.params_unknown = a.params_unknown + b.params_unknown;
+  out.bodies = a.bodies + b.bodies;
+  out.bodies_unknown = a.bodies_unknown + b.bodies_unknown;
+  return out;
+}
+
+struct CapturedSegment {
+  paged::DecodeDenseSegment plan{};
+  Captured captured;  // non-null iff !plan.eager_cpu_mlp
+  bool has_x_post = false;
+  CapturedSegment() = default;
+  CapturedSegment(CapturedSegment&& o) noexcept : plan(o.plan), has_x_post(o.has_x_post) {
+    captured.graph = std::exchange(o.captured.graph, nullptr);
+  }
+  CapturedSegment& operator=(CapturedSegment&&) = delete;
+};
+
+// fold_ahead forks at begin == 0 and joins at i == target_start(p); disable it defensively if segment 0 does not
+// cover target_start(p) so settle_fold(s) runs before segment 0 instead of dropping fold_left.
+void adjust_segmented_fold_ahead(RoundPass* r, const std::vector<paged::DecodeDenseSegment>& segs) {
+  if (r->ps.fold_ahead && (segs.empty() || segs[0].eager_cpu_mlp || target_start(r->ps.p) >= segs[0].end)) {
+    r->ps.fold_ahead = false;
+  }
+}
+
+// Dry segmented capture under DecodeDenseCaptureBindGuard (zero DMA, zero PassMark writes): captures every graphed
+// segment in `plan_segs`, sums GraphSize across them, and restores all ring object baselines on scope exit.
+bool capture_segmented_round(flyx_seq* s, const RoundPass& r,
+                             const std::vector<paged::DecodeDenseSegment>& plan_segs,
+                             std::vector<CapturedSegment>* out_segs, GraphSize* out_size,
+                             bool load_kernels = false) {
+  if (plan_segs.empty()) return false;
+  auto* bm = const_cast<flyx_bmodel*>(s->m);
+  paged::DecodeDenseCaptureBindGuard bind_guard(bm, bm->paged_streamed_dense_decode);
+  std::vector<CapturedSegment> segs;
+  segs.reserve(plan_segs.size());
+  GraphSize total{};
+  size_t graphed_segs = 0;
+  size_t forked_segs = 0;
+  ResState carry{};
+  carry.x_cur = r.ps.v.b.x;
+  bool started = false;
+  for (const paged::DecodeDenseSegment& ps_seg : plan_segs) {
+    if (ps_seg.acquire_block >= 0) bind_guard.bind_for_segment(ps_seg.acquire_block, ps_seg.ring_slot_step);
+    CapturedSegment cs;
+    cs.plan = ps_seg;
+    if (ps_seg.eager_cpu_mlp) {
+      cs.has_x_post = (carry.x_cur && carry.x_cur == r.ps.v.b.post_out);
+      carry.x_staged = false;
+      carry.x_staged_q8 = false;
+      carry.x_staged_moe_q8 = false;
+      carry.x_staged_moe_mins = false;
+      carry.normed = nullptr;
+      started = true;
+      segs.push_back(std::move(cs));
+      continue;
+    }
+    const bool ok = capture_graph(
+        s->st,
+        [&] {
+          if (ps_seg.begin < ps_seg.end) forward_segment(r.ps, ps_seg.begin, ps_seg.end, r.prefix, &carry, started);
+          if (ps_seg.copy_ring_tail) copy_ring(s);
+        },
+        &cs.captured.graph);
+    if (!ok) return false;
+    started = true;
+    const GraphSize gs = graph_size(cs.captured.graph, s->m->graph_prices);
+    ++graphed_segs;
+    if (gs.forks > 0) ++forked_segs;
+    total = add_graph_size(total, gs);
+    if (load_kernels) load_graph_kernels(cs.captured.graph);
+    segs.push_back(std::move(cs));
+  }
+  total.extra_graph_segs = graphed_segs > 1 ? graphed_segs - 1 : 0;
+  total.extra_fork_segs = forked_segs > 1 ? forked_segs - 1 : 0;
+  if (out_size) *out_size = total;
+  if (out_segs) *out_segs = std::move(segs);
+  return true;
+}
+
+// Atomically instantiates all graphed segments; destroys any already-instantiated execs if a later segment fails.
+bool instantiate_segmented_round(std::vector<CapturedSegment>& captured_segs,
+                                 std::vector<flyx_seq::RoundGraph::Segment>* out_execs, const flyx_bmodel* m) {
+  std::vector<flyx_seq::RoundGraph::Segment> execs;
+  execs.reserve(captured_segs.size());
+  for (CapturedSegment& cs : captured_segs) {
+    flyx_seq::RoundGraph::Segment seg;
+    seg.begin = cs.plan.begin;
+    seg.end = cs.plan.end;
+    seg.acquire_block = cs.plan.acquire_block;
+    seg.eager_cpu_mlp = cs.plan.eager_cpu_mlp;
+    seg.has_x_post = cs.has_x_post;
+    if (!seg.eager_cpu_mlp) {
+      if (!instantiate(cs.captured, &seg.exec, m)) {
+        for (auto& prev : execs) {
+          if (prev.exec) {
+            (void)cudaGraphExecDestroy(prev.exec);
+            prev.exec = nullptr;
+          }
+        }
+        return false;
+      }
+    }
+    execs.push_back(seg);
+  }
+  *out_execs = std::move(execs);
+  return true;
+}
+
 // A flat round's graph (r: a round as it runs, at one width).
 GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
   if (!s->m->allows_graphs()) return {};
+  if (s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode) {
+    RoundPass seg_r = r;
+    const std::vector<paged::DecodeDenseSegment> plan_segs = paged::decode_dense_plan_segments(s->m, r.ps.p, r.ps.rows);
+    adjust_segmented_fold_ahead(&seg_r, plan_segs);
+    GraphSize size{};
+    if (!capture_segmented_round(s, seg_r, plan_segs, nullptr, &size, /*load_kernels=*/true)) return {};
+    say_graph(s->m, "counted segmented round", seg_r.ps.rows, seg_r.key.second, size);
+    return size;
+  }
   Captured c;
   if (!capture_graph(s->st, [&] { forward(r.ps, r.prefix); copy_ring(s); }, &c.graph)) return {};
   const GraphSize size = graph_size(c.graph, s->m->graph_prices);
@@ -2679,6 +2811,7 @@ GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
+  r.ps.choose = ChooseBy::either;  // the most kernels, and the load's warm-up of both ways' (load_graph_kernels)
   if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (adaptive_graph::can_stop(s, p)) {
@@ -2701,13 +2834,15 @@ namespace {
 
 // The round plans whose graphs a session is to hold ahead of its first round, the likeliest first: those the model's
 // sessions ran, by how often.  Before any ran, all: the adaptive ones, the drafted trees, the lookups with the plain
-// round, the drafted chains, the widest of each first.
+// round, the drafted chains, the widest of each first.  None whose rounds run in its drafter's adaptive graph: the
+// session keeps no room for its graph (subsuming_drafter), and the prewarm stops at the first graph without room.
 std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   std::vector<std::tuple<uint64_t, int, int, flyx_plan*>> order;  // rounds, kind, width
   {
     std::lock_guard<std::mutex> lock(s->m->graph_mu);
     for (const auto& [plan, g] : s->m->round_graphs) {
       if (plan->adaptive() && !adaptive_graph::can_stop(s, plan)) continue;
+      if (subsuming_drafter(*s, plan) >= 0) continue;
       const int kind = plan->adaptive() ? 3 : plan->drafted_tree ? 2 : !plan->has_draft ? 1 : 0;
       order.emplace_back(g.rounds, kind, plan->width, const_cast<flyx_plan*>(plan));
     }
@@ -2717,6 +2852,35 @@ std::vector<flyx_plan*> plans_ahead(flyx_seq* s) {
   for (const auto& [rounds, kind, width, plan] : order)
     if (rounds > 0 || std::get<0>(order.front()) == 0) plans.push_back(plan);
   return plans;
+}
+
+bool capture_whole_round(flyx_plan* p, flyx_seq* s, const RoundPass& r, bool use_cond,
+                         cudaGraph_t* out_graph, GraphSize* out_size) {
+#if CUDART_VERSION >= 12040
+  if (use_cond) return adaptive_graph::capture(p, s, r, out_graph, out_size);
+#else
+  (void)p;
+  (void)use_cond;
+#endif
+  if (!capture_graph(s->st, [&] { forward(r.ps, r.prefix); copy_ring(s); }, out_graph)) return false;
+  *out_size = graph_size(*out_graph, s->m->graph_prices);
+  return true;
+}
+
+auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key, flyx_seq::RoundGraph rg,
+                       int prefix, const GraphSize& size, uint64_t ggen, uint64_t direct_expert_epoch,
+                       const char* what, int rows) {
+  rg.copy_prefix = prefix;
+  rg.bytes = size.bytes;
+  rg.gather_gen = ggen;
+  rg.expert_base_epoch = direct_expert_epoch;
+  rg.restart_gen = s->restart_gen;
+  rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
+  auto it = s->graph.emplace(key, std::move(rg)).first;
+  s->graph_held += size.bytes;
+  note_graph(s, size);
+  say_graph(s->m, what, rows, key.second, size);
+  return it;
 }
 
 }  // namespace
@@ -2739,10 +2903,11 @@ bool prewarm_round_graph(flyx_seq* s) {
     if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
       paged::sync_paged_kv_pointers(m, s, /*materialize_draft=*/false, 1);
     }
-    const flyx_gen_params greedy{};
+    flyx_gen_params like{};  // choosing as the session's last round did
+    if (s->last_choice == ChooseBy::sampled) like.temperature = 1.f;
     for (flyx_plan* p : plans) {
       if (s->has_page_exact(s->strata_phase(p->width + 1), p->width + 1)) continue;
-      RoundPass r = round_pass(p, s, &greedy);
+      RoundPass r = round_pass(p, s, &like);
       if (s->graph.count(r.key)) continue;
       const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
       const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
@@ -2750,32 +2915,16 @@ bool prewarm_round_graph(flyx_seq* s) {
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       Captured c;
       GraphSize size{};
-      bool captured = false;
       const bool use_cond = r.device_stops;
-#if CUDART_VERSION >= 12040
-      if (use_cond) {
-        captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
-      } else
-#endif
-      {
-        captured = capture_graph(s->st, [&] {
-          forward(r.ps, r.prefix);
-          copy_ring(s);
-        }, &c.graph);
-        if (captured) size = graph_size(c.graph, m->graph_prices);
-      }
-      if (!captured) continue;
-      plan_counted(m, p, size.bytes, flips);
-      if (s->graph_held + size.bytes > graph_keep(*s)) return false;  // none gives way to one not run yet
-      cudaGraphExec_t exec = nullptr;
-      if (!instantiate(c, &exec)) continue;
-      if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
-      s->graph.emplace(r.key,
-                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen,
-                                            m->layout_gen.load(std::memory_order_relaxed)});
-      s->graph_held += size.bytes;
-      note_graph(s, size);
-      say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
+      if (!capture_whole_round(p, s, r, use_cond, &c.graph, &size)) continue;
+      plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either,
+                   size.extra_graph_segs, size.extra_fork_segs, size.forks);
+      if (s->graph_held + size.bytes > active_graph_keep(*s)) return false;  // none gives way to one not run yet
+      flyx_seq::RoundGraph rg{};
+      if (!instantiate(c, &rg.exec, m)) continue;
+      if (cudaGraphUpload(rg.exec, s->st) != cudaSuccess) cudaGetLastError();
+      store_round_graph(s, r.key, std::move(rg), r.prefix, size, ggen, direct_expert_epoch,
+                        use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows);
       return true;
     }
   } catch (const std::exception&) {
@@ -2888,8 +3037,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
     RoundPass r = round_pass(p, s, g);
+    s->last_choice = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
     const bool device_stops = r.device_stops;
     if (audit) r.ps.audit = s->bus_bill.get();
+    const bool segmented = s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode;
+    std::vector<paged::DecodeDenseSegment> plan_segs;
+    if (segmented) {
+      plan_segs = paged::decode_dense_plan_segments(s->m, p, r.ps.rows);
+      adjust_segmented_fold_ahead(&r, plan_segs);
+    }
     const Pass& ps = r.ps;
     const int64_t exact_round_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(ps.rows);
     ensure_seq_demand_buffers(s, exact_round_end, s->st);
@@ -2897,6 +3053,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/true);
     }
     settle_ahead(s, ps);
+    if (!ps.fold_ahead) settle_fold(s);  // (a round that runs it: at its start)
     flyx::cuda::audit::step("round", 0, ps.rows);
     // Its MoE layers may ring the CPU's workers.
     auto wake = [&] {
@@ -2907,11 +3064,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const int& prefix = r.prefix;
     // Exact reads over pageable K/V stage from pageable host memory via cudaMemcpyAsync (not capturable).
     // Steady-state strata rounds past device_positions always have ps.strata == kStrataAll and capture into graphs.
-    // A plan streaming dense weights copies them a layer ahead from the host on every round: eager too, as is any
-    // round of a plan whose rounds the core priced without graphs of their own.
+    // Streamed dense decode and CPU-MLP dense decode capture as segmented graphs around ring-acquire / eager-MLP cuts,
+    // unless pageable cold experts, legacy pageable K/V layers, or core round_graphs disable graphs altogether.
     const bool page_exact = audit || s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode ||
-                            s->m->paged_streamed_dense_decode || s->m->paged_any_cpu_dense_decode ||
-                            !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
+                            (segmented && !s->page_layers.empty()) || !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
     const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
@@ -2923,64 +3079,57 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
          it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
          (it->second.expert_base_epoch &&
-          it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)))) {
+          it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)) ||
+         (!it->second.segs.empty() != segmented))) {
       if (it->second.used > s->read_no) sync_stream(s);
-      if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
-      s->graph_held -= it->second.bytes;
+      flyx_seq::RoundGraph old = std::move(it->second);
+      s->graph_held -= old.bytes;
       s->graph.erase(it);
       it = s->graph.end();
+      CK(old.destroy_checked());
     }
     auto record = [&] {
       forward(ps, prefix);
       copy_ring(s);
     };
     uint64_t direct_expert_epoch = 0;
-    const bool missing = it == s->graph.end();
     // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
     // the place of are by then ones the session ran lately, or not.
     if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
-      cudaGraphExec_t exec = nullptr;
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
       bool failed = false;
-      Captured c;
-      GraphSize size{};
-      bool captured = false;
       // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
       // bodies: an adaptive round that cannot stop on the device (launched as that changed) runs whole, captured as
       // any round.
-      const bool use_cond = device_stops;
-#if CUDART_VERSION >= 12040
-      if (use_cond) {
-        captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
-      } else
-#endif
+      const bool use_cond = device_stops && !segmented;
       {
-        captured = capture_graph(s->st, record, &c.graph);
-        if (captured) size = graph_size(c.graph, s->m->graph_prices);
-      }
-      if (!captured) {
-        failed = true;
-      } else {
-        plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips);
-        if (!make_graph_room(s, size.bytes)) {
-          s->graph_retry = s->seq_no + kGraphRecent;
-          if (s->m->verbose && !s->graph_short)
-            std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
-                                 "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
-                         double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
-          s->graph_short = true;
-        } else if (instantiate(c, &exec)) {
-          it = s->graph
-                   .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
-                                                      s->restart_gen,
-                                                      s->m->layout_gen.load(std::memory_order_relaxed)})
-                   .first;
-          s->graph_held += size.bytes;
-          note_graph(s, size);
-          say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
-        } else {
+        GraphSize size{};
+        std::vector<CapturedSegment> captured_segs;
+        Captured c;
+        if (!(segmented ? capture_segmented_round(s, r, plan_segs, &captured_segs, &size)
+                        : capture_whole_round(p, s, r, use_cond, &c.graph, &size))) {
           failed = true;
+        } else {
+          plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
+                       size.extra_graph_segs, size.extra_fork_segs, size.forks);
+          if (!make_graph_room(s, size.bytes)) {
+            s->graph_retry = s->seq_no + kGraphRecent;
+            if (s->m->verbose && !s->graph_short)
+              std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
+                                   "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,
+                           double(s->graph_held) / 1048576.0, active_graph_keep(*s) / 1048576.0);
+            s->graph_short = true;
+          } else {
+            flyx_seq::RoundGraph rg{};
+            if (segmented ? instantiate_segmented_round(captured_segs, &rg.segs, s->m)
+                          : instantiate(c, &rg.exec, s->m)) {
+              it = store_round_graph(s, key, std::move(rg), prefix, size, ggen, direct_expert_epoch,
+                                     segmented ? "segmented round" : (use_cond ? "adaptive round" : "round"), ps.rows);
+            } else {
+              failed = true;
+            }
+          }
         }
       }
       if (failed && use_cond) {
@@ -2997,7 +3146,29 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     {
       paged::ExpertCacheTurn turn(s->m, s->st);
       if (it != s->graph.end()) {
-        CK(cudaGraphLaunch(it->second.exec, s->st));
+        if (it->second.segs.empty()) {
+          CK(cudaGraphLaunch(it->second.exec, s->st));
+        } else {
+          auto* bm = const_cast<flyx_bmodel*>(s->m);
+          paged::DecodeDenseRoundGuard dense_ring_guard(bm, p, 0, p->nodes.size(), s->st,
+                                                        s->m->paged_streamed_dense_decode);
+          for (const flyx_seq::RoundGraph::Segment& seg : it->second.segs) {
+            if (seg.acquire_block >= 0) {
+              paged::decode_dense_acquire(bm, seg.acquire_block, s->st);
+              if (paged::decode_dense_in_fallback(bm)) {
+                throw std::logic_error("cuda: segmented decode dense ring entered unexpected fallback slot");
+              }
+            }
+            if (seg.eager_cpu_mlp) {
+              const auto& mlp = block<MlpBlock>(s->m, p->nodes[seg.begin].block);
+              float* const x_ptr = seg.has_x_post ? ps.v.b.post_out : ps.v.b.x;
+              paged::execute_dense_cpu_mlp(bm, mlp, x_ptr, ps.rows, ps.v.b.h, ps.v.L);
+            } else {
+              CK(cudaGraphLaunch(seg.exec, s->st));
+            }
+          }
+          dense_ring_guard.finish();
+        }
         it->second.used = s->seq_no + 1;
         ++s->graph_stats.from_graph;
       } else {
@@ -3007,6 +3178,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     }
     own_entry(s, 'R', ps.rows, ps.want_logprobs);
     if (ps.keeps_taps) s->kept_taps.span = (ps.kept_chunks > 0 ? 0 : s->kept_taps.span) + ps.rows;
+    s->fold_due = ps.fold_ahead;
     if (s->session_id) plan_ran(s->m, p);
     if (s->bus_bill) s->bus_bill->submitted(ps);
     s->update_write_hi();
@@ -3298,6 +3470,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       copy_for(s, ps.strata, ps.rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);
       late_before(s, ps.rows, true);  // (a checkpoint's rings these rows would reach: ahead too)
       settle_kept(s);  // the round's context step writes its rows, after every row before them
+      settle_fold(s);  // its gated delta nets start from its last round's state
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
@@ -3406,7 +3579,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           bool synced = false;
           drop_batch_graph(B, victim, &synced);
         }
-        if (room && instantiate(c, &exec)) {
+        if (room && instantiate(c, &exec, m)) {
           BatchRounds::CachedGraph cg;
           cg.exec = exec;
           cg.used = uint64_t(B.launched);
@@ -3684,6 +3857,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     }
     if (pos == s->position) {
       s->prev_pos3d_at = -1;
+      settle_fold(s);  // the state at pos (a rewind before it folds the rows again from a round's start)
       set_params(s, pos, anchor, s->round);
       return 1;
     }
@@ -3806,6 +3980,7 @@ int checkpoint(flyx_seq* s, int32_t c) {
   return guarded([&] {
     check_idle(s);
     settle_kept(s);  // the drafter's window it keeps (DraftRing::keep), every row there
+    settle_fold(s);  // the state it copies
     s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
     s->ckp[c].valid = s->ckp[c].has_head = false;
     const int snap_pos = s->m->prefill_align == 1 ? std::exchange(s->snap_pos, -1) : s->snap_pos;
@@ -4549,7 +4724,8 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
           std::vector<std::pair<size_t, size_t>> prefix;  // each stacked cache's, then the scales'
           for (const auto& [tid, scale_off] : {std::pair{b.paged_k_id, b.paged_k_scale_off},
                                                std::pair{b.paged_v_id, b.paged_v_scale_off}}) {
-            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix);
+            paged::kv_plane_spans(b.layers, b.layer_bytes(), size_t(h.begin), b.row, scale_off, scale_row, prefix,
+                                  b.scale_layer_bytes());
             for (const auto& [offset, bytes] : prefix)
               if (paged::paged_range_home(s->m, tid, offset, bytes) == paged::PagedHome::none)
                 return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +

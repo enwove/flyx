@@ -1,0 +1,61 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+name: Native UI (flyx-ui)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/flyx-ui/**"
+      - ".github/workflows/ui.yml"
+  pull_request:
+    paths:
+      - "apps/flyx-ui/**"
+      - ".github/workflows/ui.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Rust test & clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux UI libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libwayland-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            apps/flyx-ui/target/
+          key: cargo-${{ runner.os }}-${{ hashFiles('apps/flyx-ui/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Run unit tests
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --manifest-path apps/flyx-ui/Cargo.toml
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path apps/flyx-ui/Cargo.toml --all-targets -- -D warnings

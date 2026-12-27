@@ -144,7 +144,6 @@ class PagedPassScope {
   bool return_to_decode_ = false;
   bool plan_active_ = false;
   bool strict_steps_ = false;
-  bool direct_kv_ = false;  // bound caches mapped whole (no matching plan); held by the runtime
   // No matching plan, one pass of no more rows than its sequence's own.bound_pass_rows (no sub-rows): the pass's
   // workspace is the sequence's own.bound_ws, nothing mapped for it.
   bool own_ws_ = false;

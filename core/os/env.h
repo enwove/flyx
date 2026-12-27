@@ -34,6 +34,7 @@ inline constexpr const char* kDecodeExperts = "FLYX_DECODE_EXPERTS";
 // Server & CLI
 inline constexpr const char* kApiKey = "FLYX_API_KEY";
 inline constexpr const char* kKeyAlias = "FLYX_KEY";
+inline constexpr const char* kUiApiKey = "FLYX_UI_API_KEY";
 inline constexpr const char* kModelsDir = "FLYX_MODELS_DIR";
 inline constexpr const char* kNoColor = "NO_COLOR";
 inline constexpr const char* kColumns = "COLUMNS";
@@ -56,6 +57,7 @@ inline constexpr const char* kSshConnection = "SSH_CONNECTION";
 inline constexpr const char* kSshTty = "SSH_TTY";
 inline constexpr const char* kDisplay = "DISPLAY";
 inline constexpr const char* kWaylandDisplay = "WAYLAND_DISPLAY";
+inline constexpr const char* kPath = "PATH";
 
 }  // namespace flyx::env
 

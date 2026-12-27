@@ -1,44 +1,11 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA GeForce RTX 4090, written by `cuda_bench tune` (GB/s of weights streamed in brackets).
-# 2026-11-14, RTX 4090 24 GB, driver 610.57.04, power limit 450 W: the round rules (blocks_round), kept; prefill
-# inherited from rtx4080super (+7-9% faster on Qwen3.8-27B).
-# 2026-11-26, RTX 4090 24 GB (vast.ai, power limit 475 W), driver 615.71.09, CUDA 13.0.88, flyx 5fae786,
-# `cuda_bench tune` (every family, no file): the [[gemm]] shapes, [[flash_gqa]] and the families bf16, nvfp4,
-# bf16_rows, blocks and moe_gate_up, measured on this GPU instead of the RTX 4080 SUPER's or the
-# defaults.  The tuner's rounds and 8-bit passes were no faster than these on the real models (within 0.5%, or
-# 1-3% slower on long prompts) and are not used.  Against the table before (`flyx bench --prompts`, --ctx 4096
-# --kv-method exact, in turns; the same tokens in every run): Qwen3.8-27B-UD-IQ3_XXS plain -0.3%, MTP +0.3%, 6K
-# prefill +0.7% time; Qwen3.5-4B-Q4_K_M plain +0.6%; Inkling-2-Mini-UD-IQ3_XXS plain +0.2%, with DSpark -0.5%
-# (its runs spread 179-184 tok/s).
+# 2026-11-26, RTX 4090 24 GB (475 W), driver 615.71.09, CUDA 13.0.88, flyx 5fae786; the rounds (blocks_round)
+# 2026-11-14, driver 610.57.04, 450 W.  8-bit passes are the RTX 4080 SUPER's.  The tuner's later rounds and 8-bit
+# passes were no faster on real models (within 0.5%, 1-3% slower on long prompts).
 sku = "rtx4090"
 devices = ["NVIDIA GeForce RTX 4090"]
 inherit = "rtx4080super"
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 3.7356 3.7667 3.7642 3.7698 3.7702 3.7650 median 3.7659
-# HB3 3.3821 3.4137 3.4142 3.4114 3.4111 3.4140 median 3.4125
-# HB6 4.5379 4.5371 4.4569 4.5375 4.5357 4.5388 median 4.5373
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 256
-keys = 32832
-hb = 3
-
-# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
-# HB2 9.7503 9.7501 9.7491 9.7487 9.7485 9.7499 median 9.7495
-# HB3 8.9496 8.9500 8.9510 8.9727 8.9481 8.9491 median 8.9498
-# HB6 9.0796 9.0823 9.0765 9.0761 9.0767 9.0771 median 9.0769
-[[flash_gqa]]
-fp8 = true
-nh = 24
-nkv = 4
-hd = 256
-rows = 1024
-keys = 32832
-hb = 3
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -542,3 +509,123 @@ k = 4096
 rules = [
   { rows = [1, 16], span = 128, chunks = 8, nt = 1, warps = 4, unroll = 4 },  # r1 805 r4 801 r8 784 r16 720
 ]
+
+# Qwen3.8-27B UD-Q4_K_XL's IQ4_NL matrices on gemm_q8_0_pass's tiles instead of blocks_q8
+# (`cuda_bench passtiles IQ4_NL 34816x5120 17408x5120 10240x5120 5120x17408`, 2026-12-21, RTX 4090 24 GB (450 W),
+# driver 595.112.13, CUDA 13.0.88, medians of 7, the same bits at every width).  blocks_q8 / pass tiles, us:
+# - mlp gate|up (34816 x 5120): 64 217.0 / 284.9, 96 324.2 / 289.4, 192 547.6 / 547.4, 1024 2228.5 / 1721.1, 8192
+#   17389.9 / 14170.8.
+# - mlp gate, up (17408 x 5120): 96 175.3 / 183.1, 128 193.8 / 187.0, 1024 1101.5 / 853.7, 8192 8619.9 / 6373.5.
+# - attention q|k|v (10240 x 5120): 64 80.1 / 85.7, 96 111.6 / 86.1, 1024 674.2 / 478.1, 8192 5080.9 / 3721.5.
+# - mlp down (5120 x 17408): 128 254.9 / 284.0, 192 399.6 / 286.1, 384 442.4 / 312.8, 512 576.5 / 613.1, 588 799.1 /
+#   614.2, 1024 1108.5 / 943.9, 8192 8866.9 / 6354.2.
+[[iq4_nl_pass]]
+n = 34816
+k = 5120
+rows = [96, 1048576]
+
+[[iq4_nl_pass]]
+n = 17408
+k = 5120
+rows = [128, 1048576]
+
+[[iq4_nl_pass]]
+n = 10240
+k = 5120
+rows = [96, 1048576]
+
+[[iq4_nl_pass]]
+n = 5120
+k = 17408
+rows = [192, 384]
+
+[[iq4_nl_pass]]
+n = 5120
+k = 17408
+rows = [588, 1048576]
+
+# Qwen3.8-27B UD-Q4_K_XL's IQ4_XS matrices decoded once a pass (gemm_blocks_decode_once) instead of blocks_q8, from
+# the narrowest width listed at which each was ahead, there and at every larger width measured (`cuda_bench passtiles
+# IQ4_XS 34816x5120 17408x5120 12288x5120 10240x5120 6144x5120 5120x17408 5120x6144`, the same run, the same bits at
+# every width).  blocks_q8 / decoded once, us:
+# - mlp gate|up (34816 x 5120): 588 1195.7 / 1251.5, 1024 2016.5 / 1666.5, 8192 16230.9 / 11276.1.
+# - mlp gate, up (17408 x 5120): 588 612.6 / 642.0, 1024 1024.5 / 859.1, 8192 8018.5 / 5519.9.
+# - attention q (12288 x 5120): 384 306.8 / 334.1, 512 362.8 / 350.8, 1024 702.8 / 585.5, 8192 5644.0 / 3898.0.
+# - attention q|k|v (10240 x 5120): 512 309.1 / 321.9, 588 384.3 / 375.5, 1024 587.5 / 490.2, 8192 4741.3 / 3245.8.
+# - attention gate (6144 x 5120): 128 67.6 / 104.0, 192 109.6 / 104.7, 1024 357.6 / 271.2, 8192 2850.0 / 1933.1.
+# - mlp down (5120 x 17408): 512 534.3 / 655.6, 588 730.1 / 662.0, 1024 1017.8 / 925.4, 8192 8204.1 / 5507.2.
+# - attention / gdn out (5120 x 6144): 128 79.5 / 115.2, 192 129.8 / 115.9, 1024 362.7 / 296.1, 8192 2901.9 / 1889.2.
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 34816
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 17408
+k = 5120
+min_rows = 1024
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 12288
+k = 5120
+min_rows = 512
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 10240
+k = 5120
+min_rows = 588
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 6144
+k = 5120
+min_rows = 192
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 5120
+k = 17408
+min_rows = 588
+
+[[blocks_decode_once]]
+types = ["IQ4_XS"]
+n = 5120
+k = 6144
+min_rows = 192
+
+# Muse-Glimmer-1.5-30B INT4-Q4_K's Q4_K matrices decoded once a pass, from the row counts each was ahead at every larger
+# width measured (`cuda_bench decode_once Q4_K 39936x6656 8704x6656 6656x4096 6656x19968 --rows 192,256,320,384,448,512,
+# 588,640,704,768,832,896,960,1024,1152,1280,1536,2048,4096,8192 --samples 7`, 2026-12-23, RTX 4090 24 GB (450 W),
+# driver 595.112.13, CUDA 13.5.79, medians of 7, the same bits at every width).
+# blocks_q8 / decoded once, us:
+# - mlp gate|up (39936 x 6656), from 641 rows: 640 2040.9 / 2149.1, 704 2281.5 / 2243.8, 8192 26809.5 / 20441.9.
+# - attention q|k|v (8704 x 6656), from 449 rows: 448 405.0 / 410.0, 512 426.6 / 419.9, 8192 5864.9 / 4579.5.
+# - attention out (6656 x 4096), from 589 rows: 588 238.2 / 251.3, 640 267.6 / 253.4, 8192 2692.8 / 2208.8.
+# - mlp down (6656 x 19968), from 769 rows: 768 1256.6 / 1294.1, 832 1456.6 / 1263.1, 8192 13469.3 / 10262.6.
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 39936
+k = 6656
+min_rows = 641
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 8704
+k = 6656
+min_rows = 449
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 6656
+k = 4096
+min_rows = 589
+
+[[blocks_decode_once]]
+types = ["Q4_K"]
+n = 6656
+k = 19968
+min_rows = 769

@@ -58,6 +58,14 @@ struct FileFit {
 
 FileFit fit_file(const FileBytes& file, const FitRoom& room);
 
+// Where --ple auto keeps a table the load can read from its file, decided before the backend opens: whole in host
+// memory (FLYX_PLE_HOST) where `room`'s host memory and page-locked memory both hold it beside every weight and
+// `host_kv`, the host memory the K/V may take after the open, else read from its file (FLYX_PLE_DISK), as it always is
+// where `host_kv` is UINT64_MAX (K/V that takes what the load leaves).  The open settles how much of the weights the
+// GPU keeps, and a context's K/V there moves weights off it, so every weight counts here: fit_file's placement of the
+// table with no GPU (`room.gpu` is not read).
+int auto_table_placement(const FileBytes& file, const FitRoom& room, uint64_t host_kv);
+
 // The host memory the next load may take (ple_host_room on `mem`), with what the model served holds
 // there and a switch gives back (`served_host`: its offloaded weights, its table, its sessions' host leases) counted as
 // available: a switch retires the served model before the next one opens, as the GPU's ledger budget counts it gone.

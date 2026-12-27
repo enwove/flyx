@@ -44,11 +44,8 @@
 #include <cuda.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <mutex>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -379,38 +376,6 @@ __global__ void __launch_bounds__(32 * (CW + 1), 1) k_gemm_fp4_tma(const __grid_
   }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-EncodeFn encode_fn() {
-  static const EncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return EncodeFn(nullptr);
-    }
-    return reinterpret_cast<EncodeFn>(q);
-  }();
-  return f;
-}
-// A 2D map of `outer` rows of `inner` elements (`pitch` bytes apart), boxes of box_outer x box_inner; rows and
-// values past the matrix read as zeros.
-bool map_2d(TmaMap* m, CUtensorMapDataType type, const void* base, uint64_t inner, uint64_t outer, uint64_t pitch,
-            uint32_t box_inner, uint32_t box_outer, CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2) {
-  const EncodeFn f = encode_fn();
-  if (!f) return false;
-  CUtensorMap cm;
-  const cuuint64_t dim[2] = {inner, outer}, stride[1] = {pitch};
-  const cuuint32_t box[2] = {box_inner, box_outer}, es[2] = {1, 1};
-  if (f(&cm, type, 2, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, l2,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(m, &cm, sizeof(*m));
-  return true;
-}
-
 // The instances (BN, CW, STAGES), each for 1..8 rows (NA 1) and 9..16 (NA 2): a wide tile (128 weight rows, 8 consumer
 // warps, 3 stages) and a narrow one (64, 4, 4).  Shared memory a block (Layout::kBytes, NA 1 / NA 2): 68656 / 80944
 // bytes for (128, 8, 3), 54336 / 70720 for (64, 4, 4).  gen_gemm_tables.py's FP4_TMA lists the same
@@ -434,12 +399,12 @@ bool launch_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const fl
                     int act = FLYX_MOE_SWIGLU, bool exact = false) {
   constexpr int kBoxRows = GLU ? BN / 2 : BN;
   Params p{};
-  if (!map_2d(&p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, Q, uint64_t(K) / 2, N, uint64_t(K) / 2, 128, kBoxRows,
-              CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
-      !map_2d(&p.s, CU_TENSOR_MAP_DATA_TYPE_UINT8, S, uint64_t(K) / 16, N, uint64_t(K) / 16, 16, kBoxRows,
-              CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
-      !map_2d(&p.x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, xh, K, rows, uint64_t(K) * 2, 64, 8 * NA,
-              CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
+  if (!tma_encode_2d(&p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, Q, uint64_t(K) / 2, uint64_t(N), uint64_t(K) / 2, 128,
+                     uint32_t(kBoxRows), CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !tma_encode_2d(&p.s, CU_TENSOR_MAP_DATA_TYPE_UINT8, S, uint64_t(K) / 16, uint64_t(N), uint64_t(K) / 16, 16,
+                     uint32_t(kBoxRows), CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_256B) ||
+      !tma_encode_2d(&p.x, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, xh, uint64_t(K), uint64_t(rows), uint64_t(K) * 2, 64,
+                     uint32_t(8 * NA), CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
     return false;
   p.rs = RS, p.y = y;
   p.ldy = ldy, p.N = N, p.K = K, p.rows = rows, p.chunks = chunks;
@@ -464,81 +429,49 @@ bool launch_fp4_tma(const bf16* xh, const uint8_t* Q, const uint8_t* S, const fl
   return true;
 }
 
-constexpr int kMaxDevices = 64;
-
 }  // namespace
 
 bool gemm_fp4_tma_supported() {
   // Per device, as gemm_q8_0_tma_supported: the shared-memory attribute the probe sets is the current device's.
-  // 0 not probed yet, 1 no, 2 yes.
-  static std::atomic<int8_t> known[kMaxDevices] = {};
-  static std::mutex mu;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-    cudaGetLastError();
-    return false;
-  }
-  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
-  std::lock_guard<std::mutex> lock(mu);
-  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
-  const bool ok = [dev] {
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    // Image i: the instances for NA = i + 1, each given the dynamic shared memory it launches with.
-    return gemm_q8_0_tma_probe_ok(
-        major, minor, [] { return encode_fn() != nullptr; },
-        [](int i) {
-          cudaFuncAttributes a{};
-          bool ok = true;
+  // Image i: the instances for NA = i + 1, each given the dynamic shared memory it launches with.
+  static Sm120aProbeCache cache;
+  return cache.probe_tma(
+      [](int i) {
+        cudaFuncAttributes a{};
+        bool ok = true;
 #define X(BN, CW, ST) \
   ok = ok && cudaFuncGetAttributes(&a, i == 0 ? kKernel<BN, CW, ST, 1> : kKernel<BN, CW, ST, 2>) == cudaSuccess;
-          FLYX_FP4_TMA_INSTANCES(X)
+        FLYX_FP4_TMA_INSTANCES(X)
 #undef X
-          return ok;
-        },
-        [](int i) {
-          bool ok = true;
+        return ok;
+      },
+      [](int i) {
+        bool ok = true;
 #define X(BN, CW, ST)                                                                                              \
   ok = ok && (i == 0 ? set_dynamic_smem(kKernel<BN, CW, ST, 1>, Layout<BN, 1, ST>::kBytes)                         \
                      : set_dynamic_smem(kKernel<BN, CW, ST, 2>, Layout<BN, 2, ST>::kBytes));
-          FLYX_FP4_TMA_INSTANCES(X)
+        FLYX_FP4_TMA_INSTANCES(X)
 #undef X
-          return ok;
-        },
-        [] { cudaGetLastError(); });
-  }();
-  known[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+        return ok;
+      });
 }
 
 namespace {
 // Whether the current device runs the GLU instances (gemm_fp4_tma_supported, and each given the dynamic shared memory
 // it launches with), per device as that probe; their own, so a failure here leaves the plain instances running.
 bool gemm_fp4_tma_glu_supported() {
-  static std::atomic<int8_t> known[kMaxDevices] = {};
-  static std::mutex mu;
+  static Sm120aProbeCache cache;
   if (!gemm_fp4_tma_supported()) return false;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-    cudaGetLastError();
-    return false;
-  }
-  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
-  std::lock_guard<std::mutex> lock(mu);
-  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
-  bool ok = true;
+  return cache.get_or_probe([](int) {
+    bool ok = true;
 #define X(BN, CW, ST)                                                                                                \
   ok = ok && set_dynamic_smem(kKernel<BN, CW, ST, 1, true>, Layout<BN, 1, ST>::kBytes) &&                           \
        set_dynamic_smem(kKernel<BN, CW, ST, 2, true>, Layout<BN, 2, ST>::kBytes);
-  FLYX_FP4_TMA_INSTANCES(X)
+    FLYX_FP4_TMA_INSTANCES(X)
 #undef X
-  if (!ok) cudaGetLastError();
-  known[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+    if (!ok) cudaGetLastError();
+    return ok;
+  });
 }
 
 bool fp4_tma_takes(const bf16* xh, const uint8_t* Q, const uint8_t* S, int N, int K, int rows, const Fp4Config& c) {

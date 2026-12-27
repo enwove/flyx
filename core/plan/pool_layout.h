@@ -169,21 +169,9 @@ struct StepArenaWrite {
   int object_id = -1;
 };
 
-enum class ClobberAction : uint8_t {
-  drop,   // the slot has a host mirror: forget the device copy
-  evict,  // the slot's only copy is on the device: D2H it before the step writes
-};
-
-struct ClobberEntry {
-  int object_id = -1;
-  int first_write_step = 0;
-  ClobberAction action = ClobberAction::drop;
-};
-
-// Every decode slot a prefill pass's arena writes intersect, at the first step that does, ordered by that step then
-// slot offset.  Slots no write reaches are left out: they stay warm for the next decode.  Writes with hi <= lo are
-// ignored; a negative step refuses the list (std::invalid_argument).
-std::vector<ClobberEntry> clobber_list(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes);
+// The objects of every decode slot a prefill pass's arena writes intersect, ordered by slot offset.  Slots no write
+// reaches are left out: they stay warm for the next decode.  Writes with hi <= lo are ignored.
+std::vector<int> clobber_list(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes);
 
 // A final-pass streamed pull of one object's piece into the arena.
 struct StreamedPull {

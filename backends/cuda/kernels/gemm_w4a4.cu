@@ -17,7 +17,6 @@
 // 32-bit word (4 blocks of 16) in lane 4 g, of row g + 8 in lane 4 g + 1; of B
 // column g in lane 4 g.
 #include <cstdio>
-#include <cstring>
 #include <type_traits>
 
 #include <cuda.h>
@@ -25,6 +24,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
+#include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/nvfp4_rows.cuh"
@@ -580,45 +580,6 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
     }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-EncodeFn encode_fn() {
-  static const EncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return EncodeFn(nullptr);
-    }
-    return reinterpret_cast<EncodeFn>(q);
-  }();
-  return f;
-}
-// A byte matrix [rows][cols] (cols bytes a row), boxes of [box_r][box_c]; rows past the matrix read as zeros.
-bool map_2d(TmaDesc* d, const void* base, uint64_t cols, uint64_t rows, uint32_t box_c, uint32_t box_r,
-            CUtensorMapSwizzle swizzle, CUtensorMapL2promotion promo) {
-  const EncodeFn f = encode_fn();
-  if (!f) return false;
-  CUtensorMap m;
-  const cuuint64_t dim[2] = {cols, rows}, str[1] = {cols};
-  const cuuint32_t box[2] = {box_c, box_r}, es[2] = {1, 1};
-  if (f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(d, &m, sizeof(*d));
-  return true;
-}
-
-bool prepare() {
-  return encode_fn() != nullptr &&
-         cudaFuncSetAttribute(k_gemm_w4a4_tma<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) ==
-             cudaSuccess &&
-         cudaFuncSetAttribute(k_gemm_w4a4_tma<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) ==
-             cudaSuccess;
-}
-
 // false: the shapes or pointers do not fit it (the caller takes another configuration)
 bool launch(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t* Q, const uint8_t* S,
             const float* RS, int N, int K, float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu,
@@ -628,15 +589,18 @@ bool launch(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t
     return false;
   const int branches = glu ? 2 : 1, rows = glu ? N / 2 : N, loaded = kBR / branches;
   Params p{};
-  bool ok = map_2d(&p.a_codes, Aq, K / 2, M, 64, kBT, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_NONE) &&
-            map_2d(&p.a_scales, As, K / 16, M, 16, kBT, CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
+  bool ok =
+      tma_encode_2d_u8(&p.a_codes, Aq, uint64_t(K / 2), uint64_t(M), 64, kBT, CU_TENSOR_MAP_SWIZZLE_64B,
+                       CU_TENSOR_MAP_L2_PROMOTION_NONE) &&
+      tma_encode_2d_u8(&p.a_scales, As, uint64_t(K / 16), uint64_t(M), 16, kBT, CU_TENSOR_MAP_SWIZZLE_NONE,
+                       CU_TENSOR_MAP_L2_PROMOTION_NONE);
   for (int b = 0; b < branches; ++b) {
     const size_t off = size_t(b) * rows;
     ok = ok &&
-         map_2d(&p.b_codes[b], Q + off * (K / 2), K / 2, rows, 64, loaded, CU_TENSOR_MAP_SWIZZLE_64B,
-                CU_TENSOR_MAP_L2_PROMOTION_L2_128B) &&
-         map_2d(&p.b_scales[b], S + off * (K / 16), K / 16, rows, 16, loaded, CU_TENSOR_MAP_SWIZZLE_NONE,
-                CU_TENSOR_MAP_L2_PROMOTION_NONE);
+         tma_encode_2d_u8(&p.b_codes[b], Q + off * (K / 2), uint64_t(K / 2), uint64_t(rows), 64, uint32_t(loaded),
+                          CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) &&
+         tma_encode_2d_u8(&p.b_scales[b], S + off * (K / 16), uint64_t(K / 16), uint64_t(rows), 16, uint32_t(loaded),
+                          CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_NONE);
   }
   if (!ok) return false;
   p.Ar = Ar, p.RS = RS, p.y = y, p.glu = glu, p.amax = glu_amax, p.y16 = y16, p.ldy = ldy, p.M = M, p.N = N, p.I = glu ? N / 2 : 0, p.K = K;
@@ -648,19 +612,6 @@ bool launch(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t
 }
 
 }  // namespace tma4
-
-template <int BN, int ST, int KB, bool GLU>
-bool prepare_one() {
-  cudaFuncAttributes a{};
-  const bool image = cudaFuncGetAttributes(&a, k_gemm_w4a4<BN, ST, KB, GLU>) == cudaSuccess;
-  cudaGetLastError();
-  return image && cudaFuncSetAttribute(k_gemm_w4a4<BN, ST, KB, GLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       int(sizeof(W4Smem<BN, ST, KB>))) == cudaSuccess;
-}
-template <int BN, int ST, int KB>
-bool prepare_cfg() {
-  return prepare_one<BN, ST, KB, false>() && prepare_one<BN, ST, KB, true>();
-}
 
 template <int BN, int ST, int KB>
 void launch_cfg(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint8_t* Q, const uint8_t* S,
@@ -677,16 +628,31 @@ void launch_cfg(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uin
 }
 
 bool gemm_w4a4_supported() {
-  static const bool ok = [&] {
-    int dev = 0, major = 0, minor = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    // Block-scaled FP4 MMA cubin is compiled for architecture-specific sm_120a (strictly sm_120).
-    return major == 12 && minor == 0 && prepare_cfg<128, 4, 64>() && prepare_cfg<256, 3, 64>() &&
-           prepare_cfg<128, 2, 64>() && prepare_cfg<128, 2, 128>() && tma4::prepare();
-  }();
-  return ok;
+  // Block-scaled FP4 MMA cubin is compiled for architecture-specific sm_120a (strictly sm_120).
+  // Image 0: cp.async configs; image 1: warp-specialized TMA pipeline (tma4).
+  static Sm120aProbeCache cache;
+  return cache.probe_tma(
+      [](int i) {
+        cudaFuncAttributes a{};
+        auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
+        return i == 0 ? has(k_gemm_w4a4<128, 4, 64, false>) && has(k_gemm_w4a4<128, 4, 64, true>) &&
+                            has(k_gemm_w4a4<256, 3, 64, false>) && has(k_gemm_w4a4<256, 3, 64, true>) &&
+                            has(k_gemm_w4a4<128, 2, 64, false>) && has(k_gemm_w4a4<128, 2, 64, true>) &&
+                            has(k_gemm_w4a4<128, 2, 128, false>) && has(k_gemm_w4a4<128, 2, 128, true>)
+                      : has(tma4::k_gemm_w4a4_tma<false>) && has(tma4::k_gemm_w4a4_tma<true>);
+      },
+      [](int i) {
+        return i == 0 ? set_dynamic_smem(k_gemm_w4a4<128, 4, 64, false>, sizeof(W4Smem<128, 4, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<128, 4, 64, true>, sizeof(W4Smem<128, 4, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<256, 3, 64, false>, sizeof(W4Smem<256, 3, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<256, 3, 64, true>, sizeof(W4Smem<256, 3, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<128, 2, 64, false>, sizeof(W4Smem<128, 2, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<128, 2, 64, true>, sizeof(W4Smem<128, 2, 64>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<128, 2, 128, false>, sizeof(W4Smem<128, 2, 128>)) &&
+                            set_dynamic_smem(k_gemm_w4a4<128, 2, 128, true>, sizeof(W4Smem<128, 2, 128>))
+                      : set_dynamic_smem(tma4::k_gemm_w4a4_tma<false>, size_t(tma4::kSmem)) &&
+                            set_dynamic_smem(tma4::k_gemm_w4a4_tma<true>, size_t(tma4::kSmem));
+      });
 }
 
 namespace {

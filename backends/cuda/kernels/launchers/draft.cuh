@@ -8,6 +8,7 @@
 
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/backend_types.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::cuda {
 
@@ -56,6 +57,10 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 // over the GPU (the partitioned selector, which takes the rows the launch's scratch holds): `rows` where one launch
 // takes them all, or where no launch is partitioned.  Any split selects the same candidates for a row.
 int draft_select_rows(const Launch& L, int V, int rows);
+// A row's pool of candidates (4096 keys and as many indices) as the partitioned selector keeps it in the scratch's
+// 8-bit staging (Scratch::q8, q8_round_cap bytes of it) between its two kernels: a session whose block drafter picks
+// a round's rows at once holds FLYX_MAX_ROWS of them (RowNeeds::select_q8).
+constexpr size_t kSelectPoolRowBytes = size_t(4096) * (sizeof(uint32_t) + sizeof(int));
 // draft_pick from rough scores already in `rough` (rows x ld, ld >= max(V, kDraftPickFloats)): the `want` best of
 // each row's V (and their ties, up to kDraftCandCap; want <= kDraftCands) scored exactly with the bf16 rows of W
 // [V, K] against x, then their top k (draft_pick_topk).  EAGLE-4's candidate head, its rough scores low-rank.
@@ -192,22 +197,34 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
 // margin_out is non-null, writes each step's post-selector truncated softmax probability and top-2 score margin
-// (for s < FLYX_MAX_ROWS).
+// (for s < FLYX_MAX_ROWS).  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
+// rank > 0, k <= kWalkPairMax and width <= FLYX_MAX_ROWS, the scores of every step's candidates after each of the step
+// before's, all steps at once, then the walk over them: the same drafts, probabilities and margins, bit for bit.
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
                    float softcap, int softcap_mode, const DevGen* G, float* prob_out = nullptr,
-                   float* margin_out = nullptr);
+                   float* margin_out = nullptr, float* pairs = nullptr);
+// The walk's table (selector_walk's pairs): step 0's scores after the anchor, then each later step's after each of
+// the k candidates of the step before; none past kWalkPairMax candidates.
+constexpr int kWalkPairMax = 32;
+__host__ __device__ constexpr size_t walk_pair_rows(int width, int k) { return 1 + size_t(width - 1) * size_t(k); }
+constexpr size_t walk_pair_floats(int k) {
+  return k <= kWalkPairMax ? walk_pair_rows(FLYX_MAX_ROWS, k) * size_t(k) : 0;
+}
 // The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
 // (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
 // best_first_tree; sampling, the coupled scores), candidates at `depths` positions: drafts in chain-first order (the
 // walk's chain as far as the tree reaches down it, selector_walk's), the round's TreeRows, and when not null each
 // draft's own edge probability (prob_out) and a margin of 0 (margin_out).  The oracle tokens as a chain when
-// P->oracle_len > 0.
+// P->oracle_len > 0.  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
+// rank > 0, k <= kWalkPairMax and depths > 0, precomputes every depth's calibrated edges after each candidate of the
+// depth before in parallel, then runs the best-first expansion over them: the same drafts, TreeRows, probabilities
+// and margins, bit for bit.
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
                    TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
                    const flyx_tree_calibration* calib = nullptr, float* prob_out = nullptr,
-                   float* margin_out = nullptr);
+                   float* margin_out = nullptr, float* pairs = nullptr);
 // DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/layers.cpp's dspine_block runs them between its GEMMs).
 // The bridge's write after a layer: per row rms = sqrt(mean(x^2)) and xn = x / (rms + eps) (the read GEMM's input);
 // the read rows' codes in place (row 0: sqrt(C) codebook[P->anchor]; else sqrt(C) u / (|u| + eps)); the messages
@@ -253,12 +270,31 @@ void kept_taps_rows(const float* kept, int kept_rows, int F, const DevParams* P,
 // `leave`), or min(P->context_end, pos) (the rows from pos on are gone: a rewind).
 void kept_context_end(DevParams* P, int leave, cudaStream_t st);
 void kept_context_below(DevParams* P, int pos, cudaStream_t st);
-// Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
-// ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).  kPosKept: the
-// rows at positions below P->context_end write nothing.
+// Stacked drafter context K/V destination (binary16, FP8, or NVFP4): layer l's data starts at byte offset
+// l * layer_bytes and its per-(position, KV head) float32 scales at float offset l * scale_layer_stride.
+struct DraftCtxCache {
+  void* k = nullptr;
+  void* v = nullptr;
+  float* ks = nullptr;
+  float* vs = nullptr;
+  size_t layer_bytes = 0;
+  size_t scale_layer_stride = 0;
+  int ring = 0;
+  kv_storage::KvFormat fmt = kv_storage::KvFormat::binary16;
+  bool host_writes = false;
+};
+// Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dst.k[layer][slot],
+// v -> dst.v[layer][slot] in dst.fmt (binary16 saturating at +-65504, FP8 e4m3 + per-head scale, or NVFP4 e2m1 +
+// block-16 e4m3 scale + per-head row inv matching k_attn_prep).  ring > 0: slot = pos % ring (sliding-window DFlash2
+// context ring; rotary still uses logical pos).  kPosKept: the rows at positions below P->context_end write nothing.
+// L (optional): launched as a programmatic dependent under KernelOptions::pdl (preloading static k_norms and rotary
+// inverse frequencies before pdl_wait(), then calling pdl_trigger()).
+void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
+                  int rows, const DevParams* P, int pos_sel, bool skip_if_noop, const DraftCtxCache& dst,
+                  cudaStream_t st, const Launch* L = nullptr);
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
                   int rows, const DevParams* P, int pos_sel, bool skip_if_noop, kv16* dK, kv16* dV,
-                  size_t layer_stride, cudaStream_t st, int ring = 0);
+                  size_t layer_stride, cudaStream_t st, int ring = 0, const Launch* L = nullptr);
 // draft_ctx_kv of several sequences' rows in one launch (a round of several sequences, regions/batch_rel.cpp): an
 // entry a sequence, which a launch takes by value: its parameters, its rows [first, first + rows) of kv, its caches
 // with their layer stride and ring; the other operands are draft_ctx_kv's.  Each sequence's cache rows what
@@ -274,7 +310,8 @@ struct CtxKvSeqs {
   CtxKvSeq e[kRoundSeqs];
 };
 void draft_ctx_kv_seqs(const CtxKvSeq* seqs, int n, const float* kv, int ld, const float* k_norms, float eps,
-                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st);
+                       double theta, int layers, int nkv, int hd, int pos_sel, bool skip_if_noop, cudaStream_t st,
+                       const Launch* L = nullptr);
 
 // ---- MTP drafter ------------------------------------------------------------------
 constexpr int kHring = 64;  // target hidden kept for the last kHring positions (MTP input after a rollback)

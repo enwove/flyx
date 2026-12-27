@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -169,7 +170,6 @@ struct EngineOptions {
   // Render with the chat format's own renderer when the template has one;
   // false: the Jinja engine always (FLYX_CHAT_NATIVE=0).
   bool chat_native = true;
-  bool chat_native_given = false;
   bool prepare_reply_vocab = false;  // prepare the grammar's vocabulary alongside the model upload
   // Drafts looked up in the sequence itself when the text just written
   // appeared before, verified 15 at a time with no drafter run;
@@ -191,7 +191,6 @@ struct EngineOptions {
   // The rounds' costs learned from the rounds read (RoundCosts), the load's timings their start; off: the load's
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
-  bool learn_costs_given = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
   // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
   // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
@@ -277,7 +276,7 @@ class Engine {
   bool device_stats(flyx_device_stats* out) const {
     return api_ && api_->device_stats && api_->device_stats(out) == 0;
   }
-  // Whether the device's context failed (the backend answers FLYX_ERR_DEVICE from then on, memory() among its
+  // Whether the backend lost the device (it answers FLYX_ERR_DEVICE from then on, memory() among its
   // calls): nothing more runs until the process restarts; *why the backend's message, which names the first error.
   // Asked after a request failed, never on the way of one that runs.
   bool device_failed(std::string* why) const {
@@ -482,7 +481,15 @@ class Engine {
   // weights at open and keeps the static sizing, even where the unified loop runs on it.
   bool unified_manifest_load() const { return unified_manifest_load_; }
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
-  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
+  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
+    return adjusted_manifest(req, nullptr);
+  }
+  // build_adjusted_manifest's manifest where every workspace floor it needs was quoted before
+  // (prefill_workspace_minimum asked once a load), so that no backend call is made; nullopt where one was not, or
+  // where the manifest is refused (the caller's own build gives the refusal with the backend's message).  Any thread,
+  // while the load stands.
+  std::optional<interfaces::ResourceManifest> build_adjusted_manifest_quoted(
+      const interfaces::ManifestRequest& req) const;
   bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
   // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes over the model's routed
@@ -639,6 +646,9 @@ class Engine {
   struct PlacedWeights;
   struct LoadRoom;
   void clear_unified_runtime();
+  // The model's manifest for `req` with the backend's workspace floors and packed weight sizes; `unquoted` set: a floor
+  // not quoted before is not asked, and *unquoted says one was missing.
+  interfaces::ResourceManifest adjusted_manifest(const interfaces::ManifestRequest& req, bool* unquoted) const;
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
   void close_model();
@@ -676,11 +686,13 @@ class Engine {
                              double ahead);
   // `timed`: of `mix`, what generations decoded alone in the current layout, and the time its rounds took.
   bool weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead);
-  // The drafts a decode layout's round verifies on average (WorkBatch::round_width), what it is solved for: the
-  // drafters' rounds' where it holds their weights, none where it leaves them in host memory (draft_share 0), read by
-  // the rounds that draft alone, which run where the acceptance pays for that read: plain decoding's layout.
+  // The drafts a decode layout's round verifies (WorkBatch::round_width), what it is solved for: where it holds the
+  // drafters' weights, the drafters' rounds'; where it leaves them in host memory (draft_share 0), the rounds that
+  // verify drafts no drafter drafted, the widest lookup a launch holds (what a summary copied from its document decodes
+  // there), plain decoding's one row where the engine looks none up.
   int layout_round_width(double draft_share) const {
-    return int(std::lround(draft_share * double(decode_shape_.round_width)));
+    return int(std::lround(draft_share * double(decode_shape_.round_width) +
+                           (1.0 - draft_share) * double(decode_shape_.lookup_width)));
   }
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;
@@ -810,8 +822,9 @@ class Engine {
   flyx_bmodel* bm_ = nullptr;
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
   mutable int cached_prefill_launch_rows_ = 0;
-  // The rows of taps a sequence keeps for its drafter's context step to wait on (flyx_backend_abilities, 0: none).
-  int context_kept_rows_ = 0;
+  // The kept rows of taps one read of the drafter's waiting context weights serves (flyx_backend_abilities::
+  // context_read_rows; 0: the backend keeps none, every round runs the step).
+  int context_read_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   int batch_rows_ = FLYX_MAX_ROWS;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
@@ -890,6 +903,7 @@ class Engine {
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
     int round_width = 0;
+    int lookup_width = 0;  // the drafts of the widest lookup round a launch holds (0: the engine looks none up)
     int widest_round_rows = 0;
     uint64_t pool_fragment_room = 0;
   } decode_shape_;
@@ -954,6 +968,10 @@ class Engine {
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
+  // The backend's prefill workspace floors by (rows, enclosing rows, step kind): pure host answers from what the load
+  // settled, asked once a load (build_adjusted_manifest).
+  mutable std::mutex workspace_floors_mu_;
+  mutable std::map<std::tuple<int32_t, int32_t, int32_t>, uint64_t> workspace_floors_;
   bool decode_layout_published_ = false;  // has_paged_resource_plan
   mutable std::recursive_mutex resource_plan_mu_;
   int active_resource_phase_ = -1;

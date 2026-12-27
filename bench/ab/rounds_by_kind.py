@@ -14,8 +14,6 @@ session has once.  A record's steady rate is the tokens of the rounds counted ov
 With several records, each record's rate again with every kind of round priced at its mean over all the records
 ("at shared costs"): what the rounds a policy took are worth, apart from how fast the device ran them in that run
 (a default policy's runs of one build differ in the rounds they take; a device's rounds drift over a job).
-
-A record without "trace_ms", "round_drafters" or a trace entry's fifth field (the drafts verified) is refused.
 """
 from __future__ import annotations
 
@@ -52,17 +50,12 @@ def rounds_of(path, skip):
     """(record, {kind: [ms]}, {kind: tokens}) over the rounds past each reply's first `skip`."""
     with open(path, encoding="utf-8") as f:
         rec = json.load(f)
-    for key in ("round_drafters", "prompts"):
-        if key not in rec:
-            raise SystemExit(f"{path}: no \"{key}\" (not a `flyx bench --prompts --json` record of this build)")
+    if "round_drafters" not in rec:  # the built-in prompts' record has no rounds
+        raise SystemExit(f"{path}: not a `flyx bench --prompts --json` record")
     ms, tokens = collections.defaultdict(list), collections.defaultdict(int)
     for p in rec["prompts"]:
-        if "trace_ms" not in p or len(p["trace_ms"]) != len(p["trace"]):
-            raise SystemExit(f"{path}: prompt {p.get('i')} has no \"trace_ms\" of its rounds")
         before = 0.0
         for k, (step, at) in enumerate(zip(p["trace"], p["trace_ms"])):
-            if len(step) < 5:
-                raise SystemExit(f"{path}: prompt {p.get('i')}: a round without its drafts verified")
             took, before = at - before, at
             if k < skip:
                 continue

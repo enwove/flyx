@@ -248,6 +248,7 @@ void test_wide_rows_choice() {
 // the empirical distribution against the filtered softmax.
 void test_sample() {
   std::printf("sampling\n");
+  expect_dependents_start_early();
   seed("sampling");
   struct Cfg {
     float T, top_p;
@@ -498,7 +499,7 @@ void test_sample() {
         {1.f, 1.f, 0},     // pure temp (kSampleDirect)
         {0.7f, 1.f, 40},   // pure top_k
     };
-    int mismL = 0, totalL = 0, row_inv_bad = 0, sample_rows_bad = 0;
+    int mismL = 0, totalL = 0, row_inv_bad = 0, sample_rows_bad = 0, one_way_bad = 0;
     for (const auto& c : large_cfgs) {
       DevGen* G = gen_params(c.T, c.top_p, c.top_k, 424242ULL);
       choose_rows(d_big, VL, VL, RL, P, 1, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, 0);
@@ -519,6 +520,14 @@ void test_sample() {
       }
       const auto got_4 = down_i(d_out1, RL);
       for (int r = 0; r < RL; ++r) row_inv_bad += got_4[size_t(r)] != got_all[size_t(r)];
+      // A round's graph of one way (Pass::choose: its request's) chooses the bytes both ways give, 1 to 16 rows.
+      const ChooseBy by = c.T > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+      for (int n = 1; n <= RL; ++n) {
+        CK(cudaMemset(d_out1, 0xff, sizeof(int) * RL));
+        choose_rows(d_big, VL, VL, n, P, 1, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_out1, 0, nullptr, 0, by);
+        const auto got_w = down_i(d_out1, RL);
+        for (int r = 0; r < RL; ++r) one_way_bad += got_w[size_t(r)] != (r < n ? got_all[size_t(r)] : -1);
+      }
 
       flyx_gen_params g{};
       g.temperature = c.T;
@@ -529,16 +538,23 @@ void test_sample() {
         mismL += got_all[size_t(r)] != ops::sample_token(&big[size_t(r) * VL], VL, g, 101 + r);
       CK(cudaFree(G));
     }
-    // Single captured CUDA graph serving greedy + every sampled config on V=248320.
+    // Single captured CUDA graph serving greedy + every sampled config on V=248320: its kernels launched the ordinary
+    // way, and each as a programmatic dependent of the one before (dependent: a round's graph's), the first of a kernel
+    // that writes the logits late, poisoned until then (write_late).
     int graph_bad = 0;
-    {
+    float* d_big_late = dev<float>(size_t(4) * VL);
+    CK(cuda_copy(d_big_late, d_big, size_t(4) * VL * sizeof(float), cudaMemcpyDeviceToDevice));
+    for (const bool dependent : {false, true}) {
       cudaStream_t st = nullptr;
       CK(cudaStreamCreate(&st));
       DevGen* d_G = dev<DevGen>(1);
       cudaGraph_t graph = nullptr;
       cudaGraphExec_t exec = nullptr;
       CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-      choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st);
+      const LateSpan logits{d_big, d_big_late, size_t(4) * VL * sizeof(float)};
+      if (dependent) write_late(&logits, 1, st);
+      choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st, nullptr, 0,
+                  ChooseBy::either, false, dependent);
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
       CK(cudaGraphDestroy(graph));
@@ -560,6 +576,7 @@ void test_sample() {
       CK(cudaStreamDestroy(st));
       CK(cudaFree(d_G));
     }
+    CK(cudaFree(d_big_late));
     // Odd V (20001, 4-byte-aligned row offsets), tier boundary V=16384 and V=32768, non-zero-bin overflow
     // (10 tokens at 0, rest tied at -1), and kSampleEmpty (-inf row) + mask fallback.
     int edge_bad = 0;
@@ -604,9 +621,12 @@ void test_sample() {
       CK(cudaFree(d_sie));
       CK(cudaFree(d_oe));
     }
-    const bool okL = mismL * 50 <= totalL && row_inv_bad == 0 && sample_rows_bad == 0 && graph_bad == 0 && edge_bad == 0;
-    std::printf("  %-4s multi-CTA V=%d (%d/%d ref diff, %d row-inv, %d sample_rows, %d graph, %d tier/overflow/empty)\n",
-                okL ? "ok" : "FAIL", VL, mismL, totalL, row_inv_bad, sample_rows_bad, graph_bad, edge_bad);
+    const bool okL = mismL * 50 <= totalL && row_inv_bad == 0 && sample_rows_bad == 0 && one_way_bad == 0 &&
+                     graph_bad == 0 && edge_bad == 0;
+    std::printf("  %-4s multi-CTA V=%d (%d/%d ref diff, %d row-inv, %d sample_rows, %d one way, %d graph, "
+                "%d tier/overflow/empty)\n",
+                okL ? "ok" : "FAIL", VL, mismL, totalL, row_inv_bad, sample_rows_bad, one_way_bad, graph_bad,
+                edge_bad);
     g_fail += !okL;
     CK(cudaFree(d_big));
     CK(cudaFree(d_czL));
@@ -1335,6 +1355,613 @@ void test_select() {
   test_selector_tree_calibrated();
 }
 
+// selector_walk over its table (pairs: every step's scores at once, then the walk over them) against the walk a step at
+// a time (no table), byte for byte: the drafts, probabilities and margins at every width a round has, candidate counts
+// 1 to kWalkPairMax, ranks 1 to 2048 (rows read in place, not staged), greedy and sampled, both softcaps, no
+// probabilities asked (the batched rounds'), ties (a hidden row of zeros and one unary value: the first candidate),
+// the oracle's tokens, and codebooks in host memory.  Rank 0 (no selector: no score depends on the step before)
+// takes the step kernel with a table given, the table untouched.
+void test_selector_walk_pairs() {
+  std::printf("selector walk over its table of scores (selector_walk's pairs)\n");
+  seed("selector walk pairs");
+  const int V = 3000, rows = FLYX_MAX_ROWS;
+  DevParams hp{};
+  hp.position = 41;
+  hp.anchor = 2711;
+  DevParams* P = dev<DevParams>(1);
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  DevParams ho = hp;  // the oracle's: its tokens from position 42
+  ho.oracle_len = 50;
+  DevParams* Po = dev<DevParams>(1);
+  CK(cuda_copy(Po, &ho, sizeof(ho), cudaMemcpyHostToDevice));
+  std::vector<int> oracle(64);
+  for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
+  int* d_oracle = dev<int>(64);
+  CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
+  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+  float* pairs = dev<float>(walk_pair_floats(kWalkPairMax));
+  int *d_one = dev<int>(rows), *d_two = dev<int>(rows);
+  float *p_one = dev<float>(rows), *p_two = dev<float>(rows), *m_one = dev<float>(rows), *m_two = dev<float>(rows);
+  auto bytes = [](const void* d, size_t n) {
+    std::vector<unsigned char> h(n);
+    CK(cuda_copy(h.data(), d, n, cudaMemcpyDeviceToHost));
+    return h;
+  };
+  bool same = true, untouched = true;
+  int runs = 0;
+  struct Shape {
+    int k, rank;
+    bool tie, host;
+  };
+  for (const Shape& sh : {Shape{16, 256, false, false}, Shape{16, 256, false, true}, Shape{1, 256, false, false},
+                          Shape{2, 37, false, false}, Shape{5, 0, false, false}, Shape{16, 64, true, false},
+                          Shape{16, 2048, false, false}, Shape{17, 64, false, false}, Shape{32, 256, false, false},
+                          Shape{32, 1, false, false}}) {
+    const int k = sh.k, rank = sh.rank, rk = std::max(rank, 1);
+    std::vector<int> cand(size_t(rows) * k);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(size_t(rows) * k, 2.0), hid = randv(size_t(rows) * rk, 0.5);
+    if (sh.tie) {
+      std::fill(unary.begin(), unary.end(), 1.25);
+      std::fill(hid.begin(), hid.end(), 0.0);
+    }
+    Vec pred = randv(size_t(V) * rk, 0.3), succ = randv(size_t(V) * rk, 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    int* d_cand = dev<int>(cand.size());
+    CK(cuda_copy(d_cand, cand.data(), cand.size() * sizeof(int), cudaMemcpyHostToDevice));
+    float *d_unary = up(unary), *d_hid = rank ? up(hid) : nullptr;
+    bf16 *d_pred = rank ? up_bf16(pred) : nullptr, *d_succ = rank ? up_bf16(succ) : nullptr;
+    bf16 *h_pred = nullptr, *h_succ = nullptr;
+    if (sh.host) {
+      h_pred = host_mapped(d_pred, size_t(V) * rank);
+      h_succ = host_mapped(d_succ, size_t(V) * rank);
+    }
+    if (rank == 0) CK(cudaMemset(pairs, 0xff, walk_pair_floats(kWalkPairMax) * sizeof(float)));
+    for (int width = 1; width <= rows; ++width)
+      for (int sampled : {0, 1})
+        for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                        std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                        std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
+          for (int probs : {1, 0})
+            for (int with_oracle : {0, 1}) {
+              if (with_oracle && (sampled || cap > 0.f || !probs)) continue;
+              const DevParams* p = with_oracle ? Po : P;
+              const DevGen* g = sampled ? G : nullptr;
+              CK(cudaMemset(d_one, 0xff, rows * sizeof(int)));
+              CK(cudaMemset(d_two, 0xff, rows * sizeof(int)));
+              CK(cudaMemset(p_one, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(p_two, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(m_one, 0xff, rows * sizeof(float)));
+              CK(cudaMemset(m_two, 0xff, rows * sizeof(float)));
+              selector_walk(p, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, d_oracle, d_one, 0, cap, mode,
+                            g, probs ? p_one : nullptr, probs ? m_one : nullptr);
+              selector_walk(p, d_cand, d_unary, k, d_hid, rank, sh.host ? h_pred : d_pred,
+                            sh.host ? h_succ : d_succ, width, d_oracle, d_two, 0, cap, mode, g,
+                            probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
+              const bool ok = bytes(d_one, rows * sizeof(int)) == bytes(d_two, rows * sizeof(int)) &&
+                              bytes(p_one, rows * sizeof(float)) == bytes(p_two, rows * sizeof(float)) &&
+                              bytes(m_one, rows * sizeof(float)) == bytes(m_two, rows * sizeof(float));
+              if (!ok && same)
+                std::printf("  first difference: k %d rank %d width %d sampled %d softcap %.0f mode %d probs %d "
+                            "oracle %d%s\n",
+                            k, rank, width, sampled, double(cap), mode, probs, with_oracle, sh.host ? " host" : "");
+              same = same && ok;
+              ++runs;
+            }
+    if (rank == 0) {
+      const auto tab = bytes(pairs, walk_pair_floats(kWalkPairMax) * sizeof(float));
+      untouched = untouched && std::all_of(tab.begin(), tab.end(), [](unsigned char b) { return b == 0xff; });
+    }
+    if (sh.host) {
+      CK(cudaFreeHost(h_pred));
+      CK(cudaFreeHost(h_succ));
+    }
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ})
+      if (x) CK(cudaFree(x));
+  }
+  std::printf("  %-4s the walk over its table == the walk a step at a time, byte for byte (%d walks)\n",
+              same ? "ok" : "FAIL", runs);
+  g_fail += !same;
+  std::printf("  %-4s rank 0 (no selector): the step kernel with a table given, the table untouched\n",
+              untouched ? "ok" : "FAIL");
+  g_fail += !untouched;
+  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, G, pairs, d_one, d_two, p_one, p_two, m_one, m_two})
+    CK(cudaFree(x));
+}
+
+// selector_tree over its precomputed calibrated edge table (pairs: k_selector_tree_pairs + k_selector_tree_take)
+// against single-block k_selector_tree (pairs = nullptr), byte for byte on drafts, TreeRows, prob_out and margin_out:
+// k in {1, 4, 8, 16, 17, 32}, depths in {1, 2, 4, 7, 15}, width in {1, 3, 7, 15}, ranks in {0, 37, 64, 256, 512, 2048}
+// (staged and un-staged, host-mapped codebooks), greedy and coupled sampling, both softcaps, calibrated and
+// uncalibrated, duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities, k=1 fallback
+// non-expansion, oracle chains, depths=0 fallback, rank 0 leaving pairs untouched, and CUDA graph capture/replay at
+// k=32 (take_smem > 48 KiB).
+void test_selector_tree_pairs() {
+  std::printf("selector tree over its table of calibrated edges (selector_tree's pairs)\n");
+  seed("selector tree pairs");
+  const int V = 3000, max_rows = FLYX_MAX_ROWS, max_d = FLYX_MAX_ROWS - 1;
+  DevParams hp{};
+  hp.position = 41;
+  hp.anchor = 2711;
+  DevParams* P = dev<DevParams>(1);
+  CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+  DevParams ho = hp;  // the oracle's: its tokens from position 42
+  ho.oracle_len = 50;
+  DevParams* Po = dev<DevParams>(1);
+  CK(cuda_copy(Po, &ho, sizeof(ho), cudaMemcpyHostToDevice));
+  std::vector<int> oracle(64);
+  for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
+  int* d_oracle = dev<int>(64);
+  CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
+  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+
+  flyx_tree_calibration cal{};
+  for (int d = 0; d < FLYX_MAX_ROWS; ++d) {
+    cal.a[d] = d == 3 ? 40.f : (d == 6 ? -2.f : 0.5f + 0.25f * float(d % 5));
+    cal.b[d] = d == 5 ? 30.f : -1.5f + 0.5f * float(d % 7);
+  }
+  flyx_tree_calibration* d_cal = dev<flyx_tree_calibration>(1);
+  CK(cuda_copy(d_cal, &cal, sizeof(cal), cudaMemcpyHostToDevice));
+
+  flyx_tree_calibration cal_deg = cal;
+  cal_deg.a[0] = std::numeric_limits<float>::quiet_NaN();
+  cal_deg.b[0] = std::numeric_limits<float>::quiet_NaN();
+  cal_deg.a[1] = 100.f;
+  cal_deg.b[1] = -100.f;
+  flyx_tree_calibration* d_cal_deg = dev<flyx_tree_calibration>(1);
+  CK(cuda_copy(d_cal_deg, &cal_deg, sizeof(cal_deg), cudaMemcpyHostToDevice));
+
+  const size_t pair_bytes = walk_pair_floats(kWalkPairMax) * sizeof(float);
+  float* pairs = dev<float>(walk_pair_floats(kWalkPairMax));
+  int *d_one = dev<int>(size_t(max_rows)), *d_two = dev<int>(size_t(max_rows));
+  float *p_one = dev<float>(size_t(max_rows)), *p_two = dev<float>(size_t(max_rows));
+  float *m_one = dev<float>(size_t(max_rows)), *m_two = dev<float>(size_t(max_rows));
+  TreeRows *t_one = dev<TreeRows>(1), *t_two = dev<TreeRows>(1);
+
+  auto bytes = [](const void* d, size_t n) {
+    std::vector<unsigned char> h(n);
+    CK(cuda_copy(h.data(), d, n, cudaMemcpyDeviceToHost));
+    return h;
+  };
+  auto pairs_untouched = [&]() {
+    const auto tab = bytes(pairs, pair_bytes);
+    return std::all_of(tab.begin(), tab.end(), [](unsigned char b) { return b == 0xff; });
+  };
+
+  int diffs = 0;
+  auto check_case = [&](const char* tag, const DevParams* p, const int* d_cand, const float* d_unary, int k,
+                        const float* d_hid, int rank, const bf16* d_pred_ref, const bf16* d_succ_ref,
+                        const bf16* d_pred_pair, const bf16* d_succ_pair, int width, int depths, float cap, int mode,
+                        const DevGen* g, const flyx_tree_calibration* c_dev, bool probs) -> bool {
+    CK(cudaMemset(d_one, 0xff, size_t(max_rows) * sizeof(int)));
+    CK(cudaMemset(d_two, 0xff, size_t(max_rows) * sizeof(int)));
+    CK(cudaMemset(p_one, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(p_two, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(m_one, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(m_two, 0xff, size_t(max_rows) * sizeof(float)));
+    CK(cudaMemset(t_one, 0xff, sizeof(TreeRows)));
+    CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
+    if (rank > 0 && p != Po && depths > 0) CK(cudaMemset(pairs, 0xff, pair_bytes));
+    selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_ref, d_succ_ref, width, depths, d_oracle, d_one, t_one, 0,
+                  cap, mode, g, c_dev, probs ? p_one : nullptr, probs ? m_one : nullptr);
+    selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_pair, d_succ_pair, width, depths, d_oracle, d_two, t_two,
+                  0, cap, mode, g, c_dev, probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
+    const bool ok = bytes(d_one, size_t(max_rows) * sizeof(int)) == bytes(d_two, size_t(max_rows) * sizeof(int)) &&
+                    bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
+                    bytes(p_one, size_t(max_rows) * sizeof(float)) == bytes(p_two, size_t(max_rows) * sizeof(float)) &&
+                    bytes(m_one, size_t(max_rows) * sizeof(float)) == bytes(m_two, size_t(max_rows) * sizeof(float));
+    if (!ok && diffs < 5) {
+      ++diffs;
+      std::printf("  diff [%s]: k %d rank %d width %d depths %d sampled %d cap %.0f mode %d cal %d probs %d oracle %d\n",
+                  tag, k, rank, width, depths, int(g != nullptr), double(cap), mode, int(c_dev != nullptr), int(probs),
+                  int(p == Po));
+    }
+    return ok;
+  };
+
+  // 1. Main shape sweep across k, rank (staged, un-staged, host-mapped, rank=0), depths, width, sampling, softcaps,
+  //    calibration, and prob/margin outputs.
+  bool sweep_ok = true, rank0_untouched = true;
+  int sweep_runs = 0;
+  struct Shape {
+    int k, rank;
+    bool host, full;
+  };
+  const Shape shapes[] = {
+      {1, 64, false, false},    {4, 64, false, false},    {8, 256, false, false},
+      {16, 256, false, true},   {16, 256, true, false},   {16, 512, false, false},
+      {17, 37, false, false},   {32, 256, false, false},  {32, 512, false, false},
+      {16, 2048, false, false}, {8, 0, false, false},
+  };
+  for (const Shape& sh : shapes) {
+    const int k = sh.k, rank = sh.rank, rk = std::max(rank, 1);
+    const size_t n_cand = size_t(max_d) * size_t(k);
+    std::vector<int> cand(n_cand);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(n_cand, 2.0), hid = randv(size_t(max_d) * size_t(rk), 0.5);
+    Vec pred = randv(size_t(V) * size_t(rk), 0.3), succ = randv(size_t(V) * size_t(rk), 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    int* d_cand = up_plane(cand);
+    float *d_unary = up(unary), *d_hid = rank ? up(hid) : nullptr;
+    bf16 *d_pred = rank ? up_bf16(pred) : nullptr, *d_succ = rank ? up_bf16(succ) : nullptr;
+    bf16 *h_pred = nullptr, *h_succ = nullptr;
+    if (sh.host) {
+      h_pred = host_mapped(d_pred, size_t(V) * size_t(rank));
+      h_succ = host_mapped(d_succ, size_t(V) * size_t(rank));
+    }
+    const bf16* pred_pair = sh.host ? h_pred : d_pred;
+    const bf16* succ_pair = sh.host ? h_succ : d_succ;
+    if (rank == 0) CK(cudaMemset(pairs, 0xff, pair_bytes));
+    for (int depths : {1, 2, 4, 7, 15})
+      for (int width : {1, 3, 7, 15}) {
+        if (sh.full) {
+          for (int sampled : {0, 1})
+            for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
+              for (int cal_on : {0, 1})
+                for (int probs : {1, 0}) {
+                  const bool ok = check_case("sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, pred_pair,
+                                             succ_pair, width, depths, cap, mode, sampled ? G : nullptr,
+                                             cal_on ? d_cal : nullptr, probs != 0);
+                  sweep_ok = sweep_ok && ok;
+                  ++sweep_runs;
+                }
+        } else {
+          struct Mode {
+            bool sampled;
+            float cap;
+            int mode;
+            bool cal, probs;
+          };
+          const Mode modes[] = {
+              {false, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, false, true},
+              {true, 3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, true, true},
+              {false, 3.f, FLYX_DFLASH2_SOFTCAP_AFTER, true, false},
+          };
+          for (const Mode& m : modes) {
+            const bool ok = check_case(sh.host ? "host" : "sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ,
+                                       pred_pair, succ_pair, width, depths, m.cap, m.mode, m.sampled ? G : nullptr,
+                                       m.cal ? d_cal : nullptr, m.probs);
+            sweep_ok = sweep_ok && ok;
+            ++sweep_runs;
+          }
+        }
+      }
+    if (rank == 0) rank0_untouched = rank0_untouched && pairs_untouched();
+    if (sh.host) {
+      CK(cudaFreeHost(h_pred));
+      CK(cudaFreeHost(h_succ));
+    }
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ})
+      if (x) CK(cudaFree(x));
+  }
+
+  // 2. Edge cases: duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities,
+  //    k=1 fallback non-expansion, NaN calibration, oracle chains, and depths=0 fallback.
+  bool edge_ok = true, oracle_untouched = true, depth0_untouched = true;
+  int edge_runs = 0;
+  {
+    const int rank = 64;
+    Vec pred = randv(size_t(V) * size_t(rank), 0.3), succ = randv(size_t(V) * size_t(rank), 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+    bf16 *d_pred = up_bf16(pred), *d_succ = up_bf16(succ);
+    Vec hid = randv(size_t(max_d) * size_t(rank), 0.5);
+    Vec hid_zero(size_t(max_d) * size_t(rank), 0.0);
+    float *d_hid = up(hid), *d_hid_zero = up(hid_zero);
+
+    // 2a. Duplicate candidate tokens within every depth and across depths (plus all-identical siblings).
+    for (int k : {4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_dup(n_cand);
+      const int pool[3] = {hp.anchor, 17, 42};
+      for (size_t i = 0; i < n_cand; ++i) cand_dup[i] = pool[i % 3];
+      Vec unary_dup = randv(n_cand, 1.5);
+      int* d_cand = up_plane(cand_dup);
+      float* d_unary = up(unary_dup);
+      for (int depths : {2, 7, 15})
+        for (int width : {3, 7, 15})
+          for (int sampled : {0, 1})
+            for (int cal_on : {0, 1}) {
+              const bool ok = check_case("dup", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                         width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
+                                         cal_on ? d_cal : nullptr, true);
+              edge_ok = edge_ok && ok;
+              ++edge_runs;
+            }
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+    {  // Every candidate slot identical token id (forces duplicate-token siblings at every depth)
+      const int k = 8;
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_all(n_cand, 77);
+      Vec unary_all = randv(n_cand, 0.5);
+      int* d_cand = up_plane(cand_all);
+      float* d_unary = up(unary_all);
+      const bool ok = check_case("all_same_tok", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 15,
+                                 4, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+      edge_ok = edge_ok && ok;
+      ++edge_runs;
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+
+    // 2b. Exact ties (identical unary, zero hid).
+    for (int k : {1, 4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_tie(n_cand);
+      for (size_t i = 0; i < n_cand; ++i) cand_tie[i] = int((i * 13u + 5u) % uint32_t(V));
+      std::vector<float> unary_tie(n_cand, 1.25f);
+      int* d_cand = up_plane(cand_tie);
+      float* d_unary = up_plane(unary_tie);
+      for (int depths : {1, 4, 15})
+        for (int width : {1, 7, 15})
+          for (int cal_on : {0, 1}) {
+            const bool ok = check_case("tie", P, d_cand, d_unary, k, d_hid_zero, rank, d_pred, d_succ, d_pred, d_succ,
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr,
+                                       cal_on ? d_cal : nullptr, true);
+            edge_ok = edge_ok && ok;
+            ++edge_runs;
+          }
+      CK(cudaFree(d_cand));
+      CK(cudaFree(d_unary));
+    }
+
+    // 2c. Degenerate probabilities: partial -inf, all -inf at depth 0, all -inf at depth 1, q=1 dominant candidate,
+    //     NaN unary, k=1 fallback non-expansion, NaN/extreme calibration, oracle chain, and depths=0 fallback.
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (int k : {1, 4, 16, 32}) {
+      const size_t n_cand = size_t(max_d) * size_t(k);
+      std::vector<int> cand_deg(n_cand);
+      for (size_t i = 0; i < n_cand; ++i) cand_deg[i] = int((i * 31u + 11u) % uint32_t(V));
+      int* d_cand = up_plane(cand_deg);
+
+      // Partial -inf, all -inf depth 0, all -inf depth 1, dominant q=1, NaN at depth 1.
+      std::vector<float> u_part(n_cand, 0.f), u_all0(n_cand, 0.f), u_all1(n_cand, 0.f), u_dom(n_cand, -60.f),
+          u_nan(n_cand, 0.f);
+      for (int d = 0; d < max_d; ++d)
+        for (int c = 0; c < k; ++c) {
+          const size_t idx = size_t(d) * size_t(k) + size_t(c);
+          const float base = float((c % 5) - 2) * 0.4f;
+          u_part[idx] = (c > 0 && (c % 2 == 1)) ? ninf : base;
+          u_all0[idx] = d == 0 ? ninf : base;
+          u_all1[idx] = d == 1 ? ninf : base;
+          u_dom[idx] = c == (d % k) ? 60.f : -60.f;
+          u_nan[idx] = (d == 1 && c == 0) ? qnan : base;
+        }
+      struct Deg {
+        const char* name;
+        const std::vector<float>* u;
+        int depths, width;
+        const flyx_tree_calibration* c_dev;
+      };
+      const Deg degs[] = {
+          {"part_ninf", &u_part, 7, 15, nullptr},
+          {"part_ninf_cal", &u_part, 7, 15, d_cal},
+          {"all_ninf_d0", &u_all0, 4, 7, d_cal},
+          {"all_ninf_d1", &u_all1, 4, 15, d_cal},
+          {"dominant_q1", &u_dom, 7, 15, nullptr},
+          {"dominant_q1_cal", &u_dom, 7, 15, d_cal},
+          {"nan_d1", &u_nan, 4, 15, d_cal},
+          {"nan_cal", &u_part, 7, 15, d_cal_deg},
+          {"k1_fallback", &u_dom, 2, 7, d_cal},
+      };
+      for (const Deg& dg : degs) {
+        float* d_unary = up_plane(*dg.u);
+        for (int sampled : {0, 1}) {
+          const bool ok = check_case(dg.name, P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                     dg.width, dg.depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
+                                     dg.c_dev, true);
+          edge_ok = edge_ok && ok;
+          ++edge_runs;
+        }
+        CK(cudaFree(d_unary));
+      }
+
+      // Oracle mode (pairs must stay untouched) and depths=0 fallback (pairs must stay untouched).
+      if (k == 16) {
+        float* d_unary = up_plane(u_dom);
+        CK(cudaMemset(pairs, 0xff, pair_bytes));
+        for (int depths : {1, 7, 15})
+          for (int width : {1, 7, 15}) {
+            const bool ok = check_case("oracle", Po, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+            edge_ok = edge_ok && ok;
+            ++edge_runs;
+          }
+        oracle_untouched = oracle_untouched && pairs_untouched();
+
+        CK(cudaMemset(pairs, 0xff, pair_bytes));
+        const bool ok_d0 = check_case("depth0", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 7,
+                                      0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+        edge_ok = edge_ok && ok_d0;
+        ++edge_runs;
+        depth0_untouched = depth0_untouched && pairs_untouched();
+        CK(cudaFree(d_unary));
+      }
+      CK(cudaFree(d_cand));
+    }
+
+    for (void* x : std::initializer_list<void*>{d_pred, d_succ, d_hid, d_hid_zero}) CK(cudaFree(x));
+  }
+
+  // 3. CUDA graph capture & replay at k = 32, depths = 15, width = 15 (take_smem = 61312 B > 48 KiB):
+  //    verify 0-ULP bit-identical output against single-block k_selector_tree across greedy, coupled-sampled,
+  //    and oracle replays using the same captured graph.
+  bool graph_ok = true;
+  int graph_replays = 0;
+  {
+    constexpr int k = 32;
+    constexpr int depths = 15;
+    constexpr int width = 15;
+    constexpr int rank = 256;
+    const size_t n_cand = static_cast<size_t>(depths) * static_cast<size_t>(k);
+    const size_t n_hid = static_cast<size_t>(depths) * static_cast<size_t>(rank);
+    const size_t n_codebook = static_cast<size_t>(V) * static_cast<size_t>(rank);
+    const size_t out_int_bytes = static_cast<size_t>(max_rows) * sizeof(int);
+    const size_t out_flt_bytes = static_cast<size_t>(max_rows) * sizeof(float);
+
+    std::vector<int> cand(n_cand);
+    for (int& c : cand) c = int(rng() % uint32_t(V));
+    Vec unary = randv(n_cand, 2.0);
+    Vec hid = randv(n_hid, 0.5);
+    Vec pred = randv(n_codebook, 0.3);
+    Vec succ = randv(n_codebook, 0.3);
+    round_bf16(pred);
+    round_bf16(succ);
+
+    int* d_cand = up_plane(cand);
+    float* d_unary = up(unary);
+    float* d_hid = up(hid);
+    bf16* d_pred = up_bf16(pred);
+    bf16* d_succ = up_bf16(succ);
+    DevParams* d_Pg = dev<DevParams>(1);
+    DevGen* d_Gg = dev<DevGen>(1);
+
+    cudaStream_t st = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CK(cudaStreamCreate(&st));
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_two, t_two, st,
+                  3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_two, m_two, pairs);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&graph_exec, graph, 0));
+
+    struct ReplayCfg {
+      int position;
+      int anchor;
+      int oracle_len;
+      float temperature;
+      uint64_t seed;
+    };
+    const ReplayCfg replays[] = {
+        {41, 2711, 0, 0.f, 0ull},
+        {41, 2711, 0, 0.8f, 4242ull},
+        {57, 1337, 0, 0.7f, 99991ull},
+        {41, 2711, 50, 0.f, 0ull},
+    };
+    for (const ReplayCfg& rc : replays) {
+      DevParams cur_p{};
+      cur_p.position = rc.position;
+      cur_p.anchor = rc.anchor;
+      cur_p.oracle_len = rc.oracle_len;
+      DevGen cur_g{};
+      cur_g.temperature = rc.temperature;
+      cur_g.top_p = 1.f;
+      cur_g.top_k = 0;
+      cur_g.seed = rc.seed;
+
+      CK(cuda_copy(d_Pg, &cur_p, sizeof(cur_p), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_Gg, &cur_g, sizeof(cur_g), cudaMemcpyHostToDevice));
+      CK(cudaMemset(d_one, 0xff, out_int_bytes));
+      CK(cudaMemset(d_two, 0xff, out_int_bytes));
+      CK(cudaMemset(p_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(p_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_one, 0xff, out_flt_bytes));
+      CK(cudaMemset(m_two, 0xff, out_flt_bytes));
+      CK(cudaMemset(t_one, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
+      CK(cudaMemset(pairs, 0xff, pair_bytes));
+
+      selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_one, t_one, 0,
+                    3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_one, m_one);
+      CK(cudaDeviceSynchronize());
+
+      CK(cudaGraphLaunch(graph_exec, st));
+      CK(cudaStreamSynchronize(st));
+
+      const bool ok = bytes(d_one, out_int_bytes) == bytes(d_two, out_int_bytes) &&
+                      bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
+                      bytes(p_one, out_flt_bytes) == bytes(p_two, out_flt_bytes) &&
+                      bytes(m_one, out_flt_bytes) == bytes(m_two, out_flt_bytes);
+      if (!ok && diffs < 5) {
+        ++diffs;
+        std::printf("  diff [graph]: pos %d anchor %d oracle_len %d T %.2f\n", rc.position, rc.anchor, rc.oracle_len,
+                    double(rc.temperature));
+      }
+      graph_ok = graph_ok && ok;
+      ++graph_replays;
+    }
+
+    CK(cudaGraphExecDestroy(graph_exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ, d_Pg, d_Gg}) CK(cudaFree(x));
+  }
+
+  std::printf("  %-4s selector_tree over pairs == single-block k_selector_tree, byte for byte (%d trees)\n",
+              sweep_ok ? "ok" : "FAIL", sweep_runs);
+  g_fail += !sweep_ok;
+  std::printf("  %-4s selector_tree edge cases (duplicates, ties, -inf/NaN/q=1, oracle, depth 0) (%d trees)\n",
+              edge_ok ? "ok" : "FAIL", edge_runs);
+  g_fail += !edge_ok;
+  std::printf("  %-4s selector_tree CUDA graph capture/replay at k=32 (take_smem > 48 KiB, %d replays)\n",
+              graph_ok ? "ok" : "FAIL", graph_replays);
+  g_fail += !graph_ok;
+  std::printf("  %-4s rank 0 / oracle / depth 0: pairs table untouched\n",
+              (rank0_untouched && oracle_untouched && depth0_untouched) ? "ok" : "FAIL");
+  g_fail += !(rank0_untouched && oracle_untouched && depth0_untouched);
+  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, G, d_cal, d_cal_deg, pairs, d_one, d_two, p_one, p_two,
+                                            m_one, m_two, t_one, t_two})
+    CK(cudaFree(x));
+}
+
+namespace {
+// stop_decide_block's choice taken by one thread, a draft and a bucket after another (no conditional handles): the
+// order of every product and sum the block kernel keeps, whose bits it must give.
+__device__ float serial_draft_prob(float prob, float margin, int pos, const flyx_stop_policy& pol) {
+  if (prob <= 0.f) return pol.p_pos[pos < FLYX_MAX_ROWS ? pos : FLYX_MAX_ROWS - 1];
+  const float p = fminf(fmaxf(prob, 1e-5f), 1.f - 1e-5f);
+  const float lp = fminf(fmaxf(logf(p / (1.f - p)), -6.f), 10.f);
+  const float mg = fminf(fmaxf(margin, 0.f), 12.f);
+  const float z = fminf(fmaxf(pol.w_bias + pol.w_margin * mg + pol.w_logit_p * lp, -20.f), 20.f);
+  return 1.f / (1.f + expf(-z));
+}
+__global__ void k_stop_block_serial(const float* prob, const float* margin, const flyx_stop_policy* pol,
+                                    DevStopState* state) {
+  const flyx_stop_policy P = *pol;
+  const int n = P.n_buckets < 1 ? 1 : (P.n_buckets > FLYX_MAX_STOP_BUCKETS ? FLYX_MAX_STOP_BUCKETS : P.n_buckets);
+  int best = n - 1;
+  float last_s = 1.f;
+  if (n > 1 && P.enabled) {
+    int w_max = P.widths[n - 1];
+    if (w_max < 0) w_max = 0;
+    if (w_max > FLYX_MAX_ROWS) w_max = FLYX_MAX_ROWS;
+    float S[FLYX_MAX_ROWS];
+    float prod = 1.f;
+    for (int k = 0; k < w_max; ++k) {
+      prod *= serial_draft_prob(prob[k], margin[k], k, P);
+      S[k] = prod;
+    }
+    last_s = prod;
+    best = 0;
+    float best_val = -1e30f;
+    const float c0 = P.costs[0];
+    for (int b = 0; b < n; ++b) {
+      int wb = P.widths[b];
+      if (wb < 0) wb = 0;
+      if (wb > w_max) wb = w_max;
+      float etok = 1.f;
+      for (int k = 0; k < wb; ++k) etok += S[k];
+      const float val = etok - P.lambda * (P.costs[b] - c0);
+      if (val > best_val) {
+        best_val = val;
+        best = b;
+      }
+    }
+  }
+  state->survival = last_s;
+  state->decision = best;
+  state->verify_bucket = best;
+}
+}  // namespace
+
 void test_stop_decide() {
   std::printf("stop_decide (sequential & block confidence stopping)\n");
   flyx_stop_policy pol{};
@@ -1408,6 +2035,46 @@ void test_stop_decide() {
   std::printf("  %-4s sequential stop_decide_step matches float64 reference\n", step_ok ? "ok" : "FAIL");
   std::printf("  %-4s parallel stop_decide_block matches float64 reference\n", block_ok ? "ok" : "FAIL");
   g_fail += !step_ok + !block_ok;
+
+  {  // stop_decide_block against one thread's walk over the drafts and buckets, byte for byte: random policies of 1 to
+     // FLYX_MAX_STOP_BUCKETS buckets, widths 0 to past FLYX_MAX_ROWS, drafts with no confidence (the prior), off
+    DevStopState* d_serial = dev<DevStopState>(1);
+    std::uniform_int_distribution<int> u_n(1, FLYX_MAX_STOP_BUCKETS), u_w(0, FLYX_MAX_ROWS + 2);
+    std::uniform_real_distribution<double> u_cost(10.0, 40.0), u_unit(0.0, 1.0);
+    bool same = true;
+    for (int trial = 0; trial < 256; ++trial) {
+      flyx_stop_policy cur = pol;
+      cur.enabled = trial % 17 != 0;
+      cur.n_buckets = u_n(rng);
+      std::vector<int> w(FLYX_MAX_STOP_BUCKETS);
+      for (int& x : w) x = u_w(rng);
+      std::sort(w.begin(), w.end());
+      for (int b = 0; b < FLYX_MAX_STOP_BUCKETS; ++b) {
+        cur.widths[b] = w[size_t(b)];
+        cur.costs[b] = float(u_cost(rng));
+      }
+      for (int k = 0; k < FLYX_MAX_ROWS; ++k) cur.p_pos[k] = float(u_unit(rng));
+      cur.lambda = float(0.4 * u_unit(rng));
+      std::vector<float> hp(FLYX_MAX_ROWS), hm(FLYX_MAX_ROWS);
+      for (int k = 0; k < FLYX_MAX_ROWS; ++k) {
+        hp[size_t(k)] = trial % 5 == 0 && k % 3 == 0 ? 0.f : float(u_prob(rng));
+        hm[size_t(k)] = float(u_margin(rng));
+      }
+      CK(cuda_copy(dpol, &cur, sizeof(cur), cudaMemcpyHostToDevice));
+      CK(cuda_copy(dprob, hp.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      CK(cuda_copy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
+      stop_decide_block(dprob, dmargin, dpol, dst, StopCondHandles{}, 0);
+      k_stop_block_serial<<<1, 1>>>(dprob, dmargin, dpol, d_serial);
+      DevStopState a{}, b{};
+      CK(cuda_copy(&a, dst, sizeof(a), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(&b, d_serial, sizeof(b), cudaMemcpyDeviceToHost));
+      same = same && std::memcmp(&a, &b, sizeof(a)) == 0;
+    }
+    std::printf("  %-4s stop_decide_block == one thread's choice, byte for byte (256 policies)\n", same ? "ok" : "FAIL");
+    g_fail += !same;
+    CK(cuda_copy(dpol, &pol, sizeof(pol), cudaMemcpyHostToDevice));
+    CK(cudaFree(d_serial));
+  }
 
   // Out-of-bounds n_buckets / widths must clamp cleanly inside FLYX_MAX_STOP_BUCKETS and FLYX_MAX_ROWS.
   flyx_stop_policy oob = pol;
@@ -1825,6 +2492,207 @@ void test_logprobs_rows() {
   std::printf("  %-4s logprobs_rows (worst_lp=%.2e worst_top=%.2e, immut_bad=%d, gather_bad=%d, bad=%d)\n",
               ok ? "ok" : "FAIL", worst_lp, worst_top, immut_bad, gather_bad, bad);
   g_fail += !ok;
+}
+
+namespace {
+// accept's rule one thread at a time, draft by draft (the reference for the bytes the warp's accept gives): the entry
+// zeroed, ops::accepted_drafts, the tokens and the reply's counts in order, the drafts, their confidence, then the
+// parameters.
+__device__ void count_one(const DevGen* G, Reply reply, int t) {
+  if (G->presence == 0.f && G->frequency == 0.f) return;
+  if (reply.count[t]++ == 0) reply.seen[(*reply.n_seen)++] = t;
+}
+
+std::vector<uint8_t> bytes_of(const void* p, size_t n) {
+  std::vector<uint8_t> b(n);
+  if (n) CK(cuda_copy(b.data(), p, n, cudaMemcpyDeviceToHost));
+  return b;
+}
+
+__global__ void k_accept_one_thread(DevParams* P, const DevGen* G, const int* drafts, const int* choice, int width,
+                                    flyx_round_result* ring, Reply reply, const float* draft_prob,
+                                    const float* draft_margin, int fold_due) {
+  const unsigned long long seq = ++P->seq_no;
+  flyx_round_result* e = ring + (seq % kRing);
+  memset(e, 0, sizeof(*e));
+  e->seq_no = seq;
+  if (P->stopped) {
+    P->noop = 1;
+    e->stopped = 1;
+    e->position = P->position;
+    return;
+  }
+  P->noop = 0;
+  const int n = ops::accepted_drafts(drafts, choice, width, G->stop, G->n_stop);
+  e->n_tokens = n + 1;
+  e->n_accepted = n;
+  for (int i = 0; i <= n; ++i) {
+    e->tokens[i] = choice[i];
+    count_one(G, reply, choice[i]);
+  }
+  e->n_drafts = width;
+  for (int i = 0; i < width; ++i) e->drafts[i] = drafts[i], e->parents[i] = i - 1;
+  const int nc = width < FLYX_MAX_ROWS ? width : FLYX_MAX_ROWS;
+  if (draft_prob)
+    for (int i = 0; i < nc; ++i) e->draft_prob[i] = draft_prob[i];
+  if (draft_margin)
+    for (int i = 0; i < nc; ++i) e->draft_margin[i] = draft_margin[i];
+  P->last_n = n;
+  P->last_slot = flyx_round_slot(P->round);
+  P->last_round = P->round;
+  P->start = P->position;
+  P->position += n + 1;
+  P->anchor = choice[n];
+  P->round += 1;
+  P->stopped = ops::reply_ends(choice[n], P->position, G->limit, G->max_ctx, G->stop, G->n_stop);
+  P->fold_due = fold_due;
+  e->stopped = P->stopped;
+  e->position = P->position;
+}
+}  // namespace
+
+// accept (a warp a round) against one thread taking the drafts in order, byte for byte: the parameters, every entry
+// of the ring, the reply's counts, its tokens seen and their number, round after round on the same state (the ring's
+// entries wrap).  Chain rounds of 0 to 63 drafts (1 to 64 rows: both halves of a lane's drafts), all, some and none
+// of them accepted, a stop token among the choices and as a row's past the drafts accepted, a reply that reaches its
+// limit, one that reaches the context's end, a sequence that had stopped, with and without penalties and the drafts'
+// confidence, leaving its fold to the next round (P->fold_due) and not.  Odd rounds launch it as a programmatic
+// dependent of a kernel that writes its operands late (write_late: P, the choices, the drafts and their confidences,
+// poisoned until then), as a round's accept is of choose_rows' last kernel: where it starts early
+// (expect_dependents_start_early), a read of them before it has waited takes the poison.  And each round against
+// ops::accepted_drafts and ops::reply_ends on the host.
+void test_accept() {
+  std::printf("accept (a warp a round)\n");
+  expect_dependents_start_early();
+  constexpr int kVocab = 97, kStopA = 90, kStopB = 91, kRounds = 12;
+  const int widths[] = {0, 1, 2, 3, 5, 7, 8, 15, 16, 31, 32, 33, 47, 63};
+  bool same = true, model = true;
+  int cases = 0;
+  // The dependent rounds' operands as the kernel before the accept writes them.
+  DevParams* P_late = dev<DevParams>(1);
+  int* choice_late = dev<int>(FLYX_MAX_WIDE_ROWS);
+  int* drafts_late = dev<int>(FLYX_MAX_WIDE_ROWS);
+  float* conf_late = dev<float>(FLYX_MAX_ROWS);
+  for (int w0 : widths)
+    for (int variant = 0; variant < 6; ++variant) {
+      seed("accept", w0, variant);
+      DevGen g{};
+      g.n_stop = 2;
+      g.stop[0] = kStopA;
+      g.stop[1] = kStopB;
+      g.presence = variant & 1 ? 0.5f : 0.f;
+      g.frequency = variant == 2 ? 0.25f : 0.f;
+      g.max_ctx = variant == 5 ? 260 + w0 : 1 << 20;  // the context's end within the rounds
+      g.limit = variant == 4 ? 140 + 3 * w0 : 0;      // the reply's limit within the rounds
+      DevParams p{};
+      p.position = 100;
+      p.anchor = 3;
+      p.round = 2 + variant;
+      p.last_slot = flyx_round_slot(p.round - 1);
+      p.last_round = p.round - 1;
+      p.seq_no = 5ull + unsigned(variant);
+      p.stopped = variant == 3;  // stopped before the first round: every round does nothing
+      std::vector<uint8_t> ring0(sizeof(flyx_round_result) * kRing);
+      for (size_t b = 0; b < ring0.size(); ++b) ring0[b] = static_cast<uint8_t>(b * 37 + 11);
+      std::vector<int> count(kVocab, 0), seen(kVocab, -1), n_seen{1};
+      count[88] = 1;
+      seen[0] = 88;
+      const std::vector<float> conf = as_f32(randv(FLYX_MAX_ROWS, 1.0));
+      CK(cuda_copy(conf_late, conf.data(), conf.size() * sizeof(float), cudaMemcpyHostToDevice));
+      struct State {
+        DevParams* P;
+        DevGen* G;
+        int *drafts, *choice, *count, *seen, *n_seen;
+        flyx_round_result* ring;
+        float *prob, *margin;
+      } st[2];
+      for (State& d : st) {
+        d.P = up_plane(std::vector<DevParams>{p});
+        d.G = up_plane(std::vector<DevGen>{g});
+        d.drafts = dev<int>(FLYX_MAX_WIDE_ROWS);
+        d.choice = dev<int>(FLYX_MAX_WIDE_ROWS);
+        d.count = up_plane(count);
+        d.seen = up_plane(seen);
+        d.n_seen = up_plane(n_seen);
+        d.ring = dev<flyx_round_result>(kRing);
+        CK(cuda_copy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
+        d.prob = up_plane(conf);
+        d.margin = up_plane(conf);
+      }
+      for (int round = 0; round < kRounds; ++round) {
+        const int w = round == 0 ? w0 : (w0 + round * 7) % FLYX_MAX_WIDE_ROWS;
+        const int taken = round % 4 == 0 ? w : round % 4 == 1 ? 0 : int(rng() % unsigned(w + 1));
+        std::vector<int> choice(size_t(w) + 1), drafts(size_t(std::max(w, 1)));
+        for (int r = 0; r <= w; ++r) choice[size_t(r)] = int(rng() % 89);
+        if (round % 3 == 1 && w >= 3) choice[size_t(taken / 2)] = kStopA;  // a stop among the accepted drafts' rows
+        if (round % 3 == 2) choice[size_t(w)] = kStopB;                     // the last row's choice
+        for (int r = 0; r < w; ++r)
+          drafts[size_t(r)] = r < taken ? choice[size_t(r)] : (choice[size_t(r)] + 1 + int(rng() % 80)) % 89;
+        const bool with_conf = (round + variant) % 2 == 0, fold = (round + variant) % 3 != 0;
+        DevParams before{};
+        CK(cuda_copy(&before, st[0].P, sizeof before, cudaMemcpyDeviceToHost));
+        for (int c : {0, 1}) {
+          const State& d = st[c];
+          const bool dependent = c == 0 && round % 2 == 1;
+          const size_t nc = choice.size() * sizeof(int), nd = drafts.size() * sizeof(int),
+                       nf = FLYX_MAX_ROWS * sizeof(float);
+          if (dependent) {
+            CK(cuda_copy(P_late, d.P, sizeof(DevParams), cudaMemcpyDeviceToDevice));
+            CK(cuda_copy(choice_late, choice.data(), nc, cudaMemcpyHostToDevice));
+            CK(cuda_copy(drafts_late, drafts.data(), nd, cudaMemcpyHostToDevice));
+            const LateSpan spans[] = {{d.P, P_late, sizeof(DevParams)},
+                                      {d.choice, choice_late, nc},
+                                      {d.drafts, drafts_late, nd},
+                                      {d.prob, conf_late, nf},
+                                      {d.margin, conf_late, nf}};
+            write_late(spans, 5, late_stream());
+          } else {
+            CK(cuda_copy(d.drafts, drafts.data(), nd, cudaMemcpyHostToDevice));
+            CK(cuda_copy(d.choice, choice.data(), nc, cudaMemcpyHostToDevice));
+          }
+          const Reply rep{d.count, d.seen, d.n_seen};
+          if (c == 0)
+            accept(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, dependent ? late_stream() : nullptr,
+                   with_conf ? d.prob : nullptr, with_conf ? d.margin : nullptr, fold, dependent);
+          else
+            k_accept_one_thread<<<1, 1>>>(d.P, d.G, d.drafts, d.choice, w, d.ring, rep, with_conf ? d.prob : nullptr,
+                                          with_conf ? d.margin : nullptr, fold ? 1 : 0);
+        }
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> got[2];
+        for (int c : {0, 1}) {
+          const State& d = st[c];
+          for (const auto& part : {bytes_of(d.P, sizeof(DevParams)), bytes_of(d.ring, ring0.size()),
+                                   bytes_of(d.count, kVocab * sizeof(int)), bytes_of(d.seen, kVocab * sizeof(int)),
+                                   bytes_of(d.n_seen, sizeof(int))})
+            got[c].insert(got[c].end(), part.begin(), part.end());
+        }
+        same = same && got[0] == got[1];
+        DevParams after{};
+        CK(cuda_copy(&after, st[0].P, sizeof after, cudaMemcpyDeviceToHost));
+        if (before.stopped) {
+          model = model && after.noop == 1 && after.position == before.position && after.fold_due == before.fold_due;
+        } else {
+          const int a = ops::accepted_drafts(drafts.data(), choice.data(), w, g.stop, g.n_stop);
+          const int at = before.position + a + 1;
+          model = model && after.noop == 0 && after.last_n == a && after.position == at &&
+                  after.anchor == choice[size_t(a)] && after.round == before.round + 1 &&
+                  after.stopped == ops::reply_ends(choice[size_t(a)], at, g.limit, g.max_ctx, g.stop, g.n_stop) &&
+                  after.fold_due == int(fold);
+        }
+        ++cases;
+      }
+      for (const State& d : st)
+        for (void* q : std::initializer_list<void*>{d.P, d.G, d.drafts, d.choice, d.count, d.seen, d.n_seen, d.ring,
+                                                    d.prob, d.margin})
+          CK(cudaFree(q));
+    }
+  for (void* q : std::initializer_list<void*>{P_late, choice_late, drafts_late, conf_late}) CK(cudaFree(q));
+  std::printf("  %-4s accept == one thread draft by draft, byte for byte (%d rounds of 1 to 64 rows)\n",
+              same ? "ok" : "FAIL", cases);
+  std::printf("  %-4s accept's parameters as ops::accepted_drafts and ops::reply_ends give them\n",
+              model ? "ok" : "FAIL");
+  g_fail += !same + !model;
 }
 
 }  // namespace flyx::optest

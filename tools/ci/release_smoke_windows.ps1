@@ -5,10 +5,10 @@
 #   pwsh tools/ci/release_smoke_windows.ps1 -Exe EXE -Zip ZIP -Wheel WHEEL -Model tiny.flyx -Results results.tsv `
 #     -Tag v0.2.2
 #
-# EXE is the single-file executable, ZIP the package (bin\flyx.exe, lib\flyx.dll and the backends, python\), WHEEL the
-# Windows wheel, MODEL the tiny test model (tools/ci/tiny_model.py), TAG the release's tag.  The three files' names
-# say the tag's version; then every check runs whatever the one before it gave, for the executable and for the
-# package's flyx.exe alike:
+# EXE is the single-file executable, ZIP the package (bin\flyx.exe, bin\flyx-ui.exe, lib\flyx.dll and the backends,
+# python\), WHEEL the Windows wheel, MODEL the tiny test model (tools/ci/tiny_model.py), TAG the release's tag.  The
+# three files' names say the tag's version; then every check runs whatever the one before it gave, for the executable
+# and for the package's flyx.exe alike (and bin\flyx-ui.exe in the ZIP: presence, --version, and zero CRT/CUDA DLLs):
 #   - the DLLs it imports are Windows' own (no Visual C++ runtime, no CUDA DLL, no driver DLL: dumpbin /dependents);
 #   - flyx --version says the tag's version; flyx --help;
 #   - a run on the CUDA backend is refused with a reason, not a crash (no driver here);
@@ -84,7 +84,7 @@ if (Test-Path $vswhere) {
 function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs) {
   if ($dumpbin) {
     $deps = & $dumpbin /nologo /dependents $Flyx | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
-    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|nvcuda|cudart|nvml)' }
+    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)' }
     if ($bad) { Write-Result "$Name`: DLLs it imports" 'FAIL' "needs $($bad -join ', ') (all: $($deps -join ', '))" }
     else { Write-Result "$Name`: DLLs it imports" 'ok' ($deps -join ', ') }
   } else { Write-Result "$Name`: DLLs it imports" 'skipped' 'no dumpbin on this machine' }
@@ -141,6 +141,34 @@ function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs) {
   }
 }
 
+function Test-Ui([string] $Name, [string] $FlyxUi) {
+  if (-not (Test-Path -LiteralPath $FlyxUi -PathType Leaf)) {
+    Write-Result "$Name`: bin\flyx-ui.exe" 'FAIL' 'missing from zip'
+    return
+  }
+  Write-Result "$Name`: bin\flyx-ui.exe" 'ok' (Split-Path -Leaf $FlyxUi)
+
+  if ($dumpbin) {
+    $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
+    $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
+    $deps = & $dumpbin /nologo /dependents $FlyxUi | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
+    if ($LASTEXITCODE -or -not $deps) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' 'could not inspect imports' }
+    else {
+      $bad = $deps | Where-Object { $_ -match $uiForbidden }
+      $other = $deps | Where-Object { $_ -notmatch $uiSystem }
+      if ($bad) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "forbidden imports $($bad -join ', ') (all: $($deps -join ', '))" }
+      elseif ($other) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "unexpected imports $($other -join ', ') (all: $($deps -join ', '))" }
+      else { Write-Result "$Name`: flyx-ui DLLs it imports" 'ok' ($deps -join ', ') }
+    }
+  } else { Write-Result "$Name`: flyx-ui DLLs it imports" 'skipped' 'no dumpbin on this machine' }
+
+  $r = Invoke-Program $FlyxUi @('--version')
+  $says = $r.Out.Trim()
+  if ($r.Code -ne 0) { Write-Result "$Name`: flyx-ui --version" 'FAIL' "exit $($r.Code): $($r.Out)$($r.Err)" }
+  elseif ($says -notmatch '^flyx-ui\s+\S+') { Write-Result "$Name`: flyx-ui --version" 'FAIL' "unexpected output '$says'" }
+  else { Write-Result "$Name`: flyx-ui --version" 'ok' $says }
+}
+
 # The working directory (the zip unpacked, the venv) lives inside this try alone: removed however the checks end.
 New-Item -ItemType Directory -Force $Work | Out-Null
 try {
@@ -158,6 +186,8 @@ try {
     if (-not $flyx) { throw 'no flyx.exe in it' }
     Write-Result 'zip: unpack' 'ok' "Expand-Archive: $($flyx.Substring($unpacked.Length + 1))"
     Test-Cli 'zip' $flyx @()
+    $flyxUi = Join-Path (Split-Path -Parent $flyx) 'flyx-ui.exe'
+    Test-Ui 'zip' $flyxUi
   } catch {
     Write-Result 'zip: unpack' 'FAIL' "$_"
   }

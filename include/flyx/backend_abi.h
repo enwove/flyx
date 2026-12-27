@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 148u
+#define FLYX_BACKEND_ABI_VERSION 151u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1506,8 +1506,9 @@ typedef struct {
    * at another time (host_pinned) prices the session there with them: where they fit, so do the bytes no spill to
    * pageable memory takes back.  0: none. */
   uint64_t pinned;
-  /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
-   * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
+  /* device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool and its demand-mapped buffers
+   * (demand_device): arena round buffers + VMM padding + page spill ring + decode round graph pool + the device part
+   * of K/V in tiers with its low-bit copies and stagings. */
   uint64_t unpaged_device;
   /* of device and unpaged_device, the room the sequence's round graphs may take, each with the part the driver's pool
    * keeps beside them: graph_device its own rounds' graphs, graph_batch_device its share of the graphs of rounds that
@@ -1636,7 +1637,8 @@ typedef struct {
  * last_error() describes what happened.  FLYX_ERR_OOM (-2, ABI 48) signals
  * device memory exhaustion (open, lower, seq_new, seq_new_in, seq_size).
  * FLYX_ERR_DEVICE (-3, ABI 62) signals that the device's context failed (CUDA's
- * "sticky" errors: an illegal address, a launch failure, an unknown error):
+ * "sticky" errors: an illegal address, a launch failure, an unknown error), or
+ * that a failed switch of plans left a weight with no copy to read:
  * the call that found it and every later one that touches the device return
  * it, memory() among them, so an engine can ask after any failure; only a new
  * process serves again.  A backend that never returns it is still conforming
@@ -1667,6 +1669,9 @@ typedef struct {
    * (a DFlash2 or DSpine block): a round that does not draft keeps its rows' taps, and the next round that drafts, or
    * a round whose rows would overrun the kept ones, runs the context step of every row kept.  0: every round runs it. */
   int32_t context_kept_rows;
+  /* > 0 (with context_kept_rows): the kept rows that step reads the block's weights once for, at most
+   * context_kept_rows; a round that does not draft reads them once in so many of its rows. */
+  int32_t context_read_rows;
 } flyx_backend_abilities;
 
 /* manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */
@@ -1798,18 +1803,6 @@ typedef struct {
   uint64_t bytes;       /* logical slot bytes */
 } flyx_res_slot;
 
-typedef enum {
-  FLYX_RES_CLOBBER_DROP = 0,  /* host mirror valid: invalidate device slot */
-  FLYX_RES_CLOBBER_EVICT = 1  /* single copy: async D2H before first_write_step */
-} flyx_res_clobber_action;
-
-typedef struct {
-  int32_t object;
-  int32_t first_write_step;
-  uint8_t action; /* flyx_res_clobber_action */
-  uint8_t pad[7];
-} flyx_res_clobber;
-
 typedef struct {
   int32_t kind;  /* flyx_res_step_kind */
   int32_t visit;
@@ -1893,7 +1886,7 @@ typedef struct {
   const flyx_res_slot* resident;      /* core-assigned pool slots & fixed-VA markers */
   uint32_t n_resident;
   uint32_t n_clobbers;
-  const flyx_res_clobber* clobbers;   /* enter_prefill: decode slots overwritten by the pass */
+  const int32_t* clobbers;            /* enter_prefill: the objects whose decode slots the pass overwrites */
   const flyx_res_piece* resident_spans;
   uint32_t n_resident_spans;
   uint32_t n_cold_splits;

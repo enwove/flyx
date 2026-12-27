@@ -226,5 +226,35 @@ int main() {
     check(interfaces::pinned_left(16ull << 30, 0) == (15ull << 30) && interfaces::pinned_left(4ull << 30, 4ull << 30) == 0,
           "the backend's reserve: a sixteenth, at least 512 MiB");
   }
+  // --ple auto decides before the backend opens (plan::auto_table_placement), and the open settles how much of the
+  // weights the GPU keeps: a context's K/V there moves weights off it.  So the table goes whole into host memory only
+  // beside every weight and the host memory the K/V may take, in host memory and page-locked memory both.
+  {
+    const uint64_t total = kIq3Xxs.first + kIq3Xxs.table_file;
+    const plan::FileBytes iq3{total, table_of(kIq3Xxs)};
+    plan::FitRoom room = big;  // a 24 GB card: every weight fits it
+    room.host = total;
+    check(plan::auto_table_placement(iq3, room, 0) == FLYX_PLE_HOST, "host memory holding every weight and the table");
+    room.host = total - 1;
+    check(plan::fit_file(iq3, room).ple_placement == FLYX_PLE_HOST &&
+              plan::auto_table_placement(iq3, room, 0) == FLYX_PLE_DISK,
+          "a byte short: read from its file, where the fit beside the weights the GPU holds keeps it in host memory");
+    room.host = total;
+    room.pinned = total - 1;
+    check(plan::auto_table_placement(iq3, room, 0) == FLYX_PLE_DISK, "page-locked memory a byte short: from its file");
+    room.host = room.pinned = total + kGiB;
+    check(plan::auto_table_placement(iq3, room, kGiB) == FLYX_PLE_HOST &&
+              plan::auto_table_placement(iq3, room, kGiB + 1) == FLYX_PLE_DISK,
+          "the K/V's host memory comes off both rooms before the table");
+    room.pinned = UINT64_MAX;
+    check(plan::auto_table_placement(iq3, room, kGiB + 1) == FLYX_PLE_DISK,
+          "with no page-locked cap the host room still bounds it");
+    check(plan::auto_table_placement(iq3, room, UINT64_MAX) == FLYX_PLE_DISK,
+          "K/V that takes what the load leaves: the table from its file");
+    // The 16 GB card with 32 GB of RAM: the weights the GPU leaves give the table room there, every weight does not.
+    check(fit(kIq3Xxs, ram32).ple_placement == FLYX_PLE_HOST &&
+              plan::auto_table_placement(iq3, ram32, 0) == FLYX_PLE_DISK,
+          "16 + 32 GB: IQ3_XXS's table read from its file under --ple auto");
+  }
   return flyx::test::finish("file_fit_test");
 }

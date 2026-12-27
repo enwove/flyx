@@ -15,7 +15,6 @@
 // (FLYX_BENCH_PDL).
 #include <cstdio>
 #include <cstdlib>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -36,19 +35,13 @@ __global__ void k_loopctl_rows(float* rows, size_t stride, size_t n) {
     mine[i] = static_cast<volatile float*>(mine)[i];
 }
 
-bf16* rand_b16(MoeBenchBuffers& mem, size_t n, uint32_t seed, float lo, float span) {
-  bf16* p = mem.zeroed<bf16>(n);
-  k_fill_bf16<<<256, 256>>>(p, n, seed, lo, span);
-  return p;
-}
-
 // A visit's weights: three controllers' (an attention block's q, k and v; a MoE block's takes the first) and a router.
 struct Visit {
   RoundWeight down[kLoopGates], gain[kLoopGates], forget[kLoopGates], router;
 };
 
 struct Bench {
-  MoeBenchBuffers mem;
+  Buffers mem;
   cudaStream_t st = nullptr;
   float *cur, *msg, *out, *scratch, *logits;
   std::vector<Visit> visits;
@@ -58,11 +51,11 @@ struct Bench {
   Bench(int flush_mb, bool f32) : flush(mem, flush_mb) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     auto weight = [&](size_t n, uint32_t seed, float lo, float span) {
-      return f32 ? RoundWeight{rand_f(mem, n, seed, lo, span), nullptr}
-                 : RoundWeight{nullptr, rand_b16(mem, n, seed, lo, span)};
+      return f32 ? RoundWeight{mem.floats(n, seed, lo, span), nullptr}
+                 : RoundWeight{nullptr, mem.bf16s(n, seed, lo, span)};
     };
-    cur = rand_f(mem, size_t(kLoopGates) * kMaxRows * kH, 11, -1.f, 2.f);
-    msg = rand_f(mem, size_t(kLoopGates) * kMaxRows * kH, 12, -0.5f, 1.f);
+    cur = mem.floats(size_t(kLoopGates) * kMaxRows * kH, 11, -1.f, 2.f);
+    msg = mem.floats(size_t(kLoopGates) * kMaxRows * kH, 12, -0.5f, 1.f);
     out = mem.zeroed<float>(size_t(kLoopGates) * kMaxRows * kH);
     scratch = mem.zeroed<float>(size_t(kLoopGates) * kMaxRows * loop_row_floats(kRank));
     logits = mem.zeroed<float>(size_t(kMaxRows) * kExperts);
@@ -107,13 +100,7 @@ struct Bench {
 
 void bench_loopctl(int argc, char** argv) {
   header();
-  std::vector<int> row_counts;
-  if (argc > 2) {
-    std::stringstream in(argv[2]);
-    for (std::string part; std::getline(in, part, ',');) row_counts.push_back(std::atoi(part.c_str()));
-  } else {
-    row_counts = {1, 2, 4, 8, 16, 24, 32, 48};
-  }
+  const std::vector<int> row_counts = ints(arg_or(argc, argv, 2, "1,2,4,8,16,24,32,48"));
   const int flush_mb = argc > 3 ? std::atoi(argv[3]) : 200;
   const int reps = argc > 4 ? std::atoi(argv[4]) : 300;
   const bool f32 = argc > 5 && std::string(argv[5]) == "f32";

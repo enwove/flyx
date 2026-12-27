@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 148. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 151. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -105,15 +105,16 @@ the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`
 drafts from the block runs the step on every kept row before it drafts. A round whose rows would overrun the rows
 kept, a prompt pass, a checkpoint and a round of several sequences run it on the kept rows first, then their own step
 on their rows. The drafter's K and V rows are the bits the step writes a round at a time (`kept_taps_like_each_round`).
-Its context part is then read by the rounds that draft and once in `context_kept_rows` rows of the others
-(`WorkBatch::context_kept_rows`): a plain or a lookup round reads none of the drafter's weights.
+Its context part is then read by the rounds that draft and once in `context_read_rows` rows of the others
+(`WorkBatch::context_read_rows`; CUDA: 16, the step run on the kept rows 16 at a time): a plain round reads a
+sixteenth of it, a lookup round of 15 drafts all of it, and neither reads the drafter's other parts.
 
 Where the device holds the model and its drafters, one decode layout serves every round. Where it cannot, two layouts
 differ: with the draft parts held (share 1), solved for the drafters' rounds, the model's layers or experts give up the
 room, and every round, a plain one too, reads them from host memory; with the draft parts in host memory (share 0),
-solved for plain decoding's rounds of one row (`Engine::layout_round_width`), plain rounds run as plain decoding's do (a
-dense layer left off the device on the CPU where one row runs faster there than read over the link) and a drafted round
-reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
+solved for the rounds that verify drafts no drafter drafted, lookups of 15 (`Engine::layout_round_width`; plain
+decoding's one row where the engine looks none up), whose rows the context part is read for once a round, and a drafted
+round reads its drafter's parts in place. Where the held layout keeps on the device all the other keeps there
 (`plan::holds_all_of`), as where the device has room for the drafters' parts, it serves every round as well or better
 and is the one. Which is faster depends on the text: a chat reply accepts a few drafts a round, code continued or a
 passage copied accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded
@@ -129,7 +130,7 @@ load publishes either, each is priced on the layers its solve gave the [expert c
 so what the two differ by is where the drafter's weights are. A summary
 copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs,
 which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
-57 ms with the drafter's weights in host memory, 98 ms with them held); a chat reply is drafted by the drafter, which
+32 ms with the drafter's weights in host memory, 43 ms with them held); a chat reply is drafted by the drafter, which
 the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
 there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
 in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
@@ -150,7 +151,9 @@ faster whose replies take longer is rated at what they took. Like renting skis b
 this would spend at most twice what the better of never moving and moving at once would have spent, however long the
 other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
 so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
-prices, so the chooser and the scheduler's batches start from that layout's costs.
+prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
+it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks,
+and the move's price takes the longer of the two (the repacks after the CPU's bounce of the pageable copies).
 
 ## Per-request plans
 
@@ -476,11 +479,18 @@ a host copy keeps its place. Other layers run as [routed experts](#routed-expert
 slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
 rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
 for all of them. In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
-on a second stream (32 blocks) beside the block's `latent_down` and the MLP beside its experts, which read none of
-what they write; the experts' first GEMM waits for them (`expert_overlap=0`: in line, before it). Both are nodes of
-the round's captured graph, whose addresses do not change; the room kept for the round graphs counts them, and the
-two branches a latent block's copies add (the plan's to them, theirs to the next block's), for every MoE block whose
-layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
+on a second stream (16 blocks: **Why these defaults**, below) beside the block's
+`latent_down` and the MLP beside its experts, which read none of
+what they write. A block that routes from its layer's side rows, on a router that reads them as they are
+(`router_f32`) and a routing that writes nothing the mixer reads, launches its router, its routing and the plan as
+soon as those rows are written (the layer's side READ, the MTP layer's side norm), so that its copies run beside the
+layer's mixer too. The experts' first GEMM waits for them (`expert_overlap=0`: in line, before it); where an
+expert's object holds its gate|up planes ahead of all its down planes (no per-expert scale after them), the copies
+go in two parts, the gate|up planes first, so that the gate|up GEMM and its activation run while the down planes
+copy, and the down GEMM waits for those. Both are nodes of the round's captured graph, whose addresses do not
+change; the room kept for the round graphs counts them, and the branches a latent block's copies add (the plan's to
+them, their first part's to the gate|up GEMM, theirs to the next block's) and their second launch, for every MoE
+block whose layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
 experts to, also in a graph counted before a layout gave its layer one (at load, say).
 Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory. Rounds of one
 session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
@@ -540,7 +550,16 @@ its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-expe
 
 `cuda_bench expert_cache` times the two kernels: 3.0 us a layer when every routed expert is on the
 device, and one launch copies experts of 3.54 MB at 19 to 23 GB/s where the copy engine moves 21 to 25.5 GB/s, from
-16 blocks to 256 alike.
+16 blocks to 256 alike. On an RTX 5090 (driver 595.112.13, its link at PCIe 5.0 x8 as it ran) the plan and an empty
+fill take 2.5 us a layer, and the copies run at 25.7 to 26.8 GB/s from 4 blocks to 256 alike, the copy engine at 27.8
+to 28.6 GB/s.
+
+A latent block's copies beside its mixer take 16 blocks (`kExpertCacheBesideBlocks`), on decodes that ran faster with
+them than with 32: Mistral 5 Nano (`ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` at `f3fb9c7e`, its MXFP4 file alone,
+the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md)'s 256K request
+(259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
+`flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
+36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.
 
 ## Dense layer streaming
 

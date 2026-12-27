@@ -20,6 +20,8 @@ CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const 
   b.additional_host = off.host;
   b.first_unmapped = unmapped(owner);
   b.additional_unmapped = unmapped(off);
+  b.graph_device = off.graph_device;
+  b.graph_batch_device = off.graph_batch_device;
   return b;
 }
 

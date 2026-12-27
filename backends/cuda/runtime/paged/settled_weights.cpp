@@ -110,8 +110,7 @@ bool SettledWeights::match(const PlanInput& plan, const ObjectTable& table, Stay
       any_weight_piece(plan.resident_spans, plan.n_resident_spans)) {
     return false;
   }
-  if (plan.clobbers && std::any_of(plan.clobbers, plan.clobbers + plan.n_clobbers,
-                                   [&](const flyx_res_clobber& c) { return names_weight(c.object); })) {
+  if (plan.clobbers && std::any_of(plan.clobbers, plan.clobbers + plan.n_clobbers, names_weight)) {
     return false;
   }
   if (plan.phase == 0u && plan.stream_arena_bytes > 0) {

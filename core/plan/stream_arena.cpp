@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <map>
 #include <numeric>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -558,73 +559,11 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
-  if (!expert_entries.empty()) {
-    blocks.reserve(expert_entries.size() * 5 / 8 + same_run_entries.size() + (pack_workspace ? size_t(n_steps) : 0));
-    auto expert_before = [](const ExpertEntry& a, const ExpertEntry& b) {
-      if (a.acquire_step != b.acquire_step) return a.acquire_step < b.acquire_step;
-      if (a.release_step != b.release_step) return a.release_step < b.release_step;
-      if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
-      if (a.host_tier != b.host_tier) return a.host_tier < b.host_tier;
-      if (a.slab_rank != b.slab_rank) return a.slab_rank < b.slab_rank;
-      return a.lid < b.lid;
-    };
-    if (!std::is_sorted(expert_entries.begin(), expert_entries.end(), expert_before)) {
-      std::sort(expert_entries.begin(), expert_entries.end(), expert_before);
-    }
-    size_t i = 0;
-    while (i < expert_entries.size()) {
-      const ExpertEntry& first_e = expert_entries[i];
-      const StreamLifetime& first_lt = plan.lifetimes[size_t(first_e.lid)];
-      AllocationBlock blk;
-      blk.block_id = int(blocks.size());
-      blk.acquire_step = first_lt.acquire_step;
-      blk.first_live_step = first_lt.first_live_step;
-      blk.release_step = first_lt.release_step;
-      blk.from_pull = true;
-      blk.total_bytes = first_lt.bytes;
-      size_t j = i + 1;
-      while (j < expert_entries.size()) {
-        const ExpertEntry& prev_e = expert_entries[j - 1];
-        const ExpertEntry& next_e = expert_entries[j];
-        if (next_e.acquire_step != first_e.acquire_step || next_e.release_step != first_e.release_step ||
-            next_e.phys_layer != first_e.phys_layer || next_e.host_tier != first_e.host_tier) {
-          break;
-        }
-        const bool slab_adjacent = (prev_e.slab_rank >= 0 && next_e.slab_rank == prev_e.slab_rank + 1);
-        if (!slab_adjacent) {
-          if (strict_disjoint_experts && prev_e.slab_rank >= 0 && next_e.slab_rank >= 0) break;
-          const int prev_oid = plan.lifetimes[size_t(prev_e.lid)].object;
-          const int next_oid = plan.lifetimes[size_t(next_e.lid)].object;
-          if (!are_experts_adjacent(m.objects[size_t(prev_oid)], m.objects[size_t(next_oid)])) break;
-        }
-        blk.total_bytes += plan.lifetimes[size_t(next_e.lid)].bytes;
-        ++j;
-      }
-      if (emit) {
-        blk.lifetime_ids.reserve(j - i);
-        for (size_t k = i; k < j; ++k) blk.lifetime_ids.push_back(expert_entries[k].lid);
-      }
-      blocks.push_back(std::move(blk));
-      i = j;
-    }
-  }
-
-  // ---- 3b. All intervals of one (object, slice, release_step) share one linear base. Preserve
-  // gaps between sparse KV planes in the address layout without acquiring or copying those gaps.
-  if (!same_run_entries.empty()) {
-    auto run_before = [](const SameRunEntry& a, const SameRunEntry& b) {
-      if (a.object != b.object) return a.object < b.object;
-      if (a.slice != b.slice) return a.slice < b.slice;
-      if (a.release_step != b.release_step) return a.release_step < b.release_step;
-      if (a.piece_offset != b.piece_offset) return a.piece_offset < b.piece_offset;
-      return a.lid < b.lid;
-    };
-    if (!std::is_sorted(same_run_entries.begin(), same_run_entries.end(), run_before)) {
-      std::sort(same_run_entries.begin(), same_run_entries.end(), run_before);
-    }
-    size_t i = 0;
-    while (i < same_run_entries.size()) {
-      const SameRunEntry& first_e = same_run_entries[i];
+  auto emit_coalesced = [&](auto& entries, auto before, auto try_merge, bool set_wb) {
+    if (entries.empty()) return;
+    if (!std::is_sorted(entries.begin(), entries.end(), before)) std::sort(entries.begin(), entries.end(), before);
+    for (size_t i = 0; i < entries.size();) {
+      const auto& first_e = entries[i];
       const StreamLifetime& first_lt = plan.lifetimes[size_t(first_e.lid)];
       AllocationBlock blk;
       blk.block_id = int(blocks.size());
@@ -632,18 +571,63 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       blk.first_live_step = first_lt.first_live_step;
       blk.release_step = first_lt.release_step;
       blk.from_pull = first_lt.from_pull;
-      blk.has_write_back = track_wb && (lifetime_has_wb[size_t(first_e.lid)] != 0);
+      if (set_wb) blk.has_write_back = track_wb && (lifetime_has_wb[size_t(first_e.lid)] != 0);
       blk.total_bytes = first_lt.bytes;
       uint64_t cur_end = first_lt.piece_offset + first_lt.bytes;
       size_t j = i + 1;
-      while (j < same_run_entries.size()) {
-        const SameRunEntry& next_e = same_run_entries[j];
+      while (j < entries.size() && try_merge(first_e, entries[j - 1], entries[j], first_lt, blk, cur_end)) ++j;
+      if (emit) {
+        blk.lifetime_ids.reserve(j - i);
+        for (size_t k = i; k < j; ++k) blk.lifetime_ids.push_back(entries[k].lid);
+      }
+      blocks.push_back(std::move(blk));
+      i = j;
+    }
+  };
+
+  if (!expert_entries.empty()) {
+    blocks.reserve(expert_entries.size() * 5 / 8 + same_run_entries.size() + (pack_workspace ? size_t(n_steps) : 0));
+    emit_coalesced(
+        expert_entries,
+        [](const ExpertEntry& a, const ExpertEntry& b) {
+          return std::tie(a.acquire_step, a.release_step, a.phys_layer, a.host_tier, a.slab_rank, a.lid) <
+                 std::tie(b.acquire_step, b.release_step, b.phys_layer, b.host_tier, b.slab_rank, b.lid);
+        },
+        [&](const ExpertEntry& first_e, const ExpertEntry& prev_e, const ExpertEntry& next_e, const StreamLifetime&,
+            AllocationBlock& blk, uint64_t&) {
+          if (next_e.acquire_step != first_e.acquire_step || next_e.release_step != first_e.release_step ||
+              next_e.phys_layer != first_e.phys_layer || next_e.host_tier != first_e.host_tier) {
+            return false;
+          }
+          const bool slab_adjacent = (prev_e.slab_rank >= 0 && next_e.slab_rank == prev_e.slab_rank + 1);
+          if (!slab_adjacent) {
+            if (strict_disjoint_experts && prev_e.slab_rank >= 0 && next_e.slab_rank >= 0) return false;
+            const int prev_oid = plan.lifetimes[size_t(prev_e.lid)].object;
+            const int next_oid = plan.lifetimes[size_t(next_e.lid)].object;
+            if (!are_experts_adjacent(m.objects[size_t(prev_oid)], m.objects[size_t(next_oid)])) return false;
+          }
+          blk.total_bytes += plan.lifetimes[size_t(next_e.lid)].bytes;
+          return true;
+        },
+        /*set_wb=*/false);
+  }
+
+  // ---- 3b. All intervals of one (object, slice, release_step) share one linear base. Preserve
+  // gaps between sparse KV planes in the address layout without acquiring or copying those gaps.
+  emit_coalesced(
+      same_run_entries,
+      [](const SameRunEntry& a, const SameRunEntry& b) {
+        return std::tie(a.object, a.slice, a.release_step, a.piece_offset, a.lid) <
+               std::tie(b.object, b.slice, b.release_step, b.piece_offset, b.lid);
+      },
+      [&](const SameRunEntry& first_e, const SameRunEntry&, const SameRunEntry& next_e,
+          const StreamLifetime& first_lt, AllocationBlock& blk, uint64_t& cur_end) {
         if (next_e.object != first_e.object || next_e.slice != first_e.slice ||
             next_e.release_step != first_e.release_step) {
-          break;
+          return false;
         }
         const StreamLifetime& next_lt = plan.lifetimes[size_t(next_e.lid)];
-        if (next_lt.piece_offset < cur_end) break;
+        if (next_lt.piece_offset < cur_end) return false;
         if (next_lt.piece_offset > cur_end) blk.sparse = true;
         blk.total_bytes = next_lt.piece_offset - first_lt.piece_offset + next_lt.bytes;
         blk.acquire_step = std::min(blk.acquire_step, next_lt.acquire_step);
@@ -651,16 +635,9 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         blk.from_pull = blk.from_pull && next_lt.from_pull;
         if (track_wb) blk.has_write_back = blk.has_write_back || (lifetime_has_wb[size_t(next_e.lid)] != 0);
         cur_end = next_lt.piece_offset + next_lt.bytes;
-        ++j;
-      }
-      if (emit) {
-        blk.lifetime_ids.reserve(j - i);
-        for (size_t k = i; k < j; ++k) blk.lifetime_ids.push_back(same_run_entries[k].lid);
-      }
-      blocks.push_back(std::move(blk));
-      i = j;
-    }
-  }
+        return true;
+      },
+      /*set_wb=*/true);
 
   // ---- 3c. Add per-step transient workspace [s, s] blocks into the same arena so steps whose streamed peak and
   // workspace peak occur at different steps share one pre-mapped transient pool instead of summing two maxima.
@@ -1355,6 +1332,12 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   if (!emit) return plan;
 
   // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
+  auto push_copy = [&](CoalescedCopy copy) {
+    auto& dst = copy.acquire_step < 0 ? plan.pull_before_first_copies
+                                      : plan.step_pull_copies[size_t(copy.acquire_step)];
+    dst.push_back(std::move(copy));
+    ++plan.coalesced_pull_copies;
+  };
   for (const AllocationBlock& blk : blocks) {
     if (blk.workspace_step >= 0) {
       plan.step_workspace_offsets[size_t(blk.workspace_step)] = blk.arena_offset;
@@ -1377,39 +1360,15 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       same_acq = same_acq && (lt.acquire_step == common_acq);
     }
     if (all_pull && same_acq && !blk.sparse) {
-      CoalescedCopy copy;
-      copy.acquire_step = common_acq;
-      copy.release_step = blk.release_step;
-      copy.arena_offset = blk.arena_offset;
-      copy.bytes = blk.total_bytes;
-      copy.first_object = plan.lifetimes[size_t(blk.lifetime_ids.front())].object;
-      copy.object_count = int(blk.lifetime_ids.size());
-      copy.lifetime_ids = blk.lifetime_ids;
-      if (common_acq < 0) {
-        plan.pull_before_first_copies.push_back(std::move(copy));
-      } else {
-        plan.step_pull_copies[size_t(common_acq)].push_back(std::move(copy));
-      }
-      ++plan.coalesced_pull_copies;
+      push_copy({common_acq, blk.release_step, blk.arena_offset, blk.total_bytes,
+                 plan.lifetimes[size_t(blk.lifetime_ids.front())].object, int(blk.lifetime_ids.size()),
+                 blk.lifetime_ids});
     } else {
       // Mixed or sparse run. Never copy the allocated tail or gaps between the pulled intervals.
       for (int lid : blk.lifetime_ids) {
         const StreamLifetime& lt = plan.lifetimes[size_t(lid)];
         if (!lt.from_pull) continue;
-        CoalescedCopy copy;
-        copy.acquire_step = lt.acquire_step;
-        copy.release_step = lt.release_step;
-        copy.arena_offset = lt.arena_offset;
-        copy.bytes = lt.bytes;
-        copy.first_object = lt.object;
-        copy.object_count = 1;
-        copy.lifetime_ids = {lid};
-        if (lt.acquire_step < 0) {
-          plan.pull_before_first_copies.push_back(std::move(copy));
-        } else {
-          plan.step_pull_copies[size_t(lt.acquire_step)].push_back(std::move(copy));
-        }
-        ++plan.coalesced_pull_copies;
+        push_copy({lt.acquire_step, lt.release_step, lt.arena_offset, lt.bytes, lt.object, 1, {lid}});
       }
     }
   }

@@ -12,8 +12,9 @@
 //     solves, and each request it leaves to the solve (another budget, host tier, low-bit or native K/V placement);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
-//     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
-//     against such a file (from the same platform: these digests include every priced double);
+//     deterministic, the same to the bit with its quotes on 4 threads, with its time printed.  `--dump FILE` writes
+//     each plan's digest; `--expect FILE` checks them against such a file (from the same platform: these digests
+//     include every priced double);
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
 //     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
@@ -779,9 +780,10 @@ struct Timed {
   double ms = 0.0;
 };
 
-Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0) {
+Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0, int quote_threads = 1) {
   UnifiedPlanner planner;
   PlanRequest req = rig.req;
+  req.quote_threads = quote_threads;
   if (prefill_shave) {
     // The decode layout fills its own budget; the prompt's budget is smaller, so the stay-at-home layout must trim.
     req.state.decode_budgets = req.state.budgets;
@@ -832,6 +834,8 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
       }
     }
     check(first.ok, std::string(c.name) + ": plan ok: " + first.error);
+    check(plan_hash(timed_plan(rig, c.rows, c.decode, c.shave, /*quote_threads=*/4).plan) == h,
+          std::string(c.name) + ": quotes on 4 threads give the same plan to the bit");
     std::printf("  %-6s plan %8.2f ms (manifest builds %7.2f ms, planner %8.2f ms) objects %zu steps %zu "
                 "hash %016" PRIx64 " total %.4f ms walks %zu (depth probe %zu) shape %s/%d/%d d%d/%d\n",
                 c.name, best, build, best - build, first.manifest ? first.manifest->objects.size() : size_t(0),
@@ -1487,7 +1491,8 @@ void test_holds_all_of() {
 
 // plan::layout_move_ms: a move that puts a layer's MLP on the CPU pays for laying its weights out for the CPU's kernel
 // (the layer's MLP bytes at HardwareSpeeds::dense_cpu_repack_bytes_per_ms); one that keeps it there or takes it off
-// does not, nor one whose CPU kernel reads the weights in place.
+// does not, nor one whose CPU kernel reads the weights in place.  The layout runs beside the move's copies to the
+// device, after the CPU's bounce of the pageable ones: a move that does both costs the longer of the two.
 void test_layout_move_lays_out_cpu_mlps() {
   auto m = std::make_shared<ResourceManifest>();
   for (int layer = 0; layer < 2; ++layer) {
@@ -1521,14 +1526,46 @@ void test_layout_move_lays_out_cpu_mlps() {
         "an MLP kept on the CPU, or taken off it: nothing laid out");
   sp.dense_cpu_repack_bytes_per_ms = 0.0;
   check(layout_move_ms(one, both, sp, fits) == still, "a kernel that reads the weights in place: nothing laid out");
+
+  // A third layer the move copies to the device: 64 MiB at 2e6 bytes a ms beside 48 MiB laid out at 1e6 or 4e6.
+  interfaces::ResourceObject w;
+  w.kind = ObjectKind::dense_weights;
+  w.owner = {interfaces::OwnerKind::layer, 2};
+  w.bytes = 64 * kMiB;
+  m->add_object(w);
+  const auto plan_of3 = [&](bool cpu1, bool held2, int8_t tier) {
+    UnifiedPlan p = plan_with(cpu1);
+    p.walk_plan.keep.push_back(held2 ? Keep::resident : Keep::host_read);
+    p.walk_plan.compute_target.push_back(uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ));
+    p.walk_plan.host_tier.push_back(tier);
+    return p;
+  };
+  sp.pcie_h2d_bytes_per_ms = 2.0e6;
+  sp.decode_copy_bytes_per_ms = 2.0e6;
+  const double copy_ms = double(64 * kMiB) / 2.0e6;
+  for (const double repack : {1.0e6, 4.0e6}) {
+    sp.dense_cpu_repack_bytes_per_ms = repack;
+    const double layout_ms = double(48 * kMiB) / repack;
+    const int8_t pinned = int8_t(FLYX_RES_HOST_PINNED), pageable = int8_t(FLYX_RES_HOST_PAGEABLE);
+    const double copies = layout_move_ms(plan_of3(false, false, pinned), plan_of3(false, true, pinned), sp, fits);
+    const double lays = layout_move_ms(plan_of3(false, false, pinned), plan_of3(true, false, pinned), sp, fits);
+    const double both_ms = layout_move_ms(plan_of3(false, false, pinned), plan_of3(true, true, pinned), sp, fits);
+    check(std::fabs(copies - still - copy_ms) < 1e-9 && std::fabs(lays - still - layout_ms) < 1e-9,
+          "a move that only copies, or only lays out: that alone");
+    check(std::fabs(both_ms - std::max(copies, lays)) < 1e-9, "a pinned copy beside a layout: the longer of the two");
+    const double bounced = layout_move_ms(plan_of3(false, false, pageable), plan_of3(true, true, pageable), sp, fits);
+    check(std::fabs(bounced - still - (copy_ms + layout_ms)) < 1e-9,
+          "a pageable copy: the CPU bounces it before it lays the MLP out");
+  }
 }
 
 // A drafter's weights are worth their room by the rounds that read them (WorkBatch::draft_share): its context part
 // every round, its draft parts the rounds that draft, a block drafter once a round.  The model of 2 GiB of experts
 // beside 1.2 GiB of dense weights and a block drafter of 576 MiB on 3 GiB: every round drafting keeps the drafter on
 // the device; none drafting leaves its draft parts in host memory, their room to the experts, and its context part
-// held, but where the backend keeps the taps its context step may wait on (WorkBatch::context_kept_rows), read once
-// in so many rows, that part leaves too.  The share and the kept rows are part of the decode layout's cache key.
+// held, but where the backend keeps the taps its context step may wait on, read once in so many of the rounds' rows
+// (WorkBatch::context_read_rows), that part leaves too where those are many rounds, and stays where a round of lookups
+// fills a read.  The share and the read rows are part of the decode layout's cache key.
 void test_drafter_weights_by_draft_share() {
   MoeShape sh;
   sh.layers = 8;
@@ -1556,9 +1593,9 @@ void test_drafter_weights_by_draft_share() {
   auto& kids = rig.tree.children;
   kids.insert(kids.end() - 1, std::move(drafter));
 
-  auto request = [&](double share, int kept_rows = 0, uint64_t device_bytes = 3 * kGiB) {
+  auto request = [&](double share, int read_rows = 0, uint64_t device_bytes = 3 * kGiB) {
     PlanRequest r = rig.req;
-    r.work.context_kept_rows = kept_rows;
+    r.work.context_read_rows = read_rows;
     r.state.budgets.device_bytes = device_bytes;
     r.state.budgets.pinned_bytes = 6 * kGiB;
     r.state.budgets.ram_bytes = 16 * kGiB;
@@ -1613,13 +1650,16 @@ void test_drafter_weights_by_draft_share() {
         "draft share 0: the drafter's room goes to experts (" + std::to_string(expert_bytes_held(read) / kMiB) +
             " MiB against " + std::to_string(expert_bytes_held(held) / kMiB) + ")");
 
-  // On 2.5 GiB the experts no longer all fit beside the dense weights.
-  const PlanRequest tight = request(0.0, 0, 2560 * kMiB), kept = request(0.0, /*kept_rows=*/64, 2560 * kMiB);
+  // On 2.5 GiB the experts no longer all fit beside the dense weights.  Rounds of 8 rows: a read serves 8 rounds where
+  // it serves 64 rows, one where it serves 8.
+  const PlanRequest tight = request(0.0, 0, 2560 * kMiB), kept = request(0.0, /*read_rows=*/64, 2560 * kMiB),
+                    filled = request(0.0, /*read_rows=*/8, 2560 * kMiB);
   const UnifiedPlan eager = planner.solve_decode_layout(tight, tight.work.post_ctx(), /*use_cache=*/false);
   const UnifiedPlan parked = planner.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/false);
-  check(eager.ok && eager.manifest && parked.ok && parked.manifest,
-        "draft share 0 on 2.5 GiB: solved: " + eager.error + parked.error);
-  if (!eager.manifest || !parked.manifest) return;
+  const UnifiedPlan each = planner.solve_decode_layout(filled, filled.work.post_ctx(), /*use_cache=*/false);
+  check(eager.ok && eager.manifest && parked.ok && parked.manifest && each.ok && each.manifest,
+        "draft share 0 on 2.5 GiB: solved: " + eager.error + parked.error + each.error);
+  if (!eager.manifest || !parked.manifest || !each.manifest) return;
   check(waits(parked, 0) && !waits(parked, 1) && !waits(parked, 2),
         "draft share: the manifest marks the context part whose step may wait");
   check(keep_of(eager, 0) == Keep::resident && keep_of(parked, 0) != Keep::resident &&
@@ -1628,6 +1668,8 @@ void test_drafter_weights_by_draft_share() {
         "draft share 0 on 2.5 GiB: the context part read every round stays, read once in 64 rows it leaves, its "
         "room to the experts (" + std::to_string(expert_bytes_held(parked) / kMiB) + " MiB against " +
             std::to_string(expert_bytes_held(eager) / kMiB) + ")");
+  check(keep_of(each, 0) == Keep::resident,
+        "draft share 0 on 2.5 GiB: a read of 8 rows, a round's, reads the context part every round: it stays");
 
   UnifiedPlanner cached;
   const UnifiedPlan c1 = cached.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/true);
@@ -1635,7 +1677,7 @@ void test_drafter_weights_by_draft_share() {
   const UnifiedPlan ck = cached.solve_decode_layout(kept, kept.work.post_ctx(), /*use_cache=*/true);
   check(c1.ok && c0.ok && ck.ok && c1.layout_hash == held.layout_hash && c0.layout_hash == read.layout_hash &&
             ck.layout_hash == parked.layout_hash,
-        "draft share: a cached layout of one share or kept rows is not served for another");
+        "draft share: a cached layout of one share or read rows is not served for another");
 }
 
 // An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack

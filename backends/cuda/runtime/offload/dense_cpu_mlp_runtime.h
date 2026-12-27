@@ -54,7 +54,6 @@ class DenseCpuMlpRuntime {
   void execute(const MlpBlock& f, float* x, int rows, float* h, const Launch& L);
 
   size_t repacked_bytes() const noexcept { return repacked_total_bytes_; }
-  size_t layer_count() const noexcept { return layers_.size(); }
   int worker_threads() const noexcept { return pool_ ? pool_->threads() : 0; }
   Q4KPanelIsa isa() const noexcept { return isa_; }
 

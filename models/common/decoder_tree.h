@@ -37,9 +37,6 @@ uint64_t tensor_bytes(const flyx_model_desc& d, int wi);
 // A norm vector's bytes as the backend uploads it: float32 (at least its stored bytes), 256-byte aligned; 0 for none.
 uint64_t norm_vector_bytes(const flyx_tensor_view* t);
 
-// The largest rank among a block's adapters (0 for none).
-int max_lora_rank(std::span<const flyx_lora> loras);
-
 struct DecoderTreeSpec {
   std::string name;                  // the root node's
   std::span<const int> mixers;       // layer i's attention or GDN block, in execution order

@@ -19,9 +19,9 @@
 #include "apps/common/numbers.h"
 #include "apps/flyx-server/server.h"
 #include "core/ascii.h"
-#include "core/document/inflate.h"
 #include "core/hub/sha256.h"
 #include "core/os/path.h"
+#include "core/render/chat_json.h"
 #include "core/resources/core_ledger.h"
 #if defined(_WIN32)
 #include <winioctl.h>
@@ -85,6 +85,31 @@ ClassifiedJobError classify_job_error(const JobEvent& ev) {
   return {K::kServer, 500, "server_error", "api_error"};
 }
 
+int openai_job_error(const JobEvent& ev, const char* what, ojson* body) {
+  const ClassifiedJobError c = classify_job_error(ev);
+  if (c.kind == ClassifiedJobError::Kind::kContextLength) {
+    *body = openai_error_body("This model's maximum context length is " + std::to_string(ev.prompt_limit) +
+                                  " tokens. However, your " + what + " resulted in " +
+                                  std::to_string(ev.prompt_tokens) + " tokens. Please reduce the length of the " +
+                                  what + ".",
+                              c.openai_type, what, "context_length_exceeded");
+    return c.status;
+  }
+  *body = openai_error_body(ev.text, c.openai_type);
+  return c.status;
+}
+
+void send_openai_job_error(httplib::Response& res, const JobEvent& ev, const char* what) {
+  ojson body;
+  const int status = openai_job_error(ev, what, &body);
+  send_json(res, status, body);
+}
+
+void send_openai_cancel_error(httplib::Response& res, bool superseded) {
+  if (superseded) send_openai_error(res, 409, kSupersededMessage, "conflict_error");
+  else send_openai_error(res, 503, kCancelledMessage, "server_error");
+}
+
 bool sse_data(httplib::DataSink& sink, const ojson& payload) {
   const std::string dumped = dump_json(payload);
   std::string frame;
@@ -107,77 +132,6 @@ bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& pay
   return sink.write(frame.data(), frame.size());
 }
 
-bool accepts_gzip(std::string_view accept_encoding) {
-  auto trim = [](std::string_view v) {
-    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
-    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
-    return v;
-  };
-  size_t pos = 0;
-  while (pos < accept_encoding.size()) {
-    const size_t comma = accept_encoding.find(',', pos);
-    std::string_view item = trim(accept_encoding.substr(pos, comma == std::string_view::npos ? comma : comma - pos));
-    pos = comma == std::string_view::npos ? accept_encoding.size() : comma + 1;
-    const size_t semi = item.find(';');
-    const std::string_view coding = trim(item.substr(0, semi));
-    if (!ascii_iequals(coding, "gzip")) continue;
-    if (semi == std::string_view::npos) return true;
-    std::string_view params = item.substr(semi + 1);
-    bool allowed = true;
-    while (!params.empty()) {
-      const size_t next = params.find(';');
-      std::string_view p = trim(params.substr(0, next));
-      params = next == std::string_view::npos ? std::string_view{} : params.substr(next + 1);
-      const size_t eq = p.find('=');
-      if (eq == std::string_view::npos) continue;
-      if (!ascii_iequals(trim(p.substr(0, eq)), "q")) continue;
-      const std::string_view qv = trim(p.substr(eq + 1));
-      bool nonzero = false;
-      for (const char c : qv)
-        if (c >= '1' && c <= '9') nonzero = true;
-      allowed = nonzero;
-    }
-    if (allowed) return true;
-  }
-  return false;
-}
-
-bool gunzip_embedded(const unsigned char* data, size_t size, size_t raw_size, std::string* out) {
-  if (!data || !out || size < 18 || data[0] != 0x1fu || data[1] != 0x8bu || data[2] != 8u) return false;
-  const uint8_t flg = data[3];
-  size_t pos = 10;
-  if (flg & 0x04u) {  // FEXTRA
-    if (pos + 2 > size - 8) return false;
-    const size_t xlen = size_t(data[pos]) | (size_t(data[pos + 1]) << 8);
-    pos += 2 + xlen;
-  }
-  if (flg & 0x08u) {  // FNAME
-    while (pos < size - 8 && data[pos] != 0) ++pos;
-    if (pos >= size - 8) return false;
-    ++pos;
-  }
-  if (flg & 0x10u) {  // FCOMMENT
-    while (pos < size - 8 && data[pos] != 0) ++pos;
-    if (pos >= size - 8) return false;
-    ++pos;
-  }
-  if (flg & 0x02u) pos += 2;  // FHCRC
-  if (pos > size - 8) return false;
-  std::vector<uint8_t> inflated;
-  if (document::inflate(data + pos, size - 8 - pos, /*zlib=*/false, raw_size, &inflated) != document::Inflated::kOk)
-    return false;
-  if (inflated.size() != raw_size) return false;
-  auto le32 = [](const unsigned char* p) -> uint32_t {
-    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-  };
-  const uint32_t want_crc = le32(data + size - 8);
-  const uint32_t want_isize = le32(data + size - 4);
-  if (want_isize != static_cast<uint32_t>(raw_size)) return false;
-  if (document::crc32(inflated.data(), inflated.size()) != want_crc) return false;
-  out->assign(reinterpret_cast<const char*>(inflated.data()), inflated.size());
-  return true;
-}
-
 bool read_optional_bool(const ojson& body, const char* key, bool* value, std::string* err) {
   const auto field = body.find(key);
   if (field == body.end() || field->is_null()) return true;
@@ -195,6 +149,112 @@ bool read_optional_string(const ojson& body, const char* key, std::string* value
   if (field == body.end() || field->is_null()) return true;
   if (!field->is_string()) return *err = std::string(key) + " must be a string", false;
   *value = field->get<std::string>();
+  return true;
+}
+
+bool parse_int32_value(const ojson& v, int32_t* out) {
+  if (v.is_boolean()) return false;
+  // Check unsigned before signed: nlohmann::json::is_number_integer() is true for both signed and unsigned values,
+  // so calling get<int64_t>() first would silently wrap UINT64_MAX to -1.
+  if (v.is_number_unsigned()) {
+    const uint64_t x = v.get<uint64_t>();
+    if (x > static_cast<uint64_t>(INT32_MAX)) return false;
+    *out = static_cast<int32_t>(x);
+    return true;
+  }
+  if (v.is_number_integer()) {
+    const int64_t x = v.get<int64_t>();
+    if (x < INT32_MIN || x > INT32_MAX) return false;
+    *out = static_cast<int32_t>(x);
+    return true;
+  }
+  return false;
+}
+
+bool parse_token_array(const ojson& arr, const char* name, size_t max_len, std::vector<int32_t>* out,
+                       std::string* err) {
+  if (!arr.is_array() || arr.empty()) {
+    if (err) *err = std::string(name) + " must be a non-empty array of non-negative integers";
+    return false;
+  }
+  if (max_len > 0 && arr.size() > max_len) {
+    if (err) *err = std::string(name) + " exceeds maximum length of " + std::to_string(max_len);
+    return false;
+  }
+  out->clear();
+  out->reserve(arr.size());
+  for (const auto& elem : arr) {
+    int32_t id = 0;
+    if (!parse_int32_value(elem, &id) || id < 0) {
+      if (err) *err = std::string(name) + " entries must be non-negative 32-bit integers";
+      return false;
+    }
+    out->push_back(id);
+  }
+  return true;
+}
+
+bool parse_openai_chat_prompt(Server* s, const ojson& body, Request* in, std::string* err) {
+  if (!body.contains("messages") ||
+      !messages_from_openai(body["messages"], &in->messages, err, document_options(s))) {
+    if (err && err->empty()) *err = "messages missing";
+    return false;
+  }
+  if (body.contains("tools") && !tools_from_openai(body["tools"], &in->tools, err)) return false;
+  if (!rules_from_openai(body, in->tools, &in->rules, err)) return false;
+  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
+  ojson request_kwargs = ojson::object();
+  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
+    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, err)) return false;
+  }
+  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) {
+      if (err) *err = "enable_thinking must be a boolean";
+      return false;
+    }
+    request_kwargs["enable_thinking"] = *it;
+  }
+  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
+  return true;
+}
+
+bool parse_prefill_prompt(Server* s, const httplib::Request& req, const ojson& body, const char* label, Request* in,
+                          const char** input_what, std::string* err) {
+  const bool has_tokens = json_has(body, "prompt_tokens");
+  const bool has_prompt = json_has(body, "prompt");
+  const bool has_messages = json_has(body, "messages");
+  if (int(has_tokens) + int(has_prompt) + int(has_messages) != 1) {
+    if (err) *err = "specify exactly one of 'prompt_tokens', 'prompt', or 'messages'";
+    return false;
+  }
+
+  in->label = label;
+  in->session_key = session_key(req, &body);
+  in->split_output = false;
+  in->gen.prefill_only = true;
+  in->gen.max_new_tokens = 0;
+
+  if (has_tokens) {
+    if (input_what) *input_what = "prompt_tokens";
+    in->chat = false;
+    if (!parse_token_array(body["prompt_tokens"], "prompt_tokens", 0, &in->tokens, err)) return false;
+  } else if (has_prompt) {
+    if (input_what) *input_what = "prompt";
+    in->chat = false;
+    if (!body["prompt"].is_string() || body["prompt"].get<std::string>().empty()) {
+      if (err) *err = "prompt must be a non-empty string";
+      return false;
+    }
+    in->text = body["prompt"].get<std::string>();
+  } else {
+    if (input_what) *input_what = "messages";
+    in->chat = true;
+    if (!parse_openai_chat_prompt(s, body, in, err)) return false;
+  }
+
+  bool prefix_reuse = true;
+  if (!read_optional_bool(body, "prefix_reuse", &prefix_reuse, err)) return false;
+  in->prefix_reuse = prefix_reuse;
   return true;
 }
 
@@ -371,7 +431,7 @@ std::string_view origin_authority(std::string_view origin) {
 namespace {
 
 // The inference API: what a page of an allowed origin may call.  Not the model panel, the request log, the logs,
-// the telemetry or the dashboard's own files: those stay this origin's.
+// or the telemetry: those stay this origin's.
 bool inference_path(const std::string& path) {
   for (const std::string_view api : {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
                                      "/v1/responses", "/v1/messages", "/v1/models"})
@@ -898,12 +958,8 @@ bool browser_request_safe(const Server& s, const httplib::Request& req) {
   const bool local = is_loopback_ip(req.remote_addr);
   // A page of an origin --cors lets in, calling the inference API: its being another site's is not held against it.
   const bool cors = cors_allowed(s, req);
-  // A link to the dashboard followed from another site (a README, a chat) is a navigation to a static page: the
-  // site that held the link reads nothing of it.  Its Host is still checked below for loopback peers.
-  const bool page_visit = req.method == "GET" && ascii_iequals(req.get_header_value("Sec-Fetch-Mode"), "navigate") &&
-                          (req.path == "/" || req.path == "/dashboard" || req.path == "/dashboard/");
   const std::string sfs = req.get_header_value("Sec-Fetch-Site");
-  if (!sfs.empty() && ascii_iequals(sfs, "cross-site") && !page_visit && !cors) return false;
+  if (!sfs.empty() && ascii_iequals(sfs, "cross-site") && !cors) return false;
   const std::string host = req.get_header_value("Host");
   // Enforce loopback Host for loopback peers (stops DNS rebinding against 127.0.0.1). Non-loopback LAN inference
   // clients may arrive via custom DNS, Tailscale MagicDNS, Docker port-mapping, or HTTP/1.0; keyless LAN management
@@ -1036,7 +1092,7 @@ bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool ant
   std::string msg = state == "fetching" || state == "loading"
                         ? "the model is being " + std::string(state == "fetching" ? "fetched" : "loaded") +
                               (target.empty() ? "" : " (" + target + ")") + ": try again shortly"
-                        : "no model is loaded: name one in the dashboard (GET / in a browser) or POST /v1/load";
+                        : "no model is loaded: load one in flyx-ui or POST /v1/load";
   res.set_header("Retry-After", "5");
   if (anthropic) send_anthropic_error(res, 503, msg, "overloaded_error");
   else send_error(res, 503, msg, "server_error");
@@ -1139,6 +1195,29 @@ Collected collect(const std::shared_ptr<Job>& job, const httplib::Request& req, 
   if (c.ok) c.result = std::move(end.result);
   else c.failure = std::move(end);
   return c;
+}
+
+bool collect_openai_reply(const AdmittedJob& ad, const httplib::Request& req, httplib::Response& res, const char* what,
+                          Collected* out) {
+  *out = collect(ad.job, req, ad.rec.get());
+  if (!out->ok) return send_openai_job_error(res, out->failure, what), false;
+  if (out->result.usage.finish_reason == FLYX_FINISH_CANCEL)
+    return send_openai_cancel_error(res, out->superseded), false;
+  return true;
+}
+
+bool run_openai_job(Server* s, const httplib::Request& req, httplib::Response& res, Request in, const char* api,
+                    const char* id_prefix, const ojson& body, RequestLog::Arrival arrival, const char* input_what,
+                    AdmittedJob* ad_out, Collected* collected_out) {
+  if (!admit_job(s, res, std::move(in), api, id_prefix, /*stream=*/false, body, arrival, /*anthropic=*/false,
+                 /*set_response_id=*/false,
+                 [input_what](httplib::Response& r, const JobEvent& ev) {
+                   send_openai_job_error(r, ev, input_what);
+                 },
+                 ad_out)) {
+    return false;
+  }
+  return collect_openai_reply(*ad_out, req, res, input_what, collected_out);
 }
 
 }  // namespace flyx::server

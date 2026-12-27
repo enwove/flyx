@@ -154,12 +154,10 @@ struct PrefillBudgetInputs {
   uint64_t pinned_cap_bytes = 0;              // api_->host_pinned cap (0 = uncapped)
   uint64_t pinned_usage_bytes = 0;            // api_->host_pinned current process usage
   uint64_t live_paged_pinned_bytes = 0;       // current PagedRuntime host pool + HostSlab pinned weights
-  uint64_t reclaimable_pinned_bytes = 0;      // legacy pinned host weights freed on paged migration
   uint64_t pending_session_pinned_host_bytes = 0; // session pinned bytes (checkpoints/structs) if not yet open
 
   // Private host RAM (all bytes):
   uint64_t ram_available_bytes = 0;           // os::system_memory().available (MEMORYSTATUSEX.ullAvailPhys)
-  uint64_t legacy_freed_host_bytes = 0;       // legacy host caches (pinned + pageable) freed on migration
   uint64_t live_paged_host_bytes = 0;         // current PagedRuntime host pool + HostSlab pinned + pageable weights
   uint64_t ram_keep_bytes = 0;                // kept free of the RAM budget: --ram-reserve, else host_keep()
 };

@@ -17,6 +17,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/strata_pack.cuh"
+#include "backends/cuda/variants/attention_rows.h"
 #include <climits>
 
 namespace flyx::cuda {
@@ -33,61 +34,94 @@ namespace {
 // kernel's code for every model's prep (the same values as a kernel compiled for them).
 // attn_prep_block: the block of row r (its heads by blockIdx.x), for k_attn_prep (r its blockIdx.y) and for
 // k_attn_prep_seqs.
-template <bool Compact>
+template <bool Compact, bool NoPE>
 __device__ __forceinline__ void attn_prep_block(const float* qkv, int ld, int q_off, int k_off, int v_off,
-                                                const float* q_norm, const float* k_norm, float norm_offset, float eps,
-                                                double theta, int rot_dim, int nh, int nkv, int hd, const DevParams* P,
-                                                int pos_sel, int skip_if_noop, float* q_out, KvRef kv, int pos_add,
-                                                int hpb, const TreeRows* tree, const double* rope, int strata_base,
-                                                MRoPE mrope, const float* bias, float v_eps, int r) {
+                                                const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+                                                float norm_offset, float eps, double theta, int rot_dim, int nh,
+                                                int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop,
+                                                float* q_out, KvRef kv, int pos_add, int hpb, const TreeRows* tree,
+                                                const double* __restrict__ rope, int strata_base, MRoPE mrope,
+                                                const float* __restrict__ bias, float v_eps, int r) {
   extern __shared__ float sh[];
-  if (skip_if_noop && P->noop) return;
   const int d = threadIdx.x;
+  const int h0 = blockIdx.x * hpb;
+  const int h_end = min(nh + nkv, h0 + hpb);
+
+  // Preload static model weights and rotary inverse frequencies ahead of pdl_wait() (numerics.md rule 5):
+  // qkv, P, tree, and mrope.pos_3d may be written by the preceding kernel and are never touched before pdl_wait().
+  const float qn_w = (q_norm && h0 < nh) ? q_norm[d] : 0.f;
+  const float kn_w = (k_norm && h_end > nh) ? k_norm[d] : 0.f;
+  float b_qk0 = 0.f, b_v0 = 0.f;
+  if (bias && hpb == 1) {
+    const bool is_q0 = h0 < nh;
+    const int head0 = is_q0 ? h0 : h0 - nh;
+    b_qk0 = bias[(is_q0 ? q_off : k_off) + head0 * hd + d];
+    if (!is_q0) b_v0 = bias[v_off + head0 * hd + d];
+  }
+  double inv_freq = 0.0;
+  if constexpr (!NoPE) {
+    const int half = rot_dim / 2;
+    if (d < half) inv_freq = rope ? rope[d] : rope_inv(d, rot_dim, theta, mrope.yarn);
+  }
+
+  // Wait for preceding producer (e.g. w_in GEMM or shift_params) to complete all writes (including gate in proj)
+  // before touching producer-written inputs or releasing dependent attention kernels.
+  pdl_wait();
+  pdl_trigger();
+
+  if (skip_if_noop && P->noop) return;
   // A tree's row is rotated to its depth's position and written to its own row's slot.
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
-  const int pos = base + tree_depth(tree, r), slot = base + r;
-  const int half = rot_dim / 2;
-  float* cs = sh + hd;
-  if (d < half) {  // the pair's factor from rope_table, or its pow (a pair never registered)
-    int rpos = pos;
-    if (mrope.active()) {
-      int pt, ph, pw;
-      if (mrope.pos_3d) {
-        pt = mrope.pos_3d[3 * r + 0];
-        ph = mrope.pos_3d[3 * r + 1];
-        pw = mrope.pos_3d[3 * r + 2];
-      } else {
-        pt = ph = pw = pos + P->rope_delta;
+  const int slot = base + r;
+  float* cs = NoPE ? nullptr : (sh + hd);
+  float* strata_sh = NoPE ? sh : (sh + hd + rot_dim);
+  if constexpr (!NoPE) {
+    const int half = rot_dim / 2;
+    if (d < half) {  // the pair's factor from rope_table, or its pow (a pair never registered)
+      const int pos = base + tree_depth(tree, r);
+      int rpos = pos;
+      if (mrope.active()) {
+        int pt, ph, pw;
+        if (mrope.pos_3d) {
+          pt = mrope.pos_3d[3 * r + 0];
+          ph = mrope.pos_3d[3 * r + 1];
+          pw = mrope.pos_3d[3 * r + 2];
+        } else {
+          pt = ph = pw = pos + P->rope_delta;
+        }
+        int ax = 0;
+        if (mrope.interleaved) {
+          if (d % 3 == 1 && d < 3 * mrope.sec[1]) ax = 1;
+          else if (d % 3 == 2 && d < 3 * mrope.sec[2]) ax = 2;
+        } else {
+          if (d < mrope.sec[0]) ax = 0;
+          else if (d < mrope.sec[0] + mrope.sec[1]) ax = 1;
+          else ax = 2;
+        }
+        rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
       }
-      int ax = 0;
-      if (mrope.interleaved) {
-        if (d % 3 == 1 && d < 3 * mrope.sec[1]) ax = 1;
-        else if (d % 3 == 2 && d < 3 * mrope.sec[2]) ax = 2;
-      } else {
-        if (d < mrope.sec[0]) ax = 0;
-        else if (d < mrope.sec[0] + mrope.sec[1]) ax = 1;
-        else ax = 2;
-      }
-      rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
+      rope_cs_inv(rpos, inv_freq, &cs[d], &cs[half + d], mrope.yarn.mscale());
     }
-    attn_prep_factors(rpos, d, rot_dim, theta, rope, cs, mrope.yarn);
+  } else {
+    (void)inv_freq;
   }
-  const int h_end = min(nh + nkv, (blockIdx.x + 1) * hpb);
-  for (int hidx = blockIdx.x * hpb; hidx < h_end; ++hidx) {
+  for (int hidx = h0; hidx < h_end; ++hidx) {
     const bool is_q = hidx < nh;
     const int head = is_q ? hidx : hidx - nh;
     const float* src = qkv + size_t(r) * ld + (is_q ? q_off : k_off) + head * hd;
-    const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
+    const bool has_norm = is_q ? (q_norm != nullptr) : (k_norm != nullptr);  // block-uniform, like is_q
+    const float nw = is_q ? qn_w : kn_w;
     float nv = src[d];
-    if (bias) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
-    const float out = attn_prep_head(nv, d, norm_w, norm_offset, eps, hd, rot_dim, cs, sh);
+    if (bias) nv += (hpb == 1) ? b_qk0 : bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
+    const float out =
+        attn_prep_head_w<NoPE>(nv, d, has_norm, nw, norm_offset, eps, hd, rot_dim, cs, sh, hidx > h0);
     if (is_q) {
       q_out[(size_t(r) * nh + head) * hd + d] = out;
     } else if (slot >= 0) {  // block-uniform, like is_q
       const int cell = kv.slot_of(slot);  // a ring's slot
       const size_t at = (size_t(cell) * nkv + head) * hd + d;
       float vv = qkv[size_t(r) * ld + v_off + head * hd + d];
-      if (bias) vv += bias[v_off + head * hd + d];
+      if (bias) vv += (hpb == 1) ? b_v0 : bias[v_off + head * hd + d];
       if (v_eps > 0.f) vv *= rsqrtf(block_sum(vv * vv) / hd + v_eps);  // v normed without a weight (Gemma 4)
       if (kv.fp8()) {  // e4m3 with the row's scale amax / 448
         float amax[2] = {fabsf(out), fabsf(vv)};
@@ -99,81 +133,49 @@ __device__ __forceinline__ void attn_prep_block(const float* qkv, int ld, int q_
           kv.kscales(cell)[size_t(cell) * nkv + head] = ksc;
           kv.vscales(cell)[size_t(cell) * nkv + head] = vsc;
         }
-      } else if (kv.nvfp4()) {  // three-level NVFP4: e2m1 codes + e4m3 scale per 16 + fp32 row factor inv = 1 / g
-        float amax[2] = {fabsf(out), fabsf(vv)};
-        block_max_n(amax);
-        const float kg = nvfp4_row_scale(amax[0]), vg = nvfp4_row_scale(amax[1]);
-        float kb = fabsf(out), vb = fabsf(vv);
-#pragma unroll
-        for (int o = 8; o > 0; o >>= 1) {
-          kb = fmaxf(kb, __shfl_xor_sync(0xffffffffu, kb, o));
-          vb = fmaxf(vb, __shfl_xor_sync(0xffffffffu, vb, o));
-        }
-        const Nvfp4Block kblk = nvfp4_block(kb, kg), vblk = nvfp4_block(vb, vg);
-        const uint8_t ck = e2m1_nearest(__fmul_rn(out, kblk.fac));
-        const uint8_t cv = e2m1_nearest(__fmul_rn(vv, vblk.fac));
-        const uint32_t ck1 = __shfl_xor_sync(0xffffffffu, uint32_t(ck), 1);
-        const uint32_t cv1 = __shfl_xor_sync(0xffffffffu, uint32_t(cv), 1);
+      } else if (kv.nvfp4()) {  // three-level NVFP4: packed 32-bit e2m1 codes + e4m3 scale per 16 + fp32 row inv
         const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
-        const size_t code_bytes = size_t(nkv) * size_t(hd >> 1);
         uint8_t* krow = static_cast<uint8_t*>(kv.k) + size_t(cell) * pr;
         uint8_t* vrow = static_cast<uint8_t*>(kv.v) + size_t(cell) * pr;
-        if ((d & 1) == 0) {
-          const size_t coff = size_t(head) * size_t(hd >> 1) + size_t(d >> 1);
-          krow[coff] = uint8_t(ck | (ck1 << 4));
-          vrow[coff] = uint8_t(cv | (cv1 << 4));
-        }
-        if ((d & 15) == 0) {
-          const size_t soff = code_bytes + size_t(head) * size_t(hd >> 4) + size_t(d >> 4);
-          krow[soff] = kblk.sc;
-          vrow[soff] = vblk.sc;
-        }
-        if (d == 0) {
-          kv.kscales(cell)[size_t(cell) * nkv + head] = nvfp4_row_inv(kg);
-          kv.vscales(cell)[size_t(cell) * nkv + head] = nvfp4_row_inv(vg);
-        }
-        if (head == nkv - 1) {
-          const size_t used = code_bytes + size_t(nkv) * size_t(hd >> 4);
-          const int pad = int(pr - used);
-          if (d < pad) {
-            krow[used + size_t(d)] = 0;
-            vrow[used + size_t(d)] = 0;
-          }
-        }
+        attn_prep_kv_nvfp4(krow, vrow, kv.kscales(cell) + size_t(cell) * nkv + head,
+                           kv.vscales(cell) + size_t(cell) * nkv + head, nkv, hd, head, d, out, vv);
       } else {
         attn_prep_kv16(static_cast<kv16*>(kv.k), static_cast<kv16*>(kv.v), at, out, vv, kv.saturate);
       }
-      if (kv.kq)
-        write_strata_codes<Compact, false>(kv, nkv, hd, slot, head, d, strata_base, out, vv, sh + hd + rot_dim);
+      if (kv.kq) {
+        write_strata_codes<Compact, false>(kv, nkv, hd, slot, head, d, strata_base, out, vv, strata_sh);
+        if (hidx + 1 < h_end) __syncthreads();  // keep pack_strata_words reads ahead of the next head's writes
+      }
     }
   }
   if (kv.host_writes) host_writes_done();  // the row and its copy where the kernel after reads them
 }
-template <bool Compact>
-__global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm,
-                            const float* k_norm, float norm_offset, float eps, double theta, int rot_dim, int nh,
-                            int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop, float* q_out, KvRef kv,
-                            int pos_add, int hpb, const TreeRows* tree, const double* rope, int strata_base,
-                            MRoPE mrope = {}, const float* bias = nullptr, float v_eps = 0.f) {
-  pdl_trigger();
-  attn_prep_block<Compact>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd,
-                           P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rope, strata_base, mrope, bias,
-                           v_eps, blockIdx.y);
+template <bool Compact, bool NoPE>
+__global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off,
+                            const float* __restrict__ q_norm, const float* __restrict__ k_norm, float norm_offset,
+                            float eps, double theta, int rot_dim, int nh, int nkv, int hd, const DevParams* P,
+                            int pos_sel, int skip_if_noop, float* q_out, KvRef kv, int pos_add, int hpb,
+                            const TreeRows* tree, const double* __restrict__ rope, int strata_base,
+                            MRoPE mrope = {}, const float* __restrict__ bias = nullptr, float v_eps = 0.f) {
+  attn_prep_block<Compact, NoPE>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh,
+                                 nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rope, strata_base,
+                                 mrope, bias, v_eps, blockIdx.y);
 }
 // attn_prep_seqs: grid (ceil((nh + nkv) / hpb), the sequences' rows); a block is k_attn_prep's for its row r of the
 // launch's rows (qkv and q_out: the launch's) on that row's sequence: its cache, and the position its base (pos_sel)
 // + the launch's pos_add + r - first.
+template <bool NoPE>
 __global__ void k_attn_prep_seqs(const __grid_constant__ AttnSeqs t, const float* qkv, int ld, int q_off, int k_off,
-                                 int v_off, const float* q_norm, const float* k_norm, float norm_offset, float eps,
-                                 double theta, int rot_dim, int nh, int nkv, int hd, int pos_sel, int skip_if_noop,
-                                 float* q_out, int hpb, const double* rope, MRoPE mrope, const float* bias,
+                                 int v_off, const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+                                 float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd,
+                                 int pos_sel, int skip_if_noop, float* q_out, int hpb,
+                                 const double* __restrict__ rope, MRoPE mrope, const float* __restrict__ bias,
                                  float v_eps) {
-  pdl_trigger();
   int r;
   const int i = t.of_block(1, blockIdx.y, &r);
-  attn_prep_block<false>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd,
-                         t.e[i].P, pos_sel, skip_if_noop, q_out, t.kv(i), t.shift(i), hpb, nullptr, rope, 0, mrope,
-                         bias, v_eps, r);
+  attn_prep_block<false, NoPE>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv,
+                               hd, t.e[i].P, pos_sel, skip_if_noop, q_out, t.kv(i), t.shift(i), hpb, nullptr, rope, 0,
+                               mrope, bias, v_eps, r);
 }
 
 // k_attn_prep for a prefill pass's rows whose heads take no norm and are rotated whole (rot_dim == HD) into a
@@ -187,11 +189,14 @@ constexpr int kPrepPassWarps = 8, kPrepPassHeads = 12;  // a block's warps; the 
 template <int HD>
 __global__ void __launch_bounds__(32 * kPrepPassWarps)
     k_attn_prep_pass(const float* qkv, int ld, int q_off, int k_off, int v_off, int nh, int nkv, const DevParams* P,
-                     int pos_sel, int skip_if_noop, float* q_out, KvRef kv, int pos_add, const double* rope,
-                     float mscale, const float* __restrict__ bias, float* rope_cs) {
-  pdl_trigger();
+                     int pos_sel, int skip_if_noop, float* q_out, KvRef kv, int pos_add,
+                     const double* __restrict__ rope, float mscale, const float* __restrict__ bias, float* rope_cs) {
   constexpr int HALF = HD / 2, PL = HALF / 32;  // pairs a lane
+  static_assert(HALF <= 32 * kPrepPassWarps, "one thread per rotary pair for static inv_freq preload");
   __shared__ float cs[2][HALF];
+  const double inv_freq = int(threadIdx.x) < HALF ? rope[threadIdx.x] : 0.0;
+  pdl_wait();
+  pdl_trigger();
   if (skip_if_noop && P->noop) return;
   const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add, pos = base + r;
@@ -215,8 +220,9 @@ __global__ void __launch_bounds__(32 * kPrepPassWarps)
     }
   }
   // each pair's cosine and sine as k_attn_prep takes them: the table's factor, and the block's YaRN mscale on both
-  for (int i = threadIdx.x; i < HALF; i += 32 * kPrepPassWarps) {
-    rope_cs_inv(pos, rope[i], &cs[0][i], &cs[1][i], mscale);
+  if (int(threadIdx.x) < HALF) {
+    const int i = int(threadIdx.x);
+    rope_cs_inv(pos, inv_freq, &cs[0][i], &cs[1][i], mscale);
     if (rope_cs) rope_cs[size_t(r) * HD + i] = cs[0][i], rope_cs[size_t(r) * HD + HALF + i] = cs[1][i];
   }
   __syncthreads();
@@ -257,7 +263,9 @@ __global__ void __launch_bounds__(32 * kPrepPassWarps)
 // verifying k rows gives each row the bits that decoding it alone gives.
 // window > 0: a row at position p sees only the keys j with |p - j| < window.
 // mma_from: a row of this many active keys or more is attention_rows_mma's (head dim 512 or sliding window): it
-// neither reads nor writes it.
+// neither reads nor writes it.  Launched as that kernel's dependent (attention_split): a block with none of the rows
+// leaves while it runs, but the first one, which waits for it first, so the combine after waits for both through this
+// kernel's end.
 // RT = 1 only for a tree round (its rows' round keys read from their ancestors' slots, tree_slot); RT = 4 has none of
 // that code.
 // attention_head_block: the block of the rows from r0 (head blockIdx.x, split blockIdx.y), for k_attention (r0 its
@@ -293,7 +301,11 @@ __device__ __forceinline__ void attention_head_block(const float* q, const kv16*
       hi = max(hi, ke[i]);
     }
   }
-  if (!mine) return;
+  if (!mine) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) pdl_wait();
+    return;
+  }
+  pdl_wait();  // q and the round's keys come from the kernels before
   const int orig_ks = ks[0], orig_ke = ke[0];
   if constexpr (RT == 1) {
     if (sw.state) {
@@ -1005,32 +1017,40 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, KvRef kv, cudaStream_t st,
                int pos_add, const TreeRows* tree, int strata_base, MRoPE mrope, const float* bias, float* rope_cs,
-               float v_eps, const double* rope) {
+               float v_eps, const double* rope, const Launch* L) {
+  if (rows <= 0 || nh + nkv <= 0) return false;
   // Heads per block: enough blocks to fill the GPU (about 512), else fewer rotations.  Every
   // grouping gives the same bits.  A 5760-token prefill: one head per block 11.5 ms of
   // attn_prep, all 20 of a row 2.9 ms (bench/trace).
   const int H = nh + nkv, hpb = std::clamp(H * rows / 512, 1, H);
   dim3 grid((H + hpb - 1) / hpb, rows);
-  const size_t shared = (hd + rot_dim + (kv.kq ? 2 * hd : 0)) * sizeof(float);
+  const bool nope = rot_dim <= 0;
+  const size_t shared = ((nope ? 0 : (hd + rot_dim)) + (kv.kq ? 2 * hd : 0)) * sizeof(float);
   const bool use_mrope = mrope.active();
-  const double* rtab = rope ? rope : rope_table(theta, rot_dim, mrope.yarn);
+  const double* rtab = nope ? nullptr : (rope ? rope : rope_table(theta, rot_dim, mrope.yarn));
+  const bool dep = L && pdl_on(*L);
   // A pass's heads of 64 with no norm (of q, k or v), rotated whole into a binary16 cache from a registered table
   // (gpt-oss's): a warp a head.  Not a tree's round (tree, a device pointer, holds its rows' depths: k_attn_prep's).
   if (rows > FLYX_MAX_ROWS && hd == 64 && rot_dim == hd && !q_norm && !k_norm && !(v_eps > 0.f) && !kv.scaled() &&
       !kv.kq && !tree && rtab && !use_mrope && nh + nkv <= kPrepPassWarps * kPrepPassHeads) {
-    k_attn_prep_pass<64><<<rows, 32 * kPrepPassWarps, 0, st>>>(qkv, ld, q_off, k_off, v_off, nh, nkv, P, pos_sel,
-                                                                int(skip_if_noop), q_out, kv, pos_add, rtab,
-                                                                mrope.yarn.mscale(), bias, rope_cs);
+    launch_dependent_if(dep, k_attn_prep_pass<64>, dim3(rows), dim3(32 * kPrepPassWarps), 0, -1, st, qkv, ld, q_off,
+                        k_off, v_off, nh, nkv, P, pos_sel, int(skip_if_noop), q_out, kv, pos_add, rtab,
+                        mrope.yarn.mscale(), bias, rope_cs);
     return rope_cs != nullptr;
   }
-  auto run = [&](auto compact_tag) {
-    k_attn_prep<decltype(compact_tag)::value>
-        <<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh,
-                                   nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base,
-                                   mrope, bias, v_eps);
+  auto run = [&](auto compact_tag, auto nope_tag) {
+    launch_dependent_if(dep, k_attn_prep<decltype(compact_tag)::value, decltype(nope_tag)::value>, grid, dim3(hd),
+                        shared, -1, st, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim,
+                        nh, nkv, hd, P, pos_sel, int(skip_if_noop), q_out, kv, pos_add, hpb, tree, rtab, strata_base,
+                        mrope, bias, v_eps);
   };
-  if (kv.compact(hd)) run(std::true_type{});
-  else run(std::false_type{});
+  if (kv.compact(hd)) {
+    if (nope) run(std::true_type{}, std::true_type{});
+    else run(std::true_type{}, std::false_type{});
+  } else {
+    if (nope) run(std::false_type{}, std::true_type{});
+    else run(std::false_type{}, std::false_type{});
+  }
   return false;
 }
 
@@ -1046,12 +1066,19 @@ void attn_prep_seqs(const AttnSeq* seqs, int n, const float* qkv, int ld, int q_
   t.pos_add = pos_add;
   const int total = t.blocks(1);
   if (!total) return;
-  // Heads per block as attn_prep's for the launch's rows (every grouping gives the same bits).
+  // Heads per block as attn_prep's for the launch's rows (every grouping gives the same bits); the kernel's instance,
+  // its shared memory and the factors' table as attn_prep's for a cache with no low-bit copy.
   const int H = nh + nkv, hpb = std::clamp(H * total / 512, 1, H);
-  const double* rtab = rope ? rope : rope_table(theta, rot_dim, mrope.yarn);
-  k_attn_prep_seqs<<<dim3((H + hpb - 1) / hpb, total), hd, (hd + rot_dim) * sizeof(float), st>>>(
-      t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, pos_sel,
-      skip_if_noop, q_out, hpb, rtab, mrope, bias, v_eps);
+  const bool nope = rot_dim <= 0;
+  const size_t shared = (nope ? 0 : hd + rot_dim) * sizeof(float);
+  const double* rtab = nope ? nullptr : (rope ? rope : rope_table(theta, rot_dim, mrope.yarn));
+  auto run = [&](auto nope_tag) {
+    k_attn_prep_seqs<decltype(nope_tag)::value><<<dim3((H + hpb - 1) / hpb, total), hd, shared, st>>>(
+        t, qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, pos_sel,
+        skip_if_noop, q_out, hpb, rtab, mrope, bias, v_eps);
+  };
+  if (nope) run(std::true_type{});
+  else run(std::false_type{});
 }
 
 namespace {
@@ -1107,11 +1134,11 @@ void kv_window(const KvRef& src, const KvRef& dst, int nkv, int hd, int window, 
 void attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm, const float* k_norm,
                float norm_offset, float eps, double theta, int rot_dim, int nh, int nkv, int hd, int rows,
                const DevParams* P, int pos_sel, bool skip_if_noop, float* q_out, kv16* Kc, kv16* Vc,
-               cudaStream_t st, int pos_add) {
+               cudaStream_t st, int pos_add, const Launch* L) {
   KvRef kv{Kc, Vc, nullptr, nullptr};
   kv.saturate = true;  // a block drafter's cache
   attn_prep(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh, nkv, hd, rows, P,
-            pos_sel, skip_if_noop, q_out, kv, st, pos_add);
+            pos_sel, skip_if_noop, q_out, kv, st, pos_add, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, L);
 }
 
 // ---- the rotary factors (rope_table) ---------------------------------------------------------------------
@@ -1284,8 +1311,10 @@ bool gqa_compiled(int hd, int g) {
 // per-head 10-20 us a layer, tensor cores 25-34; they cross near 16384 / nh keys (E2B's 8 heads over one KV head 2.3K,
 // 26B-A4B's 16 over 2 1.1K, 12B's 16 over 4 0.8K, 31B's 32 over 4 0.55K).  The layer's: one for every round.
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
-// Sliding-window layers (hd <= 256): below 512 active keys per-head k_attention beats k_attention_rows_mma
-// (narrow windows such as window = 128 stay on k_attention; long windows switch to k_attention_rows_mma at 512).
+// Sliding-window layers (hd <= 256): for G <= 8 shapes (where attention_rows_mma_from > 0), below 512 active keys
+// per-head k_attention beats k_attention_rows_mma (narrow windows such as window = 128 stay on k_attention; long
+// windows switch to k_attention_rows_mma at 512).  G > 8 shapes (e.g. G = 16, hd = 128) have base_from == 0 and run
+// k_attention_rows_mma directly at every active key count without launching k_attention.
 constexpr int kSwaRowsMmaFrom = 512;
 }  // namespace
 
@@ -1294,7 +1323,8 @@ int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
   return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
 }
 
-int round_splits(int hd, int nkv) {
+int round_splits(const KernelOptions& o, int nh, int nkv, int hd) {
+  if (const int named = round_splits_rule(own_table(o), nh, nkv, hd)) return named;
   return hd <= 256 || nkv < 1 ? kRoundSplits : std::max(1, std::min(kRoundSplitsWide, device_sm_count() / nkv));
 }
 
@@ -1366,12 +1396,13 @@ bool attention_gqa_seqs(const AttnSeqs& t, const float* q, int nh, int nkv, int 
 
 // The active keys from which attention_split gives a cache's rows to the tensor-core rows kernel (INT_MAX: none of
 // them): where the options have it on and it takes the shape and the cache; sliding-window layers at head dim <= 256
-// switch at min(rows_mma_from, 512) active keys per row, so narrow windows and short prompts stay on per-head
-// k_attention while long windows run k_attention_rows_mma, and only where a row of the window can reach that many.
+// switch at min(attention_rows_mma_from(...), 512) active keys per row, so G <= 8 narrow windows and short prompts
+// stay on per-head k_attention while long windows and G > 8 shapes (base_from == 0) run k_attention_rows_mma without
+// launching k_attention, and only where a row of the window can reach that many.
 int split_rows_from(const KvRef& kv, int nh, int nkv, int hd, bool causal, int window, const KernelOptions& opt) {
   if (!opt.rows_mma || opt.attention == kAttnPerHead) return INT_MAX;
-  const int want = (window > 0 && hd <= 256) ? (kv.scaled() ? 0 : std::min(opt.rows_mma_from, kSwaRowsMmaFrom))
-                                              : attention_rows_mma_from(opt, nh, nkv, hd);
+  const int base_from = attention_rows_mma_from(opt, nh, nkv, hd);
+  const int want = (window > 0 && hd <= 256) ? (kv.scaled() ? 0 : std::min(base_from, kSwaRowsMmaFrom)) : base_from;
   const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
   return !swa_unreachable && attention_rows_mma_takes(kv, nh, nkv, hd, window) ? want : INT_MAX;
 }
@@ -1402,7 +1433,10 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   // A row of `from` active keys or more takes the tensor-core kernel (binary16 and FP8 caches; split_rows_from), the
   // others the float32 ones: by its own active key count, so decoding it alone and verifying it with others take the
   // same kernel.  Both launch only when from > 0 (and only when a row of the window can reach `from`); each skips the
-  // other's rows.  FP8 caches take only the shapes the grouped kernel has (kv_fp8_supported).
+  // other's rows.  When from == 0, k_attention_combine launches directly as k_attention_rows_mma's programmatic
+  // dependent (safe even with gate != nullptr because every caller produces gate before attn_prep, and attn_prep waits
+  // on pdl_wait() before calling pdl_trigger(), so gate is committed before k_attention_rows_mma — and therefore
+  // k_attention_combine — can start).  FP8 caches take only the shapes the grouped kernel has (kv_fp8_supported).
   const int from = split_rows_from(kv, nh, nkv, hd, causal, window, opts(L));
   if (from != INT_MAX)
     attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw,
@@ -1417,11 +1451,15 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     const int ring = window > 0 ? kv.ring : 0;
     if (ring > 0 && kv.sink > 0)
       throw std::logic_error("flyx-cuda: sliding-window ring attention expects sink == 0");
+    // After the tensor-core kernel, as its dependent (k_attention), where no gate is read: the combine reads the gate
+    // before it waits, so its writer is done before a plain launch here starts.
+    const bool dependent = from != INT_MAX && !gate && pdl_on(L);
     auto per_head = [&](auto kernel1, auto kernel4) {
       if (tree || sw.state) kernel1<<<grid, 128, 0, st>>>(q, Kc, Vc, nh, nkv, rows, causal, extra, scale, P, partial,
                                                           pos_add, window, splits, tree, sw, ring, from);
-      else kernel4<<<grid, 128, 0, st>>>(q, Kc, Vc, nh, nkv, rows, causal, extra, scale, P, partial, pos_add, window,
-                                          splits, nullptr, SplitWindow{}, ring, from);
+      else launch_dependent_if(dependent, kernel4, grid, dim3(128), 0, -1, st, q, Kc, Vc, nh, nkv, rows, causal, extra,
+                               scale, P, partial, pos_add, window, splits, static_cast<const TreeRows*>(nullptr),
+                               SplitWindow{}, ring, from);
     };
     switch (hd) {
     case 32: per_head(k_attention<32, 1>, k_attention<32, 4>); break;
@@ -1464,8 +1502,8 @@ bool attn_seqs_plan(const AttnSeq* seqs, int n, int nh, int nkv, int hd, int win
     if (i && own != *from) return false;
     *from = own;
   }
-  // The rows kernel of one launch runs the default warps and blocks: where a GPU's table gives a sequence's own
-  // launch of it others, the table keeps deciding, and the sequences are a launch each.
+  // The rows kernel of one launch runs the default configuration: where the option or a GPU's table gives a
+  // sequence's own launch of it another, they keep deciding, and the sequences are a launch each.
   return *from == INT_MAX || attention_rows_mma_seqs_takes(*t, nh, nkv, hd, window, L);
 }
 }  // namespace

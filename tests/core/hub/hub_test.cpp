@@ -4,7 +4,8 @@
 // name@commit offline, files deleted with their blobs only where no other snapshot reads them); and fetching from a
 // fake Hub on this machine (HF_ENDPOINT): the files in huggingface_hub's cache layout, found again without a request and offline, a fetch cut short going on with the pieces it lacks, a
 // corrupted piece refused by the hash, a storage address that stops working; an adapter's files read without a fetch
-// (GET /v1/hub/lora), from the cache only where an entry is its blob.  Skipped (77) where libcurl is missing.
+// (GET /v1/hub/lora), from the cache only where an entry is its blob; a GGUF's first bytes, as far as its metadata
+// reaches, read without the file by ranged requests (GET /v1/hub/drafter).  Skipped (77) where libcurl is missing.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -20,10 +21,6 @@
 #include <thread>
 #include <vector>
 
-#if !defined(_WIN32)
-#include <dlfcn.h>
-#endif
-
 #include "core/hub/hub.h"
 #include "core/hub/hub_internal.h"
 #include "core/hub/sha256.h"
@@ -34,6 +31,7 @@
 #include "httplib/httplib.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/common/ranged_hub.h"
 
 namespace fs = std::filesystem;
 using flyx::hub::Sha256;
@@ -2155,6 +2153,89 @@ void previews(const fs::path& tmp) {
   set_env("HF_HUB_CACHE", "");
 }
 
+// A Hub repository's GGUFs read without the files: gguf_prefix, the first 64 KiB in one ranged request (all of a
+// shorter file); gguf_metadata, those, and where the metadata runs on past them (a tokenizer's tables) the rest of the
+// first 16 MiB, or of a shorter file, in one more.  None for metadata past 16 MiB, from a mirror that answers no range
+// (but for a file whose whole was asked for), offline, or where the policy refuses the file's place in the cache, the
+// last two asking nothing.
+void gguf_reads(const fs::path& tmp) {
+  using flyx::test::hub_gguf;
+  constexpr uint64_t kHead = 64u << 10, kMost = 16u << 20;
+  flyx::test::RangedHub hub({{"Tokenizer-Q8_0.gguf", hub_gguf("dflash", 0, 0, 400000, 0, 12u << 20)},
+                             {"Shorter-Q8_0.gguf", hub_gguf("dflash", 0, 0, 10000, 0, 256u << 10)},
+                             {"Tiny-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 0, 1000)},
+                             {"Markov-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 0, 256u << 10)},
+                             {"Long-Q8_0.gguf", hub_gguf("dflash", 1, 0, 1100000, 0, 0)},
+                             {"Wide-Q8_0.gguf", hub_gguf("dflash", 1, 0, 0, 5u << 20, 0)}});
+  set_env("HF_ENDPOINT", "http://127.0.0.1:" + std::to_string(hub.port));
+  set_env("HF_TOKEN", "");
+  set_env("HF_HUB_OFFLINE", "");
+  set_env("HF_HUB_CACHE", from_path(tmp));
+  flyx::hub::Repo r;
+  std::string err;
+  check(flyx::hub::describe(flyx::test::RangedHub::kRepo, "main", &r, &err) && !r.from_cache,
+        "the GGUFs' repository, from the Hub: " + err);
+  // What gguf_metadata, or gguf_prefix where `prefix`, gives of the file at `path`; the requests that took and the
+  // bytes they asked for in `cost`.
+  std::string cost;
+  const auto read = [&](const std::string& path, bool prefix = false, const flyx::hub::PathAllowFn& allow_path = {}) {
+    const auto f =
+        std::find_if(r.files.begin(), r.files.end(), [&](const flyx::hub::RepoFile& x) { return x.path == path; });
+    if (f == r.files.end()) return std::string("?");
+    const int requests = hub.requests;
+    const uint64_t bytes = hub.asked;
+    std::string got = prefix ? flyx::hub::gguf_prefix(r, *f, allow_path) : flyx::hub::gguf_metadata(r, *f, allow_path);
+    cost = std::to_string(hub.requests - requests) + " requests, " + std::to_string(hub.asked - bytes) + " bytes";
+    return got;
+  };
+  const auto took = [](int requests, uint64_t bytes) {
+    return std::to_string(requests) + " requests, " + std::to_string(bytes) + " bytes";
+  };
+  const std::string &markov = hub.files.at("Markov-Q8_0.gguf"), &tokenizer = hub.files.at("Tokenizer-Q8_0.gguf"),
+                    &shorter = hub.files.at("Shorter-Q8_0.gguf"), &tiny = hub.files.at("Tiny-Q8_0.gguf");
+  check(tokenizer.size() > kMost + kHead, "the tokenized file runs past 16 MiB");
+  check(shorter.size() < kMost && flyx::gguf_metadata_bytes(shorter) > kHead && tiny.size() < kHead,
+        "a tokenizer's table past 64 KiB in a file shorter than 16 MiB, and a file shorter than 64 KiB");
+  std::string got = read("Markov-Q8_0.gguf", true);
+  check(got == markov.substr(0, kHead) && cost == took(1, kHead), "gguf_prefix: the first 64 KiB, one request: " + cost);
+  got = read("Tiny-Q8_0.gguf", true);
+  check(got == tiny && cost == took(1, tiny.size()), "gguf_prefix of a file shorter than 64 KiB: all of it: " + cost);
+  got = read("Markov-Q8_0.gguf");
+  check(got == markov.substr(0, kHead) && cost == took(1, kHead),
+        "gguf_metadata of a header inside the first 64 KiB: those, no second request: " + cost);
+  got = read("Tokenizer-Q8_0.gguf");
+  check(got == tokenizer.substr(0, kMost) && cost == took(2, kMost),
+        "a tokenizer's table past 64 KiB: the rest of the first 16 MiB in one more request: " + cost);
+  got = read("Shorter-Q8_0.gguf");
+  check(got == shorter && cost == took(2, shorter.size()),
+        "a tokenizer's table past 64 KiB in a file shorter than 16 MiB: the rest of the file in one more request: " +
+            cost);
+  got = read("Tiny-Q8_0.gguf");
+  check(got == tiny && cost == took(1, tiny.size()), "a file shorter than 64 KiB: all of it in one request: " + cost);
+  got = read("Long-Q8_0.gguf");
+  check(got.empty() && cost == took(2, kMost),
+        "a table of strings running past 16 MiB: none, after two requests: " + std::to_string(got.size()) +
+            " bytes, " + cost);
+  got = read("Wide-Q8_0.gguf");
+  check(got.empty() && cost == took(1, kHead),
+        "a table of fixed-size values the first 64 KiB say runs past 16 MiB: none, no second request: " + cost);
+  got = read("Markov-Q8_0.gguf", false, [](std::string_view) { return false; });
+  check(got.empty() && cost == took(0, 0), "a policy that refuses the file's place in the cache: none, nothing asked: " +
+                                               std::to_string(got.size()) + " bytes, " + cost);
+  hub.no_ranges = true;
+  got = read("Markov-Q8_0.gguf");
+  check(got.empty() && cost.starts_with("1 requests"), "a mirror that answers no range, the whole file: none: " + cost);
+  got = read("Tiny-Q8_0.gguf");
+  check(got == tiny && cost == took(1, tiny.size()),
+        "from it, a file shorter than 64 KiB: all of it, the whole file being what was asked for: " + cost);
+  hub.no_ranges = false;
+  set_env("HF_HUB_OFFLINE", "1");
+  got = read("Markov-Q8_0.gguf");
+  check(got.empty() && cost == took(0, 0), "offline: none, nothing asked: " + cost);
+  set_env("HF_HUB_OFFLINE", "");
+  set_env("HF_HUB_CACHE", "");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2198,15 +2279,12 @@ int main(int argc, char** argv) {
   aliased_cache(tmp.path / "aliased");
   unicode_aliased_cache(tmp.path / "unicode-aliased");
   fetch_room(tmp.path / "room");
-#if !defined(_WIN32)
-  void* curl = dlopen("libcurl.so.4", RTLD_NOW);
-  if (!curl) curl = dlopen("libcurl.4.dylib", RTLD_NOW);
-  if (!curl) {
+  if (!flyx::test::http_client()) {
     std::printf("skip: no libcurl here, fetching not tested\n");
     return flyx::test::failures ? flyx::test::finish("hub_test") : 77;
   }
-#endif
   fetching(tmp.path / "fetch");
   previews(tmp.path / "previews");
+  gguf_reads(tmp.path / "gguf");
   return flyx::test::finish("hub_test");
 }

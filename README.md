@@ -32,7 +32,7 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**FLYX** is a zero-dependency local LLM engine that fits in a single ~77 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
+**FLYX** is a zero-dependency local LLM engine paired with a native CPU-rendered desktop console (`flyx-ui`, 0 MiB VRAM / ~14 MB RAM) — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to the native console, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
 
 ## News
 
@@ -44,8 +44,8 @@
 - **`v0.2.3`** — Faster long context, `.flyx` packs, Qwen4Exp, image input for Inkling-2-Mini, and document input.
 
 <p align="center">
-  <img src="docs/media/dashboard-light.png" width="900" alt="FLYX built-in web dashboard showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
-  <br><sub>Built-in web dashboard: model management, chat, live throughput, memory breakdown, and one-click agent setup.</sub>
+  <img src="docs/media/dashboard-light.png" width="900" alt="FLYX native CPUI desktop console (flyx-ui) showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
+  <br><sub>Native CPUI desktop console (<code>flyx-ui</code>, 0 MiB VRAM / ~14 MB RAM): model management, chat, live throughput, memory breakdown, and one-click agent setup.</sub>
 </p>
 
 ## Key Features
@@ -54,8 +54,8 @@
 - **Up to 1M native context on a consumer PC** — Runs Inkling-2-Mini at 1M context on 16 GB VRAM + 32 GB RAM.
 - **Flash-Next QSA on 16 GB VRAM + 32 GB-class host memory** — Qwen3.8-Flash-Next UD-IQ1_S ran at 352,256 tokens of configured context on Linux with 28.7 GiB of available host memory at launch. [Measured setup and memory limits](docs/models.md#measured-flash-next-qsa-capacity).
 - **Tuned per GPU, zero manual flags** — Ships measured kernel tuning tables for 23 NVIDIA GPUs and automatically sizes context length, K/V precision, and GPU/RAM placement from available memory. No guessing offload counts, batch sizes, or cache types.
-- **No install, no dependencies, ~77 MB** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Single ~77 MB `.exe` on Windows (double-click to run), or a tarball on Linux.
-- **Built-in web dashboard & terminal monitor** — Starts straight into a browser UI (7 languages) with guided next-step hints to search/download Hugging Face or local models, chat (text & images), read localized API docs, and watch live throughput, VRAM/RAM split, sessions, requests, and logs ([monitor guide](docs/monitor.md)).
+- **No install, no dependencies** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Shipped as a self-contained Windows ZIP (`flyx.exe` + `flyx-ui.exe`, recommended for desktop use), a portable ~77 MB headless CLI/API `.exe`, or a Linux tarball (`flyx` + `flyx-ui`).
+- **Native CPUI desktop console & terminal monitor** — `flyx serve` automatically launches `flyx-ui` (0 MiB VRAM / ~14 MB RAM, 7 languages) with guided next-step hints to search/download Hugging Face or local models, chat (text & images), read localized API docs, and watch live throughput, VRAM/RAM split, sessions, requests, and logs ([monitor guide](docs/monitor.md)).
 - **One-click coding agent integration** — Speaks OpenAI (Chat Completions, Responses) and Anthropic Messages with tool calls and multi-turn prompt reuse. Launch **Claude Code** or **Codex CLI** straight into your project folder from **Integration** (Windows), or copy ready-to-run commands for **DeepSeek Harness, OpenCode, and Pi**.
 - **Verified accuracy** — Every GPU kernel is tested against a `float64` reference; default FP8 K/V stays within **KL 0.0009–0.0016** of 16-bit on 27B; speculative decoding is **token-for-token identical** to plain decoding ([numerics](docs/design/numerics.md)).
 
@@ -93,7 +93,7 @@ Decode speed in tokens/s (`v0.4.1`, greedy, FP8 K/V), verified across five GPUs 
 
 Grab the latest release from [GitHub Releases](https://github.com/enwove/flyx/releases) — requires only an NVIDIA driver (≥ 580):
 
-- **Windows:** Double-click `flyx-0.4.2-windows-x86_64-cuda13.exe` (or run `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
+- **Windows:** Download and extract the ZIP (`flyx-0.4.2-windows-x86_64-cuda13.zip`, recommended for desktop use — ships `bin\flyx.exe` + `bin\flyx-ui.exe`) and run `.\bin\flyx.exe serve` (or launch `bin\flyx-ui.exe`). The server starts and launches the native `flyx-ui` console automatically (picking another free port if `8080` is busy). A standalone single-file `.exe` (`flyx-0.4.2-windows-x86_64-cuda13.exe`) is also provided for portable headless CLI/API use.
 - **Linux / WSL2:** Extract the tarball and run:
 
 ```sh
@@ -113,13 +113,13 @@ flyx serve unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS
 flyx run unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL --image photo.png --chat -p "Describe the image."
 ```
 
-Open the dashboard at `http://127.0.0.1:8080` → pick or download a model in **Model** → launch **Claude Code / Codex** directly (or copy any agent command) from **Integration**.
+In the `flyx-ui` console → pick or download a model in **Model** → launch **Claude Code / Codex** directly (or copy any agent command) from **Integration**.
 
 | Client / Endpoint | Base URL |
 |---|---|
 | OpenAI SDKs (Chat Completions, Responses, Completions) | `http://127.0.0.1:8080/v1` |
 | Anthropic SDKs & Claude Code (`ANTHROPIC_BASE_URL`) | `http://127.0.0.1:8080` |
-| Web Dashboard | `http://127.0.0.1:8080/` |
+| Native Console (`flyx-ui`) | Launched automatically by `flyx serve` (`flyx-ui --url http://127.0.0.1:8080`) |
 | Telemetry JSON (`flyx monitor`) | `http://127.0.0.1:8080/v1/telemetry` |
 
 <details>
@@ -164,13 +164,13 @@ print(reply["content"])
 
 ```sh
 docker build -f packaging/Dockerfile.server -t flyx:local .
-docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local    # the log prints the URL to open
+docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local    # prints API key & flyx-ui cmd
 docker run --gpus all --init -p 8080:8080 -e FLYX_API_KEY=secret -v flyx-data:/data flyx:local
 
 docker compose -f packaging/docker-compose.yml up -d --build           # the same, with volumes and a health probe
 ```
 
-The image is the release build of this checkout — 218 MB for two GPU architectures (`86-real;89-real`, 12 minutes on a 16-job host), no CUDA toolkit in it. The binary needs no Docker: this is the path for a pinned deployment, a card per container. The container serves with a key — `FLYX_API_KEY`, or one `docker-entrypoint.sh` generates, keeps in the volume and prints as `http://127.0.0.1:8080/#key=…` — because a request that arrives through a published port is not localhost to the server, and a keyless one there refuses the dashboard's own reads. [docs/building.md's Docker section](docs/building.md#5-docker).
+The image is the release build of this checkout — 218 MB for two GPU architectures (`86-real;89-real`, 12 minutes on a 16-job host), no CUDA toolkit in it. The binary needs no Docker: this is the path for a pinned deployment, a card per container. The container serves with a key — `FLYX_API_KEY`, or one `docker-entrypoint.sh` generates, keeps in the volume and prints as `Authorization: Bearer …` along with `FLYX_UI_API_KEY=… flyx-ui --url http://127.0.0.1:8080` — because a request that arrives through a published port is not localhost to the server, and a keyless one there refuses management and telemetry reads. [docs/building.md's Docker section](docs/building.md#5-docker).
 
 </details>
 
@@ -179,12 +179,12 @@ The image is the release build of this checkout — 218 MB for two GPU architect
 | Dimension | Supported | Notes |
 |---|---|---|
 | Architectures | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, text and vision), Muse Glimmer 1.5 (`muse-glimmer`, 30B dense, text and vision, DFlash2 & 2-bit StrataFlux), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, sparse MoE), gpt-oss-20b / 120b (`gpt-oss`, sparse MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (sparse MoE), E2B / E4B (`gemma4`, GGUF and `.flyx`; its assistant as its MTP drafter), Nemotron-H with experts (`nemotron_h_moe`, GGUF: Nemotron-3-Nano-30B-A3B, Cascade-3; Mamba-2, attention and sparse MoE), Mistral 5 (`nemochonk`, GGUF: NemoChonk-Nano-95B-A7B, NemoChonk-Flash-422B-A24B; latent MoE, text and vision, its MTP), Llama (MiniCPM5-1B) | Llama from `.flyx` only; Gemma 4 on CUDA: every size and its assistant ([details](docs/models.md#gemma-4-on-cuda)) |
-| Speculative drafters | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, prompt lookup | MTP and DSpark attach automatically; DFlash2, DFlash, DSpine and EAGLE-4 are companion files (`--drafter-file`, or **Draft with it** in the dashboard) |
+| Speculative drafters | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, prompt lookup | MTP and DSpark attach automatically; DFlash2, DFlash, DSpine and EAGLE-4 are companion files (`--drafter-file`, or **Draft with it** in `flyx-ui`) |
 | Vision | Image input with an `mmproj` projector, fetched automatically from the model's Hub repo | Qwen3.5, Qwen3.8, Qwen4Exp, Muse Glimmer 1.5, Inkling-2-Mini and Mistral 5 |
 | Documents | PDF, Word, PowerPoint, Excel and text files in the OpenAI and Anthropic APIs, read in process ([document input](docs/server.md#document-input)) | Scanned PDF pages go as images to a model with vision |
 | Model formats | GGUF (`F32`, `F16`, `BF16`, `Q2_0`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, GGML `NVFP4`, `F8_E4M3`); `.flyx` (BF16, NVFP4; format 2 with the target's own LoRA adapters, V-LoRA, run unmerged; a GGUF packed with its drafters and recommended settings by `flyx pack`, [models](docs/models.md#packing-a-gguf-with-its-drafters)) | Keep all split GGUF parts in the same folder. |
 | GPUs | RTX 30 / 40 / 50 series, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` in Linux release) | Single GPU per process (`CUDA_VISIBLE_DEVICES`); driver ≥ 580 |
-| Platforms | Windows (native MSVC), Linux, WSL2 | Single-file `.exe` / ZIP / wheel on Windows; tarball / `manylinux` wheel on Linux |
+| Platforms | Windows (native MSVC), Linux, WSL2 | Windows ZIP (`flyx.exe` + `flyx-ui.exe`) / headless `.exe` / wheel; Linux tarball (`flyx` + `flyx-ui`) / `manylinux` wheel |
 
 ## Documentation
 

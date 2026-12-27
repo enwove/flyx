@@ -9,9 +9,8 @@
 namespace flyx::cuda::cold_simd {
 namespace {
 
-// The same group quantization as ops::round_q8_group. Keep floats for a float dot or pack signed bytes for IQ.
-template <bool Bytes>
-void round_groups(const float* input, ColdQ8* bytes, float* floats, int cols) {
+// The same group quantization as ops::round_q8_group, packing signed bytes for IQ / ColdQ8.
+void round_groups(const float* input, ColdQ8* bytes, int cols) {
   for (int i = 0; i < cols; i += 32) {
     __m256 x[4];
     __m256 maxima = _mm256_setzero_ps();
@@ -26,25 +25,18 @@ void round_groups(const float* input, ColdQ8* bytes, float* floats, int cols) {
     float scale = _mm_cvtss_f32(peak) / 127.f;
     // Not positive, or not finite (an infinity's difference with itself is NaN).
     if (!(scale > 0.f) || !(scale - scale == 0.f)) {
-      if constexpr (Bytes)
-        std::memset(static_cast<void*>(&bytes[i / 32]), 0, sizeof(ColdQ8));
-      else
-        std::memset(floats + i, 0, 32 * sizeof(float));
+      std::memset(static_cast<void*>(&bytes[i / 32]), 0, sizeof(ColdQ8));
       continue;
     }
-    if constexpr (Bytes) bytes[i / 32].d = scale;
+    bytes[i / 32].d = scale;
     const __m256 d = _mm256_set1_ps(scale);
     for (int j = 0; j < 4; ++j) {
       auto finite = _mm256_and_ps(x[j], _mm256_cmp_ps(x[j], x[j], _CMP_ORD_Q));
       auto q = _mm256_round_ps(_mm256_div_ps(finite, d), _MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC);
       q = _mm256_min_ps(_mm256_set1_ps(127.f), _mm256_max_ps(_mm256_set1_ps(-127.f), q));
-      if constexpr (Bytes) {
-        const auto ints = _mm256_cvttps_epi32(q);
-        const auto shorts = _mm_packs_epi32(_mm256_castsi256_si128(ints), _mm256_extracti128_si256(ints, 1));
-        _mm_storel_epi64(reinterpret_cast<__m128i*>(bytes[i / 32].q + 8 * j), _mm_packs_epi16(shorts, shorts));
-      } else {
-        _mm256_storeu_ps(floats + i + 8 * j, _mm256_mul_ps(d, _mm256_add_ps(q, _mm256_setzero_ps())));
-      }
+      const auto ints = _mm256_cvttps_epi32(q);
+      const auto shorts = _mm_packs_epi32(_mm256_castsi256_si128(ints), _mm256_extracti128_si256(ints, 1));
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(bytes[i / 32].q + 8 * j), _mm_packs_epi16(shorts, shorts));
     }
   }
 }
@@ -300,12 +292,7 @@ FLYX_DOT_KERNEL void nvfp4_split_f32_rows(const uint8_t* codes, const uint8_t* s
 
 }  // namespace
 
-void round_groups_avx2(const float* input, ColdQ8* bytes, float* floats, int cols) {
-  if (bytes)
-    round_groups<true>(input, bytes, nullptr, cols);
-  else
-    round_groups<false>(input, nullptr, floats, cols);
-}
+void round_groups_avx2(const float* input, ColdQ8* bytes, int cols) { round_groups(input, bytes, cols); }
 
 FloatKernels float_avx2(int dtype) {
   FloatKernels k;

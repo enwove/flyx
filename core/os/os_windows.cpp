@@ -1,7 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // core/os/os.h on Windows (os_posix.cpp elsewhere).  Paths are UTF-8 strings; they become UTF-16 at the Win32 calls.
+#include "core/ascii.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
+#include "core/os/path.h"
 #include "core/os/win_utf8.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -15,7 +17,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
-#pragma comment(lib, "shell32.lib")  // CommandLineToArgvW, ShellExecuteW, SHCreateItemFromParsingName
+#pragma comment(lib, "shell32.lib")  // CommandLineToArgvW, SHCreateItemFromParsingName
+#pragma comment(lib, "user32.lib")   // GetProcessWindowStation, GetUserObjectInformationW, CreateWindowExW
 #include <shobjidl.h>
 #pragma comment(lib, "ole32.lib")  // CoInitializeEx, CoCreateInstance, CoTaskMemFree
 #pragma comment(lib, "uuid.lib")   // CLSID_FileOpenDialog
@@ -36,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -109,9 +113,10 @@ bool check_desktop_session(const char* action, std::string* err) {
     set_err(err, std::string("no desktop to ") + action + " on: this is a session over SSH");
     return false;
   }
+  HWINSTA winsta = GetProcessWindowStation();
   USEROBJECTFLAGS station{};
   DWORD needed = 0;
-  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof station, &needed) &&
+  if (!winsta || !GetUserObjectInformationW(winsta, UOI_FLAGS, &station, sizeof station, &needed) ||
       !(station.dwFlags & WSF_VISIBLE)) {
     set_err(err, std::string("no desktop to ") + action + " on: flyx runs as a service");
     return false;
@@ -800,7 +805,9 @@ std::string executable_dir() {
   }
   std::string s = narrow(buf);
   const auto k = s.find_last_of("\\/");
-  return k == std::string::npos ? "." : s.substr(0, k);
+  if (k == std::string::npos) return ".";
+  if (k == 2 && s[1] == ':') return s.substr(0, 3);
+  return s.substr(0, k);
 }
 
 std::string getenv_str(const char* name, const std::string& fallback) {
@@ -941,12 +948,39 @@ bool owns_console() {
   return stdout_is_terminal() && GetConsoleProcessList(pids, 2) == 1;
 }
 
-bool open_url(const std::string& url) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) return false;  // the browser would be the server's
-  const auto r = reinterpret_cast<intptr_t>(
-      ShellExecuteW(nullptr, L"open", wide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL));
-  return r > 32;
+std::string find_executable_in(const std::string& name, const std::string& sibling_dir, const std::string& path_env) {
+  if (name.empty() || name == "." || name == ".." || name.find_first_of("\\/:") != std::string::npos) return {};
+  const std::string filename = ascii_iequals_suffix(name, ".exe") ? name : name + ".exe";
+  const std::filesystem::path file_part = to_path(filename);
+  auto check_dir = [&](std::string_view raw_dir) -> std::string {
+    if (raw_dir.size() >= 2 && raw_dir.front() == '"' && raw_dir.back() == '"')
+      raw_dir = raw_dir.substr(1, raw_dir.size() - 2);
+    if (raw_dir.empty()) return {};
+    const std::filesystem::path dir = to_path(raw_dir);
+    if (!dir.is_absolute()) return {};
+    const std::filesystem::path cand = dir / file_part;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(cand, ec) && !ec) return from_path(cand);
+    return {};
+  };
+  if (std::string hit = check_dir(sibling_dir); !hit.empty()) return hit;
+  size_t pos = 0;
+  while (pos <= path_env.size()) {
+    const size_t sep = path_env.find(';', pos);
+    const std::string_view seg = sep == std::string::npos ? std::string_view(path_env).substr(pos)
+                                                          : std::string_view(path_env).substr(pos, sep - pos);
+    if (std::string hit = check_dir(seg); !hit.empty()) return hit;
+    if (sep == std::string::npos) break;
+    pos = sep + 1;
+  }
+  return {};
 }
+
+std::string find_executable(const std::string& name) {
+  return find_executable_in(name, executable_dir(), getenv_str(env::kPath));
+}
+
+bool has_desktop_session() { return check_desktop_session("open a window", nullptr); }
 
 Picked pick_folder(const std::string& title, const std::string& start, std::string* path, std::string* err) {
   if (!check_desktop_session("show a folder dialog", err)) return Picked::kUnavailable;
@@ -1027,44 +1061,152 @@ std::string base64(const unsigned char* p, size_t n) {
   return out;
 }
 
+// Formats a sorted UTF-16 environment block (NAME=VALUE\0...\0\0) for CreateProcessW(CREATE_UNICODE_ENVIRONMENT),
+// starting from `base_block`, removing `unset` and overriding with `set` (locale-independent ordinal case folding).
+std::wstring format_env_block(const wchar_t* base_block,
+                              const std::vector<std::pair<std::string, std::string>>& set,
+                              const std::vector<std::string>& unset) {
+  std::vector<std::wstring> vars;
+  auto name_of = [](const std::wstring& v) { return v.substr(0, v.find(L'=', 1)); };  // "=C:=C:\x" names "=C:"
+  auto cmp_ordinal = [](const std::wstring& a, const std::wstring& b) {
+    return CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE);
+  };
+  auto same = [&](const std::wstring& a, const std::wstring& b) { return cmp_ordinal(a, b) == CSTR_EQUAL; };
+  auto valid_key = [](const std::wstring& k) {
+    return !k.empty() && k.find(L'=') == std::wstring::npos && k.find(L'\0') == std::wstring::npos;
+  };
+  std::vector<std::pair<std::wstring, std::wstring>> valid_set;
+  valid_set.reserve(set.size());
+  for (const auto& [name, value] : set) {
+    std::wstring key = wide(name);
+    if (!valid_key(key)) continue;
+    std::wstring val = wide(value);
+    if (val.find(L'\0') != std::wstring::npos) continue;
+    valid_set.emplace_back(std::move(key), std::move(val));
+  }
+  std::vector<std::wstring> skip;
+  skip.reserve(valid_set.size() + unset.size());
+  for (const auto& kv : valid_set) skip.push_back(kv.first);
+  for (const auto& k : unset) {
+    std::wstring key = wide(k);
+    if (valid_key(key)) skip.push_back(std::move(key));
+  }
+  if (base_block) {
+    for (const wchar_t* v = base_block; *v; v += wcslen(v) + 1) {
+      std::wstring var(v);
+      const std::wstring name = name_of(var);
+      if (std::none_of(skip.begin(), skip.end(), [&](const std::wstring& s) { return same(name, s); }))
+        vars.push_back(std::move(var));
+    }
+  }
+  for (size_t i = 0; i < valid_set.size(); ++i) {
+    bool overridden_later = false;
+    for (size_t j = i + 1; j < valid_set.size(); ++j) {
+      if (same(valid_set[i].first, valid_set[j].first)) {
+        overridden_later = true;
+        break;
+      }
+    }
+    if (!overridden_later) vars.push_back(valid_set[i].first + L"=" + valid_set[i].second);
+  }
+  std::sort(vars.begin(), vars.end(), [&](const std::wstring& a, const std::wstring& b) {
+    return cmp_ordinal(name_of(a), name_of(b)) == CSTR_LESS_THAN;
+  });
+  std::wstring out;
+  for (const auto& v : vars) {
+    out += v;
+    out.push_back(L'\0');
+  }
+  out.push_back(L'\0');
+  if (out.size() == 1) out.push_back(L'\0');
+  return out;
+}
+
+// Quotes one argument according to Win32 CommandLineToArgvW rules.
+std::wstring quote_win_arg(std::wstring_view arg) {
+  if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring_view::npos) return std::wstring(arg);
+  std::wstring out;
+  out.push_back(L'"');
+  for (auto it = arg.begin();; ++it) {
+    size_t backslashes = 0;
+    while (it != arg.end() && *it == L'\\') {
+      ++it;
+      ++backslashes;
+    }
+    if (it == arg.end()) {
+      out.append(backslashes * 2, L'\\');
+      break;
+    }
+    if (*it == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+    } else {
+      out.append(backslashes, L'\\');
+      out.push_back(*it);
+    }
+  }
+  out.push_back(L'"');
+  return out;
+}
+
 // The user's own environment, as a terminal they open gets it (the system's and the account's variables), with `set`
 // on top, as CreateProcessW takes it: NAME=VALUE strings, each ended by a zero, sorted by name without regard to
 // case, then one more zero.  Not this process's: what started flyx (a virtual environment, CUDA's paths, a coding
 // agent whose session variables would make the agent in the window take itself for its child) is not the window's.
 // This process's where the user's cannot be had.
 std::wstring environment_with(const std::vector<std::pair<std::string, std::string>>& set) {
-  std::vector<std::wstring> vars;
-  auto name_of = [](const std::wstring& v) { return v.substr(0, v.find(L'=', 1)); };  // "=C:=C:\x" names "=C:"
-  auto same = [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) == 0; };
-  auto take = [&](const wchar_t* block) {
-    for (const wchar_t* v = block; *v; v += wcslen(v) + 1) {
-      std::wstring var(v);
-      const std::wstring name = name_of(var);
-      if (std::none_of(set.begin(), set.end(), [&](const auto& kv) { return same(name, wide(kv.first)); }))
-        vars.push_back(std::move(var));
-    }
-  };
   HANDLE token = nullptr;
   void* user = nullptr;
+  std::wstring out;
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token) &&
       CreateEnvironmentBlock(&user, token, FALSE)) {
-    take(static_cast<const wchar_t*>(user));
+    out = format_env_block(static_cast<const wchar_t*>(user), set, {});
     DestroyEnvironmentBlock(user);
   } else if (wchar_t* block = GetEnvironmentStringsW()) {
-    take(block);
+    out = format_env_block(block, set, {});
     FreeEnvironmentStringsW(block);
+  } else {
+    out = format_env_block(nullptr, set, {});
   }
   if (token) CloseHandle(token);
-  for (const auto& [name, value] : set) vars.push_back(wide(name) + L"=" + wide(value));
-  std::sort(vars.begin(), vars.end(), [&](const std::wstring& a, const std::wstring& b) {
-    return _wcsicmp(name_of(a).c_str(), name_of(b).c_str()) < 0;
-  });
-  std::wstring out;
-  for (const auto& v : vars) out += v + L'\0';
-  return out + L'\0';
+  return out;
 }
 
 }  // namespace
+
+bool spawn_gui_detached(const std::string& exe_path, const std::vector<std::string>& args,
+                        const std::vector<std::pair<std::string, std::string>>& env_overrides,
+                        const std::vector<std::string>& env_unset, std::string* err) {
+  if (exe_path.empty()) {
+    set_err(err, "executable path is empty");
+    return false;
+  }
+  const std::wstring wexe = wide(exe_path);
+  std::wstring cmdline = quote_win_arg(wexe);
+  for (const auto& a : args) {
+    cmdline.push_back(L' ');
+    cmdline += quote_win_arg(wide(a));
+  }
+  std::wstring env_block;
+  if (wchar_t* block = GetEnvironmentStringsW()) {
+    env_block = format_env_block(block, env_overrides, env_unset);
+    FreeEnvironmentStringsW(block);
+  } else {
+    env_block = format_env_block(nullptr, env_overrides, env_unset);
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  const DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+  if (!CreateProcessW(wexe.c_str(), cmdline.data(), nullptr, nullptr, FALSE, flags, env_block.data(), nullptr, &si,
+                      &pi)) {
+    set_err(err, exe_path + ": " + last_error());
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
 
 bool open_shell_window(const std::string& dir, const std::string& command,
                        const std::vector<std::pair<std::string, std::string>>& env, std::string* err) {
@@ -1093,15 +1235,25 @@ bool open_shell_window(const std::string& dir, const std::string& command,
 namespace {
 
 // capture_stderr: the sink, and standard error's handle before (nullptr: no capture).
-std::mutex g_capture_mu;
-std::function<void(const std::string&)> g_capture_sink;
-HANDLE g_original_stderr = nullptr;
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
+// outlive static destructors.
+struct CaptureState {
+  std::mutex mu;
+  std::function<void(const std::string&)> sink;
+  HANDLE original_stderr = nullptr;
+};
+
+CaptureState& capture_state() {
+  static auto* const state = new CaptureState();
+  return *state;
+}
 
 void deliver(const std::string& line) {
   std::function<void(const std::string&)> sink;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    sink = g_capture_sink;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    sink = state.sink;
   }
   if (sink) sink(line);
 }
@@ -1109,9 +1261,10 @@ void deliver(const std::string& line) {
 }  // namespace
 
 bool capture_stderr(std::function<void(const std::string& line)> sink) {
-  std::lock_guard<std::mutex> lock(g_capture_mu);
-  if (g_original_stderr) {
-    g_capture_sink = std::move(sink);
+  CaptureState& state = capture_state();
+  std::lock_guard<std::mutex> lock(state.mu);
+  if (state.original_stderr) {
+    state.sink = std::move(sink);
     return true;
   }
   HANDLE r = nullptr, w = nullptr;
@@ -1134,8 +1287,8 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   std::setvbuf(stderr, nullptr, _IONBF, 0);
   // Libraries loaded after this (the backends, each with a C runtime of its own) take standard error from here.
   SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(2)));
-  g_original_stderr = original ? original : INVALID_HANDLE_VALUE;
-  g_capture_sink = std::move(sink);
+  state.original_stderr = original ? original : INVALID_HANDLE_VALUE;
+  state.sink = std::move(sink);
   std::thread([r] {
     std::string line;
     char buf[4096];
@@ -1158,8 +1311,9 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
 void write_original_stderr(const std::string& text) {
   HANDLE h = nullptr;
   {
-    std::lock_guard<std::mutex> lock(g_capture_mu);
-    h = g_original_stderr;
+    CaptureState& state = capture_state();
+    std::lock_guard<std::mutex> lock(state.mu);
+    h = state.original_stderr;
   }
   if (!h) {
     std::fwrite(text.data(), 1, text.size(), stderr);

@@ -41,6 +41,9 @@ with tempfile.TemporaryDirectory() as directory:
     assert json.loads(out)["shape"]["pass_rows"] == 128
     out, _ = run("solve-plan", "--rows", "512", "--max-sub-rows", "128")
     assert json.loads(out)["shape"].get("pass_rows", 512) <= 128
+    # The threads a quote computes its passes on never change the plan.
+    for threads in ("1", "3"):
+        assert run("solve-plan", "--rows", "512", "--max-sub-rows", "128", "--quote-threads", threads)[0] == out
     # An order alone searches that order's widths, not one pass of every row (refused past the widest pass).
     out, _ = run("solve-plan", "--rows", "512", "--solve-order", "pbp", "--max-sub-rows", "128")
     shape = json.loads(out)["shape"]

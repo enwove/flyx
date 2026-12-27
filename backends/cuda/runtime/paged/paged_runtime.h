@@ -16,6 +16,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -84,7 +85,6 @@ class PagedRuntime {
   // A decode plan's streamed dense weights (dense_weights kept streamed in phase 1): the decode rounds copy each into
   // the dense decode ring a layer ahead (bind_weights.h decode_dense_*), outside the step lists.
   bool is_decode_streamed_object(int tid) const { return decode_streamed_tids_.count(tid) != 0; }
-  bool has_decode_streamed_weights() const { return plan_phase_ == 1u && !decode_streamed_tids_.empty(); }
   uint64_t kv_draft_epoch(int tid) const {
     const auto it = kv_draft_epoch_.find(tid);
     return it != kv_draft_epoch_.end() ? it->second : 0;
@@ -244,6 +244,13 @@ class PagedRuntime {
   // The bound plan's pinned peak: what it holds pinned, the room it keeps past its own peak included (the core's
   // plan::kept_pinned_bytes); a publish keeps its host pool mapped up to it.
   size_t plan_pinned_peak_bytes() const { return plan_pinned_peak_bytes_; }
+  // The pinned bytes (the host pool and the pinned buffers outside it) a publish keeps warm under a plan whose pinned
+  // peak is plan_pinned_peak (0: the plan gives none and nothing caps them): that peak, or what the prefill pass in
+  // flight holds at its peak where that is more (pass_pinned_need_).
+  size_t warm_pinned_cap(uint64_t plan_pinned_peak) const noexcept {
+    if (plan_pinned_peak == 0) return std::numeric_limits<size_t>::max();
+    return std::max(size_t(plan_pinned_peak), pass_pinned_need_);
+  }
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
@@ -313,6 +320,9 @@ class PagedRuntime {
   // a publish takes it again when it budgets the transfers after its copies.  Unset: the ceiling the publish was given
   // holds throughout.
   void set_pinned_ceiling(std::function<size_t()> ceiling) { pinned_ceiling_ = std::move(ceiling); }
+  // Tests only: runs in a publish once its copies inside the pool have settled and the arena has shrunk, before its
+  // new fixed holds map.  A throw from it stands for a mapping the driver refuses there.
+  void set_late_hold_fault_for_test(std::function<void()> fault) { late_hold_fault_ = std::move(fault); }
   size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
@@ -448,7 +458,6 @@ class PagedRuntime {
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
-  bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
@@ -476,11 +485,16 @@ class PagedRuntime {
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   size_t simulated_peak_dev_bytes_ = 0;
   size_t plan_pinned_peak_bytes_ = 0;
+  // A prefill pass's plan counts what the pass places on the host, not the pinned copies the weights keep or the
+  // persistent write-back of earlier passes; the pass holds those, its own write-back, its scratch and its stage ring.
+  // 0 outside prefill.
+  size_t pass_pinned_need_ = 0;
   static constexpr size_t kNoDecodeDeviceTrim = std::numeric_limits<size_t>::max();
   size_t decode_device_keep_ = kNoDecodeDeviceTrim;  // the idle device bytes the bound decode plan keeps once its bind
                                                      // took its buffers (trim_device_pool_after_decode_bind)
   size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   std::function<size_t()> pinned_ceiling_;  // set_pinned_ceiling
+  std::function<void()> late_hold_fault_;   // set_late_hold_fault_for_test
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

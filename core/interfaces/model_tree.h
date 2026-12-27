@@ -140,9 +140,9 @@ class KvCache {
   // The rows_cap the unbound sizing assumes for a ring (the backend session's default before plan lowering).  A bound
   // request ignores it: the session's own rows_cap and wide_rows size the ring.
   int64_t ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
-  // True when this attention block honors ManifestRequest::kv_format (e.g., all FLYX_BLOCK_REL_ATTN visits,
-  // both global and sliding-window: backends/cuda/loader/bind.cpp). Set false for caches whose
-  // kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers and drafter caches).
+  // True when this cache honors ManifestRequest::kv_format (e.g., global FLYX_BLOCK_ATTN visits, all
+  // FLYX_BLOCK_REL_ATTN visits, and stacked DFlash2 / DSpine drafter caches: backends/cuda/loader/bind.cpp).
+  // Set false for caches whose kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers and DSpark caches).
   bool allow_scaled = true;
   bool is_draft_2bit = false;  // true: KV indexer state (e.g. 2-bit strata draft kv_draft); false: exact K/V (kv_exact)
   // True when this KV indexer can be reconstructed on demand from kv_exact (e.g. Strata 2-bit FWHT+quant), so it may
@@ -204,6 +204,7 @@ class KvCache {
 
   // Exact non-overlapping physical slot spans touched by `step` ([read_lo, pos_end) read, [pos_begin, pos_end) written),
   // honoring sink, ring_pad, and KvRef::slot_of wrapping without double-counting when the step spans >= ring period.
+  // A request whose prompt's passes share its bind (ManifestRequest::prompt_begin) reads from its prompt's first row.
   std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step) const {
     const int64_t slots = total_slots(req);
     if (slots <= 0 || step.pos_end <= 0) return {};
@@ -238,7 +239,8 @@ class KvCache {
 
     const uint64_t rb = row_bytes(req);
     if (rb == 0) return {};
-    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, pos_begin - window + 1) : 0;
+    const int64_t first_read = req.prompt_begin >= 0 ? std::min(pos_begin, req.prompt_begin) : pos_begin;
+    const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, first_read - window + 1) : 0;
 
     if (!is_ring(req)) {
       const int64_t seen = std::min<int64_t>(pos_end, slots);

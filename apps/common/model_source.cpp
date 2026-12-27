@@ -862,12 +862,18 @@ bool one(const std::string& spec, const hub::ProgressFn& progress, const std::at
   return true;
 }
 
+// The drafter a GGUF's header says it is: architecture dflash's (dspark by its Markov flag, else dflash2), "mtp" for
+// MTP layers, else "" (a header not read included).
+std::string gguf_drafter_kind(const flyx::GgufPeek& p) {
+  if (!p.valid) return "";
+  return p.arch == "dflash" ? (p.has_markov_context ? "dspark" : "dflash2") : p.mtp_layers > 0 ? "mtp" : "";
+}
+
 }  // namespace
 
 std::string drafter_kind(const std::string& path, const PathAllowFn& allow_path) {
   if (allow_path && !allow_path(path)) return "";
-  if (const flyx::GgufPeek p = gguf_header(path, allow_path); p.valid)
-    return p.arch == "dflash" ? (p.has_markov_context ? "dspark" : "dflash2") : p.mtp_layers > 0 ? "mtp" : "";
+  if (const flyx::GgufPeek p = gguf_header(path, allow_path); p.valid) return gguf_drafter_kind(p);
   return flyx::drafter_source_kind(path, allow_path);
 }
 
@@ -878,7 +884,9 @@ std::string drafter_kind(const hub::Repo& r, const hub::Name& name, const PathAl
   if (!hub::select(r, name, &files, &err) || files.empty()) return "";
   if (files.front().path == "config.json") return hub::drafter_kind(r);  // the drafter's directory: its config
   for (const HubGguf& g : hub_ggufs(r, allow_path))
-    if (g.choice.file.path == files.front().path) return g.cached ? drafter_kind(g.disk, allow_path) : "";
+    if (g.choice.file.path == files.front().path)
+      return g.cached ? drafter_kind(g.disk, allow_path)
+                      : gguf_drafter_kind(gguf_peek_prefix(hub::gguf_metadata(r, g.choice.file, allow_path)));
   return "";
 }
 

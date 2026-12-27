@@ -5,7 +5,7 @@
 //     dry (base == nullptr, 256-anchored) vs live (base != nullptr) pointer offsets, and 256-byte alignment across
 //     every WorkspaceOpKind (embed, res_mix, tap, head, rel_attn, moe, drafter_context, generic).
 //   * Strict pairwise disjointness of all simultaneously live buffers (and exact aliasing invariants for overlay,
-//     dead loop_msg[0..3*R*H) reuse, HC norm overlay, QSA index_proj in slot a, PLE slot-a sharing).
+//     dead loop_msg[0..3*R*H) reuse, HC norm overlay, QSA index_proj and selections in slot a, PLE slot-a sharing).
 //   * Byte-for-byte identity between core/interfaces/op_sizing.h manifest formulas (generic_workspace_bytes,
 //     generic_workspace_parts, head_op_workspace_bytes, drafter_context_workspace_bytes) and
 //     layout_prefill_workspace() across dense Qwen3/Muse, GDN Qwen3.5, NemoChonk's gated delta product (u = 3),
@@ -144,6 +144,7 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.ckv, "ckv");
   check_span(lay.tap_stage, "tap_stage");
   check_span(lay.index_proj, "index_proj");
+  check_span(lay.index_selected, "index_selected");
   check_span(lay.mcat, "mcat");
   check_span(lay.mhn, "mhn");
   check_span(lay.mx, "mx");
@@ -202,6 +203,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.ple_heads = d.ple_embed > 0 ? 1 : 0;
   s.hc_streams = d.hc_streams;
   s.index_proj = os::index_rows(d);
+  s.index_keep = d.index_keep;
   s.moe_experts = d.moe_experts;
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
@@ -424,6 +426,7 @@ void test_gdn_and_qwen4exp_family() {
       d.qsa_n_heads = ix_proj > 0 ? 16 : 0;
       d.qsa_head_dim = ix_proj > 0 ? 256 : 0;
       d.index_proj = ix_proj;
+      d.index_keep = ix_proj > 0 ? 2048 : 0;
       d.gdn_nk = 16;
       d.gdn_nv = 32;
       d.gdn_dk = d.gdn_dv = 128;
@@ -474,6 +477,10 @@ void test_gdn_and_qwen4exp_family() {
             const size_t act_only = WorkspaceCursor::align256(size_t(R) * size_t(d.act) * sizeof(float));
             check(lay.index_proj.offset == lay.act.offset + act_only && lay.index_proj.end() <= lay.qbuf.offset,
                   tag + ": index_proj sits in slot a after R*act and stays disjoint from qbuf");
+            check(lay.index_selected.offset == WorkspaceCursor::align256(lay.index_proj.end()) &&
+                      lay.index_selected.bytes == size_t(R) * size_t(d.index_keep) * sizeof(int) &&
+                      lay.index_selected.end() <= lay.qbuf.offset,
+                  tag + ": the QSA selections sit in slot a after index_proj and stay disjoint from qbuf");
           }
           check(lay.hc_norm.offset > lay.act.offset && lay.hc_norm.end() <= lay.total_bytes,
                 tag + ": hc_norm overlaid after non-GDN slot a inside budget");
@@ -481,6 +488,9 @@ void test_gdn_and_qwen4exp_family() {
           // Dense without overlay: index_proj in prefix before slot p, hc_norm past h in slot b.
           if (ix_proj > 0) {
             check(lay.index_proj.end() <= lay.proj.offset, tag + ": dense index_proj stays in prefix before slot p");
+            check(lay.index_selected.bytes == size_t(R) * size_t(d.index_keep) * sizeof(int) &&
+                      lay.index_selected.end() <= lay.proj.offset,
+                  tag + ": dense QSA selections stay in prefix before slot p");
           }
           const size_t h_span_bytes = WorkspaceCursor::align_f(size_t(R) * size_t(d.hidden)) * sizeof(float);
           check(lay.hc_norm.offset == lay.h.offset + h_span_bytes && lay.hc_norm.end() <= lay.total_bytes,

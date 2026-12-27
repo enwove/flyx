@@ -17,15 +17,7 @@ StageLane::~StageLane() {
 }
 
 void StageLane::create(size_t events, bool high_priority) {
-  if (high_priority) {
-    int least = 0, greatest = 0;
-    CK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-    CK(create_stream_priority(&side_.st, cudaStreamNonBlocking, greatest));
-  } else {
-    CK(create_stream_flags(&side_.st, cudaStreamNonBlocking));
-  }
-  CK(create_event_flags(&side_.fork, cudaEventDisableTiming));
-  CK(create_event_flags(&side_.join, cudaEventDisableTiming));
+  create_side(&side_, high_priority);
   add_events(events);
 }
 

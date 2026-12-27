@@ -5,7 +5,6 @@
 // (or enable_thinking at the top level); the reply's thinking comes back as
 // message.reasoning_content (delta.reasoning_content when streaming).
 #include "apps/flyx-server/openai_chat.h"
-#include "core/render/chat_json.h"
 
 namespace flyx::server {
 namespace {
@@ -19,45 +18,6 @@ std::string make_sse_prefix(const std::string& id, std::string_view object_type,
   out += ",\"choices\":[{\"index\":0,";
   out += choices_tail;
   return out;
-}
-
-// A job's error and its status: a prompt longer than the context is the request's (400, context_length_exceeded,
-// worded as OpenAI words it: clients look for either to shorten the conversation), as tools or a schema no grammar
-// can be made from are (400); one the server stopped serving before it ran is to be sent again (503); any other is
-// the server's (500).
-// `what` is what the prompt came in ("messages", "prompt").
-int job_error(const JobEvent& ev, const char* what, ojson* body) {
-  const ClassifiedJobError c = classify_job_error(ev);
-  if (c.kind == ClassifiedJobError::Kind::kContextLength) {
-    *body = openai_error_body("This model's maximum context length is " + std::to_string(ev.prompt_limit) +
-                                  " tokens. However, your " + what + " resulted in " +
-                                  std::to_string(ev.prompt_tokens) + " tokens. Please reduce the length of the " +
-                                  what + ".",
-                              c.openai_type, what, "context_length_exceeded");
-    return c.status;
-  }
-  *body = openai_error_body(ev.text, c.openai_type);
-  return c.status;
-}
-
-void send_job_error(httplib::Response& res, const JobEvent& ev, const char* what) {
-  ojson body;
-  const int status = job_error(ev, what, &body);
-  send_json(res, status, body);
-}
-
-void send_cancel_error(httplib::Response& res, bool superseded) {
-  if (superseded) send_openai_error(res, 409, kSupersededMessage, "conflict_error");
-  else send_openai_error(res, 503, kCancelledMessage, "server_error");
-}
-
-// A reply collected whole (no stream); false where the job failed or was cancelled, the error sent.
-bool collect_reply(const AdmittedJob& ad, const httplib::Request& req, httplib::Response& res, const char* what,
-                   Collected* c) {
-  *c = collect(ad.job, req, ad.rec.get());
-  if (!c->ok) return send_job_error(res, c->failure, what), false;
-  if (c->result.usage.finish_reason == FLYX_FINISH_CANCEL) return send_cancel_error(res, c->superseded), false;
-  return true;
 }
 
 // The fields every chat or text completion object and chunk begins with ("usage" goes after them).
@@ -102,7 +62,7 @@ bool finish_openai_stream(httplib::DataSink& sink, const JobEvent& ev, const cha
     ce.text = ev.superseded ? kSupersededMessage : kCancelledMessage;
   }
   ojson body;
-  job_error(ce, what, &body);
+  openai_job_error(ce, what, &body);
   const std::string s = "data: " + dump_json(body) + "\n\ndata: [DONE]\n\n";
   sink.write(s.data(), s.size());
   return true;
@@ -117,30 +77,13 @@ ojson tool_call_json(const ToolCall& c, int index, bool with_index) {
   return j;
 }
 
-bool parse_int_in_range(const ojson& v, int lo, int hi, int* out) {
-  if (v.is_boolean()) return false;
-  if (v.is_number_unsigned()) {
-    const uint64_t x = v.get<uint64_t>();
-    if (hi < 0 || x < static_cast<uint64_t>(std::max(0, lo)) || x > static_cast<uint64_t>(hi)) return false;
-    *out = static_cast<int>(x);
-    return true;
-  }
-  if (v.is_number_integer()) {
-    const int64_t x = v.get<int64_t>();
-    if (x < lo || x > hi) return false;
-    *out = static_cast<int>(x);
-    return true;
-  }
-  return false;
-}
-
 bool read_chat_logprobs(const ojson& body, Request* in, std::string* err) {
   bool want_lp = false;
   if (!read_optional_bool(body, "logprobs", &want_lp, err)) return false;
-  int top_k = 0;
+  int32_t top_k = 0;
   bool has_top = false;
   if (const auto it = body.find("top_logprobs"); it != body.end() && !it->is_null()) {
-    if (!parse_int_in_range(*it, 0, FLYX_MAX_TOP_LOGPROBS, &top_k)) {
+    if (!parse_int32_value(*it, &top_k) || top_k < 0 || top_k > FLYX_MAX_TOP_LOGPROBS) {
       *err = "top_logprobs must be an integer between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
       return false;
     }
@@ -158,8 +101,8 @@ bool read_chat_logprobs(const ojson& body, Request* in, std::string* err) {
 bool read_completions_logprobs(const ojson& body, Request* in, std::string* err) {
   const auto it = body.find("logprobs");
   if (it == body.end() || it->is_null()) return true;
-  int top_k = 0;
-  if (!parse_int_in_range(*it, 0, FLYX_MAX_TOP_LOGPROBS, &top_k)) {
+  int32_t top_k = 0;
+  if (!parse_int32_value(*it, &top_k) || top_k < 0 || top_k > FLYX_MAX_TOP_LOGPROBS) {
     *err = "logprobs must be null or an integer between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
     return false;
   }
@@ -247,7 +190,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
 
   AdmittedJob ad;
   if (!admit_job(s, res, std::move(in), "chat", "chatcmpl-", stream, body, arrival, false, true,
-                 [](httplib::Response& r, const JobEvent& ev) { send_job_error(r, ev, "messages"); }, &ad))
+                 [](httplib::Response& r, const JobEvent& ev) { send_openai_job_error(r, ev, "messages"); }, &ad))
     return;
   const long long created = unix_now();
   const std::string& id = ad.id;
@@ -255,7 +198,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
 
   if (!stream) {
     Collected c;
-    if (!collect_reply(ad, req, res, "messages", &c)) return;
+    if (!collect_openai_reply(ad, req, res, "messages", &c)) return;
     ojson msg = {{"role", "assistant"}};
     msg["content"] = (c.content.empty() && !c.calls.empty()) ? ojson(nullptr) : ojson(c.content);
     if (!c.reasoning.empty()) msg["reasoning_content"] = c.reasoning;
@@ -367,7 +310,7 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
 
   AdmittedJob ad;
   if (!admit_job(s, res, std::move(in), "completions", "cmpl-", stream, body, arrival, false, false,
-                 [](httplib::Response& r, const JobEvent& ev) { send_job_error(r, ev, "prompt"); }, &ad))
+                 [](httplib::Response& r, const JobEvent& ev) { send_openai_job_error(r, ev, "prompt"); }, &ad))
     return;
   const long long created = unix_now();
   const std::string& id = ad.id;
@@ -375,7 +318,7 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
 
   if (!stream) {
     Collected c;
-    if (!collect_reply(ad, req, res, "prompt", &c)) return;
+    if (!collect_openai_reply(ad, req, res, "prompt", &c)) return;
     int text_offset = 0;
     ojson lp = want_logprobs ? completions_logprobs_json(ad.served.sched->tokenizer(), c.logprobs, &text_offset)
                              : ojson(nullptr);
@@ -498,30 +441,6 @@ ojson format_token_logprob_json(const Tokenizer& tok, const TokenLogprobEntry& e
   obj["bytes"] = token_bytes_json(raw);
   obj["top_logprobs"] = std::move(top);
   return obj;
-}
-
-bool parse_openai_chat_prompt(Server* s, const ojson& body, Request* in, std::string* err) {
-  if (!body.contains("messages") ||
-      !messages_from_openai(body["messages"], &in->messages, err, document_options(s))) {
-    if (err && err->empty()) *err = "messages missing";
-    return false;
-  }
-  if (body.contains("tools") && !tools_from_openai(body["tools"], &in->tools, err)) return false;
-  if (!rules_from_openai(body, in->tools, &in->rules, err)) return false;
-  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
-  ojson request_kwargs = ojson::object();
-  if (const auto it = body.find("reasoning_effort"); it != body.end() && !it->is_null()) {
-    if (!read_reasoning_effort(*it, "reasoning_effort", nullptr, &request_kwargs, err)) return false;
-  }
-  if (const auto it = body.find("enable_thinking"); it != body.end() && !it->is_null()) {
-    if (!it->is_boolean()) {
-      if (err) *err = "enable_thinking must be a boolean";
-      return false;
-    }
-    request_kwargs["enable_thinking"] = *it;
-  }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in->chat_options, err)) return false;
-  return true;
 }
 
 void add_openai_chat_routes(httplib::Server& http, Server* s) {

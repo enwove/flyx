@@ -41,11 +41,8 @@
 // (16 warps, 512 threads, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread, 0 spills, 33 KiB SMEM).
 #include <cuda.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <mutex>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -1368,120 +1365,72 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
   }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-EncodeFn encode_fn() {
-  static const EncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return EncodeFn(nullptr);
-    }
-    return reinterpret_cast<EncodeFn>(q);
-  }();
-  return f;
-}
 // Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes swizzled by 128 bytes; rows past the matrix read as zeros.
 bool map_codes(TmaMap* m, const void* base, int K, int rows) {
-  const EncodeFn f = encode_fn();
-  if (!f) return false;
-  CUtensorMap cm;
-  const cuuint64_t dim[2] = {cuuint64_t(K), cuuint64_t(rows)}, stride[1] = {cuuint64_t(K)};
-  const cuuint32_t box[2] = {kBK, 64}, es[2] = {1, 1};
-  if (f(&cm, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, stride, box, es,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-        CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(m, &cm, sizeof(*m));
-  return true;
+  return tma_encode_2d_u8(m, base, uint64_t(K), uint64_t(rows), uint32_t(kBK), 64, CU_TENSOR_MAP_SWIZZLE_128B,
+                          CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
 }
-
-constexpr int kMaxDevices = 64;
 
 }  // namespace
 
 bool gemm_q8_0_tma_supported() {
   // Per device: on a mixed host (a 12.0 card beside a 12.1 one) each answers for itself, and the shared-memory
-  // attribute the probe sets applies to the current device only.  0 not probed yet, 1 no, 2 yes.
-  static std::atomic<int8_t> known[kMaxDevices] = {};
-  static std::mutex mu;
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-    cudaGetLastError();
-    return false;
-  }
-  if (const int8_t k = known[dev].load(std::memory_order_acquire)) return k == 2;
-  std::lock_guard<std::mutex> lock(mu);
-  if (const int8_t k = known[dev].load(std::memory_order_relaxed)) return k == 2;
-  const bool ok = [dev] {
-    int major = 0, minor = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-      cudaGetLastError();
-      return false;
-    }
-    // Image 0 the one-run kernels, image 1 the RUNS ones; every kernel gemm_q8_0_tma and gemm_q8_0_tma_hc_mix launch,
-    // each given the dynamic shared memory it launches with.
-    return gemm_q8_0_tma_probe_ok(
-        major, minor, [] { return encode_fn() != nullptr; },
-        [](int i) {
-          cudaFuncAttributes a{};
-          auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
-          return i == 0 ? has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>) &&
-                              has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>) &&
-                              has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>) &&
-                              has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, false, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>) &&
-                              has(k_gemm_i8_row_tma_hc_mix<false>) &&
-                              has(k_gemm_i8_row_tma_hc_mix<true>)
-                        : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
-                              has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
-                              has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
-                              has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<true, false, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<true, false, true, true>);
-        },
-        [](int i) {
-          auto set = [](auto k, size_t sm) {
-            return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
-          };
-          return i == 0 ? set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, kUSmemBytes<128, 128, 2>) &&
-                              set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>, kUSmemBytes<128, 128, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, false, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_i8_row_tma_hc_mix<false>, kI8MixSmemBytes) &&
-                              set(k_gemm_i8_row_tma_hc_mix<true>, kI8MixSmemBytes)
-                        : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
-                              set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>, kUSmemBytes<128, 64, 3>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<true, false, true, true>, kSmemBytes<64, 64, 2>);
-        },
-        [] { cudaGetLastError(); });
-  }();
-  known[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+  // attribute the probe sets applies to the current device only.
+  // Image 0 the one-run kernels, image 1 the RUNS ones; every kernel gemm_q8_0_tma and gemm_q8_0_tma_hc_mix launch,
+  // each given the dynamic shared memory it launches with.
+  static Sm120aProbeCache cache;
+  return cache.probe_tma(
+      [](int i) {
+        cudaFuncAttributes a{};
+        auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
+        return i == 0 ? has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>) &&
+                            has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>) &&
+                            has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>) &&
+                            has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, true, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, false, true, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>) &&
+                            has(k_gemm_i8_row_tma_hc_mix<false>) &&
+                            has(k_gemm_i8_row_tma_hc_mix<true>)
+                      : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
+                            has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
+                            has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
+                            has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<true, false, true>) &&
+                            has(k_gemm_q8_0_tma_hc_mix<true, false, true, true>);
+      },
+      [](int i) {
+        auto set = [](auto k, size_t sm) {
+          return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
+        };
+        return i == 0 ? set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, kUSmemBytes<128, 128, 2>) &&
+                            set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>, kUSmemBytes<128, 128, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, false, true, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_i8_row_tma_hc_mix<false>, kI8MixSmemBytes) &&
+                            set(k_gemm_i8_row_tma_hc_mix<true>, kI8MixSmemBytes)
+                      : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
+                            set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>, kUSmemBytes<128, 64, 3>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>) &&
+                            set(k_gemm_q8_0_tma_hc_mix<true, false, true, true>, kSmemBytes<64, 64, 2>);
+      });
 }
 
 namespace {

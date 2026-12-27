@@ -267,28 +267,30 @@ int fail_device_lost() {
   return FLYX_ERR_DEVICE;
 }
 
+// The device is lost to the process from here; `why` is the message of the first loss, kept for every later one.
+static int latch_device_lost(const std::string& why) {
+  {
+    std::lock_guard<std::mutex> lock(g_device_lost_mu);
+    if (g_device_lost_why.empty()) g_device_lost_why = why;
+  }
+  g_device_lost.store(true, std::memory_order_release);
+  return fail_device_lost();
+}
+
 int fail_exception(const std::exception& e, const std::string& what) {
   if (device_lost()) return fail_device_lost();
   std::string device;
   if (context_failed(&device)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + device + ", first seen in: " + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
   }
   if (dynamic_cast<const CudaContextFatal*>(&e)) {
-    {
-      std::lock_guard<std::mutex> lock(g_device_lost_mu);
-      if (g_device_lost_why.empty())
-        g_device_lost_why = "the GPU's CUDA context failed (" + what + e.what() +
-                            "); every later call on the GPU fails the same way: restart flyx";
-    }
-    g_device_lost.store(true, std::memory_order_release);
-    return fail_device_lost();
+    return latch_device_lost("the GPU's CUDA context failed (" + what + e.what() +
+                             "); every later call on the GPU fails the same way: restart flyx");
+  }
+  if (dynamic_cast<const DeviceStateLost*>(&e)) {
+    return latch_device_lost("the GPU no longer holds the loaded model (" + what + e.what() +
+                             "); every later call on the GPU is refused: restart flyx");
   }
   if (dynamic_cast<const OutOfDeviceMemory*>(&e)) return fail_oom(what + e.what());
   return fail(what + e.what());
@@ -615,6 +617,14 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("graphs", &BackendOptions::graphs),
       flag_opt("fusion", &BackendOptions::fusion),
       flag_opt("sampled_last", &BackendOptions::sampled_last),
+      {"head_screen",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->head_screen_given = true;
+         return parse_flag_val(key, val, &o->head_screen, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.head_screen || o.head_screen_given) ? (o.head_screen ? "head_screen=1" : "head_screen=0") : "";
+       }},
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
       kernel_flag_opt("stacks", &KernelOptions::stacks),
@@ -646,7 +656,52 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.moe_dp4a == def.kernels.moe_dp4a) return "";
          return std::string("moe_dp4a=") + moe_dp4a_name(o.kernels.moe_dp4a);
        }},
+      {"moe_down_half",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == moe_down_half_name(-1)) {
+           o->kernels.moe_down_half = -1;
+           return true;
+         }
+         if (val == moe_down_half_name(0)) {
+           o->kernels.moe_down_half = 0;
+           return true;
+         }
+         for (int c : {1, 2, 4}) {
+           if (val != moe_down_half_name(c)) continue;
+           for (int dtype : kMoeDp4aHalfTypes)
+             for (int r : {1, 2})
+               if (!moe_down_half_compiled(dtype, c, r)) {
+                 *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+                 return false;
+               }
+           o->kernels.moe_down_half = c;
+           return true;
+         }
+         *err = "bad value \"" + val + "\" for " + key;
+         return false;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.moe_down_half == def.kernels.moe_down_half) return "";
+         return std::string("moe_down_half=") + moe_down_half_name(o.kernels.moe_down_half);
+       }},
       kernel_flag_opt("side_stream", &KernelOptions::side_stream),
+      {"side_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->side_ahead_given = true;
+         return parse_flag_val(key, val, &o->side_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.side_ahead || o.side_ahead_given) ? (o.side_ahead ? "side_ahead=1" : "side_ahead=0") : "";
+       }},
+      {"scatter_ahead",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->scatter_ahead_given = true;
+         return parse_flag_val(key, val, &o->scatter_ahead, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return (o.scatter_ahead || o.scatter_ahead_given) ? (o.scatter_ahead ? "scatter_ahead=1" : "scatter_ahead=0")
+                                                           : "";
+       }},
       kernel_int_choice_opt("lora_lanes", &KernelOptions::lora_lanes, {"0", "1", "2", "4", "8"}),
       kernel_flag_opt("lora_glu", &KernelOptions::lora_glu),
       {"attention",
@@ -691,6 +746,28 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),
       kernel_int_choice_opt("rows_attention_parts", &KernelOptions::rows_mma_parts, {"1", "2", "3"}),
       kernel_bool_choice_opt("rows_attention_q", &KernelOptions::rows_mma_q8, "fp8", "16"),
+      {"rows_attention_cfg",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         const int idx = attention_rows_cfg_index(val.c_str());
+         if (idx < -1) {
+           *err = "bad value \"" + val + "\" for " + key;
+           return false;
+         }
+         // Every applicable (kv, hd) in {fp8, nvfp4} x {32, 64, 128, 256} (skipping hd > 128 when max_warps > 8)
+         // must compile it: a release build compiles only configurations a GPU table reaches for that (kv, hd), so
+         // forcing a non-default override requires FLYX_TUNE_CANDIDATES=ON.
+         if (idx > 0 && !attention_rows_cfg_compiled(idx)) {
+           *err = key + "=" + val +
+                  " is not compiled for every format/head dim in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+           return false;
+         }
+         o->kernels.rows_mma_cfg = idx;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.rows_mma_cfg == def.kernels.rows_mma_cfg) return "";
+         return std::string("rows_attention_cfg=") + attention_rows_cfg_name(o.kernels.rows_mma_cfg);
+       }},
       {"pdl",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          o->pdl_given = true;
@@ -903,6 +980,15 @@ const std::vector<OptionSpec>& option_specs() {
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
+      {"ple_unpinned",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"copy", "file"}, err)) return false;
+         o->ple_unpinned = val == "file" ? 1 : 0;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         return o.ple_unpinned < 0 ? "" : std::string("ple_unpinned=") + (o.ple_unpinned ? "file" : "copy");
+       }},
       {"strata_copy_slots",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->strata_copy_slots, err)) return false;
@@ -954,6 +1040,26 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("mtp_ring", &KernelOptions::mtp_ring),
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
       kernel_flag_opt("kept_taps", &KernelOptions::kept_taps),
+      {"select_loads16",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->select_loads16_given = true;
+         return parse_flag_val(key, val, &o->kernels.select_loads16, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.select_loads16 && !o.select_loads16_given) return "";
+         return o.kernels.select_loads16 ? "select_loads16=1" : "select_loads16=0";
+       }},
+      kernel_flag_opt("fold_ahead", &KernelOptions::fold_ahead),
+      {"context_beside",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         o->context_beside_given = true;
+         return parse_flag_val(key, val, &o->kernels.context_beside, err);
+       },
+       [](const BackendOptions& o, const BackendOptions&) -> std::string {
+         if (!o.kernels.context_beside && !o.context_beside_given) return "";
+         return o.kernels.context_beside ? "context_beside=1" : "context_beside=0";
+       }},
+      kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
@@ -1028,6 +1134,10 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
       table_whole_opt("ahead_blocks", &KernelOptions::ahead_blocks, &BackendOptions::ahead_blocks_given, 0, 64),
+      table_whole_opt("gdn_ahead_blocks", &KernelOptions::gdn_ahead_blocks, &BackendOptions::gdn_ahead_blocks_given, 0,
+                      64),
+      table_whole_opt("mixer_ahead_blocks", &KernelOptions::mixer_ahead_blocks,
+                      &BackendOptions::mixer_ahead_blocks_given, 0, 64),
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
@@ -1370,8 +1480,19 @@ void take_table_counts(BackendOptions* r) {
   if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(own);
   r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(own);
   r->kernels.round_sandwich_q8 = gemm_tuning_round_sandwich_q8(own);
+  r->kernels.hc_down_slices = gemm_tuning_hc_down_slices(own);
+  r->kernels.hc_up_rows4 = gemm_tuning_hc_up_rows4(own);
+  r->kernels.moe_gu_units2 = gemm_tuning_moe_gu_units2(own);
+  r->kernels.selector_pairs = gemm_tuning_selector_pairs(own);
+  if (!r->select_loads16_given) r->kernels.select_loads16 = gemm_tuning_select_loads16(own);
   gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
   if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
+  if (!r->side_ahead_given) r->side_ahead = gemm_tuning_side_ahead(own);
+  if (!r->scatter_ahead_given) r->scatter_ahead = gemm_tuning_scatter_ahead(own);
+  if (!r->gdn_ahead_blocks_given) r->kernels.gdn_ahead_blocks = gemm_tuning_gdn_ahead_blocks(own);
+  if (!r->mixer_ahead_blocks_given) r->kernels.mixer_ahead_blocks = gemm_tuning_mixer_ahead_blocks(own);
+  if (!r->head_screen_given) r->head_screen = gemm_tuning_head_screen(own);
+  if (!r->context_beside_given) r->kernels.context_beside = gemm_tuning_context_beside(own);
 }
 
 // Whether head_gemm gives each of a wide round's rows the bits it has in a round of 16, by the weights it takes, in
@@ -1525,7 +1646,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.cpu_cap = opts->cpu_cap;
       resolved.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
-      resolved.host_room = opts->ple_host_room;
       resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
     std::string nvfp4_decode, expert_path;
@@ -1608,7 +1728,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
     m->ple_placement = ple_placement;
-    m->ple_auto = !opts || opts->ple_placement == FLYX_PLE_AUTO;
+    m->ple_unpinned_file =
+        m->opt.ple_unpinned >= 0 ? m->opt.ple_unpinned == 1 : !opts || opts->ple_placement == FLYX_PLE_AUTO;
     m->ple_hot_bytes = ple_hot_bytes;
     m->verbose = opts ? opts->verbose : 0;
     static_assert(int32_t(flyx::kv_storage::KvFormat::binary16) == 0 &&
@@ -1714,27 +1835,17 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     m.reset();
     return fail_exception(e, "uploading weights: ");
   }
-  // Bind copied the draft-only experts' blocks to the GPU and to the offload's own host pages (which the estimate's
-  // host bytes count) and reads none of them later: their heap copy goes, so the model holds no host memory the
-  // estimate leaves out.
+  // Paged skeleton defers MTP MoE materialization to phase=2; keep requantized blocks alive until materialize.
   if (draft_blocks) {
-    if (m->skeleton) {
-      // Paged skeleton defers MTP MoE materialization to phase=2; keep requantized blocks alive until materialize.
-      DraftExperts* db = draft_blocks;
-      const bool verbose = m->verbose != 0;
-      m->release_draft_blocks = [db, verbose]() {
-        const uint64_t freed = db->release_blocks();
-        if (verbose)
-          std::fprintf(stderr,
-                       "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after materialize\n",
-                       double(freed) / (1 << 20));
-      };
-    } else {
-      const uint64_t freed = draft_blocks->release_blocks();
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
+    DraftExperts* db = draft_blocks;
+    const bool verbose = m->verbose != 0;
+    m->release_draft_blocks = [db, verbose]() {
+      const uint64_t freed = db->release_blocks();
+      if (verbose)
+        std::fprintf(stderr,
+                     "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after materialize\n",
                      double(freed) / (1 << 20));
-    }
+    };
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);
@@ -1794,6 +1905,9 @@ void close_model(flyx_bmodel* m) {
   if (const uint64_t copied = m->late_copies.load(); m->verbose && copied)
     std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them\n",
                  static_cast<unsigned long long>(copied));
+  // (tests/e2e/expert_cache_test.cpp reads this line)
+  if (const long ahead = m->routed_ahead.load(); m->verbose && ahead)
+    std::fprintf(stderr, "flyx-cuda: %ld latent MoE blocks routed ahead of their mixers\n", ahead);
   // (tests/e2e/pass_gather_test.cpp reads this line: the prompt pass slices that copied their cold experts)
   if (m->verbose && (m->pass_gathers.load() || m->pass_gather_refusals.load() || m->pass_ring_bytes.load()))
     std::fprintf(stderr,
@@ -1989,6 +2103,7 @@ size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
 static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
                                  std::vector<flyx_res_object>* probed_objects,
                                  std::vector<flyx_res_piece>* probed_resident_spans,
+                                 std::vector<flyx_res_slot>* probed_resident_slots,
                                  flyx_res_layout* effective) {
   *effective = layout;
   if (!layout.objects || layout.n_objects == 0) return false;
@@ -2000,6 +2115,16 @@ static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
     if ((*probed_objects)[i].bytes < layout.objects[i].bytes) {
       shrunk_bytes.emplace((*probed_objects)[i].id, (*probed_objects)[i].bytes);
     }
+  }
+  // Clip core-assigned resident slots alongside resident_spans so first-pack pool slots and fixed-VA checks match
+  // the shrunken logical_bytes (shrinking a slot preserves alignment and cannot introduce slot overlaps).
+  if (!shrunk_bytes.empty() && layout.resident && layout.n_resident > 0) {
+    probed_resident_slots->assign(layout.resident, layout.resident + layout.n_resident);
+    for (flyx_res_slot& slot : *probed_resident_slots) {
+      const auto it = shrunk_bytes.find(slot.object);
+      if (it != shrunk_bytes.end() && slot.bytes > it->second) slot.bytes = it->second;
+    }
+    effective->resident = probed_resident_slots->data();
   }
   if (!shrunk_bytes.empty() && layout.resident_spans && layout.n_resident_spans > 0) {
     probed_resident_spans->assign(layout.resident_spans, layout.resident_spans + layout.n_resident_spans);
@@ -2046,8 +2171,9 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
     std::vector<flyx_res_piece> probed_resident_spans;
+    std::vector<flyx_res_slot> probed_resident_slots;
     flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
     m->paged->reserve(effective);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
@@ -2097,8 +2223,9 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
     std::vector<flyx_res_piece> probed_resident_spans;
+    std::vector<flyx_res_slot> probed_resident_slots;
     flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
     m->paged->place(effective);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
@@ -2262,9 +2389,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         m->paged->trim_host_pool_reclaiming(0);
       } else {
         const size_t cur_outside_pin = m->paged->transfer_engine().total_accounted_pinned_bytes();
-        const size_t plan_pin_cap = (plan->pinned_peak_bytes > 0) ? size_t(plan->pinned_peak_bytes)
-                                                                  : std::numeric_limits<size_t>::max();
-        const size_t tight_pin_cap = std::min(live_pinned_ceiling, plan_pin_cap);
+        const size_t tight_pin_cap =
+            std::min(live_pinned_ceiling, m->paged->warm_pinned_cap(plan->pinned_peak_bytes));
         const size_t tight_pool_cap =
             (tight_pin_cap < std::numeric_limits<size_t>::max())
                 ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
@@ -2376,6 +2502,9 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
           m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
         } catch (...) {
         }
+        // release_pageable_stage() quiesced the decode dense ring ahead of enter_decode/enter_prefill; re-arm the
+        // surviving decode plan's ring so subsequent rounds and seq_size() dry captures still have an active ring.
+        paged::restore_decode_dense_ring_after_failed_publish(m);
       }
     }
     const int rc = fail_exception(e, std::string(op) + ": ");
