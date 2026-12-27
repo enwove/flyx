@@ -1303,17 +1303,25 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
 
     let palette = FlyxPalette::from_ui(ui);
 
-    ui.column().w_fill().gap(14).children(|ui| {
-        // 1. Active / Served Model Card (always visible at top)
-        render_active_model_card(ui, state, &mut local, palette);
+    let library = state.model.view == ModelView::Library;
+    let page = ui.column().w_fill().gap(16);
+    let page = if library { page.h_fill() } else { page };
+    page.children(|ui| {
+        let lang = state.lang;
+        let views = [
+            (ModelView::Current, t(lang, "Current model")),
+            (ModelView::Library, t(lang, "Model library")),
+        ];
+        ui.tabs(&mut state.model.view, &views).line();
 
-        // 3. Full Load Configuration Panel (expandable via Configure toggle)
-        if local.configure_open && state.model.gear_modal.is_none() {
-            render_load_config_panel(ui, state, &mut local, palette, false);
+        if library {
+            render_library_section(ui, state, &mut local, palette);
+        } else {
+            render_active_model_card(ui, state, &mut local, palette);
+            if state.model.gear_modal.is_none() {
+                render_load_config_panel(ui, state, &mut local, palette, false);
+            }
         }
-
-        // 4. Library Sub-Tab Bar (On this machine | Hugging Face | LoRA)
-        render_library_section(ui, state, &mut local, palette);
     });
 
     // Optional gear modal (used by "Configure last" or model_hub.rs gear triggers)

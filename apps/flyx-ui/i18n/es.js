@@ -7,6 +7,20 @@ export default {
   name: "Español",
   tag: "es",
   dict: {
+    // The window.
+    "Minimize": "Minimizar", "Maximize": "Maximizar", "Restore": "Restaurar",
+
+    // The model page.
+
+    // The model library.
+
+    // The chat.
+
+    // The integration page.
+
+    // The overview, requests, logs and settings.
+
+    // Shared.
     "Server settings": "Configuración del servidor",
     "LAN access": "Acceso a la LAN",
     "Serve on local network": "Servir en la red local",

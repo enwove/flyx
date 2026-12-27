@@ -2,7 +2,7 @@
 
 //! FLYX visual design tokens and light/dark themes.
 
-use cpui::{Appearance, Color, Theme};
+use cpui::{Appearance, Color, FontSet, FontSpec, Theme};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ impl ThemeMode {
     }
 }
 
-/// Complete semantic FLYX palette mapped 1-to-1 from `style.css` tokens.
+/// Complete semantic FLYX palette: the console's design tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlyxPalette {
     pub is_dark: bool,
@@ -121,34 +121,34 @@ impl FlyxPalette {
     pub const fn light() -> Self {
         Self {
             is_dark: false,
-            bg: Color::hex(0xf7f4ec),
-            surface: Color::hex(0xfbf9f4),
-            card: Color::hex(0xfbf9f4),
-            surface_2: Color::hex(0xefeadc),
-            border: Color::hex(0xddd6c3),
-            text: Color::hex(0x12352a),
-            muted: Color::hex(0x4d5b54),
-            faint: Color::hex(0x7f8a83),
-            primary: Color::hex(0x12352a),
-            on_primary: Color::hex(0xf3efe3),
-            primary_soft: Color::hex(0xe1f0e6),
-            accent: Color::hex(0x26704f),
-            ok: Color::hex(0x22663f),
-            warn: Color::hex(0x8a5a10),
-            warn_tone: Color::hex(0xe6b45c),
-            warn_line: Color::hex(0xb07a1e).alpha(0.30),
-            bad: Color::hex(0xa8322b),
+            bg: Color::hex(0xf7f8f8),
+            surface: Color::hex(0xffffff),
+            card: Color::hex(0xffffff),
+            surface_2: Color::hex(0xf0f2f1),
+            border: Color::hex(0xe8ebea),
+            text: Color::hex(0x16211c),
+            muted: Color::hex(0x5b6661),
+            faint: Color::hex(0x76807b),
+            primary: Color::hex(0x1a5a43),
+            on_primary: Color::hex(0xffffff),
+            primary_soft: Color::hex(0xe8f3ed),
+            accent: Color::hex(0x1d7353),
+            ok: Color::hex(0x1f7a4f),
+            warn: Color::hex(0x94600f),
+            warn_tone: Color::hex(0xe6a93c),
+            warn_line: Color::hex(0xc08a2a).alpha(0.32),
+            bad: Color::hex(0xb3372e),
             on_bad: Color::hex(0xffffff),
-            info: Color::hex(0x2a78d6),
+            info: Color::hex(0x2b68c4),
             jade: Color::hex(0x7cc4a0),
-            chart: Color::hex(0x26704f),
-            chart_fill: Color::hex(0x26704f).alpha(0.10),
-            chart_2: Color::hex(0xeb6834),
-            mem_own: Color::hex(0x26704f),
-            mem_other: Color::hex(0x7f8a83),
-            ring: Color::hex(0x12352a).alpha(0.35),
-            scrim: Color::hex(0x081a14).alpha(0.28),
-            knob: Color::hex(0xfbf9f4),
+            chart: Color::hex(0x1d7353),
+            chart_fill: Color::hex(0x1d7353).alpha(0.10),
+            chart_2: Color::hex(0xe2703a),
+            mem_own: Color::hex(0x1d7353),
+            mem_other: Color::hex(0xbcc4c0),
+            ring: Color::hex(0x1d7353).alpha(0.28),
+            scrim: Color::hex(0x0b1a14).alpha(0.34),
+            knob: Color::hex(0xffffff),
             brand_pills: [
                 Color::hex(0xd7f3e5),
                 Color::hex(0x9dd9bc),
@@ -164,34 +164,34 @@ impl FlyxPalette {
     pub const fn dark() -> Self {
         Self {
             is_dark: true,
-            bg: Color::hex(0x0e0f12),
-            surface: Color::hex(0x17191d),
-            card: Color::hex(0x17191d),
-            surface_2: Color::hex(0x212328),
-            border: Color::hex(0x2c2f36),
-            text: Color::hex(0xe6e8eb),
-            muted: Color::hex(0xa4a9b1),
-            faint: Color::hex(0x878c95),
-            primary: Color::hex(0xe6e8eb),
-            on_primary: Color::hex(0x111214),
-            primary_soft: Color::hex(0x272a30),
-            accent: Color::hex(0x5cc795),
-            ok: Color::hex(0x5cc795),
-            warn: Color::hex(0xe5ac52),
-            warn_tone: Color::hex(0xe5ac52),
-            warn_line: Color::hex(0xe5ac52).alpha(0.32),
-            bad: Color::hex(0xf2766d),
+            bg: Color::hex(0x0f1110),
+            surface: Color::hex(0x171a19),
+            card: Color::hex(0x171a19),
+            surface_2: Color::hex(0x212524),
+            border: Color::hex(0x282d2b),
+            text: Color::hex(0xe8ebe9),
+            muted: Color::hex(0x9da6a2),
+            faint: Color::hex(0x7c8581),
+            primary: Color::hex(0x2a805f),
+            on_primary: Color::hex(0xffffff),
+            primary_soft: Color::hex(0x1a2c24),
+            accent: Color::hex(0x5fce9c),
+            ok: Color::hex(0x5fce9c),
+            warn: Color::hex(0xe3b05c),
+            warn_tone: Color::hex(0xe3b05c),
+            warn_line: Color::hex(0xe3b05c).alpha(0.28),
+            bad: Color::hex(0xf07f76),
             on_bad: Color::hex(0x111214),
-            info: Color::hex(0x6aa7f5),
+            info: Color::hex(0x7cb0f5),
             jade: Color::hex(0x7cc4a0),
-            chart: Color::hex(0x5cc795),
-            chart_fill: Color::hex(0x5cc795).alpha(0.14),
-            chart_2: Color::hex(0xf08a5d),
-            mem_own: Color::hex(0x5cc795),
-            mem_other: Color::hex(0x6e737c),
-            ring: Color::hex(0x5cc795).alpha(0.55),
-            scrim: Color::hex(0x000000).alpha(0.60),
-            knob: Color::hex(0xe6e8eb),
+            chart: Color::hex(0x5fce9c),
+            chart_fill: Color::hex(0x5fce9c).alpha(0.13),
+            chart_2: Color::hex(0xf0925f),
+            mem_own: Color::hex(0x5fce9c),
+            mem_other: Color::hex(0x5d6763),
+            ring: Color::hex(0x5fce9c).alpha(0.40),
+            scrim: Color::hex(0x000000).alpha(0.62),
+            knob: Color::hex(0xffffff),
             brand_pills: [
                 Color::hex(0x174e37),
                 Color::hex(0x2f7053),
@@ -261,7 +261,15 @@ impl FlyxPalette {
     }
 }
 
-/// Builds the FLYX light ("Paper") `cpui::Theme`.
+/// The console's fonts: Inter, and the system's for what it lacks and for code.
+pub fn fonts() -> FontSet {
+    let inter: &'static [u8] = include_bytes!("../../../third_party/inter/InterVariable.ttf");
+    let mut fonts = FontSet::default();
+    fonts.ui = vec![FontSpec::Bytes(inter)];
+    fonts
+}
+
+/// Builds the FLYX light `cpui::Theme`.
 pub fn light_theme() -> Theme {
     let p = FlyxPalette::light();
     Theme {
@@ -271,31 +279,36 @@ pub fn light_theme() -> Theme {
         muted: p.surface_2,
         muted_foreground: p.muted,
         border: p.border,
-        border_strong: Color::hex(0xc8bfa7),
-        accent: p.accent,
-        accent_hover: Color::hex(0x1f5e42),
-        accent_active: Color::hex(0x184b34),
+        border_strong: Color::hex(0xdce0de),
+        accent: p.primary,
+        accent_hover: Color::hex(0x21694f),
+        accent_active: Color::hex(0x134533),
         accent_foreground: p.on_primary,
         switch_thumb_off: p.knob,
         secondary: p.surface_2,
         secondary_foreground: p.text,
-        danger: p.bad,
-        danger_hover: Color::hex(0x8e2721),
-        danger_active: Color::hex(0x751f1a),
+        danger: Color::hex(0xb3372e),
+        danger_hover: Color::hex(0xc24238),
+        danger_active: Color::hex(0x962c24),
         danger_foreground: p.on_bad,
         success: p.ok,
         success_foreground: p.on_primary,
         warning: p.warn,
         warning_foreground: p.on_primary,
         ring: p.ring,
-        shadow: Color::hex(0x12352a).alpha(0.08),
+        shadow: Color::hex(0x16211c).alpha(0.10),
         scrim: p.scrim,
-        tooltip: p.primary,
-        tooltip_foreground: p.on_primary,
+        tooltip: Color::hex(0x16211c),
+        tooltip_foreground: Color::hex(0xffffff),
         selection: p.jade.alpha(0.35),
-        radius_sm: 3.0,
-        radius: 5.0,
-        radius_lg: 8.0,
+        radius_sm: 6.0,
+        radius: 8.0,
+        radius_lg: 12.0,
+        control_height_sm: 28.0,
+        control_height: 34.0,
+        row_height: 32.0,
+        font_size: 13.5,
+        font_size_sm: 12.5,
         ..Theme::light()
     }
 }
@@ -310,18 +323,18 @@ pub fn dark_theme() -> Theme {
         muted: p.surface_2,
         muted_foreground: p.muted,
         border: p.border,
-        border_strong: Color::hex(0x3e424c),
-        accent: p.accent,
-        accent_hover: Color::hex(0x6fd4a4),
-        accent_active: Color::hex(0x48b482),
+        border_strong: Color::hex(0x383f3c),
+        accent: p.primary,
+        accent_hover: Color::hex(0x31936e),
+        accent_active: Color::hex(0x236c50),
         accent_foreground: p.on_primary,
         switch_thumb_off: p.knob,
         secondary: p.surface_2,
         secondary_foreground: p.text,
-        danger: p.bad,
-        danger_hover: Color::hex(0xf58b83),
-        danger_active: Color::hex(0xd95f56),
-        danger_foreground: p.on_bad,
+        danger: Color::hex(0xc4483f),
+        danger_hover: Color::hex(0xd2564c),
+        danger_active: Color::hex(0xa83a32),
+        danger_foreground: Color::hex(0xffffff),
         success: p.ok,
         success_foreground: p.on_primary,
         warning: p.warn,
@@ -332,9 +345,14 @@ pub fn dark_theme() -> Theme {
         tooltip: p.surface_2,
         tooltip_foreground: p.text,
         selection: p.jade.alpha(0.28),
-        radius_sm: 3.0,
-        radius: 5.0,
-        radius_lg: 8.0,
+        radius_sm: 6.0,
+        radius: 8.0,
+        radius_lg: 12.0,
+        control_height_sm: 28.0,
+        control_height: 34.0,
+        row_height: 32.0,
+        font_size: 13.5,
+        font_size_sm: 12.5,
         ..Theme::dark()
     }
 }
@@ -349,10 +367,10 @@ mod tests {
         let dark = dark_theme();
         assert!(!light.is_dark());
         assert!(dark.is_dark());
-        assert_eq!(light.background, Color::hex(0xf7f4ec));
-        assert_eq!(dark.background, Color::hex(0x0e0f12));
-        assert_eq!(light.accent, Color::hex(0x26704f));
-        assert_eq!(dark.accent, Color::hex(0x5cc795));
+        assert_eq!(light.background, FlyxPalette::light().bg);
+        assert_eq!(dark.background, FlyxPalette::dark().bg);
+        assert_eq!(light.accent, FlyxPalette::light().primary);
+        assert_eq!(dark.accent, FlyxPalette::dark().primary);
     }
 
     #[test]

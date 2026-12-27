@@ -12,7 +12,7 @@ use crate::components::vram_modal::render_vram_modal;
 use crate::format::gb_bytes;
 use crate::i18n::{Lang, t};
 use crate::pages;
-use crate::state::{AppState, ConfirmAction, Tab};
+use crate::state::{AppState, ConfirmAction, ModelView, Tab};
 use crate::telemetry::display_phase;
 use crate::theme::{self, FlyxPalette, ThemeMode};
 use cpui::{
@@ -309,7 +309,8 @@ impl Drop for ManagedLocalServer {
     }
 }
 
-struct FlyxConsoleApp {
+/// The console: its state, worker and the local server it may have started.
+pub struct FlyxConsoleApp {
     state: AppState,
     builtin_self_serve: bool,
     waker: Option<Waker>,
@@ -328,6 +329,22 @@ impl FlyxConsoleApp {
             last_locale: None,
             managed_server: None,
         }
+    }
+
+    /// The console on `url` opened at `page`, for a host that draws it without a window
+    /// ([`cpui::Offscreen`]).
+    #[doc(hidden)]
+    pub fn for_offscreen(url: &str, page: &str, lang: &str, theme: &str) -> Self {
+        Self::new(
+            AppState::from_store_and_overrides(
+                Some(url.to_owned()),
+                Tab::from_str_opt(page),
+                Lang::from_code(lang),
+                ThemeMode::from_str_opt(theme),
+                None,
+            ),
+            false,
+        )
     }
 
     fn ensure_worker_started(&mut self, waker: Waker) {
@@ -506,6 +523,27 @@ impl FlyxConsoleApp {
     }
 }
 
+impl FlyxConsoleApp {
+    /// The page chosen, under the notice or hint the server's state calls for.
+    fn render_page(&mut self, ui: &mut Ui<'_>, full_height: bool) {
+        let state = &mut self.state;
+        let page = ui.column().pl(12).pr(20).pt(8).pb(20).gap(16);
+        let page = if full_height { page.fill() } else { page.w_fill() };
+        page.children(|ui| {
+            let unreachable = state.offline
+                && state.telemetry.is_none()
+                && !matches!(state.tab, Tab::Settings | Tab::Chat);
+            if unreachable {
+                render_offline_connect_card(ui, state);
+                return;
+            }
+            render_notice_bar(ui, state);
+            render_hints(ui, state);
+            render_active_page(ui, state);
+        });
+    }
+}
+
 impl App for FlyxConsoleApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.ensure_worker_started(app.waker());
@@ -544,51 +582,31 @@ impl App for FlyxConsoleApp {
 
         let palette = FlyxPalette::from_ui(ui);
 
-        ui.column().fill().bg(palette.bg).children(|ui| {
-            // Top bar (48 px)
-            render_topbar(ui, &mut self.state);
+        // Without the system's frame, Linux draws no edge around the window; Windows and macOS do.
+        let edge = cfg!(target_os = "linux") && !ui.window_maximized();
+        ui.column()
+            .fill()
+            .bg(palette.bg)
+            .when(edge, |c| c.border(1, palette.border))
+            .children(|ui| {
+                render_topbar(ui, &mut self.state);
+                ui.row().fill().items_stretch().children(|ui| {
+                    render_sidebar(ui, &mut self.state);
 
-            // Body: Sidebar + Main page area
-            ui.row().fill().items_stretch().children(|ui| {
-                render_sidebar(ui, &mut self.state);
-
-                let full_height_page = matches!(
-                    self.state.tab,
-                    Tab::Chat | Tab::Requests | Tab::Logs
-                );
-                let show_offline_card = self.state.offline
-                    && self.state.telemetry.is_none()
-                    && !matches!(self.state.tab, Tab::Settings | Tab::Chat);
-
-                if full_height_page {
-                    ui.column().fill().p(16).gap(12).children(|ui| {
-                        if !show_offline_card {
-                            render_notice_bar(ui, &mut self.state);
-                        }
-                        render_hints(ui, &mut self.state);
-                        if show_offline_card {
-                            render_offline_connect_card(ui, &mut self.state);
-                        } else {
-                            render_active_page(ui, &mut self.state);
-                        }
-                    });
-                } else {
-                    ui.scroll().fill().children(|ui| {
-                        ui.column().w_fill().p(16).gap(14).children(|ui| {
-                            if !show_offline_card {
-                                render_notice_bar(ui, &mut self.state);
-                            }
-                            render_hints(ui, &mut self.state);
-                            if show_offline_card {
-                                render_offline_connect_card(ui, &mut self.state);
-                            } else {
-                                render_active_page(ui, &mut self.state);
-                            }
-                        });
-                    });
-                }
+                    // The chat, the request log, the server log and the model library fill the window's
+                    // height, scrolling inside; the other pages scroll whole.
+                    let full_height = match self.state.tab {
+                        Tab::Chat | Tab::Requests | Tab::Logs => true,
+                        Tab::Model => self.state.model.view == ModelView::Library,
+                        _ => false,
+                    };
+                    if full_height {
+                        ui.column().fill().children(|ui| self.render_page(ui, true));
+                    } else {
+                        ui.scroll().fill().children(|ui| self.render_page(ui, false));
+                    }
+                });
             });
-        });
 
         // Global modals
         render_vram_modal(ui, &mut self.state);
@@ -886,8 +904,12 @@ where
         .size(1280, 820)
         .min_size(900, 600)
         .centered()
+        // The top bar is the title bar: macOS lays its window buttons over it, elsewhere it draws its own.
+        .decorations(cfg!(target_os = "macos"))
+        .integrated_title_bar(true)
         .app_id("dev.flyx.desktop")
         .themes(theme::light_theme(), theme::dark_theme())
+        .fonts(theme::fonts())
         .appearance(state.theme_mode.to_appearance())
         .locale(lang_to_cpui_locale(state.lang));
 

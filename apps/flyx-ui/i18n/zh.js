@@ -7,6 +7,20 @@ export default {
   name: "中文",
   tag: "zh-CN",
   dict: {
+    // The window.
+    "Minimize": "最小化", "Maximize": "最大化", "Restore": "还原",
+
+    // The model page.
+
+    // The model library.
+
+    // The chat.
+
+    // The integration page.
+
+    // The overview, requests, logs and settings.
+
+    // Shared.
     "Server settings": "服务器设置",
     "LAN access": "局域网访问",
     "Serve on local network": "在局域网上提供服务",

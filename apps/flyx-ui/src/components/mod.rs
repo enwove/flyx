@@ -5,6 +5,8 @@
 pub mod agent_setup;
 pub mod charts;
 pub mod hints;
+pub mod kit;
+pub mod marks;
 pub mod markdown_view;
 pub mod sidebar;
 pub mod system_strip;

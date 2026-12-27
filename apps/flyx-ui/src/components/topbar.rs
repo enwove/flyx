@@ -1,81 +1,146 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Global top bar (sidebar toggle, FLYX lockup, page breadcrumb, active model
-//! pill + action menu, theme selector, 7-language dropdown) and auth/offline
-//! notice banner.
+//! The window's own title bar (FLYX lockup, page, active model pill + action menu, theme selector,
+//! 7-language dropdown, window buttons) and the auth/offline notice banner.
 
 use crate::api::types::LoadStateKind;
 use crate::api::worker::WorkerCommand;
-use crate::components::charts::render_brand_lockup;
+use crate::components::kit::{self, Tone};
+use crate::components::marks::{Mark, render_mark};
 use crate::format::{fmt_u64, short_device};
 use crate::i18n::{Lang, t};
 use crate::state::{AppState, ConfirmAction, Tab};
 use crate::telemetry::{DisplayPhase, PhaseTone, display_phase};
 use crate::theme::{FlyxPalette, ThemeMode};
-use cpui::{Align, IconName, Rect, Side, Ui};
+use cpui::{
+    Align, CursorIcon, IconName, LineCap, LineJoin, Path, Rect, Side, StrokeStyle, Ui,
+};
 
-#[cfg(target_os = "macos")]
-const SIDEBAR_SHORTCUT_HINT: &str = "Cmd+[";
-#[cfg(not(target_os = "macos"))]
-const SIDEBAR_SHORTCUT_HINT: &str = "Ctrl+[";
+/// Height of the bar that stands in for the window's title bar.
+pub const TOPBAR_H: f32 = 48.0;
 
-/// Renders the 48 px top application bar.
+/// Renders the top bar: brand and page at the left, the served model and the console's own settings
+/// at the right, then the window's buttons.  Its empty space drags the window.
 pub fn render_topbar(ui: &mut Ui<'_>, state: &mut AppState) {
     let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
+    let system = ui.title_bar_insets();
 
     ui.row()
         .w_fill()
-        .h(48)
-        .px(14)
-        .gap(10)
-        .bg(palette.surface)
-        .border(1, palette.border)
+        .h(TOPBAR_H)
+        .pl(if system.left > 0.0 { system.left + 8.0 } else { 16.0 })
+        .pr(if WINDOW_BUTTONS { 0.0 } else { 12.0 })
+        .gap(8)
         .items_center()
+        .drag_window()
         .children(|ui| {
-            // Left: Sidebar toggle + Brand lockup + breadcrumb
-            let collapse_icon = if state.sidebar_collapsed {
-                IconName::SidebarCollapsed
-            } else {
-                IconName::Sidebar
-            };
-            if ui
-                .button(t(lang, "Toggle sidebar"))
-                .ghost()
-                .small()
-                .icon(collapse_icon)
-                .icon_only()
-                .tooltip(if state.sidebar_collapsed {
-                    format!("{} ({SIDEBAR_SHORTCUT_HINT})", t(lang, "Expand sidebar"))
-                } else {
-                    format!("{} ({SIDEBAR_SHORTCUT_HINT})", t(lang, "Collapse sidebar"))
-                })
-                .clicked()
-            {
-                state.set_sidebar_collapsed(!state.sidebar_collapsed);
-            }
-
-            let brand_resp = render_brand_lockup(ui, palette, 22.0);
-            if brand_resp.clicked() {
-                state.switch_tab(Tab::Overview);
-            }
-
-            ui.text("/").muted();
+            render_mark(ui, Mark::Lockup, 24.0, palette.text);
+            ui.text("/").text_color(palette.faint);
             ui.text(t(lang, state.tab.title()))
                 .font_semibold()
-                .text_size(14.0);
-
+                .text_size(13.0);
             ui.spacer();
-
-            // Right 1: Active model chip + phase badge + dropdown actions
             render_model_chip(ui, state, palette);
-
-            // Right 2: Theme selector dropdown
             render_theme_menu(ui, state);
-
-            // Right 3: Language selector dropdown (all 7 languages)
             render_lang_menu(ui, state);
+            if WINDOW_BUTTONS {
+                render_window_buttons(ui, lang, palette);
+            }
         });
+}
+
+/// Whether the window's buttons are drawn here: macOS keeps its own over the bar's left end.
+const WINDOW_BUTTONS: bool = !cfg!(target_os = "macos");
+
+#[derive(Clone, Copy, PartialEq)]
+enum WindowButton {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn render_window_buttons(ui: &mut Ui<'_>, lang: Lang, palette: FlyxPalette) {
+    ui.column().w(1).h(18).bg(palette.border).children(|_| {});
+    ui.row().h_fill().pr(4).children(|ui| {
+        if window_button(ui, WindowButton::Minimize, &t(lang, "Minimize"), palette) {
+            ui.minimize_window();
+        }
+        let maximized = ui.window_maximized();
+        let (kind, name) = if maximized {
+            (WindowButton::Restore, "Restore")
+        } else {
+            (WindowButton::Maximize, "Maximize")
+        };
+        if window_button(ui, kind, &t(lang, name), palette) {
+            ui.set_window_maximized(!maximized);
+        }
+        if window_button(ui, WindowButton::Close, &t(lang, "Close"), palette) {
+            ui.request_close();
+        }
+    });
+}
+
+/// One window button.  The button itself is unseen and as high as the bar, so the corner is easy to
+/// hit; over it a smaller tile and the glyph are painted.
+fn window_button(ui: &mut Ui<'_>, kind: WindowButton, name: &str, p: FlyxPalette) -> bool {
+    const W: f32 = 40.0;
+    const TILE: Rect = Rect::new((W - 32.0) * 0.5, (TOPBAR_H - 28.0) * 0.5, 32.0, 28.0);
+    const GLYPH: f32 = 10.0;
+    let mut unseen = ui.theme();
+    unseen.control_height = TOPBAR_H;
+    unseen.muted = unseen.muted.alpha(0.0);
+    unseen.foreground = unseen.foreground.alpha(0.0);
+    let focused = ui.window_focused();
+
+    ui.stack().size(W, TOPBAR_H).children(|ui| {
+        let response = ui.with_theme(unseen, |ui| {
+            let button = ui.button(name).ghost().w(W).icon(IconName::Minus).icon_only();
+            let button = button.tab_stop(false).tooltip(name);
+            match kind {
+                WindowButton::Maximize | WindowButton::Restore => button.maximize_button(),
+                _ => button,
+            }
+            .response()
+        });
+        let (fill, ink) = match kind {
+            _ if !response.hovered() => (None, if focused { p.muted } else { p.faint }),
+            WindowButton::Close => (Some(p.bad), p.on_bad),
+            _ => (Some(p.surface_2), p.text),
+        };
+        let strength = if response.pressed() { 0.8 } else { 1.0 };
+        ui.canvas(W, TOPBAR_H).pointer_events_none().paint(move |g| {
+            if let Some(fill) = fill {
+                g.rounded(TILE, 6.0, fill.alpha(strength));
+            }
+            let (x, y) = ((W - GLYPH) * 0.5, (TOPBAR_H - GLYPH) * 0.5);
+            let mut path = Path::new();
+            match kind {
+                WindowButton::Minimize => {
+                    let mid = TOPBAR_H * 0.5;
+                    path.move_to(x, mid).line_to(x + GLYPH, mid);
+                }
+                WindowButton::Maximize => {
+                    path.rounded_rect(Rect::new(x, y, GLYPH, GLYPH), 2.5);
+                }
+                WindowButton::Restore => {
+                    path.rounded_rect(Rect::new(x - 0.5, y + 2.0, 8.5, 8.5), 2.0);
+                    path.move_to(x + 2.5, y - 0.5)
+                        .line_to(x + 8.0, y - 0.5)
+                        .quad_to(x + 10.5, y - 0.5, x + 10.5, y + 2.0)
+                        .line_to(x + 10.5, y + 7.5);
+                }
+                WindowButton::Close => {
+                    path.move_to(x, y).line_to(x + GLYPH, y + GLYPH);
+                    path.move_to(x + GLYPH, y).line_to(x, y + GLYPH);
+                }
+            }
+            let style = StrokeStyle::new(1.4).cap(LineCap::Round).join(LineJoin::Round);
+            g.stroke_path(&path, style, ink);
+        });
+        response.clicked()
+    })
 }
 
 fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
@@ -90,14 +155,14 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| t(lang, "No model").into_owned());
 
-    let (dot_color, badge_label) = if offline {
-        (palette.bad, t(lang, "Offline").into_owned())
+    let (tone, badge_label) = if offline {
+        (Tone::Bad, t(lang, "Offline").into_owned())
     } else {
-        let col = match phase.tone() {
-            PhaseTone::Ok => palette.ok,
-            PhaseTone::Warn => palette.warn,
-            PhaseTone::Bad => palette.bad,
-            PhaseTone::Neutral => palette.faint,
+        let tone = match phase.tone() {
+            PhaseTone::Ok => Tone::Ok,
+            PhaseTone::Warn => Tone::Warn,
+            PhaseTone::Bad => Tone::Bad,
+            PhaseTone::Neutral => Tone::Neutral,
         };
         let suffix = match phase {
             DisplayPhase::Fetching => tm
@@ -119,37 +184,39 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
                 .unwrap_or_default(),
             _ => String::new(),
         };
-        (col, format!("{}{}", t(lang, phase.label()), suffix))
+        (tone, format!("{}{}", t(lang, phase.label()), suffix))
     };
 
     let show_badge = offline || phase != DisplayPhase::None;
 
     let (_, trigger) = ui
         .row()
-        .px(10)
-        .py(5)
+        .h(32)
+        .max_w(520)
+        .pl(10)
+        .pr(if show_badge { 5.0 } else { 9.0 })
         .gap(8)
-        .bg(palette.bg)
+        .bg(palette.surface)
         .border(1, palette.border)
-        .rounded(6)
+        .rounded(8)
         .items_center()
-        .hover(|s| s.bg(palette.surface_2))
+        .hover(|s| s.border(1, palette.accent))
         .children_with_response(|ui| {
-            ui.icon(IconName::Layers).size(14).text_color(palette.muted);
+            ui.icon(IconName::Cube).size(16).text_color(palette.accent);
             ui.text(&chip_name)
                 .font_semibold()
-                .text_size(13.0)
+                .text_size(13)
                 .truncate();
             if show_badge {
-                ui.canvas(8, 8).pointer_events_none().paint(move |p| {
-                    p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, dot_color);
-                });
-                ui.text(&badge_label).text_sm().muted();
+                kit::badge(ui, tone, true, &badge_label);
             }
             ui.icon(IconName::ChevronDown)
-                .size(13)
-                .text_color(palette.muted);
+                .size(12)
+                .text_color(palette.faint);
         });
+    if trigger.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
 
     let loaded_want = tm.and_then(|t| t.load.loaded.clone());
     let remembered = tm.and_then(|t| t.load.remembered.clone());
@@ -232,7 +299,7 @@ fn render_model_chip(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette
 
             if ui
                 .menu_item(t(lang, "Model settings"))
-                .icon(IconName::Layers)
+                .icon(IconName::Cube)
                 .clicked()
             {
                 go_tab = Some(Tab::Model);
@@ -315,11 +382,12 @@ fn render_theme_menu(ui: &mut Ui<'_>, state: &mut AppState) {
 fn render_lang_menu(ui: &mut Ui<'_>, state: &mut AppState) {
     let lang = state.lang;
     let trigger = ui
-        .button(lang.label())
+        .button(t(lang, "Language"))
         .ghost()
         .small()
         .icon(IconName::Globe)
-        .tooltip(t(lang, "Language"))
+        .icon_only()
+        .tooltip(format!("{}: {}", t(lang, "Language"), lang.label()))
         .response();
 
     let mut chosen: Option<Lang> = None;

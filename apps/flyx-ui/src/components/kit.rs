@@ -1,0 +1,171 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+
+//! The console's shared look: panels, badges, figures in a row, form fields and code blocks.
+
+use crate::i18n::{Lang, t};
+use crate::theme::FlyxPalette;
+use cpui::{BoxShadow, Color, Container, IconName, IconSource, Rect, Ui};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Ok,
+    Warn,
+    Bad,
+    Info,
+    Neutral,
+}
+
+impl Tone {
+    /// `(ink, fill)` of a badge or tile in this tone.
+    pub fn colors(self, p: &FlyxPalette) -> (Color, Color) {
+        match self {
+            Tone::Ok => (p.ok, p.ok_bg()),
+            Tone::Warn => (p.warn, p.warn_bg()),
+            Tone::Bad => (p.bad, p.bad_bg()),
+            Tone::Info => (p.info, p.info_bg()),
+            Tone::Neutral => (p.muted, p.surface_2),
+        }
+    }
+}
+
+/// The ground a page's parts stand on: borderless, lifted off the frame by a faint shadow.
+pub fn panel<'u, 'a>(ui: &'u mut Ui<'a>) -> Container<'u, 'a> {
+    let p = FlyxPalette::from_ui(ui);
+    let panel = ui.column().w_fill().bg(p.surface).rounded(12);
+    if p.is_dark {
+        panel.border(1, p.text.alpha(0.05))
+    } else {
+        panel.box_shadow(BoxShadow::new(8, p.text.alpha(0.06)).offset(0, 1))
+    }
+}
+
+/// A panel's title, with what stands at its right end.
+pub fn panel_head(ui: &mut Ui<'_>, title: &str, aside: impl FnOnce(&mut Ui<'_>)) {
+    ui.row().w_fill().min_h(24).gap(12).items_center().children(|ui| {
+        ui.text(title).text_size(15).font_semibold();
+        ui.spacer();
+        aside(ui);
+    });
+}
+
+pub fn dot(ui: &mut Ui<'_>, size: f32, color: Color) {
+    ui.canvas(size, size).pointer_events_none().paint(move |p| {
+        p.rounded(Rect::new(0.0, 0.0, size, size), size * 0.5, color);
+    });
+}
+
+/// A small tinted label; `lamp` puts a dot before it, for a state.
+pub fn badge(ui: &mut Ui<'_>, tone: Tone, lamp: bool, text: &str) {
+    let (ink, fill) = tone.colors(&FlyxPalette::from_ui(ui));
+    ui.row().px(8).py(3).gap(6).rounded(6).bg(fill).items_center().children(|ui| {
+        if lamp {
+            dot(ui, 6.0, ink);
+        }
+        ui.text(text).text_size(12).font_medium().text_color(ink).truncate();
+    });
+}
+
+/// An icon on a tinted square, `size` wide: the head of a card about one thing.
+pub fn icon_tile(ui: &mut Ui<'_>, size: f32, icon: IconName, tone: Tone) {
+    let p = FlyxPalette::from_ui(ui);
+    let (ink, fill) = match tone {
+        Tone::Ok => (p.accent, p.primary_soft),
+        Tone::Neutral => (p.faint, p.bg),
+        _ => tone.colors(&p),
+    };
+    let radius = size * 0.27;
+    ui.row().size(size, size).rounded(radius).bg(fill).center().children(|ui| {
+        ui.icon(icon).size(size * 0.5).text_color(ink);
+    });
+}
+
+/// Figures in a row, each under what it is and parted by hairlines; wraps when narrow.
+pub fn figures(ui: &mut Ui<'_>, items: &[(&str, &str)]) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row().w_fill().flex_wrap().gap_x(18).gap_y(12).items_stretch().children(|ui| {
+        for (i, (label, value)) in items.iter().enumerate() {
+            ui.row().gap(18).items_stretch().children(|ui| {
+                if i > 0 {
+                    ui.column().w(1).h_fill().bg(p.border).children(|_| {});
+                }
+                ui.column().gap(3).children(|ui| {
+                    ui.text(label).text_size(11.5).muted();
+                    ui.text(value).text_size(14).font_semibold().tabular_nums(true);
+                });
+            });
+        }
+    });
+}
+
+/// A form field: its name over the control, what it takes under it.
+pub fn field(ui: &mut Ui<'_>, label: &str, help: &str, control: impl FnOnce(&mut Ui<'_>)) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.text(label).text_size(12.5).font_medium();
+        control(ui);
+        if !help.is_empty() {
+            ui.text(help).text_size(12).text_color(p.faint).w_fill();
+        }
+    });
+}
+
+/// A chip to pick among a few: outlined, tinted while it is the one chosen.
+pub fn choice(ui: &mut Ui<'_>, chosen: bool, label: &str, icon: Option<IconSource>) -> bool {
+    let p = FlyxPalette::from_ui(ui);
+    let mut theme = ui.theme();
+    if chosen {
+        theme.surface = p.primary_soft;
+        theme.muted = p.primary_soft;
+        theme.border_strong = p.accent.alpha(0.45);
+        theme.foreground = p.accent;
+    }
+    ui.with_theme(theme, |ui| {
+        let chip = ui.button(label).outline();
+        match icon {
+            Some(icon) => chip.icon(icon),
+            None => chip,
+        }
+        .clicked()
+    })
+}
+
+/// Shows segmented controls inside `f` on a well, their chosen segment raised in both themes.
+pub fn on_well<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let p = FlyxPalette::from_ui(ui);
+    let mut theme = ui.theme();
+    if p.is_dark {
+        theme.muted = p.bg;
+        theme.surface = p.surface_2.mix(p.text, 0.06);
+    }
+    ui.with_theme(theme, f)
+}
+
+/// Code to copy: the text in a well, wrapped, its copy button over the top right corner.
+pub fn snippet(ui: &mut Ui<'_>, lang: Lang, code: &str) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row()
+        .w_fill()
+        .pl(16)
+        .pr(8)
+        .py(8)
+        .gap(8)
+        .bg(p.bg)
+        .border(1, p.border.alpha(p.border.a * 0.7))
+        .rounded(8)
+        .items_start()
+        .children(|ui| {
+            ui.column().w_fill().py(6).children(|ui| {
+                ui.text(code).mono().text_size(12.5).line_height(20).w_fill().selectable();
+            });
+            if ui
+                .button(t(lang, "Copy"))
+                .outline()
+                .small()
+                .icon(IconName::Copy)
+                .clicked()
+            {
+                ui.copy_text(code);
+                ui.toast(t(lang, "Copied"));
+            }
+        });
+}

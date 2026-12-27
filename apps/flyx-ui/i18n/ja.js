@@ -7,6 +7,20 @@ export default {
   name: "日本語",
   tag: "ja",
   dict: {
+    // The window.
+    "Minimize": "最小化", "Maximize": "最大化", "Restore": "元に戻す",
+
+    // The model page.
+
+    // The model library.
+
+    // The chat.
+
+    // The integration page.
+
+    // The overview, requests, logs and settings.
+
+    // Shared.
     "Server settings": "サーバー設定",
     "LAN access": "LAN アクセス",
     "Serve on local network": "ローカルネットワークで公開",

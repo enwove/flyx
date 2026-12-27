@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 //! Reusable CPUI `Canvas` visualizations: sparklines, multi-series time charts
-//! with axes and hover inspection, stacked VRAM/RAM memory bars, utilization
-//! meters, and the vector FLYX brand lockup.
+//! with axes and hover inspection, stacked VRAM/RAM memory bars and utilization
+//! meters.
 
 use crate::format::{MeterLevel, clock_hms, fmt_num, meter_level, nice_top};
 use crate::telemetry::MemorySplit;
@@ -11,37 +11,6 @@ use cpui::{
     Color, ColorStop, FillRule, Font, GradientShape, LineCap, LineJoin, Path, Rect, Response,
     Sizing, StrokeStyle, Ui,
 };
-
-/// Draws the 5-pill FLYX brand mark + `FLYX` wordmark on a compact canvas.
-pub fn render_brand_lockup(ui: &mut Ui<'_>, palette: FlyxPalette, height: f32) -> Response {
-    let width = height * 3.8;
-    ui.canvas(width, height).paint(move |p| {
-        let (w, h) = p.size();
-        if w <= 1.0 || h <= 1.0 {
-            return;
-        }
-        let pill_w = (h * 0.14).max(2.0);
-        let pill_gap = (h * 0.08).max(1.5);
-        let heights = [0.42f32, 0.58, 0.72, 0.86, 1.0];
-        let mut x = 0.0f32;
-        for (i, &frac) in heights.iter().enumerate() {
-            let ph = (h * frac * 0.82).max(4.0);
-            let py = (h - ph) * 0.5;
-            p.rounded(
-                Rect::new(x, py, pill_w, ph),
-                pill_w * 0.5,
-                palette.brand_pills[i],
-            );
-            x += pill_w + pill_gap;
-        }
-        let text_x = x + h * 0.18;
-        let font = Font::ui(h * 0.72).bold();
-        let fly_w = p.measure(font, "FLY");
-        let text_y = (h - h * 0.72) * 0.5 - 1.0;
-        p.text(font, (text_x, text_y), "FLY", palette.brand_fly);
-        p.text(font, (text_x + fly_w, text_y), "X", palette.brand_x);
-    })
-}
 
 /// Compact sparkline (`Sidebar` 60 s and collapsed `Rail` 30 s output/s).
 pub fn render_sparkline(

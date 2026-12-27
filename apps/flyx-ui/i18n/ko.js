@@ -7,6 +7,20 @@ export default {
   name: "한국어",
   tag: "ko",
   dict: {
+    // The window.
+    "Minimize": "최소화", "Maximize": "최대화", "Restore": "이전 크기로",
+
+    // The model page.
+
+    // The model library.
+
+    // The chat.
+
+    // The integration page.
+
+    // The overview, requests, logs and settings.
+
+    // Shared.
     "Server settings": "서버 설정",
     "LAN access": "LAN 액세스",
     "Serve on local network": "로컬 네트워크에 공개",
