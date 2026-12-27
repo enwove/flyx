@@ -399,8 +399,8 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
-# Minutes of numpy on every core (half an hour on a busy machine: TIMEOUT) where its stamp is not its inputs' digest:
-# golden, as are the tests on its fixture, so that the quick preset never makes it.
+# Minutes of numpy on one core (more on a busy machine: TIMEOUT) where its stamp is not its inputs' digest: golden, as
+# are the tests on its fixture, so that the quick preset never makes it.
 set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS golden TIMEOUT 3600)
 # NemoChonk end to end: both flavours on every file set of the fixture against the float64 goldens; the reference
 # backend here, CUDA's cases as their arguments say.
