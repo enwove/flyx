@@ -10,7 +10,7 @@ use crate::api::worker::{
     TelemetryPollDelta, UiEvent, WorkerCommand,
 };
 use crate::format::{is_vram_error, parse_vram_needed_bytes};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, t};
 use crate::storage::{
     ChatParams, ModelsTab, SavedChat, SavedMessage, UiStore, load_store, prune_chats, save_store,
 };
@@ -464,28 +464,62 @@ impl AgentKind {
     }
 }
 
+/// Clients with settings of their own among the agents without a guide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SnippetKind {
+pub enum OtherClient {
+    #[default]
+    Any,
+    Cursor,
+    Cline,
+    Continue,
+}
+
+/// The language of the API examples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExampleLanguage {
     #[cfg_attr(windows, default)]
     PowerShell,
     #[cfg_attr(not(windows), default)]
     Curl,
     Python,
-    Anthropic,
-    Stream,
+    JavaScript,
+}
+
+/// The call the API examples make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExampleCall {
+    #[default]
+    Chat,
+    ChatStream,
+    Responses,
+    Messages,
+}
+
+/// The part of the API reference shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReferencePart {
+    #[default]
+    Endpoints,
+    Fields,
+    Sampling,
+    Sessions,
+    Flags,
+    Telemetry,
 }
 
 #[derive(Debug)]
 pub struct IntegrationPageState {
     pub selected_agent: AgentKind,
+    pub other_client: OtherClient,
     pub claude_permission: Option<ClaudePermissionMode>,
     pub shell: ShellKind,
-    pub snippet_tab: SnippetKind,
+    pub example_language: ExampleLanguage,
+    pub example_call: ExampleCall,
+    pub reference: ReferencePart,
     pub launch_dialog_open: bool,
     pub launch_dir: String,
     pub picking_dir: bool,
     pub launching: bool,
-    pub launch_status: Option<String>,
     pub launch_error: Option<String>,
 }
 
@@ -493,14 +527,16 @@ impl Default for IntegrationPageState {
     fn default() -> Self {
         Self {
             selected_agent: AgentKind::Claude,
+            other_client: OtherClient::default(),
             claude_permission: Some(ClaudePermissionMode::BypassPermissions),
             shell: ShellKind::default(),
-            snippet_tab: SnippetKind::default(),
+            example_language: ExampleLanguage::default(),
+            example_call: ExampleCall::default(),
+            reference: ReferencePart::default(),
             launch_dialog_open: false,
             launch_dir: String::new(),
             picking_dir: false,
             launching: false,
-            launch_status: None,
             launch_error: None,
         }
     }
@@ -1229,10 +1265,7 @@ impl AppState {
                                     self.persist_store();
                                 }
                                 self.integration.launch_dialog_open = false;
-                                self.integration.launch_status =
-                                    Some("Started in a new PowerShell window.".to_owned());
-                                ui.toast("Agent launched")
-                                    .description("Started in a new PowerShell window.")
+                                ui.toast(t(self.lang, "Started in a new PowerShell window."))
                                     .success();
                             }
                         }

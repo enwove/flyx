@@ -17,6 +17,16 @@ export default {
     // The chat.
 
     // The integration page.
+    "Copy command": "复制命令",
+    "Any agent": "任意 Agent",
+    "the server API key": "服务器的 API 密钥",
+    "Add the model to your Continue configuration.": "在 Continue 的配置中添加该模型。",
+    "In Cursor's settings, under Models, override the OpenAI base URL and add the model.": "在 Cursor 设置的 Models 中，改写 OpenAI 的 Base URL 并添加该模型。",
+    "Cursor calls the model from its own servers: it needs an HTTPS address they can reach, not one of this machine or network.": "Cursor 从它自己的服务器调用模型：需要一个它们能访问的 HTTPS 地址，本机或局域网地址不行。",
+    "In Cline's settings, choose the API provider OpenAI Compatible.": "在 Cline 的设置中，将 API provider 选为 OpenAI Compatible。",
+    "no dashboard on the terminal, the log lines as they come": "终端里不显示仪表盘，日志逐行输出",
+    "the console opened once flyx serves: this one where there is a desktop (auto), or none": "flyx 开始服务后打开的控制台：有桌面时打开本窗口（auto），或不打开（none）",
+    "The endpoints, as JSON": "以 JSON 列出各接口",
 
     // The overview, requests, logs and settings.
 

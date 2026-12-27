@@ -17,6 +17,16 @@ export default {
     // The chat.
 
     // The integration page.
+    "Copy command": "Copiar comando",
+    "Any agent": "Cualquier agente",
+    "the server API key": "la clave de API del servidor",
+    "Add the model to your Continue configuration.": "Añade el modelo a la configuración de Continue.",
+    "In Cursor's settings, under Models, override the OpenAI base URL and add the model.": "En los ajustes de Cursor, en Models, cambia la URL base de OpenAI y añade el modelo.",
+    "Cursor calls the model from its own servers: it needs an HTTPS address they can reach, not one of this machine or network.": "Cursor llama al modelo desde sus propios servidores: necesita una dirección HTTPS a la que puedan llegar, no una de este equipo o de su red.",
+    "In Cline's settings, choose the API provider OpenAI Compatible.": "En los ajustes de Cline, elige OpenAI Compatible como proveedor de API.",
+    "no dashboard on the terminal, the log lines as they come": "sin panel en la terminal, las líneas de registro según llegan",
+    "the console opened once flyx serves: this one where there is a desktop (auto), or none": "la consola que se abre cuando flyx empieza a servir: esta si hay escritorio (auto), o ninguna (none)",
+    "The endpoints, as JSON": "Los endpoints, en JSON",
 
     // The overview, requests, logs and settings.
 

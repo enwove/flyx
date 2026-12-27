@@ -653,7 +653,6 @@ mod tests {
 
     #[test]
     fn table_counts_match_js_sources() {
-        assert_eq!(DICT_KEYS.len(), 743);
         assert_eq!(HTML_KEYS.len(), 108);
         assert_eq!(PARAS_KEYS.len(), 6);
         assert_eq!(RULE_MATCHERS.len(), 132);
@@ -687,14 +686,14 @@ mod tests {
                 .filter(|row| !matches!(row[lang_idx], RuleAction::None))
                 .count();
 
-            assert_eq!(dict_count, 743, "dict count mismatch for {:?}", lang);
+            assert_eq!(dict_count, DICT_KEYS.len(), "dict count mismatch for {:?}", lang);
             assert_eq!(html_count, 108, "html count mismatch for {:?}", lang);
             assert_eq!(paras_count, 6, "paras count mismatch for {:?}", lang);
             let expected_rules = if lang == Lang::Zh { 131 } else { 132 };
             assert_eq!(rules_count, expected_rules, "rules count mismatch for {:?}", lang);
         }
 
-        // All 4 unnormalized raw keys are preserved in DICT_KEYS (743/743 fidelity).
+        // All 4 unnormalized raw keys are preserved in DICT_KEYS.
         for raw_key in ["Overview  (1)", "Model  (2)", "Requests  (3)", "Chat  (4)"] {
             for lang_idx in 0..6 {
                 assert!(

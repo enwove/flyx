@@ -8,6 +8,7 @@ pub mod hints;
 pub mod kit;
 pub mod marks;
 pub mod markdown_view;
+pub mod rich_html;
 pub mod sidebar;
 pub mod system_strip;
 pub mod topbar;
