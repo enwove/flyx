@@ -36,6 +36,7 @@
 
 ## 最新消息
 
+- **`v0.4.3`** — 新增 Mistral 5（NemoChonk Nano 与 Flash：文本、MTP 与视觉）、以原生桌面控制台取代浏览器面板、`--auto` 按可用显存与实测数据自动选择 KV 格式与草稿器、显存装不下模型与草稿器时投机解码提速 1.8–2.5 倍、Gemma 4 提速、逐层 rank 与 4-bit LoRA、`logprobs` 与 `/v1/score`，以及更小的 Windows 单文件 `.exe`（81.8 MB）。
 - **`v0.4.2`** — 新增 Nemotron-H MoE（`Nemotron-3-Nano-30B-A3B`、Cascade-3）、CUDA 上支持 Gemma 4 E2B/E4B、4-bit `--kv nvfp4` KV 缓存（Muse Glimmer 1.5 默认开启，标准与 QSA 注意力可选）、校准最佳优先 DFlash2 草稿树、共享前缀预热会话、8–16 GB 显卡运行 Muse Q4_K、Blackwell TMA / NVFP4 / 预填充 / 归一化算子大幅提速，以及更新的 RTX 5070 Ti / 5090 调优表。
 - **`v0.4.1`** — 新增 Muse Glimmer 1.5 30B（视觉、DFlash2 与 2-bit StrataFlux）、CUDA 上支持 Gemma 4 助手草稿器及 Gemma 4 / gpt-oss / MoE 批处理解码、默认开启 FP8 KV、稠密与 MoE 卸载的 CPU Q4_K 面板混合加速、Qwen4 / Muse / Strata 算子大幅提速，以及 RTX 5070 Ti / 5090 / 4090 / H100 / A100 实测调优表。
 - **`v0.4.0`** — Gemma 4、gpt-oss-20b/120b、Inkling-2 LoRA、统一分页卸载与规划器、Qwen4/Blackwell 算子大幅提速、控制台系统监控条，以及更新的 RTX 5060 / 5060 Ti / 5090 调优表。
@@ -92,7 +93,7 @@
 
 从 [GitHub Releases](https://github.com/enwove/flyx/releases) 下载对应平台包，只需 NVIDIA 驱动（≥ 580）：
 
-- **Windows**：直接双击便携单文件 `.exe`（`flyx-0.4.2-windows-x86_64-cuda13.exe`，静态内置双后端与原生 `flyx-ui` 控制台，零磁盘解压）即可自动启动 `flyx serve` 并打开原生控制台（若 8080 端口被占会自动顺延空闲端口）。也可下载并解压 ZIP 包（`flyx-0.4.2-windows-x86_64-cuda13.zip`，另含 `bin\flyx.exe`、`bin\flyx-ui.exe` 与 C/Python 绑定）后运行 `.\bin\flyx.exe serve`。
+- **Windows**：直接双击便携单文件 `.exe`（`flyx-0.4.3-windows-x86_64-cuda13.exe`，静态内置双后端与原生 `flyx-ui` 控制台，零磁盘解压）即可自动启动 `flyx serve` 并打开原生控制台（若 8080 端口被占会自动顺延空闲端口）。也可下载并解压 ZIP 包（`flyx-0.4.3-windows-x86_64-cuda13.zip`，另含 `bin\flyx.exe`、`bin\flyx-ui.exe` 与 C/Python 绑定）后运行 `.\bin\flyx.exe serve`。
 - **Linux / WSL2**：解压发布包后运行：
 
 ```sh

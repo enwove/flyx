@@ -36,6 +36,7 @@
 
 ## 뉴스
 
+- **`v0.4.3`** — Mistral 5(NemoChonk Nano·Flash: 텍스트, MTP, 비전), 브라우저 대시보드를 대체하는 네이티브 데스크톱 콘솔, 가용 메모리와 실측값으로 K/V 형식과 드래프터를 고르는 `--auto`, 모델과 드래프터가 GPU에 다 들어가지 않을 때 투기 디코딩 1.8–2.5배 가속, Gemma 4 가속, 선형층별 rank 및 4-bit LoRA, `logprobs`와 `/v1/score`, 더 작아진 Windows `.exe`(81.8 MB).
 - **`v0.4.2`** — Nemotron-H MoE(`Nemotron-3-Nano-30B-A3B`, Cascade-3), CUDA에서 Gemma 4 E2B/E4B 지원, 4-bit `--kv nvfp4` K/V 캐시(Muse Glimmer 1.5 기본 적용, 표준 및 QSA 어텐션 옵션 지원), 보정된 최선 우선 DFlash2 드래프트 트리, 공유 프리앰블 세션, 8–16 GB GPU에서 Muse Q4_K 실행, Blackwell TMA / NVFP4 / 플래시 프리필 / 정규화 커널 대폭 가속, RTX 5070 Ti / 5090 튜닝 테이블 업데이트.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B(비전, DFlash2 및 2-bit StrataFlux), CUDA에서 Gemma 4 어시스턴트 및 Gemma 4 / gpt-oss / MoE 배치 디코딩 지원, 기본 FP8 K/V, 밀집 및 MoE 오프로드용 CPU Q4_K 패널 하이브리드, Qwen4 / Muse / Strata 커널 대폭 가속, RTX 5070 Ti / 5090 / 4090 / H100 / A100 검증 튜닝 테이블 추가.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, 통합 페이징 오프로드 및 플래너, Qwen4/Blackwell 커널 대폭 가속, 시스템 텔레메트리 바, RTX 5060 / 5060 Ti / 5090 튜닝 테이블 업데이트.
@@ -92,7 +93,7 @@ GPU별 튜닝 테이블을 적용해 5종의 GPU에서 검증한 디코딩 속�
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** 단일 `.exe`(`flyx-0.4.2-windows-x86_64-cuda13.exe` — 두 백엔드와 네이티브 `flyx-ui` 콘솔을 디스크 압축 해제 없이 직접 내장)를 더블클릭하면 `flyx serve`가 시작되고 네이티브 콘솔이 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택). 또는 ZIP(`flyx-0.4.2-windows-x86_64-cuda13.zip`, `bin\flyx.exe`, `bin\flyx-ui.exe` 및 C/Python 바인딩 포함)을 풀어 `.\bin\flyx.exe serve`를 실행할 수 있습니다.
+- **Windows:** 단일 `.exe`(`flyx-0.4.3-windows-x86_64-cuda13.exe` — 두 백엔드와 네이티브 `flyx-ui` 콘솔을 디스크 압축 해제 없이 직접 내장)를 더블클릭하면 `flyx serve`가 시작되고 네이티브 콘솔이 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택). 또는 ZIP(`flyx-0.4.3-windows-x86_64-cuda13.zip`, `bin\flyx.exe`, `bin\flyx-ui.exe` 및 C/Python 바인딩 포함)을 풀어 `.\bin\flyx.exe serve`를 실행할 수 있습니다.
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh

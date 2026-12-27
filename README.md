@@ -36,6 +36,7 @@
 
 ## News
 
+- **`v0.4.3`** — Mistral 5 (NemoChonk Nano and Flash: text, MTP & vision), a native desktop console in place of the browser dashboard, `--auto` picking the K/V format and drafters from what fits and what was measured, 1.8–2.5× faster drafted decode where a model and its drafter do not fit the card, faster Gemma 4, per-linear and 4-bit LoRA, `logprobs` & `/v1/score`, and a smaller Windows `.exe` (81.8 MB).
 - **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B on CUDA, 4-bit `--kv nvfp4` K/V cache (default on Muse Glimmer 1.5, opt-in on standard & QSA attention), calibrated best-first DFlash2 draft trees, shared-preamble sessions, Muse Q4_K on 8–16 GB GPUs, major Blackwell TMA / NVFP4 / flash-prefill / norm speedups, and updated RTX 5070 Ti / 5090 tuning tables.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (vision, DFlash2 & 2-bit StrataFlux), Gemma 4 assistant & batched Gemma 4 / gpt-oss / MoE decode on CUDA, default FP8 K/V, CPU Q4_K panel hybrid for dense & MoE offload, major Qwen4 / Muse / Strata kernel speedups, and verified tuning tables across RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, unified paged offload & planner, major Qwen4/Blackwell kernel speedups, System telemetry strip, and updated RTX 5060 / 5060 Ti / 5090 tuning tables.
@@ -93,7 +94,7 @@ Decode speed in tokens/s (`v0.4.1`, greedy, FP8 K/V), verified across five GPUs 
 
 Grab the latest release from [GitHub Releases](https://github.com/enwove/flyx/releases) — requires only an NVIDIA driver (≥ 580):
 
-- **Windows:** Double-click the single-file `.exe` (`flyx-0.4.2-windows-x86_64-cuda13.exe` — embeds both backends and the native `flyx-ui` console directly with zero file extraction). It starts `flyx serve` and opens the native console automatically (picking another free port if `8080` is busy). Or extract the ZIP (`flyx-0.4.2-windows-x86_64-cuda13.zip`, which also ships `bin\flyx.exe`, `bin\flyx-ui.exe`, and the C/Python bindings) and run `.\bin\flyx.exe serve`.
+- **Windows:** Double-click the single-file `.exe` (`flyx-0.4.3-windows-x86_64-cuda13.exe` — embeds both backends and the native `flyx-ui` console directly with zero file extraction). It starts `flyx serve` and opens the native console automatically (picking another free port if `8080` is busy). Or extract the ZIP (`flyx-0.4.3-windows-x86_64-cuda13.zip`, which also ships `bin\flyx.exe`, `bin\flyx-ui.exe`, and the C/Python bindings) and run `.\bin\flyx.exe serve`.
 - **Linux / WSL2:** Extract the tarball and run:
 
 ```sh
