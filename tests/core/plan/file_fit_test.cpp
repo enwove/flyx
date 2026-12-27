@@ -94,6 +94,10 @@ int main() {
   check(interfaces::ple_table_name("qwen4exp") == "per_layer_token_embd.weight", "Qwen4's table");
   check(interfaces::ple_table_name("qwen4") == "per_layer_token_embd.weight", "under an alias too");
   check(interfaces::ple_table_name("qwen35").empty() && interfaces::ple_table_name("nonesuch").empty(), "none else");
+  check(interfaces::canonical_architecture("qwen4moe") == "qwen4exp" &&
+            interfaces::canonical_architecture("qwen4exp") == "qwen4exp" &&
+            interfaces::canonical_architecture("nonesuch") == "nonesuch",
+        "Qwen4's other names open as qwen4exp, the name its records are kept under");
   check(table_of(kQ4kXl) == 128ull * 160003584ull / 32 * 18, "IQ4_NL's bytes: 18 a block of 32");
 
   const plan::FitRoom ram32 = machine(16303, 32, 26), ram64 = machine(16303, 64, 58);

@@ -80,5 +80,8 @@ inline const std::vector<int>& draft_tree_widths() {
 // fixed_width == 0, or models with no drafters.
 int expected_round_rows(const interfaces::Model& model, bool speculative, int fixed_width, bool adaptive,
                         bool draft_trees = false);
+// The drafts a round of drafter `d` alone is expected to verify, by the same rules (0: none).
+int expected_draft_rows(const interfaces::Model& model, int d, bool speculative, int fixed_width, bool adaptive,
+                        bool draft_trees = false);
 
 }  // namespace flyx::plan
