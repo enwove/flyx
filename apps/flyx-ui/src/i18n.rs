@@ -651,6 +651,45 @@ fn pikevm_match(prog_start: u16, prog_len: u16, input: &str) -> Option<Saves> {
 mod tests {
     use super::*;
 
+    /// The keys in the `dict` of a language's file, read apart from build.rs's parser: string
+    /// literals with a colon behind them.
+    fn dict_keys_in(js: &str) -> usize {
+        let dict = js.split_once("\n  dict: {").unwrap().1;
+        let dict = dict.split_once("\n  },").unwrap().0;
+        let mut keys = 0;
+        for line in dict.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let mut rest = line;
+            while let Some((_, open)) = rest.split_once('"') {
+                let mut escaped = false;
+                let end = open
+                    .find(|c| {
+                        let closes = c == '"' && !escaped;
+                        escaped = c == '\\' && !escaped;
+                        closes
+                    })
+                    .expect("an unclosed string");
+                rest = &open[end + 1..];
+                keys += usize::from(rest.starts_with(':'));
+            }
+        }
+        keys
+    }
+
+    #[test]
+    fn every_dictionary_line_is_read_once() {
+        let sources = [
+            include_str!("../i18n/zh.js"),
+            include_str!("../i18n/es.js"),
+            include_str!("../i18n/fr.js"),
+            include_str!("../i18n/de.js"),
+            include_str!("../i18n/ja.js"),
+            include_str!("../i18n/ko.js"),
+        ];
+        for (js, lang) in sources.into_iter().zip(Lang::ALL.iter().skip(1)) {
+            assert_eq!(DICT_KEYS.len(), dict_keys_in(js), "{lang:?}: a key twice, or one not read");
+        }
+    }
+
     #[test]
     fn every_language_has_every_key() {
         assert_eq!(RULE_MATCHERS.len(), RULE_ACTIONS.len());

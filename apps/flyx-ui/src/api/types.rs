@@ -60,28 +60,6 @@ pub struct HealthResponse {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct OpenAiModelList {
-    #[serde(default)]
-    pub object: String,
-    #[serde(default)]
-    pub data: Vec<OpenAiModelObject>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-pub struct OpenAiModelObject {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub object: String,
-    #[serde(default)]
-    pub created: i64,
-    #[serde(default)]
-    pub owned_by: String,
-    #[serde(default)]
-    pub max_model_len: u32,
-}
-
 // ============================================================================
 // 2. Telemetry Snapshot — GET /v1/telemetry?recent=N&pcie=0|1
 // ============================================================================
@@ -905,8 +883,6 @@ pub struct LoadWant {
     pub name: Option<String>,
 }
 
-pub type LoadRequest = LoadWant;
-
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct LoadStatus {
     #[serde(default)]
@@ -1374,8 +1350,6 @@ pub struct HubLoraInspectResponse {
     pub adapters: Vec<HubLoraAdapter>,
 }
 
-pub type HubLoraDetail = HubLoraInspectResponse;
-
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct HubLoraAdapter {
     #[serde(default)]
@@ -1411,8 +1385,6 @@ pub struct RequestLogResponse {
     #[serde(default)]
     pub requests: Vec<RequestLogEntry>,
 }
-
-pub type RequestsResponse = RequestLogResponse;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct RequestLogEntry {
@@ -1451,8 +1423,6 @@ pub struct RequestLogEntry {
     #[serde(default)]
     pub client_hints: Option<ClientHints>,
 }
-
-pub type RequestEntry = RequestLogEntry;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct RequestLogUsage {
@@ -1518,8 +1488,6 @@ pub struct SystemLogsResponse {
     pub missed: u64,
 }
 
-pub type LogsResponse = SystemLogsResponse;
-
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct SystemLogLine {
     #[serde(default)]
@@ -1529,8 +1497,6 @@ pub struct SystemLogLine {
     #[serde(default)]
     pub text: String,
 }
-
-pub type LogEntry = SystemLogLine;
 
 // ============================================================================
 // 7. GPU / RAM Processes — GET /v1/device/processes, POST /v1/device/close
@@ -1580,8 +1546,6 @@ pub struct DeviceProcessesSnapshot {
     #[serde(default)]
     pub apps: Vec<DeviceProcessApp>,
 }
-
-pub type DeviceProcessesResponse = DeviceProcessesSnapshot;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 pub struct DeviceProcessApp {

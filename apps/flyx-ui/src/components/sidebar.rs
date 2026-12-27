@@ -182,9 +182,9 @@ fn render_live(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
 
         ui.grid_cols(2).w_fill().gap(10).pt(8).children(|ui| {
             let decode = fmt_num(f.decode, 1);
-            figure(ui, palette, &t(lang, "Decode"), &decode, "tok/s", &t(lang, f.decode_when));
+            figure(ui, palette, &t(lang, "Decode speed"), &decode, "tok/s", &t(lang, f.decode_when));
             let prefill = fmt_num(f.prefill, 0);
-            figure(ui, palette, &t(lang, "Prefill"), &prefill, "tok/s", &t(lang, f.prefill_when));
+            figure(ui, palette, &t(lang, "Prefill speed"), &prefill, "tok/s", &t(lang, f.prefill_when));
         });
         ui.column().w_fill().pt(8).pb(12).children(|ui| {
             let (line, fill) = (palette.chart, palette.chart_fill);

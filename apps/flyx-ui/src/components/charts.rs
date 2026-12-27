@@ -4,12 +4,13 @@
 //! with axes and hover inspection, stacked VRAM/RAM memory bars and utilization
 //! meters.
 
+use crate::components::kit::dot;
 use crate::format::{MeterLevel, clock_hms, fmt_num, meter_level, nice_top};
 use crate::telemetry::MemorySplit;
 use crate::theme::FlyxPalette;
 use cpui::{
-    Color, ColorStop, FillRule, Font, GradientShape, LineCap, LineJoin, Path, Rect, Response,
-    Sizing, StrokeStyle, Ui,
+    BoxShadow, Color, ColorStop, FillRule, Font, GradientShape, LineCap, LineJoin, Path, Place,
+    Rect, Response, Sizing, StrokeStyle, Ui,
 };
 
 /// Compact sparkline (`Sidebar` 60 s and collapsed `Rail` 30 s output/s).
@@ -63,455 +64,258 @@ pub fn render_sparkline(
     })
 }
 
-/// One data series for [`render_time_chart`].
+/// One measure over time, drawn as a lane of its own in [`render_time_chart`].
 #[derive(Debug, Clone)]
 pub struct ChartSeries {
     pub label: String,
-    pub unit: String,
+    pub unit: &'static str,
     pub color: Color,
-    pub fill: Option<Color>,
-    pub dashed: bool,
-    pub secondary_axis: bool,
+    pub height: f32,
     pub min_top: f64,
     pub fixed_top: Option<f64>,
     /// Ordered `(unix_secs, value)` samples.
     pub points: Vec<(f64, f64)>,
 }
 
-/// Configuration for [`render_time_chart`].
+/// What time a [`render_time_chart`] shows, and the words at the two ends of its axis.
 #[derive(Debug, Clone)]
 pub struct TimeChartConfig {
     pub span_secs: f64,
     pub now_secs: f64,
-    pub height: f32,
-    pub gap_break_secs: f64,
-    pub left_unit: String,
-    pub right_unit: String,
-    pub span_label: String,
+    pub start_label: String,
+    pub now_label: String,
 }
 
-impl TimeChartConfig {
-    pub fn last_two_minutes(now_secs: f64, height: f32) -> Self {
-        Self {
-            span_secs: 120.0,
-            now_secs,
-            height,
-            gap_break_secs: 1.5,
-            left_unit: String::new(),
-            right_unit: String::new(),
-            span_label: "-2 min".to_owned(),
+/// A box of a canvas that time runs across, from `t0` to `t1`, and values rise in, to `top`.
+#[derive(Clone, Copy)]
+struct Plot {
+    area: Rect,
+    t0: f64,
+    t1: f64,
+    top: f64,
+    /// Samples further apart than this many seconds are not joined.
+    gap: f64,
+}
+
+impl Plot {
+    fn x(&self, t: f64) -> f32 {
+        let share = ((t - self.t0) / (self.t1 - self.t0).max(1.0)).clamp(0.0, 1.0);
+        self.area.x + share as f32 * self.area.w
+    }
+
+    fn y(&self, v: f64) -> f32 {
+        let share = (v / self.top.max(1e-9)).clamp(0.0, 1.0);
+        self.area.y + self.area.h * (1.0 - share as f32)
+    }
+
+    /// Draws `points` as a line, `(color, width, dashed)`, over an area that fades from the
+    /// first color of `fill` at the top to the second at the bottom.
+    fn draw(
+        &self,
+        p: &mut cpui::Painter<'_>,
+        points: &[(f64, f64)],
+        fill: Option<(Color, Color)>,
+        line: Option<(Color, f32, bool)>,
+    ) {
+        let shown: Vec<(f64, f64)> = points
+            .iter()
+            .copied()
+            .filter(|(t, v)| (self.t0..=self.t1).contains(t) && v.is_finite())
+            .collect();
+        let bottom = self.area.y + self.area.h;
+        for run in shown.chunk_by(|a, b| b.0 - a.0 <= self.gap) {
+            if let [(t, v)] = *run {
+                if let Some((color, ..)) = line {
+                    p.rounded(Rect::new(self.x(t) - 1.5, self.y(v) - 1.5, 3.0, 3.0), 1.5, color);
+                }
+                continue;
+            }
+            let (mut edge, mut under) = (Path::new(), Path::new());
+            for (i, &(t, v)) in run.iter().enumerate() {
+                let (x, y) = (self.x(t), self.y(v));
+                if i == 0 {
+                    edge.move_to(x, y);
+                    under.move_to(x, bottom).line_to(x, y);
+                } else {
+                    edge.line_to(x, y);
+                    under.line_to(x, y);
+                }
+            }
+            if let Some((from, to)) = fill {
+                under.line_to(self.x(run[run.len() - 1].0), bottom).close();
+                let stops = [ColorStop::new(from, 0.0), ColorStop::new(to, 1.0)];
+                let shape = GradientShape::Linear(180.0);
+                p.fill_path_gradient(&under, FillRule::NonZero, shape, &stops, self.area);
+            }
+            if let Some((color, width, dashed)) = line {
+                let dashes = [3.0f32, 3.0];
+                let style = StrokeStyle::new(width).join(LineJoin::Round);
+                let style = if dashed { style.dash(&dashes, 0.0) } else { style };
+                p.stroke_path(&edge, style, color);
+            }
+        }
+    }
+
+    /// Marks the sample of `points` nearest to `t`, ringed in the ground's color.
+    fn mark(&self, p: &mut cpui::Painter<'_>, points: &[(f64, f64)], t: f64, ink: Color, ground: Color) {
+        if let Some((nt, nv)) = nearest_point(points, t, 3.0) {
+            let (x, y) = (self.x(nt), self.y(nv));
+            p.rounded(Rect::new(x - 5.0, y - 5.0, 10.0, 10.0), 5.0, ground);
+            p.rounded(Rect::new(x - 3.0, y - 3.0, 6.0, 6.0), 3.0, ink);
         }
     }
 }
 
-/// Multi-series area/line chart with optional dual Y-axis, dashed horizontal grid,
-/// gap-aware polylines, and pointer hover inspection.
+const AXIS_WIDTH: f32 = 40.0;
+const LANE_GAP: f32 = 28.0;
+
+/// Measures over the same time, each in a lane with its own scale, under one pointer line that
+/// reads them all.
 pub fn render_time_chart(
     ui: &mut Ui<'_>,
     palette: FlyxPalette,
     cfg: &TimeChartConfig,
     series: &[ChartSeries],
     hover_t: &mut Option<f64>,
-) -> Response {
-    let has_right = series.iter().any(|s| s.secondary_axis);
-    let left_top = compute_axis_top(series.iter().filter(|s| !s.secondary_axis));
-    let right_top = if has_right {
-        compute_axis_top(series.iter().filter(|s| s.secondary_axis))
-    } else {
-        1.0
-    };
+) {
+    let (t0, t1) = (cfg.now_secs - cfg.span_secs.max(1.0), cfg.now_secs);
+    let (pad_top, pad_bottom) = (8.0f32, 22.0f32);
+    let lanes: f32 = series.iter().map(|s| s.height).sum();
+    let height = pad_top + lanes + LANE_GAP * series.len().saturating_sub(1) as f32 + pad_bottom;
 
-    let t_end = cfg.now_secs;
-    let t_start = t_end - cfg.span_secs.max(1.0);
-    let gap_break = cfg.gap_break_secs;
-    let left_unit = cfg.left_unit.clone();
-    let right_unit = cfg.right_unit.clone();
-    let span_label = cfg.span_label.clone();
-    let series_owned = series.to_vec();
-    let cur_hover = *hover_t;
-
-    let pointer = ui.input().pointer;
-    let resp = ui
-        .canvas(Sizing::FILL, cfg.height)
-        .track_pointer()
-        .paint(move |p| {
-            let (w, h) = p.size();
-            if w <= 24.0 || h <= 24.0 {
-                return;
-            }
-            let pad_l = 40.0f32;
-            let pad_r = if has_right { 40.0f32 } else { 8.0f32 };
-            let pad_t = 10.0f32;
-            let pad_b = 20.0f32;
-            let plot_w = (w - pad_l - pad_r).max(1.0);
-            let plot_h = (h - pad_t - pad_b).max(1.0);
-            let axis_font = Font::mono(10.5).tabular_nums();
-
-            // 4 dashed horizontal gridlines + solid baseline
-            let dashes = [2.0f32, 3.0];
-            for step in 0..=4 {
-                let frac = step as f32 / 4.0;
-                let y = pad_t + plot_h * frac;
-                let mut gp = Path::new();
-                gp.move_to(pad_l, y).line_to(pad_l + plot_w, y);
-                if step == 4 {
-                    p.stroke_path(&gp, StrokeStyle::new(1.0), palette.border);
-                } else {
-                    p.stroke_path(
-                        &gp,
-                        StrokeStyle::new(1.0).dash(&dashes, 0.0),
-                        palette.border,
-                    );
-                }
-
-                let left_val = left_top * (1.0 - frac as f64);
-                let l_txt = format_axis_tick(left_val, &left_unit);
-                let lw = p.measure(axis_font, &l_txt);
-                p.text(
-                    axis_font,
-                    ((pad_l - lw - 6.0).max(0.0), y - 6.0),
-                    &l_txt,
-                    palette.faint,
-                );
-
-                if has_right {
-                    let right_val = right_top * (1.0 - frac as f64);
-                    let r_txt = format_axis_tick(right_val, &right_unit);
-                    p.text(axis_font, (pad_l + plot_w + 6.0, y - 6.0), &r_txt, palette.faint);
-                }
-            }
-
-            // Bottom time axis labels
-            let bottom_y = pad_t + plot_h + 4.0;
-            p.text(axis_font, (pad_l, bottom_y), &span_label, palette.faint);
-            let now_w = p.measure(axis_font, "now");
-            p.text(
-                axis_font,
-                (pad_l + plot_w - now_w, bottom_y),
-                "now",
-                palette.faint,
-            );
-
-            // Plot series
-            let x_of = |t: f64| -> f32 {
-                let f = ((t - t_start) / (t_end - t_start)).clamp(0.0, 1.0) as f32;
-                pad_l + f * plot_w
-            };
-            let y_of = |v: f64, top: f64| -> f32 {
-                let f = (v / top.max(1e-9)).clamp(0.0, 1.0) as f32;
-                pad_t + plot_h * (1.0 - f)
-            };
-
-            for s in &series_owned {
-                let top = if s.secondary_axis { right_top } else { left_top };
-                let visible: Vec<(f64, f64)> = s
-                    .points
-                    .iter()
-                    .copied()
-                    .filter(|(t, v)| *t >= t_start && *t <= t_end && v.is_finite())
-                    .collect();
-                if visible.is_empty() {
-                    continue;
-                }
-
-                // Split into continuous runs separated by gaps > gap_break
-                let mut run_start = 0usize;
-                while run_start < visible.len() {
-                    let mut run_end = run_start + 1;
-                    while run_end < visible.len()
-                        && (visible[run_end].0 - visible[run_end - 1].0) <= gap_break
-                    {
-                        run_end += 1;
-                    }
-                    let run = &visible[run_start..run_end];
-                    if run.len() == 1 {
-                        let cx = x_of(run[0].0);
-                        let cy = y_of(run[0].1, top);
-                        p.rounded(Rect::new(cx - 2.25, cy - 2.25, 4.5, 4.5), 2.25, s.color);
-                    } else {
-                        let mut line_p = Path::new();
-                        let mut fill_p = Path::new();
-                        let base_y = pad_t + plot_h;
-                        for (idx, &(t, v)) in run.iter().enumerate() {
-                            let x = x_of(t);
-                            let y = y_of(v, top);
-                            if idx == 0 {
-                                line_p.move_to(x, y);
-                                fill_p.move_to(x, base_y);
-                                fill_p.line_to(x, y);
-                            } else {
-                                line_p.line_to(x, y);
-                                fill_p.line_to(x, y);
-                            }
-                        }
-                        if let Some(fill_c) = s.fill
-                            && let Some(last) = run.last()
-                        {
-                            let last_x = x_of(last.0);
-                            fill_p.line_to(last_x, base_y);
-                            fill_p.close();
-                            p.fill_path(&fill_p, FillRule::NonZero, fill_c);
-                        }
-                        let dash_arr = [4.0f32, 3.0];
-                        let style = if s.dashed {
-                            StrokeStyle::new(1.5)
-                                .join(LineJoin::Round)
-                                .dash(&dash_arr, 0.0)
-                        } else {
-                            StrokeStyle::new(1.75)
-                                .cap(LineCap::Round)
-                                .join(LineJoin::Round)
-                        };
-                        p.stroke_path(&line_p, style, s.color);
-                    }
-                    run_start = run_end;
-                }
-            }
-
-            // Hover vertical hairline & ringed dots
-            if let Some(ht) = cur_hover
-                && ht >= t_start
-                && ht <= t_end
-            {
-                let hx = x_of(ht);
-                p.line((hx, pad_t), (hx, pad_t + plot_h), 1.0, palette.faint);
-                for s in &series_owned {
-                    let top = if s.secondary_axis { right_top } else { left_top };
-                    if let Some((nt, nv)) = nearest_point(&s.points, ht, 3.0) {
-                        let nx = x_of(nt);
-                        let ny = y_of(nv, top);
-                        p.rounded(
-                            Rect::new(nx - 3.5, ny - 3.5, 7.0, 7.0),
-                            3.5,
-                            palette.surface,
-                        );
-                        p.rounded(Rect::new(nx - 2.5, ny - 2.5, 5.0, 5.0), 2.5, s.color);
-                    }
-                }
-            }
-        });
-
-    // Update hover timestamp and dynamic tooltip when hovered
-    let rect = resp.rect();
-    if resp.hovered() && rect.w > 48.0
-        && let Some((px, _)) = pointer
-    {
-        let pad_l = 40.0f32;
-        let pad_r = if has_right { 40.0f32 } else { 8.0f32 };
-        let plot_w = (rect.w - pad_l - pad_r).max(1.0);
-        let rel = ((px - rect.x - pad_l) / plot_w).clamp(0.0, 1.0) as f64;
-        let target_t = t_start + rel * (t_end - t_start);
-        *hover_t = Some(target_t);
-
-        let mut tip_parts = vec![clock_hms(target_t)];
-        for s in series {
-            if let Some((_, val)) = nearest_point(&s.points, target_t, 3.0) {
-                let num = fmt_num(Some(val), if val >= 100.0 { 0 } else { 1 });
-                if s.unit.is_empty() {
-                    tip_parts.push(format!("{} {}", s.label, num));
-                } else {
-                    tip_parts.push(format!("{} {} {}", s.label, num, s.unit));
-                }
-            }
+    let (drawn, words) = (series.to_vec(), cfg.clone());
+    let hovered = *hover_t;
+    let resp = ui.canvas(Sizing::FILL, height).track_pointer().paint(move |p| {
+        let w = p.size().0 - AXIS_WIDTH;
+        if w <= 24.0 {
+            return;
         }
-        ui.tooltip(&resp, tip_parts.join("  ·  "));
-    } else if !resp.hovered() {
-        *hover_t = None;
-    }
+        let font = Font::ui(11.0).tabular_nums();
+        let mut y = pad_top;
+        for s in &drawn {
+            let plot = Plot {
+                area: Rect::new(AXIS_WIDTH, y, w, s.height),
+                t0,
+                t1,
+                top: compute_axis_top(s),
+                gap: 1.5,
+            };
+            let steps = if s.height > 96.0 { 2 } else { 1 };
+            for step in 0..=steps {
+                let share = step as f32 / steps as f32;
+                let line = (y + s.height * share).round() + 0.5;
+                p.line((AXIS_WIDTH, line), (AXIS_WIDTH + w, line), 1.0, palette.border);
+                let tick = format_axis_tick(plot.top * f64::from(1.0 - share), s.unit);
+                let at = AXIS_WIDTH - 10.0 - p.measure(font, &tick);
+                p.text(font, (at, line - 7.0), &tick, palette.faint);
+            }
+            let fill = (s.color.alpha(0.18), s.color.alpha(0.02));
+            plot.draw(p, &s.points, Some(fill), Some((s.color, 1.5, false)));
+            if let Some(t) = hovered {
+                let x = plot.x(t).round() + 0.5;
+                p.line((x, y), (x, y + s.height), 1.0, palette.faint.alpha(0.6));
+                plot.mark(p, &s.points, t, s.color, palette.surface);
+            }
+            y += s.height + LANE_GAP;
+        }
+        let below = p.size().1 - 14.0;
+        p.text(font, (AXIS_WIDTH, below), &words.start_label, palette.faint);
+        let end = AXIS_WIDTH + w - p.measure(font, &words.now_label);
+        p.text(font, (end, below), &words.now_label, palette.faint);
+    });
 
-    resp
+    let rect = resp.rect();
+    *hover_t = ui
+        .input()
+        .pointer
+        .filter(|_| resp.hovered() && rect.w > AXIS_WIDTH + 24.0)
+        .map(|(x, _)| (x - rect.x - AXIS_WIDTH) / (rect.w - AXIS_WIDTH))
+        .filter(|share| (0.0..=1.0).contains(share))
+        .map(|share| t0 + f64::from(share) * (t1 - t0))
+        // The line stands on the sample it reads.
+        .map(|t| series.iter().find_map(|s| nearest_point(&s.points, t, 3.0)).map_or(t, |at| at.0));
+    if let Some(t) = *hover_t {
+        render_readout(ui, palette, rect, t, (t - t0) / (t1 - t0), series);
+    }
 }
 
-/// Compact tile spark-area chart matching `SystemStrip` (`charts.js::drawTile`).
-#[allow(clippy::too_many_arguments)]
-pub fn render_system_tile_chart(
+/// What the lanes read at `t`, on a card beside the pointer line.
+fn render_readout(
+    ui: &mut Ui<'_>,
+    p: FlyxPalette,
+    chart: Rect,
+    t: f64,
+    share: f64,
+    series: &[ChartSeries],
+) {
+    const WIDTH: f32 = 196.0;
+    let line = chart.x + AXIS_WIDTH + share as f32 * (chart.w - AXIS_WIDTH);
+    let left = if share > 0.5 { line - WIDTH - 14.0 } else { line + 14.0 };
+    ui.overlay(Place::At(left, chart.y + 8.0))
+        .w(WIDTH)
+        .px(12)
+        .py(10)
+        .gap(6)
+        .rounded(10)
+        .bg(p.surface)
+        .border(1, p.border)
+        .box_shadow(BoxShadow::new(16, p.text.alpha(0.10)).offset(0, 4))
+        .children(|ui| {
+            ui.text(clock_hms(t)).text_size(11.5).tabular_nums(true).text_color(p.faint);
+            for s in series {
+                let value = nearest_point(&s.points, t, 3.0).map(|(_, v)| v);
+                let decimals = if value.is_some_and(|v| v >= 10.0 || v == 0.0) { 0 } else { 2 };
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    dot(ui, 7.0, s.color);
+                    ui.text(&s.label).text_size(12).muted().truncate();
+                    ui.spacer();
+                    let value = format!("{}{}", fmt_num(value, decimals), s.unit);
+                    ui.text(value).text_size(12.5).font_medium().tabular_nums(true);
+                });
+            }
+        });
+}
+
+/// What a small chart of the machine draws: all of it, its share that is flyx's as an area, and
+/// a second measure as a dashed line.
+pub struct TileChart<'a> {
+    pub all: &'a [(f64, f64)],
+    pub own: Option<&'a [(f64, f64)]>,
+    pub second: Option<&'a [(f64, f64)]>,
+    pub top: f64,
+}
+
+pub fn render_tile_chart(
     ui: &mut Ui<'_>,
     palette: FlyxPalette,
-    primary: &[(f64, f64)],
-    own: Option<&[(f64, f64)]>,
-    secondary_dashed: Option<&[(f64, f64)]>,
-    top: f64,
-    t_start: f64,
-    t_end: f64,
+    chart: &TileChart<'_>,
+    (t0, t1): (f64, f64),
     height: f32,
     hover_t: Option<f64>,
 ) -> Response {
-    let primary_vec = primary.to_vec();
-    let own_vec = own.map(|s| s.to_vec());
-    let sec_vec = secondary_dashed.map(|s| s.to_vec());
-    let safe_top = top.max(1e-6);
-
-    ui.canvas(Sizing::FILL, height)
-        .track_pointer()
-        .paint(move |p| {
-            let (w, h) = p.size();
-            if w <= 2.0 || h <= 2.0 {
-                return;
-            }
-            let span = (t_end - t_start).max(1.0);
-            let x_of = |t: f64| -> f32 { (((t - t_start) / span).clamp(0.0, 1.0) as f32) * w };
-            let y_of = |v: f64| -> f32 {
-                let frac = (v / safe_top).clamp(0.0, 1.0) as f32;
-                (h - 1.0) * (1.0 - frac) + 1.0
-            };
-
-            // Top hairline
-            p.line((0.0, 0.5), (w, 0.5), 1.0, palette.chart.alpha(0.35));
-
-            // Whole-machine gradient area + primary solid line
-            draw_tile_runs(
-                p,
-                &primary_vec,
-                t_start,
-                t_end,
-                h,
-                &x_of,
-                &y_of,
-                Some(FillMode::Gradient(
-                    palette.chart.alpha(0.22),
-                    palette.chart.alpha(0.02),
-                )),
-                Some((palette.chart, 1.5, false)),
-            );
-
-            // FLYX own deeper solid fill
-            if let Some(ref own_pts) = own_vec {
-                draw_tile_runs(
-                    p,
-                    own_pts,
-                    t_start,
-                    t_end,
-                    h,
-                    &x_of,
-                    &y_of,
-                    Some(FillMode::Solid(palette.chart.alpha(0.30))),
-                    None,
-                );
-            }
-
-            // Secondary dashed line (disk write / PCIe D2H)
-            if let Some(ref sec_pts) = sec_vec {
-                draw_tile_runs(
-                    p,
-                    sec_pts,
-                    t_start,
-                    t_end,
-                    h,
-                    &x_of,
-                    &y_of,
-                    None,
-                    Some((palette.chart.alpha(0.90), 1.25, true)),
-                );
-            }
-
-            // Synchronized hover cursor
-            if let Some(ht) = hover_t
-                && ht >= t_start
-                && ht <= t_end
-            {
-                let hx = x_of(ht);
-                p.line((hx, 0.0), (hx, h), 1.0, palette.faint);
-                if let Some((nt, nv)) = nearest_point(&primary_vec, ht, 3.0) {
-                    let nx = x_of(nt);
-                    let ny = y_of(nv);
-                    p.rounded(
-                        Rect::new(nx - 3.5, ny - 3.5, 7.0, 7.0),
-                        3.5,
-                        palette.surface,
-                    );
-                    p.rounded(
-                        Rect::new(nx - 2.5, ny - 2.5, 5.0, 5.0),
-                        2.5,
-                        palette.chart,
-                    );
-                }
-            }
-        })
-}
-
-enum FillMode {
-    Solid(Color),
-    Gradient(Color, Color),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tile_runs(
-    p: &mut cpui::Painter<'_>,
-    pts: &[(f64, f64)],
-    t_start: f64,
-    t_end: f64,
-    h: f32,
-    x_of: &impl Fn(f64) -> f32,
-    y_of: &impl Fn(f64) -> f32,
-    fill: Option<FillMode>,
-    stroke: Option<(Color, f32, bool)>,
-) {
-    let vis: Vec<(f64, f64)> = pts
-        .iter()
-        .copied()
-        .filter(|(t, v)| *t >= t_start && *t <= t_end && v.is_finite())
-        .collect();
-    let mut i = 0;
-    while i < vis.len() {
-        let mut j = i + 1;
-        while j < vis.len() && (vis[j].0 - vis[j - 1].0) <= 2.5 {
-            j += 1;
+    let all = chart.all.to_vec();
+    let own = chart.own.map(<[_]>::to_vec);
+    let second = chart.second.map(<[_]>::to_vec);
+    let top = chart.top;
+    ui.canvas(Sizing::FILL, height).track_pointer().paint(move |p| {
+        let (w, h) = p.size();
+        let area = Rect::new(0.0, 2.0, w, (h - 3.0).max(1.0));
+        let plot = Plot { area, t0, t1, top, gap: 2.5 };
+        let ink = palette.chart;
+        p.line((0.0, h - 0.5), (w, h - 0.5), 1.0, palette.border);
+        plot.draw(p, &all, Some((ink.alpha(0.16), ink.alpha(0.02))), Some((ink, 1.25, false)));
+        if let Some(own) = &own {
+            plot.draw(p, own, Some((ink.alpha(0.28), ink.alpha(0.28))), None);
         }
-        let run = &vis[i..j];
-        if run.len() == 1 {
-            if let Some((col, _, _)) = stroke {
-                let x = x_of(run[0].0);
-                let y = y_of(run[0].1);
-                p.rect(Rect::new(x, y, 1.5, (h - y).max(1.5)), col);
-            }
-        } else {
-            let mut lp = Path::new();
-            let mut fp = Path::new();
-            for (k, &(t, v)) in run.iter().enumerate() {
-                let x = x_of(t);
-                let y = y_of(v);
-                if k == 0 {
-                    lp.move_to(x, y);
-                    fp.move_to(x, h);
-                    fp.line_to(x, y);
-                } else {
-                    lp.line_to(x, y);
-                    fp.line_to(x, y);
-                }
-            }
-            if let Some(ref fm) = fill
-                && let Some(last) = run.last()
-            {
-                let lx = x_of(last.0);
-                fp.line_to(lx, h);
-                fp.close();
-                match *fm {
-                    FillMode::Solid(c) => p.fill_path(&fp, FillRule::NonZero, c),
-                    FillMode::Gradient(top_c, bot_c) => {
-                        let bounds = Rect::new(0.0, 0.0, p.size().0, h);
-                        let stops = [ColorStop::new(top_c, 0.0), ColorStop::new(bot_c, 1.0)];
-                        p.fill_path_gradient(
-                            &fp,
-                            FillRule::NonZero,
-                            GradientShape::Linear(180.0),
-                            &stops,
-                            bounds,
-                        );
-                    }
-                }
-            }
-            if let Some((col, width, dashed)) = stroke {
-                let dash_arr = [3.0f32, 3.0];
-                let style = if dashed {
-                    StrokeStyle::new(width).dash(&dash_arr, 0.0)
-                } else {
-                    StrokeStyle::new(width).join(LineJoin::Round)
-                };
-                p.stroke_path(&lp, style, col);
-            }
+        if let Some(second) = &second {
+            plot.draw(p, second, None, Some((ink.alpha(0.8), 1.25, true)));
         }
-        i = j;
-    }
+        if let Some(t) = hover_t {
+            let x = plot.x(t).round() + 0.5;
+            p.line((x, 0.0), (x, h), 1.0, palette.faint.alpha(0.6));
+            plot.mark(p, &all, t, ink, palette.surface);
+        }
+    })
 }
 
 /// Segmented stacked bar for VRAM or RAM (`FLYX own` + `others` + free track).
@@ -587,25 +391,9 @@ pub fn render_meter(
     })
 }
 
-fn compute_axis_top<'a>(iter: impl Iterator<Item = &'a ChartSeries>) -> f64 {
-    let mut raw_max = 0.0f64;
-    let mut floor = 1.0f64;
-    let mut fixed: Option<f64> = None;
-    for s in iter {
-        if let Some(f) = s.fixed_top {
-            fixed = Some(fixed.map_or(f, |cur| cur.max(f)));
-        }
-        floor = floor.max(s.min_top);
-        for &(_, v) in &s.points {
-            if v.is_finite() && v > raw_max {
-                raw_max = v;
-            }
-        }
-    }
-    if let Some(f) = fixed {
-        return f.max(1.0);
-    }
-    nice_top(raw_max * 1.08, floor)
+fn compute_axis_top(s: &ChartSeries) -> f64 {
+    let highest = s.points.iter().map(|&(_, v)| v).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    s.fixed_top.unwrap_or_else(|| nice_top(highest * 1.08, s.min_top.max(1.0)))
 }
 
 fn format_axis_tick(v: f64, unit: &str) -> String {

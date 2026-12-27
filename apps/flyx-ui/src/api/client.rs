@@ -245,10 +245,6 @@ impl ApiClient {
         Err(extract_error_from_response(status, retry_after, &body_text))
     }
 
-    pub fn list_models(&self) -> Result<OpenAiModelList, ApiError> {
-        self.get_json(&self.fast_agent, "/v1/models")
-    }
-
     // ---- Telemetry ----
 
     pub fn telemetry(&self, recent: u32, pcie: bool) -> Result<TelemetrySnapshot, ApiError> {
@@ -257,10 +253,6 @@ impl ApiClient {
     }
 
     // ---- Model lifecycle ----
-
-    pub fn load_status(&self) -> Result<LoadStatus, ApiError> {
-        self.get_json(&self.fast_agent, "/v1/load")
-    }
 
     pub fn load_model(&self, want: &LoadWant) -> Result<LoadStatus, ApiError> {
         self.post_json(&self.slow_agent, "/v1/load", want)

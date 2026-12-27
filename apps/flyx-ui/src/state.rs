@@ -148,8 +148,7 @@ pub enum ConfirmAction {
 #[derive(Debug, Default)]
 pub struct OverviewState {
     pub system_hover_t: Option<f64>,
-    pub throughput_hover_t: Option<f64>,
-    pub spec_hover_t: Option<f64>,
+    pub chart_hover_t: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -345,6 +344,7 @@ pub struct ChatPageState {
 pub enum RequestReaderTab {
     #[default]
     Conversation,
+    Details,
     RequestJson,
     ResponseJson,
 }
@@ -364,8 +364,9 @@ pub struct RequestsPageState {
 pub enum LogLevelFilter {
     #[default]
     All,
-    Error,
+    Info,
     Warn,
+    Error,
 }
 
 #[derive(Debug)]
@@ -378,7 +379,6 @@ pub struct LogsPageState {
     pub level_filter: LogLevelFilter,
     pub search: String,
     pub paused: bool,
-    pub stick_to_end: bool,
 }
 
 impl Default for LogsPageState {
@@ -392,7 +392,6 @@ impl Default for LogsPageState {
             level_filter: LogLevelFilter::All,
             search: String::new(),
             paused: false,
-            stick_to_end: true,
         }
     }
 }
@@ -577,8 +576,8 @@ pub struct AppState {
     pub offline: bool,
     pub auth_required: bool,
     pub notice: Option<ConnectionNotice>,
-    pub status_banner: Option<String>,
-
+    /// The notice was read and closed; the next one shows again.
+    pub notice_closed: bool,
     // VRAM / RAM process inspector modal
     pub vram_modal_kind: Option<DeviceMemKind>,
     pub vram_apps: Option<DeviceProcessesSnapshot>,
@@ -692,7 +691,7 @@ impl AppState {
             offline: false,
             auth_required: false,
             notice: None,
-            status_banner: None,
+            notice_closed: false,
             vram_modal_kind: None,
             vram_apps: None,
             vram_loading: false,
@@ -908,6 +907,7 @@ impl AppState {
                 UiEvent::Telemetry { snapshot, derived } => {
                     self.offline = false;
                     self.auth_required = false;
+                    self.server_spawn_status = None;
                     self.history.push(&snapshot, &derived);
                     self.last_poll_delta = derived;
 
@@ -961,6 +961,7 @@ impl AppState {
                         }
                     }
                     self.notice = notice;
+                    self.notice_closed = false;
                 }
 
                 UiEvent::RequestsUpdated(poll_state) => {

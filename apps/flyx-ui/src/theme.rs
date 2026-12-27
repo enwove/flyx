@@ -208,16 +208,6 @@ impl FlyxPalette {
         if is_dark { Self::dark() } else { Self::light() }
     }
 
-    /// Resolves the active palette from `ThemeMode` and the resolved `cpui` dark state
-    /// (`ui.theme().is_dark()`).
-    pub const fn resolve(mode: ThemeMode, resolved_dark: bool) -> Self {
-        match mode {
-            ThemeMode::Light => Self::light(),
-            ThemeMode::Dark => Self::dark(),
-            ThemeMode::System => Self::for_dark(resolved_dark),
-        }
-    }
-
     /// Reads the active FLYX palette directly from `ui.theme().is_dark()`.
     pub fn from_ui(ui: &cpui::Ui<'_>) -> Self {
         Self::for_dark(ui.theme().is_dark())
@@ -240,10 +230,6 @@ impl FlyxPalette {
         self.info.alpha(0.10)
     }
 
-    pub const fn hint_ok_border(&self) -> Color {
-        self.accent.alpha(0.28)
-    }
-
     pub const fn hint_warn_bg(&self) -> Color {
         self.warn_tone.alpha(0.10)
     }
@@ -252,13 +238,6 @@ impl FlyxPalette {
         self.bad.alpha(0.05)
     }
 
-    pub const fn hint_bad_border(&self) -> Color {
-        self.bad.alpha(0.26)
-    }
-
-    pub const fn error_row_bg(&self) -> Color {
-        self.bad.alpha(0.04)
-    }
 }
 
 /// The console's fonts: Inter, and the system's for what it lacks and for code.
@@ -374,13 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn theme_mode_cycle_and_resolve() {
+    fn theme_mode_cycles() {
         assert_eq!(ThemeMode::System.next(), ThemeMode::Light);
         assert_eq!(ThemeMode::Light.next(), ThemeMode::Dark);
         assert_eq!(ThemeMode::Dark.next(), ThemeMode::System);
-        assert!(!FlyxPalette::resolve(ThemeMode::Light, true).is_dark);
-        assert!(FlyxPalette::resolve(ThemeMode::Dark, false).is_dark);
-        assert!(FlyxPalette::resolve(ThemeMode::System, true).is_dark);
-        assert!(!FlyxPalette::resolve(ThemeMode::System, false).is_dark);
     }
 }

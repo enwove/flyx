@@ -1,19 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Server & native console settings page:
-//! - Network Access (`GET/POST /v1/settings/network`: LAN access, remote management, listen URLs)
-//! - Startup (`GET/POST /v1/settings/startup`: load last model on startup)
-//! - Native Console Preferences (Server URL + Reconnect, Client API Key, Appearance,
-//!   Language, `ui.json` path, and app/server metadata)
+//! The Settings page: what the server keeps (`/v1/settings/network` and `/startup`) and what this
+//! window keeps in `ui.json`, a row each.
 
 use crate::api::types::{NetworkSettings, StartupSettings, UpdateNetworkSettingsRequest};
 use crate::api::worker::WorkerCommand;
+use crate::components::kit::{on_well, panel, panel_head};
 use crate::format::secs;
 use crate::i18n::{Lang, t, t_err};
-use crate::state::AppState;
-use crate::storage::{DEFAULT_SERVER_URL, config_file_path};
+use crate::state::{AppState, SettingsPageState};
+use crate::storage::{DEFAULT_SERVER_URL, OnClose, config_file_path};
 use crate::theme::{FlyxPalette, ThemeMode};
-use cpui::{IconName, Ui};
+use cpui::{Align, Color, IconName, Ui};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 thread_local! {
@@ -58,22 +57,26 @@ pub fn remote_manage_status(net: &NetworkSettings) -> (bool, &'static str) {
     (effective, msg)
 }
 
-pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
+/// What the controls asked for, carried out once the page is drawn.
+#[derive(Default)]
+struct Asked {
+    refresh: bool,
+    network: Option<UpdateNetworkSettingsRequest>,
+    startup: Option<StartupSettings>,
+    url: Option<String>,
+    key: Option<String>,
+    theme: Option<ThemeMode>,
+    lang: Option<Lang>,
+    on_close: Option<OnClose>,
+    stop_server: bool,
+}
 
-    // Auto-fetch on first mount or if server restarted (started_at changed)
-    let current_started_at = state.telemetry.as_ref().map(|tm| tm.server.started_at);
-    let server_restarted = LAST_SERVER_STARTED_AT.with(|cell| {
-        let prev = cell.get();
-        if current_started_at != prev {
-            cell.set(current_started_at);
-            prev.is_some() && current_started_at.is_some()
-        } else {
-            false
-        }
-    });
-    if (!state.settings.loaded_once || server_restarted)
+pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
+    // Read on the first visit, and again once the server has restarted.
+    let started_at = state.telemetry.as_ref().map(|tm| tm.server.started_at);
+    let before = LAST_SERVER_STARTED_AT.replace(started_at);
+    let restarted = before.is_some() && started_at.is_some() && before != started_at;
+    if (!state.settings.loaded_once || restarted)
         && !state.settings.network_loading
         && !state.settings.startup_loading
         && !state.offline
@@ -82,675 +85,354 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         state.refresh_settings();
     }
 
-    let mut refresh_all = false;
-    let mut update_network: Option<UpdateNetworkSettingsRequest> = None;
-    let mut update_startup: Option<StartupSettings> = None;
-    let mut apply_url: Option<String> = None;
-    let mut apply_key: Option<String> = None;
-    let mut chosen_theme: Option<ThemeMode> = None;
-    let mut chosen_lang: Option<Lang> = None;
-    let mut stop_local_server = false;
-
-    ui.column().w_fill().max_w(880).gap(16).children(|ui| {
-        // 1. Network Access Card
-        render_network_card(
-            ui,
-            palette,
-            lang,
-            state,
-            &mut refresh_all,
-            &mut update_network,
-        );
-
-        // 2. Startup Card
-        render_startup_card(
-            ui,
-            palette,
-            lang,
-            state,
-            &mut refresh_all,
-            &mut update_startup,
-        );
-
-        // 3. Native Console Preferences Card
-        render_console_preferences_card(
-            ui,
-            palette,
-            lang,
-            state,
-            &mut apply_url,
-            &mut apply_key,
-            &mut chosen_theme,
-            &mut chosen_lang,
-            &mut stop_local_server,
-        );
+    let mut asked = Asked::default();
+    ui.column().w_fill().gap(16).children(|ui| {
+        render_server(ui, state, &mut asked);
+        render_app(ui, state, &mut asked);
+        render_versions(ui, state);
     });
 
-    if refresh_all {
+    if asked.refresh {
         state.refresh_settings();
     }
-    if let Some(req) = update_network {
+    if let Some(request) = asked.network {
         state.settings.network_saving = true;
         state.settings.network_error = None;
-        state.send_cmd(WorkerCommand::UpdateNetworkSettings(req));
+        state.send_cmd(WorkerCommand::UpdateNetworkSettings(request));
     }
-    if let Some(req) = update_startup {
+    if let Some(request) = asked.startup {
         state.settings.startup_saving = true;
         state.settings.startup_error = None;
-        state.send_cmd(WorkerCommand::UpdateStartupSettings(req));
+        state.send_cmd(WorkerCommand::UpdateStartupSettings(request));
     }
-    if let Some(url) = apply_url {
+    if let Some(url) = asked.url {
         state.apply_server_url(url);
-        ui.toast(t(lang, "Reconnecting to server"));
     }
-    if let Some(key) = apply_key {
-        let cleared = key.trim().is_empty();
+    if let Some(key) = asked.key {
         state.apply_api_key(key);
-        ui.toast(if cleared {
-            t(lang, "Cleared API key")
-        } else {
-            t(lang, "Applied API key for this session")
-        });
     }
-    if let Some(mode) = chosen_theme {
+    if let Some(mode) = asked.theme {
         state.set_theme_mode(mode);
         ui.set_appearance(mode.to_appearance());
     }
-    if let Some(new_lang) = chosen_lang {
-        state.set_lang(new_lang);
+    if let Some(lang) = asked.lang {
+        state.set_lang(lang);
     }
-    if stop_local_server {
-        state.stop_local_server_requested = true;
+    if let Some(way) = asked.on_close {
+        state.store.on_close = way;
+        state.persist_store();
     }
+    state.stop_local_server_requested |= asked.stop_server;
 }
 
-fn render_network_card(
+/// The room of a control with a text field.
+const FIELD_WIDTH: f32 = 440.0;
+
+fn rule(ui: &mut Ui<'_>) {
+    let color = FlyxPalette::from_ui(ui).border;
+    ui.column().w_fill().h(1).bg(color).children(|_| {});
+}
+
+/// One setting: its name and what there is to say of it, and its control at the right.
+fn setting(
     ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    state: &AppState,
-    refresh_all: &mut bool,
-    update_network: &mut Option<UpdateNetworkSettingsRequest>,
+    name: &str,
+    said: &[(Color, &str)],
+    control: impl FnOnce(&mut Ui<'_>),
 ) {
-    let busy = state.settings.network_loading || state.settings.network_saving;
+    ui.row().w_fill().py(16).gap(40).items_center().children(|ui| {
+        name_of(ui, name, said);
+        ui.row().layout_priority(1.0).children(control);
+    });
+}
 
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .p(16)
-        .gap(12)
-        .children(|ui| {
-            // Card header
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Globe)
-                            .size(18)
-                            .text_color(palette.accent);
-                        ui.heading(t(lang, "LAN access"));
-                        if let Some(ref net) = state.settings.network {
-                            if net.serving_lan {
-                                ui.badge(t(lang, "Serving LAN")).success();
-                            } else {
-                                ui.badge(t(lang, "Localhost only"));
-                            }
-                        }
-                    });
-                    if ui
-                        .button(t(lang, "Refresh"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .loading(state.settings.network_loading)
-                        .clicked()
-                    {
-                        *refresh_all = true;
-                    }
-                });
-
-            if let Some(ref err) = state.settings.network_error {
-                ui.alert(t_err(lang, err)).danger();
-            }
-
-            let Some(ref net) = state.settings.network else {
-                if state.settings.network_loading {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.spinner().size(14);
-                        ui.text(t(lang, "Loading network settings…")).text_sm().muted();
-                    });
-                } else {
-                    ui.text(t(
-                        lang,
-                        "Connect to flyx-server to view and change network settings.",
-                    ))
-                    .text_sm()
-                    .muted();
-                }
-                return;
-            };
-
-            if let Some(ref serr) = net.settings_error
-                && !serr.is_empty()
-            {
-                ui.alert(t_err(lang, serr)).warning();
-            }
-
-            // Switch 1: LAN access (pessimistic toggle)
-            let locked = net.host_from_cli;
-            let lan_current = if locked {
-                net.serving_lan
-            } else {
-                net.lan_access
-            };
-            let mut lan_val = lan_current;
-            let lan_label = if locked {
-                t(lang, "Serve on local network").into_owned()
-            } else {
-                format!("{} (0.0.0.0)", t(lang, "Serve on local network"))
-            };
-            if ui
-                .switch(&mut lan_val, lan_label)
-                .disabled(busy || locked)
-                .changed()
-                && lan_val != lan_current
-            {
-                *update_network = Some(UpdateNetworkSettingsRequest {
-                    lan_access: Some(lan_val),
-                    remote_manage: None,
-                });
-            }
-
-            if net.restart_required {
-                ui.alert(t(
-                    lang,
-                    "Saved. Close and reopen flyx to apply this change.",
-                ))
-                .warning();
-            } else {
-                let lan_status = if locked {
-                    "The --host flag controls this launch."
-                } else {
-                    "Restart flyx to apply changes."
-                };
-                ui.text(t(lang, lan_status)).text_sm().muted().w_fill();
-            }
-
-            ui.text(t(
-                lang,
-                "Devices that can reach this PC can use the API. Set FLYX_API_KEY or --api-key to require a key.",
-            ))
-            .text_sm()
-            .muted()
-            .w_fill();
-
-            ui.separator();
-
-            // Switch 2: Remote management (immediate effect)
-            ui.text(t(lang, "LAN dashboard & management"))
-                .font_semibold()
-                .text_size(14.5);
-
-            let auth_locked = net.no_auth_from_cli || net.api_key_set;
-            let mut remote_val = net.remote_manage;
-            if ui
-                .switch(
-                    &mut remote_val,
-                    t(lang, "Allow LAN management without an API key"),
-                )
-                .disabled(busy || auth_locked)
-                .changed()
-                && remote_val != net.remote_manage
-            {
-                *update_network = Some(UpdateNetworkSettingsRequest {
-                    lan_access: None,
-                    remote_manage: Some(remote_val),
-                });
-            }
-
-            let (remote_effective, remote_msg) = remote_manage_status(net);
-            if remote_effective && !net.no_auth_from_cli && !net.api_key_set {
-                ui.alert(t(lang, remote_msg)).warning();
-            } else {
-                ui.text(t(lang, remote_msg)).text_sm().muted().w_fill();
-            }
-
-            ui.separator();
-
-            // Active API address & copyable LAN URLs
-            ui.text(t(lang, "Active API address"))
-                .font_semibold()
-                .text_size(14.5);
-            ui.row().gap(6).items_center().children(|ui| {
-                ui.text(t(lang, "Listening on")).text_sm().muted();
-                ui.text(format_listen_addr(&net.listen_host, net.port))
-                    .mono()
-                    .text_size(12.5)
-                    .font_medium()
-                    .selectable();
-            });
-
-            let urls = effective_api_urls(net);
-            ui.column().w_fill().gap(6).children(|ui| {
-                for url in &urls {
-                    ui.key(("lan-url", url), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .px(10)
-                            .py(6)
-                            .bg(palette.bg)
-                            .border(1, palette.border)
-                            .rounded(6)
-                            .justify_between()
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(url)
-                                    .mono()
-                                    .text_size(12.5)
-                                    .w_fill()
-                                    .selectable();
-                                if ui
-                                    .button(t(lang, "Copy"))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Copy)
-                                    .clicked()
-                                {
-                                    ui.copy_text(url);
-                                    ui.toast(t(lang, "Copied"));
-                                }
-                            });
-                    });
-                }
-            });
+/// A [`setting`] with a text field, which goes under the name where the page is narrow.
+fn field_setting(
+    ui: &mut Ui<'_>,
+    name: &str,
+    said: &[(Color, &str)],
+    control: impl FnOnce(&mut Ui<'_>),
+) {
+    if ui.available_width() < FIELD_WIDTH + 200.0 {
+        ui.column().w_fill().py(16).gap(10).children(|ui| {
+            name_of(ui, name, said);
+            ui.row().w_fill().max_w(FIELD_WIDTH).gap(8).items_center().children(control);
         });
+    } else {
+        setting(ui, name, said, |ui| {
+            ui.row().w(FIELD_WIDTH).gap(8).items_center().children(control);
+        });
+    }
 }
 
-fn render_startup_card(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    state: &AppState,
-    refresh_all: &mut bool,
-    update_startup: &mut Option<StartupSettings>,
-) {
-    let busy = state.settings.startup_loading || state.settings.startup_saving;
+fn name_of(ui: &mut Ui<'_>, name: &str, said: &[(Color, &str)]) {
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.text(name).text_size(13.5).font_medium().w_fill();
+        for (ink, line) in said {
+            ui.text(line).text_size(12.5).line_height(18).text_color(*ink).w_fill();
+        }
+    });
+}
+/// An icon to press at a row's right end, its drawing rather than its padding on the edge.
+fn tool(ui: &mut Ui<'_>, icon: IconName, label: &str, disabled: bool) -> bool {
+    ui.row().mr(-7).children(|ui| {
+        let tool = ui.button(label).ghost().small().icon(icon).icon_only();
+        tool.tooltip(label).disabled(disabled).clicked()
+    })
+}
 
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .p(16)
-        .gap(10)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Rocket)
-                            .size(18)
-                            .text_color(palette.accent);
-                        ui.heading(t(lang, "Model at start"));
-                    });
-                    if ui
-                        .button(t(lang, "Refresh"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .loading(state.settings.startup_loading)
-                        .clicked()
-                    {
-                        *refresh_all = true;
-                    }
-                });
+fn copy(ui: &mut Ui<'_>, lang: Lang, value: &str) {
+    if tool(ui, IconName::Copy, &t(lang, "Copy"), false) {
+        ui.copy_text(value);
+        ui.toast(t(lang, "Copied"));
+    }
+}
 
-            if let Some(ref err) = state.settings.startup_error {
-                ui.alert(t_err(lang, err)).danger();
+fn switch(ui: &mut Ui<'_>, on: &mut bool, disabled: bool) -> bool {
+    // The switch is padded as a labelled one is.
+    ui.row().mx(-8).children(|ui| ui.switch(on, "").disabled(disabled).changed())
+}
+
+/// The settings the server keeps.
+fn render_server(ui: &mut Ui<'_>, state: &AppState, asked: &mut Asked) {
+    let lang = state.lang;
+    let p = FlyxPalette::from_ui(ui);
+    let settings = &state.settings;
+    let loading = settings.network_loading || settings.startup_loading;
+    panel(ui).px(24).pt(20).pb(8).children(|ui| {
+        panel_head(ui, &t(lang, "Server"), |ui| {
+            if state.telemetry.is_some() && !state.offline {
+                asked.refresh = tool(ui, IconName::Refresh, &t(lang, "Refresh"), loading);
             }
-
-            let Some(ref st) = state.settings.startup else {
-                if state.settings.startup_loading {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.spinner().size(14);
-                        ui.text(t(lang, "Loading startup settings…")).text_sm().muted();
-                    });
-                } else {
-                    ui.text(t(
-                        lang,
-                        "Connect to flyx-server to configure startup behavior.",
-                    ))
-                    .text_sm()
-                    .muted();
-                }
-                return;
+        });
+        if settings.network.is_none() && settings.startup.is_none() {
+            let error = settings.network_error.as_ref().or(settings.startup_error.as_ref());
+            let said = match error {
+                Some(error) => t_err(lang, error),
+                None if loading => t(lang, "Loading…").into_owned(),
+                None => t(lang, "Connect to a server to change its settings.").into_owned(),
             };
-
-            let mut load_last = st.load_last;
-            if ui
-                .switch(&mut load_last, t(lang, "Load the last model when flyx starts"))
-                .disabled(busy)
-                .changed()
-                && load_last != st.load_last
-            {
-                *update_startup = Some(StartupSettings { load_last });
-            }
-
-            let desc = if st.load_last {
+            ui.row().w_fill().pt(24).pb(36).center().children(|ui| {
+                ui.text(said).text_size(13).muted().text_align(Align::Center);
+            });
+            return;
+        }
+        if let Some(startup) = &settings.startup {
+            let mut said = vec![(p.muted, t(lang, if startup.load_last {
                 "Started without a model, flyx loads the one it served last."
             } else {
                 "Started without a model, flyx loads none. Load the last model again on the Current model page."
-            };
-            ui.text(t(lang, desc)).text_sm().muted().w_fill();
-            ui.text(t(lang, "Saved in serve.json on the server."))
-                .text_size(11.5)
-                .text_color(palette.faint);
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_console_preferences_card(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    state: &mut AppState,
-    apply_url: &mut Option<String>,
-    apply_key: &mut Option<String>,
-    chosen_theme: &mut Option<ThemeMode>,
-    chosen_lang: &mut Option<Lang>,
-    stop_local_server: &mut bool,
-) {
-    let config_path_str = config_file_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "ui.json".to_owned());
-    let has_saved_key = state.api_key.is_some();
-    let server_requires_key = state
-        .telemetry
-        .as_ref()
-        .is_some_and(|tm| tm.server.api_key_required);
-    let server_meta = state.telemetry.as_ref().map(|tm| {
-        (
-            tm.server.name.clone(),
-            tm.server.version.clone(),
-            tm.server.pid,
-            tm.server.uptime_s,
-        )
-    });
-    let is_default_url = state.server_url == DEFAULT_SERVER_URL;
-    let offline = state.offline;
-    let local_running = state.local_server_running;
-
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .p(16)
-        .gap(14)
-        .children(|ui| {
-            // Header
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .flex_wrap()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Monitor)
-                            .size(18)
-                            .text_color(palette.accent);
-                        ui.heading(t(lang, "Native console preferences"));
-                    });
-                    ui.badge("CPU-rendered · 0 MiB VRAM").primary();
-                });
-
-            // Server URL editor + Reconnect
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(t(lang, "Server URL"))
-                            .text_sm()
-                            .font_semibold();
-                        if offline {
-                            ui.badge(t(lang, "Offline")).danger();
-                        } else if state.telemetry.is_some() {
-                            ui.badge(t(lang, "Connected")).success();
-                        } else {
-                            ui.badge(t(lang, "Connecting"));
-                        }
-                    });
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let inp = ui
-                        .text_input(&mut state.server_url_draft)
-                        .placeholder(DEFAULT_SERVER_URL)
-                        .mono()
-                        .w_fill()
-                        .response();
-                    if inp.submitted() {
-                        *apply_url = Some(state.server_url_draft.clone());
-                    }
-                    if ui
-                        .button(t(lang, "Reconnect"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
-                        *apply_url = Some(state.server_url_draft.clone());
-                    }
-                    if !is_default_url
-                        && ui.button(t(lang, "Default")).outline().small().clicked()
-                    {
-                        *apply_url = Some(DEFAULT_SERVER_URL.to_owned());
-                    }
-                });
-                ui.text(t(
-                    lang,
-                    "Point flyx-ui at any local or remote flyx serve address.",
-                ))
-                .text_size(12.0)
-                .muted();
-
-                if local_running {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.text(t(lang, "Managed local flyx serve process is running."))
-                            .text_sm()
-                            .text_color(palette.ok);
-                        if ui
-                            .button(t(lang, "Stop local server"))
-                            .danger()
-                            .small()
-                            .icon(IconName::Stop)
-                            .clicked()
-                        {
-                            *stop_local_server = true;
-                        }
-                    });
+            }))];
+            said.extend(settings.startup_error.iter().map(|e| (p.bad, t_err(lang, e).into())));
+            let name = t(lang, "Load the last model when flyx starts");
+            setting(ui, &name, &lines(&said), |ui| {
+                let mut load_last = startup.load_last;
+                let busy = loading || settings.startup_saving;
+                if switch(ui, &mut load_last, busy) {
+                    asked.startup = Some(StartupSettings { load_last });
                 }
             });
+        }
+        if let Some(net) = &settings.network {
+            let busy = loading || settings.network_saving;
+            render_network(ui, lang, net, settings, busy, asked);
+        }
+    });
+}
 
-            ui.separator();
+/// `said` as [`setting`] takes it.
+fn lines<'s>(said: &'s [(Color, Cow<'_, str>)]) -> Vec<(Color, &'s str)> {
+    said.iter().map(|(ink, line)| (*ink, &**line)).collect()
+}
 
-            // Client API Key (session memory only; never written to ui.json)
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(t(lang, "Client API key"))
-                            .text_sm()
-                            .font_semibold();
-                        ui.row().gap(6).items_center().children(|ui| {
-                            if has_saved_key {
-                                ui.badge(t(lang, "Session only")).success();
-                            } else {
-                                ui.badge(t(lang, "Not set"));
-                            }
-                            if server_requires_key {
-                                ui.badge(t(lang, "Server requires key")).warning();
-                            }
-                        });
-                    });
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let inp = ui
-                        .text_input(&mut state.api_key_draft)
-                        .placeholder(if has_saved_key {
-                            "Enter a new API key for this session"
-                        } else {
-                            "Bearer API key (session memory only, not saved to ui.json)"
-                        })
-                        .password()
-                        .revealable()
-                        .w_fill()
-                        .response();
-                    if inp.submitted() && !state.api_key_draft.trim().is_empty() {
-                        *apply_key = Some(state.api_key_draft.clone());
-                    }
-                    if ui
-                        .button(t(lang, "Use key"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Key)
-                        .disabled(state.api_key_draft.trim().is_empty())
-                        .clicked()
-                    {
-                        *apply_key = Some(state.api_key_draft.clone());
-                    }
-                    if has_saved_key
-                        && ui
-                            .button(t(lang, "Clear key"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Trash)
-                            .clicked()
-                    {
-                        *apply_key = Some(String::new());
-                    }
-                });
-                ui.text(t(
-                    lang,
-                    "Held in memory for this session only and never written to ui.json. Set FLYX_API_KEY or FLYX_UI_API_KEY in the environment to pass a key at startup.",
-                ))
-                .text_size(12.0)
-                .muted()
-                .w_fill();
+fn render_network(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    net: &NetworkSettings,
+    settings: &SettingsPageState,
+    busy: bool,
+    asked: &mut Asked,
+) {
+    let p = FlyxPalette::from_ui(ui);
+    let mut said = vec![(
+        p.muted,
+        t(
+            lang,
+            "Devices that can reach this PC can use the API. Set FLYX_API_KEY or --api-key to require a key.",
+        ),
+    )];
+    said.push(if net.host_from_cli {
+        (p.muted, t(lang, "The --host flag controls this launch."))
+    } else if net.restart_required {
+        (p.warn, t(lang, "Saved. Close and reopen flyx to apply this change."))
+    } else {
+        (p.muted, t(lang, "Restart flyx to apply changes."))
+    });
+    let errors = [&settings.network_error, &net.settings_error];
+    for error in errors.into_iter().flatten().filter(|e| !e.is_empty()) {
+        said.push((p.bad, t_err(lang, error).into()));
+    }
+    if settings.startup.is_some() {
+        rule(ui);
+    }
+    setting(ui, &t(lang, "Serve on local network"), &lines(&said), |ui| {
+        let mut on = if net.host_from_cli { net.serving_lan } else { net.lan_access };
+        if switch(ui, &mut on, busy || net.host_from_cli) {
+            asked.network = Some(UpdateNetworkSettingsRequest {
+                lan_access: Some(on),
+                remote_manage: None,
             });
+        }
+    });
 
-            ui.separator();
-
-            // Appearance & Language (mirrored with TopBar)
-            ui.grid_cols(2).w_fill().gap(14).children(|ui| {
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(t(lang, "Appearance"))
-                        .text_sm()
-                        .font_semibold();
-                    let mut mode = state.theme_mode;
-                    ui.segmented(&mut mode).small().children(|g| {
-                        g.item(ThemeMode::System, t(lang, ThemeMode::System.label()))
-                            .icon(IconName::Contrast);
-                        g.item(ThemeMode::Light, t(lang, ThemeMode::Light.label()))
-                            .icon(IconName::Sun);
-                        g.item(ThemeMode::Dark, t(lang, ThemeMode::Dark.label()))
-                            .icon(IconName::Moon);
-                    });
-                    if mode != state.theme_mode {
-                        *chosen_theme = Some(mode);
-                    }
-                });
-
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text(t(lang, "Language"))
-                        .text_sm()
-                        .font_semibold();
-                    let mut lang_val = state.lang;
-                    let lang_opts: Vec<(Lang, &str)> =
-                        Lang::ALL.iter().map(|&l| (l, l.label())).collect();
-                    if ui.select(&mut lang_val, &lang_opts).small().w(200).changed()
-                        && lang_val != state.lang
-                    {
-                        *chosen_lang = Some(lang_val);
-                    }
-                });
+    let fixed = net.no_auth_from_cli || net.api_key_set;
+    let (open, says) = remote_manage_status(net);
+    let ink = if open && !fixed { p.warn } else { p.muted };
+    let name = t(lang, "Allow LAN management without an API key");
+    rule(ui);
+    setting(ui, &name, &[(ink, &t(lang, says))], |ui| {
+        let mut on = net.remote_manage;
+        if switch(ui, &mut on, busy || fixed) {
+            asked.network = Some(UpdateNetworkSettingsRequest {
+                lan_access: None,
+                remote_manage: Some(on),
             });
+        }
+    });
 
-            ui.separator();
-
-            // Config file path & App info
-            ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(t(lang, "Configuration file"))
-                    .text_sm()
-                    .font_semibold();
-                ui.row()
-                    .w_fill()
-                    .px(10)
-                    .py(6)
-                    .bg(palette.bg)
-                    .border(1, palette.border)
-                    .rounded(6)
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(&config_path_str)
-                            .mono()
-                            .text_size(12.0)
-                            .muted()
-                            .w_fill()
-                            .selectable();
-                        if ui
-                            .button(t(lang, "Copy"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .clicked()
-                        {
-                            ui.copy_text(&config_path_str);
-                            ui.toast(t(lang, "Copied"));
-                        }
+    let listens = format_listen_addr(&net.listen_host, net.port);
+    let listens = format!("{} {listens}", t(lang, "Listening on"));
+    rule(ui);
+    setting(ui, &t(lang, "Active API address"), &[(p.muted, &listens)], |ui| {
+        ui.column().gap(4).items_end().children(|ui| {
+            for (i, url) in effective_api_urls(net).iter().enumerate() {
+                ui.key(("api-url", i), |ui| {
+                    ui.row().gap(4).items_center().children(|ui| {
+                        ui.text(url).mono().text_size(12.5).selectable();
+                        copy(ui, lang, url);
                     });
-            });
-
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .flex_wrap()
-                .gap(8)
-                .children(|ui| {
-                    ui.text(format!(
-                        "flyx-ui v{} · CPU-rendered · 0 MiB VRAM",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .mono()
-                    .text_size(11.5)
-                    .text_color(palette.faint);
-
-                    if let Some((name, ver, pid, up)) = server_meta {
-                        let srv_name = if name.is_empty() {
-                            "flyx-server"
-                        } else {
-                            name.as_str()
-                        };
-                        ui.text(format!(
-                            "{srv_name} {ver} · PID {pid} · up {}",
-                            secs(Some(up))
-                        ))
-                        .mono()
-                        .text_size(11.5)
-                        .text_color(palette.faint);
-                    }
                 });
+            }
         });
+    });
+}
+
+/// The settings of this window, kept in `ui.json`.
+fn render_app(ui: &mut Ui<'_>, state: &mut AppState, asked: &mut Asked) {
+    let lang = state.lang;
+    let p = FlyxPalette::from_ui(ui);
+    panel(ui).px(24).pt(20).pb(8).children(|ui| {
+        panel_head(ui, &t(lang, "This app"), |_| {});
+
+        let help = if state.offline {
+            (p.bad, t(lang, "Offline"))
+        } else {
+            (p.muted, t(lang, "Any flyx serve, on this machine or another."))
+        };
+        field_setting(ui, &t(lang, "Server address"), &[(help.0, &help.1)], |ui| {
+            let address = ui.text_input(&mut state.server_url_draft);
+            let address = address.placeholder(DEFAULT_SERVER_URL).mono().w_fill().response();
+            let connect = ui.button(t(lang, "Reconnect")).outline().clicked();
+            if connect || address.submitted() {
+                asked.url = Some(state.server_url_draft.clone());
+            }
+            if state.server_url != DEFAULT_SERVER_URL
+                && ui.button(t(lang, "Default")).ghost().tooltip(DEFAULT_SERVER_URL).clicked()
+            {
+                asked.url = Some(DEFAULT_SERVER_URL.to_owned());
+            }
+        });
+
+        let has_key = state.api_key.is_some();
+        let required = state.telemetry.as_ref().is_some_and(|tm| tm.server.api_key_required);
+        let help = if required && !has_key {
+            (p.warn, t(lang, "The server wants its API key."))
+        } else {
+            (p.muted, t(lang, "Kept for this session only. FLYX_API_KEY sets it at the start."))
+        };
+        rule(ui);
+        field_setting(ui, &t(lang, "API key"), &[(help.0, &help.1)], |ui| {
+            let hint = if has_key { "••••••••" } else { "sk-…" };
+            let key = ui.text_input(&mut state.api_key_draft).placeholder(hint);
+            let key = key.password().revealable().w_fill().response();
+            let empty = state.api_key_draft.trim().is_empty();
+            let apply = ui.button(t(lang, "Use key")).outline().disabled(empty).clicked();
+            if (apply || key.submitted()) && !empty {
+                asked.key = Some(state.api_key_draft.clone());
+            }
+            if has_key && ui.button(t(lang, "Clear")).ghost().clicked() {
+                asked.key = Some(String::new());
+            }
+        });
+
+        rule(ui);
+        setting(ui, &t(lang, "Appearance"), &[], |ui| {
+            let mut mode = state.theme_mode;
+            on_well(ui, |ui| {
+                ui.segmented(&mut mode).children(|g| {
+                    for one in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+                        g.item(one, t(lang, one.label()));
+                    }
+                });
+            });
+            asked.theme = Some(mode).filter(|&mode| mode != state.theme_mode);
+        });
+
+        rule(ui);
+        setting(ui, &t(lang, "Language"), &[], |ui| {
+            let mut chosen = lang;
+            let langs: Vec<_> = Lang::ALL.iter().map(|&one| (one, one.label())).collect();
+            if ui.select(&mut chosen, &langs).w(200).changed() {
+                asked.lang = Some(chosen);
+            }
+        });
+
+        rule(ui);
+        let here = t(lang, "Applies while the server runs on this machine.");
+        setting(ui, &t(lang, "When the window is closed"), &[(p.muted, &here)], |ui| {
+            let ways = [
+                (OnClose::Ask, t(lang, "Ask each time")),
+                (OnClose::Background, t(lang, "Keep in the background")),
+                (OnClose::Quit, t(lang, "Quit with the server")),
+            ];
+            let mut way = state.store.on_close;
+            if ui.select(&mut way, &ways).w(200).changed() {
+                asked.on_close = Some(way);
+            }
+        });
+
+        if let Some(path) = config_file_path() {
+            let path = path.display().to_string();
+            // A path has no spaces: it may break after its separators.
+            let shown = path.replace('\\', "\\\u{200b}").replace('/', "/\u{200b}");
+            rule(ui);
+            setting(ui, &t(lang, "Configuration file"), &[(p.muted, &shown)], |ui| {
+                copy(ui, lang, &path);
+            });
+        }
+
+        if state.local_server_running {
+            let help = t(lang, "Started by this app. Stopping it ends every request.");
+            rule(ui);
+            setting(ui, &t(lang, "Local server"), &[(p.muted, &help)], |ui| {
+                asked.stop_server = ui.button(t(lang, "Stop")).outline().clicked();
+            });
+        }
+    });
+}
+
+fn render_versions(ui: &mut Ui<'_>, state: &AppState) {
+    let p = FlyxPalette::from_ui(ui);
+    let mut said = format!("flyx-ui {}", env!("CARGO_PKG_VERSION"));
+    if let Some(tm) = &state.telemetry {
+        let server = &tm.server;
+        let name = if server.name.is_empty() { "flyx-server" } else { &server.name };
+        let up = format!("{} {}", t(state.lang, "Uptime"), secs(Some(server.uptime_s)));
+        said += &format!("  ·  {name} {}  ·  PID {}  ·  {up}", server.version, server.pid);
+    }
+    ui.row().w_fill().px(24).children(|ui| {
+        ui.text(said).text_size(12).text_color(p.faint).tabular_nums(true).selectable();
+    });
 }
 
 #[cfg(test)]

@@ -1,27 +1,32 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Full-height split-pane Requests inspector (`GET /v1/requests?limit=50`) with
-//! telemetry fallback, multi-API conversation decoding, timing & speculation
-//! metrics, active plan metadata, and raw JSON inspection.
+//! The Requests page: the last requests (`GET /v1/requests?limit=50`, or telemetry's figures
+//! where the server keeps no log) as a table, and one of them in full beside it.
 
 use crate::api::types::{
-    EnginePhase, LoggedToolCall, RecentPlanInfo, RecentRequest, RequestLogEntry,
+    EnginePhase, RecentPlanInfo, RecentRequest, RequestLogEntry, TelemetrySnapshot,
 };
 use crate::api::worker::{RequestLogPollState, WorkerCommand};
+use crate::components::kit::{Tone, badge, dot, figures, note, on_well, panel, snippet};
 use crate::components::markdown_view::render_assistant_markdown;
 use crate::format::{clock_hms, fmt_num, fmt_u64, secs};
 use crate::i18n::{Lang, t, t_err};
 use crate::state::{AppState, RequestReaderTab};
 use crate::telemetry::{acceptance_pct, ttft_seconds};
 use crate::theme::FlyxPalette;
-use cpui::{Color, IconName, Key, Rect, Ui};
+use cpui::{Align, Color, CursorIcon, Element, IconName, Key, Sizing, Text, Ui};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 thread_local! {
     static STATUS_FILTER: Cell<RequestStatusFilter> = const { Cell::new(RequestStatusFilter::All) };
-    static SPLIT_WIDTH: Cell<f32> = const { Cell::new(410.0) };
+    static SPLIT_WIDTH: Cell<f32> = const { Cell::new(360.0) };
+    /// The arrow keys moved the open request: the table scrolls to it.
+    static FOLLOW_SELECTED: Cell<bool> = const { Cell::new(false) };
+    static PREVIEWS: RefCell<HashMap<String, Rc<(String, String)>>> = RefCell::default();
+    static OPENED: RefCell<Option<Rc<Opened>>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,10 +39,12 @@ pub enum RequestStatusFilter {
 }
 
 impl RequestStatusFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Ok, Self::Error, Self::Streaming];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Ok => "OK",
+            Self::Ok => "Done",
             Self::Error => "Error",
             Self::Streaming => "Streaming",
         }
@@ -476,24 +483,35 @@ pub fn entry_cache_hit_pct(entry: &RequestLogEntry) -> Option<f64> {
     Some(frac * 100.0)
 }
 
-fn status_color(palette: FlyxPalette, status: &str) -> Color {
+fn status_tone(status: &str) -> Tone {
     match status {
-        "stop" => palette.ok,
-        "tool_calls" => palette.info,
-        "length" => palette.warn,
-        "error" => palette.bad,
-        _ => palette.faint,
+        "stop" => Tone::Ok,
+        "tool_calls" => Tone::Info,
+        "length" => Tone::Warn,
+        "error" => Tone::Bad,
+        _ => Tone::Neutral,
     }
 }
 
-fn status_bg(palette: FlyxPalette, status: &str) -> Color {
-    match status {
-        "stop" => palette.ok_bg(),
-        "tool_calls" => palette.info_bg(),
-        "length" => palette.warn_bg(),
-        "error" => palette.bad_bg(),
-        _ => palette.surface_2,
+fn status_lamp(p: &FlyxPalette, status: &str) -> Color {
+    match status_tone(status) {
+        Tone::Neutral => p.mem_other,
+        tone => tone.colors(p).0,
     }
+}
+
+/// How a request ended: a lamp and a word.
+pub fn render_status(ui: &mut Ui<'_>, lang: Lang, status: &str, cancel_reason: Option<&str>) {
+    let p = FlyxPalette::from_ui(ui);
+    let word = t(lang, status_label(status, cancel_reason));
+    let lamp = status_lamp(&p, status);
+    ui.row().w_fill().gap(7).items_center().children(|ui| {
+        dot(ui, 6.0, lamp);
+        let text = ui.text(&*word).text_size(13).truncate();
+        if status == "error" {
+            text.text_color(p.bad);
+        }
+    });
 }
 
 fn format_tool_args(args: &Value) -> String {
@@ -601,10 +619,10 @@ fn collect_parameter_chips(entry: &RequestLogEntry, lang: Lang) -> Vec<String> {
         .and_then(Value::as_u64)
         && mt > 0
     {
-        chips.push(format!("max {} tokens", fmt_u64(mt)));
+        chips.push(format!("max_tokens {}", fmt_u64(mt)));
     }
     if entry.stream || q.get("stream").and_then(Value::as_bool) == Some(true) {
-        chips.push("stream".to_owned());
+        chips.push(t(lang, "stream").into_owned());
     }
 
     let kwargs = q.get("chat_template_kwargs").and_then(Value::as_object);
@@ -636,7 +654,7 @@ fn collect_parameter_chips(entry: &RequestLogEntry, lang: Lang) -> Vec<String> {
         || effort == Some("none");
 
     if thinking_off {
-        chips.push("thinking off".to_owned());
+        chips.push(t(lang, "thinking off").into_owned());
     }
     if let Some(eff) = effort
         && eff != "none"
@@ -647,1213 +665,878 @@ fn collect_parameter_chips(entry: &RequestLogEntry, lang: Lang) -> Vec<String> {
         || q.get("text").and_then(|t| t.get("format")).is_some()
         || q.get("output_config").and_then(|o| o.get("format")).is_some()
     {
-        chips.push("JSON answer".to_owned());
+        chips.push(t(lang, "JSON answer").into_owned());
     }
 
     chips
 }
 
+/// What the page's own code asks of its state once everything is drawn.
+#[derive(Default)]
+struct Asked {
+    select: Option<String>,
+    close: bool,
+    step: isize,
+    refresh: bool,
+}
+
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
+    let p = FlyxPalette::from_ui(ui);
+    let status_filter = STATUS_FILTER.get();
+    // Nothing is written to the entries while they are drawn: they come back below.
+    let entries = std::mem::take(&mut state.requests.entries);
+    let has_log = matches!(state.requests.poll_state, Some(RequestLogPollState::Enabled(_)) | None);
+    let recent = state.telemetry.as_ref().map_or(&[][..], |tm| &tm.recent[..]);
+    let (api, query) = (&state.requests.api_filter, &state.requests.search);
+    let shown = if has_log {
+        filter_request_indices(&entries, api, status_filter, query)
+    } else {
+        let hits = |r: &RecentRequest| matches_recent_filter(r, api, status_filter, query);
+        (0..recent.len()).filter(|&i| hits(&recent[i])).collect()
+    };
+    let filtered = status_filter != RequestStatusFilter::All || !api.is_empty() || !query.is_empty();
+    let live = state.telemetry.as_ref().filter(|_| !filtered).and_then(live_line);
 
-    let mut status_filter = STATUS_FILTER.with(Cell::get);
-    let log_available = matches!(
-        state.requests.poll_state,
-        Some(RequestLogPollState::Enabled(_)) | None
-    );
-
-    let filtered_indices = filter_request_indices(
-        &state.requests.entries,
-        &state.requests.api_filter,
-        status_filter,
-        &state.requests.search,
-    );
-
-    // Keyboard navigation when detail pane is open (matches requests.js)
-    if let Some(ref open_id) = state.requests.selected_id.clone()
-        && log_available
-    {
-        if ui.key_pressed(Key::Escape) {
-            state.requests.selected_id = None;
-            state.requests.reader_wide = false;
-        } else if ui.key_pressed(Key::Down) {
-            if let Some(pos) = filtered_indices
-                .iter()
-                .position(|&idx| state.requests.entries[idx].id == *open_id)
-                && let Some(&next_idx) = filtered_indices.get(pos + 1)
-            {
-                state.requests.selected_id = Some(state.requests.entries[next_idx].id.clone());
-            }
-        } else if ui.key_pressed(Key::Up)
-            && let Some(pos) = filtered_indices
-                .iter()
-                .position(|&idx| state.requests.entries[idx].id == *open_id)
-            && pos > 0
-        {
-            let prev_idx = filtered_indices[pos - 1];
-            state.requests.selected_id = Some(state.requests.entries[prev_idx].id.clone());
-        }
+    let selected = (state.requests.selected_id.as_deref())
+        .filter(|_| has_log)
+        .and_then(|id| entries.iter().find(|e| e.id == id));
+    let position = selected.and_then(|e| shown.iter().position(|&i| entries[i].id == e.id));
+    let mut asked = Asked::default();
+    if selected.is_some() {
+        asked.close = ui.key_pressed(Key::Escape);
+        asked.step = isize::from(ui.key_pressed(Key::Down)) - isize::from(ui.key_pressed(Key::Up));
     }
 
-    let selected_entry: Option<RequestLogEntry> = if log_available {
-        state.requests.selected_id.as_deref().and_then(|id| {
-            state
-                .requests
-                .entries
-                .iter()
-                .find(|e| e.id == id)
-                .cloned()
-        })
-    } else {
-        None
-    };
-
-    let mut select_id: Option<Option<String>> = None;
-    let mut refresh_requested = false;
-    let mut step_delta: isize = 0;
-
-    let poll_note = match &state.requests.poll_state {
-        Some(RequestLogPollState::Disabled) => Some(
-            "Prompts and answers are not kept: the server runs with --no-request-log. Figures come from telemetry.",
-        ),
-        Some(RequestLogPollState::Absent) => Some(
-            "This server keeps no request log (GET /v1/requests). Figures come from telemetry.",
-        ),
-        Some(RequestLogPollState::Denied) => Some(
-            "The request log is readable from this machine, with --api-key, or with --no-auth on a trusted LAN.",
-        ),
-        _ => None,
-    };
-
-    let active_in_flight = state.telemetry.as_ref().and_then(|tm| {
-        if matches!(tm.state.phase, EnginePhase::Prefill | EnginePhase::Decode) {
-            Some((
-                tm.state.phase,
-                tm.state.label.clone().unwrap_or_else(|| "request".to_owned()),
-                tm.state.id.clone(),
-                tm.state.prompt_tokens.unwrap_or(0),
-                tm.state.prefilled.unwrap_or(0),
-                tm.state.generated.unwrap_or(0),
-                tm.state.decode_tok_s,
-            ))
-        } else {
-            None
+    let can_split = ui.available_width() >= 760.0;
+    let alone = selected.is_some() && (state.requests.reader_wide || !can_split);
+    let mut reader = selected.map(|entry| Reader {
+        entry,
+        recent: recent.iter().find(|r| r.id.as_deref() == Some(&*entry.id)),
+        server_url: &state.server_url,
+        lang,
+        tab: &mut state.requests.reader_tab,
+        wide: can_split.then_some(&mut state.requests.reader_wide),
+    });
+    panel(ui).fill().children(|ui| {
+        if alone && let Some(reader) = &mut reader {
+            reader.render(ui, &mut asked);
+            return;
         }
+        let total = if has_log { entries.len().min(50) } else { recent.len() };
+        let count = if shown.len() < total {
+            format!("{} / {total}", shown.len())
+        } else if has_log {
+            t(lang, &format!("{total} kept in memory")).into_owned()
+        } else {
+            let served = state.telemetry.as_ref().map_or(0, |tm| tm.totals.requests);
+            t(lang, &format!("the last {total} of {}", fmt_u64(served))).into_owned()
+        };
+        let filters = (&mut state.requests.search, &mut state.requests.api_filter);
+        render_toolbar(ui, lang, filters, &count, &mut asked);
+        rule(ui, p.border);
+        if let Some(why) = state.requests.poll_state.as_ref().and_then(poll_note) {
+            note(ui, &t(lang, why));
+        }
+
+        let table = Table { lang, entries: &entries, recent, has_log, shown: &shown, live, position };
+        let Some(reader) = &mut reader else {
+            table.render(ui, &mut asked);
+            return;
+        };
+        let mut width = SPLIT_WIDTH.get();
+        ui.resizable(&mut width)
+            .min(280)
+            .max(560)
+            .min_rest(420)
+            .first(|ui| table.render(ui, &mut asked))
+            .second(|ui| reader.render(ui, &mut asked));
+        SPLIT_WIDTH.set(width);
     });
 
-    ui.column().fill().gap(10).children(|ui| {
-        // Top toolbar
-        ui.row()
-            .w_fill()
-            .px(14)
-            .py(10)
-            .gap(10)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .flex_wrap()
-            .items_center()
-            .children(|ui| {
-                ui.heading(t(lang, "Requests"));
-
-                // Search input
-                ui.text_input(&mut state.requests.search)
-                    .placeholder(t(lang, "Search prompts and answers"))
-                    .icon(IconName::Search)
-                    .clearable()
-                    .small()
-                    .w(240);
-
-                // Status filter pills (All / OK / Error / Streaming)
-                ui.segmented(&mut status_filter).small().children(|g| {
-                    g.item(RequestStatusFilter::All, t(lang, "All"));
-                    g.item(RequestStatusFilter::Ok, t(lang, "OK"));
-                    g.item(RequestStatusFilter::Error, t(lang, "Error"));
-                    g.item(RequestStatusFilter::Streaming, t(lang, "Streaming"));
-                });
-
-                // API endpoint filter (All / Chat / Messages / Responses)
-                let api_options: Vec<(String, &str)> = vec![
-                    (String::new(), "All APIs"),
-                    ("chat".to_owned(), "Chat"),
-                    ("messages".to_owned(), "Messages"),
-                    ("responses".to_owned(), "Responses"),
-                ];
-                ui.select(&mut state.requests.api_filter, &api_options)
-                    .small();
-
-                ui.spacer();
-
-                let count_text = if log_available {
-                    let total = state.requests.entries.len().min(50);
-                    let shown = filtered_indices.len();
-                    if shown == total {
-                        format!("{} {}", fmt_u64(total as u64), t(lang, "kept in memory"))
-                    } else {
-                        format!(
-                            "{} / {} {}",
-                            fmt_u64(shown as u64),
-                            fmt_u64(total as u64),
-                            t(lang, "kept in memory")
-                        )
-                    }
-                } else {
-                    let recent_len = state
-                        .telemetry
-                        .as_ref()
-                        .map_or(0, |tm| tm.recent.len());
-                    let total_req = state
-                        .telemetry
-                        .as_ref()
-                        .map_or(0, |tm| tm.totals.requests);
-                    format!(
-                        "{} {} / {}",
-                        t(lang, "Recent"),
-                        fmt_u64(recent_len as u64),
-                        fmt_u64(total_req)
-                    )
-                };
-                ui.text(count_text).text_sm().muted();
-
-                if ui
-                    .button(t(lang, "Refresh"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Refresh)
-                    .clicked()
-                {
-                    refresh_requested = true;
-                }
-            });
-
-        if let Some(note) = poll_note {
-            ui.alert(t(lang, note)).warning();
+    if asked.step != 0 {
+        let next = position.and_then(|at| at.checked_add_signed(asked.step));
+        if let Some(&i) = next.and_then(|at| shown.get(at)) {
+            asked.select = Some(entries[i].id.clone());
+            FOLLOW_SELECTED.set(true);
         }
-
-        // Active in-flight streaming indicator
-        if let Some((phase, label, id, prompt_tok, prefilled, generated, tps)) = &active_in_flight
-        {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(7)
-                .gap(10)
-                .bg(palette.ok_bg())
-                .border(1, palette.hint_ok_border())
-                .rounded(6)
-                .items_center()
-                .children(|ui| {
-                    ui.canvas(8, 8).pointer_events_none().paint(move |p| {
-                        p.rounded(Rect::new(0.0, 0.0, 8.0, 8.0), 4.0, palette.jade);
-                    });
-                    let phase_str = match phase {
-                        EnginePhase::Prefill => format!(
-                            "Streaming in progress ({label}): prefill {prefilled} / {prompt_tok} tokens"
-                        ),
-                        _ => format!(
-                            "Streaming in progress ({label}): {generated} tokens{}",
-                            tps.map(|v| format!(" · {} tok/s", fmt_num(Some(v), 1)))
-                                .unwrap_or_default()
-                        ),
-                    };
-                    ui.text(phase_str).text_sm().font_medium();
-                    if let Some(rid) = id {
-                        ui.spacer();
-                        ui.text(rid).text_sm().mono().muted();
-                    }
-                });
-        }
-
-        // Main content: full list, split pane, or wide detail inspector
-        if let Some(ref entry) = selected_entry {
-            let matched_recent = state
-                .telemetry
-                .as_ref()
-                .and_then(|tm| tm.recent.iter().find(|r| r.id.as_deref() == Some(&entry.id)))
-                .cloned();
-            let global_plan_epoch = state
-                .telemetry
-                .as_ref()
-                .and_then(|tm| tm.plan.as_ref())
-                .map(|p| (p.dynamic, p.epoch, p.off.clone()));
-            let entries_snapshot = state.requests.entries.clone();
-            let open_id = entry.id.clone();
-
-            if state.requests.reader_wide {
-                render_detail_inspector(
-                    ui,
-                    palette,
-                    lang,
-                    entry,
-                    matched_recent.as_ref(),
-                    global_plan_epoch.as_ref(),
-                    &state.server_url,
-                    &mut state.requests.reader_tab,
-                    &mut state.requests.reader_wide,
-                    &mut select_id,
-                    &mut step_delta,
-                );
-            } else {
-                let mut split_w = SPLIT_WIDTH.with(Cell::get);
-                ui.resizable(&mut split_w)
-                    .min(280)
-                    .max(660)
-                    .min_rest(380)
-                    .first(|ui| {
-                        render_request_list_pane(
-                            ui,
-                            palette,
-                            lang,
-                            &entries_snapshot,
-                            &filtered_indices,
-                            Some(open_id.as_str()),
-                            true,
-                            &mut select_id,
-                        );
-                    })
-                    .second(|ui| {
-                        render_detail_inspector(
-                            ui,
-                            palette,
-                            lang,
-                            entry,
-                            matched_recent.as_ref(),
-                            global_plan_epoch.as_ref(),
-                            &state.server_url,
-                            &mut state.requests.reader_tab,
-                            &mut state.requests.reader_wide,
-                            &mut select_id,
-                            &mut step_delta,
-                        );
-                    });
-                SPLIT_WIDTH.with(|c| c.set(split_w));
-            }
-        } else if log_available {
-            let entries_snapshot = state.requests.entries.clone();
-            render_request_list_pane(
-                ui,
-                palette,
-                lang,
-                &entries_snapshot,
-                &filtered_indices,
-                None,
-                false,
-                &mut select_id,
-            );
-        } else {
-            let recent: Vec<RecentRequest> = state
-                .telemetry
-                .as_ref()
-                .map(|tm| tm.recent.clone())
-                .unwrap_or_default();
-            render_telemetry_fallback_list(
-                ui,
-                palette,
-                lang,
-                &recent,
-                &state.requests.api_filter,
-                status_filter,
-                &state.requests.search,
-            );
-        }
-    });
-
-    STATUS_FILTER.with(|c| c.set(status_filter));
-
-    if refresh_requested {
+    }
+    state.requests.entries = entries;
+    if asked.close {
+        state.requests.selected_id = None;
+        state.requests.reader_wide = false;
+    } else if asked.select.is_some() {
+        state.requests.selected_id = asked.select;
+    }
+    if asked.refresh {
         state.send_cmd(WorkerCommand::NudgeTelemetry);
     }
-    if let Some(next_sel) = select_id {
-        if next_sel.is_none() {
-            state.requests.reader_wide = false;
-        }
-        state.requests.selected_id = next_sel;
-    } else if step_delta != 0
-        && let Some(ref cur_id) = state.requests.selected_id
-        && let Some(pos) = filtered_indices
-            .iter()
-            .position(|&idx| state.requests.entries[idx].id == *cur_id)
-    {
-        let next_pos = pos as isize + step_delta;
-        if next_pos >= 0
-            && (next_pos as usize) < filtered_indices.len()
-        {
-            let idx = filtered_indices[next_pos as usize];
-            state.requests.selected_id = Some(state.requests.entries[idx].id.clone());
-        }
+}
+
+/// Why there is no request log to read.
+fn poll_note(poll: &RequestLogPollState) -> Option<&'static str> {
+    match poll {
+        RequestLogPollState::Disabled => Some(
+            "Prompts and answers are not kept: the server runs with --no-request-log. Figures come from telemetry.",
+        ),
+        RequestLogPollState::Absent => Some(
+            "This server keeps no request log (GET /v1/requests). Figures come from telemetry.",
+        ),
+        RequestLogPollState::Denied => Some(
+            "The request log is readable from this machine, with --api-key, or with --no-auth on a trusted LAN.",
+        ),
+        RequestLogPollState::Enabled(_) => None,
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_request_list_pane(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    entries: &[RequestLogEntry],
-    filtered_indices: &[usize],
-    selected_id: Option<&str>,
-    compact: bool,
-    select_id: &mut Option<Option<String>>,
-) {
-    ui.column()
-        .fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            // Header strip
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(7)
-                .gap(8)
-                .bg(palette.surface_2)
-                .items_center()
-                .children(|ui| {
-                    ui.text(t(lang, "Time")).text_sm().font_medium().muted().w(74);
-                    ui.text(t(lang, "Endpoint")).text_sm().font_medium().muted().w(if compact { 126 } else { 150 });
-                    ui.text(t(lang, "Status")).text_sm().font_medium().muted().w(76);
-                    if !compact {
-                        ui.text(t(lang, "Input")).text_sm().font_medium().muted().w_fill();
-                    }
-                    ui.text(t(lang, "Tokens")).text_sm().font_medium().muted().w(96);
-                    ui.text(t(lang, "Speed")).text_sm().font_medium().muted().w(72);
-                });
-            ui.separator();
-
-            if filtered_indices.is_empty() {
-                ui.column().fill().center().p(24).children(|ui| {
-                    let msg = if entries.is_empty() {
-                        t(lang, "No requests yet.")
-                    } else {
-                        t(lang, "Nothing matches.")
-                    };
-                    ui.empty(msg).icon(IconName::List);
-                });
-                return;
-            }
-
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().children(|ui| {
-                    for &idx in filtered_indices {
-                        let e = &entries[idx];
-                        let is_selected = selected_id == Some(e.id.as_str());
-                        let dot_col = status_color(palette, &e.status);
-                        let badge_bg = status_bg(palette, &e.status);
-                        let row_bg = if is_selected {
-                            palette.primary_soft
-                        } else if e.status == "error" {
-                            palette.error_row_bg()
-                        } else {
-                            palette.surface
-                        };
-                        let hover_bg = if is_selected {
-                            palette.primary_soft
-                        } else {
-                            palette.surface_2.alpha(0.55)
-                        };
-                        let prompt_preview = last_user_prompt(e);
-                        let output_preview = if !e.content.is_empty() {
-                            e.content.split_whitespace().collect::<Vec<_>>().join(" ")
-                        } else if !e.tool_calls.is_empty() {
-                            format!(
-                                "→ {}",
-                                e.tool_calls
-                                    .iter()
-                                    .map(|c| c.name.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            )
-                        } else if let Some(ref err) = e.error {
-                            err.clone()
-                        } else {
-                            "—".to_owned()
-                        };
-                        let tps = e
-                            .timing
-                            .as_ref()
-                            .and_then(|tm| tm.decode_tok_s)
-                            .filter(|v| *v > 0.0);
-
-                        ui.key(("req-row", &e.id), |ui| {
-                            let (_, resp) = ui
-                                .column()
-                                .w_fill()
-                                .px(12)
-                                .py(8)
-                                .gap(4)
-                                .bg(row_bg)
-                                .hover(|s| s.bg(hover_bg))
-                                .children_with_response(|ui| {
-                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                        // Time + status dot
-                                        ui.row().w(74).gap(6).items_center().children(|ui| {
-                                            ui.canvas(7, 7).pointer_events_none().paint(move |p| {
-                                                p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot_col);
-                                            });
-                                            ui.text(clock_hms(e.finished_at))
-                                                .mono()
-                                                .text_size(12.0)
-                                                .muted();
-                                        });
-
-                                        // Endpoint pill
-                                        ui.row()
-                                            .w(if compact { 126 } else { 150 })
-                                            .items_center()
-                                            .children(|ui| {
-                                                let ep_label = if compact {
-                                                    endpoint_path(&e.api)
-                                                        .strip_prefix("/v1")
-                                                        .unwrap_or(endpoint_path(&e.api))
-                                                } else {
-                                                    endpoint_path(&e.api)
-                                                };
-                                                ui.row()
-                                                    .px(6)
-                                                    .py(2)
-                                                    .bg(palette.surface_2)
-                                                    .rounded(4)
-                                                    .children(|ui| {
-                                                        ui.text(ep_label)
-                                                            .mono()
-                                                            .text_size(11.0)
-                                                            .truncate();
-                                                    });
-                                            });
-
-                                        // Status badge
-                                        ui.row().w(76).items_center().children(|ui| {
-                                            let st_lbl = match e.status.as_str() {
-                                                "stop" => "OK",
-                                                "tool_calls" => "Tools",
-                                                "length" => "Length",
-                                                "cancelled" => "Cancel",
-                                                "error" => "Error",
-                                                _ => "Other",
-                                            };
-                                            ui.row()
-                                                .px(6)
-                                                .py(2)
-                                                .bg(badge_bg)
-                                                .rounded(4)
-                                                .children(|ui| {
-                                                    ui.text(st_lbl)
-                                                        .text_size(11.0)
-                                                        .font_medium()
-                                                        .text_color(dot_col);
-                                                });
-                                        });
-
-                                        // Input preview in full-width mode
-                                        if !compact {
-                                            let preview = if prompt_preview.is_empty() {
-                                                "—".to_owned()
-                                            } else {
-                                                prompt_preview.clone()
-                                            };
-                                            ui.text(preview)
-                                                .text_size(12.5)
-                                                .truncate()
-                                                .w_fill();
-                                        }
-
-                                        // Tokens
-                                        ui.text(format!(
-                                            "{}→{}",
-                                            fmt_u64(e.usage.prompt_tokens as u64),
-                                            fmt_u64(e.usage.output_tokens as u64)
-                                        ))
-                                        .mono()
-                                        .text_size(12.0)
-                                        .muted()
-                                        .w(96);
-
-                                        // Decode tok/s
-                                        ui.text(
-                                            tps.map(|v| format!("{} t/s", fmt_num(Some(v), 1)))
-                                                .unwrap_or_else(|| "-".to_owned()),
-                                        )
-                                        .mono()
-                                        .text_size(12.0)
-                                        .text_color(if tps.is_some() {
-                                            palette.text
-                                        } else {
-                                            palette.faint
-                                        })
-                                        .w(72);
-                                    });
-
-                                    // Compact subline: prompt / reply preview
-                                    if compact {
-                                        let sub = if !prompt_preview.is_empty() {
-                                            prompt_preview
-                                        } else {
-                                            output_preview
-                                        };
-                                        ui.text(sub)
-                                            .text_size(12.0)
-                                            .muted()
-                                            .truncate()
-                                            .w_fill();
-                                    }
-                                });
-                            if resp.clicked() {
-                                *select_id = Some(Some(e.id.clone()));
-                            }
-                            ui.separator();
-                        });
-                    }
-                });
-            });
-        });
-}
-
-fn render_telemetry_fallback_list(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    recent: &[RecentRequest],
+fn matches_recent_filter(
+    recent: &RecentRequest,
     api_filter: &str,
     status_filter: RequestStatusFilter,
     query: &str,
+) -> bool {
+    let query = query.trim().to_ascii_lowercase();
+    let has = |text: &str| text.to_ascii_lowercase().contains(&query);
+    (api_filter.is_empty() || recent.label == api_filter)
+        && status_filter.matches_recent(recent)
+        && (has(&recent.label)
+            || recent.id.as_deref().is_some_and(has)
+            || recent.error.as_deref().is_some_and(has))
+}
+
+fn rule(ui: &mut Ui<'_>, color: Color) {
+    ui.column().w_fill().h(1).bg(color).children(|_| {});
+}
+
+fn render_toolbar(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    (search, api): (&mut String, &mut String),
+    count: &str,
+    asked: &mut Asked,
 ) {
-    let q = query.trim().to_ascii_lowercase();
-    let filtered: Vec<&RecentRequest> = recent
-        .iter()
-        .filter(|r| {
-            if !api_filter.is_empty() && r.label != api_filter {
-                return false;
-            }
-            if !status_filter.matches_recent(r) {
-                return false;
-            }
-            if q.is_empty() {
-                return true;
-            }
-            r.label.to_ascii_lowercase().contains(&q)
-                || r.id
-                    .as_deref()
-                    .is_some_and(|id| id.to_ascii_lowercase().contains(&q))
-                || r.error
-                    .as_deref()
-                    .is_some_and(|e| e.to_ascii_lowercase().contains(&q))
+    let width = ui.available_width();
+    ui.row().w_fill().pl(24).pr(18).h(56).gap(10).items_center().children(|ui| {
+        let hint = if width < 720.0 { "Search" } else { "Search prompts and answers" };
+        ui.text_input(search)
+            .placeholder(t(lang, hint))
+            .icon(IconName::Search)
+            .clearable()
+            .small()
+            .w((width - 500.0).clamp(130.0, 280.0));
+        let mut status = STATUS_FILTER.get();
+        on_well(ui, |ui| {
+            ui.segmented(&mut status).small().children(|g| {
+                for filter in RequestStatusFilter::ALL {
+                    g.item(filter, t(lang, filter.label()));
+                }
+            });
+        });
+        STATUS_FILTER.set(status);
+        let apis = [
+            (String::new(), t(lang, "All APIs")),
+            ("chat".to_owned(), "Chat".into()),
+            ("messages".to_owned(), "Messages".into()),
+            ("responses".to_owned(), "Responses".into()),
+            ("completions".to_owned(), "Completions".into()),
+        ];
+        ui.select(api, &apis).small();
+        ui.spacer();
+        if width >= 680.0 {
+            ui.text(count).text_size(12.5).muted().tabular_nums(true).truncate();
+        }
+        let refresh = ui.button(t(lang, "Refresh")).ghost().small().icon(IconName::Refresh);
+        asked.refresh |= refresh.icon_only().tooltip(t(lang, "Refresh")).clicked();
+    });
+}
+
+/// One line of the table: a request that ended, or the one being answered.
+struct Line<'e> {
+    /// The word for a request still running; what follows of a status is then empty.
+    live: Option<&'static str>,
+    status: &'e str,
+    cancel_reason: Option<&'e str>,
+    error: Option<&'e str>,
+    finished_at: f64,
+    api: &'e str,
+    prompt: u32,
+    output: u32,
+    ttft: Option<f64>,
+    tok_s: Option<f64>,
+    tok_round: Option<f64>,
+}
+
+fn live_line(tm: &TelemetrySnapshot) -> Option<Line<'_>> {
+    let st = &tm.state;
+    let live = match st.phase {
+        EnginePhase::Prefill => "Prefill",
+        EnginePhase::Decode => "Decoding",
+        _ => return None,
+    };
+    Some(Line {
+        live: Some(live),
+        status: "",
+        cancel_reason: None,
+        error: None,
+        finished_at: 0.0,
+        api: st.label.as_deref().unwrap_or(""),
+        prompt: st.prompt_tokens.unwrap_or(0),
+        output: st.generated.unwrap_or(0),
+        ttft: None,
+        tok_s: st.decode_tok_s,
+        tok_round: None,
+    })
+}
+
+fn entry_line(e: &RequestLogEntry) -> Line<'_> {
+    let timing = e.timing.as_ref();
+    Line {
+        live: None,
+        status: &e.status,
+        cancel_reason: e.cancel_reason.as_deref(),
+        error: e.error.as_deref(),
+        finished_at: e.finished_at,
+        api: api_short_name(&e.api),
+        prompt: e.usage.prompt_tokens,
+        output: e.usage.output_tokens,
+        ttft: e.ttft_ms.map(|ms| ms / 1000.0),
+        tok_s: timing.and_then(|tm| tm.decode_tok_s),
+        tok_round: timing.and_then(|tm| tm.tokens_per_round),
+    }
+}
+
+fn recent_line(r: &RecentRequest) -> Line<'_> {
+    Line {
+        live: None,
+        status: &r.status,
+        cancel_reason: r.cancel_reason.as_deref(),
+        error: r.error.as_deref(),
+        finished_at: r.finished_at,
+        api: &r.label,
+        prompt: r.prompt_tokens,
+        output: r.output_tokens,
+        ttft: ttft_seconds(r),
+        tok_s: Some(r.decode_tok_s),
+        tok_round: Some(r.tokens_per_round),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Column {
+    /// The time, with the lamp of the state before it where the state has no column.
+    LampTime,
+    Time,
+    Status,
+    Input,
+    Reply,
+    Api,
+    Prompt,
+    Output,
+    Ttft,
+    TokS,
+    TokRound,
+}
+
+impl Column {
+    fn label(self) -> &'static str {
+        match self {
+            Self::LampTime | Self::Time => "Time",
+            Self::Status => "Status",
+            Self::Input => "Input",
+            Self::Reply => "Reply",
+            Self::Api => "API",
+            Self::Prompt => "Prompt",
+            Self::Output => "Output",
+            Self::Ttft => "TTFT",
+            Self::TokS => "Tok/s",
+            Self::TokRound => "Tok/round",
+        }
+    }
+
+    /// Its width: the texts take what the others leave; without a text, all but the state share it.
+    fn width(self, has_text: bool) -> Sizing {
+        Sizing::Fixed(match self {
+            _ if !has_text && self != Self::Status => return Sizing::FILL,
+            Self::Input | Self::Reply => return Sizing::FILL,
+            Self::Time | Self::Ttft | Self::TokS | Self::TokRound => 72.0,
+            Self::LampTime => 78.0,
+            Self::Status => 120.0,
+            Self::Api => 88.0,
+            Self::Prompt | Self::Output => 64.0,
         })
-        .collect();
+    }
 
-    ui.column()
-        .fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(7)
-                .gap(8)
-                .bg(palette.surface_2)
-                .items_center()
-                .children(|ui| {
-                    ui.text(t(lang, "Time")).text_sm().font_medium().muted().w(84);
-                    ui.text(t(lang, "API")).text_sm().font_medium().muted().w(100);
-                    ui.text(t(lang, "Status")).text_sm().font_medium().muted().w(110);
-                    ui.text(t(lang, "Tokens")).text_sm().font_medium().muted().w(120);
-                    ui.text(t(lang, "TTFT")).text_sm().font_medium().muted().w(84);
-                    ui.text(t(lang, "Speed")).text_sm().font_medium().muted().w(96);
-                    ui.text(t(lang, "Tok/round")).text_sm().font_medium().muted().w_fill();
-                });
-            ui.separator();
+    fn is_figure(self) -> bool {
+        use Column::*;
+        matches!(self, Prompt | Output | Ttft | TokS | TokRound)
+    }
 
-            if filtered.is_empty() {
-                ui.column().fill().center().p(24).children(|ui| {
-                    ui.empty(t(lang, "No requests yet.")).icon(IconName::List);
+    /// What fits a table this wide.
+    fn fitting(width: f32, has_text: bool) -> &'static [Column] {
+        use Column::*;
+        match width {
+            _ if !has_text && width < 700.0 => &[Time, Status, Api, Prompt, Output, TokS],
+            _ if !has_text => &[Time, Status, Api, Prompt, Output, Ttft, TokS, TokRound],
+            w if w < 480.0 => &[LampTime, Input],
+            w if w < 820.0 => &[LampTime, Input, Api, Output, Ttft, TokS],
+            w if w < 1160.0 => &[Time, Status, Input, Api, Prompt, Output, Ttft, TokS],
+            _ => &[Time, Status, Input, Reply, Api, Prompt, Output, Ttft, TokS, TokRound],
+        }
+    }
+}
+
+struct Table<'e> {
+    lang: Lang,
+    entries: &'e [RequestLogEntry],
+    recent: &'e [RecentRequest],
+    has_log: bool,
+    shown: &'e [usize],
+    live: Option<Line<'e>>,
+    /// Where the open request stands in `shown`.
+    position: Option<usize>,
+}
+
+impl Table<'_> {
+    fn render(&self, ui: &mut Ui<'_>, asked: &mut Asked) {
+        let p = FlyxPalette::from_ui(ui);
+        let columns = Column::fitting(ui.available_width(), self.has_log);
+        ui.column().fill().children(|ui| {
+            if self.shown.is_empty() && self.live.is_none() {
+                let none = if self.has_log { self.entries.is_empty() } else { self.recent.is_empty() };
+                let said = if none { "No requests yet." } else { "Nothing matches." };
+                ui.column().fill().center().children(|ui| {
+                    ui.text(t(self.lang, said)).text_size(13).muted();
                 });
                 return;
             }
+            ui.row().w_fill().px(24).h(36).gap(16).items_center().children(|ui| {
+                for column in columns {
+                    let label = ui.text(t(self.lang, column.label())).text_size(12);
+                    fit(label.text_color(p.faint), *column, self.has_log);
+                }
+            });
+            ui.column().w_fill().px(24).children(|ui| rule(ui, p.border));
 
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().children(|ui| {
-                    for (idx, r) in filtered.iter().enumerate() {
-                        let dot_col = status_color(palette, &r.status);
-                        ui.key(("recent-row", idx), |ui| {
-                            ui.row()
-                                .w_fill()
-                                .px(12)
-                                .py(8)
-                                .gap(8)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.row().w(84).gap(6).items_center().children(|ui| {
-                                        ui.canvas(7, 7).pointer_events_none().paint(move |p| {
-                                            p.rounded(Rect::new(0.0, 0.0, 7.0, 7.0), 3.5, dot_col);
-                                        });
-                                        ui.text(clock_hms(r.finished_at)).mono().text_sm();
-                                    });
-                                    ui.text(&r.label).mono().text_sm().w(100);
-                                    ui.text(t(
-                                        lang,
-                                        status_label(&r.status, r.cancel_reason.as_deref()),
-                                    ))
-                                    .text_sm()
-                                    .text_color(dot_col)
-                                    .w(110);
-                                    ui.text(format!(
-                                        "{} → {}",
-                                        fmt_u64(r.prompt_tokens as u64),
-                                        fmt_u64(r.output_tokens as u64)
-                                    ))
-                                    .mono()
-                                    .text_sm()
-                                    .w(120);
-                                    ui.text(secs(ttft_seconds(r))).mono().text_sm().w(84);
-                                    ui.text(if r.decode_tok_s > 0.0 {
-                                        format!("{} tok/s", fmt_num(Some(r.decode_tok_s), 1))
-                                    } else {
-                                        "-".to_owned()
-                                    })
-                                    .mono()
-                                    .text_sm()
-                                    .w(96);
-                                    ui.text(if r.tokens_per_round > 0.0 {
-                                        fmt_num(Some(r.tokens_per_round), 2)
-                                    } else {
-                                        "-".to_owned()
-                                    })
-                                    .mono()
-                                    .text_sm()
-                                    .w_fill();
-                                });
-                            ui.separator();
-                        });
+            let lives = usize::from(self.live.is_some());
+            let rows = lives + self.shown.len();
+            let list = ui.list(rows).row_height(40).fill().show(|ui, row| {
+                let open = row >= lives && self.position == Some(row - lives);
+                // An entry of the log opens; what went wrong shows under the pointer.
+                let index = row.checked_sub(lives).map(|at| self.shown[at]);
+                let entry = index.filter(|_| self.has_log).map(|i| &self.entries[i]);
+                let texts = entry.map(previews).unwrap_or_default();
+                let recent = index.filter(|_| !self.has_log).map(|i| recent_line(&self.recent[i]));
+                let line = entry.map(entry_line).or(recent);
+                let Some(line) = line.as_ref().or(self.live.as_ref()) else { return };
+                ui.row().fill().px(8).children(|ui| {
+                    let cells = ui.row().fill().px(16).gap(16).items_center().rounded(8);
+                    let cells = if open {
+                        cells.bg(p.primary_soft)
+                    } else {
+                        cells.hover(|s| s.bg(p.bg))
+                    };
+                    let (_, response) = cells.children_with_response(|ui| {
+                        self.render_line(ui, columns, line, (&texts.0, &texts.1));
+                    });
+                    if let Some(error) = line.error.filter(|e| !e.is_empty()) {
+                        ui.tooltip(&response, t_err(self.lang, error));
+                    }
+                    if let Some(entry) = entry {
+                        if response.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if response.clicked() {
+                            asked.select = Some(entry.id.clone());
+                        }
                     }
                 });
             });
+            if FOLLOW_SELECTED.take()
+                && let Some(at) = self.position
+            {
+                ui.scroll_to_row(&list, lives + at);
+            }
         });
+    }
+
+    fn time(&self, line: &Line<'_>) -> String {
+        match line.live {
+            Some(_) => t(self.lang, "now").into_owned(),
+            None => clock_hms(line.finished_at),
+        }
+    }
+
+    fn render_line(
+        &self,
+        ui: &mut Ui<'_>,
+        columns: &[Column],
+        line: &Line<'_>,
+        (input, reply): (&str, &str),
+    ) {
+        let p = FlyxPalette::from_ui(ui);
+        let above_zero = |v: Option<f64>, decimals| fmt_num(v.filter(|&v| v > 0.0), decimals);
+        for &column in columns {
+            let said = match column {
+                Column::LampTime => {
+                    let lamp = if line.live.is_some() { p.jade } else { status_lamp(&p, line.status) };
+                    ui.row().w(column.width(self.has_log)).gap(8).items_center().children(|ui| {
+                        dot(ui, 6.0, lamp);
+                        ui.text(self.time(line)).text_size(13).muted().tabular_nums(true);
+                    });
+                    continue;
+                }
+                Column::Status => {
+                    ui.row().w(column.width(self.has_log)).children(|ui| match line.live {
+                        Some(live) => {
+                            ui.row().w_fill().gap(7).items_center().children(|ui| {
+                                dot(ui, 6.0, p.jade);
+                                ui.text(t(self.lang, live)).text_size(13).truncate();
+                            });
+                        }
+                        None => {
+                            render_status(ui, self.lang, line.status, line.cancel_reason);
+                        }
+                    });
+                    continue;
+                }
+                Column::Time => self.time(line),
+                Column::Input => match line.live {
+                    Some(live) if columns[0] == Column::LampTime => t(self.lang, live).into_owned(),
+                    _ => input.to_owned(),
+                },
+                Column::Reply => reply.to_owned(),
+                Column::Api => line.api.to_owned(),
+                Column::Prompt => fmt_u64(line.prompt.into()),
+                Column::Output => fmt_u64(line.output.into()),
+                Column::Ttft => secs(line.ttft.filter(|v| v.is_finite())),
+                Column::TokS => above_zero(line.tok_s, 1),
+                Column::TokRound => above_zero(line.tok_round, 2),
+            };
+            let quiet = matches!(column, Column::Time | Column::Reply | Column::Api);
+            let cell = ui.text(said).text_size(13).tabular_nums(true);
+            fit(if quiet { cell.muted() } else { cell }, column, self.has_log);
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_detail_inspector(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
+/// Gives a cell its column's width and side.
+fn fit(cell: Element<'_, '_, Text>, column: Column, has_text: bool) {
+    let align = if column.is_figure() { Align::End } else { Align::Start };
+    cell.w(column.width(has_text)).text_align(align).truncate();
+}
+
+/// The start of a request's last prompt and of its answer. A request in the log no longer
+/// changes, so each is read once.
+fn previews(entry: &RequestLogEntry) -> Rc<(String, String)> {
+    let start = |text: &str| -> String {
+        let words = text.split_whitespace().flat_map(|w| w.chars().chain([' ']));
+        words.take(240).collect()
+    };
+    PREVIEWS.with_borrow_mut(|kept| {
+        if kept.len() > 200 {
+            kept.clear();
+        }
+        let read = || {
+            let reply = match (&*entry.content, entry.tool_calls.first()) {
+                ("", Some(call)) => &call.name,
+                (content, _) => content,
+            };
+            Rc::new((start(&last_user_prompt(entry)), start(reply)))
+        };
+        kept.entry(entry.id.clone()).or_insert_with(read).clone()
+    })
+}
+
+/// What the reader shows of the open request, laid out once.
+struct Opened {
+    id: String,
+    steps: Vec<ConversationStep>,
+    request_json: String,
+    response_json: String,
+}
+
+fn opened(entry: &RequestLogEntry) -> Rc<Opened> {
+    OPENED.with_borrow_mut(|kept| match kept {
+        Some(open) if open.id == entry.id => open.clone(),
+        _ => {
+            let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+            let open = Rc::new(Opened {
+                id: entry.id.clone(),
+                steps: steps_of(entry),
+                request_json: pretty(&entry.request),
+                response_json: pretty(&response_only_json(entry)),
+            });
+            *kept = Some(open.clone());
+            open
+        }
+    })
+}
+
+/// One request in full, beside the table or in its place.
+struct Reader<'e> {
+    entry: &'e RequestLogEntry,
+    /// What telemetry says of the same request.
+    recent: Option<&'e RecentRequest>,
+    server_url: &'e str,
     lang: Lang,
-    entry: &RequestLogEntry,
-    matched_recent: Option<&RecentRequest>,
-    global_plan: Option<&(bool, u64, String)>,
-    server_url: &str,
-    reader_tab: &mut RequestReaderTab,
-    reader_wide: &mut bool,
-    select_id: &mut Option<Option<String>>,
-    step_delta: &mut isize,
-) {
-    let total_s = (entry.finished_at - entry.started_at).max(0.0);
-    let ttft_s = entry
-        .ttft_ms
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|ms| ms / 1000.0);
-    let decode_tps = entry
-        .timing
-        .as_ref()
-        .and_then(|t| t.decode_tok_s)
-        .filter(|v| *v > 0.0)
-        .or_else(|| matched_recent.map(|r| r.decode_tok_s).filter(|v| *v > 0.0));
-    let prefill_tps = entry_prefill_tok_s(entry);
-    let tpr = entry
-        .timing
-        .as_ref()
-        .and_then(|t| t.tokens_per_round)
-        .filter(|v| *v > 0.0)
-        .or_else(|| {
-            matched_recent
-                .map(|r| r.tokens_per_round)
-                .filter(|v| *v > 0.0)
-        });
-    let cache_pct = entry_cache_hit_pct(entry);
-    let st_col = status_color(palette, &entry.status);
-    let st_bg = status_bg(palette, &entry.status);
-    let st_name = status_label(&entry.status, entry.cancel_reason.as_deref());
+    tab: &'e mut RequestReaderTab,
+    /// Whether it takes the table's place, where the window leaves the choice.
+    wide: Option<&'e mut bool>,
+}
 
-    ui.column()
-        .fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .overflow_hidden()
-        .children(|ui| {
-            // Top reader bar
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(8)
-                .gap(8)
-                .bg(palette.surface_2)
-                .items_center()
-                .children(|ui| {
-                    if ui
-                        .button(t(lang, "Previous"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowUp)
-                        .icon_only()
-                        .tooltip(t(lang, "Previous (↑)"))
-                        .clicked()
-                    {
-                        *step_delta = -1;
-                    }
-                    if ui
-                        .button(t(lang, "Next"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowDown)
-                        .icon_only()
-                        .tooltip(t(lang, "Next (↓)"))
-                        .clicked()
-                    {
-                        *step_delta = 1;
-                    }
-
-                    ui.text(format!(
-                        "{}  ·  {}",
-                        api_short_name(&entry.api),
-                        clock_hms(entry.finished_at)
-                    ))
-                    .font_semibold();
-
-                    ui.row().px(6).py(2).bg(st_bg).rounded(4).children(|ui| {
-                        ui.text(t(lang, st_name))
-                            .text_size(11.5)
-                            .font_medium()
-                            .text_color(st_col);
-                    });
-
-                    ui.spacer();
-
-                    if ui
-                        .button(t(lang, "Copy link"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Link)
-                        .icon_only()
-                        .tooltip(t(lang, "Copy a link to this request"))
-                        .clicked()
-                    {
-                        let link = format!("{server_url}/#requests:{}", entry.id);
-                        ui.copy_text(&link);
-                        ui.toast(t(lang, "Copied"));
-                    }
-
-                    if ui
-                        .button(t(lang, "Fill the page"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Expand)
-                        .icon_only()
-                        .tooltip(if *reader_wide {
-                            t(lang, "Show request list")
-                        } else {
-                            t(lang, "Fill the page")
-                        })
-                        .clicked()
-                    {
-                        *reader_wide = !*reader_wide;
-                    }
-
-                    if ui
-                        .button(t(lang, "Close"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .icon_only()
-                        .tooltip(t(lang, "Close (Esc)"))
-                        .clicked()
-                    {
-                        *select_id = Some(None);
-                    }
-                });
-
-            ui.separator();
-
-            // Tab selector (Conversation / Request JSON / Response JSON)
-            ui.row().w_fill().px(14).pt(6).children(|ui| {
+impl Reader<'_> {
+    fn render(&mut self, ui: &mut Ui<'_>, asked: &mut Asked) {
+        let p = FlyxPalette::from_ui(ui);
+        let (lang, entry) = (self.lang, self.entry);
+        ui.column().fill().children(|ui| {
+            self.render_head(ui, asked);
+            // A tab is padded by 12: its word stands under the title.
+            ui.row().w_fill().px(12).children(|ui| {
                 let tabs = [
                     (RequestReaderTab::Conversation, t(lang, "Conversation")),
+                    (RequestReaderTab::Details, t(lang, "Details")),
                     (RequestReaderTab::RequestJson, t(lang, "Request JSON")),
                     (RequestReaderTab::ResponseJson, t(lang, "Response JSON")),
                 ];
-                ui.tabs(reader_tab, &tabs).line();
+                ui.tabs(self.tab, &tabs).line();
             });
-            ui.separator();
-
-            // Scrollable inspector body
-            ui.key(("req-detail-body", &entry.id, *reader_tab as u8), |ui| {
+            rule(ui, p.border);
+            let open = opened(entry);
+            ui.key(("reader", &entry.id, *self.tab as u8), |ui| {
                 ui.scroll().fill().children(|ui| {
-                    ui.column().w_fill().p(14).gap(12).children(|ui| {
-                        // 1. Header metadata card (ID + Copy, model, endpoint, timestamps, client hints)
-                        render_header_metadata(ui, palette, lang, entry);
-
-                        // 2. Timing, KV Cache, Speculation & Active Plan metrics strip
-                        render_metrics_strip(
-                            ui,
-                            palette,
-                            lang,
-                            entry,
-                            matched_recent,
-                            global_plan,
-                            total_s,
-                            ttft_s,
-                            prefill_tps,
-                            decode_tps,
-                            tpr,
-                            cache_pct,
-                        );
-
-                        // 3. Error card (if failed)
-                        if let Some(ref err) = entry.error {
-                            ui.column()
-                                .w_fill()
-                                .p(12)
-                                .gap(6)
-                                .bg(palette.hint_bad_bg())
-                                .border(1, palette.hint_bad_border())
-                                .rounded(6)
-                                .children(|ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .justify_between()
-                                        .items_center()
-                                        .children(|ui| {
-                                            ui.row().gap(6).items_center().children(|ui| {
-                                                ui.icon(IconName::Alert)
-                                                    .size(16)
-                                                    .text_color(palette.bad);
-                                                ui.text(t(lang, "Request failed"))
-                                                    .font_semibold()
-                                                    .text_color(palette.bad);
-                                            });
-                                            if ui
-                                                .button(t(lang, "Copy"))
-                                                .ghost()
-                                                .small()
-                                                .icon(IconName::Copy)
-                                                .clicked()
-                                            {
-                                                ui.copy_text(err);
-                                                ui.toast(t(lang, "Copied"));
-                                            }
-                                        });
-                                    ui.text(t_err(lang, err))
-                                        .text_sm()
-                                        .text_color(palette.bad)
-                                        .w_fill()
-                                        .selectable();
-                                });
-                        }
-
-                        // 4. Tab content
-                        match *reader_tab {
-                            RequestReaderTab::Conversation => {
-                                render_conversation_view(ui, palette, lang, entry);
-                            }
-                            RequestReaderTab::RequestJson => {
-                                let pretty = serde_json::to_string_pretty(&entry.request)
-                                    .unwrap_or_else(|_| entry.request.to_string());
-                                render_json_block(
-                                    ui,
-                                    palette,
-                                    lang,
-                                    "Request JSON",
-                                    &pretty,
-                                );
-                            }
-                            RequestReaderTab::ResponseJson => {
-                                let res_val = response_only_json(entry);
-                                let pretty = serde_json::to_string_pretty(&res_val)
-                                    .unwrap_or_else(|_| res_val.to_string());
-                                render_json_block(
-                                    ui,
-                                    palette,
-                                    lang,
-                                    "Response JSON",
-                                    &pretty,
-                                );
-                            }
-                        }
+                    let page = ui.column().w_fill().max_w(920).px(24).pt(20).pb(28);
+                    page.children(|ui| match *self.tab {
+                        RequestReaderTab::Conversation => self.render_conversation(ui, &open.steps),
+                        RequestReaderTab::Details => self.render_details(ui),
+                        RequestReaderTab::RequestJson => snippet(ui, lang, &open.request_json),
+                        RequestReaderTab::ResponseJson => snippet(ui, lang, &open.response_json),
                     });
                 });
             });
         });
-}
+    }
 
-fn render_header_metadata(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    entry: &RequestLogEntry,
-) {
-    let chips = collect_parameter_chips(entry, lang);
-    let http_hint = if entry.status == "error" {
-        "Error"
-    } else {
-        "200 OK"
-    };
+    fn render_head(&mut self, ui: &mut Ui<'_>, asked: &mut Asked) {
+        let (lang, entry) = (self.lang, self.entry);
+        let p = FlyxPalette::from_ui(ui);
+        ui.row().w_fill().pl(24).pr(14).h(56).gap(10).items_center().children(|ui| {
+            ui.text(clock_hms(entry.finished_at)).text_size(15).font_semibold().tabular_nums(true);
+            ui.text(api_short_name(&entry.api)).text_size(13).muted();
+            let word = t(lang, status_label(&entry.status, entry.cancel_reason.as_deref()));
+            badge(ui, status_tone(&entry.status), true, &word);
+            ui.spacer();
+            ui.row().gap(2).items_center().layout_priority(1.0).children(|ui| {
+                let tool = |ui: &mut Ui<'_>, icon, label: &str, tip: &str| {
+                    let button = ui.button(t(lang, label)).ghost().small().icon(icon);
+                    button.icon_only().tooltip(t(lang, tip)).clicked()
+                };
+                asked.step -= isize::from(tool(ui, IconName::ArrowUp, "Previous", "Previous"));
+                asked.step += isize::from(tool(ui, IconName::ArrowDown, "Next", "Next"));
+                ui.column().w(1).h(16).mx(6).bg(p.border).children(|_| {});
+                if tool(ui, IconName::Link, "Copy link", "Copy a link to this request") {
+                    ui.copy_text(format!("{}/#requests:{}", self.server_url, entry.id));
+                    ui.toast(t(lang, "Copied"));
+                }
+                if let Some(wide) = &mut self.wide {
+                    let (icon, tip) = if **wide {
+                        (IconName::Shrink, "Show the list")
+                    } else {
+                        (IconName::Expand, "Fill the page")
+                    };
+                    **wide ^= tool(ui, icon, tip, tip);
+                }
+                asked.close |= tool(ui, IconName::Close, "Close", "Close (Esc)");
+            });
+        });
+    }
 
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .children(|ui| {
-            // Row 1: Request ID + Copy + Endpoint + Model
-            ui.row()
-                .w_fill()
-                .gap(8)
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.text("ID").text_sm().muted();
-                        ui.text(&entry.id)
-                            .mono()
-                            .text_size(12.5)
-                            .font_medium()
-                            .selectable();
-                        if ui
-                            .button(t(lang, "Copy"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .icon_only()
-                            .tooltip(t(lang, "Copy request ID"))
-                            .clicked()
-                        {
-                            ui.copy_text(&entry.id);
-                            ui.toast(t(lang, "Copied"));
-                        }
-                    });
+    /// The figures of the request that telemetry or the log has.
+    fn figures(&self) -> Vec<(&'static str, String)> {
+        let (entry, recent) = (self.entry, self.recent);
+        let timing = entry.timing.as_ref();
+        let above_zero = |v: &f64| *v > 0.0;
+        let decode = (timing.and_then(|tm| tm.decode_tok_s).filter(above_zero))
+            .or(recent.map(|r| r.decode_tok_s).filter(above_zero));
+        let round = (timing.and_then(|tm| tm.tokens_per_round).filter(above_zero))
+            .or(recent.map(|r| r.tokens_per_round).filter(above_zero));
+        let tok_s = |v: f64, decimals| format!("{} tok/s", fmt_num(Some(v), decimals));
+        let total = (entry.finished_at - entry.started_at).max(0.0);
+        [
+            ("TTFT", entry.ttft_ms.filter(|v| v.is_finite()).map(|ms| secs(Some(ms / 1000.0)))),
+            ("Prefill speed", entry_prefill_tok_s(entry).map(|v| tok_s(v, 0))),
+            ("Decode speed", decode.map(|v| tok_s(v, 1))),
+            ("Tok/round", round.map(|v| fmt_num(Some(v), 2))),
+            ("Cache hit", entry_cache_hit_pct(entry).map(|v| format!("{v:.1}%"))),
+            ("Total", Some(secs(Some(total)))),
+        ]
+        .into_iter()
+        .filter_map(|(label, value)| Some((label, value?)))
+        .collect()
+    }
 
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.row()
-                            .px(7)
-                            .py(2)
-                            .bg(palette.surface_2)
-                            .rounded(4)
-                            .children(|ui| {
-                                ui.text(format!("POST {}", endpoint_path(&entry.api)))
-                                    .mono()
-                                    .text_size(11.5);
-                            });
-                        ui.text(http_hint)
-                            .mono()
-                            .text_size(11.5)
-                            .text_color(if entry.status == "error" {
-                                palette.bad
-                            } else {
-                                palette.ok
-                            });
-                    });
-                });
+    fn render_conversation(&self, ui: &mut Ui<'_>, steps: &[ConversationStep]) {
+        let (lang, entry) = (self.lang, self.entry);
+        let p = FlyxPalette::from_ui(ui);
+        let said: Vec<_> = self.figures().into_iter().map(|(l, v)| (t(lang, l), v)).collect();
+        let said: Vec<(&str, &str)> = said.iter().map(|(l, v)| (&**l, &**v)).collect();
+        ui.column().w_fill().gap(20).children(|ui| {
+            figures(ui, &said);
+            if let Some(error) = entry.error.as_deref().filter(|e| !e.is_empty()) {
+                render_error(ui, lang, error);
+            }
+            rule(ui, p.border);
 
-            // Row 2: Model & timestamps
-            ui.row()
-                .w_fill()
-                .gap(14)
-                .flex_wrap()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(5).items_center().children(|ui| {
-                        ui.text(t(lang, "Model")).text_sm().muted();
-                        ui.text(if entry.model.is_empty() {
-                            "-"
-                        } else {
-                            entry.model.as_str()
-                        })
-                        .mono()
-                        .text_size(12.5)
-                        .selectable();
-                    });
-                    ui.row().gap(5).items_center().children(|ui| {
-                        ui.text(t(lang, "Time")).text_sm().muted();
-                        ui.text(format!(
-                            "{} → {}",
-                            clock_hms(entry.started_at),
-                            clock_hms(entry.finished_at)
-                        ))
-                        .mono()
-                        .text_size(12.0);
+            let tools = entry.request.get("tools").and_then(Value::as_array);
+            if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+                let names: Vec<&str> = tools.iter().filter_map(tool_name).collect();
+                let count = format!("{} tool{}", tools.len(), if tools.len() == 1 { "" } else { "s" });
+                turn(ui, "", |ui| {
+                    fold(ui, &t(lang, &count), &names.join(", "), |ui| {
+                        let json = serde_json::to_string_pretty(tools).unwrap_or_default();
+                        ui.text(json).mono().text_size(12).line_height(19).w_fill().selectable();
                     });
                 });
+            }
+            // A long conversation starts at what was asked last; the rest is one press away.
+            let asked = steps.iter().rposition(|s| matches!(s, ConversationStep::User { .. }));
+            let system = steps.iter().take_while(|s| matches!(s, ConversationStep::System(_))).count();
+            let earlier = system..asked.unwrap_or(system);
+            render_steps(ui, lang, &steps[..system], 0);
+            if earlier.len() > 1 {
+                let rest = earlier.len().to_string();
+                turn(ui, "", |ui| {
+                    fold(ui, &t(lang, "Earlier messages"), &rest, |ui| {
+                        ui.column().w_fill().gap(20).children(|ui| {
+                            render_steps(ui, lang, &steps[earlier.clone()], earlier.start);
+                        });
+                    });
+                });
+                render_steps(ui, lang, &steps[earlier.end..], earlier.end);
+            } else {
+                render_steps(ui, lang, &steps[system..], system);
+            }
+            self.render_reply(ui);
+        });
+    }
 
-            // Row 3: Parameter chips & Claude Code client hints
-            if !chips.is_empty() {
-                ui.flow().w_fill().gap(6).children(|ui| {
-                    for chip in &chips {
-                        ui.row()
-                            .px(7)
-                            .py(2)
-                            .bg(palette.surface)
-                            .border(1, palette.border)
-                            .rounded(4)
-                            .children(|ui| {
-                                ui.text(chip).text_size(11.5).muted();
-                            });
+    fn render_reply(&self, ui: &mut Ui<'_>) {
+        let (lang, entry) = (self.lang, self.entry);
+        turn(ui, &t(lang, "Reply"), |ui| {
+            if !entry.reasoning.is_empty() {
+                render_thought(ui, lang, &entry.reasoning);
+            }
+            if !entry.content.is_empty() {
+                ui.key("reply", |ui| {
+                    render_assistant_markdown(ui, lang, &entry.content, None, false);
+                });
+            }
+            for (i, call) in entry.tool_calls.iter().enumerate() {
+                ui.key(("reply-call", i), |ui| render_call(ui, lang, &call.name, &call.arguments));
+            }
+            if entry.content.is_empty() && entry.tool_calls.is_empty() && entry.error.is_none() {
+                let note = match (&*entry.status, entry.reasoning.is_empty()) {
+                    ("length", true) => "Stopped at the token limit.",
+                    ("length", false) => "Stopped at the token limit while thinking: no answer yet.",
+                    _ => "No output.",
+                };
+                ui.text(t(lang, note)).text_size(13).muted().w_fill();
+            }
+            if !entry.content.is_empty() {
+                ui.row().mx(-11).children(|ui| {
+                    let copy = ui.button(t(lang, "Copy")).ghost().small().icon(IconName::Copy);
+                    if copy.clicked() {
+                        ui.copy_text(&entry.content);
+                        ui.toast(t(lang, "Copied"));
                     }
                 });
             }
         });
-}
+    }
 
-#[allow(clippy::too_many_arguments)]
-fn render_metrics_strip(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    entry: &RequestLogEntry,
-    matched_recent: Option<&RecentRequest>,
-    global_plan: Option<&(bool, u64, String)>,
-    total_s: f64,
-    ttft_s: Option<f64>,
-    prefill_tps: Option<f64>,
-    decode_tps: Option<f64>,
-    tpr: Option<f64>,
-    cache_pct: Option<f64>,
-) {
-    let drafted = matched_recent.map(|r| r.drafted).unwrap_or(0);
-    let accepted = matched_recent.map(|r| r.accepted_drafts).unwrap_or(0);
-    let acc_pct = acceptance_pct(accepted, drafted);
-
-    ui.column().w_fill().gap(8).children(|ui| {
-        // Primary metric tiles
-        ui.grid(130).w_fill().gap(8).children(|ui| {
-            metric_tile(ui, palette, t(lang, "TTFT").as_ref(), &secs(ttft_s), None);
-            metric_tile(
-                ui,
-                palette,
-                t(lang, "Prefill").as_ref(),
-                &prefill_tps
-                    .map(|v| format!("{} tok/s", fmt_num(Some(v), 0)))
-                    .unwrap_or_else(|| "-".to_owned()),
-                entry
-                    .timing
-                    .as_ref()
-                    .map(|tm| secs(Some(tm.prefill_ms / 1000.0))),
-            );
-            metric_tile(
-                ui,
-                palette,
-                t(lang, "Decode").as_ref(),
-                &decode_tps
-                    .map(|v| format!("{} tok/s", fmt_num(Some(v), 1)))
-                    .unwrap_or_else(|| "-".to_owned()),
-                entry
-                    .timing
-                    .as_ref()
-                    .map(|tm| secs(Some(tm.decode_ms / 1000.0))),
-            );
-            metric_tile(
-                ui,
-                palette,
-                t(lang, "Total").as_ref(),
-                &secs(Some(total_s)),
-                entry
-                    .timing
-                    .as_ref()
-                    .filter(|tm| tm.queue_ms > 0.5)
-                    .map(|tm| format!("queue {}", secs(Some(tm.queue_ms / 1000.0)))),
-            );
-            metric_tile(
-                ui,
-                palette,
-                t(lang, "KV cache hit").as_ref(),
-                &cache_pct
-                    .map(|p| format!("{}%", fmt_num(Some(p), 1)))
-                    .unwrap_or_else(|| "-".to_owned()),
-                Some(format!(
-                    "{} / {}",
-                    fmt_u64(entry.usage.cached_tokens as u64),
-                    fmt_u64(entry.usage.prompt_tokens as u64)
-                )),
-            );
-            let spec_val = match (tpr, acc_pct) {
-                (Some(r), Some(a)) => format!("{} t/r · {}%", fmt_num(Some(r), 2), fmt_num(Some(a), 0)),
-                (Some(r), None) => format!("{} tok/round", fmt_num(Some(r), 2)),
-                (None, Some(a)) => format!("{}% acc", fmt_num(Some(a), 0)),
-                (None, None) => "-".to_owned(),
-            };
-            let spec_sub = if drafted > 0 {
-                Some(format!(
-                    "{} / {} drafts",
-                    fmt_u64(accepted as u64),
-                    fmt_u64(drafted as u64)
-                ))
-            } else {
-                Some(format!(
-                    "{} out tok",
-                    fmt_u64(entry.usage.output_tokens as u64)
-                ))
-            };
-            metric_tile(
-                ui,
-                palette,
-                t(lang, "Speculation").as_ref(),
-                &spec_val,
-                spec_sub,
-            );
-        });
-
-        // Secondary details row: timing breakdown, image tokens, grammar, active plan metadata
-        let mut meta_pills: Vec<String> = Vec::new();
-        if let Some(tm) = &entry.timing {
-            meta_pills.push(format!(
-                "{}: {}",
-                t(lang, "Queue time"),
-                secs(Some(tm.queue_ms / 1000.0))
-            ));
-            if tm.grammar_ms > 0.0 || tm.grammar_cached {
-                meta_pills.push(format!(
-                    "Grammar: {}{}",
-                    secs(Some(tm.grammar_ms / 1000.0)),
-                    if tm.grammar_cached { " (cached)" } else { "" }
-                ));
-            }
-        }
-        if let Some(imgs) = &entry.usage.images {
-            let cap_str = if imgs.capped > 0 {
-                format!(" / {} uncapped", fmt_u64(imgs.tokens_uncapped as u64))
+    /// Everything about the request that is not what was said, a line each.
+    fn facts(&self) -> Vec<(&'static str, String)> {
+        let (lang, entry) = (self.lang, self.entry);
+        let ms = |v: f64| secs(Some(v / 1000.0));
+        let count = |n: u32| fmt_u64(n.into());
+        let mut facts = vec![
+            ("Model", entry.model.clone()),
+            ("Endpoint", format!("POST {}", endpoint_path(&entry.api))),
+            ("Time", format!("{} – {}", clock_hms(entry.started_at), clock_hms(entry.finished_at))),
+            ("Prompt", format!("{} {}", count(entry.usage.prompt_tokens), t(lang, "tokens"))),
+            ("Prompt reused", format!("{} {}", count(entry.usage.cached_tokens), t(lang, "tokens"))),
+            ("Output", format!("{} {}", count(entry.usage.output_tokens), t(lang, "tokens"))),
+        ];
+        if let Some(images) = &entry.usage.images {
+            let whole = if images.capped > 0 {
+                format!(" / {}", count(images.tokens_uncapped))
             } else {
                 String::new()
             };
-            meta_pills.push(format!(
-                "Image tokens: {}{cap_str}",
-                fmt_u64(imgs.tokens as u64)
-            ));
+            facts.push(("Image tokens", format!("{}{whole}", count(images.tokens))));
         }
-        if let Some(plan) = matched_recent.and_then(|r| r.plan.as_ref()) {
-            meta_pills.push(format_recent_plan(plan));
-        } else if let Some((dynamic, epoch, off)) = global_plan {
-            let mode = if *dynamic {
-                format!("dynamic (epoch {epoch})")
-            } else if !off.is_empty() {
-                format!("static ({off})")
-            } else {
-                format!("static (epoch {epoch})")
-            };
-            meta_pills.push(format!("Plan: {mode}"));
+        if let Some(tm) = &entry.timing {
+            facts.push(("Queue time", ms(tm.queue_ms)));
+            facts.push(("Prefill time", ms(tm.prefill_ms)));
+            facts.push(("Decode time", ms(tm.decode_ms)));
+            if tm.grammar_cached {
+                facts.push(("Grammar", t(lang, "from the cache").into_owned()));
+            } else if tm.grammar_ms > 0.0 {
+                facts.push(("Grammar", ms(tm.grammar_ms)));
+            }
         }
+        if let Some(r) = self.recent
+            && let Some(rate) = acceptance_pct(r.accepted_drafts, r.drafted)
+        {
+            let (accepted, drafted) = (count(r.accepted_drafts), count(r.drafted));
+            facts.push(("Drafts accepted", format!("{accepted} / {drafted} ({rate:.0}%)")));
+        }
+        let parameters = collect_parameter_chips(entry, lang);
+        if !parameters.is_empty() {
+            facts.push(("Parameters", parameters.join(" · ")));
+        }
+        if let Some(plan) = self.recent.and_then(|r| r.plan.as_ref()) {
+            facts.push(("Memory plan", format_recent_plan(plan)));
+        }
+        facts
+    }
 
-        if !meta_pills.is_empty() {
-            ui.flow().w_fill().gap(8).children(|ui| {
-                for pill in &meta_pills {
-                    ui.text(pill).text_size(11.5).mono().muted();
-                }
+    fn render_details(&self, ui: &mut Ui<'_>) {
+        let lang = self.lang;
+        ui.column().w_fill().gap(12).children(|ui| {
+            let line = |ui: &mut Ui<'_>, name: &str, value: &mut dyn FnMut(&mut Ui<'_>)| {
+                ui.row().w_fill().gap(16).items_start().children(|ui| {
+                    ui.text(t(lang, name)).text_size(13).line_height(20).muted().w(170);
+                    ui.row().w_fill().gap(4).items_center().children(|ui| value(ui));
+                });
+            };
+            line(ui, "Request ID", &mut |ui| {
+                ui.text(&self.entry.id).mono().text_size(12.5).line_height(20).selectable();
+                ui.row().my(-4).children(|ui| {
+                    let copy = ui.button(t(lang, "Copy")).ghost().small().icon(IconName::Copy);
+                    if copy.icon_only().tooltip(t(lang, "Copy")).clicked() {
+                        ui.copy_text(&self.entry.id);
+                        ui.toast(t(lang, "Copied"));
+                    }
+                });
             });
+            for (name, value) in self.facts().iter().filter(|(_, value)| !value.is_empty()) {
+                line(ui, name, &mut |ui| {
+                    let text = ui.text(value).line_height(20).w_fill().selectable();
+                    if matches!(*name, "Model" | "Endpoint") {
+                        text.mono().text_size(12.5);
+                    } else {
+                        text.text_size(13).tabular_nums(true);
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn tool_name(tool: &Value) -> Option<&str> {
+    let function = tool.get("function").unwrap_or(tool);
+    function.get("name").or_else(|| tool.get("name")).and_then(Value::as_str)
+}
+
+fn render_error(ui: &mut Ui<'_>, lang: Lang, error: &str) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row().w_fill().pl(14).pr(8).py(8).gap(10).rounded(8).bg(p.bad_bg()).children(|ui| {
+        ui.row().h(28).items_center().children(|ui| {
+            ui.icon(IconName::Alert).size(16).text_color(p.bad);
+        });
+        ui.column().w_fill().py(4).children(|ui| {
+            ui.text(t_err(lang, error)).text_size(13).line_height(20).w_fill().selectable();
+        });
+        let copy = ui.button(t(lang, "Copy")).ghost().small().icon(IconName::Copy);
+        if copy.icon_only().tooltip(t(lang, "Copy")).clicked() {
+            ui.copy_text(error);
+            ui.toast(t(lang, "Copied"));
         }
     });
+}
+
+/// One turn of the conversation: who, in a column of their own, and what was said.
+fn turn(ui: &mut Ui<'_>, who: &str, said: impl FnOnce(&mut Ui<'_>)) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row().w_fill().gap(16).items_start().children(|ui| {
+        ui.text(who).text_size(12.5).line_height(22).font_medium().text_color(p.faint).w(84);
+        ui.column().w_fill().gap(8).children(said);
+    });
+}
+
+/// A line to press that opens what is under it, flush with the text around it.
+fn fold(ui: &mut Ui<'_>, title: &str, aside: &str, body: impl FnOnce(&mut Ui<'_>)) {
+    let title = if aside.is_empty() { title.to_owned() } else { format!("{title} · {aside}") };
+    ui.column().w_fill().children(|ui| {
+        ui.column().mx(-8).my(-4).children(|ui| {
+            ui.collapsible(title).children(body);
+        });
+    });
+}
+
+fn characters(lang: Lang, text: &str) -> String {
+    let count = format!("{} characters", fmt_u64(text.chars().count() as u64));
+    t(lang, &count).into_owned()
+}
+
+fn render_thought(ui: &mut Ui<'_>, lang: Lang, thought: &str) {
+    let title = format!("Thought · {} characters", fmt_u64(thought.chars().count() as u64));
+    fold(ui, &t(lang, &title), "", |ui| {
+        ui.text(thought).text_size(13).line_height(21).muted().w_fill().selectable();
+    });
+}
+
+fn render_call(ui: &mut Ui<'_>, lang: Lang, name: &str, args: &Value) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.column().w_fill().gap(8).children(|ui| {
+        ui.row().h(22).gap(7).items_center().children(|ui| {
+            ui.icon(IconName::Wrench).size(14).text_color(p.muted);
+            ui.text(if name.is_empty() { "tool" } else { name }).mono().text_size(12.5);
+        });
+        snippet(ui, lang, &format_tool_args(args));
+    });
+}
+
+/// `steps`, the first being the conversation's `first`.
+fn render_steps(ui: &mut Ui<'_>, lang: Lang, steps: &[ConversationStep], first: usize) {
+    for (i, step) in steps.iter().enumerate() {
+        ui.key(("step", first + i), |ui| match step {
+            ConversationStep::System(text) => turn(ui, &t(lang, "System"), |ui| {
+                fold(ui, &t(lang, "System prompt"), &characters(lang, text), |ui| {
+                    ui.text(text).text_size(13).line_height(21).w_fill().selectable();
+                });
+            }),
+            ConversationStep::User { text, code } => turn(ui, &t(lang, "User"), |ui| {
+                let text = ui.text(if text.is_empty() { "-" } else { text }).w_fill().selectable();
+                if *code {
+                    text.mono().text_size(12.5).line_height(20);
+                } else {
+                    text.text_size(14).line_height(22);
+                }
+            }),
+            ConversationStep::Assistant(parts) => turn(ui, &t(lang, "Assistant"), |ui| {
+                for (i, part) in parts.iter().enumerate() {
+                    ui.key(("part", i), |ui| match part {
+                        AssistantPart::Think(thought) if !thought.is_empty() => {
+                            render_thought(ui, lang, thought);
+                        }
+                        AssistantPart::Text(text) if !text.is_empty() => {
+                            render_assistant_markdown(ui, lang, text, None, false);
+                        }
+                        AssistantPart::Call { name, args } => render_call(ui, lang, name, args),
+                        _ => {}
+                    });
+                }
+            }),
+            ConversationStep::ToolResult { name, text } => turn(ui, "", |ui| {
+                let size = characters(lang, text);
+                let aside = name.as_ref().map_or_else(|| size.clone(), |n| format!("{n} · {size}"));
+                fold(ui, &t(lang, "Tool result"), &aside, |ui| {
+                    ui.text(text).mono().text_size(12).line_height(19).w_fill().selectable();
+                });
+            }),
+        });
+    }
 }
 
 fn format_recent_plan(plan: &RecentPlanInfo) -> String {
@@ -1875,486 +1558,10 @@ fn format_recent_plan(plan: &RecentPlanInfo) -> String {
     parts.join(" · ")
 }
 
-fn metric_tile(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    label: &str,
-    value: &str,
-    sub: Option<String>,
-) {
-    ui.column()
-        .w_fill()
-        .px(10)
-        .py(8)
-        .gap(2)
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .children(|ui| {
-            ui.text(label).text_size(11.0).muted();
-            ui.text(value).mono().text_size(13.5).font_semibold();
-            if let Some(s) = sub {
-                ui.text(s).mono().text_size(11.0).text_color(palette.faint);
-            }
-        });
-}
-
-fn render_conversation_view(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    entry: &RequestLogEntry,
-) {
-    let steps = steps_of(entry);
-    let tools = entry
-        .request
-        .get("tools")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let req_pretty = serde_json::to_string_pretty(&entry.request)
-        .unwrap_or_else(|_| entry.request.to_string());
-
-    // 1. Collapsible Request Payload (messages / system / tools / params + Copy JSON)
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text(format!(
-                        "{} ({} {})",
-                        t(lang, "Request Payload"),
-                        steps.len(),
-                        if steps.len() == 1 { "step" } else { "steps" }
-                    ))
-                    .font_semibold()
-                    .text_size(13.5);
-                    if ui
-                        .button(t(lang, "Copy JSON"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Copy)
-                        .clicked()
-                    {
-                        ui.copy_text(&req_pretty);
-                        ui.toast(t(lang, "Copied"));
-                    }
-                });
-
-            ui.collapsible(t(lang, "Show request messages & parameters"))
-                .default_open(true)
-                .children(|ui| {
-                    ui.column().w_fill().gap(8).pt(6).children(|ui| {
-                        if !tools.is_empty() {
-                            let tool_names: Vec<&str> = tools
-                                .iter()
-                                .filter_map(|x| {
-                                    x.get("function")
-                                        .and_then(|f| f.get("name"))
-                                        .or_else(|| x.get("name"))
-                                        .and_then(Value::as_str)
-                                })
-                                .collect();
-                            let title = format!(
-                                "{} {} · {}",
-                                tools.len(),
-                                if tools.len() == 1 { "tool" } else { "tools" },
-                                tool_names.join(", ")
-                            );
-                            ui.collapsible(title).default_open(false).children(|ui| {
-                                let json = serde_json::to_string_pretty(&tools)
-                                    .unwrap_or_default();
-                                ui.text(json)
-                                    .mono()
-                                    .text_size(12.0)
-                                    .w_fill()
-                                    .selectable();
-                            });
-                        }
-
-                        for (idx, step) in steps.iter().enumerate() {
-                            ui.key(("conv-step", idx), |ui| match step {
-                                ConversationStep::System(txt) => {
-                                    let title = format!(
-                                        "{} · {} {}",
-                                        t(lang, "System prompt"),
-                                        fmt_u64(txt.chars().count() as u64),
-                                        t(lang, "characters")
-                                    );
-                                    ui.collapsible(title).default_open(false).children(|ui| {
-                                        ui.column()
-                                            .w_fill()
-                                            .p(8)
-                                            .bg(palette.surface)
-                                            .border(1, palette.border)
-                                            .rounded(5)
-                                            .children(|ui| {
-                                                ui.text(txt)
-                                                    .text_sm()
-                                                    .w_fill()
-                                                    .selectable();
-                                            });
-                                    });
-                                }
-                                ConversationStep::User { text, code } => {
-                                    ui.column()
-                                        .w_fill()
-                                        .p(10)
-                                        .gap(4)
-                                        .bg(palette.primary_soft)
-                                        .rounded(6)
-                                        .children(|ui| {
-                                            ui.text(t(lang, "User"))
-                                                .text_size(11.0)
-                                                .font_semibold()
-                                                .muted();
-                                            let shown = if text.is_empty() { "—" } else { text.as_str() };
-                                            let el = ui.text(shown).w_fill().selectable();
-                                            if *code {
-                                                el.mono().text_size(12.5);
-                                            }
-                                        });
-                                }
-                                ConversationStep::Assistant(parts) => {
-                                    ui.column()
-                                        .w_fill()
-                                        .p(10)
-                                        .gap(6)
-                                        .bg(palette.surface)
-                                        .border(1, palette.border)
-                                        .rounded(6)
-                                        .children(|ui| {
-                                            ui.text(t(lang, "Assistant"))
-                                                .text_size(11.0)
-                                                .font_semibold()
-                                                .muted();
-                                            for (pi, part) in parts.iter().enumerate() {
-                                                ui.key(("asst-p", pi), |ui| match part {
-                                                    AssistantPart::Think(th) if !th.is_empty() => {
-                                                        let title = format!(
-                                                            "{} · {} {}",
-                                                            t(lang, "Thought"),
-                                                            fmt_u64(th.chars().count() as u64),
-                                                            t(lang, "characters")
-                                                        );
-                                                        ui.collapsible(title)
-                                                            .default_open(false)
-                                                            .children(|ui| {
-                                                                ui.text(th)
-                                                                    .text_sm()
-                                                                    .muted()
-                                                                    .w_fill()
-                                                                    .selectable();
-                                                            });
-                                                    }
-                                                    AssistantPart::Text(txt) if !txt.is_empty() => {
-                                                        render_assistant_markdown(
-                                                            ui, lang, txt, None, false,
-                                                        );
-                                                    }
-                                                    AssistantPart::Call { name, args } => {
-                                                        render_tool_call_card(
-                                                            ui, palette, lang, name, args,
-                                                        );
-                                                    }
-                                                    _ => {}
-                                                });
-                                            }
-                                        });
-                                }
-                                ConversationStep::ToolResult { name, text } => {
-                                    let head = match name {
-                                        Some(n) => format!(
-                                            "{} · {n} · {} {}",
-                                            t(lang, "Tool result"),
-                                            fmt_u64(text.chars().count() as u64),
-                                            t(lang, "characters")
-                                        ),
-                                        None => format!(
-                                            "{} · {} {}",
-                                            t(lang, "Tool result"),
-                                            fmt_u64(text.chars().count() as u64),
-                                            t(lang, "characters")
-                                        ),
-                                    };
-                                    ui.collapsible(head).default_open(false).children(|ui| {
-                                        ui.column()
-                                            .w_fill()
-                                            .p(8)
-                                            .bg(palette.surface)
-                                            .border(1, palette.border)
-                                            .rounded(5)
-                                            .children(|ui| {
-                                                ui.text(text)
-                                                    .mono()
-                                                    .text_size(12.0)
-                                                    .w_fill()
-                                                    .selectable();
-                                            });
-                                    });
-                                }
-                            });
-                        }
-
-                        ui.collapsible(t(lang, "Raw request JSON"))
-                            .default_open(false)
-                            .children(|ui| {
-                                ui.text(&req_pretty)
-                                    .mono()
-                                    .text_size(12.0)
-                                    .w_fill()
-                                    .selectable();
-                            });
-                    });
-                });
-        });
-
-    // 2. Collapsible Reasoning / Thinking (if present)
-    if !entry.reasoning.is_empty() {
-        let chars = entry.reasoning.chars().count();
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(6)
-            .bg(palette.bg)
-            .border(1, palette.border)
-            .rounded(6)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(format!(
-                            "{} · {} {}",
-                            t(lang, "Reasoning / Thinking"),
-                            fmt_u64(chars as u64),
-                            t(lang, "characters")
-                        ))
-                        .font_semibold()
-                        .text_size(13.5);
-                        if ui
-                            .button(t(lang, "Copy"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .clicked()
-                        {
-                            ui.copy_text(&entry.reasoning);
-                            ui.toast(t(lang, "Copied"));
-                        }
-                    });
-                ui.collapsible(t(lang, "Show reasoning"))
-                    .default_open(false)
-                    .children(|ui| {
-                        ui.row().w_fill().gap(10).items_stretch().children(|ui| {
-                            ui.column()
-                                .w(2)
-                                .h_fill()
-                                .bg(palette.border)
-                                .children(|_| {});
-                            ui.column().w_fill().py(4).children(|ui| {
-                                ui.text(&entry.reasoning)
-                                    .text_sm()
-                                    .muted()
-                                    .w_fill()
-                                    .selectable();
-                            });
-                        });
-                    });
-            });
-    }
-
-    // 3. Response Content (Markdown + Copy raw)
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(6)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text(t(lang, "Response Content"))
-                        .font_semibold()
-                        .text_size(13.5);
-                    if !entry.content.is_empty()
-                        && ui
-                            .button(t(lang, "Copy raw"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Copy)
-                            .clicked()
-                    {
-                        ui.copy_text(&entry.content);
-                        ui.toast(t(lang, "Copied"));
-                    }
-                });
-
-            if !entry.content.is_empty() {
-                render_assistant_markdown(ui, lang, &entry.content, None, false);
-            } else if entry.status == "length" && entry.tool_calls.is_empty() {
-                let note = if !entry.reasoning.is_empty() {
-                    "Stopped at the token limit while thinking: no answer yet."
-                } else {
-                    "Stopped at the token limit."
-                };
-                ui.text(t(lang, note)).muted().italic();
-            } else if entry.tool_calls.is_empty() && entry.error.is_none() {
-                ui.text(t(lang, "No output.")).muted().italic();
-            } else if !entry.tool_calls.is_empty() {
-                ui.text(t(lang, "Assistant invoked tool call(s) below."))
-                    .text_sm()
-                    .muted();
-            }
-        });
-
-    // 4. Tool Calls (if present)
-    if !entry.tool_calls.is_empty() {
-        ui.column()
-            .w_fill()
-            .p(12)
-            .gap(8)
-            .bg(palette.bg)
-            .border(1, palette.border)
-            .rounded(6)
-            .children(|ui| {
-                ui.text(format!(
-                    "{} ({})",
-                    t(lang, "Tool Calls"),
-                    entry.tool_calls.len()
-                ))
-                .font_semibold()
-                .text_size(13.5);
-                for (idx, tc) in entry.tool_calls.iter().enumerate() {
-                    ui.key(("resp-tc", idx), |ui| {
-                        render_logged_tool_call(ui, palette, lang, tc);
-                    });
-                }
-            });
-    }
-}
-
-fn render_logged_tool_call(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    tc: &LoggedToolCall,
-) {
-    render_tool_call_card(ui, palette, lang, &tc.name, &tc.arguments);
-}
-
-fn render_tool_call_card(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    name: &str,
-    args: &Value,
-) {
-    let pretty = format_tool_args(args);
-    ui.column()
-        .w_fill()
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(6)
-        .overflow_hidden()
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(10)
-                .py(5)
-                .bg(palette.surface_2)
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.icon(IconName::Wrench).size(14).text_color(palette.info);
-                        ui.text(if name.is_empty() { "tool" } else { name })
-                            .mono()
-                            .font_semibold()
-                            .text_size(12.5);
-                    });
-                    if ui
-                        .button(t(lang, "Copy"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Copy)
-                        .clicked()
-                    {
-                        ui.copy_text(&pretty);
-                        ui.toast(t(lang, "Copied"));
-                    }
-                });
-            ui.column().w_fill().p(10).children(|ui| {
-                ui.text(&pretty)
-                    .mono()
-                    .text_size(12.0)
-                    .w_fill()
-                    .selectable();
-            });
-        });
-}
-
-fn render_json_block(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    title: &str,
-    json: &str,
-) {
-    ui.column()
-        .w_fill()
-        .bg(palette.bg)
-        .border(1, palette.border)
-        .rounded(6)
-        .overflow_hidden()
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(6)
-                .bg(palette.surface_2)
-                .justify_between()
-                .items_center()
-                .children(|ui| {
-                    ui.text(t(lang, title)).text_sm().font_medium().muted();
-                    if ui
-                        .button(t(lang, "Copy JSON"))
-                        .ghost()
-                        .small()
-                        .icon(IconName::Copy)
-                        .clicked()
-                    {
-                        ui.copy_text(json);
-                        ui.toast(t(lang, "Copied"));
-                    }
-                });
-            ui.column().w_fill().p(12).children(|ui| {
-                ui.text(json)
-                    .mono()
-                    .text_size(12.0)
-                    .w_fill()
-                    .selectable();
-            });
-        });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::types::{RequestLogUsage, RequestTiming};
+    use crate::api::types::{LoggedToolCall, RequestLogUsage, RequestTiming};
 
     fn sample_entry(
         id: &str,
