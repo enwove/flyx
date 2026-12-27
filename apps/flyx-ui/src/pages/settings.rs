@@ -30,7 +30,7 @@ pub fn format_listen_addr(host: &str, port: u16) -> String {
     }
 }
 
-/// Returns copyable LAN API URLs from server settings, with dashboard-parity fallback.
+/// Returns copyable LAN API URLs from server settings, falling back to a placeholder.
 pub fn effective_api_urls(net: &NetworkSettings) -> Vec<String> {
     if !net.api_urls.is_empty() {
         net.api_urls.clone()
@@ -40,7 +40,7 @@ pub fn effective_api_urls(net: &NetworkSettings) -> Vec<String> {
 }
 
 /// Computes the effective LAN management status text and whether unauthenticated LAN
-/// management is currently active (matching `dashboard/pages/settings.js`).
+/// management is currently active.
 pub fn remote_manage_status(net: &NetworkSettings) -> (bool, &'static str) {
     let effective = net.remote_manage_effective
         || (net.serving_lan && !net.api_key_set && net.remote_manage);

@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Priority-ordered dismissible first-visit and diagnostic hint banners matching
-//! `apps/flyx-server/dashboard/components/hints.js`.
+//! Priority-ordered dismissible first-visit and diagnostic hint banners.
 
 use crate::api::types::{DeviceMemKind, LoadStateKind};
 use crate::api::worker::WorkerCommand;

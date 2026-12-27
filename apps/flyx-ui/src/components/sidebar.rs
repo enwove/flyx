@@ -2,7 +2,7 @@
 
 //! Left navigation sidebar with expanded live telemetry card (`LiveCard`),
 //! collapsed rail (`Rail`), clickable VRAM/RAM bars, server connection pill,
-//! and collapse toggle matching `apps/flyx-server/dashboard/components/sidebar.js`.
+//! and collapse toggle.
 
 use crate::api::types::DeviceMemKind;
 use crate::components::charts::{render_mem_bar, render_meter, render_sparkline};

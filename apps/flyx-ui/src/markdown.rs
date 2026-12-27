@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Pure-Rust Markdown + `<think>` block and inline parser matching
-//! `apps/flyx-server/dashboard/lib/markdown.js`.
+//! Pure-Rust Markdown and `<think>` block and inline parser.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {

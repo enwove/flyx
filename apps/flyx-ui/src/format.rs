@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 //! Human-readable formatting, shell quoting, VRAM OOM parsing, and telemetry
-//! summary helpers matching `apps/flyx-server/dashboard/lib/format.js`.
+//! summary helpers.
 
 use crate::api::types::{FetchProgress, TelemetryModelInfo};
 

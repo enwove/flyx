@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Integration guide page matching `apps/flyx-server/dashboard/pages/integration.js`:
+//! Integration guide page:
 //! live connection summary, Coding Agents setup & one-click launch, multi-client
 //! PowerShell / Bash / SDK snippets, localized API reference (`i18n::tx` & `para`),
 //! live sampling defaults table, CLI flags, and telemetry reference.
@@ -555,7 +555,7 @@ pub fn build_telemetry_snippet(origin: &str, keyed: bool, shell: ShellKind) -> S
     }
 }
 
-/// Formats browser CORS policy note matching `dashboard/pages/integration.js::corsNote`.
+/// Formats the browser CORS policy note.
 pub fn cors_note(lang: Lang, cors: Option<&CorsInfo>) -> String {
     if let Some(c) = cors
         && c.any

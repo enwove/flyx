@@ -34,7 +34,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    /// Sidebar navigation order matching `dashboard/components/sidebar.js::PAGES`.
+    /// Sidebar navigation order.
     pub const SIDEBAR_ORDER: &'static [Tab] = &[
         Tab::Overview,
         Tab::Model,

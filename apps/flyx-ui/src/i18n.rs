@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
-/// Supported dashboard and desktop UI languages.
+/// Supported desktop console languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {

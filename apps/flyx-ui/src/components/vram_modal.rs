@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! GPU VRAM and host RAM process inspector (`VramModal` + reusable inline
-//! `render_vram_apps` matching `apps/flyx-server/dashboard/components/vram_apps.js`).
+//! GPU VRAM and host RAM process inspector (`VramModal` and reusable inline
+//! `render_vram_apps`).
 
 use crate::api::types::{CloseDeviceAppRequest, DeviceMemKind};
 use crate::api::worker::WorkerCommand;
