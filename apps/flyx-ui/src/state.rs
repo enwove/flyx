@@ -345,6 +345,7 @@ pub struct ChatPageState {
 pub enum RequestReaderTab {
     #[default]
     Conversation,
+    Details,
     RequestJson,
     ResponseJson,
 }

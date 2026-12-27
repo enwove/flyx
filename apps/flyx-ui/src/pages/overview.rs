@@ -579,13 +579,7 @@ fn render_recent(
                 let line = ui.column().w_fill().px(8).h(36).justify_center().rounded(8);
                 let (_, response) = line.hover(|s| s.bg(p.bg)).children_with_response(|ui| {
                     row(ui, &mut |ui, i, figure| match i {
-                        2 => render_status(
-                            ui,
-                            lang,
-                            &r.status,
-                            r.cancel_reason.as_deref(),
-                            r.error.as_deref(),
-                        ),
+                        2 => render_status(ui, lang, &r.status, r.cancel_reason.as_deref()),
                         _ => {
                             let align = if figure { Align::End } else { Align::Start };
                             let cell = ui.text(recent_cell(r, i)).text_size(13).tabular_nums(true);
@@ -594,6 +588,9 @@ fn render_recent(
                         }
                     });
                 });
+                if let Some(error) = r.error.as_deref().filter(|e| !e.is_empty()) {
+                    ui.tooltip(&response, t_err(lang, error));
+                }
                 if response.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
                 }
