@@ -58,6 +58,16 @@ export default {
     "Clear": "清空",
     "Log saved": "日志已保存",
     "The log was not saved": "日志保存失败",
+    "This app": "本应用",
+    "Server address": "服务器地址",
+    "Any flyx serve, on this machine or another.": "本机或其他机器上的 flyx serve 均可。",
+    "Connect to a server to change its settings.": "连接服务器后即可更改其设置。",
+    "Reconnect": "重新连接",
+    "Kept for this session only. FLYX_API_KEY sets it at the start.": "仅在本次会话中保留。可用 FLYX_API_KEY 在启动时设置。",
+    "Appearance": "外观",
+    "Configuration file": "配置文件",
+    "Local server": "本地服务器",
+    "Started by this app. Stopping it ends every request.": "由本应用启动。停止后所有请求都会结束。",
 
     // Shared.
     "Server settings": "服务器设置",

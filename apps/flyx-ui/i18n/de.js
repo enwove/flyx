@@ -58,6 +58,16 @@ export default {
     "Clear": "Leeren",
     "Log saved": "Protokoll gespeichert",
     "The log was not saved": "Das Protokoll wurde nicht gespeichert",
+    "This app": "Diese App",
+    "Server address": "Serveradresse",
+    "Any flyx serve, on this machine or another.": "Jedes flyx serve, auf diesem oder einem anderen Rechner.",
+    "Connect to a server to change its settings.": "Verbinden Sie sich mit einem Server, um dessen Einstellungen zu ändern.",
+    "Reconnect": "Neu verbinden",
+    "Kept for this session only. FLYX_API_KEY sets it at the start.": "Gilt nur für diese Sitzung. FLYX_API_KEY setzt ihn beim Start.",
+    "Appearance": "Darstellung",
+    "Configuration file": "Konfigurationsdatei",
+    "Local server": "Lokaler Server",
+    "Started by this app. Stopping it ends every request.": "Von dieser App gestartet. Beim Stoppen enden alle Anfragen.",
 
     // Shared.
     "Server settings": "Servereinstellungen",

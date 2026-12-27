@@ -58,6 +58,16 @@ export default {
     "Clear": "クリア",
     "Log saved": "ログを保存しました",
     "The log was not saved": "ログを保存できませんでした",
+    "This app": "このアプリ",
+    "Server address": "サーバーアドレス",
+    "Any flyx serve, on this machine or another.": "このマシンまたは別のマシンの flyx serve。",
+    "Connect to a server to change its settings.": "サーバーに接続すると設定を変更できます。",
+    "Reconnect": "再接続",
+    "Kept for this session only. FLYX_API_KEY sets it at the start.": "このセッションの間だけ保持します。FLYX_API_KEY で起動時に設定できます。",
+    "Appearance": "外観",
+    "Configuration file": "設定ファイル",
+    "Local server": "ローカルサーバー",
+    "Started by this app. Stopping it ends every request.": "このアプリが起動しました。停止するとすべてのリクエストが終了します。",
 
     // Shared.
     "Server settings": "サーバー設定",

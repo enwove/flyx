@@ -58,6 +58,16 @@ export default {
     "Clear": "지우기",
     "Log saved": "로그를 저장했습니다",
     "The log was not saved": "로그를 저장하지 못했습니다",
+    "This app": "이 앱",
+    "Server address": "서버 주소",
+    "Any flyx serve, on this machine or another.": "이 컴퓨터 또는 다른 컴퓨터의 flyx serve.",
+    "Connect to a server to change its settings.": "서버에 연결하면 설정을 변경할 수 있습니다.",
+    "Reconnect": "다시 연결",
+    "Kept for this session only. FLYX_API_KEY sets it at the start.": "이 세션에서만 유지됩니다. FLYX_API_KEY로 시작할 때 설정할 수 있습니다.",
+    "Appearance": "모양",
+    "Configuration file": "설정 파일",
+    "Local server": "로컬 서버",
+    "Started by this app. Stopping it ends every request.": "이 앱이 시작했습니다. 중지하면 모든 요청이 종료됩니다.",
 
     // Shared.
     "Server settings": "서버 설정",
