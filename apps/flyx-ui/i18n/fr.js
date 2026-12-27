@@ -13,6 +13,15 @@ export default {
     // The model page.
 
     // The model library.
+    "On this PC": "Sur ce PC",
+    "Search": "Rechercher",
+    "All architectures": "Toutes les architectures",
+    "too big": "trop grand",
+    "Browse Hugging Face": "Parcourir Hugging Face",
+    "Open its folder": "Ouvrir son dossier",
+    "All folders": "Tous les dossiers",
+    "Hugging Face cache": "Cache Hugging Face",
+    "Hugging Face is off: HF_HUB_OFFLINE is set.": "Hugging Face est désactivé : HF_HUB_OFFLINE est défini.",
 
     // The chat.
 

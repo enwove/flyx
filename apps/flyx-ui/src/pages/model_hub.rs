@@ -1,29 +1,30 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Model library — Hugging Face Hub browser, `.flyx` tiers & GGUF quantization
-//! inspector, companion drafter pairing, download progress banner, mirror
-//! configuration, and HF LoRA adapter browser.
+//! Hugging Face in the model library: the repositories and the files of the one chosen, the Hub's
+//! address, what a load of its files asks for, and the LoRA adapters of a base model.
 
 use crate::api::types::{
-    AutoOrF64, AutoOrU32, CtxSetting, FileFit, FileFitKind, HubCompanionFile, HubFlyxTier,
-    HubGgufFile, HubLoraAdapter, HubLoraRepoItem, HubRepoFiles, HubSearchItem, KnownDrafter,
-    LoadStateKind, LoadWant, TelemetrySnapshot,
+    AutoOrF64, AutoOrU32, CtxSetting, FileFit, FileFitKind, HubLoraAdapter, HubLoraRepoItem,
+    HubRepoFiles, HubSearchItem, LoadWant, TelemetrySnapshot,
 };
 use crate::api::worker::{RequestSeq, WorkerCommand};
+use crate::components::kit;
 use crate::components::markdown_view::open_external_url;
-use crate::format::{
-    ago_iso, base_name, compact_count, fetch_eta_secs, fmt_u64, gb, gb_bytes, gib_of, now_unix_s,
-    rate_bytes_s, secs,
-};
+use crate::format::{ago_iso, base_name, compact_count, gb, gb_bytes, gib_of, ktok, now_unix_s};
 use crate::i18n::{Lang, t, t_err};
 use crate::pages::model::auto_level;
-use crate::state::{
-    AppState, ConfirmAction, DraftSourceMode, LoadFormState, ModelSettingsTab, ModelView,
-    VisionSourceMode,
+use crate::pages::model_library::{
+    Columns, Detail, FOOTER_H, FileRow, LIST_NARROW_W, LIST_W, LibraryUi, Role, blank, copy_button,
+    hairline, known_drafter_row, list_row, render_detail,
 };
+use crate::state::{
+    AppState, DraftSourceMode, LoadFormState, ModelSettingsTab, ModelView, VisionSourceMode,
+};
+use crate::storage::ModelsTab;
 use crate::theme::FlyxPalette;
-use cpui::{IconName, Tone, Ui};
+use cpui::{IconName, Ui};
 use std::cell::RefCell;
+use std::time::Duration;
 
 const DEFAULT_HF_ORIGIN: &str = "https://huggingface.co";
 const HF_MIRROR_PRESET: &str = "https://hf-mirror.com";
@@ -33,29 +34,20 @@ const HUB_SORTS: &[(&str, &str)] = &[
     ("trending", "Trending"),
     ("downloads", "Most downloaded"),
     ("likes", "Most liked"),
-    ("updated", "Last modified"),
+    ("updated", "Recently updated"),
     ("created", "Newest"),
 ];
 
 const FILE_DRAFTER_KINDS: &[&str] = &["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum HubBrowserMode {
-    #[default]
-    Models,
-    Loras,
-}
-
 #[derive(Debug, Default)]
 struct HubUiLocal {
-    mode: HubBrowserMode,
     server_url_seen: String,
     hub_config_requested: bool,
     last_endpoint_seen: Option<String>,
     initial_search_sent: bool,
-    last_search_seq_applied: RequestSeq,
-    appending_search: bool,
-    accumulated_models: Vec<HubSearchItem>,
+    /// When the search field last changed, until it is searched for.
+    typed_at: Option<Duration>,
     last_repo_seq_applied: RequestSeq,
     pending_quant_select: Option<String>,
     initial_lora_key: Option<String>,
@@ -103,80 +95,6 @@ pub struct FitBadge {
     pub label: String,
     pub summary: String,
     pub detail: String,
-}
-
-/// Main entry point for the Hugging Face Hub browser and inspector.
-pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
-
-    sync_hub_local_state(state);
-
-    // Fetch Hub endpoint configuration once per connection.
-    let should_fetch_cfg = HUB_UI.with(|cell| {
-        let mut local = cell.borrow_mut();
-        if !local.hub_config_requested && state.model.hub_config.is_none() && !state.offline {
-            local.hub_config_requested = true;
-            true
-        } else {
-            false
-        }
-    });
-    if should_fetch_cfg {
-        state.send_cmd(WorkerCommand::GetHubConfig);
-    }
-
-    let mut mode = HUB_UI.with(|cell| cell.borrow().mode);
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // 1. Live download / model load progress banner (when fetching or loading)
-        render_active_fetch_banner(ui, state, palette);
-
-        // 2. HF Mirror & Endpoint status bar + inline collapsible editor
-        render_hub_endpoint_bar(ui, state, palette);
-
-        // 3. Mode switcher header (Models & Drafters vs LoRA Adapters)
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .gap(10)
-            .children(|ui| {
-                ui.segmented(&mut mode).small().children(|g| {
-                    g.item(HubBrowserMode::Models, t(lang, "Models & Drafters"))
-                        .icon(IconName::Layers);
-                    g.item(HubBrowserMode::Loras, t(lang, "LoRA Adapters"))
-                        .icon(IconName::Sparkle);
-                });
-
-                if !state.model.form.lora.trim().is_empty() && mode == HubBrowserMode::Models {
-                    let attached = state.model.form.lora.trim().to_owned();
-                    ui.row().gap(6).items_center().children(|ui| {
-                        ui.badge(format!("LoRA: {}", base_name(&attached, cfg!(windows))))
-                            .primary()
-                            .tooltip(format!("Attached LoRA adapter: {attached}"));
-                    });
-                }
-            });
-
-        HUB_UI.with(|cell| {
-            cell.borrow_mut().mode = mode;
-        });
-
-        match mode {
-            HubBrowserMode::Models => {
-                if state.model.selected_repo.is_some() {
-                    render_repo_inspector(ui, state, palette);
-                } else {
-                    ensure_initial_hub_browse(state);
-                    render_hub_search_browser(ui, state, palette);
-                }
-            }
-            HubBrowserMode::Loras => {
-                render_lora_hub(ui, state);
-            }
-        }
-    });
 }
 
 /// Reusable Hugging Face LoRA adapter browser and `adapter_config.json` inspector.
@@ -834,2190 +752,529 @@ fn render_single_lora_adapter_row(
 }
 
 // ============================================================================
-// Active Download / Loading Banner
+// Header tools: search, order, mirror
 // ============================================================================
 
-fn render_active_fetch_banner(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
-    let Some(tm) = state.telemetry.as_ref() else {
-        return;
-    };
-    let load = &tm.load;
-    if !load.state.is_busy() {
-        return;
-    }
+/// How long typing rests before it is searched for.
+const TYPING_REST: Duration = Duration::from_millis(400);
+const ENDPOINT_DIALOG: &str = "flyx-hub-endpoint";
 
+pub(super) fn render_tools(ui: &mut Ui<'_>, state: &mut AppState, narrow: bool) {
     let lang = state.lang;
-    let is_fetching = load.state == LoadStateKind::Fetching;
-    let target = load
-        .target
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or(load.model.as_deref())
-        .unwrap_or("Model");
-    let serving_meanwhile = tm
-        .model
-        .id
-        .as_deref()
-        .filter(|s| !s.is_empty() && tm.model.loaded);
-    let mut cancel_fetch = false;
-
-    ui.column()
+    let input = ui
+        .text_input(&mut state.model.hub_query)
+        .placeholder(t(
+            lang,
+            if narrow { "Search" } else { "Search Hugging Face, or give a repository: org/name" },
+        ))
+        .icon(IconName::Search)
+        .clearable()
         .w_fill()
-        .p(14)
-        .gap(8)
-        .bg(palette.hint_warn_bg())
-        .border(1, palette.warn_line)
-        .rounded(8)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(10)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.spinner().size(15);
-                        ui.badge(if is_fetching {
-                            t(lang, "Downloading")
-                        } else {
-                            t(lang, "Loading")
-                        })
-                        .warning();
-                        ui.text(target).font_semibold().truncate();
-                    });
-
-                    if is_fetching
-                        && ui
-                            .button(t(lang, "Cancel"))
-                            .danger()
-                            .small()
-                            .icon(IconName::Stop)
-                            .clicked()
-                    {
-                        cancel_fetch = true;
-                    }
-                });
-
-            if is_fetching {
-                if let Some(ref p) = load.progress
-                    && p.total > 0
-                {
-                    let frac = (p.done as f64 / p.total as f64).clamp(0.0, 1.0);
-                    let pct = (frac * 100.0).round() as u32;
-                    ui.progress(frac).w_fill();
-
-                    let (speed_val, speed_unit) = rate_bytes_s(Some(p.bytes_per_s));
-                    let eta_txt = fetch_eta_secs(p)
-                        .map(|e| format!("{} left", secs(Some(e))))
-                        .unwrap_or_default();
-
-                    ui.row()
-                        .w_fill()
-                        .justify_between()
-                        .items_center()
-                        .gap(10)
-                        .children(|ui| {
-                            ui.row().gap(8).items_center().children(|ui| {
-                                if !p.file.is_empty() {
-                                    ui.text(&p.file).text_sm().mono().truncate();
-                                }
-                                if p.checking {
-                                    ui.badge(t(lang, "Checking SHA-256")).warning();
-                                }
-                            });
-
-                            let mut stats = vec![
-                                format!("{pct}%"),
-                                format!("{} / {} GB", gb(p.done), gb(p.total)),
-                            ];
-                            if p.bytes_per_s.is_finite() && p.bytes_per_s > 0.0 && !p.checking {
-                                stats.push(format!("{speed_val} {speed_unit}"));
-                            }
-                            if !eta_txt.is_empty() {
-                                stats.push(eta_txt);
-                            }
-                            ui.text(stats.join("  ·  "))
-                                .text_sm()
-                                .mono()
-                                .tabular_nums(true)
-                                .muted();
-                        });
-                } else {
-                    ui.progress(None::<f64>).w_fill();
-                    ui.text(t(lang, "Asking Hugging Face which files are needed…"))
-                        .text_sm()
-                        .muted();
-                }
-
-                if let Some(served) = serving_meanwhile {
-                    ui.text(format!(
-                        "{served} {}",
-                        t(lang, "keeps serving requests while files download.")
-                    ))
-                    .text_sm()
-                    .muted();
-                }
-            } else {
-                ui.progress(None::<f64>).w_fill();
-                let elapsed = load
-                    .elapsed_s
-                    .map(|s| format!(" · {}", secs(Some(s))))
-                    .unwrap_or_default();
-                ui.text(format!(
-                    "{}{elapsed}",
-                    t(lang, "Loading weights onto device")
-                ))
-                .text_sm()
-                .muted();
-            }
-        });
-
-    if cancel_fetch {
-        state.send_cmd(WorkerCommand::CancelFetch);
-    }
-}
-
-// ============================================================================
-// HF Mirror & Endpoint Bar
-// ============================================================================
-
-fn render_hub_endpoint_bar(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
-    let lang = state.lang;
-    let cfg = state.model.hub_config.clone();
-    let active_ep = active_hub_endpoint(state);
-    let host = host_of(&active_ep).to_owned();
-    let is_offline = state.offline || cfg.as_ref().is_some_and(|c| c.offline);
-    let is_custom = cfg
-        .as_ref()
-        .is_some_and(|c| !c.default_endpoint.is_empty() && c.endpoint != c.default_endpoint);
-
-    let mut toggle_editor = false;
-    let mut save_endpoint: Option<String> = None;
-    let mut reset_endpoint = false;
-    let mut preset_url: Option<String> = None;
-
-    ui.column()
-        .w_fill()
-        .px(12)
-        .py(8)
-        .gap(8)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(if is_offline {
-                            IconName::WifiOff
-                        } else {
-                            IconName::Globe
-                        })
-                        .size(15)
-                        .text_color(if is_offline {
-                            palette.warn
-                        } else {
-                            palette.accent
-                        });
-
-                        ui.text(t(lang, "Hugging Face Hub")).text_sm().font_medium();
-                        ui.text(&host).text_sm().mono().muted();
-
-                        if is_custom {
-                            ui.badge(t(lang, "Mirror")).primary();
-                        }
-                        if let Some(ref c) = cfg
-                            && c.source == "HF_ENDPOINT"
-                        {
-                            ui.badge("HF_ENDPOINT");
-                        }
-                        if is_offline {
-                            ui.badge(t(lang, "Offline"))
-                                .warning()
-                                .icon(IconName::WifiOff);
-                        }
-                    });
-
-                    ui.row().gap(6).items_center().children(|ui| {
-                        let label = if state.model.hub_endpoint_open {
-                            t(lang, "Close mirror settings")
-                        } else {
-                            t(lang, "Mirror / Endpoint")
-                        };
-                        if ui
-                            .button(label)
-                            .ghost()
-                            .small()
-                            .icon(if state.model.hub_endpoint_open {
-                                IconName::ChevronUp
-                            } else {
-                                IconName::Wrench
-                            })
-                            .clicked()
-                        {
-                            toggle_editor = true;
-                        }
-                    });
-                });
-
-            if state.model.hub_endpoint_open {
-                ui.separator();
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let inp = ui
-                        .text_input(&mut state.model.hub_endpoint_draft)
-                        .placeholder(DEFAULT_HF_ORIGIN)
-                        .small()
-                        .w_fill()
-                        .response();
-                    if inp.submitted() {
-                        save_endpoint = Some(state.model.hub_endpoint_draft.trim().to_owned());
-                    }
-                    if ui
-                        .button(t(lang, "Save"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Check)
-                        .clicked()
-                    {
-                        save_endpoint = Some(state.model.hub_endpoint_draft.trim().to_owned());
-                    }
-                    if ui
-                        .button(t(lang, "Reset to default"))
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        reset_endpoint = true;
-                    }
-                });
-
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .gap(8)
-                    .children(|ui| {
-                        ui.row().gap(6).items_center().children(|ui| {
-                            ui.text(t(lang, "Presets:")).text_sm().muted();
-                            if ui.button("huggingface.co").ghost().small().clicked() {
-                                preset_url = Some(DEFAULT_HF_ORIGIN.to_owned());
-                            }
-                            if ui.button("hf-mirror.com").ghost().small().clicked() {
-                                preset_url = Some(HF_MIRROR_PRESET.to_owned());
-                            }
-                        });
-
-                        if let Some(ref c) = cfg {
-                            let src_note = match c.source.as_str() {
-                                "HF_ENDPOINT" => "Active via HF_ENDPOINT environment variable",
-                                "setting" => "Saved in serve.json",
-                                _ => "Using default endpoint",
-                            };
-                            ui.text(t(lang, src_note)).text_sm().muted();
-                        }
-                    });
-
-                if let Some(ref err) = state.model.hub_endpoint_error {
-                    ui.text(t_err(lang, err))
-                        .text_sm()
-                        .text_color(palette.bad)
-                        .w_fill();
-                }
-            }
-        });
-
-    if toggle_editor {
-        state.model.hub_endpoint_open = !state.model.hub_endpoint_open;
-        if state.model.hub_endpoint_open && state.model.hub_endpoint_draft.is_empty() {
-            state.model.hub_endpoint_draft = active_ep;
+        .response();
+    if input.submitted() {
+        let endpoint = active_hub_endpoint(state);
+        if let Some(spec) = parse_hub_spec(&state.model.hub_query, Some(&endpoint)) {
+            open_hub_repo(state, spec);
         }
-        state.model.hub_endpoint_error = None;
+        search_hub(state, 0);
+    } else if input.changed() {
+        let now = ui.elapsed();
+        HUB_UI.with(|cell| cell.borrow_mut().typed_at = Some(now));
     }
-    if let Some(url) = preset_url {
-        state.model.hub_endpoint_draft = url;
-    }
-    if let Some(endpoint) = save_endpoint {
-        state.model.hub_endpoint_error = None;
-        state.send_cmd(WorkerCommand::SetHubEndpoint { endpoint });
-    }
-    if reset_endpoint {
-        state.model.hub_endpoint_error = None;
-        state.send_cmd(WorkerCommand::SetHubEndpoint {
-            endpoint: String::new(),
-        });
-    }
-}
 
-// ============================================================================
-// Search & Filter Controls + Results List + Pagination
-// ============================================================================
-
-fn render_hub_search_browser(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
-    let lang = state.lang;
-    let endpoint = active_hub_endpoint(state);
-    let now_s = current_timestamp_s(state);
-
-    let direct_spec = parse_hub_spec(&state.model.hub_query, Some(&endpoint));
-    let sort_options: Vec<(String, String)> = HUB_SORTS
-        .iter()
-        .map(|(k, lbl)| ((*k).to_owned(), t(lang, lbl).into_owned()))
-        .collect();
     if !HUB_SORTS.iter().any(|(k, _)| *k == state.model.hub_sort) {
-        state.model.hub_sort = "trending".to_owned();
+        state.model.hub_sort = HUB_SORTS[0].0.to_owned();
     }
-
-    let prev_sort = state.model.hub_sort.clone();
-    let architectures: Vec<String> = state
-        .model
-        .hub_results
-        .as_ref()
-        .map(|r| r.architectures.clone())
-        .unwrap_or_default();
-    let show_arch_filter = state.model.hub_query.trim().is_empty() && architectures.len() > 1;
-    let has_next_cursor = state
-        .model
-        .hub_results
-        .as_ref()
-        .and_then(|r| r.next_cursor.as_deref())
-        .is_some_and(|c| !c.is_empty());
-
-    let mut submit_search = false;
-    let mut open_direct: Option<ParsedHubSpec> = None;
-    let mut select_arch: Option<String> = None;
-    let mut open_repo_id: Option<String> = None;
-    let mut load_more = false;
-    let mut open_mirror = false;
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // Search + Sort + Architecture controls card
-        ui.column()
-            .w_fill()
-            .p(14)
-            .gap(10)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .children(|ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let inp = ui
-                        .text_input(&mut state.model.hub_query)
-                        .placeholder(t(
-                            lang,
-                            "Search models & drafters, or paste org/repo[:quant][@rev]…",
-                        ))
-                        .icon(IconName::Search)
-                        .clearable()
-                        .w_fill()
-                        .response();
-                    if inp.submitted() {
-                        if let Some(spec) = direct_spec.clone() {
-                            open_direct = Some(spec);
-                        } else {
-                            submit_search = true;
-                        }
-                    } else if inp.changed()
-                        && state.model.hub_query.is_empty()
-                        && state
-                            .model
-                            .hub_results
-                            .as_ref()
-                            .is_some_and(|r| !r.query.is_empty())
-                    {
-                        submit_search = true;
-                    }
-
-                    if let Some(ref spec) = direct_spec
-                        && ui
-                            .button(format!("Open {}", spec.repo))
-                            .primary()
-                            .icon(IconName::ArrowRight)
-                            .tooltip(t(lang, "Inspect this repository's files directly"))
-                            .clicked()
-                    {
-                        open_direct = Some(spec.clone());
-                    }
-
-                    let search_btn = if direct_spec.is_some() {
-                        ui.button(t(lang, "Search")).outline()
-                    } else {
-                        ui.button(t(lang, "Search")).primary()
-                    };
-                    if search_btn
-                        .icon(IconName::Search)
-                        .loading(state.model.hub_searching)
-                        .clicked()
-                    {
-                        submit_search = true;
-                    }
-
-                    ui.select(&mut state.model.hub_sort, &sort_options)
-                        .w(168);
-                });
-
-                if show_arch_filter {
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.icon(IconName::Filter)
-                            .size(13)
-                            .text_color(palette.muted);
-                        let all_active = state.model.hub_arch.is_empty();
-                        let all_btn = if all_active {
-                            ui.button(t(lang, "All")).primary().small()
-                        } else {
-                            ui.button(t(lang, "All")).outline().small()
-                        };
-                        if all_btn.clicked() && !all_active {
-                            select_arch = Some(String::new());
-                        }
-                        for arch in &architectures {
-                            let active = state.model.hub_arch == *arch;
-                            let btn = if active {
-                                ui.button(arch).primary().small()
-                            } else {
-                                ui.button(arch).outline().small()
-                            };
-                            if btn.clicked() && !active {
-                                select_arch = Some(arch.clone());
-                            }
-                        }
-                    });
-                }
-            });
-
-        // Search error banner
-        if let Some(ref err) = state.model.hub_search_error {
-            ui.row()
-                .w_fill()
-                .p(12)
-                .gap(10)
-                .bg(palette.hint_bad_bg())
-                .border(1, palette.hint_bad_border())
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Warning)
-                        .size(16)
-                        .text_color(palette.bad);
-                    ui.text(t_err(lang, err)).w_fill();
-                    if ui
-                        .button(t(lang, "Use a mirror"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Globe)
-                        .clicked()
-                    {
-                        open_mirror = true;
-                    }
-                    if ui
-                        .button(t(lang, "Retry"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
-                        submit_search = true;
-                    }
-                });
-        }
-
-        // Results list
-        let items: Vec<HubSearchItem> =
-            HUB_UI.with(|cell| cell.borrow().accumulated_models.clone());
-
-        if state.model.hub_searching && items.is_empty() {
-            ui.row()
-                .w_fill()
-                .p(24)
-                .gap(10)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.spinner().size(16);
-                    ui.text(t(lang, "Asking Hugging Face…")).muted();
-                });
-        } else if items.is_empty() && state.model.hub_search_error.is_none() {
-            ui.column()
-                .w_fill()
-                .p(24)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .children(|ui| {
-                    ui.empty(t(lang, "No repositories match"))
-                        .icon(IconName::Search)
-                        .description(t(
-                            lang,
-                            "Try a different query, switch architecture filter, or paste an org/repo ID directly.",
-                        ));
-                });
-        } else {
-            ui.column().w_fill().gap(8).children(|ui| {
-                for item in &items {
-                    render_search_result_card(
-                        ui,
-                        palette,
-                        lang,
-                        item,
-                        now_s,
-                        &mut open_repo_id,
-                    );
-                }
-
-                // Footer count & Load more pagination
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .pt(4)
-                    .children(|ui| {
-                        ui.text(format!(
-                            "Showing {} {}",
-                            items.len(),
-                            if items.len() == 1 {
-                                "repository"
-                            } else {
-                                "repositories"
-                            }
-                        ))
-                        .text_sm()
-                        .muted();
-
-                        if has_next_cursor
-                            && ui
-                                .button(t(lang, "Load more"))
-                                .outline()
-                                .small()
-                                .icon(IconName::ChevronDown)
-                                .loading(state.model.hub_searching)
-                                .clicked()
-                        {
-                            load_more = true;
-                        }
-                    });
-            });
-        }
-    });
-
-    if open_mirror {
+    let sorts: Vec<(String, _)> =
+        HUB_SORTS.iter().map(|(k, label)| ((*k).to_owned(), t(lang, label))).collect();
+    let before = state.model.hub_sort.clone();
+    ui.select(&mut state.model.hub_sort, &sorts).w(if narrow { 118 } else { 164 });
+    if state.model.hub_sort != before {
+        search_hub(state, 0);
+    }
+    if ui
+        .button(t(lang, "Hub mirror"))
+        .outline()
+        .icon(IconName::Server)
+        .icon_only()
+        .tooltip(t(lang, "Hub mirror"))
+        .clicked()
+    {
         state.model.hub_endpoint_open = true;
     }
-    if let Some(spec) = open_direct {
-        open_hub_repo(state, spec);
+}
+
+/// Where the Hub is asked: huggingface.co, a mirror of it, or an address given.
+pub(super) fn render_endpoint_dialog(ui: &mut Ui<'_>, state: &mut AppState) {
+    let lang = state.lang;
+    match (state.model.hub_endpoint_open, ui.is_dialog_open(ENDPOINT_DIALOG)) {
+        (true, false) => {
+            state.model.hub_endpoint_draft = active_hub_endpoint(state);
+            state.model.hub_endpoint_error = None;
+            ui.open_dialog(ENDPOINT_DIALOG);
+        }
+        (false, true) => ui.close_dialog(ENDPOINT_DIALOG),
+        _ => {}
+    }
+    if !state.model.hub_endpoint_open {
         return;
     }
-    if let Some(repo_id) = open_repo_id {
-        open_hub_repo(
-            state,
-            ParsedHubSpec {
-                repo: repo_id,
-                quant: None,
-                revision: None,
-            },
-        );
-        return;
+    let p = FlyxPalette::from_ui(ui);
+    let config = state.model.hub_config.clone();
+    let mut save = None;
+    ui.dialog(ENDPOINT_DIALOG).title(t(lang, "Hub mirror")).children(|ui| {
+        ui.column().w_fill().gap(16).children(|ui| {
+            ui.row().gap(8).children(|ui| {
+                for origin in [DEFAULT_HF_ORIGIN, HF_MIRROR_PRESET] {
+                    let chosen = state.model.hub_endpoint_draft.trim_end_matches('/') == origin;
+                    if kit::choice(ui, chosen, host_of(origin), None) {
+                        state.model.hub_endpoint_draft = origin.to_owned();
+                    }
+                }
+            });
+            let from_env = config.as_ref().is_some_and(|c| c.source == "HF_ENDPOINT");
+            let help = if from_env { t(lang, "from HF_ENDPOINT") } else { "".into() };
+            kit::field(ui, &t(lang, "Hugging Face mirror or endpoint"), &help, |ui| {
+                let typed = ui
+                    .text_input(&mut state.model.hub_endpoint_draft)
+                    .placeholder(DEFAULT_HF_ORIGIN)
+                    .w_fill()
+                    .response();
+                if typed.submitted() {
+                    save = Some(state.model.hub_endpoint_draft.trim().to_owned());
+                }
+            });
+            if let Some(err) = &state.model.hub_endpoint_error {
+                ui.text(t_err(lang, err)).text_size(12.5).text_color(p.bad).w_fill();
+            }
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.button(t(lang, "Reset")).outline().clicked() {
+                    save = Some(String::new());
+                }
+                ui.spacer();
+                if ui.button(t(lang, "Cancel")).outline().clicked() {
+                    state.model.hub_endpoint_open = false;
+                }
+                if ui.button(t(lang, "Apply")).primary().clicked() {
+                    save = Some(state.model.hub_endpoint_draft.trim().to_owned());
+                }
+            });
+        });
+    });
+    if let Some(endpoint) = save {
+        state.model.hub_endpoint_error = None;
+        // A new address closes the dialog as it arrives; the one in use closes it now.
+        let asked = if endpoint.is_empty() {
+            config.map(|c| c.default_endpoint).unwrap_or_default()
+        } else {
+            endpoint.clone()
+        };
+        if asked.trim_end_matches('/') == active_hub_endpoint(state).trim_end_matches('/') {
+            state.model.hub_endpoint_open = false;
+        }
+        state.send_cmd(WorkerCommand::SetHubEndpoint { endpoint });
     }
-    if let Some(new_arch) = select_arch {
-        state.model.hub_arch = new_arch;
-        trigger_hub_search(state, false);
-    } else if state.model.hub_sort != prev_sort || submit_search {
-        trigger_hub_search(state, false);
-    } else if load_more {
-        trigger_hub_search(state, true);
+    if ui.dialog_dismissed(ENDPOINT_DIALOG) {
+        state.model.hub_endpoint_open = false;
     }
 }
 
-fn render_search_result_card(
+// ============================================================================
+// The repositories, and the files of the one chosen
+// ============================================================================
+
+pub(super) fn render(
     ui: &mut Ui<'_>,
-    palette: FlyxPalette,
+    state: &mut AppState,
+    local: &mut LibraryUi,
+    narrow: bool,
+) {
+    let p = FlyxPalette::from_ui(ui);
+    let lang = state.lang;
+    let found = state.model.hub_results.as_ref().map(|r| !r.models.is_empty());
+    if found != Some(true) && state.model.selected_repo.is_none() {
+        let offline = state.model.hub_config.as_ref().is_some_and(|c| c.offline);
+        match state.model.hub_search_error.clone() {
+            Some(_) if offline => {
+                let text = t(lang, "Hugging Face is off: HF_HUB_OFFLINE is set.");
+                if blank(ui, p, false, &text, Some(&t(lang, "On this PC"))) {
+                    state.model.library_tab = ModelsTab::Local;
+                    state.persist_store();
+                }
+            }
+            Some(err) => {
+                if blank(ui, p, false, &t_err(lang, &err), Some(&t(lang, "Use a mirror"))) {
+                    state.model.hub_endpoint_open = true;
+                }
+            }
+            None if found.is_some() && !state.model.hub_searching => {
+                blank(ui, p, false, &t(lang, "Nothing matches."), None);
+            }
+            None => {
+                blank(ui, p, true, &t(lang, "Asking Hugging Face ..."), None);
+            }
+        }
+        return;
+    }
+    ui.row().w_fill().h_fill().items_stretch().children(|ui| {
+        ui.column().w(if narrow { LIST_NARROW_W } else { LIST_W }).h_fill().children(|ui| {
+            render_repo_list(ui, state, p, narrow);
+        });
+        ui.column().w(1).h_fill().bg(p.border).children(|_| {});
+        ui.column().w_fill().h_fill().children(|ui| {
+            render_repo(ui, state, local, p, narrow);
+        });
+    });
+}
+
+fn render_repo_list(ui: &mut Ui<'_>, state: &mut AppState, p: FlyxPalette, narrow: bool) {
+    let lang = state.lang;
+    let results = state.model.hub_results.clone().unwrap_or_default();
+    let mut turn = None;
+
+    if state.model.hub_query.trim().is_empty() && results.architectures.len() > 1 {
+        let mut archs = vec![(String::new(), t(lang, "All architectures").into_owned())];
+        archs.extend(results.architectures.iter().map(|a| (a.clone(), a.clone())));
+        let before = state.model.hub_arch.clone();
+        ui.row().w_fill().px(12).pt(12).children(|ui| {
+            ui.select(&mut state.model.hub_arch, &archs).small().w_fill();
+        });
+        if state.model.hub_arch != before {
+            turn = Some(0);
+        }
+    }
+
+    if results.models.is_empty() {
+        let searching = state.model.hub_searching;
+        let error = state.model.hub_search_error.as_deref().filter(|_| !searching);
+        let (text, action) = match error {
+            Some(err) => (t_err(lang, err).into(), Some(t(lang, "Retry"))),
+            None if searching => (t(lang, "Asking Hugging Face ..."), None),
+            None => (t(lang, "Nothing matches."), None),
+        };
+        if blank(ui, p, searching, &text, action.as_deref()) {
+            turn = Some(state.model.hub_page);
+        }
+    } else {
+        let chosen = state.model.selected_repo.clone();
+        let chosen = chosen.as_deref().map(|r| split_repo_and_rev(r).0).unwrap_or_default();
+        ui.key(("repos", state.model.hub_page, &results.query, &results.arch), |ui| {
+            ui.scroll().w_fill().h_fill().p(12).gap(2).children(|ui| {
+                for item in &results.models {
+                    if repo_row(ui, p, lang, item, item.id == chosen, narrow) {
+                        open_repo(state, &item.id);
+                    }
+                }
+            });
+        });
+    }
+
+    let page = state.model.hub_page;
+    let next = results.next_cursor.filter(|c| !c.is_empty());
+    hairline(ui, p);
+    ui.row().w_fill().h(FOOTER_H).px(12).gap(4).items_center().children(|ui| {
+        let arrow = |ui: &mut Ui<'_>, icon, label, on: bool| {
+            let label = t(lang, label);
+            ui.button(&label).ghost().small().icon(icon).icon_only().tooltip(&label).disabled(!on)
+                .clicked()
+        };
+        if arrow(ui, IconName::ChevronLeft, "Prev page", page > 0) {
+            turn = Some(page - 1);
+        }
+        ui.text(t(lang, &format!("Page {}", page + 1)))
+            .text_size(12.5)
+            .muted()
+            .tabular_nums(true);
+        if arrow(ui, IconName::ChevronRight, "Next page", next.is_some()) {
+            state.model.hub_cursors.truncate(page + 1);
+            state.model.hub_cursors.extend(next);
+            turn = Some(page + 1);
+        }
+        ui.spacer();
+        if ui
+            .button(t(lang, "Refresh"))
+            .ghost()
+            .small()
+            .icon(IconName::Refresh)
+            .icon_only()
+            .tooltip(t(lang, "Refresh"))
+            .loading(state.model.hub_searching)
+            .clicked()
+        {
+            turn = Some(page);
+        }
+    });
+    if let Some(page) = turn {
+        search_hub(state, page);
+    }
+}
+
+fn repo_row(
+    ui: &mut Ui<'_>,
+    p: FlyxPalette,
     lang: Lang,
     item: &HubSearchItem,
-    now_s: f64,
-    open_repo_id: &mut Option<String>,
-) {
-    let (author, short_name) = split_repo_id(&item.id);
-    let updated = item
-        .updated
-        .as_deref()
-        .or(item.created.as_deref())
-        .map(|ts| ago_iso(ts, now_s))
-        .unwrap_or_default();
-    let kind_badge = repo_kind_badge(item);
-
-    ui.key(("hub-repo", &item.id), |ui| {
-        let (_, row_resp) = ui
-            .row()
-            .w_fill()
-            .p(12)
-            .gap(12)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .items_center()
-            .hover(|s| s.bg(palette.surface_2))
-            .children_with_response(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    // Top line: repo short name, full repo ID / author, badges
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text(short_name).font_semibold().text_size(14.0);
-                        ui.text(author).text_sm().muted();
-
-                        // Kind badge (GGUF / .flyx / Drafter)
-                        ui.badge(kind_badge.0).tone(kind_badge.1);
-
-                        if let Some(ref arch) = item.architecture
-                            && !arch.is_empty()
-                        {
-                            let tone = if item.runs == Some(false) {
-                                Tone::Danger
-                            } else if item.drafter {
-                                Tone::Success
-                            } else {
-                                Tone::Neutral
-                            };
-                            ui.badge(arch).tone(tone);
-                        }
-
-                        if item.cached {
-                            ui.badge(t(lang, "Downloaded")).primary();
-                        }
-                        if item.gated {
-                            ui.badge(t(lang, "Gated")).warning();
-                        }
-                        if let Some(ref pipe) = item.pipeline
-                            && !pipe.is_empty()
-                        {
-                            ui.badge(pipe);
-                        }
-                    });
-
-                    // Bottom metadata row: full repo id, downloads, likes, updated
-                    ui.row().w_fill().gap(14).items_center().children(|ui| {
-                        ui.text(&item.id).text_sm().mono().muted().truncate();
-                        ui.row().gap(4).items_center().children(|ui| {
-                            ui.icon(IconName::Download)
-                                .size(12)
-                                .text_color(palette.muted);
-                            ui.text(compact_count(Some(item.downloads)))
-                                .text_sm()
-                                .mono()
-                                .tabular_nums(true)
-                                .muted();
-                        });
-                        ui.row().gap(4).items_center().children(|ui| {
-                            ui.icon(IconName::Star)
-                                .size(12)
-                                .text_color(palette.muted);
-                            ui.text(compact_count(Some(item.likes)))
-                                .text_sm()
-                                .mono()
-                                .tabular_nums(true)
-                                .muted();
-                        });
-                        if !updated.is_empty() {
-                            ui.text(updated).text_sm().muted();
-                        }
-                    });
-                });
-
-                if ui
-                    .button(t(lang, "Inspect"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Layers)
-                    .clicked()
-                {
-                    *open_repo_id = Some(item.id.clone());
-                }
-            });
-        if row_resp.clicked() {
-            *open_repo_id = Some(item.id.clone());
-        }
-    });
-}
-
-// ============================================================================
-// Repo Files & `.flyx` Tiers Inspector
-// ============================================================================
-
-fn render_repo_inspector(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
-    let lang = state.lang;
-    let Some(repo_spec) = state.model.selected_repo.clone() else {
-        return;
-    };
-    let (repo_id, repo_rev) = split_repo_and_rev(&repo_spec);
-    let (author, short_name) = split_repo_id(repo_id);
-    let endpoint = state
-        .model
-        .repo_files
-        .as_ref()
-        .map(|f| f.endpoint.as_str())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| active_hub_endpoint(state));
-    let hf_url = format!("{}/{}", safe_hub_origin(Some(&endpoint)), repo_id);
-    let now_s = current_timestamp_s(state);
-
-    let mut go_back = false;
-    let mut refresh_repo = false;
-    let mut start_load: Option<LoadWant> = None;
-    let mut draft_with_probe: Option<(String, Option<String>)> = None;
-    let mut toggle_pair_drafter: Option<String> = None;
-    let mut toggle_pair_mmproj: Option<String> = None;
-    let mut delete_cached: Option<(String, u64)> = None;
-    let mut open_spec_settings = false;
-
-    let repo_files = state.model.repo_files.clone();
-    let repo_loading = state.model.repo_loading;
-    let repo_error = state.model.repo_error.clone();
-    let tm = state.telemetry.as_ref();
-    let load_busy = tm.is_some_and(|t| t.load.state.is_busy());
-    let has_loaded_want = tm.is_some_and(|t| t.load.loaded.is_some());
-    let has_loaded_model = tm.is_some_and(|t| {
-        t.model.loaded && t.model.id.as_deref().is_some_and(|s| !s.is_empty())
-    });
-    let paired_drafter_spec = state.model.selected_drafter_companion.clone();
-    let paired_mmproj_spec = state.model.selected_vision_companion.clone();
-
-    ui.column().w_fill().gap(12).children(|ui| {
-        // Header bar: Back to search + repo title + Copy + Open on Hugging Face + Refresh
-        ui.column()
-            .w_fill()
-            .p(14)
-            .gap(10)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .justify_between()
-                    .items_center()
-                    .gap(10)
-                    .children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            if ui
-                                .button(t(lang, "Back to search"))
-                                .outline()
-                                .small()
-                                .icon(IconName::ArrowLeft)
-                                .clicked()
-                            {
-                                go_back = true;
-                            }
-                            ui.column().gap(1).children(|ui| {
-                                ui.row().gap(8).items_center().children(|ui| {
-                                    ui.heading(short_name);
-                                    if !repo_rev.is_empty() && repo_rev != "main" {
-                                        ui.badge(format!("@{repo_rev}"));
-                                    }
-                                });
-                                ui.text(format!("{author} / {short_name}"))
-                                    .text_sm()
-                                    .mono()
-                                    .muted()
-                                    .selectable();
-                            });
-                        });
-
-                        ui.row().gap(6).items_center().children(|ui| {
-                            if ui
-                                .button(t(lang, "Copy ID"))
-                                .outline()
-                                .small()
-                                .icon(IconName::Copy)
-                                .clicked()
-                            {
-                                ui.copy_text(&repo_spec);
-                                ui.toast(t(lang, "Copied repository ID"))
-                                    .description(repo_spec.clone())
-                                    .success();
-                            }
-                            if ui
-                                .button(t(lang, "Open on Hugging Face"))
-                                .outline()
-                                .small()
-                                .icon(IconName::ExternalLink)
-                                .clicked()
-                                && let Err(e) = open_external_url(&hf_url)
-                            {
-                                ui.copy_text(&hf_url);
-                                ui.toast(t(lang, "Copied Hugging Face URL"))
-                                    .description(e)
-                                    .warning();
-                            }
-                            if ui
-                                .button(t(lang, "Refresh"))
-                                .ghost()
-                                .small()
-                                .icon(IconName::Refresh)
-                                .icon_only()
-                                .tooltip(t(lang, "Refresh repository files"))
-                                .loading(repo_loading)
-                                .clicked()
-                            {
-                                refresh_repo = true;
-                            }
-                        });
-                    });
-
-                // Model info summary chips & stats
-                if let Some(ref rf) = repo_files {
-                    render_repo_info_summary(ui, palette, lang, rf, now_s);
-                }
-            });
-
-        // Loading / error / cache banners
-        if repo_loading && repo_files.is_none() {
-            ui.row()
-                .w_fill()
-                .p(20)
-                .gap(10)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.spinner().size(16);
-                    ui.text(format!("Asking Hugging Face about {repo_spec}…"))
-                        .muted();
-                });
-        }
-
-        if let Some(ref err) = repo_error {
-            ui.row()
-                .w_fill()
-                .p(12)
-                .gap(10)
-                .bg(palette.hint_bad_bg())
-                .border(1, palette.hint_bad_border())
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Warning)
-                        .size(16)
-                        .text_color(palette.bad);
-                    ui.text(t_err(lang, err)).w_fill();
-                    if ui
-                        .button(t(lang, "Retry"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Refresh)
-                        .clicked()
-                    {
-                        refresh_repo = true;
-                    }
-                });
-        }
-
-        let Some(ref rf) = repo_files else {
-            return;
-        };
-
-        if rf.from_cache {
-            ui.alert(t(
-                lang,
-                "Loaded from local cache: Hugging Face could not be reached.",
-            ))
-            .primary();
-        }
-
-        if rf.runs == Some(false) {
-            let arch = rf
-                .info
-                .as_ref()
-                .and_then(|i| i.architecture.as_deref())
-                .unwrap_or("unknown");
-            let supported = rf.build_architectures.join(", ");
-            ui.alert(format!(
-                "Architecture `{arch}` is not supported by this build. Supported architectures: {supported}."
-            ))
-            .warning();
-        }
-
-        // Active drafter-probing / companion pairing summary strip
-        if paired_drafter_spec.is_some()
-            || paired_mmproj_spec.is_some()
-            || state.model.drafter_probing
-        {
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(8)
-                .gap(10)
-                .bg(palette.ok_bg())
-                .border(1, palette.hint_ok_border())
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Zap).size(15).text_color(palette.ok);
-                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
-                        if let Some(ref d) = paired_drafter_spec {
-                            ui.badge(format!("Paired drafter: {d}")).success();
-                        }
-                        if let Some(ref mm) = paired_mmproj_spec {
-                            ui.badge(format!("Paired projector: {}", base_name(mm, false)))
-                                .primary();
-                        }
-                        if state.model.drafter_probing {
-                            ui.spinner().size(13);
-                            ui.text(t(lang, "Probing drafter header…"))
-                                .text_sm()
-                                .muted();
-                        }
-                    });
-                    if let Some(ref d) = paired_drafter_spec
-                        && ui
-                            .button(t(lang, "Clear drafter"))
-                            .ghost()
-                            .small()
-                            .clicked()
-                    {
-                        toggle_pair_drafter = Some(d.clone());
-                    }
-                    if let Some(ref mm) = paired_mmproj_spec
-                        && ui
-                            .button(t(lang, "Clear projector"))
-                            .ghost()
-                            .small()
-                            .clicked()
-                    {
-                        toggle_pair_mmproj = Some(mm.clone());
-                    }
-                });
-        }
-
-        let paired_drafter_resolved = paired_drafter_spec.as_deref().map(|spec| {
-            let kind = resolve_paired_drafter_kind(rf, spec);
-            (spec, kind)
-        });
-
-        let unsupported = rf.runs == Some(false);
-
-        // 1. `.flyx` Pre-Packed Tiers Section
-        if !rf.flyx.is_empty() {
-            render_flyx_tiers_section(
-                ui,
-                palette,
-                lang,
-                rf,
-                tm,
-                state,
-                load_busy || unsupported,
-                paired_drafter_resolved,
-                paired_mmproj_spec.as_deref(),
-                &mut start_load,
-                &mut delete_cached,
-            );
-        }
-
-        // 2. GGUF Quantization Files Section
-        if !rf.ggufs.is_empty() {
-            render_gguf_files_section(
-                ui,
-                palette,
-                lang,
-                rf,
-                tm,
-                state,
-                load_busy || unsupported,
-                paired_drafter_resolved,
-                paired_mmproj_spec.as_deref(),
-                &mut start_load,
-                &mut draft_with_probe,
-                &mut delete_cached,
-            );
-        }
-
-        // 3. Standalone Safetensors Drafter Repo Card (when repo.drafter is present)
-        if let Some(ref standalone) = rf.drafter {
-            ui.row()
-                .w_fill()
-                .p(14)
-                .gap(12)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .items_center()
-                .children(|ui| {
-                    ui.icon(IconName::Zap).size(18).text_color(palette.ok);
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.text(t(lang, "Standalone Drafter Repository"))
-                                .font_semibold();
-                            if !standalone.kind.is_empty() {
-                                ui.badge(drafter_label(&standalone.kind)).success();
-                            }
-                            if standalone.size > 0 {
-                                ui.badge(gb_bytes(standalone.size));
-                            }
-                        });
-                        ui.text(t(
-                            lang,
-                            "This repository holds a speculative drafter, not a standalone target model. Attach it to draft for a loaded model.",
-                        ))
-                        .text_sm()
-                        .muted()
-                        .w_fill();
-                    });
-                    if ui
-                        .button(t(lang, "Draft with it"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Zap)
-                        .disabled(load_busy)
-                        .tooltip(t(
-                            lang,
-                            "Probe with /v1/hub/drafter and stage as speculative drafter",
-                        ))
-                        .clicked()
-                    {
-                        let known_kind = (!standalone.kind.is_empty())
-                            .then(|| standalone.kind.clone());
-                        draft_with_probe = Some((repo_spec.clone(), known_kind));
-                    }
-                    if has_loaded_model
-                        && state.model.form.drafter == repo_spec
-                        && ui
-                            .button(t(lang, "Speculative settings"))
-                            .outline()
-                            .small()
-                            .clicked()
-                    {
-                        open_spec_settings = true;
-                    }
-                });
-        }
-
-        // 4. Companion Files (in-repo drafters & vision projectors)
-        if !rf.companions.is_empty() {
-            render_companions_section(
-                ui,
-                palette,
-                lang,
-                rf,
-                paired_drafter_spec.as_deref(),
-                paired_mmproj_spec.as_deref(),
-                !load_busy,
-                &mut toggle_pair_drafter,
-                &mut toggle_pair_mmproj,
-                &mut draft_with_probe,
-            );
-        }
-
-        // 5. Known Drafters Section (`repo.known_drafters`)
-        if !rf.known_drafters.is_empty() {
-            render_known_drafters_section(
-                ui,
-                palette,
-                lang,
-                &rf.known_drafters,
-                &endpoint,
-                paired_drafter_spec.as_deref(),
-                !load_busy,
-                &mut toggle_pair_drafter,
-                &mut draft_with_probe,
-            );
-        }
-
-        // Empty repo fallback
-        if rf.flyx.is_empty()
-            && rf.ggufs.is_empty()
-            && rf.drafter.is_none()
-            && rf.companions.is_empty()
-        {
-            ui.column()
-                .w_fill()
-                .p(20)
-                .bg(palette.surface)
-                .border(1, palette.border)
-                .rounded(8)
-                .children(|ui| {
-                    ui.empty(t(lang, "No loadable model files found"))
-                        .icon(IconName::File)
-                        .description(format!(
-                            "No GGUF or .flyx files were found in {repo_spec}."
-                        ));
-                });
-        }
-    });
-
-    if go_back {
-        state.model.selected_repo = None;
-        state.model.selected_file = None;
-        state.model.selected_drafter_companion = None;
-        state.model.selected_vision_companion = None;
-        return;
-    }
-
-    if refresh_repo {
-        let seq = state.next_request_seq();
-        state.model.repo_seq = seq;
-        state.model.repo_loading = true;
-        state.model.repo_error = None;
-        state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
-    }
-
-    if let Some(d_spec) = toggle_pair_drafter {
-        if state.model.selected_drafter_companion.as_deref() == Some(d_spec.as_str()) {
-            state.model.selected_drafter_companion = None;
-        } else {
-            state.model.selected_drafter_companion = Some(d_spec);
-        }
-    }
-
-    if let Some(mm_spec) = toggle_pair_mmproj {
-        if state.model.selected_vision_companion.as_deref() == Some(mm_spec.as_str()) {
-            state.model.selected_vision_companion = None;
-        } else {
-            state.model.selected_vision_companion = Some(mm_spec);
-        }
-    }
-
-    if let Some((drafter_name, known_kind)) = draft_with_probe {
-        state.model.form.spec = true;
-        state.model.form.draft_source = DraftSourceMode::Custom;
-        state.model.form.drafter = drafter_name.clone();
-        state.model.form.draft_auto = false;
-        state.model.form.drafter_kind = known_kind
-            .as_deref()
-            .filter(|k| is_file_drafter_kind(k))
-            .unwrap_or("")
-            .to_owned();
-
-        // Always probe with GET /v1/hub/drafter to confirm header kind.
-        let seq = state.next_request_seq();
-        state.model.drafter_probe_seq = seq;
-        state.model.drafter_probing = true;
-        state.send_cmd(WorkerCommand::HubDrafterProbe {
-            seq,
-            name: drafter_name.clone(),
-        });
-
-        ui.toast(t(lang, "Drafter configured"))
-            .description(format!(
-                "Probing {drafter_name} — switch to Current model to reload with it."
-            ))
-            .success();
-
-        if has_loaded_want {
-            state.model.view = ModelView::Current;
-            state.model.settings_tab = ModelSettingsTab::Speculative;
-        }
-    }
-
-    if open_spec_settings {
-        state.model.view = ModelView::Current;
-        state.model.settings_tab = ModelSettingsTab::Speculative;
-    }
-
-    if let Some((name, size_bytes)) = delete_cached {
-        state.confirm_action = Some(ConfirmAction::DeleteCached { name, size_bytes });
-    }
-
-    if let Some(want) = start_load {
-        state.model.selected_drafter_companion = None;
-        state.model.selected_vision_companion = None;
-        dispatch_load_model(ui, state, want);
-    }
-}
-
-fn render_repo_info_summary(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    rf: &HubRepoFiles,
-    now_s: f64,
-) {
-    let has_vision = rf.mmproj.is_some() || rf.companions.iter().any(|c| c.kind == "mmproj");
-    let has_mtp = rf.mtp.is_some()
-        || rf
-            .companions
-            .iter()
-            .any(|c| c.kind == "mtp" || c.drafter_kind == "mtp");
-    let has_dflash2 = rf
-        .companions
-        .iter()
-        .any(|c| c.kind == "dflash2" || c.drafter_kind == "dflash2");
-
-    // Capability & architecture chips
-    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-        if let Some(ref info) = rf.info {
-            if let Some(ref arch) = info.architecture
-                && !arch.is_empty()
-            {
-                let tone = if rf.runs == Some(false) {
-                    Tone::Danger
-                } else if rf.runs == Some(true) {
-                    Tone::Success
-                } else {
-                    Tone::Neutral
-                };
-                ui.badge(arch).icon(IconName::Cpu).tone(tone);
+    chosen: bool,
+    narrow: bool,
+) -> bool {
+    let (owner, name) = split_repo_id(&item.id);
+    list_row(
+        ui,
+        p,
+        (&item.id, name, owner),
+        (chosen, item.runs == Some(false)),
+        |ui| {
+            let marks = [
+                (item.gated, IconName::Lock, p.faint, "gated"),
+                (item.drafter, IconName::Zap, p.faint, "drafter"),
+                (item.cached, IconName::Check, p.accent, "downloaded"),
+            ];
+            for (_, icon, ink, tip) in marks.into_iter().filter(|m| m.0) {
+                ui.icon(icon).size(13).text_color(ink).tooltip(t(lang, tip));
             }
-            if let Some(params) = info.parameters.filter(|&p| p > 0) {
-                ui.badge(format!("{} params", compact_count(Some(params))));
-            }
-            if let Some(ctx) = info.context.filter(|&c| c > 0) {
-                ui.badge(format!("ctx {}", fmt_u64(ctx)));
-            }
-            if let Some(ref lic) = info.license
-                && !lic.is_empty()
-            {
-                ui.badge(lic);
-            }
-            if let Some(ref pipe) = info.pipeline
-                && !pipe.is_empty()
-            {
-                ui.badge(pipe);
-            }
-            if info.gated {
-                ui.badge(t(lang, "Gated")).warning();
-            }
-        }
-        if has_vision {
-            ui.badge(t(lang, "Vision supported")).success();
-        }
-        if has_mtp {
-            ui.badge("+ MTP").success();
-        }
-        if has_dflash2 {
-            ui.badge("+ DFlash2").success();
-        }
-        if !rf.flyx.is_empty() {
-            ui.badge(format!("{} .flyx tiers", rf.flyx.len())).primary();
-        }
-    });
-
-    // Stats row: Downloads, Likes, Updated, Base model
-    if let Some(ref info) = rf.info {
-        let updated = info
-            .updated
-            .as_deref()
-            .map(|ts| ago_iso(ts, now_s))
-            .unwrap_or_default();
-        ui.flow().w_fill().gap(16).items_center().children(|ui| {
-            ui.row().gap(4).items_center().children(|ui| {
-                ui.icon(IconName::Download)
-                    .size(13)
-                    .text_color(palette.muted);
-                ui.text(format!("{} downloads", compact_count(Some(info.downloads))))
-                    .text_sm()
-                    .muted();
-            });
-            ui.row().gap(4).items_center().children(|ui| {
-                ui.icon(IconName::Star).size(13).text_color(palette.muted);
-                ui.text(format!("{} likes", compact_count(Some(info.likes))))
-                    .text_sm()
-                    .muted();
-            });
-            if !updated.is_empty() {
-                ui.text(format!("Updated {updated}")).text_sm().muted();
-            }
-            if let Some(base) = rf.base_models.first().filter(|s| !s.is_empty()) {
-                ui.text(format!("Base: {base}")).text_sm().mono().muted();
-            }
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_flyx_tiers_section(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    rf: &HubRepoFiles,
-    tm: Option<&TelemetrySnapshot>,
-    state: &AppState,
-    disable_load: bool,
-    paired_drafter: Option<(&str, Option<&str>)>,
-    paired_mmproj: Option<&str>,
-    start_load: &mut Option<LoadWant>,
-    delete_cached: &mut Option<(String, u64)>,
-) {
-    let loaded_want = tm.and_then(|t| t.load.loaded.as_ref());
-    let has_repo_vision = rf.mmproj.is_some() || rf.companions.iter().any(|c| c.kind == "mmproj");
-    let has_repo_drafter = rf.mtp.is_some()
-        || rf.companions.iter().any(|c| c.kind != "mmproj");
-
-    ui.column()
-        .w_fill()
-        .p(14)
-        .gap(10)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::Layers)
-                            .size(16)
-                            .text_color(palette.accent);
-                        ui.heading(t(lang, ".flyx Pre-Packed Tiers"));
-                        ui.badge(rf.flyx.len().to_string()).primary();
-                    });
-                    ui.text(t(
-                        lang,
-                        "Single-file pre-packed tiers with weights, metadata, and optional bundled drafter/vision.",
-                    ))
-                    .text_sm()
-                    .muted();
+        },
+        |ui| {
+            let mut count = |w, icon, n| {
+                ui.row().w(w).gap(4).items_center().justify_end().children(|ui| {
+                    ui.icon(icon).size(11).text_color(p.faint);
+                    ui.text(compact_count(Some(n)))
+                        .text_size(12)
+                        .text_color(p.faint)
+                        .tabular_nums(true);
                 });
-
-            ui.column().w_fill().gap(8).children(|ui| {
-                for tier in &rf.flyx {
-                    render_flyx_tier_card(
-                        ui,
-                        palette,
-                        lang,
-                        tier,
-                        rf,
-                        tm,
-                        state,
-                        loaded_want,
-                        has_repo_vision,
-                        has_repo_drafter,
-                        disable_load,
-                        paired_drafter,
-                        paired_mmproj,
-                        start_load,
-                        delete_cached,
-                    );
-                }
-            });
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_flyx_tier_card(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    tier: &HubFlyxTier,
-    rf: &HubRepoFiles,
-    tm: Option<&TelemetrySnapshot>,
-    state: &AppState,
-    loaded_want: Option<&LoadWant>,
-    has_repo_vision: bool,
-    has_repo_drafter: bool,
-    disable_load: bool,
-    paired_drafter: Option<(&str, Option<&str>)>,
-    paired_mmproj: Option<&str>,
-    start_load: &mut Option<LoadWant>,
-    delete_cached: &mut Option<(String, u64)>,
-) {
-    let serving = is_hub_file_serving(tm, &tier.name, tier.disk.as_deref(), tier.cached);
-    let highlighted = state.model.selected_file.as_deref() == Some(tier.name.as_str());
-    let fit = compute_fit_badge(tier.size, None, serving, tm);
-    let cached_meta = state.model.cached.as_ref().and_then(|c| {
-        c.models.iter().find(|m| {
-            m.source == "hub"
-                && (m.name == tier.name
-                    || tier
-                        .disk
-                        .as_deref()
-                        .is_some_and(|d| same_path_loose(&m.path, d)))
-        })
-    });
-
-    let tier_quant = tier
-        .quant
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format_quant_label("", &tier.file));
-    let twin_quant = tier.quant.as_deref().is_some_and(|q| {
-        rf.flyx
-            .iter()
-            .filter(|f| f.quant.as_deref() == Some(q))
-            .count()
-            > 1
-    });
-
-    let has_mtp = cached_meta.and_then(|m| m.mtp.as_deref()).is_some() || has_repo_drafter;
-    let has_dflash = cached_meta.and_then(|m| m.dflash2.as_deref()).is_some()
-        || tier.file.to_ascii_lowercase().contains("dflash");
-    let has_vision = cached_meta.and_then(|m| m.mmproj.as_deref()).is_some()
-        || cached_meta.and_then(|m| m.vision) == Some(true)
-        || has_repo_vision;
-
-    ui.key(("flyx-tier", &tier.name), |ui| {
-        ui.row()
-            .w_fill()
-            .p(12)
-            .gap(12)
-            .bg(if serving {
-                palette.ok_bg()
-            } else {
-                palette.bg
-            })
-            .border(
-                1,
-                if serving {
-                    palette.hint_ok_border()
-                } else if highlighted {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-            )
-            .rounded(6)
-            .items_center()
-            .children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text(&tier_quant).font_semibold().mono();
-                        ui.badge(".flyx").primary();
-                        if highlighted && !serving {
-                            ui.badge(t(lang, "Selected")).primary();
-                        }
-                        if serving {
-                            ui.badge(t(lang, "Serving")).success();
-                        }
-                        if tier.cached {
-                            ui.badge(t(lang, "Downloaded")).primary();
-                        }
-                        if has_dflash {
-                            ui.badge("+ DFlash2").success();
-                        } else if has_mtp {
-                            ui.badge("+ Drafter").success();
-                        }
-                        if has_vision {
-                            ui.badge("+ Vision").success();
-                        }
-                        render_fit_badge_widget(ui, &fit);
-                    });
-
-                    let mut sub_parts = vec![gb_bytes(tier.size)];
-                    if twin_quant || tier.file != tier_quant {
-                        sub_parts.push(tier.file.clone());
-                    }
-                    if !fit.summary.is_empty() {
-                        sub_parts.push(fit.summary.clone());
-                    }
-                    ui.text(sub_parts.join("  ·  "))
-                        .text_sm()
-                        .mono()
-                        .muted()
-                        .w_fill();
-                });
-
-                ui.row().gap(6).items_center().children(|ui| {
-                    if tier.cached
-                        && !serving
-                        && ui
-                            .button(t(lang, "Delete"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .icon_only()
-                            .tooltip(t(lang, "Delete from Hugging Face cache"))
-                            .clicked()
-                    {
-                        *delete_cached = Some((tier.name.clone(), tier.size));
-                    }
-
-                    let load_label = if serving {
-                        t(lang, "Reload")
-                    } else if tier.cached {
-                        t(lang, "Load")
-                    } else {
-                        t(lang, "Download & Load")
-                    };
-                    let btn = if serving {
-                        ui.button(load_label).outline().small()
-                    } else {
-                        ui.button(load_label).primary().small()
-                    };
-                    if btn
-                        .icon(if tier.cached {
-                            IconName::Play
-                        } else {
-                            IconName::Download
-                        })
-                        .disabled(disable_load)
-                        .clicked()
-                    {
-                        let spec = if serving {
-                            loaded_want
-                                .map(|lw| lw.model.as_str())
-                                .unwrap_or(tier.name.as_str())
-                        } else {
-                            tier.name.as_str()
-                        };
-                        *start_load = Some(build_load_want(
-                            spec,
-                            &state.model.form,
-                            loaded_want,
-                            paired_drafter,
-                            paired_mmproj,
-                        ));
-                    }
-                });
-            });
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_gguf_files_section(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    rf: &HubRepoFiles,
-    tm: Option<&TelemetrySnapshot>,
-    state: &AppState,
-    disable_load: bool,
-    paired_drafter: Option<(&str, Option<&str>)>,
-    paired_mmproj: Option<&str>,
-    start_load: &mut Option<LoadWant>,
-    draft_with_probe: &mut Option<(String, Option<String>)>,
-    delete_cached: &mut Option<(String, u64)>,
-) {
-    let loaded_want = tm.and_then(|t| t.load.loaded.as_ref());
-    let remembered_model = tm
-        .and_then(|t| t.load.remembered.as_ref())
-        .map(|w| w.model.as_str());
-    let is_drafter_repo = rf.drafter_repo
-        || rf.drafter.is_some()
-        || rf
-            .info
-            .as_ref()
-            .and_then(|i| i.architecture.as_deref())
-            .is_some_and(|a| a.eq_ignore_ascii_case("dflash"));
-
-    // Companion mmproj auto-match note
-    let auto_mmproj_note = rf
-        .mmproj
-        .as_ref()
-        .map(|m| {
-            let file = base_name(&m.path, false);
-            let status = if m.cached {
-                "already in cache"
-            } else {
-                "auto-fetched on load"
             };
-            format!(
-                "Companion vision projector auto-matched: {file} ({}, {status}).",
-                gb_bytes(m.size)
-            )
-        })
-        .or_else(|| {
-            rf.companions
-                .iter()
-                .find(|c| c.kind == "mmproj" && c.default)
-                .or_else(|| rf.companions.iter().find(|c| c.kind == "mmproj"))
-                .map(|c| {
-                    let status = if c.cached {
-                        "already in cache"
-                    } else {
-                        "auto-fetched on load"
-                    };
-                    format!(
-                        "Companion vision projector auto-matched: {} ({}, {status}).",
-                        c.file,
-                        gb_bytes(c.size)
-                    )
-                })
-        });
-
-    ui.column()
-        .w_fill()
-        .p(14)
-        .gap(10)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .children(|ui| {
-            ui.row()
-                .w_fill()
-                .justify_between()
-                .items_center()
-                .gap(8)
-                .children(|ui| {
-                    ui.row().gap(8).items_center().children(|ui| {
-                        ui.icon(IconName::HardDrive)
-                            .size(16)
-                            .text_color(palette.accent);
-                        ui.heading(t(lang, "GGUF Quantizations"));
-                        ui.badge(rf.ggufs.len().to_string());
-                    });
-                    if let Some((drafter, _)) = paired_drafter {
-                        ui.badge(format!("Will pair: {drafter}")).success();
-                    }
-                });
-
-            if let Some(ref note) = auto_mmproj_note {
-                ui.row()
-                    .w_fill()
-                    .px(10)
-                    .py(7)
-                    .gap(8)
-                    .bg(palette.info_bg())
-                    .border(1, palette.border)
-                    .rounded(6)
-                    .items_center()
-                    .children(|ui| {
-                        ui.icon(IconName::Info).size(14).text_color(palette.info);
-                        ui.text(note).text_sm().w_fill();
-                    });
+            count(62, IconName::Download, item.downloads);
+            if !narrow {
+                count(52, IconName::Heart, item.likes);
             }
-
-            ui.column().w_fill().gap(8).children(|ui| {
-                for g in &rf.ggufs {
-                    render_gguf_file_row(
-                        ui,
-                        palette,
-                        lang,
-                        g,
-                        tm,
-                        state,
-                        loaded_want,
-                        remembered_model,
-                        is_drafter_repo,
-                        disable_load,
-                        paired_drafter,
-                        paired_mmproj,
-                        start_load,
-                        draft_with_probe,
-                        delete_cached,
-                    );
-                }
-            });
-        });
+        },
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_gguf_file_row(
+fn render_repo(
     ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    g: &HubGgufFile,
-    tm: Option<&TelemetrySnapshot>,
-    state: &AppState,
-    loaded_want: Option<&LoadWant>,
-    remembered_model: Option<&str>,
-    is_drafter_repo: bool,
-    disable_load: bool,
-    paired_drafter: Option<(&str, Option<&str>)>,
-    paired_mmproj: Option<&str>,
-    start_load: &mut Option<LoadWant>,
-    draft_with_probe: &mut Option<(String, Option<String>)>,
-    delete_cached: &mut Option<(String, u64)>,
+    state: &mut AppState,
+    local: &mut LibraryUi,
+    p: FlyxPalette,
+    narrow: bool,
 ) {
-    let serving = is_hub_file_serving(tm, &g.name, g.disk.as_deref(), g.cached);
-    let highlighted = state.model.selected_file.as_deref() == Some(g.name.as_str());
-    let incomplete_split = g.split && !g.complete;
-    let is_last_loaded = !serving && remembered_model == Some(g.name.as_str());
-    let quant_label = format_quant_label(&g.quant, &g.name);
-    let fit = compute_fit_badge(g.size, g.fit.as_ref(), serving, tm);
+    let lang = state.lang;
+    let Some(spec) = state.model.selected_repo.clone() else {
+        blank(ui, p, false, &t(lang, "Pick a repository on the left to see its files."), None);
+        return;
+    };
+    let Some(files) = state.model.repo_files.clone() else {
+        match state.model.repo_error.clone() {
+            Some(err) => {
+                if blank(ui, p, false, &t_err(lang, &err), Some(&t(lang, "Retry"))) {
+                    ask_files(state, spec);
+                }
+            }
+            None => {
+                let text = t(lang, &format!("Asking Hugging Face about {spec} ...")).into_owned();
+                blank(ui, p, true, &text, None);
+            }
+        }
+        return;
+    };
 
-    ui.key(("gguf-file", &g.name), |ui| {
-        ui.row()
-            .w_fill()
-            .p(12)
-            .gap(12)
-            .bg(if serving {
-                palette.ok_bg()
-            } else {
-                palette.bg
-            })
-            .border(
-                1,
-                if serving {
-                    palette.hint_ok_border()
-                } else if highlighted {
-                    palette.accent
-                } else {
-                    palette.border
-                },
-            )
-            .rounded(6)
-            .items_center()
-            .children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text(&quant_label).font_semibold().mono();
-                        if highlighted && !serving {
-                            ui.badge(t(lang, "Selected")).primary();
-                        }
-                        if g.split && g.parts > 1 {
-                            ui.badge(format!("{} shards", g.parts));
-                        }
-                        if incomplete_split {
-                            ui.badge(t(lang, "Incomplete split")).danger();
-                        }
-                        if serving {
-                            ui.badge(t(lang, "Serving")).success();
-                        } else if is_last_loaded {
-                            ui.badge(t(lang, "Last loaded"));
-                        }
-                        if g.cached {
-                            ui.badge(t(lang, "Downloaded")).primary();
-                        }
-                        if !incomplete_split {
-                            render_fit_badge_widget(ui, &fit);
-                        }
-                    });
-
-                    let mut meta = vec![gb_bytes(g.size)];
-                    if !incomplete_split && !fit.summary.is_empty() {
-                        meta.push(fit.summary.clone());
-                    }
-                    if let Some(tbl) = g.table_size.filter(|&s| s > 0) {
-                        meta.push(format!("off-GPU table {}", gb_bytes(tbl)));
-                    }
-                    ui.text(meta.join("  ·  "))
-                        .text_sm()
-                        .mono()
-                        .muted()
-                        .w_fill();
-                });
-
-                ui.row().gap(6).items_center().children(|ui| {
-                    if g.cached
-                        && !serving
-                        && ui
-                            .button(t(lang, "Delete"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .icon_only()
-                            .tooltip(t(lang, "Delete from Hugging Face cache"))
-                            .clicked()
-                    {
-                        *delete_cached = Some((g.name.clone(), g.size));
-                    }
-
-                    if is_drafter_repo
-                        && !incomplete_split
-                        && ui
-                            .button(t(lang, "Draft with it"))
-                            .outline()
-                            .small()
-                            .icon(IconName::Zap)
-                            .disabled(disable_load)
-                            .tooltip(t(
-                                lang,
-                                "Probe with /v1/hub/drafter and attach as speculative drafter",
-                            ))
-                            .clicked()
-                    {
-                        *draft_with_probe = Some((g.name.clone(), None));
-                    }
-
-                    if !is_drafter_repo {
-                        let load_label = if serving {
-                            t(lang, "Reload")
-                        } else if g.cached {
-                            t(lang, "Load")
-                        } else {
-                            t(lang, "Download & Load")
-                        };
-                        let btn = if serving {
-                            ui.button(load_label).outline().small()
-                        } else {
-                            ui.button(load_label).primary().small()
-                        };
-                        if btn
-                            .icon(if g.cached {
-                                IconName::Play
-                            } else {
-                                IconName::Download
-                            })
-                            .disabled(disable_load || incomplete_split)
-                            .clicked()
-                        {
-                            let spec = if serving {
-                                loaded_want
-                                    .map(|lw| lw.model.as_str())
-                                    .unwrap_or(g.name.as_str())
-                            } else {
-                                g.name.as_str()
-                            };
-                            *start_load = Some(build_load_want(
-                                spec,
-                                &state.model.form,
-                                loaded_want,
-                                paired_drafter,
-                                paired_mmproj,
-                            ));
-                        }
-                    }
-                });
-            });
+    let rows = repo_rows(state, &files);
+    let mut stats = Vec::new();
+    if let Some(info) = &files.info {
+        stats.push(format!("{} {}", t(lang, "Downloads"), compact_count(Some(info.downloads))));
+        stats.push(format!("{} {}", t(lang, "Likes"), compact_count(Some(info.likes))));
+        stats.extend(info.architecture.clone().filter(|a| !a.is_empty()));
+        if let Some(n) = info.parameters.filter(|&n| n > 0) {
+            stats.push(format!("{} {}", compact_count(Some(n)), t(lang, "parameters")));
+        }
+        if let Some(n) = info.context.filter(|&n| n > 0) {
+            stats.push(format!("{} {}", ktok(n), t(lang, "context")));
+        }
+        stats.extend(info.license.clone().filter(|l| !l.is_empty()));
+        if let Some(at) = info.updated.as_deref() {
+            let when = ago_iso(at, current_timestamp_s(state));
+            if !when.is_empty() {
+                stats.push(t(lang, &when).into_owned());
+            }
+        }
+    }
+    let note = if files.runs == Some(false) {
+        Some(t(lang, "This build does not run this architecture."))
+    } else if files.from_cache {
+        Some(t(lang, "From the local cache: Hugging Face was not reached."))
+    } else {
+        None
+    };
+    let (id, revision) = split_repo_and_rev(&spec);
+    let (owner, name) = split_repo_id(id);
+    let empty = t(lang, &format!("No GGUF or .flyx files in {spec}.")).into_owned();
+    let detail = Detail {
+        name,
+        owner,
+        revision: if revision == "main" { "" } else { revision },
+        stats,
+        note: note.map(|n| n.into_owned()),
+        rows: &rows,
+        columns: Columns { when: false, on_disk: true, fit_words: !narrow },
+        empty: &empty,
+    };
+    render_detail(ui, state, local, &detail, |ui, state| {
+        copy_button(ui, lang, &spec);
+        let label = t(lang, "Open on Hugging Face");
+        let button = ui.button(&label).ghost().small().icon(IconName::ExternalLink).icon_only();
+        if button.tooltip(&label).clicked() {
+            let endpoint = Some(files.endpoint.clone()).filter(|e| !e.is_empty());
+            let endpoint = endpoint.unwrap_or_else(|| active_hub_endpoint(state));
+            let url = format!("{}/{id}", safe_hub_origin(Some(&endpoint)));
+            if open_external_url(&url).is_err() {
+                ui.copy_text(&url);
+                ui.toast(t(lang, "Copied"));
+            }
+        }
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_companions_section(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    rf: &HubRepoFiles,
-    paired_drafter: Option<&str>,
-    paired_mmproj: Option<&str>,
-    can_draft_current: bool,
-    toggle_pair_drafter: &mut Option<String>,
-    toggle_pair_mmproj: &mut Option<String>,
-    draft_with_probe: &mut Option<(String, Option<String>)>,
-) {
-    let drafts: Vec<&HubCompanionFile> = rf
-        .companions
-        .iter()
-        .filter(|c| c.kind != "mmproj")
-        .collect();
-    let mmprojs: Vec<&HubCompanionFile> = rf
-        .companions
-        .iter()
-        .filter(|c| c.kind == "mmproj")
-        .collect();
-
-    ui.column()
-        .w_fill()
-        .p(14)
-        .gap(10)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.icon(IconName::Link).size(15).text_color(palette.accent);
-                ui.heading(t(lang, "Repository Companion Files"));
-                ui.badge(rf.companions.len().to_string());
-            });
-
-            if !drafts.is_empty() {
-                ui.text(t(lang, "Drafter files (pair up to one with load)"))
-                    .text_sm()
-                    .muted();
-                for c in drafts {
-                    let is_paired = paired_drafter == Some(c.name.as_str());
-                    let display_kind = if !c.kind.is_empty() {
-                        drafter_label(&c.kind)
-                    } else if !c.drafter_kind.is_empty() {
-                        drafter_label(&c.drafter_kind)
-                    } else {
-                        "Drafter"
-                    };
-
-                    ui.key(("comp-draft", &c.name), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .p(10)
-                            .gap(10)
-                            .bg(if is_paired {
-                                palette.ok_bg()
-                            } else {
-                                palette.bg
-                            })
-                            .border(
-                                1,
-                                if is_paired {
-                                    palette.hint_ok_border()
-                                } else {
-                                    palette.border
-                                },
-                            )
-                            .rounded(6)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(IconName::Zap).size(15).text_color(palette.ok);
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                                        ui.text(&c.file).font_medium().mono();
-                                        ui.badge(display_kind).success();
-                                        if c.default {
-                                            ui.badge(t(lang, "Auto")).success();
-                                        }
-                                        if c.cached {
-                                            ui.badge(t(lang, "Downloaded")).primary();
-                                        }
-                                        if c.size > 0 {
-                                            ui.badge(gb_bytes(c.size));
-                                        }
-                                    });
-                                    if !c.path.is_empty() && c.path != c.file {
-                                        ui.text(&c.path).text_sm().mono().muted();
-                                    }
-                                });
-
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    if (!rf.ggufs.is_empty() || !rf.flyx.is_empty())
-                                        && ui
-                                            .button(if is_paired {
-                                                t(lang, "Paired")
-                                            } else {
-                                                t(lang, "Pair with Load")
-                                            })
-                                            .outline()
-                                            .small()
-                                            .icon(if is_paired {
-                                                IconName::Check
-                                            } else {
-                                                IconName::Link
-                                            })
-                                            .clicked()
-                                    {
-                                        *toggle_pair_drafter = Some(c.name.clone());
-                                    }
-                                    if ui
-                                        .button(t(lang, "Draft with it"))
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Zap)
-                                        .disabled(!can_draft_current)
-                                        .tooltip(t(
-                                            lang,
-                                            "Probe with /v1/hub/drafter and use with current model",
-                                        ))
-                                        .clicked()
-                                    {
-                                        let kind = (!c.drafter_kind.is_empty())
-                                            .then(|| c.drafter_kind.clone());
-                                        *draft_with_probe = Some((c.name.clone(), kind));
-                                    }
-                                });
-                            });
-                    });
-                }
-            }
-
-            if !mmprojs.is_empty() {
-                ui.text(t(lang, "Vision projectors (mmproj)"))
-                    .text_sm()
-                    .muted();
-                for c in mmprojs {
-                    let is_paired = paired_mmproj == Some(c.name.as_str());
-                    ui.key(("comp-mmproj", &c.name), |ui| {
-                        ui.row()
-                            .w_fill()
-                            .p(10)
-                            .gap(10)
-                            .bg(if is_paired {
-                                palette.ok_bg()
-                            } else {
-                                palette.bg
-                            })
-                            .border(
-                                1,
-                                if is_paired {
-                                    palette.hint_ok_border()
-                                } else {
-                                    palette.border
-                                },
-                            )
-                            .rounded(6)
-                            .items_center()
-                            .children(|ui| {
-                                ui.icon(IconName::Tag).size(15).text_color(palette.info);
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                                        ui.text(&c.file).font_medium().mono();
-                                        ui.badge("mmproj").primary();
-                                        if c.default {
-                                            ui.badge(t(lang, "Auto-matched")).success();
-                                        }
-                                        if c.cached {
-                                            ui.badge(t(lang, "Downloaded")).primary();
-                                        }
-                                        if c.size > 0 {
-                                            ui.badge(gb_bytes(c.size));
-                                        }
-                                    });
-                                    if !c.path.is_empty() && c.path != c.file {
-                                        ui.text(&c.path).text_sm().mono().muted();
-                                    }
-                                });
-
-                                if ui
-                                    .button(if is_paired {
-                                        t(lang, "Selected")
-                                    } else {
-                                        t(lang, "Pair with Load")
-                                    })
-                                    .outline()
-                                    .small()
-                                    .icon(if is_paired {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Link
-                                    })
-                                    .clicked()
-                                {
-                                    *toggle_pair_mmproj = Some(c.name.clone());
-                                }
-                            });
-                    });
-                }
-            }
-        });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_known_drafters_section(
-    ui: &mut Ui<'_>,
-    palette: FlyxPalette,
-    lang: Lang,
-    known_drafters: &[KnownDrafter],
-    endpoint: &str,
-    paired_drafter: Option<&str>,
-    can_draft_current: bool,
-    toggle_pair_drafter: &mut Option<String>,
-    draft_with_probe: &mut Option<(String, Option<String>)>,
-) {
-    ui.column()
-        .w_fill()
-        .p(14)
-        .gap(10)
-        .bg(palette.surface)
-        .border(1, palette.border)
-        .rounded(8)
-        .children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                ui.icon(IconName::Zap).size(16).text_color(palette.ok);
-                ui.heading(t(lang, "Known Compatible Drafters"));
-                ui.badge(known_drafters.len().to_string()).success();
-            });
-            ui.text(t(
-                lang,
-                "Verified speculative drafters compatible with this model. Toggle Pair with Load to download and activate one together with any tier or GGUF above.",
-            ))
-            .text_sm()
-            .muted()
-            .w_fill();
-
-            for kd in known_drafters {
-                let is_paired = paired_drafter == Some(kd.repo.as_str());
-                ui.key(("known-drafter", &kd.repo), |ui| {
-                    ui.row()
-                        .w_fill()
-                        .p(12)
-                        .gap(10)
-                        .bg(if is_paired {
-                            palette.ok_bg()
-                        } else {
-                            palette.bg
-                        })
-                        .border(
-                            1,
-                            if is_paired {
-                                palette.hint_ok_border()
-                            } else {
-                                palette.border
-                            },
-                        )
-                        .rounded(6)
-                        .items_center()
-                        .children(|ui| {
-                            ui.column().w_fill().gap(4).children(|ui| {
-                                ui.flow().w_fill().gap(6).items_center().children(|ui| {
-                                    ui.text(&kd.repo).font_semibold().mono().selectable();
-                                    ui.badge(drafter_label(&kd.kind)).success();
-                                    ui.badge(t(lang, "Verified")).success();
-                                    if let Some(sz) = kd.size.filter(|&s| s > 0) {
-                                        ui.badge(gb_bytes(sz));
-                                    }
-                                    if let Some(tps) = kd.tok_s.filter(|v| v.is_finite() && *v > 0.0)
-                                    {
-                                        ui.badge(format!("{} tok/s on this machine", tps.round() as u64))
-                                            .primary();
-                                    }
-                                });
-
-                                let origin_note = if kd.exact {
-                                    "Made for this model".to_owned()
-                                } else if let Some(ref rel) = kd.relation
-                                    && !rel.is_empty()
-                                {
-                                    format!("Inferred from {} ({rel})", kd.base)
-                                } else {
-                                    format!("Inferred from base model {}", kd.base)
-                                };
-                                ui.text(origin_note).text_sm().muted();
-                            });
-
-                            ui.row().gap(6).items_center().children(|ui| {
-                                if ui
-                                    .button(t(lang, "Open on Hugging Face"))
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::ExternalLink)
-                                    .icon_only()
-                                    .tooltip(t(lang, "Open drafter on Hugging Face"))
-                                    .clicked()
-                                {
-                                    let url = format!(
-                                        "{}/{}",
-                                        safe_hub_origin(Some(endpoint)),
-                                        kd.repo
-                                    );
-                                    if let Err(e) = open_external_url(&url) {
-                                        ui.copy_text(&url);
-                                        ui.toast(t(lang, "Copied Hugging Face URL"))
-                                            .description(e)
-                                            .warning();
-                                    }
-                                }
-
-                                let pair_btn = if is_paired {
-                                    ui.button(t(lang, "Paired"))
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Check)
-                                } else {
-                                    ui.button(t(lang, "Pair with Load"))
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Link)
-                                };
-                                if pair_btn.clicked() {
-                                    *toggle_pair_drafter = Some(kd.repo.clone());
-                                }
-
-                                if can_draft_current
-                                    && ui
-                                        .button(t(lang, "Draft with it"))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Zap)
-                                        .tooltip(t(
-                                            lang,
-                                            "Apply this drafter to the currently loaded model",
-                                        ))
-                                        .clicked()
-                                {
-                                    let kind = (!kd.kind.is_empty()).then(|| kd.kind.clone());
-                                    *draft_with_probe = Some((kd.repo.clone(), kind));
-                                }
-                            });
-                        });
-                });
-            }
-        });
-}
-
-fn render_fit_badge_widget(ui: &mut Ui<'_>, fit: &FitBadge) {
-    let tone = match fit.level {
-        FitLevel::Good => Tone::Success,
-        FitLevel::Warning => Tone::Warning,
-        FitLevel::Danger => Tone::Danger,
-        FitLevel::Unknown => Tone::Neutral,
+/// The repository's files as the table lists them: what loads first, then what goes with it.
+fn repo_rows(state: &AppState, files: &HubRepoFiles) -> Vec<FileRow> {
+    let lang = state.lang;
+    let tm = state.telemetry.as_ref();
+    let runs = files.runs != Some(false);
+    let remembered = tm.and_then(|t| t.load.remembered.as_ref()).map(|w| w.model.as_str());
+    let of_drafter = files.drafter_repo || files.drafter.is_some();
+    let row = |spec: &str, role: Role, name: &str, size: u64, on_disk: bool| FileRow {
+        size,
+        on_disk,
+        ..FileRow::new(spec, role, name)
     };
-    ui.badge(&fit.label).tone(tone).tooltip(&fit.detail);
+    let mut rows = Vec::new();
+
+    for f in &files.flyx {
+        let quant = f.quant.as_deref().unwrap_or_default();
+        let twin = files.flyx.iter().filter(|x| x.quant == f.quant).count() > 1;
+        let label = if twin { f.file.clone() } else { format_quant_label(quant, &f.file) };
+        let serving = is_hub_file_serving(tm, &f.name, f.disk.as_deref(), f.cached);
+        let mut r = row(&f.name, Role::Model, &label, f.size, f.cached);
+        if !twin {
+            r.notes.push(".flyx".to_owned());
+        }
+        r.fit = Some(compute_fit_badge(f.size, None, serving, tm));
+        r.serving = serving;
+        r.loadable = runs;
+        r.cached_as = f.cached.then(|| f.name.clone());
+        r.path = f.disk.clone();
+        rows.push(r);
+    }
+    for g in &files.ggufs {
+        let serving = is_hub_file_serving(tm, &g.name, g.disk.as_deref(), g.cached);
+        let role = if of_drafter { Role::Drafter(None) } else { Role::Model };
+        let label = format_quant_label(&g.quant, &g.name);
+        let mut r = row(&g.name, role, &label, g.size, g.cached);
+        if g.split && !g.complete {
+            r.notes.push(t(lang, "split, incomplete").into_owned());
+            r.loadable = false;
+        } else if g.parts > 1 {
+            r.notes.push(t(lang, &format!("{} parts", g.parts)).into_owned());
+        }
+        if remembered == Some(g.name.as_str()) && !serving {
+            r.notes.push(t(lang, "last loaded").into_owned());
+        }
+        r.fit = (!of_drafter).then(|| compute_fit_badge(g.size, g.fit.as_ref(), serving, tm));
+        r.serving = serving;
+        r.loadable &= runs || of_drafter;
+        r.cached_as = g.cached.then(|| g.name.clone());
+        r.path = g.disk.clone();
+        rows.push(r);
+    }
+    if let Some(d) = files.drafter.as_ref().filter(|_| files.ggufs.is_empty()) {
+        let (_, name) = split_repo_id(split_repo_and_rev(&files.repo).0);
+        let kind = Some(d.kind.clone()).filter(|k| !k.is_empty());
+        let mut r = row(&files.repo, Role::Drafter(kind), name, d.size, false);
+        r.notes.push(drafter_label(&d.kind).to_owned());
+        rows.push(r);
+    }
+    for c in &files.companions {
+        let projector = c.kind == "mmproj";
+        let kind = if c.drafter_kind.is_empty() { &c.kind } else { &c.drafter_kind };
+        let role = if projector {
+            Role::Projector
+        } else {
+            Role::Drafter(resolve_paired_drafter_kind(files, &c.name).map(ToOwned::to_owned))
+        };
+        let mut r = row(&c.name, role, &c.file, c.size, c.cached);
+        r.notes.push(if projector {
+            t(lang, "Vision projector").into_owned()
+        } else {
+            drafter_label(kind).to_owned()
+        });
+        if c.default {
+            r.notes.push(t(lang, "auto").into_owned());
+        }
+        rows.push(r);
+    }
+    rows.extend(files.known_drafters.iter().map(|k| known_drafter_row(state, k)));
+    rows
+}
+
+/// Opens `repo` (`org/name`, `@revision`) in the right pane.
+pub(super) fn open_repo(state: &mut AppState, repo: &str) {
+    let endpoint = active_hub_endpoint(state);
+    if let Some(spec) = parse_hub_spec(repo, Some(&endpoint)) {
+        open_hub_repo(state, spec);
+    }
+}
+
+fn ask_files(state: &mut AppState, repo_spec: String) {
+    let seq = state.next_request_seq();
+    state.model.repo_seq = seq;
+    state.model.repo_loading = true;
+    state.model.repo_error = None;
+    state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
 }
 
 // ============================================================================
 // Worker Dispatch & State Synchronization Helpers
 // ============================================================================
+
+/// Keeps the browser asking: the Hub's address, the first page, what was typed, and a repository
+/// to show before one is chosen.
+pub(super) fn sync(ui: &mut Ui<'_>, state: &mut AppState) {
+    sync_hub_local_state(state);
+    if state.offline {
+        return;
+    }
+    let now = ui.elapsed();
+    let (config, search) = HUB_UI.with(|cell| {
+        let mut local = cell.borrow_mut();
+        let config = !local.hub_config_requested && state.model.hub_config.is_none();
+        local.hub_config_requested |= config;
+        let first = !local.initial_search_sent && state.model.hub_results.is_none();
+        let rested = local.typed_at.map(|at| now.saturating_sub(at));
+        if let Some(rest) = rested.filter(|r| *r < TYPING_REST) {
+            ui.request_repaint_after(TYPING_REST - rest);
+        }
+        (config, first || rested.is_some_and(|r| r >= TYPING_REST))
+    });
+    if config {
+        state.send_cmd(WorkerCommand::GetHubConfig);
+    }
+    if search {
+        search_hub(state, 0);
+    }
+    if state.model.selected_repo.is_none()
+        && let Some(found) = &state.model.hub_results
+    {
+        let served = state
+            .telemetry
+            .as_ref()
+            .and_then(|tm| tm.load.loaded.as_ref())
+            .filter(|w| parse_hub_spec(&w.model, None).is_some())
+            .map(|w| w.model.clone());
+        let first = || found.models.iter().find(|m| m.runs != Some(false)).map(|m| m.id.clone());
+        if let Some(repo) = served.or_else(first) {
+            open_repo(state, &repo);
+        }
+    }
+}
 
 fn sync_hub_local_state(state: &mut AppState) {
     let mut refresh_after_endpoint_change = false;
@@ -3031,11 +1288,9 @@ fn sync_hub_local_state(state: &mut AppState) {
             local.hub_config_requested = false;
             local.last_endpoint_seen = None;
             local.initial_search_sent = false;
-            local.accumulated_models.clear();
             local.accumulated_loras.clear();
             local.lora_next_cursor = None;
             local.initial_lora_key = None;
-            local.appending_search = false;
             local.appending_loras = false;
         }
 
@@ -3045,33 +1300,13 @@ fn sync_hub_local_state(state: &mut AppState) {
                 Some(prev) if prev != cfg.endpoint => {
                     local.last_endpoint_seen = Some(cfg.endpoint.clone());
                     refresh_after_endpoint_change = true;
+                    state.model.hub_endpoint_open = false;
                     refresh_repo_after_endpoint_change = state.model.selected_repo.clone();
                 }
                 None => {
                     local.last_endpoint_seen = Some(cfg.endpoint.clone());
                 }
                 _ => {}
-            }
-        }
-
-        // Sync completed Hub search responses into accumulated list (supporting Load more).
-        if !state.model.hub_searching
-            && let Some(ref resp) = state.model.hub_results
-        {
-            if state.model.hub_search_seq != local.last_search_seq_applied {
-                local.last_search_seq_applied = state.model.hub_search_seq;
-                if local.appending_search {
-                    for item in &resp.models {
-                        if !local.accumulated_models.iter().any(|x| x.id == item.id) {
-                            local.accumulated_models.push(item.clone());
-                        }
-                    }
-                    local.appending_search = false;
-                } else {
-                    local.accumulated_models = resp.models.clone();
-                }
-            } else if local.accumulated_models.is_empty() && !resp.models.is_empty() {
-                local.accumulated_models = resp.models.clone();
             }
         }
 
@@ -3099,13 +1334,9 @@ fn sync_hub_local_state(state: &mut AppState) {
     });
 
     if refresh_after_endpoint_change {
-        trigger_hub_search(state, false);
+        search_hub(state, 0);
         if let Some(repo_spec) = refresh_repo_after_endpoint_change {
-            let seq = state.next_request_seq();
-            state.model.repo_seq = seq;
-            state.model.repo_loading = true;
-            state.model.repo_error = None;
-            state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
+            ask_files(state, repo_spec);
         }
     }
 }
@@ -3146,46 +1377,16 @@ fn sync_lora_local_state(state: &mut AppState) {
     });
 }
 
-fn ensure_initial_hub_browse(state: &mut AppState) {
-    let should_trigger = HUB_UI.with(|cell| {
-        let mut local = cell.borrow_mut();
-        if !local.initial_search_sent
-            && state.model.hub_results.is_none()
-            && !state.model.hub_searching
-            && !state.offline
-        {
-            local.initial_search_sent = true;
-            true
-        } else {
-            false
-        }
-    });
-    if should_trigger {
-        trigger_hub_search(state, false);
-    }
-}
-
-fn trigger_hub_search(state: &mut AppState, append_more: bool) {
+/// Asks for page `page` of the search as it stands; the pages before it were seen.
+fn search_hub(state: &mut AppState, page: usize) {
     let endpoint = active_hub_endpoint(state);
-    let cursor = if append_more {
-        let next = state
-            .model
-            .hub_results
-            .as_ref()
-            .and_then(|r| r.next_cursor.clone())
-            .unwrap_or_default();
-        if next.is_empty() {
-            return;
-        }
-        state.model.hub_page = state.model.hub_page.saturating_add(1);
-        state.model.hub_cursors.push(next.clone());
-        next
-    } else {
-        state.model.hub_page = 0;
-        state.model.hub_cursors.clear();
-        state.model.hub_cursors.push(String::new());
-        String::new()
+    if page == 0 {
+        state.model.hub_cursors = vec![String::new()];
+    }
+    let Some(cursor) = state.model.hub_cursors.get(page).cloned() else {
+        return;
     };
+    state.model.hub_page = page;
 
     let raw_q = state.model.hub_query.trim();
     let query = match parse_hub_spec(raw_q, Some(&endpoint)) {
@@ -3211,7 +1412,7 @@ fn trigger_hub_search(state: &mut AppState, append_more: bool) {
     HUB_UI.with(|cell| {
         let mut local = cell.borrow_mut();
         local.initial_search_sent = true;
-        local.appending_search = append_more;
+        local.typed_at = None;
     });
 
     state.send_cmd(WorkerCommand::HubSearch {
@@ -3226,21 +1427,17 @@ fn trigger_hub_search(state: &mut AppState, append_more: bool) {
 
 fn open_hub_repo(state: &mut AppState, spec: ParsedHubSpec) {
     let repo_spec = spec.repo_spec();
-    let seq = state.next_request_seq();
     state.model.selected_repo = Some(repo_spec.clone());
     state.model.selected_file = None;
     state.model.selected_drafter_companion = None;
     state.model.selected_vision_companion = None;
-    state.model.repo_seq = seq;
-    state.model.repo_loading = true;
-    state.model.repo_error = None;
     state.model.repo_files = None;
 
     HUB_UI.with(|cell| {
         cell.borrow_mut().pending_quant_select = spec.quant;
     });
 
-    state.send_cmd(WorkerCommand::HubFiles { seq, repo_spec });
+    ask_files(state, repo_spec);
 }
 
 fn trigger_lora_search(state: &mut AppState, append_more: bool) {
@@ -3510,7 +1707,7 @@ pub fn drafter_label(kind: &str) -> &str {
     }
 }
 
-fn is_file_drafter_kind(kind: &str) -> bool {
+pub(super) fn is_file_drafter_kind(kind: &str) -> bool {
     FILE_DRAFTER_KINDS
         .iter()
         .any(|k| k.eq_ignore_ascii_case(kind.trim()))
@@ -3577,7 +1774,7 @@ pub fn compute_fit_badge(
         return FitBadge {
             level: FitLevel::Good,
             label: "Fits".to_owned(),
-            summary: format!("Loaded: {used_s} / {budget_s} GiB"),
+            summary: format!("{used_s} / {budget_s} GiB VRAM"),
             detail: format!("Loaded: {used_s} of {budget_s} GiB GPU memory budget."),
         };
     }
@@ -3647,7 +1844,7 @@ pub fn compute_fit_badge(
                     level: FitLevel::Danger,
                     label: "Too big".to_owned(),
                     summary: format!(
-                        "{} GB GPU · {} GB RAM needed",
+                        "{} GB GPU + {} GB RAM",
                         gb(f.gpu_bytes),
                         gb(f.host_bytes)
                     ),
@@ -3702,7 +1899,7 @@ pub fn compute_fit_badge(
                 level: FitLevel::Warning,
                 label: "Fits with RAM".to_owned(),
                 summary: format!(
-                    "{} GB > {} GiB VRAM (uses RAM)",
+                    "{} GB > {} GiB VRAM",
                     gb(size),
                     gib_of(budget)
                 ),
@@ -3933,16 +2130,6 @@ pub fn build_load_want(
     }
 }
 
-fn repo_kind_badge(item: &HubSearchItem) -> (&'static str, Tone) {
-    if item.drafter {
-        ("Drafter", Tone::Success)
-    } else if item.id.to_ascii_lowercase().contains("flyx") {
-        (".flyx", Tone::Accent)
-    } else {
-        ("GGUF", Tone::Neutral)
-    }
-}
-
 fn active_hub_endpoint(state: &AppState) -> String {
     state
         .model
@@ -4060,6 +2247,7 @@ fn match_repo_quant(files: &HubRepoFiles, want_quant: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::api::types::{DeviceStats, MemoryInfo, SystemInfo};
+    use crate::api::{HubCompanionFile, HubFlyxTier, HubGgufFile, KnownDrafter};
 
     #[test]
     fn parses_hub_repo_specs_and_urls() {

@@ -13,6 +13,15 @@ export default {
     // The model page.
 
     // The model library.
+    "On this PC": "本机",
+    "Search": "搜索",
+    "All architectures": "全部架构",
+    "too big": "放不下",
+    "Browse Hugging Face": "浏览 Hugging Face",
+    "Open its folder": "打开所在文件夹",
+    "All folders": "全部文件夹",
+    "Hugging Face cache": "Hugging Face 缓存",
+    "Hugging Face is off: HF_HUB_OFFLINE is set.": "Hugging Face 已关闭：设置了 HF_HUB_OFFLINE。",
 
     // The chat.
 

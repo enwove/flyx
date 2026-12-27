@@ -13,6 +13,15 @@ export default {
     // The model page.
 
     // The model library.
+    "On this PC": "이 PC",
+    "Search": "검색",
+    "All architectures": "모든 아키텍처",
+    "too big": "너무 큼",
+    "Browse Hugging Face": "Hugging Face 둘러보기",
+    "Open its folder": "폴더 열기",
+    "All folders": "모든 폴더",
+    "Hugging Face cache": "Hugging Face 캐시",
+    "Hugging Face is off: HF_HUB_OFFLINE is set.": "Hugging Face가 꺼져 있습니다: HF_HUB_OFFLINE이 설정되어 있습니다.",
 
     // The chat.
 

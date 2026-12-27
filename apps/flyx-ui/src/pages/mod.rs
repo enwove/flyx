@@ -8,6 +8,7 @@ pub mod integration;
 pub mod logs;
 pub mod model;
 pub mod model_hub;
+pub mod model_library;
 pub mod overview;
 pub mod requests;
 pub mod settings;
