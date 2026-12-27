@@ -8,7 +8,7 @@ use crate::api::worker::RequestSeq;
 use crate::components::kit::{self, Tone};
 use crate::format::compact_count;
 use crate::i18n::Lang;
-use crate::pages::model_hub::{active_hub_endpoint, active_model_spec, parse_hub_spec};
+use super::hub::{active_hub_endpoint, active_model_spec, parse_hub_spec};
 
 /// The adapters Hugging Face lists for a base model, gathered page by page.
 #[derive(Debug, Default)]

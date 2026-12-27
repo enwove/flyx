@@ -46,6 +46,15 @@ export default {
     "Load more": "さらに読み込む",
 
     // The model library.
+    "On this PC": "この PC",
+    "Search": "検索",
+    "All architectures": "すべてのアーキテクチャ",
+    "too big": "収まらない",
+    "Browse Hugging Face": "Hugging Face を見る",
+    "Open its folder": "フォルダを開く",
+    "All folders": "すべてのフォルダ",
+    "Hugging Face cache": "Hugging Face キャッシュ",
+    "Hugging Face is off: HF_HUB_OFFLINE is set.": "Hugging Face はオフです：HF_HUB_OFFLINE が設定されています。",
 
     // The chat.
     "What can I help with?": "何をお手伝いしましょうか？", "Parameters": "パラメータ", "Optional": "任意", "Temperature": "温度", "Presence penalty": "存在ペナルティ",
