@@ -2969,10 +2969,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
   check_stage(FLYX_KV_FP8, "", "fp8+auto");
   check_stage(FLYX_KV_FP8, ",qsa_host_store=q4_0", "fp8+q4_0");
 
-  // Wave 106a Bug #1 regression: hosted-QSA prefill with 17 <= R <= 511 (R=17, 24) past (keep + 1) * group - 1 on a
-  // model with Q8-input attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from
-  // kQsaCacheTile=8 tiling, must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with
-  // default hc_wide16 must match qsa_host=0 bit-for-bit.
+  // Hosted-QSA prefill in passes of more than 16 rows (R=17, 24) past (keep + 1) * group - 1 on a model with Q8-input
+  // attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from kQsaCacheTile=8 tiling,
+  // must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with default hc_wide16 must match
+  // qsa_host=0 bit-for-bit.
   if (fused) {
     const std::string q8_model = dir + "/qwen4_35b_q8.gguf";
     for (int stage_flag : {0, 1}) {
@@ -3037,7 +3037,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
     }
   }
 
-  // Wave 106a Bug #2 regression: hosted-QSA forward_layer_major (sub_rows=128, R=384 > exact_window=8, 3 sub-passes)
+  // Hosted-QSA forward_layer_major (sub_rows=128, R=384 > exact_window=8, 3 sub-passes)
   // must join s->qsa_side.st before sub-pass j+1 writes the ring or fetches host_k/host_v, matching forward_nodes
   // (sub_rows=0) across both qsa_host_store=q4_0 and qsa_host_store=exact with qsa_window=4.
   {

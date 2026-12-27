@@ -783,7 +783,7 @@ void test_sparse_index_prefill_tc() {
   }
   test_qsa_prefill_tc_cols_bits();
 
-  // Wave 6A+7C+11B: 8-query BlockUnion + native FP8 m16n8k32 MMA prefill attention (n >= 128, HD=256, FP8, G<=8,
+  // 8-query BlockUnion + native FP8 m16n8k32 MMA prefill attention (n >= 128, HD=256, FP8, G<=8,
   // group=4), exercising full 8-row CTAs and a partial 4-row tail CTA (R = 140), gated and ungated, vs exact FP32.
   for (const bool gated : {true, false}) {
     constexpr int nh = 16, nkv = 2, hd = 256, RU = 140, keep_u = 64;
@@ -1652,10 +1652,10 @@ void test_qsa_decode_tc() {
       CK(cudaFree(mem_ref));
     }
   }
-  // Tiled prompt-pass Q8 output layout (Wave 106a Bug #1 regression):
-  // Hosted-QSA prefill tiles in chunks of kQsaCacheTile=8 for 17 <= R <= 511.  Passing total_rows=R must select pass
-  // layout (o.q8_sums == nullptr) and match blocks_stage(..., q8=true) bit-for-bit across all tiles; omitting
-  // total_rows on a <=16-row tile must still refuse with std::invalid_argument.
+  // Tiled prompt-pass Q8 output layout:
+  // Hosted-QSA prefill tiles in chunks of kQsaCacheTile=8 in passes of more than 16 rows.  Passing total_rows=R must
+  // select pass layout (o.q8_sums == nullptr) and match blocks_stage(..., q8=true) bit-for-bit across all tiles;
+  // omitting total_rows on a <=16-row tile must still refuse with std::invalid_argument.
   {
     constexpr int GR = 4, keep = 8, base = 96, nkv = 2;
     for (int R : {17, 24}) {
@@ -7008,7 +7008,7 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     expect("a row's output does not depend on the pass end", down(s.out, size_t(n1) * vd),
            Vec(out1.begin(), out1.begin() + size_t(n1) * vd), 0);
   }
-  // Wave 5D+6B+11B: warp-local bf16 q/k/v -> bf16 o scan (gdn_chunk_all16) and bf16 gated norm + Q8 staging
+  // Warp-local bf16 q/k/v -> bf16 o scan (gdn_chunk_all16) and bf16 gated norm + Q8 staging
   // (gdn_gated_norm_split_o16) against float64 reference.
   {
     GdnBufs bfa = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), d);
@@ -7605,7 +7605,7 @@ void test_hc_prefill_tma_mix() {
       CK(cudaFree(p));
   }
 
-  // Wave 3+5D+9A+11A+11B: bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 vectorized k_hc_row16v + wide_copy,
+  // bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 vectorized k_hc_row16v + wide_copy,
   // hc_widen_bf16, gemm_q8_0_tma_hc_mix_wide16 with STAGE_Q8 both writing x and skipping dead x) vs float64.
   for (const int H : {128, 2048}) {
     const int streams = 4, rank = 256, W = streams * H, rows = 65;
@@ -7698,9 +7698,9 @@ void test_hc_prefill_tma_mix() {
       CK(cudaFree(p));
   }
 
-  // Gate 1 tests for Wave 12A/12B/13A/13B per-row INT8 prefill kernels against float64 references.
+  // Gate 1 tests for the per-row INT8 prefill kernels against float64 references.
   if (gemm_i8_row_tma_supported()) {
-    seed("i8_row_tma_wave12_13");
+    seed("i8_row_prefill");
     // 1. gemm_i8_row_tma (tile 128 vs 64, accumulate false/true) & gemm_i8_row_tma_bf16 + quant/repack
     {
       const int M = 131, N = 263, K = 192;
@@ -8017,7 +8017,7 @@ void test_hc_prefill_tma_mix() {
         CK(cudaFree(p));
     }
 
-    // 4. Wave 13B: gdn_gated_norm_split_o16_row_i8 (nv=32, dv=128, both sigmoid and silu)
+    // 4. gdn_gated_norm_split_o16_row_i8 (nv=32, dv=128, both sigmoid and silu)
     for (bool sig : {false, true}) {
       const GdnDims gd{16, 32, 128, 128, 4, 0, sig};
       const int rows = 33, vd = gd.nv * gd.dv, ld_z = vd + 64;

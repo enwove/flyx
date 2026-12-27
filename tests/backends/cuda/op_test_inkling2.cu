@@ -9745,7 +9745,7 @@ void test_moe_prompt_fast() {
     }
   }
 
-  // Wave 7B+9B: the fused tensor-core router of 129 to 512 experts (the 32-row k_moe_route_pass<256> at R=257 and the
+  // The fused tensor-core router of 129 to 512 experts (the 32-row k_moe_route_pass<256> at R=257 and the
   // 64-row k_moe_route_pass256_x64 at R=520; k_moe_route_pass<512> at 384 and 512 experts) against the bf16 GEMM then
   // moe_route (k_moe_route_512), and against float64: the GEMM's logits against float64 sums of the same bf16 values,
   // and the routing of those float32 logits against ops::moe_route on them.

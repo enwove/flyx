@@ -477,8 +477,8 @@ __device__ __forceinline__ void lora_dot_dispatch(int g, const float* u, int ldu
   lora_dot_rows<1, RT>(u, ldu, u_col, b_row, rank, scale, r0, nr, out);
 }
 
-// Pair-oriented LoRA addition seam (Wave 159 future-proofing): adds gate and/or up adapter products to one pair of
-// outputs (i, and i + 1 when `two`) across `nr` rows (r0 .. r0 + nr - 1), matching k_lora_up<G> to 0 ULP.
+// Pair-oriented LoRA addition: adds gate and/or up adapter products to one pair of outputs (i, and i + 1 when `two`)
+// across `nr` rows (r0 .. r0 + nr - 1), matching k_lora_up<G> to 0 ULP.
 template <int MAX_G, int RT>
 __device__ __forceinline__ void adapt_pair(const LoraGlu& lg, int g_gate, int g_up, int r0, int nr, int i, bool two,
                                            float (&g0)[RT], float (&g1)[RT], float (&u0)[RT], float (&u1)[RT]) {

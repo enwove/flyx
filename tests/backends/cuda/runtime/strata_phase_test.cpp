@@ -48,7 +48,7 @@ void auto_switch_past_context_reads_exact() {
   }
 }
 
-// The Wave 81 case: plain decoding left the paged copies unbound, DFlash2's bytes tipped the planner's choice into
+// Plain decoding left the paged copies unbound, DFlash2's bytes tipped the planner's choice into
 // binding them.  The sequence's facts are otherwise the same, and so is every round's read.
 void drafter_placement_changes_no_read() {
   StrataPhaseFacts plain;
