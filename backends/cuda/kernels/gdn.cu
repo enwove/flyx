@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/gdn.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -1484,12 +1485,16 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
 // the head's q and k conv, its normalisation, k . q and the gates, which every block of the cluster repeats, are made
 // once by part 0 into shared memory; part b's gated-norm sum of squares lands in spart[b], and each warp adds the
 // parts in lane order as the cluster's warps add map_shared_rank(&spart, lane).  dv <= kGdnRoundParts * kGdnJB.
+// A release build has it in the code below sm_90 alone (gdn_round_nocluster_compiled).
 constexpr int kGdnRoundParts = 4;
 template <int DK, int CK, int RT>
 __global__ void __launch_bounds__(128 * kGdnRoundParts)
     k_gdn_round_nocluster(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
                           size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, const float* gw,
                           float eps, GdnBufs bufs, const DevParams* P, int rows, Out y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && !FLYX_TUNE_CANDIDATES
+  __trap();
+#else
   constexpr int NB = kGdnRoundParts, JW = NB * kGdnJB;
   __shared__ __align__(16) float sq[RT][DK], sk[RT][DK];
   __shared__ float sv[RT][JW], so[RT][JW], sbeta[RT], sg[RT], skq[RT];
@@ -1609,6 +1614,7 @@ __global__ void __launch_bounds__(128 * kGdnRoundParts)
       put<true>(y, at, at, o[i] * inv * gate_w * sz);
     }
   }
+#endif
 }
 
 // ---- Mamba-2 (FLYX_GDN_RULE_SSM) fused decode rounds -----------------------------------------
@@ -2234,6 +2240,35 @@ namespace {
 // same bits), for heads of up to kGdnRoundParts * kGdnJB values.
 bool gdn_round_clustered(const KernelOptions& opt) { return opt.gdn_round_cluster && sm90_or_newer(); }
 
+template <int N>
+using IntC = std::integral_constant<int, N>;
+
+// The shapes a round's one kernel is compiled for: keys (a Mamba-2 state) of dk values, a conv of ck taps (0: any
+// number but 4).  A release build has the released models' alone, 128 and 4; another shape's rounds take the separate
+// kernels there: the same bits.
+constexpr bool round_shape_compiled(int dk, int ck) { return FLYX_TUNE_CANDIDATES || (dk == 128 && ck == 4); }
+
+// Calls launch(IntC<DK>, IntC<CK>) for the block's shape; false, and no call, where no round kernel is compiled for it.
+template <class F>
+bool with_round_shape(const GdnDims& d, F&& launch) {
+  const auto at = [&](auto dk, auto ck) {
+    if constexpr (round_shape_compiled(decltype(dk)::value, decltype(ck)::value)) {
+      launch(dk, ck);
+      return true;
+    } else {
+      return false;
+    }
+  };
+  const auto of = [&](auto dk) { return d.ck == 4 ? at(dk, IntC<4>{}) : at(dk, IntC<0>{}); };
+  switch (d.dk) {
+    case 16: return of(IntC<16>{});
+    case 32: return of(IntC<32>{});
+    case 64: return of(IntC<64>{});
+    case 128: return of(IntC<128>{});
+    default: return false;
+  }
+}
+
 // The gated delta products k_gdp_round is compiled for: three updates a row, keys of 128, heads of 33 to 64 values, a
 // conv of 4 taps (NemoChonk's); the gate before or after the norm, a norm weight a head or one; rounds of up to
 // kGdpRows rows (an instance for one row, one for the rest).  The others' rounds take the separate kernels.
@@ -2242,14 +2277,25 @@ bool gdp_round_takes(const GdnDims& d) {
   return d.updates == kGdpUpdates && d.dk == kGdpDK && ceil_div(d.dv, 32) == kGdpParts && d.ck == kGdpCK;
 }
 
+}  // namespace
+
+bool gdn_round_shape_compiled(const GdnDims& d) {
+  return (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && round_shape_compiled(d.dk, d.ck);
+}
+
+bool gdn_round_nocluster_compiled() { return FLYX_TUNE_CANDIDATES || !sm90_or_newer(); }
+
+bool ssm_round_parts_compiled(int dv) { return FLYX_TUNE_CANDIDATES || dv == 64; }
+
+namespace {
 bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S, size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
   const int max_rows = std::min(kGdnRoundRows, gdn_round_max_rows(opt.tuning, d.nv));
   const int max_dv = (gdn_round_clustered(opt) ? 8 : kGdnRoundParts) * kGdnJB;
   const bool on = opt.gdn_round && !d.ssm && aligned && rows >= 1 && d.nk > 0 && d.nv % d.nk == 0;
   if (d.updates > 1) return on && rows <= kGdpRows && gdp_round_takes(d);  // more: the separate kernels' warps
-  return on && rows <= max_rows &&
-         (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= max_dv && d.ck >= 1 && d.ck <= 8 &&
+  return on && rows <= max_rows && gdn_round_shape_compiled(d) &&
+         (gdn_round_clustered(opt) || gdn_round_nocluster_compiled()) && d.dv <= max_dv && d.ck >= 1 && d.ck <= 8 &&
          !d.gate_first && !d.norm_per_head;
 }
 
@@ -2257,6 +2303,7 @@ bool ssm_round_cluster_supported(const KernelOptions& opt, const GdnDims& d, int
                                  size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
   if (!opt.gdn_round || !gdn_round_clustered(opt) || !d.ssm || !ssm_takes(d) || !aligned) return false;
+  if (!gdn_round_shape_compiled(d) || !ssm_round_parts_compiled(d.dv)) return false;
   if (rows < 1 || rows > kSsmRoundRows) return false;
   const int cs = d.nv / d.nk;
   const int glen = cs * d.dv;
@@ -2284,18 +2331,21 @@ void launch_ssm_round(const GdnDims& d, cudaStream_t st, Args... args) {
   if (err != cudaSuccess) throw std::runtime_error(std::string("k_ssm_round: ") + cudaGetErrorString(err));
 }
 
-template <int DK, int MAX_PARTS, class... Args>
-void launch_ssm_round_shape(const GdnDims& d, int rows, bool is_tree, cudaStream_t st, Args... args) {
-  if (is_tree) {
-    if (d.ck == 4) launch_ssm_round<DK, 4, kSsmRoundRows, MAX_PARTS, true>(d, st, args...);
-    else launch_ssm_round<DK, 0, kSsmRoundRows, MAX_PARTS, true>(d, st, args...);
-  } else if (rows <= kSsmRoundFew) {
-    if (d.ck == 4) launch_ssm_round<DK, 4, kSsmRoundFew, MAX_PARTS, false>(d, st, args...);
-    else launch_ssm_round<DK, 0, kSsmRoundFew, MAX_PARTS, false>(d, st, args...);
-  } else {
-    if (d.ck == 4) launch_ssm_round<DK, 4, kSsmRoundRows, MAX_PARTS, false>(d, st, args...);
-    else launch_ssm_round<DK, 0, kSsmRoundRows, MAX_PARTS, false>(d, st, args...);
+template <int DK, int CK, int MAX_PARTS, class... Args>
+void launch_ssm_round_rows(const GdnDims& d, int rows, bool is_tree, cudaStream_t st, Args... args) {
+  if (is_tree) launch_ssm_round<DK, CK, kSsmRoundRows, MAX_PARTS, true>(d, st, args...);
+  else if (rows <= kSsmRoundFew) launch_ssm_round<DK, CK, kSsmRoundFew, MAX_PARTS, false>(d, st, args...);
+  else launch_ssm_round<DK, CK, kSsmRoundRows, MAX_PARTS, false>(d, st, args...);
+}
+
+// By the parts of 32 values of a head (ssm_round_parts_compiled).
+template <int DK, int CK, class... Args>
+void launch_ssm_round_shape(const GdnDims& d, Args... args) {
+  if constexpr (FLYX_TUNE_CANDIDATES) {
+    if (d.dv == 32) return launch_ssm_round_rows<DK, CK, 1>(d, args...);
+    if (d.dv > 64) return launch_ssm_round_rows<DK, CK, 4>(d, args...);
   }
+  launch_ssm_round_rows<DK, CK, 2>(d, args...);
 }
 
 template <int DK, int CK, int RT, bool TREE, class... Args>
@@ -2305,6 +2355,13 @@ void launch_ssm_round_recur(const GdnDims& d, const Launch& L, Args... args) {
   Launch l = L;
   l.opt = &o;
   launch_dependent(k_ssm_round_recur<DK, CK, RT, TREE>, dim3(d.nv, ceil_div(d.dv, kGdnJB)), dim3(128), l, args...);
+}
+
+template <int DK, int CK, class... Args>
+void launch_ssm_round_recur_rows(int rows, bool is_tree, const GdnDims& d, const Launch& L, Args... args) {
+  if (is_tree) launch_ssm_round_recur<DK, CK, kSsmRoundRows, true>(d, L, args...);
+  else if (rows <= kSsmRoundFew) launch_ssm_round_recur<DK, CK, kSsmRoundFew, false>(d, L, args...);
+  else launch_ssm_round_recur<DK, CK, kSsmRoundRows, false>(d, L, args...);
 }
 }  // namespace
 
@@ -2340,17 +2397,6 @@ void launch_gdn_round_nocluster(const GdnDims& d, const Launch& L, Args... args)
   launch_dependent(k_gdn_round_nocluster<DK, CK, RT>, dim3(d.nv), dim3(128 * ceil_div(d.dv, kGdnJB)), l, args...);
 }
 
-template <int DK, int RT, class... Args>
-void launch_gdn_round_ck(const GdnDims& d, const Launch& L, Args... args) {
-  if (gdn_round_clustered(opts(L))) {
-    if (d.ck == 4) launch_gdn_round<DK, 4, RT>(d, L.st, args...);
-    else launch_gdn_round<DK, 0, RT>(d, L.st, args...);
-  } else {
-    if (d.ck == 4) launch_gdn_round_nocluster<DK, 4, RT>(d, L, args...);
-    else launch_gdn_round_nocluster<DK, 0, RT>(d, L, args...);
-  }
-}
-
 // One CTA a value head, a programmatic dependent of the input projection as the gated delta net's round is.
 template <int RT, class... Args>
 void launch_gdp_round(const GdnDims& d, const Launch& L, Args... args) {
@@ -2363,12 +2409,13 @@ void launch_gdp_round(const GdnDims& d, const Launch& L, Args... args) {
 }
 
 // The instance of RT = rows (1 <= rows <= kGdnRoundRows).
-template <int DK, int RT = 1, class... Args>
+template <int DK, int CK, int RT = 1, class... Args>
 void launch_gdn_round_rows(int rows, const GdnDims& d, const Launch& L, Args... args) {
   if constexpr (RT < kGdnRoundRows) {
-    if (rows > RT) return launch_gdn_round_rows<DK, RT + 1>(rows, d, L, args...);
+    if (rows > RT) return launch_gdn_round_rows<DK, CK, RT + 1>(rows, d, L, args...);
   }
-  launch_gdn_round_ck<DK, RT>(d, L, args...);
+  if (gdn_round_clustered(opts(L))) launch_gdn_round<DK, CK, RT>(d, L.st, args...);
+  else launch_gdn_round_nocluster<DK, CK, RT>(d, L, args...);
 }
 
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8, bool tree) {
@@ -2385,29 +2432,12 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
   Out out = y ? Out{y, nullptr, nullptr}
               : split_out_slice(L, total_rows > 0 ? total_rows : rows, row_offset, bufs.d.nv * bufs.d.dv, q8);
   if (!y) out.also = also;
-  if (bufs.d.ssm) {
-    const int parts = bufs.d.dv >> 5;
-    auto launch_ssm = [&](auto dk) {
-      constexpr int DK = decltype(dk)::value;
-      if (parts == 1)
-        launch_ssm_round_shape<DK, 1>(bufs.d, rows, tree != nullptr, L.st, proj, ld, conv_w, win, win_stride, S,
-                                      s_stride, next_sel, A_log, dt_bias, gw, eps, bufs, P, rows, out, tree);
-      else if (parts == 2)
-        launch_ssm_round_shape<DK, 2>(bufs.d, rows, tree != nullptr, L.st, proj, ld, conv_w, win, win_stride, S,
-                                      s_stride, next_sel, A_log, dt_bias, gw, eps, bufs, P, rows, out, tree);
-      else
-        launch_ssm_round_shape<DK, 4>(bufs.d, rows, tree != nullptr, L.st, proj, ld, conv_w, win, win_stride, S,
-                                      s_stride, next_sel, A_log, dt_bias, gw, eps, bufs, P, rows, out, tree);
-      return true;
-    };
-    switch (bufs.d.dk) {
-      case 16: return launch_ssm(std::integral_constant<int, 16>{});
-      case 32: return launch_ssm(std::integral_constant<int, 32>{});
-      case 64: return launch_ssm(std::integral_constant<int, 64>{});
-      case 128: return launch_ssm(std::integral_constant<int, 128>{});
-      default: return false;
-    }
-  }
+  if (bufs.d.ssm)
+    return with_round_shape(bufs.d, [&](auto dk, auto ck) {
+      launch_ssm_round_shape<decltype(dk)::value, decltype(ck)::value>(
+          bufs.d, rows, tree != nullptr, L.st, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias,
+          gw, eps, bufs, P, rows, out, tree);
+    });
   if (bufs.d.updates > 1) {
     auto gdp = [&](auto rt) {
       launch_gdp_round<decltype(rt)::value>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log,
@@ -2417,65 +2447,29 @@ bool gdn_round(const float* proj, int ld, const float* conv_w, float* win, size_
     if (rows == 1) return gdp(std::integral_constant<int, 1>{});
     return gdp(std::integral_constant<int, kGdpRows>{});
   }
-  auto launch = [&](auto dk) {
-    constexpr int DK = decltype(dk)::value;
-    launch_gdn_round_rows<DK>(rows, bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias,
-                              gw, eps, bufs, P, rows, out);
-    return true;
-  };
-  switch (bufs.d.dk) {
-    case 16: return launch(std::integral_constant<int, 16>{});
-    case 32: return launch(std::integral_constant<int, 32>{});
-    case 64: return launch(std::integral_constant<int, 64>{});
-    case 128: return launch(std::integral_constant<int, 128>{});
-    default: return false;
-  }
+  return with_round_shape(bufs.d, [&](auto dk, auto ck) {
+    launch_gdn_round_rows<decltype(dk)::value, decltype(ck)::value>(rows, bufs.d, L, proj, ld, conv_w, win, win_stride,
+                                                                    S, s_stride, next_sel, A_log, dt_bias, gw, eps,
+                                                                    bufs, P, rows, out);
+  });
 }
 
 bool ssm_round_recur_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool tree,
                           int next_sel) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
-  return opts(L).gdn_round && d.ssm && ssm_takes(d) && aligned && rows >= 1 && rows <= kSsmRoundRows &&
-         !(tree && next_sel >= 0);
+  return opts(L).gdn_round && d.ssm && ssm_takes(d) && gdn_round_shape_compiled(d) && aligned && rows >= 1 &&
+         rows <= kSsmRoundRows && !(tree && next_sel >= 0);
 }
 
 bool ssm_round_recur(const float* proj, int ld, const float* conv_w, float* win, size_t win_stride, float* S,
                      size_t s_stride, int next_sel, const float* A_log, const float* dt_bias, GdnBufs bufs,
                      const DevParams* P, float* out, int rows, const Launch& L, const TreeRows* tree) {
   if (!ssm_round_recur_fits(bufs.d, rows, S, s_stride, L, tree != nullptr, next_sel)) return false;
-  auto launch = [&](auto dk) {
-    constexpr int DK = decltype(dk)::value;
-    if (tree) {
-      if (bufs.d.ck == 4)
-        launch_ssm_round_recur<DK, 4, kSsmRoundRows, true>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                           next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-      else
-        launch_ssm_round_recur<DK, 0, kSsmRoundRows, true>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                           next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-    } else if (rows <= kSsmRoundFew) {
-      if (bufs.d.ck == 4)
-        launch_ssm_round_recur<DK, 4, kSsmRoundFew, false>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                           next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-      else
-        launch_ssm_round_recur<DK, 0, kSsmRoundFew, false>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                           next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-    } else {
-      if (bufs.d.ck == 4)
-        launch_ssm_round_recur<DK, 4, kSsmRoundRows, false>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                            next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-      else
-        launch_ssm_round_recur<DK, 0, kSsmRoundRows, false>(bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride,
-                                                            next_sel, A_log, dt_bias, bufs, P, out, rows, tree);
-    }
-    return true;
-  };
-  switch (bufs.d.dk) {
-    case 16: return launch(std::integral_constant<int, 16>{});
-    case 32: return launch(std::integral_constant<int, 32>{});
-    case 64: return launch(std::integral_constant<int, 64>{});
-    case 128: return launch(std::integral_constant<int, 128>{});
-    default: return false;
-  }
+  return with_round_shape(bufs.d, [&](auto dk, auto ck) {
+    launch_ssm_round_recur_rows<decltype(dk)::value, decltype(ck)::value>(
+        rows, tree != nullptr, bufs.d, L, proj, ld, conv_w, win, win_stride, S, s_stride, next_sel, A_log, dt_bias,
+        bufs, P, out, rows, tree);
+  });
 }
 
 void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld_ba, const float* A_log,

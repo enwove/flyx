@@ -570,10 +570,10 @@ int main(int argc, char** argv) {
   cudaDeviceProp p{};
   cudaGetDeviceProperties(&p, 0);
   std::printf("device: %s (sm_%d%d)\n", p.name, p.major, p.minor);
-#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
-  std::printf("a release build (FLYX_TUNE_CANDIDATES off): the GEMM configurations no tuning table gives on this GPU "
-              "are not compiled, and the tests of every configuration skip them\n");
-#endif
+  if (!kEveryKernel)
+    std::printf("a release build (FLYX_TUNE_CANDIDATES off): the GEMM configurations no tuning table gives on this GPU, "
+                "the kernels of measurement options and those of shapes no released model has are not compiled, and "
+                "their tests skip\n");
   if (filtered_test) {
     filtered_test();
     return report_result();

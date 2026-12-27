@@ -3004,7 +3004,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (!strata_supported(nh, nkv, hd, s->kv_bits))
       throw std::runtime_error("strata attention: not compiled for " + std::to_string(nh) + " query heads of " +
                                std::to_string(hd) + " over " + std::to_string(nkv) + " KV heads at " +
-                               std::to_string(s->kv_bits) + " bits");
+                               std::to_string(s->kv_bits) + " bits" + more_shapes());
     nh_most = std::max(nh_most, nh);
     nkv_most = std::max(nkv_most, nkv);
     g_hd_most = std::max(g_hd_most, nh / nkv * hd);

@@ -907,7 +907,8 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
                b.token_budget % b.group_size == 0 && b.index_dim >= a.rot,
            "sparse attention dimensions");
     expect(index_fits(b.index_heads, b.index_dim),
-           "sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most 4096)");
+           std::string("sparse attention indexer wider than its kernels take (dims at most 256; heads x dims at most "
+                       "4096)") + more_shapes());
     a.index_state = state_of(sm.index, b.index_state, "indexer");
     IndexSpec& is = L.model()->states.index.at(size_t(a.index_state));
     expect(is.dim == b.index_dim && (is.group == 0 || is.group == b.group_size),
@@ -933,6 +934,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
       a.ik_norm = layer_norm(L, b.index_k_out);
       // the keys as the indexer rounds them, whatever option index_prec (QSA's) says
       const int prec = b.index_key_bits == 16 ? kIndexFp16 : kIndexFp32;
+      expect(index_prec_fits(prec, true), std::string("a DSA indexer of float32 keys") + more_shapes());
       expect(is.prec < 0 || is.prec == prec, "attention blocks of one indexer state with keys of other bits");
       is.prec = prec;
     } else {

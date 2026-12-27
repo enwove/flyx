@@ -98,12 +98,13 @@ bool attention_head_dim(int hd);
 // attention_rows_mma from attention_rows_mma_from's keys and on the per-head kernel below them.
 bool attention_block_head_dim(int hd);
 // The keys from which attention_split runs a row on the tensor-core rows kernel (attention_rows_mma, where the options
-// turn it on; sliding-window layers at head dim <= 256 switch at min(attention_rows_mma_from(...), 512) active keys per
-// row), by the row's own active key count: rows_mma_from on the shapes the float32 grouped kernel takes with G <= 8; at
-// head dim 512, which none takes, min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross:
-// attention.cu); 0 (every row) on the others (including G = 16 at head dim 128, keeping k_attention_gqa<128, 16, 1>
-// for rows_attention=cores and eliminating wasted k_attention launches on G > 8 sliding-window layers).
-int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd);
+// turn it on), by the row's own active key count: rows_mma_from on the shapes the float32 grouped kernel is compiled
+// for with G <= 8 (in a release build the released models'), or 512 at most in a sliding-window layer (`sliding`) of
+// head dim <= 256, whose fewer keys the per-head kernel takes; at head dim 512, which no grouped kernel takes,
+// min(rows_mma_from, 16384 / nh), the per-head kernel below (where the two cross: attention.cu); 0 (every row) on the
+// others (including G = 16 at head dim 128, keeping k_attention_gqa<128, 16, 1> for rows_attention=cores and
+// eliminating wasted k_attention launches on G > 8 sliding-window layers).
+int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd, bool sliding = false);
 // Whether decode, verification and prefill can read an FP8 cache of this shape.
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd);
 // Whether decode, verification and prefill can read an NVFP4 cache of this shape.
@@ -236,6 +237,8 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
                         float scale, const DevParams* P, float* partial, int splits, const Launch& L, int pos_add,
                         int from, const TreeRows* tree = nullptr, const SplitWindow& sw = SplitWindow{},
                         int window = 0);
+// The head dims it takes on a cache of any format: attention_head_dim's, 32 with -DFLYX_TUNE_CANDIDATES=ON alone.
+bool attention_rows_head_dim(int hd);
 // Measurement override for attention_rows_mma's launch configuration (KernelOptions::rows_mma_cfg, option
 // rows_attention_cfg): -1 "auto" (the GPU table's [[attention_rows]] or default), 0 "default" ({8, 0, 2, 8}),
 // 1..N the named configurations of variants/attention_rows.h (kAttentionRowsConfigs[cfg - 1]).

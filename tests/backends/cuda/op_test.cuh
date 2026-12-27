@@ -17,6 +17,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "ops/ops.h"
 
@@ -32,6 +33,17 @@ using namespace flyx::cuda;
 using Vec = std::vector<double>;
 
 inline int g_fail = 0;
+
+// Whether the build has every kernel (FLYX_TUNE_CANDIDATES).  A release build leaves out those that only measurement
+// options ask for, and those of shapes no released model has: their tests skip there.
+inline constexpr bool kEveryKernel = FLYX_TUNE_CANDIDATES != 0;
+// `fits`: what a kernel's launcher says of a test's shape.  False skips the test, which only a release build may do.
+inline bool kernels_fit(bool fits, const std::string& what) {
+  if (fits) return true;
+  std::printf("  %-4s %s: no kernels in this build\n", kEveryKernel ? "FAIL" : "skip", what.c_str());
+  g_fail += kEveryKernel;
+  return false;
+}
 
 // Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
 bool windows_hosts_gpu();

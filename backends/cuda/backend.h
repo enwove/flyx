@@ -152,7 +152,7 @@ inline void destroy_side(SideStream& s) {
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
 //   gdn_round_cluster=0   that one kernel as one CTA a head, not a cluster of blocks (sm_90 and later; the same bits,
-//                         what GPUs before sm_90 run)
+//                         what GPUs before sm_90 run; in a release build, which has it for them alone, as gdn_round=0)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits;
 //                         NVFP4 weights on both sides, 1..16 rows: gemm_fp4_glu; the same bits)
@@ -177,6 +177,9 @@ inline void destroy_side(SideStream& s) {
 //                         measurement: override k_attention_rows_mma launch bounds and copy stages for FP8 and NVFP4
 //                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
+//                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, strata_scan=cores,
+//                         sc_cluster=4, attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
+//                         are no default's, and a release build refuses them: backend.cpp, with_candidates)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
 //                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
 //                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
@@ -457,14 +460,15 @@ bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* 
 
 // Whether DFlash2 / DSpine's stacked context K/V cache supports a scaled format (FP8 or NVFP4):
 // block_layer and draft_block_rows run attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
-// attention_rows_mma supports FP8 and NVFP4 across head_dim in {32, 64, 128, 256}, G <= 8 * max_warps (64),
+// attention_rows_mma supports FP8 and NVFP4 at attention_rows_head_dim's head dims, G <= 8 * max_warps (64),
 // causal/non-causal, and full-context or sliding-window rings (sink == 0, ring_pad == 0); when window == 0 and
 // rows_mma is off (rows_attention=cores), k_attention_gqa covers kv_fp8_supported / kv_nvfp4_supported shapes.
 inline bool dflash_kv_scaled_supported(const KernelOptions& opt, int nh, int nkv, int hd, int window,
                                        kv_storage::KvFormat fmt) {
   if (fmt == kv_storage::KvFormat::binary16 || opt.attention == kAttnPerHead) return false;
   if (nkv <= 0 || nh < nkv || nh % nkv != 0 || !attention_head_dim(hd)) return false;
-  const bool rows_ok = opt.rows_mma && (nh / nkv) <= 8 * kAttentionRowsDefault.max_warps;
+  const bool rows_ok =
+      opt.rows_mma && attention_rows_head_dim(hd) && (nh / nkv) <= 8 * kAttentionRowsDefault.max_warps;
   if (window > 0) return rows_ok;
   const bool gqa_ok =
       fmt == kv_storage::KvFormat::nvfp4 ? kv_nvfp4_supported(opt, nh, nkv, hd) : kv_fp8_supported(opt, nh, nkv, hd);
@@ -2821,6 +2825,11 @@ void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int row
 // regions/plan.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
+// The end of a refusal of a shape that a release build, which has the kernels of the released models' shapes alone
+// (FLYX_TUNE_CANDIDATES off), may leave out.  tests/CMakeLists.txt skips a tiny model's test by these words.
+inline const char* more_shapes() {
+  return FLYX_TUNE_CANDIDATES ? "" : "; this build has the released models' shapes, -DFLYX_TUNE_CANDIDATES=ON more";
+}
 bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::string* why);
 const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err);
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows);

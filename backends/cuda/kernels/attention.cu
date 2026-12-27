@@ -12,6 +12,7 @@
 #include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -1133,13 +1134,25 @@ void launch_gqa(const float* q, KvRef kv, int nh, int nkv, int rows, bool causal
 }
 
 namespace {
-// The query heads a KV head has that the grouped kernel is compiled for: 1, 2 and 4 at every head dim; 6 (Qwen3.5's
+// The query heads a KV head has whose FP8 and NVFP4 caches a round reads: 1, 2 and 4 at every head dim; 6 (Qwen3.5's
 // 27B: 24 over 4), 8 (Qwen3's 32B: 64 over 8; gpt-oss: 64 over 8 of 64 dims) and 16 (Muse Glimmer 1.5 30B: 32 over 2
-// of 128 dims) at the head dims of real models.
-bool gqa_compiled(int hd, int g) {
+// of 128 dims) at the head dims of real models.  A release build (FLYX_TUNE_CANDIDATES off) has none at head dim 32,
+// which only small test models have: their caches are binary16 there, their rounds the per-head kernel's.
+bool grouped_shape(int hd, int g) {
+  if (hd == 32 && !FLYX_TUNE_CANDIDATES) return false;
   if (g == 1 || g == 2 || g == 4) return attention_head_dim(hd);
   return (g == 6 && (hd == 128 || hd == 256)) || (g == 8 && (hd == 64 || hd == 128 || hd == 256)) ||
          (g == 16 && hd == 128);
+}
+// Those the grouped kernel is compiled for: all of them, but in a release build only the released models' (Qwen3's 2,
+// 4 and 8 of 128 dims, gpt-oss's 8 of 64, Qwen3.5's and Gemma 4's 2, 4, 6 and 8 of 256).  A round of another shape runs
+// on the tensor-core rows kernel at every key count (attention_rows_mma_from: 0), as every shape past 8 query heads a
+// KV head does.
+bool gqa_compiled(int hd, int g) {
+  if (FLYX_TUNE_CANDIDATES) return grouped_shape(hd, g);
+  if (hd == 64) return g == 8;
+  if (hd == 128) return g == 2 || g == 4 || g == 8;
+  return hd == 256 && (g == 2 || g == 4 || g == 6 || g == 8);
 }
 // Head dim 512, which no float32 grouped kernel takes: a round's rows of fewer keys than this go to the per-head
 // kernel, which reads a row's keys once a query head, the others to the tensor-core one, which reads them once a KV
@@ -1147,16 +1160,18 @@ bool gqa_compiled(int hd, int g) {
 // per-head 10-20 us a layer, tensor cores 25-34; they cross near 16384 / nh keys (E2B's 8 heads over one KV head 2.3K,
 // 26B-A4B's 16 over 2 1.1K, 12B's 16 over 4 0.8K, 31B's 32 over 4 0.55K).  The layer's: one for every round.
 int per_head_keys_512(int nh) { return std::max(1, 16384 / std::max(nh, 1)); }
-// Sliding-window layers (hd <= 256): for G <= 8 shapes (where attention_rows_mma_from > 0), below 512 active keys
+// Sliding-window layers (hd <= 256): for G <= 8 shapes (grouped_shape's), below 512 active keys
 // per-head k_attention beats k_attention_rows_mma (narrow windows such as window = 128 stay on k_attention; long
-// windows switch to k_attention_rows_mma at 512).  G > 8 shapes (e.g. G = 16, hd = 128) have base_from == 0 and run
+// windows switch to k_attention_rows_mma at 512).  G > 8 shapes (e.g. G = 16, hd = 128) have a cut of 0 and run
 // k_attention_rows_mma directly at every active key count without launching k_attention.
 constexpr int kSwaRowsMmaFrom = 512;
 }  // namespace
 
-int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd) {
-  if (nkv > 0 && nh % nkv == 0 && nh / nkv <= 8 && gqa_compiled(hd, nh / nkv)) return opt.rows_mma_from;
-  return hd > 256 ? std::min(opt.rows_mma_from, per_head_keys_512(nh)) : 0;
+int attention_rows_mma_from(const KernelOptions& opt, int nh, int nkv, int hd, bool sliding) {
+  if (hd > 256) return std::min(opt.rows_mma_from, per_head_keys_512(nh));
+  if (nkv <= 0 || nh % nkv != 0 || nh / nkv > 8) return 0;
+  if (sliding) return grouped_shape(hd, nh / nkv) ? std::min(opt.rows_mma_from, kSwaRowsMmaFrom) : 0;
+  return gqa_compiled(hd, nh / nkv) ? opt.rows_mma_from : 0;
 }
 
 int round_splits(const KernelOptions& o, int nh, int nkv, int hd) {
@@ -1166,12 +1181,12 @@ int round_splits(const KernelOptions& o, int nh, int nkv, int hd) {
 
 bool kv_fp8_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
   if (opt.attention == kAttnPerHead || nkv <= 0 || nh % nkv != 0) return false;
-  return gqa_compiled(hd, nh / nkv);
+  return grouped_shape(hd, nh / nkv);
 }
 
 bool kv_nvfp4_supported(const KernelOptions& opt, int nh, int nkv, int hd) {
   if (opt.attention == kAttnPerHead || nkv <= 0 || nh % nkv != 0) return false;
-  return gqa_compiled(hd, nh / nkv);
+  return grouped_shape(hd, nh / nkv);
 }
 
 namespace {
@@ -1195,10 +1210,16 @@ bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, 
                                                           partial, splits, st, pos_add, below, tree, sw);     \
     return true;                                                                                              \
   }
+  // gqa_compiled's
+#if FLYX_TUNE_CANDIDATES
   FLYX_GQA(32, 1) FLYX_GQA(32, 2) FLYX_GQA(32, 4)
-  FLYX_GQA(64, 1) FLYX_GQA(64, 2) FLYX_GQA(64, 4) FLYX_GQA(64, 8)
-  FLYX_GQA(128, 1) FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 6) FLYX_GQA(128, 8) FLYX_GQA(128, 16)
-  FLYX_GQA(256, 1) FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8)
+  FLYX_GQA(64, 1) FLYX_GQA(64, 2) FLYX_GQA(64, 4)
+  FLYX_GQA(128, 1) FLYX_GQA(128, 6) FLYX_GQA(128, 16)
+  FLYX_GQA(256, 1)
+#endif
+  FLYX_GQA(64, 8)
+  FLYX_GQA(128, 2) FLYX_GQA(128, 4) FLYX_GQA(128, 8)
+  FLYX_GQA(256, 2) FLYX_GQA(256, 4) FLYX_GQA(256, 6) FLYX_GQA(256, 8)
 #undef FLYX_GQA
   return false;
 }
@@ -1227,8 +1248,8 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
   // A row of `from` active keys or more takes the tensor-core kernel (binary16 and FP8 caches; sliding-window
-  // layers at head dim <= 256 switch at min(attention_rows_mma_from(...), 512) active keys per row so G <= 8 narrow
-  // windows and short prompts stay on per-head k_attention while long windows and G > 8 shapes (base_from == 0) run
+  // layers at head dim <= 256 switch at 512 active keys per row at most so G <= 8 narrow windows and short prompts
+  // stay on per-head k_attention while long windows and G > 8 shapes (attention_rows_mma_from: 0) run
   // k_attention_rows_mma without launching k_attention), the others the float32 ones: by its own active key count, so
   // decoding it alone and verifying it with others take the same kernel.  Both launch only when from > 0 (and only
   // when a row of the window can reach `from`); each skips the other's rows.  When from == 0, k_attention_combine
@@ -1238,10 +1259,8 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   // shapes the grouped kernel has (kv_fp8_supported).
   int from = INT_MAX;
   if (opts(L).rows_mma && opts(L).attention != kAttnPerHead) {
-    const int base_from = attention_rows_mma_from(opts(L), nh, nkv, hd);
-    const int want = (window > 0 && hd <= 256)
-                         ? (kv.scaled() ? 0 : std::min(base_from, kSwaRowsMmaFrom))
-                         : base_from;
+    const bool sliding = window > 0 && hd <= 256;
+    const int want = sliding && kv.scaled() ? 0 : attention_rows_mma_from(opts(L), nh, nkv, hd, sliding);
     const bool swa_unreachable = window > 0 && (causal ? window : 2 * window - 1) < want;
     if (!swa_unreachable &&
         attention_rows_mma(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, partial, splits, L, pos_add, want,

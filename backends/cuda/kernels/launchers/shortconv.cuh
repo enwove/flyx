@@ -47,7 +47,7 @@ void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stri
                          int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st);
 
 // Fused Inkling-2 sublayer boundary for rounds (1..16 rows, a wide round's up to FLYX_MAX_WIDE_ROWS except with the
-// norm in three bf16 parts; H <= 5120):
+// norm in three bf16 parts; rows of H values where sublayer_fits(H)):
 // shortconv_pass(post_raw) + residual update (+ optional res_push to bank) + attn_res_mix (+ optional rmsnorm).
 // A row runs on 512 threads: one block, or on sm_90 and later a float4 row over a cluster of blocks
 // (KernelOptions::sc_cluster of them).  Bit-identical to separate shortconv_pass + res_push + attn_res_mix +
@@ -64,6 +64,9 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
+// Whether shortconv_res_mix_norm takes rows of H values: up to 5,120, or in a release build (FLYX_TUNE_CANDIDATES off)
+// 2,560 (Inkling-2-Mini's have 2,304).
+bool sublayer_fits(int H);
 enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split, AttnQ8 };
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,

@@ -1419,7 +1419,7 @@ void drafter_dimensions() {
   for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
     DFlashBlock df;
     df.hidden = df.target_hidden = 64;
-    df.nh = 8, df.nkv = 2, df.hd = 64;
+    df.nh = 8, df.nkv = 2, df.hd = 128;
     df.n_taps = 1, df.block = 4, df.sel_topk = 4, df.kv = 0, df.window = 0;
     flyx_bmodel m_ok;
     m_ok.hidden = 64;
@@ -1438,7 +1438,7 @@ void drafter_dimensions() {
     df.window = 0;
     m_cores.states.kv[0].window = 0;
     require(supported(&m_cores, df, &why), "supported: scaled DFlash2 full-context GQA shape accepted without rows_mma");
-    df.nh = 24;  // G = 12: not in gqa_compiled
+    df.nh = 24;  // G = 12: no grouped_shape
     require(!supported(&m_cores, df, &why), "supported: scaled DFlash2 G=12 refused without rows_mma");
     df.nh = 8;
 
@@ -1849,9 +1849,10 @@ void nvfp4_cache_shapes_and_refusals() {
               "bind_states: attention=head falls back stacked DFlash2/DSpine to binary16");
     }
 
-    // Sliding-window DFlash2 and non-GQA-compiled G=12 DFlash2: scaled with rows_mma=true, binary16 with rows_mma=false.
+    // Sliding-window DFlash2 and a DSpine of G=12, which has no grouped kernel: scaled with rows_mma=true, binary16
+    // with rows_mma=false.
     blks[0].dflash2.window = 1024;
-    blks[3].dspine.n_heads = 24, blks[3].dspine.n_kv = 2, blks[3].dspine.head_dim = 128;  // G = 12 (not in gqa_compiled)
+    blks[3].dspine.n_heads = 24, blks[3].dspine.n_kv = 2, blks[3].dspine.head_dim = 128;  // G = 12 (no grouped_shape)
     states[4].head_dim = 128;
     for (const kv_storage::KvFormat fmt : {kv_storage::KvFormat::fp8, kv_storage::KvFormat::nvfp4}) {
       flyx_bmodel m_mma;
@@ -1897,6 +1898,12 @@ std::string open_refusal(const flyx_model_desc& desc, const char* options = null
   return error && *error ? error : "(refused without a message)";
 }
 
+// Whether `error` refuses a tiny model's shape as one a release build has no kernels for (never in a build with the
+// tuning candidates).
+bool left_out(const std::string& error) {
+  return *more_shapes() && error.find(more_shapes()) != std::string::npos;
+}
+
 // one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
 // rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
 // false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
@@ -1915,6 +1922,7 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
       if (!opens || !c.refusal.empty()) continue;
     }
     const std::string error = open_refusal(model.desc);
+    if (!refused && left_out(error)) continue;
     require(error == (refused ? c.refusal : ""),
             (std::string(c.what) + (refused ? ": open refuses it (" : ": opens (") + error + ")").c_str());
   }
@@ -2090,7 +2098,7 @@ void dsa_rules() {
   qsa.attn().index_w = -1;
   qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
   const std::string error = open_refusal(qsa.desc);
-  require(error.empty(), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
+  require(error.empty() || left_out(error), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
 }
 
 // A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
@@ -5476,6 +5484,24 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
   return o;
 }
 
+// The options' values that ask for kernels a release build leaves out (with_candidates): taken in a build with the
+// tuning candidates, refused in another, saying what gives them.
+void candidate_values() {
+  for (const char* text : {"rows_attention=cores", "rows_attention_parts=1", "rows_attention_parts=3",
+                           "rows_attention_q=fp8", "strata_scan=cores", "sc_cluster=4", "attn_full_tiles=0",
+                           "qsa_union=f16", "index_prec=fp32", "index_prec=fp16"}) {
+    BackendOptions o;
+    std::string err;
+    const bool ok = parse_options(text, &o, &err);
+    if (FLYX_TUNE_CANDIDATES)
+      require(ok, (std::string(text) + ": " + err).c_str());
+    else
+      require(!ok && err == std::string(text) +
+                                " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)",
+              (std::string(text) + " in a release build: " + err).c_str());
+  }
+}
+
 bool kernel_defaults(const KernelOptions& k) {
   const KernelOptions def;
   return k.sc_cluster == 8 && def.sc_cluster == 8 && !k.moe_vec && k.warm == 23 && def.warm == 23 &&
@@ -5501,12 +5527,14 @@ void env_aliases() {
           "a number followed by more: the defaults");
   require(describe(resolved(nullptr, empty)) == "defaults", "empty variables describe as the defaults");
 
+  // a release build has no clusters of 4 (FLYX_TUNE_CANDIDATES off): one block
+  const int cluster = FLYX_TUNE_CANDIDATES ? 4 : 1;
   const KernelOptions set = resolved(nullptr, {{"FLYX_SC_CLUSTER", "4"}, {"FLYX_MOE_VEC", "1"}, {"FLYX_WARM", "0"},
                                                {"FLYX_EXPERT_PREFETCH", "0"}, {"FLYX_GUESS", "0"},
                                                {"FLYX_SIDE_LOOP_MSG", "0"}, {"FLYX_SIDE_COMPANION", "0"},
                                                {"FLYX_SIDE_KV", "0"}})
                                 .kernels;
-  require(set.sc_cluster == 4 && set.moe_vec && set.warm == 0 && set.expert_prefetch == 0 && set.guess == 0 &&
+  require(set.sc_cluster == cluster && set.moe_vec && set.warm == 0 && set.expert_prefetch == 0 && set.guess == 0 &&
               !set.side_loop_msg && !set.side_companion && !set.side_kv,
           "every variable read");
   // The integers' old meanings, in the options' values.
@@ -8414,6 +8442,7 @@ int main(int argc, char** argv) {
     separate_gate_qkv_packing();
     tuning_loop_gate();
     held_labels();
+    candidate_values();
     env_aliases();
     plan_facts_static_key_and_cache();
     nvfp4_experts_and_rates_keys();

@@ -203,6 +203,13 @@ void gdn_gated_norm(const bf16* o, const bf16* z, int ld_z, const float* w, floa
 // slot unless P->stopped.  y null: the output goes to the split buffer (for
 // gemm_presplit; q8: in 8 bits, for block weights that take 8-bit inputs).
 // false: shapes it does not take (then nothing ran).
+// What a build holds of the rounds' one kernels (gdn_round, ssm_round_recur): with every candidate compiled, each key
+// (or state) size and conv width they are written for, every head size, and the form without clusters on every GPU; a
+// release build has the released models' shapes (128 and 4 taps, Mamba-2 heads of 64) and the form without clusters
+// below sm_90 alone.  gdn_round_fits and ssm_round_recur_fits ask, and the separate kernels take the rest.
+bool gdn_round_shape_compiled(const GdnDims& d);
+bool gdn_round_nocluster_compiled();
+bool ssm_round_parts_compiled(int dv);
 // True when gdn_round() supports this block's dimensions, row count, alignment, and input rounding.
 bool gdn_round_fits(const GdnDims& d, int rows, const float* S, size_t s_stride, const Launch& L, bool q8 = false,
                     bool tree = false);

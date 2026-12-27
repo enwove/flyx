@@ -30,6 +30,10 @@ inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 
 // load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on an NVFP4 expert file under the q8
 // rounds and on a dense Q4_K SwiGLU file, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
+
+// The kernels some values below ask for alone are compiled with the tuning candidates (FLYX_TUNE_CANDIDATES): a release
+// build leaves them out and refuses the option that names such a value (backend.cpp with_candidates).
+
 // A prompt pass's QSA attention at head dim 256 over FP8 caches (KernelOptions::qsa_union, option qsa_union): the
 // BlockUnion kernel on the e4m3 tensor cores where its code is sm_90's or later, else the per-row kernels (auto, e4m3);
 // on binary16 tensor cores on every GPU (f16); or never (off: every pass on the per-row kernels).  Other bits, not a
@@ -53,7 +57,8 @@ struct KernelOptions {
   bool gdn_round = true;      // a GDN layer's round in one kernel (up to 8 rows; a gated delta product's up to 4,
                               // Mamba-2's up to 16)
   bool gdn_round_cluster = true;  // ... that kernel in clusters of blocks on sm_90 and later (false: one CTA a head,
-                                  // k_gdn_round_nocluster, the only one below sm_90; the same bits)
+                                  // k_gdn_round_nocluster, the only one below sm_90, whose code alone has it in a
+                                  // release build: a round there takes the kernels of gdn_round=0; the same bits)
   bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
                               // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)

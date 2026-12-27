@@ -206,6 +206,7 @@ void bench_sublayer(int argc, char** argv) {
       std::printf("usage: cuda_bench sublayer [ROWS[,ROWS ...] [FLUSH_MB [REPS [WARM [SC_CLUSTER]]]]]  (ROWS 1..16)\n");
       std::exit(2);
     }
+  if (g_bench_opts.sc_cluster == 4 && !has_candidates("sublayer with SC_CLUSTER 4")) std::exit(2);
   prepare_sublayer_clusters(g_bench_opts.sc_cluster);
   Bench b(flush_mb, warm);
   std::printf("a round's fused sublayer boundary, hidden %d, %d bank blocks, %d visits a graph; %d MB read between two "

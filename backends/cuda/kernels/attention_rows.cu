@@ -19,7 +19,8 @@
 // Precision: q and p go into the tensor cores as binary16 parts (the nearest, then the nearest to what is left, ...):
 // one by default at every head dim (11 significant bits, matching prefill's k_flash_prefill and llama.cpp's
 // fattn-mma-f16, validated by Gate 5 KL in docs/design/numerics.md), or two / three (up to 33 significant bits) via
-// rows_attention_parts for HD <= 256 (always one at HD 512); the caches are binary16, so every product is exact, and
+// rows_attention_parts for HD <= 256 (always one at HD 512; a release build has one alone: kRowsMmaParts); the caches
+// are binary16, so every product is exact, and
 // the sums are float32.  A query vector is first scaled by a power of two (exact) so its largest value is just below
 // 2^14 and its low parts stay normal; p in (0, 1] by 2^14 likewise.  llama.cpp rounds q and p to binary16 in its MMA
 // kernel and keeps them float32 in its vector one (numerics.md).
@@ -93,11 +94,12 @@ constexpr size_t rows_mma_smem() {
 // Whether the code for compute capability cc holds the kernel of a configuration (variants/attention_rows.h,
 // table_reach.cuh): the default always, a GPU table's where a GPU of that table runs the code for the same cache
 // format and head dim; q in e4m3 (Q8) from sm_89's code on for FP8 caches alone (KernelOptions::fp8_mma: the FP8
-// tensor cores, code for sm_89 or later); configurations with max_warps > 8 only at head dims <= 128 so the
-// 128-register-per-thread cap at 512 threads/block fits without heavy spilling.
+// tensor cores, code for sm_89 or later) and in no release build (a measurement: rows_attention_q=fp8);
+// configurations with max_warps > 8 only at head dims <= 128 so the 128-register-per-thread cap at 512 threads/block
+// fits without heavy spilling.
 template <kv_storage::KvFormat F, int HD, bool Q8, int MAX_WARPS, int MIN_BLKS, int STAGES, int ROWS>
 constexpr bool rows_mma_compiled([[maybe_unused]] int cc) {
-  if constexpr ((F != kv_storage::KvFormat::fp8 && Q8) || (MAX_WARPS > 8 && HD > 128)) {
+  if constexpr ((Q8 && (F != kv_storage::KvFormat::fp8 || !FLYX_TUNE_CANDIDATES)) || (MAX_WARPS > 8 && HD > 128)) {
     return false;
   } else {
     if (Q8 && cc < 89) return false;
@@ -122,6 +124,10 @@ constexpr bool rows_mma_compiled([[maybe_unused]] int cc) {
 }
 template <kv_storage::KvFormat F, int HD, bool Q8, int MAX_WARPS, int MIN_BLKS, int STAGES, int ROWS, int CC>
 inline constexpr bool kRowsMmaCompiled = rows_mma_compiled<F, HD, Q8, MAX_WARPS, MIN_BLKS, STAGES, ROWS>(CC);
+
+// The binary16 parts of q and p a build has kernels for, at most: a release build one, the default's (two and three
+// are a measurement, rows_attention_parts).
+constexpr int kRowsMmaParts = FLYX_TUNE_CANDIDATES ? 3 : 1;
 
 // grid (ceil(rows / rows a block), nkv, splits): the blocks of a round's rows for one split next to each other.
 // Q8 (FP8 caches only): a query vector as e4m3 (times a power of two: its largest |value| below 2^8), the scores
@@ -639,7 +645,7 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
 // does not resolve these template-ids inside a lambda nested in launch_rows_mma_cfg's generic one.
 template <int HD, kv_storage::KvFormat F, bool Q8, int MAX_WARPS, int MIN_BLKS, int STAGES, int ROWS>
 auto rows_mma_of_parts(int np) {
-  if constexpr (HD <= 256)
+  if constexpr (HD <= 256 && kRowsMmaParts == 3)
     return np == 1   ? k_attention_rows_mma<HD, 1, F, Q8, MAX_WARPS, MIN_BLKS, STAGES, ROWS>
            : np == 2 ? k_attention_rows_mma<HD, 2, F, Q8, MAX_WARPS, MIN_BLKS, STAGES, ROWS>
                      : k_attention_rows_mma<HD, 3, F, Q8, MAX_WARPS, MIN_BLKS, STAGES, ROWS>;
@@ -673,25 +679,26 @@ void launch_rows_mma_cfg(const float* q, KvRef kv, int nh, int nkv, int rows, bo
   // for HD <= 256.  Head dim 512 (Gemma 4's global layers): one, always (a lane's output is 128 floats there; three
   // parts of q would not fit its registers beside them).
   const int asked = opts(L).rows_mma_parts;
-  const int parts = HD > 256 ? 1 : asked ? asked : 1;
+  const int parts = HD > 256 || asked < 1 ? 1 : std::min(asked, kRowsMmaParts);
   // q as e4m3 over FP8 caches where asked: on FP8 tensor cores where their sums are float32's
   // (fp8_mma), else the same e4m3 query vector on the binary16 ones.
-  const bool asked_q8 = FP8 && opts(L).rows_mma_q8, q8 = asked_q8 && opts(L).fp8_mma;
+  const bool asked_q8 = FP8 && opts(L).rows_mma_q8;
   auto pick = [&](auto q8_tag) {
     constexpr bool Q8 = decltype(q8_tag)::value;
     constexpr size_t smem = rows_mma_smem<HD, F, Q8, STAGES>();
     const auto of_parts = &rows_mma_of_parts<HD, F, Q8, MAX_WARPS, MIN_BLKS, STAGES, ROWS>;
     if constexpr (smem > 48 * 1024) {  // past the default dynamic limit (head dim 512; FP8 staging of 4 tiles)
-      static const bool attr = set_dynamic_smem(of_parts(1), smem) && (HD > 256 || (set_dynamic_smem(of_parts(2), smem) &&
-                                                                                   set_dynamic_smem(of_parts(3), smem)));
+      static const bool attr = set_dynamic_smem(of_parts(1), smem) &&
+                               (HD > 256 || kRowsMmaParts == 1 ||
+                                (set_dynamic_smem(of_parts(2), smem) && set_dynamic_smem(of_parts(3), smem)));
       (void)attr;
     }
     launch_dependent_smem(of_parts(parts), dim3(blocks, nkv, splits), dim3(32 * warps), smem, L, q, kv, nh, nkv, rows,
                           rows_per_block, int(causal), extra, scale, P, partial, pos_add, from, tree,
                           int(asked_q8 && !Q8), sw, window);
   };
-  if constexpr (FP8) {
-    if (q8) return pick(std::true_type{});
+  if constexpr (FP8 && FLYX_TUNE_CANDIDATES) {
+    if (asked_q8 && opts(L).fp8_mma) return pick(std::true_type{});
   }
   pick(std::false_type{});
 }
@@ -771,8 +778,10 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
   if (nkv <= 0 || nh % nkv != 0 || nh / nkv > 8 * kMaxWarps) return false;
   if (window > 0 && kv.ring > 0 && (kv.sink > 0 || kv.ring_pad > 0)) return false;
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES  // no released model's: the per-head kernel in a release build
   case 32: launch_rows_mma<32>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw, window);
     break;
+#endif
   case 64: launch_rows_mma<64>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw, window);
     break;
   case 128: launch_rows_mma<128>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L, pos_add, from, tree, sw, window);
@@ -788,6 +797,8 @@ bool attention_rows_mma(const float* q, KvRef kv, int nh, int nkv, int hd, int r
   }
   return true;
 }
+
+bool attention_rows_head_dim(int hd) { return attention_head_dim(hd) && (hd != 32 || FLYX_TUNE_CANDIDATES); }
 
 const char* attention_rows_cfg_name(int cfg) {
   if (cfg == 0) return "default";

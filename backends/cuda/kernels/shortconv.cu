@@ -10,6 +10,7 @@
 #include "backends/cuda/kernels/attn_res_row.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/rel_attention.cuh"
@@ -489,13 +490,23 @@ template <SublayerNorm N, int Q, int U>
 SublayerVariant sublayer_variant(int requested) {
   SublayerVariant v{N, Q, U, 1, k_shortconv_res_mix_norm<N, Q, U, 1>, nullptr,
                     1, k_shortconv_res_mix_norm_seqs<N, Q, U, 1>, nullptr};
-  if (requested != 4 && requested != 8) return v;
-  auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
+  SublayerVariant::Kernel kernel = nullptr;
+  SublayerVariant::SeqsKernel seqs = nullptr;
+  if (requested == 8) {
+    kernel = k_shortconv_res_mix_norm<N, Q, U, 8>;
+    seqs = k_shortconv_res_mix_norm_seqs<N, Q, U, 8>;
+  }
+#if FLYX_TUNE_CANDIDATES  // sc_cluster=4, which a release build refuses
+  if (requested == 4) {
+    kernel = k_shortconv_res_mix_norm<N, Q, U, 4>;
+    seqs = k_shortconv_res_mix_norm_seqs<N, Q, U, 4>;
+  }
+#endif
+  if (!kernel) return v;
   if (sublayer_cluster_fits(kernel, requested)) {
     v.cluster = requested;
     v.clustered = kernel;
   }
-  auto seqs = requested == 4 ? k_shortconv_res_mix_norm_seqs<N, Q, U, 4> : k_shortconv_res_mix_norm_seqs<N, Q, U, 8>;
   if (sublayer_cluster_fits(seqs, requested)) {
     v.seqs_cluster = requested;
     v.seqs_clustered = seqs;
@@ -503,18 +514,23 @@ SublayerVariant sublayer_variant(int requested) {
   return v;
 }
 
-using SublayerVariants = std::array<SublayerVariant, 16>;
+// Rows of more than 2,560 values (no released model's: Inkling-2-Mini's have 2,304) take 10 values a thread, kernels a
+// release build (FLYX_TUNE_CANDIDATES off) leaves out (sublayer_fits): the separate kernels take them, the same bits.
+using SublayerVariants = std::array<SublayerVariant, FLYX_TUNE_CANDIDATES ? 16 : 10>;
 
 SublayerVariants make_sublayer_variants(int cl) {
   using N = SublayerNorm;
   return {sublayer_variant<N::None, 1, 1>(cl), sublayer_variant<N::None, 2, 1>(cl),
           sublayer_variant<N::None, 3, 1>(cl), sublayer_variant<N::None, 4, 1>(cl),
-          sublayer_variant<N::F32, 1, 5>(cl), sublayer_variant<N::F32, 1, 10>(cl),
-          sublayer_variant<N::MoeQ8, 1, 5>(cl), sublayer_variant<N::MoeQ8, 1, 10>(cl),
-          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 1, 10>(cl),
-          sublayer_variant<N::AttnQ8, 3, 5>(cl), sublayer_variant<N::AttnQ8, 3, 10>(cl),
-          sublayer_variant<N::AttnQ8Split, 1, 5>(cl), sublayer_variant<N::AttnQ8Split, 1, 10>(cl),
-          sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl)};
+          sublayer_variant<N::F32, 1, 5>(cl), sublayer_variant<N::MoeQ8, 1, 5>(cl),
+          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 3, 5>(cl),
+          sublayer_variant<N::AttnQ8Split, 1, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 5>(cl),
+#if FLYX_TUNE_CANDIDATES
+          sublayer_variant<N::F32, 1, 10>(cl), sublayer_variant<N::MoeQ8, 1, 10>(cl),
+          sublayer_variant<N::AttnQ8, 1, 10>(cl), sublayer_variant<N::AttnQ8, 3, 10>(cl),
+          sublayer_variant<N::AttnQ8Split, 1, 10>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl),
+#endif
+  };
 }
 
 // The variants for a requested cluster size (KernelOptions::sc_cluster: 4 or 8, else one block), each size's
@@ -653,6 +669,8 @@ void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const 
       out, ldo, int(accumulate), res_src);
 }
 
+bool sublayer_fits(int H) { return H > 0 && H <= (FLYX_TUNE_CANDIDATES ? 5120 : 2560); }
+
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }
 
 int sublayer_cluster(SublayerNorm norm_mode, int n_queries, int H, int requested, bool seqs) {
@@ -668,8 +686,8 @@ void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float
                      int n_blocks, const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
                      const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
                      const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H, const Launch& L) {
-  if (rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS) || H <= 0 || H > 5120)
-    throw std::invalid_argument("shortconv_res_mix_norm: expects a round's rows and H <= 5120");
+  if (rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS) || !sublayer_fits(H))
+    throw std::invalid_argument("shortconv_res_mix_norm: expects a round's rows of a width sublayer_fits takes");
   if (rows > FLYX_MAX_ROWS && norm_mode == SublayerNorm::AttnQ8Split)
     throw std::invalid_argument("shortconv_res_mix_norm: the norm in three bf16 parts takes 1..16 rows");
   if (sc.conv < 2 || sc.conv > kMaxShortConv) throw std::invalid_argument("shortconv_res_mix_norm: conv out of range");

@@ -144,6 +144,12 @@ function(flyx_finish_test_labels)
       set_property(TEST ${t} PROPERTY RESOURCE_GROUPS "gpus:1")
       set_property(TEST ${t} APPEND PROPERTY FIXTURES_REQUIRED gpu_preflight)
     endif()
+    # A release build (FLYX_TUNE_CANDIDATES off) refuses the measurement options and the shapes of tiny models that no
+    # released model has: a model test that comes to such a refusal is skipped (a build with the candidates runs it).
+    if("gpu" IN_LIST labels AND NOT FLYX_TUNE_CANDIDATES AND NOT t MATCHES "^cuda_(ops|loader)")
+      set_property(TEST ${t} PROPERTY SKIP_REGULAR_EXPRESSION
+                   "this build has the released models' shapes" "is not compiled in this build")
+    endif()
     if("smoke" IN_LIST labels OR (tier MATCHES "^(unit|tiny)$" AND NOT "gpu" IN_LIST labels))
       set_property(TEST ${t} APPEND PROPERTY LABELS quick)
     endif()

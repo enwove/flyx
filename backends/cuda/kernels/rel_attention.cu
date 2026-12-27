@@ -10,6 +10,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -1392,18 +1393,20 @@ __global__ void __launch_bounds__(rel_round_far_threads(FP8))
 }
 
 // The query heads a KV head serves that the grouped kernels (k_rel_attention_gqa, k_rel_attention_gqa_seqs) are
-// compiled for: 1..4, and 6 and 8 at HD <= 128.  Calls launch(std::integral_constant<int, G>{}) where nh / nkv is
-// one of them, and says whether it was.
+// compiled for: 1..4, and 6 and 8 at HD <= 128 (a release build: 3, rel_attention_fits).  Calls
+// launch(std::integral_constant<int, G>{}) where nh / nkv is one of them, and says whether it was.
 template <int HD, class Launcher>
 bool rel_gqa_group(int nh, int nkv, Launcher&& launch) {
   if (nkv <= 0 || nh % nkv != 0) return false;
-  switch (nh / nkv) {
-    case 1: launch(std::integral_constant<int, 1>{}); return true;
-    case 2: launch(std::integral_constant<int, 2>{}); return true;
-    case 3: launch(std::integral_constant<int, 3>{}); return true;
-    case 4: launch(std::integral_constant<int, 4>{}); return true;
+  if (nh == 3 * nkv) return launch(std::integral_constant<int, 3>{}), true;
+  if constexpr (FLYX_TUNE_CANDIDATES) {
+    switch (nh / nkv) {
+      case 1: launch(std::integral_constant<int, 1>{}); return true;
+      case 2: launch(std::integral_constant<int, 2>{}); return true;
+      case 4: launch(std::integral_constant<int, 4>{}); return true;
+    }
   }
-  if constexpr (HD <= 128) {
+  if constexpr (HD <= 128 && FLYX_TUNE_CANDIDATES) {
     switch (nh / nkv) {
       case 6: launch(std::integral_constant<int, 6>{}); return true;
       case 8: launch(std::integral_constant<int, 8>{}); return true;
@@ -1700,9 +1703,11 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
       return;
     }
   }
-  const bool gqa_ok = opts(L).attention != kAttnPerHead &&
-                      launch_rel_gqa_seqs<HD>(seqs, fp8, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent,
-                                              window, rows, scale, partial, eff_splits, L.st);
+  bool gqa_ok = false;
+  if constexpr (FLYX_TUNE_CANDIDATES)  // a release build's one shape is rel_round_shape's, unless attention=head
+    gqa_ok = opts(L).attention != kAttnPerHead &&
+             launch_rel_gqa_seqs<HD>(seqs, fp8, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows,
+                                     scale, partial, eff_splits, L.st);
   if (!gqa_ok)
     k_rel_attention_split_seqs<HD><<<dim3(nh, eff_splits, rows), 128, 0, L.st>>>(
         seqs, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows, scale, partial, eff_splits);
@@ -1717,6 +1722,11 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
 
 }  // namespace
 
+bool rel_attention_fits(int nh, int nkv, int hd, int d_rel) {
+  if (nkv < 1 || nh < 1 || nh % nkv != 0 || d_rel < 1) return false;
+  return FLYX_TUNE_CANDIDATES ? attention_head_dim(hd) : hd == 128 && nh == 3 * nkv && d_rel == 16;
+}
+
 void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                    const float* gate, int ld_gate, int nh, int nkv, int hd, int d_rel, int rel_extent, int window,
                    int rows, const DevParams* P, float* out, int ld_out, float* partial, int splits, const Launch& L,
@@ -1726,6 +1736,7 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
     throw std::invalid_argument("rel_attention: Q8 output needs null out and no prefill window state");
   const float scale = 1.f / std::sqrt(float(hd));
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES
     case 32:
       dispatch_rel_attention<32>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window,
                                  rows, scale, P, out, ld_out, partial, splits, L, pos_add, win, q8);
@@ -1734,12 +1745,13 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
       dispatch_rel_attention<64>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window,
                                  rows, scale, P, out, ld_out, partial, splits, L, pos_add, win, q8);
       return;
-    case 128:
-      dispatch_rel_attention<128>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window,
-                                  rows, scale, P, out, ld_out, partial, splits, L, pos_add, win, q8);
-      return;
     case 256:
       dispatch_rel_attention<256>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window,
+                                  rows, scale, P, out, ld_out, partial, splits, L, pos_add, win, q8);
+      return;
+#endif
+    case 128:
+      dispatch_rel_attention<128>(q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window,
                                   rows, scale, P, out, ld_out, partial, splits, L, pos_add, win, q8);
       return;
     default: throw std::runtime_error("rel_attention: unsupported head dim " + std::to_string(hd));
@@ -1782,7 +1794,8 @@ int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits) {
 
 bool rel_attention_seqs_takes(const RelSeq* seqs, int rows, int nh, int nkv, int hd, int d_rel, int rel_extent,
                               int window, int splits, const Launch& L) {
-  if (rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs").mixed_fp8 || !attention_head_dim(hd)) return false;
+  if (rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs").mixed_fp8) return false;
+  if (!rel_attention_fits(nh, nkv, hd, d_rel)) return false;
   // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
   // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
   // (each row keeps its own launch's bits).
@@ -1803,6 +1816,7 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
   const RelSeqsRound round = rel_seqs_round(seqs, rows, rel_round_slots(splits));
   const bool steps = round.steps, slot_a_position = round.slot_a_position;
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES
     case 32:
       dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
@@ -1813,13 +1827,14 @@ bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
                                       slot_a_position);
       break;
-    case 128:
-      dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+    case 256:
+      dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
                                        rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
                                        slot_a_position);
       break;
-    default:
-      dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+#endif
+    default:  // 128 (rel_attention_seqs_takes)
+      dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
                                        rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
                                        slot_a_position);
       break;

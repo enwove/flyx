@@ -1710,6 +1710,7 @@ void test_inkling2_rel_attn() {
       cases.push_back({ring, 6, 2, 128, 16, 1024, 1024, 1041, ctx, 16, fp8});
   }
   for (const Case& c : cases) {
+    if (!kernels_fit(rel_attention_fits(c.nh, c.nkv, c.hd, c.d_rel), c.name)) continue;
     seed("inkling2_rel_attn", c.hd, c.window, c.rows, int(c.fp8));
     const int total = c.ctx + c.rows;
     const int q_dim = c.nh * c.hd, kv_dim = c.nkv * c.hd;
@@ -2630,6 +2631,7 @@ void test_inkling2_rel_strata() {
   for (const Case& c : cases) {
     const std::string tag = "hd" + std::to_string(c.hd) + " G=" + std::to_string(c.nh / c.nkv) + " b" +
                             std::to_string(c.bits) + (c.fp8 ? " fp8" : " f16");
+    if (!kernels_fit(strata_supported(c.nh, c.nkv, c.hd, c.bits), "rel_strata " + tag)) continue;
     seed("inkling2_rel_strata", c.hd, c.nh, c.bits, int(c.fp8));
     const int total = c.ctx + c.rows, cap = total + 16, slots = 64;
     const int q_dim = c.nh * c.hd, kv_dim = c.nkv * c.hd;
@@ -2939,6 +2941,7 @@ void test_inkling2_rel_strata() {
     // 3. Every pair refined (how.least = 100000) == exact attend_rel float64 ref (both MMA and cores scan).
     sc.how = {16, 100000, 16, 0};
     for (bool mma : {true, false}) {
+      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
       KernelOptions kopt{};
       kopt.strata_mma = mma;
       Launch L = TL;
@@ -2952,6 +2955,7 @@ void test_inkling2_rel_strata() {
     // 4. Partial refinement: Gate 4 bit-identity (R=1 vs R=rows) + FP8 hot-cache bit-identity.
     sc.how = {8, 4, 16, 64};
     for (bool mma : {true, false}) {
+      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
       KernelOptions kopt{};
       kopt.strata_mma = mma;
       Launch L = TL;
@@ -3010,6 +3014,7 @@ void test_inkling2_rel_strata() {
       home.kqs = host_mapped(dkqs, size_t(cap) * c.nkv);
       home.vqs = host_mapped(dvqs, size_t(cap) * c.nkv);
       for (bool mma : {true, false}) {
+        if (!mma && !kEveryKernel) continue;  // strata_scan=cores
         KernelOptions kopt{};
         kopt.strata_mma = mma;
         Launch L = TL;
@@ -10415,6 +10420,7 @@ void test_inkling2_sublayer_fusion() {
   const MoeScratch msc_ref = moe_scratch(*TL.scratch), msc_got = moe_scratch(scratch);
 
   for (const Case& tc : cases) {
+    if (!kernels_fit(sublayer_fits(tc.H), "sublayer, H " + std::to_string(tc.H))) continue;
     const int R = tc.rows, H = tc.H, nb = tc.M - 1 - int(tc.push), nq = tc.nq, conv = 4, hist = conv - 1;
     const int ch_off = 256, ch_total = ch_off + H;
     const size_t w_stride = size_t(hist) * ch_total, r_stride = size_t(R) * ch_total;
@@ -10479,6 +10485,7 @@ void test_inkling2_sublayer_fusion() {
       bool ok = true;
       std::string ran;  // the blocks a row ran over at each requested size
       for (const int cluster : {8, 4, 1}) {
+        if (cluster == 4 && !kEveryKernel) continue;
         KernelOptions cluster_opts = opts(TL);
         cluster_opts.sc_cluster = cluster;
         fused_launch.opt = &cluster_opts;
@@ -10809,6 +10816,7 @@ void sublayer_seqs_case(const SublayerSeqsCase& c, const std::vector<SublayerSeq
   bool own = true, generic = true, untouched = true, clustered = true;
   std::string ran;  // the blocks a row ran over at each requested size
   for (const int cluster : {8, 4, 1}) {
+    if (cluster == 4 && !kEveryKernel) continue;
     // A float4 row runs over the cluster the device gives this kernel (sm_90 and later: the size asked for), any other
     // row over one block.
     const int blocks = H % 4 == 0 ? sublayer_cluster(c.norm, nq, H, cluster, true) : 1;
@@ -11034,8 +11042,10 @@ void test_inkling2_sublayer_seqs() {
       {"33 rows of one sequence (its wide round)", {{33}}},
       {"64 rows of one sequence (its wide round)", {{64}}},
   };
-  for (const SublayerSeqsCase& c : cases)
+  for (const SublayerSeqsCase& c : cases) {
+    if (!kernels_fit(sublayer_fits(c.H), "sublayer, H " + std::to_string(c.H))) continue;
     for (const auto& s : sets) sublayer_seqs_case(c, s.second, s.first);
+  }
   {  // a table whose entries are not whole sequences' rows, a sequence without a window, a next window that is the
      // one read: errors
     DevParams* P = params(0);
@@ -11616,6 +11626,7 @@ void test_inkling2_rel_seqs() {
   };
   for (const RelSeqsShape& c : shapes)
     for (bool fp8 : {false, true}) {
+      if (!kernels_fit(rel_attention_fits(c.nh, c.nkv, c.hd, c.d_rel), c.name)) continue;
       for (const auto& s : sets) rel_seqs_case(c, fp8, true, true, s.second, s.first);
       for (const auto& s : wide_sets)
         for (bool fused_sc : {true, false}) rel_seqs_case(c, fp8, fused_sc, true, s.second, s.first);

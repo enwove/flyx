@@ -2227,9 +2227,21 @@ constexpr int kMoeMmaCT = std::is_same_v<F, FMXFP4> ? 8 : 2;
 // in the wide kernel (a unit's weights decoded once for both), where the experts average 32 rows or more and the wide
 // kernel holds 32 rows of K (measured to K 1536: an RTX 5060 Ti, 26B-A4B's Q5_1 down projection in a pass of 4096
 // rows, 14 -> 19 TOPS), else 16.  The same bits at every height: a row's sums are its own.
+// On a type with the prompt kernel (moe_mmq_type) only wide rounds take these kernels, 17 to 64 rows, unless option
+// moe_mmq=0 gives them the passes, and there a release build leaves out what the rounds do not reach: the tasks of 32
+// rows, and the MMA kernel of a type that decodes dearly, which it takes only over K past the wide kernel's shared
+// memory (0 rows: the dp4a tiles).  The same bits, whichever runs.
+template <class F>
+constexpr bool kMoeCheapDecode = F::kValues == 32 && F::kFlatRun == 0;  // 32 values a block, no minimum
+template <class F>
+constexpr bool kMoeWide32Compiled = FLYX_TUNE_CANDIDATES || !moe_mmq_type(F::kDtype);
+template <class F>
+constexpr bool kMoeMmaCompiled = kMoeWide32Compiled<F> || kMoeCheapDecode<F>;
 template <class F>
 int moe_wide_rows(int M, int n_experts, int K) {
-  return M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= device_max_smem_optin() ? 32 : 16;
+  const size_t room = device_max_smem_optin();
+  if (kMoeWide32Compiled<F> && M >= 32 * n_experts && K <= 1536 && moe_wide_layout<F>(K, 32).bytes <= room) return 32;
+  return kMoeMmaCompiled<F> || moe_wide_layout<F>(K, 16).bytes <= room ? 16 : 0;
 }
 
 // The dynamic shared memory an instance of the wide kernel may take: the device's opt-in limit for a block
@@ -2269,10 +2281,11 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
   // on, the wide kernel is not.  Tasks of 32 rows (moe_wide_rows: 32 rows or more an expert, K up to 1536) are the
   // wide kernel's on every type, the cheap ones' and MXFP4's over K of 1025 to 1536 too: the MMA kernel takes tasks
   // of 16 rows alone.  The same bits either way.
-  const bool cheap = F::kValues == 32 && F::kFlatRun == 0;
   const bool dense = kMoeMmaCT<F> == 2 && max_tiles >= 4 * W.n_experts;
-  const bool wide = !cheap || K <= 1024 || rows == 32 || dense;
-  const size_t room = rows == 32 ? moe_wide_room<F, FUSE_ACT, 2, MACT>() : moe_wide_room<F, FUSE_ACT, 1, MACT>();
+  const bool wide = !kMoeCheapDecode<F> || K <= 1024 || rows == 32 || dense;
+  size_t room = 0;
+  if (rows != 32) room = moe_wide_room<F, FUSE_ACT, 1, MACT>();
+  else if constexpr (kMoeWide32Compiled<F>) room = moe_wide_room<F, FUSE_ACT, 2, MACT>();
   if (wide && lay.bytes <= room) {
     // A warp's column sets: 4 where there are many tasks (an RTX 5060 Ti, 26B-A4B's experts in a pass of 4096 rows:
     // 26 -> 28 TOPS gate|up, 13 -> 14 down; at 256 rows one is as fast), so its block stages its rows for 512 columns
@@ -2284,20 +2297,26 @@ void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact
               block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
               sc->n_tasks, sc->pairs, row_div, beta, lbeta, lay, sets, out, ld_out, int(exact_situ), mact, gt_val);
     };
-    if (rows == 32) run(std::integral_constant<int, 2>{});
-    else run(std::integral_constant<int, 1>{});
-    return;
+    if constexpr (kMoeWide32Compiled<F>) {
+      if (rows == 32) return run(std::integral_constant<int, 2>{});
+    }
+    return run(std::integral_constant<int, 1>{});
   }
-  if (rows != 16) throw std::logic_error("moe: tasks of " + std::to_string(rows) + " rows for the 16-row MMA kernel");
-  constexpr size_t smem = sizeof(MoeMmaSmem<F, kMoeMmaCT<F>>);
-  static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>, smem);
-  (void)ready;
-  const int N_work = FUSE_ACT ? I_or_H : W.N;
-  const dim3 grid(ceil_div(N_work, 8 * kMoeMmaCT<F>), max_tiles);
-  k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>
-      <<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT<F>, smem, st>>>(
-          block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
-          sc->n_tasks, sc->pairs, row_div, beta, lbeta, out, ld_out, int(exact_situ), mact, gt_val);
+  if constexpr (kMoeMmaCompiled<F>) {
+    if (rows != 16) throw std::logic_error("moe: tasks of " + std::to_string(rows) + " rows for the 16-row MMA kernel");
+    constexpr size_t smem = sizeof(MoeMmaSmem<F, kMoeMmaCT<F>>);
+    static const bool ready = set_dynamic_smem(k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>, smem);
+    (void)ready;
+    const int N_work = FUSE_ACT ? I_or_H : W.N;
+    const dim3 grid(ceil_div(N_work, 8 * kMoeMmaCT<F>), max_tiles);
+    k_moe_blocks_q8_mma<F, FUSE_ACT, kMoeMmaCT<F>, MACT>
+        <<<grid, 32 * kMoeMmaTileWarps * kMoeMmaCT<F>, smem, st>>>(
+            block_tables(), sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc->tasks,
+            sc->n_tasks, sc->pairs, row_div, beta, lbeta, out, ld_out, int(exact_situ), mact, gt_val);
+  } else {
+    throw std::logic_error("moe: no tensor-core kernel of the rounds' bits for " + std::to_string(rows) +
+                           "-row tasks over K " + std::to_string(K) + " in this build (moe_wide_rows)");
+  }
 }
 
 // ---- Prompt passes of more than 16 rows: 64-row tiles (moe_mmq) -------------------------------------------------

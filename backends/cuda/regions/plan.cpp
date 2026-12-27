@@ -85,11 +85,14 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     if (a->body_only && a->post_norm.w) return no("an attention body (body_only) with a norm after o");
     // attn_layer's indexed path (a QSA layer's) attends over the block's own cache at 1 / sqrt(hd), its index keys
     // turned by rope_table's factors, and adds o straight to x; its kernels (indexed_attention.cu) have the instances
-    // of attention_head_dim alone, and run a head of 512 on the strides of 256
-    if (a->index_state >= 0 && (!attention_head_dim(a->hd) || a->kv_shared || a->post_norm.w || a->rope ||
-                                a->scale != 1.f / std::sqrt(float(a->hd))))
-      return no("a sparse attention block of head dim 512, reading another's K/V, or with a norm after o, "
-                "proportional rotary or a scale of its own");
+    // of qsa_attention_fits alone, and run another head dim on the strides of 256
+    if (a->index_state >= 0 && !qsa_attention_fits(a->hd))
+      return no("a sparse attention block of head dim " + std::to_string(a->hd) + ", which its kernels do not take" +
+                more_shapes());
+    if (a->index_state >= 0 &&
+        (a->kv_shared || a->post_norm.w || a->rope || a->scale != 1.f / std::sqrt(float(a->hd))))
+      return no("a sparse attention block reading another's K/V, or with a norm after o, proportional rotary or a "
+                "scale of its own");
     const KvSpec& kv_spec = m->states.kv[size_t(a->kv)];
     if (kv_spec.nvfp4() && a->index_state >= 0 && m->opt.qsa_host_store != kQsaStoreAuto &&
         m->opt.qsa_host_store != kQsaStoreExact)
@@ -103,7 +106,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128, where an attention "
                       "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
-                      " (--kv fp8 or 16)");
+                      " (--kv fp8 or 16)" + more_shapes());
     // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).  A plain
     // refusal (fail: -1), which the engine's default K/V answers by opening the model again with binary16 caches; an
     // explicit --kv fp8 is refused with it.
@@ -114,7 +117,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       "dim 128 or 256, 8 at head dim 64, 128 or 256, or 16 at head dim 128, where an attention "
                       "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
-                      " (binary16 K/V: --kv 16, which the default --kv takes there)");
+                      " (binary16 K/V: --kv 16, which the default --kv takes there)" + more_shapes());
     // The prompt kernels of FP8 and NVFP4 caches take sinks at head dims 32 and 64 alone (k_flash_prefill's): the
     // grouped kernels of 128 and 256 take none.  A plain refusal, as above.
     if (kv_spec.scaled() && a->sinks && a->index_state < 0 && a->hd > 64)
@@ -123,8 +126,9 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
   } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
     if (m->states.kv[size_t(r->kv)].nvfp4())
       return no("Inkling-2's relative attention reads FP8 or binary16 K/V");
-    if (!attention_head_dim(r->hd) || r->nkv < 1 || r->nh % r->nkv || r->d_rel < 1 || r->conv < 2 || r->conv > 64)
-      return no("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv 2..64)");
+    if (!rel_attention_fits(r->nh, r->nkv, r->hd, r->d_rel) || r->conv < 2 || r->conv > 64)
+      return no(std::string("rel_attn dimensions outside what the CUDA kernels take (head dim 32, 64, 128 or 256, conv "
+                            "2..64)") + more_shapes());
   } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
     if (e->n_experts < 1 || e->top_k < 1 || e->top_k > e->n_experts || (e->post_conv && (e->conv < 2 || e->conv > 64)))
       return no("MoE dimensions outside what the CUDA kernels support");

@@ -231,7 +231,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
 // Whether a fused round leaves a block's post-ShortConv pending for the next sublayer boundary's kernel
 // (shortconv_res_mix_norm: its buffer and its width): rel_attn_layer and moe_layer take those launches by it, and a
 // round of several sequences asks it of its rows' pass (regions/batch_rel.cpp rel_one_launch).
-inline bool post_conv_pends(const RowBufs& b, int H) { return b.post_out && H <= 5120; }
+inline bool post_conv_pends(const RowBufs& b, int H) { return b.post_out && sublayer_fits(H); }
 // regions/batch_hc.cpp: a round of several sequences through a stack of hyper-connections.  Its layers run once on
 // every row of the round (hc_layer, gdn_layer, attn_layer, ple_layer, mlp_layer and moe_layer on SharedRows::all, a
 // pass with Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that

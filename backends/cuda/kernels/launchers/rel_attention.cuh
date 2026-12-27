@@ -68,6 +68,11 @@ constexpr int kAttnRelMaxSplits = 48;
 // tiles (option attn_round_far): its kAttnRelMaxSplits near splits and the 16 far ones after them.
 constexpr int kRelRoundPartSplits = 64;
 static_assert(kRoundSplits >= kRelRoundPartSplits, "a round's partials hold rel_attention's far partials too");
+// Whether rel_attention, rel_attention_seqs and rel_attn_prep take a layer of nh query heads of hd dims over nkv K/V
+// heads with relative keys of d_rel dims: any whole number of query heads a K/V head at attention_head_dim's head
+// dims, or in a release build (FLYX_TUNE_CANDIDATES off) Inkling-2-Mini's shape alone (three query heads of 128 dims a
+// K/V head, relative dim 16), whose rounds take the grouped round kernel.
+bool rel_attention_fits(int nh, int nkv, int hd, int d_rel);
 // Causal relative-position-bias attention with per-query sink, virtual 0 sink, optional sliding window & ring KV,
 // optional prefill key windowing, and optional sigmoid(gate) multiply. out == nullptr writes fused split_out.
 // q8 (a round's rows: 1..16, or a wide round's, Launch::round_rows; out == nullptr, no window state): the outputs
@@ -113,7 +118,7 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
 // rel_attention's), at position P->position + r over its sequence's keys.  Each row the bits rel_attention gives it
 // in a launch of its sequence's own (the same kernels and splits; the per-head kernel with one row a block, which
 // gives a row the same bits as four).  false (nothing ran; rel_attention_seqs_takes): FP8 and binary16 caches
-// together; a head dim rel_attention does not take; or, where a sequence's own launch would take far key tiles on
+// together; a shape rel_attention does not take; or, where a sequence's own launch would take far key tiles on
 // tensor cores (option attn_round_far: rel_attention's condition), caches of a slot a position together with ring
 // caches, whose launch has no far kernel.  What of the table picks its kernels or a launch parameter is part of
 // rel_seqs_kernels.

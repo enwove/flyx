@@ -97,6 +97,12 @@ and `PYTHONOPTIMIZE`): the presets clear them, and `flyx_finish_test_labels` uns
 for the ones a test sets itself (its `ENVIRONMENT`). The tests' own variables (`FLYX_OPS_SEED`,
 `FLYX_TEST_GPU_MAX_USED_MIB`, `FLYX_TEST_CUDA_OPTIONS`) still pass.
 
+**A release build's tests.** With `FLYX_TUNE_CANDIDATES=OFF` (the `release-*` presets) a build has no kernels for the
+measurement options and for shapes no released model has ([building.md](building.md#attention-shapes-of-a-release-build)).
+`cuda_ops_*` prints `skip` for those cases and runs the rest; a tiny model's GPU test that comes to such a refusal is
+reported as skipped, whatever else it printed (its output says so). The gates in `AGENTS.md` are a `dev` build's, which
+skips none of them.
+
 The fixtures `make_assets` makes (`make_tiny.py --group core`) carry a digest and stamp in the assets directory
 (`.inputs-core`): they are made again only when what they are made from changed.
 

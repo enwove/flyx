@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/common/mma_e4m3.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
@@ -2131,15 +2134,8 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   }
   const bool rb_stage = opts(L).attn_rb_stage && d_rel == 16;
   const bool kv_prefetch = FP8 && opts(L).attn_kv_prefetch;
-  static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
-  (void)ready;
-  auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
-    kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
-        q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-        k_lo, k_hi, first_win, last_win, state, dst, ld_out, int(rb_stage), int(kv_prefetch), far_on);
-  };
   if constexpr (HD == 128) {
-    if (opts(L).attn_full_tiles) {
+    if (opts(L).attn_full_tiles || !FLYX_TUNE_CANDIDATES) {
       const bool rb_stage_eff =
           rb_stage && d_rel == 16 && rel_extent > 0 && rel_bias != nullptr &&
           (reinterpret_cast<uintptr_t>(rel_bias) & 15u) == 0;
@@ -2168,10 +2164,21 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
       }
     }
   }
-  run(k_rel_flash_prefill<HD, FP8>, nh, 128, rel_flash_smem<HD>(d_rel, rb_stage));
-  return true;
+  if constexpr (HD != 128 || FLYX_TUNE_CANDIDATES) {  // at 128 dims: with attn_full_tiles=0 alone
+    static const bool ready = set_dynamic_smem(k_rel_flash_prefill<HD, FP8>, rel_flash_smem<HD>(64, true));
+    (void)ready;
+    k_rel_flash_prefill<HD, FP8><<<dim3(nh, ceil_div(rows, 64)), 128, rel_flash_smem<HD>(d_rel, rb_stage), L.st>>>(
+        q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
+        k_lo, k_hi, first_win, last_win, state, dst, ld_out, int(rb_stage), int(kv_prefetch), far_on);
+    return true;
+  } else {
+    throw std::runtime_error("flyx-cuda: relative attention's prompt kernels need " +
+                             std::to_string(rel_flash_hd128_fast_smem<4>(64, false)) +
+                             " bytes of shared memory a block");
+  }
 }
 
+#if FLYX_TUNE_CANDIDATES  // a release build's relative attention has heads of 128 dims alone (rel_attention_fits)
 template bool launch_rel_flash<32, true>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
 template bool launch_rel_flash<32, false>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
@@ -2180,13 +2187,16 @@ template bool launch_rel_flash<64, true>(const float*, const float*, KvRef, cons
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
 template bool launch_rel_flash<64, false>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
+#endif
 template bool launch_rel_flash<128, true>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
 template bool launch_rel_flash<128, false>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
+#if FLYX_TUNE_CANDIDATES
 template bool launch_rel_flash<256, true>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
 template bool launch_rel_flash<256, false>(const float*, const float*, KvRef, const float*, const float*, int, const float*,
     int, int, int, int, int, int, int, float, const DevParams*, float*, int, const Launch&, int, const RelWindow&, bool);
+#endif
 
 }  // namespace flyx::cuda

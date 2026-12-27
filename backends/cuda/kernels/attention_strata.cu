@@ -16,6 +16,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -2565,8 +2566,10 @@ void prefer_shared_delta() {
 
 void launch_strata_rotate_q(int hd, const float* q, float* qr, int rows, int nh, cudaStream_t st) {
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES  // head dims 32 and 64: strata_supported
     case 32: k_strata_rotate_q<32><<<dim3(rows, nh), 32, 0, st>>>(q, qr); return;
     case 64: k_strata_rotate_q<64><<<dim3(rows, nh), 64, 0, st>>>(q, qr); return;
+#endif
     case 128: k_strata_rotate_q<128><<<dim3(rows, nh), 128, 0, st>>>(q, qr); return;
     case 256: k_strata_rotate_q<256><<<dim3(rows, nh), 256, 0, st>>>(q, qr); return;
   }
@@ -2578,10 +2581,12 @@ void launch_strata_scan_range_impl(const float* q, const KvRef& kv, const Strata
                                    int rows, float scale, const DevParams* P, float* partial, int slots,
                                    cudaStream_t st, bool cores, RelStrata rel, bool cta2, int first_split, int count,
                                    int total_splits) {
-  if (cores) {
-    k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, count), 128, 0, st>>>(
-        q, kv, nh, nkv, scale, P, partial, slots, sc.lse, sc.lse_stride, rel, first_split, total_splits);
-    return;
+  if constexpr (FLYX_TUNE_CANDIDATES) {  // option strata_scan=cores, which a release build refuses
+    if (cores) {
+      k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, count), 128, 0, st>>>(
+          q, kv, nh, nkv, scale, P, partial, slots, sc.lse, sc.lse_stride, rel, first_split, total_splits);
+      return;
+    }
   }
   const int total_warps = (rows * G + 7) / 8;
   // The CTA-packed scan stages each tile once for its warps' columns (rows x query heads, 8 a warp): the same
@@ -2637,6 +2642,7 @@ void launch_strata_scan_range(int hd, const float* q, const KvRef& kv, const Str
                               int rows, float scale, const DevParams* P, float* partial, int slots, cudaStream_t st,
                               bool cores, RelStrata rel, bool cta2, int first_split, int count, int total_splits) {
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES
     case 32:
       launch_strata_scan_hd<32>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
                                 first_split, count, total_splits);
@@ -2645,6 +2651,7 @@ void launch_strata_scan_range(int hd, const float* q, const KvRef& kv, const Str
       launch_strata_scan_hd<64>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
                                 first_split, count, total_splits);
       return;
+#endif
     case 128:
       launch_strata_scan_hd<128>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
                                  first_split, count, total_splits);
@@ -2692,12 +2699,14 @@ void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataSc
                                       pb, rf);                                                                    \
     return;                                                                                                       \
   }
+#if FLYX_TUNE_CANDIDATES  // strata_supported
   FLYX_STRATA_DELTA(32, 1) FLYX_STRATA_DELTA(32, 2) FLYX_STRATA_DELTA(32, 3) FLYX_STRATA_DELTA(32, 4)
   FLYX_STRATA_DELTA(64, 1) FLYX_STRATA_DELTA(64, 2) FLYX_STRATA_DELTA(64, 3) FLYX_STRATA_DELTA(64, 4)
-  FLYX_STRATA_DELTA(128, 1) FLYX_STRATA_DELTA(128, 2) FLYX_STRATA_DELTA(128, 3) FLYX_STRATA_DELTA(128, 4)
-  FLYX_STRATA_DELTA(128, 8) FLYX_STRATA_DELTA(128, 16)
-  FLYX_STRATA_DELTA(256, 1) FLYX_STRATA_DELTA(256, 2) FLYX_STRATA_DELTA(256, 4) FLYX_STRATA_DELTA(256, 6)
-  FLYX_STRATA_DELTA(256, 8)
+  FLYX_STRATA_DELTA(128, 1) FLYX_STRATA_DELTA(256, 1)
+#endif
+  FLYX_STRATA_DELTA(128, 2) FLYX_STRATA_DELTA(128, 3) FLYX_STRATA_DELTA(128, 4) FLYX_STRATA_DELTA(128, 8)
+  FLYX_STRATA_DELTA(128, 16)
+  FLYX_STRATA_DELTA(256, 2) FLYX_STRATA_DELTA(256, 4) FLYX_STRATA_DELTA(256, 6) FLYX_STRATA_DELTA(256, 8)
 #undef FLYX_STRATA_DELTA
 }
 
@@ -2726,6 +2735,7 @@ void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P,
                           int splits, const float* delta, int slices, const float* gate, int ld_gate, Out o, int ld_out,
                           int from, RelStrata rel, cudaStream_t st) {
   switch (hd) {
+#if FLYX_TUNE_CANDIDATES
     case 32:
       k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
@@ -2734,6 +2744,7 @@ void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P,
       k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
       return;
+#endif
     case 128:
       k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices,
                                                            gate, ld_gate, o, ld_out, from, rel);
@@ -2750,10 +2761,11 @@ void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P,
 bool strata_supported(int nh, int nkv, int hd, int bits) {
   if (nkv <= 0 || nh % nkv != 0 || bits < 2 || bits > 4) return false;
   const int g = nh / nkv;
-  if (hd == 256) return g == 1 || g == 2 || g == 4 || g == 6 || g == 8;
-  if (hd == 128) return g == 1 || g == 2 || g == 3 || g == 4 || g == 8 || g == 16;
-  if (hd == 64 || hd == 32) return g == 1 || g == 2 || g == 3 || g == 4;
-  return false;
+  if (hd == 256 && (g == 2 || g == 4 || g == 6 || g == 8)) return true;
+  if (hd == 128 && (g == 2 || g == 3 || g == 4 || g == 8 || g == 16)) return true;
+  // Shapes of no released model with a tiered cache: with the tuning candidates alone.
+  return FLYX_TUNE_CANDIDATES &&
+         ((g == 1 && (hd == 128 || hd == 256)) || ((hd == 32 || hd == 64) && g >= 1 && g <= 4));
 }
 
 int strata_words(int hd, int bits) {  // codes of a position and head, in 32-bit words
@@ -2773,7 +2785,7 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
   const DevParams* hot_P = P_hot ? P_hot : P;
   const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
   const int g = nh / nkv;
-  const bool cores = !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
+  const bool cores = FLYX_TUNE_CANDIDATES && !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
   const cudaStream_t st = L.st;
 
   launch_strata_rotate_q(hd, q, sc.qr, rows, nh, st);

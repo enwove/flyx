@@ -248,6 +248,7 @@ int bench_attn_round(int argc, char** argv) {
   const int splits = std::getenv("FLYX_BENCH_SPLITS") ? std::atoi(std::getenv("FLYX_BENCH_SPLITS"))
                                                       : round_splits(g_bench_opts, nh, nkv, hd);
   if (const char* e = std::getenv("FLYX_BENCH_Q8"); e && std::string(e) == "1") {
+    if (!has_candidates("attnround with FLYX_BENCH_Q8=1")) std::exit(2);
     cudaDeviceProp prop{};
     CK(cudaGetDeviceProperties(&prop, 0));
     g_bench_opts.rows_mma_q8 = true;
@@ -546,6 +547,7 @@ void bench_strata(int argc, char** argv) {
   DevParams* P = mem.zeroed<DevParams>(1);
   CK(cudaMemcpy(&P->position, &ctx, sizeof(int), cudaMemcpyHostToDevice));
   if (const char* e = std::getenv("FLYX_BENCH_STRATA"); e && std::string(e) == "check") {
+    if (!has_candidates("strata with FLYX_BENCH_STRATA=check")) std::exit(2);
     const size_t np = attention_partial_floats(rows, nh, hd, slots), nl = size_t(rows) * nh * sc.lse_stride;
     std::vector<float> pa(np), pr(np);
     std::vector<uint16_t> la(nl), lr(nl);
@@ -710,6 +712,7 @@ void bench_qsa(int argc, char** argv) {
     else if (arg.rfind("ctx=", 0) == 0) ctxs = ints(arg.substr(4));
     else row_counts.push_back(std::atoi(argv[i]));
   }
+  if (union_form == kQsaUnionF16 && !has_candidates("qsa with union=f16")) std::exit(2);
   if (row_counts.empty()) row_counts = {1, 8, 1024};
   if (ctxs.empty()) ctxs = {6144, 32768, 131072, 262144, 524288, 1048576};
   cudaStream_t st = nullptr;

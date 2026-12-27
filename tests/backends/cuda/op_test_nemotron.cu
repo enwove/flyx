@@ -841,7 +841,8 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
   const Vec S_next_ref = down(dSb, 4 * ss), W_next_ref = down(dWb, 4 * ws);
 
   // Tier A: ssm_round_recur (universal sm_80+)
-  {
+  const bool compiled = gdn_round_shape_compiled(d);
+  if (kernels_fit(compiled, "Tier A, dk " + std::to_string(d.dk) + " and ck " + std::to_string(d.ck))) {
     flag(ssm_round_recur_fits(d, rows, dS, ss, TL, false, -1), "Tier A ssm_round_recur_fits");
     flag(!ssm_round_recur_fits(d, rows, dS, ss, TL, true, kSlotNext), "Tier A rejects tree with next_sel >= 0");
     float *dSa = up(S4), *dWa = up(W4), *doa = dev<float>(size_t(rows) * vd);
@@ -902,7 +903,8 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
 
   // Tier B: gdn_round / k_ssm_round (portable sm_90+ cluster)
   const int cs = d.nv / d.nk;
-  const bool shape_eligible = (cs >= 1 && cs <= 8 && d.dv >= 32 && d.dv <= 128 && d.dv % 32 == 0 && cs * d.dv <= 512);
+  const bool shape_eligible = compiled && ssm_round_parts_compiled(d.dv) && cs >= 1 && cs <= 8 && d.dv >= 32 &&
+                              d.dv <= 128 && d.dv % 32 == 0 && cs * d.dv <= 512;
   {
     KernelOptions ko_no = opts(TL);
     ko_no.gdn_round_cluster = false;
@@ -1020,13 +1022,15 @@ void test_ssm_rounds(const GdnDims d, const int rows, const double tol) {
     const Vec bufs_t4 = down(bf.base + bf.slot_stride, bf.floats());
 
     // Tier A tree
-    float* ot_a = dev<float>(size_t(7) * vd);
-    CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
-    flag(ssm_round_recur(dproj, ld, dcw, dWt, ws, dSt, ss, -1, dal, ddt, bf, P, ot_a, 7, TL, dt),
-         "Tier A tree ran");
-    expect("Tier A tree: 0-ULP outputs vs unfused", down(ot_a, size_t(7) * vd), ot4, 0);
-    expect("Tier A tree: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs_t4, 0);
-    CK(cudaFree(ot_a));
+    if (compiled) {
+      float* ot_a = dev<float>(size_t(7) * vd);
+      CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * sizeof(float)));
+      flag(ssm_round_recur(dproj, ld, dcw, dWt, ws, dSt, ss, -1, dal, ddt, bf, P, ot_a, 7, TL, dt),
+           "Tier A tree ran");
+      expect("Tier A tree: 0-ULP outputs vs unfused", down(ot_a, size_t(7) * vd), ot4, 0);
+      expect("Tier A tree: 0-ULP replay vs unfused", down(bf.base + bf.slot_stride, bf.floats()), bufs_t4, 0);
+      CK(cudaFree(ot_a));
+    }
 
     // Tier B tree (sm_90+ & shape_eligible)
     if (shape_eligible && sm90_or_newer()) {

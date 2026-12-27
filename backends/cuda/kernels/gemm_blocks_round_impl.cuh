@@ -337,8 +337,20 @@ constexpr int kRoundWindow = 64;  // groups of 32 (two spans of round_q8_at); th
 template <int U>
 constexpr int kWindowUnitsAhead = kRoundWindow % (32 * U) == 0 ? U : kRoundWindow / 32;
 
+template <class F, int R>
+__host__ __device__ constexpr size_t round_window_bytes(bool mins) {
+  return size_t(R) * kRoundWindow * 32 + size_t(R) * kRoundWindow * 4 + (mins ? size_t(R) * kRoundWindow * 8 : 0);
+}
+// Whether the two windows of a round of R rows, with the type's tables, fit in a block's shared memory on every GPU a
+// release has code for (99 KB opt-in, the least any of them gives: GA10x, AD10x, GB20x).  There a staged
+// configuration of one run is never left with rows in global memory, and a release build has no kernel for it.
+template <class F, int R>
+__host__ __device__ constexpr bool round_windows_fit() {
+  return 2 * round_window_bytes<F, R>(F::kFlatRun != 0) + Q8LocalOf<F>::kBytes <= 99 * 1024;
+}
+
 // Exact reachability check for a compiled dp4a kernel instance on compute capability `cc` (0: any of the built ones).
-template <class F, int R, int C, int U, int NW, int STAGED, int P, bool HAS_MORE, bool GLU>
+template <class F, int R, int C, int U, int NW, int STAGED, int P, bool HAS_MORE, bool GLU, bool GROUP>
 __host__ __device__ constexpr bool round_kernel_active(int cc) {
 #if FLYX_TUNE_CANDIDATES
   (void)cc;
@@ -358,7 +370,8 @@ __host__ __device__ constexpr bool round_kernel_active(int cc) {
     if (!HAS_MORE && !GLU && CS == 1 && CR == R && ec == C && kWindowUnitsAhead<eu> == U && CNW == NW &&      \
         STAGED == 2 && CP == P)                                                                               \
       hit = true;                                                                                             \
-    if ((CS == 1 || CS == 2) && CR == R && ec == C && eu == U && kRoundWarps == NW && STAGED == 0 && CP == P) \
+    if ((CS == 1 || CS == 2) && CR == R && ec == C && eu == U && kRoundWarps == NW && STAGED == 0 &&          \
+        CP == P && (HAS_MORE || GLU || GROUP || !round_windows_fit<F, R>()))                                  \
       hit = true;                                                                                             \
   }
   FLYX_BLOCKS_ROUND(X)
@@ -379,10 +392,6 @@ __host__ __device__ constexpr bool round_tc_active(int cc) {
 #endif
 }
 
-template <class F, int R>
-__host__ __device__ constexpr size_t round_window_bytes(bool mins) {
-  return size_t(R) * kRoundWindow * 32 + size_t(R) * kRoundWindow * 4 + (mins ? size_t(R) * kRoundWindow * 8 : 0);
-}
 template <class F, int R, int C, int U, int NW, int P, class Cols>
 __device__ __forceinline__ void round_windows(const Tables& T, const typename Q8LocalOf<F>::type& local, const int8_t* A,
                                               const float* dA, const float* sA, const uint8_t* W, const uint16_t* D,
@@ -613,7 +622,7 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
   static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a GLU: one part of the rows, one run");
   static_assert(!GROUP || (!GLU && STAGED != 2 && std::is_void_v<Fn>), "a group: its own runs, not in windows");
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU, GROUP>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -2149,7 +2158,8 @@ void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, con
 // A configuration of the dp4a kernel (variants: blocks_round): R rows held, columns and groups ahead as it names them,
 // NW warps a block, and S: the rows staged in shared memory where they fit (where they do not, K too long: S = 1 in a
 // launch of one run stages them a window of K at a time, as S = 2 does, with kWindowUnitsAhead groups ahead, where two
-// windows fit; else the same configuration on 8 warps reading them from global memory; each gives the same bits).
+// windows fit; else the same configuration on 8 warps reading them from global memory, which a release build has only
+// where the windows may not fit, round_windows_fit; each gives the same bits).
 // Fn, Fn2: the types of the runs after the first in the same launch (more), or void.  The grid's turns: ceil(N / C) of
 // the first run, a column each of the others'.
 template <class F, int R, int CC, int CU, int NW, int S, int P = 1, class Fn = void, class Fn2 = void>
@@ -2203,12 +2213,18 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
       }
     }
   }
-  constexpr int GW = S ? kRoundWarps : NW;  // the rows from global memory (P divides 8 as it divides NW)
-  static const int resident = resident_blocks(k_round_blocks_q8<F, R, C, U, GW, 0, P, Fn, Fn2>, 32 * GW, 0);
-  const int grid = balanced_grid(turns, GW / P, resident);
-  launch_dependent(k_round_blocks_q8<F, R, C, U, GW, 0, P, Fn, Fn2>, dim3(grid), dim3(32 * GW), L, block_tables(),
-                   sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate), more,
-                   RoundGluArgs{}, NoRuns{});
+  if constexpr (!FLYX_TUNE_CANDIDATES && S != 0 && std::is_void_v<Fn> && round_windows_fit<F, R>()) {
+    std::fprintf(stderr, "flyx-cuda: a round of %d rows staged in shared memory needs %zu bytes of it a block\n", R,
+                 2 * round_window_bytes<F, R>(F::kFlatRun != 0));
+    std::abort();
+  } else {
+    constexpr int GW = S ? kRoundWarps : NW;  // the rows from global memory (P divides 8 as it divides NW)
+    static const int resident = resident_blocks(k_round_blocks_q8<F, R, C, U, GW, 0, P, Fn, Fn2>, 32 * GW, 0);
+    const int grid = balanced_grid(turns, GW / P, resident);
+    launch_dependent(k_round_blocks_q8<F, R, C, U, GW, 0, P, Fn, Fn2>, dim3(grid), dim3(32 * GW), L, block_tables(),
+                     sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate), more,
+                     RoundGluArgs{}, NoRuns{});
+  }
 }
 
 template <class F>

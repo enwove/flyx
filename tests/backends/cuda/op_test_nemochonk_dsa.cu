@@ -542,16 +542,25 @@ void test_dsa_index() {
   struct Shape {
     int dim, heads;
   };
+  const auto fits = [](Shape s, int prec) {
+    return kernels_fit(index_fits(s.heads, s.dim) && index_prec_fits(prec, true),
+                       "DSA index, " + std::to_string(s.heads) + " x " + std::to_string(s.dim) + ", " +
+                           std::to_string(8 * dsa_key_bytes(prec)) + "-bit keys");
+  };
   const Shape shapes[] = {{128, 4}, {128, 8}, {96, 2}, {32, 3}, {256, 2}};
   for (const Shape s : shapes)
-    for (const int key_bits : {16, 32}) dsa_key_write(s.dim, s.heads, key_bits, false);
+    for (const int prec : {kIndexFp16, kIndexFp32})
+      if (fits(s, prec)) dsa_key_write(s.dim, s.heads, int(8 * dsa_key_bytes(prec)), false);
   dsa_key_write(128, 4, 16, true);
   for (const Shape s : shapes)
-    for (const int prec : {kIndexFp16, kIndexFp32}) dsa_scores(s.dim, s.heads, prec);
+    for (const int prec : {kIndexFp16, kIndexFp32})
+      if (fits(s, prec)) dsa_scores(s.dim, s.heads, prec);
   for (const int heads : {1, 2, 4, 8})
-    for (const int prec : {kIndexFp16, kIndexFp32}) dsa_scores_long(heads, prec);
+    for (const int prec : {kIndexFp16, kIndexFp32})
+      if (fits({128, heads}, prec)) dsa_scores_long(heads, prec);
   for (const Shape s : shapes)
-    for (const int prec : {kIndexFp16, kIndexFp32}) dsa_tree_scores(s.dim, s.heads, prec);
+    for (const int prec : {kIndexFp16, kIndexFp32})
+      if (fits(s, prec)) dsa_tree_scores(s.dim, s.heads, prec);
 }
 
 static float dsa_nan(uint32_t bits) {

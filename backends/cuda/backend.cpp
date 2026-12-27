@@ -469,6 +469,20 @@ OptionSpec auto_name_choice_opt(const char* name, int KernelOptions::*ptr, bool 
   };
 }
 
+// An option some of whose values (`candidates`) ask for kernels only a build with the tuning candidates has
+// (FLYX_TUNE_CANDIDATES): a release build refuses them, so that no measurement times another kernel than it asked for.
+OptionSpec with_candidates(OptionSpec spec, [[maybe_unused]] std::initializer_list<const char*> candidates) {
+#if !FLYX_TUNE_CANDIDATES
+  spec.parse = [parse = std::move(spec.parse), names = std::vector<std::string>(candidates.begin(), candidates.end())](
+                   const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+    if (std::find(names.begin(), names.end(), val) == names.end()) return parse(key, val, o, err);
+    *err = key + "=" + val + " is not compiled in this build (configure with -DFLYX_TUNE_CANDIDATES=ON)";
+    return false;
+  };
+#endif
+  return spec;
+}
+
 // Which values in its range a whole-number option takes, saying why not in err (round_wide_takes).
 using WholeTakes = bool (*)(const std::string& key, const std::string& val, int v, std::string* err);
 
@@ -715,7 +729,7 @@ const std::vector<OptionSpec>& option_specs() {
                     ? (o.kernels.attention == kAttnSplit ? "attention=split" : "attention=head")
                     : "";
        }},
-      {"qsa_union",
+      with_candidates({"qsa_union",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "f16", "e4m3"}, err)) return false;
          o->kernels.qsa_union = val == "off"    ? kQsaUnionOff
@@ -729,8 +743,8 @@ const std::vector<OptionSpec>& option_specs() {
          const int v = o.kernels.qsa_union;
          return std::string("qsa_union=") +
                 (v == kQsaUnionOff ? "off" : v == kQsaUnionF16 ? "f16" : v == kQsaUnionE4m3 ? "e4m3" : "auto");
-       }},
-      {"index_prec",
+       }}, {"f16"}),
+      with_candidates({"index_prec",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"fp32", "fp16", "fp8"}, err)) return false;
          o->kernels.index_prec = val == "fp16" ? kIndexFp16 : val == "fp8" ? kIndexFp8 : kIndexFp32;
@@ -740,12 +754,14 @@ const std::vector<OptionSpec>& option_specs() {
          if (o.kernels.index_prec == def.kernels.index_prec) return "";
          return std::string("index_prec=") +
                 (o.kernels.index_prec == kIndexFp16 ? "fp16" : o.kernels.index_prec == kIndexFp8 ? "fp8" : "fp32");
-       }},
+       }}, {"fp32", "fp16"}),
       kernel_bool_choice_opt("gemm", &KernelOptions::row_gemms, "rows", "auto"),
-      kernel_bool_choice_opt("rows_attention", &KernelOptions::rows_mma, "mma", "cores"),
+      with_candidates(kernel_bool_choice_opt("rows_attention", &KernelOptions::rows_mma, "mma", "cores"), {"cores"}),
       kernel_whole_opt("rows_attention_from", &KernelOptions::rows_mma_from),
-      kernel_int_choice_opt("rows_attention_parts", &KernelOptions::rows_mma_parts, {"1", "2", "3"}),
-      kernel_bool_choice_opt("rows_attention_q", &KernelOptions::rows_mma_q8, "fp8", "16"),
+      // A release build has the default's parts alone: one, and a QSA layer's three (qsa_decode_tc_parts).
+      with_candidates(kernel_int_choice_opt("rows_attention_parts", &KernelOptions::rows_mma_parts, {"1", "2", "3"}),
+                      {"1", "2", "3"}),
+      with_candidates(kernel_bool_choice_opt("rows_attention_q", &KernelOptions::rows_mma_q8, "fp8", "16"), {"fp8"}),
       {"rows_attention_cfg",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          const int idx = attention_rows_cfg_index(val.c_str());
@@ -949,7 +965,7 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
-      kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"),
+      with_candidates(kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"), {"cores"}),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
@@ -1062,7 +1078,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("flash_sums", &KernelOptions::flash_sums, {"0", "16", "32"}),
       kernel_flag_opt("flash_fp8", &KernelOptions::flash_fp8),
       // Inkling-2's rounds (some also read from the environment: kEnvAliases).
-      kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
+      with_candidates(kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}), {"4"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, kAttnRelMaxSplits),
@@ -1084,7 +1100,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_rb_stage", &KernelOptions::attn_rb_stage),
       kernel_flag_opt("attn_kv_prefetch", &KernelOptions::attn_kv_prefetch),
       kernel_int_choice_opt("attn_gqa_block", &KernelOptions::attn_gqa_block, {"0", "1"}),
-      kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
+      with_candidates(kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles), {"0"}),
       kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
       table_whole_opt("attn_far_pairs", &KernelOptions::attn_far_pairs, &BackendOptions::attn_far_pairs_given),
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
@@ -1237,7 +1253,9 @@ struct EnvAlias {
   void (*set)(BackendOptions* o, int v);
 };
 const EnvAlias kEnvAliases[] = {
-    {"FLYX_SC_CLUSTER", "sc_cluster", [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 4 || v == 8 ? v : 1; }},
+    // (4 in a build without its kernels, FLYX_TUNE_CANDIDATES off: one block, which is what would run)
+    {"FLYX_SC_CLUSTER", "sc_cluster",
+     [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 8 || (FLYX_TUNE_CANDIDATES && v == 4) ? v : 1; }},
     {"FLYX_MOE_VEC", "moe_vec", [](BackendOptions* o, int v) { o->kernels.moe_vec = v != 0; }},
     {"FLYX_WARM", "warm", [](BackendOptions* o, int v) { o->kernels.warm = v & kWarmAll; }},
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",

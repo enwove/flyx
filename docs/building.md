@@ -53,9 +53,20 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_BUILD_UI` | `AUTO` (`dev`) / `ON` (`release`) | Build the native CPUI desktop console (`flyx-ui`, `apps/flyx-ui/`). `AUTO` (default) builds `flyx-ui` whenever Cargo and (on Linux) `pkg-config`, `libfontconfig1-dev`, and `libwayland-dev` are present, skipping it otherwise; `ON` requires them and fails configure if missing (set by `base-release-pkg` for release packages); `OFF` skips the UI for headless server or CI builds. When `FLYX_STANDALONE_EXE=ON`, also builds `flyx-ui-static` (`flyx_ui.lib` / `libflyx_ui.a`) and links it directly into `flyx-standalone`. |
 | `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. The line tables and the PTX text they point into are most of the device code's bytes, which the NVIDIA driver handles with the code at every load and keeps in its compute cache (1 GiB by default, `CUDA_CACHE_MAXSIZE`, its oldest entries dropped first): builds with line tables used in turns can push each other's kernels out of it, and each then finalizes them again at its next load ([`CUDA_BINARY_LOADER_THREAD_COUNT`](server.md#4-environment-variables)). |
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
-| `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes each cubin to the configurations of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`). |
+| `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates. `OFF` keeps what a released model runs by default: each cubin's configurations are those of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`; kernels that only a measurement option asks for are left out, and the option refused ([server.md](server.md) names them); and so are attention shapes of no released model ([below](#attention-shapes-of-a-release-build)). |
 | `FLYX_HOST_SIZE` | `OFF` / `ON` | MSVC: compile the host code for size (`/Os`), all but the files that work through a prompt, a file's bytes, a picture or a plan's candidates (`flyx_for_size` in [CMakeLists.txt](../CMakeLists.txt)). |
 | `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |
+
+### Attention shapes of a release build
+
+With `FLYX_TUNE_CANDIDATES=OFF`, the kernels are compiled for the shapes of the models flyx names in [models.md](models.md):
+
+- **Attention of 64, 128 and 256 dims a head** runs with any number of query heads a K/V head that a build with the candidates takes, and the same K/V formats. Outside sliding windows, a round of 1, 2 or 4 query heads of 64 dims, 1 or 6 of 128, or 1 of 256 reads its keys on tensor cores at every length, where the float32 kernel would take those of fewer than 8,192 keys.
+- **Heads of 32 dims** (small test models) have binary16 K/V only.
+- **StrataFlux** (`--kv-method strata`) takes 2, 3, 4, 8 or 16 query heads of 128 dims, or 2, 4, 6 or 8 of 256.
+- **Sparse attention** (Qwen4Exp's QSA, NemoChonk's DSA) takes heads of 256 dims and an indexer of 65 to 128 dims a key; **Inkling-2's relative attention** Inkling-2-Mini's shape.
+
+A model of another shape is refused at load with a message that names the option, but for StrataFlux, which `auto` then leaves off.
 
 ---
 

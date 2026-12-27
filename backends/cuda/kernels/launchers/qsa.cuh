@@ -80,8 +80,13 @@ constexpr size_t qsa_select_scratch_bytes(int max_rows, int keep) {
   return size_t(max_rows) * kQsaSelectChunks * (size_t(keep) * (sizeof(float) + sizeof(int)) + sizeof(int));
 }
 
-// Whether QSA kernels take an indexer of `heads` heads of `dim` dims (dims at most 256).
+// Whether the sparse attention kernels take an indexer of `heads` heads of `dim` dims (at most 256; in a release build,
+// FLYX_TUNE_CANDIDATES off, 65 to 128: every released model's are 128), its keys in precision `prec` (IndexPrec; a
+// release build: FP8, or with a DSA indexer binary16), and attention heads of hd dims (attention_head_dim's; a
+// release build: 256).
 bool index_fits(int heads, int dim);
+bool index_prec_fits(int prec, bool dsa);
+bool qsa_attention_fits(int hd);
 struct SparseIndex {
   int dim, heads, group, keep, rot;
   double theta;

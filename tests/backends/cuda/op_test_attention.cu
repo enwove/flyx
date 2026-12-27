@@ -740,13 +740,10 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
   }
   // The rows of attention_rows_mma_from's keys or more on the tensor-core rows kernel (one binary16 part of q and p
   // by default at every head dim; at head dim 512 from min(rows_mma_from, 16384 / nh) keys; sliding-window layers at
-  // head dim <= 256 from min(attention_rows_mma_from(...), 512) active keys per row), the others float32 sums over the
-  // keys
-  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
-  const int swa_from = std::min(base_from, 512);
+  // head dim <= 256 from 512 active keys per row at most), the others float32 sums over the keys
+  const int mma_from = attention_rows_mma_from(opts(TL), nh, nkv, hd, window > 0);
   const int max_active = window > 0 ? std::min(ctx + rows, causal ? window : 2 * window - 1) : ctx + rows;
-  const bool tc_rows =
-      window > 0 ? (hd <= 256 ? max_active >= swa_from : max_active >= base_from) : ctx + rows >= base_from;
+  const bool tc_rows = max_active >= mma_from;
   expect("attention " + tag, down(dout, out.size()), out, rows_tolerance(tc_rows, 0, hd, ctx));
   if (window > 0) {  // sliding-window ring buffer (KvRef::ring > 0): bit-identical to flat cache across ring wraps
     const int ring = window + rows + 7;
@@ -813,6 +810,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
                               {"tensor cores, q and p in two parts", true, 0, 2},
                               {"tensor cores, q and p in three parts", true, 0, 3}};
     for (const Choice& c : choices) {
+      if (c.parts > 1 && !kEveryKernel) continue;
       KernelOptions o;
       o.rows_mma = c.mma;
       o.rows_mma_from = c.from;
@@ -1008,6 +1006,7 @@ EdgeValues edge_values(const uint8_t* dV, int total, int ctx, int nkv, int hd) {
 }
 
 void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm) {
+  if (!kernels_fit(attention_rows_head_dim(hd), "attention, fp8 cache, hd " + std::to_string(hd))) return;
   static bool checked_e4m3_sw = false;
   if (!checked_e4m3_sw) {
     checked_e4m3_sw = true;
@@ -1132,6 +1131,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
                               {"tensor cores, q and p in two parts", 0, 2},
                               {"tensor cores, q and p in three parts", 0, 3}};
     for (const Choice& c : choices) {
+      if (c.parts > 1 && !kEveryKernel) continue;
       KernelOptions o;
       o.rows_mma = true;
       o.rows_mma_from = c.from;
@@ -1385,6 +1385,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
 // attention_split (GQA), attention_rows_mma (chain & tree), attention_flash (splits, windows, packing),
 // deferred V-scale extreme binades + zero V rows, and kv_window / compact_kv byte-exactness.
 void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, double theta, bool qk_norm) {
+  if (!kernels_fit(attention_rows_head_dim(hd), "attention, nvfp4 cache, hd " + std::to_string(hd))) return;
   static bool checked_decode = false;
   if (!checked_decode) {
     checked_decode = true;
@@ -1563,8 +1564,10 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
   const int splits = 5;
   const float scale = float(1.0 / std::sqrt(hd));
   float* part = dev<float>(attention_partial_floats(rows, nh, hd, splits));
+  // The float32 kernel of the shape's query groups: a release build has it where a round takes it, G <= 8.
+  const bool gqa = kEveryKernel || attention_rows_mma_from(KernelOptions{}, nh, nkv, hd) > 0;
   // 1) GQA float32 split-K (rows_mma = false) vs float64 and R=1 bit-exactness.
-  {
+  if (gqa) {
     KernelOptions oc = *TL.opt;
     oc.rows_mma = false;
     Launch LC = TL;
@@ -1590,6 +1593,7 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
                               {"rows_mma 3 parts", 0, 3}};
     float* doutc = dev<float>(out.size());
     for (const Choice& c : choices) {
+      if (c.parts > 1 && !kEveryKernel) continue;
       KernelOptions o = *TL.opt;
       o.rows_mma = true;
       o.rows_mma_from = c.from;
@@ -1642,6 +1646,7 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
               P, kPosPosition, false, dqt, kvt, 0, 0, dtree);
     float *dtout = dev<float>(out.size()), *dpath = dev<float>(size_t(nh) * hd);
     for (bool use_mma : {false, true}) {
+      if (!use_mma && !gqa) continue;
       KernelOptions o = *TL.opt;
       o.rows_mma = use_mma;
       o.rows_mma_from = 0;
@@ -2241,6 +2246,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   // Both selectors must return the same ordered pairs: the correction accumulates them in list order.
   // This window covers all pairs in the first row and part of the last row of a multirow pass.
   for (bool mma : {false, true}) {
+    if (!mma && !kEveryKernel) continue;  // strata_scan=cores
     StrataScratch recent = sc;
     recent.how = {1 << 20, 0, 2 * (ctx / 2 + 1), ctx / 2 + 1};
     KernelOptions options;
@@ -2287,6 +2293,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     home.vqs = host_mapped(dvqs, size_t(cap) * nkv);
     const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
     for (bool mma : {true, false}) {
+      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
       KernelOptions options;
       options.strata_mma = mma;
       Launch launch = TL;
@@ -2771,6 +2778,9 @@ void strata_select_chunks_case() {
 }
 
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, kv_storage::KvFormat fmt) {
+  if (!kernels_fit(strata_supported(nh, nkv, hd, bits),
+                   "strata, hd " + std::to_string(hd) + ", " + std::to_string(nh / nkv) + " query heads a KV head"))
+    return;
   test_strata_layout(hd, nh, nkv, rows, ctx, bits, fmt, false);
   if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fmt, true);
   if (hd == 32 && nh == 4 && nkv == 2 && ctx == 100 && fmt == kv_storage::KvFormat::binary16) strata_select_chunks_case();
@@ -3604,10 +3614,9 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "");
   const int max_active = std::min(pos + R_round, window);
-  // attention_split's switch to the tensor-core rows kernel: min(attention_rows_mma_from(...), 512) for sliding
-  // windows at head dim <= 256 (0 for G > 8 shapes such as G = 16, hd = 128), else attention_rows_mma_from's
-  const int base_from = attention_rows_mma_from(opts(TL), nh, nkv, hd);
-  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
+  // attention_split's switch to the tensor-core rows kernel: at most 512 for sliding windows at head dim <= 256 (0
+  // for G > 8 shapes such as G = 16, hd = 128)
+  const int mma_from = attention_rows_mma_from(opts(TL), nh, nkv, hd, true);
   const bool any_mma = max_active >= mma_from;
   const double round_tol = rows_tolerance(any_mma, 0, hd, max_active);
 
@@ -3816,8 +3825,7 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
   const std::string tag = "hd=" + std::to_string(hd) + " G=" + std::to_string(G) + " win=" + std::to_string(window) +
                           " pos=" + std::to_string(pos) + (sinks ? " sinks" : "") + (force_mma ? " mma" : "");
   const int max_active = std::min(pos + max_depth + 1, window);
-  const int base_from = attention_rows_mma_from(o, nh, nkv, hd);
-  const int mma_from = hd <= 256 ? std::min(base_from, 512) : base_from;
+  const int mma_from = attention_rows_mma_from(o, nh, nkv, hd, true);
   const bool any_mma = max_active >= mma_from;
   expect("swa tree 32 rows vs f64 " + tag, all, want, rows_tolerance(any_mma, 0, hd, max_active));
 
@@ -4096,7 +4104,7 @@ void swa_gated_g16_tree_case(int window, int pos) {
 void test_attention_swa() {
   std::printf("sliding-window attention (grouped MMA + flash GQA EXT + flash 512)\n");
   // Muse Glimmer 1.5 SWA: hd=128, G=16 (32/2), window=128 and window=2048 across pos=0, window-10, ring+77,
-  // plus pos=504 (len=505..520 for R=16); base_from == 0 runs k_attention_rows_mma directly at every active key count.
+  // plus pos=504 (len=505..520 for R=16); a cut of 0 runs k_attention_rows_mma directly at every active key count.
   for (int window : {128, 2048}) {
     const int ring = window + 128;
     for (int pos : {0, window - 10, ring + 77}) swa_case(32, 2, 128, window, pos, false);
@@ -4610,6 +4618,7 @@ struct RowsCache {
 // them), and the G query heads laid out as a KV head each (the K/V repeated, the same parts) give the same bits: a
 // column's bits do not depend on where in a warp it sits.
 void rows_packed_case(int hd, int G, int nkv, int ctx, bool fp8, int window, bool sinks, bool gate) {
+  if (!kernels_fit(attention_rows_head_dim(hd), "rows kernel, hd " + std::to_string(hd))) return;
   constexpr int kMost = 24;
   const int nh = G * nkv, qw = nh * hd, total = ctx + kMost, splits = kRoundSplits;
   seed("attention rows packed", hd, G, nkv, ctx, fp8 ? 1 : 0, window, sinks ? 1 : 0, gate ? 1 : 0);
@@ -5016,6 +5025,7 @@ void rows_nvfp4_g16_wide_warps_case(int ctx, int splits, int cc) {
     std::printf("  skip no max_warps=16 configuration compiled for %s on sm_%d\n", shape.c_str(), cc);
   } else {
     for (const int parts : {0, 3}) {
+      if (parts > 1 && !kEveryKernel) continue;
       KernelOptions o = opts(TL);
       o.rows_mma = true;
       o.rows_mma_from = 0;

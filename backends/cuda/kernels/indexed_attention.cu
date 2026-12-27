@@ -14,6 +14,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -4319,6 +4320,35 @@ __global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
   }
 }
 
+// The indexers and attention shapes a release build's kernels take (FLYX_TUNE_CANDIDATES off): those of the models with
+// a sparse attention layer (Qwen4Exp's and NemoChonk's).  Keys of 65 to 128 dims, four a lane, in FP8 (QSA) or binary16
+// (DSA); a prompt pass's QSA scores on the tensor cores with 4 heads of 128 dims; attention heads of 256 dims.
+// A model of another shape, or a key precision by option, is refused at load (index_fits, qsa_attention_fits).
+constexpr bool kEveryIndex = FLYX_TUNE_CANDIDATES != 0;
+constexpr bool index_prec_compiled(int prec, bool dsa) { return kEveryIndex || prec == (dsa ? kIndexFp16 : kIndexFp8); }
+
+// run(E): the dims of a key a lane holds, those of its instance.
+template <class Run>
+void with_index_lane(int dim, Run run) {
+  if constexpr (kEveryIndex) {
+    if (dim <= 32) return run(std::integral_constant<int, 1>{});
+    if (dim <= 64) return run(std::integral_constant<int, 2>{});
+    if (dim > 128) return run(std::integral_constant<int, 8>{});
+  }
+  run(std::integral_constant<int, 4>{});
+}
+
+// run(HD): an attention head's dims, those of its instance.
+template <class Run>
+void with_qsa_head_dim(int hd, Run run) {
+  if constexpr (kEveryIndex) {
+    if (hd == 32) return run(std::integral_constant<int, 32>{});
+    if (hd == 64) return run(std::integral_constant<int, 64>{});
+    if (hd == 128) return run(std::integral_constant<int, 128>{});
+  }
+  run(std::integral_constant<int, 256>{});
+}
+
 template <int D, int H, int PREC>
 void launch_score_tc_parts(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                            int stride, const DevParams* p, cudaStream_t st) {
@@ -4340,18 +4370,31 @@ void launch_score_tc_parts(SparseIndex ix, const float* proj, IndexCache cache, 
 template <int D, int H>
 void launch_score_tc_prec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int stride, const DevParams* p, cudaStream_t st) {
-  if (cache.prec == kIndexFp32) launch_score_tc_parts<D, H, kIndexFp32>(ix, proj, cache, first, n, scores, stride, p, st);
-  else if (cache.prec == kIndexFp16) launch_score_tc_parts<D, H, kIndexFp16>(ix, proj, cache, first, n, scores, stride, p, st);
-  else launch_score_tc_parts<D, H, kIndexFp8>(ix, proj, cache, first, n, scores, stride, p, st);
+  if constexpr (kEveryIndex) {
+    if (cache.prec == kIndexFp32)
+      return launch_score_tc_parts<D, H, kIndexFp32>(ix, proj, cache, first, n, scores, stride, p, st);
+    if (cache.prec == kIndexFp16)
+      return launch_score_tc_parts<D, H, kIndexFp16>(ix, proj, cache, first, n, scores, stride, p, st);
+  }
+  launch_score_tc_parts<D, H, kIndexFp8>(ix, proj, cache, first, n, scores, stride, p, st);
+}
+
+// Whether the tensor cores score this indexer's prompt passes.
+bool score_tc_takes(const SparseIndex& ix) {
+  if (!kEveryIndex) return ix.dim == 128 && ix.heads == 4;
+  return (ix.dim == 32 || ix.dim == 64 || ix.dim == 128 || ix.dim == 256) &&
+         (ix.heads == 1 || ix.heads == 2 || ix.heads == 4 || ix.heads == 8);
 }
 
 template <int D>
 void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                            int stride, const DevParams* p, cudaStream_t st) {
-  if (ix.heads == 1) launch_score_tc_prec<D, 1>(ix, proj, cache, first, n, scores, stride, p, st);
-  else if (ix.heads == 2) launch_score_tc_prec<D, 2>(ix, proj, cache, first, n, scores, stride, p, st);
-  else if (ix.heads == 4) launch_score_tc_prec<D, 4>(ix, proj, cache, first, n, scores, stride, p, st);
-  else launch_score_tc_prec<D, 8>(ix, proj, cache, first, n, scores, stride, p, st);
+  if constexpr (kEveryIndex) {
+    if (ix.heads == 1) return launch_score_tc_prec<D, 1>(ix, proj, cache, first, n, scores, stride, p, st);
+    if (ix.heads == 2) return launch_score_tc_prec<D, 2>(ix, proj, cache, first, n, scores, stride, p, st);
+    if (ix.heads == 8) return launch_score_tc_prec<D, 8>(ix, proj, cache, first, n, scores, stride, p, st);
+  }
+  launch_score_tc_prec<D, 4>(ix, proj, cache, first, n, scores, stride, p, st);
 }
 
 constexpr size_t kVecSharedCap = 48 << 10;
@@ -4391,12 +4434,11 @@ void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int f
                       const DevParams* p, const TreeRows* tree, cudaStream_t st, const Launch* L) {
   if constexpr (E == 4 && !DSA) {
     if (!tree && ix.dim == 128 && reinterpret_cast<uintptr_t>(proj) % 16 == 0) {  // its queries copied as float4
-      switch (ix.heads) {
-        case 1: return launch_score_oct<PREC, 1>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        case 2: return launch_score_oct<PREC, 2>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        case 4: return launch_score_oct<PREC, 4>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        case 8: return launch_score_oct<PREC, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
-        default: break;
+      if (ix.heads == 4) return launch_score_oct<PREC, 4>(ix, proj, cache, first, n, scores, stride, p, st, L);
+      if constexpr (kEveryIndex) {
+        if (ix.heads == 1) return launch_score_oct<PREC, 1>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        if (ix.heads == 2) return launch_score_oct<PREC, 2>(ix, proj, cache, first, n, scores, stride, p, st, L);
+        if (ix.heads == 8) return launch_score_oct<PREC, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
       }
     }
   }
@@ -4426,12 +4468,19 @@ void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int f
 template <int E, bool DSA = false>
 void launch_score_vec_prec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                            int stride, const DevParams* p, const TreeRows* tree, cudaStream_t st, const Launch* L) {
-  if (cache.prec == kIndexFp32)
-    launch_score_vec<E, kIndexFp32, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-  else if (cache.prec == kIndexFp16)
-    launch_score_vec<E, kIndexFp16, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-  else
-    launch_score_vec<E, kIndexFp8, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+  if constexpr (index_prec_compiled(kIndexFp32, DSA)) {
+    if (cache.prec == kIndexFp32)
+      return launch_score_vec<E, kIndexFp32, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+  }
+  if constexpr (index_prec_compiled(kIndexFp16, DSA)) {
+    if (cache.prec == kIndexFp16)
+      return launch_score_vec<E, kIndexFp16, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+  }
+  if constexpr (index_prec_compiled(kIndexFp8, DSA)) {
+    if (cache.prec == kIndexFp8)
+      return launch_score_vec<E, kIndexFp8, DSA>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+  }
+  throw std::logic_error("flyx-cuda: an indexer's keys in a precision this build has no kernels for");
 }
 
 template <int HD, kv_storage::KvFormat F>
@@ -4466,13 +4515,16 @@ void launch_decode_gqa_gh(SparseIndex ix, const int* selected, const float* q, K
           ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
     }
   };
-  if (G <= 1) run(std::integral_constant<int, 1>{});
-  else if (G <= 2) run(std::integral_constant<int, 2>{});
-  else if (G <= 4) run(std::integral_constant<int, 4>{});
-  else if (G <= 6) run(std::integral_constant<int, 6>{});
-  else if (G <= 8) run(std::integral_constant<int, 8>{});
-  else if (G <= 12) run(std::integral_constant<int, 12>{});
-  else run(std::integral_constant<int, 8>{});
+  // Fewer than 8 query heads a KV head: a kernel of their own count, or (in a release build, whose models have 8 or
+  // more) the one of 8, which skips the heads there are not.  The same bits.
+  if constexpr (kEveryIndex) {
+    if (G <= 1) return run(std::integral_constant<int, 1>{});
+    if (G <= 2) return run(std::integral_constant<int, 2>{});
+    if (G <= 4) return run(std::integral_constant<int, 4>{});
+    if (G <= 6) return run(std::integral_constant<int, 6>{});
+  }
+  if (G > 8 && G <= 12) return run(std::integral_constant<int, 12>{});
+  run(std::integral_constant<int, 8>{});
 }
 
 // The rows [first, first + n) of x ([rows][K] float32) in 8 bits where o puts them, as k_stage_q8 stages a prefill
@@ -4502,7 +4554,7 @@ bool qsa_union_e4m3_loaded() {
 // on a Qwen4-35B-A3B 8K prefill, 604 vs 602 ms, and longer on 32K, 2103 vs 1949; e4m3 567 and 1846).  f16: binary16
 // everywhere, for measurement on GPUs before sm_90.
 int qsa_union_form(int option) {
-  if (option == kQsaUnionOff || option == kQsaUnionF16) return option;
+  if (option == kQsaUnionOff || (option == kQsaUnionF16 && kEveryIndex)) return option;
   return qsa_union_e4m3_loaded() ? kQsaUnionE4m3 : kQsaUnionOff;
 }
 
@@ -4541,12 +4593,14 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
       const int union_rows = std::clamp(short_from - first, 0, n);
       if (union_rows > 0 && ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
         const dim3 grid((union_rows + kQsaUnionRows - 1) / kQsaUnionRows, nkv);
+        if constexpr (kEveryIndex) {  // qsa_union=f16, which a release build refuses
+          if (form == kQsaUnionF16)
+            launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                                    first, union_rows, p, q8);
+        }
         if (form == kQsaUnionE4m3)
           launch_union<HD, true>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
                                  first, union_rows, p, q8);
-        else
-          launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                  first, union_rows, p, q8);
         if (union_rows == n) return;
         selected += size_t(union_rows) * ix.keep;
         first += union_rows;
@@ -4580,10 +4634,7 @@ void launch_prefill_tc_hd(int hd, SparseIndex ix, const int* selected, const flo
     launch_prefill_tc<decltype(hd_tag)::value, F>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
                                                   first, n, total, p, ew, st, union_option, q8);
   };
-  if (hd == 32) run(std::integral_constant<int, 32>{});
-  else if (hd == 64) run(std::integral_constant<int, 64>{});
-  else if (hd == 128) run(std::integral_constant<int, 128>{});
-  else run(std::integral_constant<int, 256>{});
+  with_qsa_head_dim(hd, run);
 }
 
 // The decode / narrow kernel on the tensor cores: q and p in `parts` binary16 parts (1 to 3), HD 128 or 256, G <= 8.
@@ -4602,15 +4653,17 @@ void launch_decode_tc_hd(int hd, int parts, SparseIndex ix, const int* selected,
           ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
     }
   };
-  using H128 = std::integral_constant<int, 128>;
-  using H256 = std::integral_constant<int, 256>;
   auto with_parts = [&](auto hd_tag) {
-    if (parts == 1) run(hd_tag, std::integral_constant<int, 1>{});
-    else if (parts == 2) run(hd_tag, std::integral_constant<int, 2>{});
-    else run(hd_tag, std::integral_constant<int, 3>{});
+    if constexpr (kEveryIndex) {  // rows_attention_parts=1|2, which a release build refuses
+      if (parts == 1) return run(hd_tag, std::integral_constant<int, 1>{});
+      if (parts == 2) return run(hd_tag, std::integral_constant<int, 2>{});
+    }
+    run(hd_tag, std::integral_constant<int, 3>{});
   };
-  if (hd == 128) with_parts(H128{});
-  else with_parts(H256{});
+  if constexpr (kEveryIndex) {
+    if (hd == 128) return with_parts(std::integral_constant<int, 128>{});
+  }
+  with_parts(std::integral_constant<int, 256>{});
 }
 
 template <kv_storage::KvFormat F>
@@ -4622,10 +4675,7 @@ void launch_decode_gqa_hd(int hd, SparseIndex ix, const int* selected, const flo
     launch_decode_gqa_gh<decltype(hd_tag)::value, F>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
                                                      part, first, n, splits, p, tree, ew, round_fb, st, L);
   };
-  if (hd == 32) run(std::integral_constant<int, 32>{});
-  else if (hd == 64) run(std::integral_constant<int, 64>{});
-  else if (hd == 128) run(std::integral_constant<int, 128>{});
-  else run(std::integral_constant<int, 256>{});
+  with_qsa_head_dim(hd, run);
 }
 
 // The register slots a select lane of a THREADS-thread block takes for a row of up to `keys` keys (THREADS * slots of
@@ -4690,8 +4740,13 @@ void select_groups(SparseIndex ix, const float* scores, int stride, int* selecte
 }  // namespace
 
 bool index_fits(int heads, int dim) {
+  if (!kEveryIndex && (dim <= 64 || dim > 128)) return false;
   return heads > 0 && dim > 0 && dim <= 256 && size_t(heads) * size_t(dim) <= 4096;
 }
+
+bool index_prec_fits(int prec, bool dsa) { return index_prec_compiled(prec, dsa); }
+
+bool qsa_attention_fits(int hd) { return attention_head_dim(hd) && (kEveryIndex || hd == 256); }
 
 void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, const DevParams* p, const TreeRows* tree,
                      cudaStream_t st, const Launch* L) {
@@ -4707,10 +4762,7 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
       else
         k_dsa_write_keys<E><<<blocks, kDsaWriteWarps * 32, 0, st>>>(ix, proj, cache, rows, raw_lo, p, tree);
     };
-    if (ix.dim <= 32) run(std::integral_constant<int, 1>{});
-    else if (ix.dim <= 64) run(std::integral_constant<int, 2>{});
-    else if (ix.dim <= 128) run(std::integral_constant<int, 4>{});
-    else run(std::integral_constant<int, 8>{});
+    with_index_lane(ix.dim, run);
     return;
   }
   const int threads = (ix.dim + 31) / 32 * 32;
@@ -4739,10 +4791,7 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
       else
         k_write_index_pass<<<dim3(gx, gy), threads, w_smem, st>>>(ix, proj, cache, rows, p, rope);
     };
-    if (ix.dim <= 32) run_pass(std::integral_constant<int, 1>{});
-    else if (ix.dim <= 64) run_pass(std::integral_constant<int, 2>{});
-    else if (ix.dim <= 128) run_pass(std::integral_constant<int, 4>{});
-    else run_pass(std::integral_constant<int, 8>{});
+    with_index_lane(ix.dim, run_pass);
     return;
   }
   const bool fuse_single = (rows == 1 && tree == nullptr);
@@ -4769,10 +4818,7 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
       }
     }
   };
-  if (ix.dim <= 32) run_write(std::integral_constant<int, 1>{});
-  else if (ix.dim <= 64) run_write(std::integral_constant<int, 2>{});
-  else if (ix.dim <= 128) run_write(std::integral_constant<int, 4>{});
-  else run_write(std::integral_constant<int, 8>{});
+  with_index_lane(ix.dim, run_write);
 }
 
 void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
@@ -4782,7 +4828,7 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
     // DSA: no tensor cores.  A prompt pass's chain (prefill_tc) at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
     // heads on k_score_groups_oct, else the vector kernel: the same bits, so a row's scores are the same in a prompt
     // pass, a round and alone.
-    if (prefill_tc && tree == nullptr && ix.dim == 128 && (cache.prec == kIndexFp16 || cache.prec == kIndexFp32) &&
+    if (prefill_tc && tree == nullptr && ix.dim == 128 && cache.prec != kIndexFp8 &&
         (ix.heads == 1 || ix.heads == 2 || ix.heads == 4 || ix.heads == 8) &&
         reinterpret_cast<uintptr_t>(proj) % 16 == 0) {
       auto run = [&](auto prec_tag) {
@@ -4792,29 +4838,27 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
         else if (ix.heads == 4) launch_score_oct<PREC, 4, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
         else launch_score_oct<PREC, 8, true, 8>(ix, proj, cache, first, n, scores, stride, p, st, L);
       };
-      if (cache.prec == kIndexFp16) run(std::integral_constant<int, kIndexFp16>{});
-      else run(std::integral_constant<int, kIndexFp32>{});
-      return;
+      if constexpr (kEveryIndex) {
+        if (cache.prec == kIndexFp32) return run(std::integral_constant<int, kIndexFp32>{});
+      }
+      return run(std::integral_constant<int, kIndexFp16>{});
     }
-    if (ix.dim <= 32) launch_score_vec_prec<1, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else if (ix.dim <= 64) launch_score_vec_prec<2, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else if (ix.dim <= 128) launch_score_vec_prec<4, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else launch_score_vec_prec<8, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    with_index_lane(ix.dim, [&](auto e_tag) {
+      launch_score_vec_prec<decltype(e_tag)::value, true>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    });
     return;
   }
-  const bool use_tc = prefill_tc && tree == nullptr &&
-                      (ix.dim == 32 || ix.dim == 64 || ix.dim == 128 || ix.dim == 256) &&
-                      (ix.heads == 1 || ix.heads == 2 || ix.heads == 4 || ix.heads == 8);
-  if (use_tc) {
-    if (ix.dim == 32) launch_score_tc_heads<32>(ix, proj, cache, first, n, scores, stride, p, st);
-    else if (ix.dim == 64) launch_score_tc_heads<64>(ix, proj, cache, first, n, scores, stride, p, st);
-    else if (ix.dim == 128) launch_score_tc_heads<128>(ix, proj, cache, first, n, scores, stride, p, st);
-    else launch_score_tc_heads<256>(ix, proj, cache, first, n, scores, stride, p, st);
+  if (prefill_tc && tree == nullptr && score_tc_takes(ix)) {
+    if constexpr (kEveryIndex) {
+      if (ix.dim == 32) return launch_score_tc_heads<32>(ix, proj, cache, first, n, scores, stride, p, st);
+      if (ix.dim == 64) return launch_score_tc_heads<64>(ix, proj, cache, first, n, scores, stride, p, st);
+      if (ix.dim == 256) return launch_score_tc_heads<256>(ix, proj, cache, first, n, scores, stride, p, st);
+    }
+    launch_score_tc_heads<128>(ix, proj, cache, first, n, scores, stride, p, st);
   } else {
-    if (ix.dim <= 32) launch_score_vec_prec<1>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else if (ix.dim <= 64) launch_score_vec_prec<2>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else if (ix.dim <= 128) launch_score_vec_prec<4>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
-    else launch_score_vec_prec<8>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    with_index_lane(ix.dim, [&](auto e_tag) {
+      launch_score_vec_prec<decltype(e_tag)::value>(ix, proj, cache, first, n, scores, stride, p, tree, st, L);
+    });
   }
 }
 
@@ -4994,16 +5038,14 @@ void compact_index(SparseIndex ix, IndexCache cache, const DevParams* p, const T
       constexpr int E = decltype(e_tag)::value;
       k_compact_and_materialize<E, true><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
     };
-    if (ix.dim <= 32) run(std::integral_constant<int, 1>{});
-    else if (ix.dim <= 64) run(std::integral_constant<int, 2>{});
-    else if (ix.dim <= 128) run(std::integral_constant<int, 4>{});
-    else run(std::integral_constant<int, 8>{});
+    with_index_lane(ix.dim, run);
     return;
   }
-  if (ix.dim <= 32) k_compact_and_materialize<1><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
-  else if (ix.dim <= 64) k_compact_and_materialize<2><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
-  else if (ix.dim <= 128) k_compact_and_materialize<4><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
-  else k_compact_and_materialize<8><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
+  auto run = [&](auto e_tag) {
+    constexpr int E = decltype(e_tag)::value;
+    k_compact_and_materialize<E, false><<<1, kMatWarps * 32, smem, st>>>(ix, cache, p, tree, rope);
+  };
+  with_index_lane(ix.dim, run);
 }
 
 }  // namespace flyx::cuda
