@@ -4,7 +4,7 @@
 
 use crate::i18n::{Lang, t};
 use crate::theme::FlyxPalette;
-use cpui::{BoxShadow, Color, Container, IconName, IconSource, Rect, Ui};
+use cpui::{BoxShadow, Color, Container, IconName, IconSource, Rect, Theme, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -141,10 +141,17 @@ pub fn link(ui: &mut Ui<'_>, label: &str) -> bool {
 /// A quiet line under a panel's toolbar: why what follows is not the whole of it.
 pub fn note(ui: &mut Ui<'_>, text: &str) {
     let p = FlyxPalette::from_ui(ui);
-    ui.row().w_fill().px(24).pt(14).gap(8).items_center().children(|ui| {
+    ui.row().w_fill().px(24).pt(14).pb(6).gap(8).items_center().children(|ui| {
         ui.icon(IconName::Info).size(15).text_color(p.faint);
         ui.text(text).text_size(12.5).muted().w_fill();
     });
+}
+
+/// The theme that gives a dialog 24 px inside its edges.
+pub fn dialog_theme(ui: &Ui<'_>) -> Theme {
+    let mut theme = ui.theme();
+    theme.spacing = 9.6;
+    theme
 }
 
 /// Shows segmented controls inside `f` on a well, their chosen segment raised in both themes.

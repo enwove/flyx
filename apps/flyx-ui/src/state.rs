@@ -541,6 +541,8 @@ pub struct AppState {
     pub offline: bool,
     pub auth_required: bool,
     pub notice: Option<ConnectionNotice>,
+    /// The notice was read and closed; the next one shows again.
+    pub notice_closed: bool,
     pub status_banner: Option<String>,
 
     // VRAM / RAM process inspector modal
@@ -654,6 +656,7 @@ impl AppState {
             offline: false,
             auth_required: false,
             notice: None,
+            notice_closed: false,
             status_banner: None,
             vram_modal_kind: None,
             vram_apps: None,
@@ -868,6 +871,7 @@ impl AppState {
                 UiEvent::Telemetry { snapshot, derived } => {
                     self.offline = false;
                     self.auth_required = false;
+                    self.server_spawn_status = None;
                     self.history.push(&snapshot, &derived);
                     self.last_poll_delta = derived;
 
@@ -919,6 +923,7 @@ impl AppState {
                         }
                     }
                     self.notice = notice;
+                    self.notice_closed = false;
                 }
 
                 UiEvent::RequestsUpdated(poll_state) => {

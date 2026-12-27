@@ -255,10 +255,6 @@ impl FlyxPalette {
     pub const fn hint_bad_border(&self) -> Color {
         self.bad.alpha(0.26)
     }
-
-    pub const fn error_row_bg(&self) -> Color {
-        self.bad.alpha(0.04)
-    }
 }
 
 /// The console's fonts: Inter, and the system's for what it lacks and for code.

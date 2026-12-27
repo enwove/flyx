@@ -4,6 +4,7 @@
 
 pub mod agent_setup;
 pub mod charts;
+pub mod connection;
 pub mod hints;
 pub mod kit;
 pub mod marks;

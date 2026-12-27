@@ -396,7 +396,7 @@ fn render_app(ui: &mut Ui<'_>, state: &mut AppState, asked: &mut Asked) {
             let help = t(lang, "Started by this app. Stopping it ends every request.");
             rule(ui);
             setting(ui, &t(lang, "Local server"), &[(p.muted, &help)], |ui| {
-                asked.stop_server = ui.button(t(lang, "Stop")).danger().outline().clicked();
+                asked.stop_server = ui.button(t(lang, "Stop")).outline().clicked();
             });
         }
     });

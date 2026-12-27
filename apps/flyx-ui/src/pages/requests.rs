@@ -14,7 +14,7 @@ use crate::i18n::{Lang, t, t_err};
 use crate::state::{AppState, RequestReaderTab};
 use crate::telemetry::{acceptance_pct, ttft_seconds};
 use crate::theme::FlyxPalette;
-use cpui::{Align, Color, CursorIcon, Element, IconName, Key, Text, Ui};
+use cpui::{Align, Color, CursorIcon, Element, IconName, Key, Sizing, Text, Ui};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -953,16 +953,17 @@ impl Column {
         }
     }
 
-    /// Its width, or `None` for what is left.
-    fn width(self) -> Option<f32> {
-        match self {
-            Self::Input | Self::Reply => None,
-            Self::Time | Self::Ttft | Self::TokS | Self::TokRound => Some(72.0),
-            Self::LampTime => Some(78.0),
-            Self::Status => Some(120.0),
-            Self::Api => Some(88.0),
-            Self::Prompt | Self::Output => Some(64.0),
-        }
+    /// Its width: the texts take what the others leave; without a text, all but the state share it.
+    fn width(self, has_text: bool) -> Sizing {
+        Sizing::Fixed(match self {
+            _ if !has_text && self != Self::Status => return Sizing::FILL,
+            Self::Input | Self::Reply => return Sizing::FILL,
+            Self::Time | Self::Ttft | Self::TokS | Self::TokRound => 72.0,
+            Self::LampTime => 78.0,
+            Self::Status => 120.0,
+            Self::Api => 88.0,
+            Self::Prompt | Self::Output => 64.0,
+        })
     }
 
     fn is_figure(self) -> bool {
@@ -1011,7 +1012,7 @@ impl Table<'_> {
             ui.row().w_fill().px(24).h(36).gap(16).items_center().children(|ui| {
                 for column in columns {
                     let label = ui.text(t(self.lang, column.label())).text_size(12);
-                    fit(label.text_color(p.faint), *column);
+                    fit(label.text_color(p.faint), *column, self.has_log);
                 }
             });
             ui.column().w_fill().px(24).children(|ui| rule(ui, p.border));
@@ -1078,14 +1079,14 @@ impl Table<'_> {
             let said = match column {
                 Column::LampTime => {
                     let lamp = if line.live.is_some() { p.jade } else { status_lamp(&p, line.status) };
-                    ui.row().w(column.width().unwrap_or(0.0)).gap(8).items_center().children(|ui| {
+                    ui.row().w(column.width(self.has_log)).gap(8).items_center().children(|ui| {
                         dot(ui, 6.0, lamp);
                         ui.text(self.time(line)).text_size(13).muted().tabular_nums(true);
                     });
                     continue;
                 }
                 Column::Status => {
-                    ui.row().w(column.width().unwrap_or(0.0)).children(|ui| match line.live {
+                    ui.row().w(column.width(self.has_log)).children(|ui| match line.live {
                         Some(live) => {
                             ui.row().w_fill().gap(7).items_center().children(|ui| {
                                 dot(ui, 6.0, p.jade);
@@ -1113,19 +1114,15 @@ impl Table<'_> {
             };
             let quiet = matches!(column, Column::Time | Column::Reply | Column::Api);
             let cell = ui.text(said).text_size(13).tabular_nums(true);
-            fit(if quiet { cell.muted() } else { cell }, column);
+            fit(if quiet { cell.muted() } else { cell }, column, self.has_log);
         }
     }
 }
 
 /// Gives a cell its column's width and side.
-fn fit(cell: Element<'_, '_, Text>, column: Column) {
-    let cell = match column.width() {
-        Some(width) => cell.w(width),
-        None => cell.w_fill(),
-    };
+fn fit(cell: Element<'_, '_, Text>, column: Column, has_text: bool) {
     let align = if column.is_figure() { Align::End } else { Align::Start };
-    cell.text_align(align).truncate();
+    cell.w(column.width(has_text)).text_align(align).truncate();
 }
 
 /// The start of a request's last prompt and of its answer. A request in the log no longer
