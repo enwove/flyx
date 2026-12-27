@@ -665,6 +665,7 @@ void test_gdp_chunk_extreme();
 void test_attention_mqa256();
 void test_dsa_index();
 void test_dsa_select();
+void test_dsa_fp8();
 void test_dsa_attention();
 void test_dsa_context();
 // ---- RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----

@@ -252,7 +252,10 @@ void qsa_select_groups(SparseIndex index, const float* scores, int score_stride,
                        const Launch* L = nullptr);
 void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc = false, void* select_scratch = nullptr, const Launch* L = nullptr);
+                          bool prefill_tc = false, void* select_scratch = nullptr, const Launch* L = nullptr,
+                          int tile = 0);
+// qsa_score_and_select's `scores` holds [tile, score_stride] (tile 0: n): the rows are scored and selected that many at
+// a time.  What it leaves there is the launchers' own.
 // Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
 // K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
 // `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
@@ -308,10 +311,18 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
 //     rotary).  compact_index moves a tree's accepted keys in the ring and caches them.
 //   * qsa_score_groups: score(r, s) = sum_h fmaf(w[r][h] w_scale, max(0, q_h . key_s), acc), h in order, each dot
-//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed, no tensor cores.  A prompt
+//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed.  A prompt
 //     pass's chain (prefill_tc, no tree) at 128 dims, 1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16
 //     bytes runs on k_score_groups_oct's DSA instance, every other launch on k_score_groups_vec's: the same bits, so
 //     a row's scores do not depend on its pass.
+//     Under KernelOptions::flash_fp8 (L's), a prompt pass's chain (prefill_tc, no tree) at 128 dims, 4 heads (8 too
+//     in a build with the tuning candidates), binary16 keys and proj on 16 bytes runs on FP8 tensor cores instead
+//     (indexer_fp8.cu): each query head and each key times a power of two of its own, rounded to e4m3, the dot
+//     products and the weighted sum over the heads in binary16.  Other bits than a round's, the same in every such
+//     launch, wherever a pass starts or ends.
+//     qsa_score_and_select then keeps what qsa_select_groups keeps of those scores without storing them (where
+//     score_stride passes 16385, keep is at most 2048 and `scores` holds a row's work; elsewhere through both): of
+//     each row's keys that reach a bound taken from a sample of its scores, the best.
 //   * qsa_select_groups, qsa_score_and_select: the keep best positions by DsaKey (every float in order on 32 bits,
 //     -0 equal to +0, NaN below every number), ties to the earlier position, in ascending order (ops::qsa_positions
 //     with ratio 1); QSA's select paths (the 2-stage, k_select_long, a block a row) by the same strides.

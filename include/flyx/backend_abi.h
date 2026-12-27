@@ -1289,7 +1289,8 @@ typedef enum {
 typedef enum {
   FLYX_PROMPT_ATTENTION_OWN = 0, /* the backend's own rounding */
   FLYX_PROMPT_ATTENTION_E4M3 = 1 /* e4m3, where the backend has kernels for it (CUDA: FP8 and NVFP4 caches at head
-                                    dims 128 and 256 on FP8 tensor cores, their sums in binary16); elsewhere its own */
+                                    dims 128 and 256, and a DSA indexer's scores whatever the K/V, on FP8 tensor cores,
+                                    their sums in binary16); elsewhere its own */
 } flyx_prompt_attention;
 
 typedef enum {

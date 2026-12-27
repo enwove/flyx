@@ -142,8 +142,9 @@ struct KernelOptions {
                               // bits: every pass of a session takes the same
   bool flash_fp8 = false;     // ... on FP8 tensor cores, q, p and NVFP4's values rounded to e4m3 and the sums in
                               // binary16 (k_flash_gqa_fp8: twice the products a cycle of binary16 inputs;
-                              // Inkling-2's far key tiles, k_rel_flash_prefill_far_fp8, with attn_far_tiles).  Other
-                              // bits; the backend keeps it to GPUs and code of sm_89 and later
+                              // Inkling-2's far key tiles, k_rel_flash_prefill_far_fp8, with attn_far_tiles).  A DSA
+                              // indexer's scores in prompt passes too, over any K/V (indexer_fp8.cu).  Other bits;
+                              // the backend keeps it to GPUs and code of sm_89 and later
   // Inkling-2 (the options' legacy environment spellings: backend.cpp's kEnvAliases).
   bool attn_round_lean = true; // a round's relative attention at head dim 128, three query heads a KV head and
                               // relative dim 16 (k_rel_round_gqa): the key loop without a test a key, two keys'

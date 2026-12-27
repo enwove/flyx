@@ -441,6 +441,7 @@ void run_shard_nemochonk() {
   test_attention_mqa256();
   test_dsa_index();
   test_dsa_select();
+  test_dsa_fp8();
   test_dsa_attention();
   test_dsa_context();
   test_linear_f32_act();
@@ -503,6 +504,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
     if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
     if (std::strcmp(argv[2], "swiglu_vec4") == 0) filtered_test = test_swiglu_vec4;
+    if (std::strcmp(argv[2], "dsa_fp8") == 0) filtered_test = test_dsa_fp8;
   } else if (argc == 3 && std::strcmp(argv[1], "--shard") == 0) {
     if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
     if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
@@ -520,7 +522,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache|head_screen|swiglu_vec4]\n");
+                 "expert_cache|head_screen|swiglu_vec4|dsa_fp8]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

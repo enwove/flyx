@@ -2706,11 +2706,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         }
         qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
         qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
-        for (int sub = 0; sub < R; sub += tiling.score_tile) {
-          const int m = std::min(tiling.score_tile, R - sub);
-          qsa_score_and_select(ix, rv.b.index_proj, cache, sub, m, s->index_scores, tiling.stride,
-                               selected + size_t(sub) * ix.keep, P, nullptr, st, prefill_tc, s->index_select_scratch);
-        }
+        qsa_score_and_select(ix, rv.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, selected, P, nullptr, st,
+                             prefill_tc, s->index_select_scratch, qsa_L, tiling.score_tile);
         s->qsa_stage_wait(st);
         if (stage_hi > s->position)
           qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);

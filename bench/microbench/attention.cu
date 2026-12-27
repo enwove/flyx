@@ -950,6 +950,88 @@ void bench_qsa(int argc, char** argv) {
   }
 }
 
+// cuda_bench dsa [ROWS] [ctx=N,...] [heads=4|8] [keep=2048] [iters=5]:
+// a DSA indexer's (NemoChonk's: heads of 128 dims, binary16 keys) prompt pass whose last row sees ctx positions, at the
+// engine's rows of scores a launch: the scores alone, the selection alone and both, in float32 and under
+// KernelOptions::flash_fp8 (both: qsa_score_and_select, which stores no scores there).
+void bench_dsa(int argc, char** argv) {
+  header();
+  constexpr int dim = 128;
+  int rows = 2048, heads = 4, keep = 2048, iters = 5;
+  std::vector<int> ctxs;
+  for (int i = 2; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg.rfind("ctx=", 0) == 0) ctxs = ints(arg.substr(4));
+    else if (arg.rfind("heads=", 0) == 0) heads = std::atoi(arg.c_str() + 6);
+    else if (arg.rfind("keep=", 0) == 0) keep = std::atoi(arg.c_str() + 5);
+    else if (arg.rfind("iters=", 0) == 0) iters = std::atoi(arg.c_str() + 6);
+    else rows = std::atoi(argv[i]);
+  }
+  if (ctxs.empty()) ctxs = {8192, 16384, 32768, 65536, 131072, 262144};
+  cudaStream_t st = nullptr;
+  Buffers mem;
+  float* proj = mem.floats(size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
+  int* selected = mem.alloc<int>(size_t(rows) * keep);
+  DevParams* P = mem.alloc<DevParams>(1);
+  SparseIndex ix{};
+  ix.dim = dim;
+  ix.heads = heads;
+  ix.group = 1;
+  ix.keep = keep;
+  ix.mode = FLYX_INDEX_DSA;
+  ix.w = mem.floats(size_t(rows) * heads, 49u, 0.25f, 1.f);
+  ix.ldw = heads;
+  ix.w_scale = 1.f / std::sqrt(float(dim * heads));
+  cudaDeviceProp prop{};
+  CK(cudaGetDeviceProperties(&prop, 0));
+  const bool fp8_cores = prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89;
+  KernelOptions fp8 = g_bench_opts;
+  fp8.flash_fp8 = true;
+  KernelOptions own = g_bench_opts;
+  own.flash_fp8 = false;
+  std::printf("DSA indexer, %d x %d heads, keep %d, a pass of %d rows: us a pass\n", heads, dim, keep, rows);
+  std::printf("%9s %5s | %10s %10s %10s | %10s %10s | %6s\n", "ctx", "tile", "scores", "select", "both", "fp8 scores",
+              "fp8 both", "ratio");
+  for (int ctx : ctxs) {
+    const int stride = (ctx + 2) & ~1;
+    const int tile = std::min({rows, kIndexTileMax, std::max(FLYX_MAX_ROWS, int(kQsaScoreBudget / (size_t(stride) * 4)))});
+    Buffers here;
+    IndexCache cache{};
+    cache.max_groups = ctx;
+    cache.prec = kIndexFp16;
+    cache.groups = here.kv16s(size_t(ctx) * dim, 53u, -1.f, 2.f);
+    float* scores = here.alloc<float>(size_t(tile) * stride);
+    DevParams hp{};
+    hp.position = ctx - rows;
+    CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+    auto us = [&](const KernelOptions& o, bool score, bool select) {
+      const Launch l{st, &g_bench_scratch, &o};
+      return 1e3 * time_ms(
+                       [&] {
+                         if (score && select) {
+                           qsa_score_and_select(ix, proj, cache, 0, rows, scores, stride, selected, P, nullptr, st, true,
+                                                nullptr, &l, tile);
+                           return;
+                         }
+                         for (int f = 0; f < rows; f += tile) {
+                           const int n = std::min(tile, rows - f);
+                           if (score) qsa_score_groups(ix, proj, cache, f, n, scores, stride, P, nullptr, st, true, &l);
+                           else qsa_select_groups(ix, scores, stride, selected, f, n, P, nullptr, st, nullptr, &l);
+                         }
+                       },
+                       iters);
+    };
+    const double sc = us(own, true, false), sel = us(own, false, true), both = us(own, true, true);
+    std::printf("%9d %5d | %10.1f %10.1f %10.1f | ", ctx, tile, sc, sel, both);
+    if (!fp8_cores) {
+      std::printf("%10s %10s | %6s\n", "-", "-", "-");
+      continue;
+    }
+    const double sc8 = us(fp8, true, false), both8 = us(fp8, true, true);
+    std::printf("%10.1f %10.1f | %6.2f\n", sc8, both8, both / both8);
+  }
+}
+
 // A GDN layer's prefill pass between its projections, kernel by kernel (graphs of `layers` layers, states and buffers
 // per layer).  `bf16_rows` times the BF16 in-projection path used by Q8/NVFP4 prefill passes.
 void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
@@ -1162,6 +1244,8 @@ std::vector<Benchmark> attention_benchmarks() {
        [](int c, char** v) { return bench_strata_mtp(c, v), 0; }},
       {"qsa", "[ROWS...] [KEY=VALUE...]", "indexed attention (QSA) at 6K..1M positions", kScratch,
        [](int c, char** v) { return bench_qsa(c, v), 0; }},
+      {"dsa", "[ROWS] [KEY=VALUE...]", "a DSA indexer's prompt pass, float32 and FP8 tensor cores", kScratch,
+       [](int c, char** v) { return bench_dsa(c, v), 0; }},
       {"gdn", "[27b]", "a gated delta net layer between its projections, in rounds and prefill passes", kScratch,
        [](int c, char** v) { return bench_gdn(std::string(arg_or(c, v, 2, "")) == "27b"), 0; }},
   };

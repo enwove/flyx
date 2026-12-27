@@ -776,6 +776,248 @@ void test_dsa_select() {
   }
 }
 
+// ---- The indexer's prompt passes on FP8 tensor cores (KernelOptions::flash_fp8) ----
+
+// v as k_dsa_fp8 rounds it: to e4m3 (nearest, saturated to 448).
+static double dsa_e4m3(double v) {
+  return ops::e4m3_to_double(__nv_cvt_float_to_fp8(float(v), __NV_SATFINITE, __NV_E4M3));
+}
+
+// A query head as the kernel rounds it: times 2^k, k = 3 - floor((e + 2) / 2) for |q|^2 in [2^e, 2^(e + 1)), to the
+// nearest e4m3, and back.
+static void dsa_round_query(const double* q, int dim, double* out) {
+  double n2 = 0;
+  for (int d = 0; d < dim; ++d) n2 += q[d] * q[d];
+  int ex = 0;
+  std::frexp(n2, &ex);  // |q|^2 in [2^(ex - 1), 2^ex)
+  const int k = 3 - int(std::floor((ex + 1) / 2.0));
+  for (int d = 0; d < dim; ++d) out[d] = std::ldexp(dsa_e4m3(std::ldexp(q[d], k)), -k);
+}
+
+// A binary16 key as the kernel rounds it: times the power of two (at most 2^15) that takes its largest magnitude into
+// [64, 128), in binary16, to the nearest e4m3, and back.
+static void dsa_round_key(const double* key, int dim, double* out) {
+  double most = 0;
+  for (int d = 0; d < dim; ++d) most = std::max(most, std::fabs(key[d]));
+  int ex = -100;
+  if (most > 0) std::frexp(most, &ex);
+  const int k = std::min(7 - ex, 15);
+  for (int d = 0; d < dim; ++d) out[d] = std::ldexp(dsa_e4m3(from_f16(to_f16(std::ldexp(key[d], k)))), -k);
+}
+
+enum class DsaKeys { kRandom, kPeaked, kEqual, kSampledHigh, kSampledLow };
+
+static const char* dsa_keys_name(DsaKeys k) {
+  switch (k) {
+    case DsaKeys::kRandom: return "random";
+    case DsaKeys::kPeaked: return "peaked";
+    case DsaKeys::kEqual: return "equal";
+    case DsaKeys::kSampledHigh: return "sampled keys high";
+    default: return "sampled keys low";
+  }
+}
+
+// Queries [rows][heads + 1][128], head weights [rows][heads] and keys [positions][128] of one kind.  kPeaked: eight
+// directions, a row's heads along one, runs of 1 to 200 keys along each here and there; kEqual: one key at every
+// position; kSampledHigh / Low: the keys the selection samples, positions >> 12 apart, along or against the
+// direction every head of every row has.
+struct DsaCase {
+  Vec proj, w, keys;
+};
+static DsaCase dsa_case(DsaKeys kind, int rows, int heads, int positions) {
+  constexpr int D = 128;
+  DsaCase c{randv(size_t(rows) * (heads + 1) * D), randv(size_t(rows) * heads), randv(size_t(positions) * D)};
+  if (kind == DsaKeys::kRandom) {  // keys and queries of every size: 2^-6 to 2^6 of a key, 2^-3 to 2^3 of a head
+    std::uniform_real_distribution<double> key(-6.0, 6.0), query(-3.0, 3.0);
+    for (int s = 0; s < positions; ++s) {
+      const double by = s % 97 == 5 ? 0.0 : std::exp2(key(rng));
+      for (int d = 0; d < D; ++d) c.keys[size_t(s) * D + d] *= by;
+    }
+    for (int q = 0; q < rows * (heads + 1); ++q) {
+      const double by = std::exp2(query(rng));
+      for (int d = 0; d < D; ++d) c.proj[size_t(q) * D + d] *= by;
+    }
+  } else {
+    for (double& w : c.w) w = std::fabs(w) + 0.25;
+    const Vec dirs = randv(size_t(8) * D);
+    auto add = [&](double* to, int dir, double by) {
+      for (int d = 0; d < D; ++d) to[d] += by * dirs[size_t(dir) * D + d];
+    };
+    const bool peaked = kind == DsaKeys::kPeaked;
+    for (int r = 0; r < rows; ++r)
+      for (int h = 0; h < heads; ++h) add(&c.proj[(size_t(r) * (heads + 1) + h) * D], peaked ? r % 8 : 0, 2.0);
+    if (peaked) {
+      std::uniform_int_distribution<int> run(1, 200), gap(1, 3000), dir(0, 7);
+      for (int s = gap(rng); s < positions; s += gap(rng)) {
+        const int along = dir(rng);
+        for (const int end = std::min(positions, s + run(rng)); s < end; ++s) add(&c.keys[size_t(s) * D], along, 1.0);
+      }
+    } else if (kind == DsaKeys::kEqual) {
+      for (int s = 1; s < positions; ++s) std::copy_n(&c.keys[0], D, &c.keys[size_t(s) * D]);
+    } else {
+      for (int s = 0; s < positions; s += positions >> 12)
+        add(&c.keys[size_t(s) * D], 0, kind == DsaKeys::kSampledHigh ? 2.0 : -2.0);
+    }
+  }
+  c.proj = dsa_f32(c.proj), c.w = dsa_f32(c.w);
+  for (double& k : c.keys) k = from_f16(to_f16(k));
+  return c;
+}
+
+// A pass's scores under flash_fp8 against ops::dsa_score of the rounded queries and keys, within 2^-8 of the sum of
+// |w_h| |q_h| |key| (`check`: what the binary16 sums may lose), cells of no score untouched, and the bits of the same
+// rows in passes split at rows 17 and 50 (each its own position), in launches of 23 rows and alone.  What
+// qsa_score_and_select keeps, with `scores` of every row, of 7 and of one, is what qsa_positions keeps
+// of those scores (past a stride of 16385 without storing them).  `overlap`: the least share of each row's keys, on
+// average, that the float32 scorer keeps too.
+static void dsa_fp8(DsaKeys kind, int Q, int positions, int keep, bool check, double overlap, int stride = 0) {
+  constexpr int D = 128, R = 83;
+  const std::string tag = "fp8 tensor cores, " + std::to_string(Q) + " x 128, " + dsa_keys_name(kind) + ", " +
+                          std::to_string(positions) + " positions keep " + std::to_string(keep) +
+                          (stride ? " at a stride of " + std::to_string(stride) : "");
+  seed("dsa fp8", int(kind), Q, positions, keep);
+  const DsaCase c = dsa_case(kind, R, Q, positions);
+  IndexCache cache = dsa_cache(positions + 2, 64, D, kIndexFp16);
+  std::vector<uint16_t> h(c.keys.size());
+  for (size_t i = 0; i < h.size(); ++i) h[i] = to_f16(c.keys[i]);
+  CK(cuda_copy(cache.groups, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+  float *d_proj = up(c.proj), *d_w = up(c.w);
+  SparseIndex ix = dsa_index(D, Q, keep, nullptr, nullptr, 16);
+  ix.w = d_w;
+  ix.ldw = Q;
+  KernelOptions ko = opts(TL);
+  ko.flash_fp8 = true;
+  Launch L = TL;
+  L.opt = &ko;
+  const int position = positions - R;
+  if (!stride) stride = positions + 1;
+  const size_t cells = size_t(R) * stride;
+  float *d_got = dev<float>(cells), *d_alt = dev<float>(cells);
+  DevParams* p = params(position);
+  dsa_sentinel(d_got, cells);
+  qsa_score_groups(ix, d_proj, cache, 0, R, d_got, stride, p, nullptr, 0, true, &L);
+  const std::vector<uint8_t> got = dsa_bytes(d_got, cells * 4);
+
+  bool cells_ok = true;
+  for (int r = 0; r < R; ++r)
+    for (int s = 0; s < stride; ++s) {
+      const int n = position + r + 1;
+      cells_ok = cells_ok && dsa_is_sentinel(got, size_t(r) * stride + s) == (n <= keep || s >= n);
+    }
+  dsa_check(cells_ok, tag + ": every score written, no other cell");
+  if (check) {
+    Vec keys8(c.keys.size()), key_norm(positions);
+    for (int s = 0; s < positions; ++s) {
+      dsa_round_key(&c.keys[size_t(s) * D], D, &keys8[size_t(s) * D]);
+      for (int d = 0; d < D; ++d) key_norm[s] += keys8[size_t(s) * D + d] * keys8[size_t(s) * D + d];
+      key_norm[s] = std::sqrt(key_norm[s]);
+    }
+    double worst = 0;
+    for (int r = 0; r < R; ++r) {
+      const int n = position + r + 1;
+      if (n <= keep) continue;
+      Vec q8(size_t(Q) * D), wr(Q);
+      double weighed = 0;
+      for (int q = 0; q < Q; ++q) {
+        dsa_round_query(&c.proj[(size_t(r) * (Q + 1) + q) * D], D, &q8[size_t(q) * D]);
+        wr[q] = c.w[size_t(r) * Q + q] * ix.w_scale;
+        double n2 = 0;
+        for (int d = 0; d < D; ++d) n2 += q8[size_t(q) * D + d] * q8[size_t(q) * D + d];
+        weighed += std::fabs(wr[q]) * std::sqrt(n2);
+      }
+      for (int s = 0; s < n; ++s) {
+        const double want = ops::dsa_score(q8.data(), wr.data(), &keys8[size_t(s) * D], Q, D);
+        const double g = dsa_float_at(got, size_t(r) * stride + s);
+        worst = std::max(worst, std::isfinite(g) ? std::fabs(g - want) / (weighed * key_norm[s] / 256 + 1e-30)
+                                                 : INFINITY);
+      }
+    }
+    char what[64];
+    std::snprintf(what, sizeof(what), ": vs ops::dsa_score, %.3f (limit 1)", worst);
+    dsa_check(worst <= 1.0, tag + what);
+  }
+
+  std::string differ;
+  auto same = [&](const char* how) {
+    if (dsa_bytes(d_alt, cells * 4) != got && differ.empty()) differ = std::string(": first ") + how;
+  };
+  dsa_sentinel(d_alt, cells);
+  const int cuts[] = {0, 17, 50, R};
+  for (int i = 0; i < 3; ++i) {  // a pass of its own: its rows, their weights and its position
+    DevParams* at = params(position + cuts[i]);
+    SparseIndex part = ix;
+    part.w = d_w + size_t(cuts[i]) * Q;
+    qsa_score_groups(part, d_proj + size_t(cuts[i]) * (Q + 1) * D, cache, 0, cuts[i + 1] - cuts[i],
+                     d_alt + size_t(cuts[i]) * stride, stride, at, nullptr, 0, true, &L);
+    CK(cudaDeviceSynchronize());
+    CK(cudaFree(at));
+  }
+  same("in passes split at 17 and 50");
+  for (const int tile : {23, 1}) {
+    dsa_sentinel(d_alt, cells);
+    for (int r = 0; r < R; r += tile)
+      qsa_score_groups(ix, d_proj, cache, r, std::min(tile, R - r), d_alt + size_t(r) * stride, stride, p, nullptr, 0,
+                       true, &L);
+    same(tile == 1 ? "a row alone" : "23 rows at a time");
+  }
+  dsa_check(differ.empty(), tag + ": split passes, launches of 23 rows, a row alone: the same bits" + differ);
+
+  std::vector<float> scores(cells);
+  std::memcpy(scores.data(), got.data(), got.size());
+  const std::vector<int> want = dsa_want(scores, R, stride, position, keep);
+  int* d_selected = dev<int>(size_t(R) * keep);
+  auto selected = [&](bool fp8, int tile) {
+    const std::vector<int> none(size_t(R) * keep, -1);
+    CK(cuda_copy(d_selected, none.data(), none.size() * sizeof(int), cudaMemcpyHostToDevice));
+    qsa_score_and_select(ix, d_proj, cache, 0, R, d_alt, stride, d_selected, p, nullptr, 0, true, nullptr,
+                         fp8 ? &L : &TL, tile);
+    return down_i(d_selected, size_t(R) * keep);
+  };
+  for (const int tile : {R, 7, 1})
+    dsa_check(selected(true, tile) == want,
+              tag + ": selected with " + std::to_string(tile) + " rows of scores = qsa_positions of the scores");
+  if (overlap > 0) {
+    const std::vector<int> exact = selected(false, R);
+    size_t both = 0, all = 0;
+    for (int r = 0; r < R; ++r) {
+      if (position + r + 1 <= keep) continue;
+      std::vector<int> common;
+      const auto a = want.begin() + size_t(r) * keep, b = exact.begin() + size_t(r) * keep;
+      std::set_intersection(a, a + keep, b, b + keep, std::back_inserter(common));
+      both += common.size(), all += size_t(keep);
+    }
+    char what[96];
+    std::snprintf(what, sizeof(what), ": %.2f%% of the float32 scorer's keys (at least %.0f%%)",
+                  100.0 * double(both) / double(all), 100.0 * overlap);
+    dsa_check(double(both) >= overlap * double(all), tag + what);
+  }
+  dsa_free(cache);
+  for (void* ptr : std::initializer_list<void*>{d_proj, d_w, d_got, d_alt, d_selected, p}) CK(cudaFree(ptr));
+}
+
+// Under flash_fp8: random and peaked keys at both head counts, rows on either side of `keep` positions, the bitmap's
+// second window (past 131,072 positions), and the selections whose sample misleads: every score equal, and every
+// sampled key above or below the others (the lists too short and too long: k_dsa_fp8_rescan's rows).
+void test_dsa_fp8() {
+  cudaDeviceProp prop{};
+  CK(cudaGetDeviceProperties(&prop, 0));
+  if (prop.major * 10 + prop.minor < 89 || compiled_arch() < 89) return;
+  std::printf("dsa_fp8\n");
+  const bool eight = kernels_fit(kEveryKernel, "dsa_fp8, 8 heads");
+  for (const int heads : {4, 8}) {
+    if (heads == 8 && !eight) continue;
+    dsa_fp8(DsaKeys::kRandom, heads, 3000, 256, true, 0.93);
+    dsa_fp8(DsaKeys::kRandom, heads, 2100, 2048, true, 0.93);
+    dsa_fp8(DsaKeys::kRandom, heads, 2100, 2048, false, 0.93, 20001);
+    dsa_fp8(DsaKeys::kPeaked, heads, 70003, 2048, false, 0.93);
+  }
+  dsa_fp8(DsaKeys::kRandom, 4, 140001, 2048, false, 0.93);
+  dsa_fp8(DsaKeys::kEqual, 4, 70003, 2048, false, 0);
+  dsa_fp8(DsaKeys::kSampledHigh, 4, 70003, 2048, false, 0);
+  dsa_fp8(DsaKeys::kSampledLow, 4, 140001, 2048, false, 0);
+  if (eight) dsa_fp8(DsaKeys::kSampledLow, 8, 140001, 2048, false, 0);
+}
+
 // q's rows [rows][nh][hd] over one K/V head as float64 attends: row r at position `first` + r over the positions
 // `at(r)` gives it (ascending), K and V [positions][hd] as the cache holds them.
 template <class At>

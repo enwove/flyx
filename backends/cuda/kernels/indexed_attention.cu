@@ -5,7 +5,8 @@
 // (qsa_cache.cu: group_to_slot, its spill cells, the ring).
 // DeepSeek's lightning indexer (DSA: SparseIndex::mode) runs on the same stages at group 1: its keys
 // (k_dsa_write_keys), its weighted scores (a prompt pass's chain at 128 dims on the lane-octet scorer's DSA instance,
-// every other launch on the vector scorer's: the same bits) and a select over a 32-bit key (DsaKey).
+// every other launch on the vector scorer's: the same bits; under KernelOptions::flash_fp8 a prompt pass's on FP8
+// tensor cores, indexer_fp8.cu) and a select over a 32-bit key (DsaKey).
 
 #include <algorithm>
 #include <climits>
@@ -15,6 +16,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/table_reach.cuh"
+#include "backends/cuda/kernels/indexer_fp8.h"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -4825,7 +4827,9 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
                       const DevParams* p, const TreeRows* tree, cudaStream_t st, bool prefill_tc, const Launch* L) {
   if (n <= 0) return;
   if (ix.mode == FLYX_INDEX_DSA) {
-    // DSA: no tensor cores.  A prompt pass's chain (prefill_tc) at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
+    if (dsa_fp8_takes(ix, proj, cache, tree, prefill_tc, L))
+      return dsa_fp8_scores(ix, proj, cache, first, n, scores, stride, p, st);
+    // DSA in float32.  A prompt pass's chain (prefill_tc) at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
     // heads on k_score_groups_oct, else the vector kernel: the same bits, so a row's scores are the same in a prompt
     // pass, a round and alone.
     if (prefill_tc && tree == nullptr && ix.dim == 128 && cache.prec != kIndexFp8 &&
@@ -4874,9 +4878,19 @@ void qsa_select_groups(SparseIndex ix, const float* scores, int stride, int* sel
 
 void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc, void* select_scratch, const Launch* L) {
-  qsa_score_groups(ix, proj, cache, first, n, scores, stride, p, tree, st, prefill_tc, L);
-  qsa_select_groups(ix, scores, stride, selected, first, n, p, tree, st, select_scratch, L);
+                          bool prefill_tc, void* select_scratch, const Launch* L, int tile) {
+  if (n <= 0) return;
+  if (tile <= 0) tile = n;
+  // Rows that fit the registers of k_select_groups_1stage's block are read from memory once: scored whole.
+  if (stride - 1 > kSelectThreads * 32 && dsa_fp8_takes(ix, proj, cache, tree, prefill_tc, L) &&
+      dsa_fp8_select(ix, proj, cache, first, n, scores, size_t(tile) * stride, stride, selected, p, st))
+    return;
+  for (int at = 0; at < n; at += tile) {
+    const int m = std::min(tile, n - at);
+    int* const to = selected + size_t(at) * ix.keep;
+    qsa_score_groups(ix, proj, cache, first + at, m, scores, stride, p, tree, st, prefill_tc, L);
+    qsa_select_groups(ix, scores, stride, to, first + at, m, p, tree, st, select_scratch, L);
+  }
 }
 
 int qsa_decode_splits(int keep, int group, int max_splits) {
@@ -4997,11 +5011,8 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
   const int att_step = std::max(score_step, attend_tile > 0 ? attend_tile : score_step);
   for (int first = 0; first < rows; first += att_step) {
     const int n = std::min(att_step, rows - first);
-    for (int sub = 0; sub < n; sub += score_step) {
-      const int m = std::min(score_step, n - sub);
-      qsa_score_and_select(ix, proj, cache, first + sub, m, scores, stride, selected + size_t(sub) * ix.keep, p, tree,
-                           st, prefill_tc, select_scratch, L);
-    }
+    qsa_score_and_select(ix, proj, cache, first, n, scores, stride, selected, p, tree, st, prefill_tc, select_scratch, L,
+                         score_step);
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
                              prefill_tc, nullptr, {}, {}, decode_tc_parts, L, stage_q8, rows);
