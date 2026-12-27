@@ -1746,6 +1746,9 @@ bool Generation::next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan
     e_->note_resource_phase(prep.phase);
     sched.epoch = live_epoch();
     unified_prefill_pass_shape_ = prep.shape;
+    if (e_->options().verbose && !prep.shared_bind_refusal.empty())
+      log::info("flyx: the prompt's passes of %d rows each bind their own manifest: %s", out->rows,
+                prep.shared_bind_refusal.c_str());
     std::string low_err;
     bool low_oom = false;
     *pass_plan = e_->acquire_unified_prefill_plan(prep.shape, &low_err, &low_oom);

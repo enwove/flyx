@@ -255,14 +255,16 @@ bool shares_prompt_bind(const AllocateRequest& req, const plan::UnifiedPlan& p) 
          req.prompt_end - req.prompt_begin > own.rows;
 }
 
-// Every K/V and state object of the manifest the walk plan keeps on the device: nothing of them is pulled, written back
-// or released by position (a position-invariant bind's condition, and a shared bind's).
+// Every K/V and state object of the manifest that a plan places, the walk plan keeps on the device: nothing of them is
+// pulled, written back or released by position (a position-invariant bind's condition, and a shared bind's).  State the
+// session holds in its own memory (a drafter's ring) stays where it is under any plan, whatever its Keep.
 bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const plan::WalkPlan& wp) {
   for (const auto& o : manifest.objects) {
     const bool state = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
                        o.kind == interfaces::ObjectKind::recurrent_state;
     const size_t id = size_t(o.id);
-    if (state && o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
+    if (!state || plan::held_by_session(o.kind, o.owner.kind)) continue;
+    if (o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
   }
   return true;
 }
@@ -751,13 +753,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   std::optional<plan::PrefillBudgets> prefetched_budget;
   if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
   const std::optional<plan::PrefillBudgets>* prefetched = prefetch_budget ? &prefetched_budget : nullptr;
+  std::string refusal;
   if (const std::optional<interfaces::ManifestRequest> mr = shared_request(req, p)) {
     // Refused before the backend was called: nothing changed, and the pass binds its own manifest.
     PreparedExecution shared = prepare_on(req, prefetched, /*shared=*/true);
     if (shared.ok || shared.failure != PrepareFailure::rejected) return shared;
     refused_share_ = shared_bind_of(*mr);
+    refusal = std::move(shared.error);
   }
-  return prepare_on(req, prefetched, /*shared=*/false);
+  PreparedExecution own = prepare_on(req, prefetched, /*shared=*/false);
+  own.shared_bind_refusal = std::move(refusal);
+  return own;
 }
 
 std::optional<interfaces::ManifestRequest> PlanAllocator::shared_request(const AllocateRequest& req,

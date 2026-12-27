@@ -27,9 +27,10 @@
 // first bound on the manifest of the prompt's last pass of its rows on its grid (its position plus a multiple of its
 // rows), whose K/V spans hold every position the passes before it read (ManifestRequest::prompt_begin: a sliding
 // window's earlier rows too).  That bind is refused, and the pass binds its own manifest, where a K/V or state object
-// of it stays off the device, where it is over the live budgets, or where its K/V does not fit beside the pool the
-// decode left (no slot moves for it); sizes alone decide, and the prompt's later passes of that width do not try it
-// again (the last refusal stands until the session's next prompt).  Otherwise the prompt's passes of that width hit
+// a plan places (not what the session holds in its own memory) stays off the device, where it is over the live budgets,
+// or where its K/V does not fit beside the pool the decode left (no slot moves for it); sizes alone decide, and the
+// prompt's later passes of that width do not try it again (the last refusal stands until the session's next prompt).
+// The pass that tried says why (PreparedExecution::shared_bind_refusal).  Otherwise the prompt's passes of that width hit
 // the fast path: the first maps the K/V of them all, the second binds that manifest once more under its own shape (the
 // first was bound under the plan's), and the others compile, publish and map nothing.
 //
@@ -137,6 +138,9 @@ struct PreparedExecution {
   uint32_t out_active_classes_mask = 0;
   // Pinned bytes the published plan keeps mapped past its own peak (plan::kept_pinned_bytes), in its pinned peak.
   uint64_t kept_pinned_bytes = 0;
+  // Why this call did not bind the manifest its prompt's passes share (file comment); empty where it did, or where it
+  // tried none (the prompt's later passes do not try a refused one again).
+  std::string shared_bind_refusal;
   std::string error;
 };
 

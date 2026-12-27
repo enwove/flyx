@@ -4,7 +4,7 @@
 // split; seq_limits are read once, before the solve, and the solve and the bind share them; another publish makes the
 // schedule recompute the whole remaining prompt; a prompt whose K/V stays on the device binds the passes of its split's
 // width on the last of them, sharing a bind that holds what every one reads, unless that K/V does not fit beside the
-// pool a decode left; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare,
+// pool a decode left (the reason is told once), whatever state the session keeps in its own memory; a pass compiled ahead, while the pass before it runs, binds what it binds compiled at its prepare,
 // and that compile is joined by the time a throw leaves the pass before it (pure CPU, mock backend, no CUDA).
 #include <algorithm>
 #include <cstdio>
@@ -17,6 +17,7 @@
 
 #include "core/exec/execution_loop.h"
 #include "core/exec/plan_allocator.h"
+#include "core/interfaces/drafter_kv.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
@@ -55,8 +56,12 @@ constexpr int64_t kWindow = 600;
 // prompt's passes share, as KvCache::valid_spans reads ManifestRequest::prompt_begin).
 enum class KvSpans { whole, global, window };
 
-// One layer (dense + 4 experts), embed/head, one visit's K/V (1 KiB a position) and the row results.
-ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = KvSpans::whole) {
+constexpr uint64_t kRingBytes = 1 * kMiB;
+
+// One layer (dense + 4 experts), embed/head, one visit's K/V (1 KiB a position) and the row results; with
+// `session_ring` also a sliding drafter's cache the session keeps in its own memory, which no plan places.
+ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = KvSpans::whole,
+                               bool session_ring = false) {
   ResourceManifest m;
   m.visits = 1;
   const int rows = std::max(req.rows, 1);
@@ -85,6 +90,9 @@ ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = Kv
   const int kv = add("V0.kv", ObjectKind::kv_exact, {OwnerKind::visit, 0}, uint64_t(ctx) * 1024ull);
   const int rws = add("rows", ObjectKind::row_result, {OwnerKind::region, 0}, uint64_t(rows) * 8192ull);
   const uint64_t rb = m.objects[size_t(rws)].bytes;
+  const int ring = session_ring ? add("drafter K", ObjectKind::kv_exact, {OwnerKind::model, 0}, kRingBytes,
+                                      drafter_kv_part(0, 0))
+                                : -1;
   {
     ResourceStep s;
     s.kind = StepKind::embed;
@@ -115,6 +123,7 @@ ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = Kv
       s.uses.push_back(StepUse{kv, 0, m.objects[size_t(kv)].bytes,
                                req.pos_begin > 0 ? Access::read_write : Access::write, uint64_t(rows) * 1024ull});
     }
+    if (ring >= 0) s.uses.push_back(StepUse{ring, 0, kRingBytes, Access::read_write, kRingBytes});
     for (int e = 0; e < kExperts; ++e) s.uses.push_back(StepUse{exp[e], 0, 8 * kMiB, Access::read});
     m.steps.push_back(std::move(s));
   }
@@ -132,7 +141,8 @@ ResourceManifest tiny_manifest(const ManifestRequest& req, KvSpans kv_spans = Kv
 
 class TinyModel final : public Model {
  public:
-  explicit TinyModel(KvSpans kv_spans = KvSpans::whole) : kv_spans_(kv_spans) {
+  explicit TinyModel(KvSpans kv_spans = KvSpans::whole, bool session_ring = false)
+      : kv_spans_(kv_spans), session_ring_(session_ring) {
     tree_.name = "tiny_moe";
     tree_.kind = ModuleKind::model;
     ModuleNode reg;
@@ -152,16 +162,17 @@ class TinyModel final : public Model {
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
   const ModuleNode* model_tree() const override { return &tree_; }
   ResourceManifest resource_manifest(const ManifestRequest& req) const override {
-    return tiny_manifest(req, kv_spans_);
+    return tiny_manifest(req, kv_spans_, session_ring_);
   }
   GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {}) const override {
     GeneratedManifest gm;
-    gm.manifest = tiny_manifest(req, kv_spans_);
+    gm.manifest = tiny_manifest(req, kv_spans_, session_ring_);
     return gm;
   }
 
  private:
   KvSpans kv_spans_ = KvSpans::whole;
+  bool session_ring_ = false;
   flyx_model_desc desc_{};
   ModuleNode tree_;
 };
@@ -225,7 +236,9 @@ HardwareSpeeds test_speeds() {
 }
 
 struct Fixture {
-  explicit Fixture(KvSpans kv_spans = KvSpans::whole) : model(kv_spans) { init(); }
+  explicit Fixture(KvSpans kv_spans = KvSpans::whole, bool session_ring = false) : model(kv_spans, session_ring) {
+    init();
+  }
   TinyModel model;
   HardwareSpeeds speeds = test_speeds();
   UnifiedPlanner planner;
@@ -644,6 +657,7 @@ struct BindsAfterDecode {
   KvRange first;
   int64_t width_end = 0;  // the end of the last pass of the split's width
   bool own_manifests = true;
+  std::vector<std::string> refusals;  // why a shared bind was refused, by the passes that tried one
   std::vector<std::string> plans;  // every prefill publish's plan and budget
   uint64_t compiles = 0;        // the allocator's compile cache misses
   uint64_t ahead_hits = 0;
@@ -656,8 +670,9 @@ struct BindsAfterDecode {
 // while the pass before it throws.
 enum class Ahead { none, same_budget, other_budget, thrown };
 
-BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true, Ahead ahead = Ahead::none) {
-  Fixture f(KvSpans::global);
+BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = true, Ahead ahead = Ahead::none,
+                                    bool session_ring = false) {
+  Fixture f(KvSpans::global, session_ring);
   LoopContext ctx = f.loop.context();
   ctx.snapshot_state = [base = ctx.snapshot_state, device_mib](const WorkBatch& w) {
     RuntimeStateSnapshot st = base(w);
@@ -694,6 +709,10 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
   CHECK(prep.ok && prep.passes);
   if (!prep.ok || !prep.passes) return out;
   out.passes = prep.passes->passes();
+  const auto note_refusal = [&](const std::string& why) {
+    if (!why.empty()) out.refusals.push_back(why);
+  };
+  note_refusal(prep.allocated.shared_bind_refusal);
   out.first = f.mock.prefill_kv.back();
   PrefillPassSchedule sched;
   sched.begin(*prep.passes);
@@ -726,6 +745,7 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
     const int calls = f.mock.calls;
     const auto pass = f.loop.prepare_prefill_pass(f.prompt(p.pos, p.end()), prep.plan, p, *prep.passes);
     CHECK(pass.ok);
+    note_refusal(pass.shared_bind_refusal);
     compile_next();
     const KvRange reads = pass_reads(p, KvSpans::global);
     CHECK(f.mock.prefill_kv.back().holds(reads));
@@ -747,10 +767,23 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
 void test_shared_bind_fits_beside_pool() {
   const BindsAfterDecode tight = binds_after_decode(40);
   CHECK(tight.passes >= 4 && tight.own_manifests && tight.bound == tight.passes - 1);
+  // The reason is told once a prompt, by the first pass that tried a shared bind.
+  CHECK(tight.refusals.size() == 1);
   for (const BindsAfterDecode& shared : {binds_after_decode(40, /*decode_first=*/false), binds_after_decode(64)}) {
     CHECK(shared.passes >= 4 && !shared.own_manifests && shared.bound >= 1 && shared.bound <= 2);
     CHECK(shared.first.begin == 0 && shared.first.end == uint64_t(shared.width_end) * 1024ull);
+    CHECK(shared.refusals.empty());
   }
+}
+
+// State the session keeps in its own memory (a sliding drafter's ring) is where it is under every plan: the passes
+// share a bind as they do without it.
+void test_session_held_state_shares_binds() {
+  const BindsAfterDecode without = binds_after_decode(64);
+  const BindsAfterDecode ring = binds_after_decode(64, /*decode_first=*/true, Ahead::none, /*session_ring=*/true);
+  CHECK(ring.passes == without.passes && ring.bound == without.bound);
+  CHECK(!ring.own_manifests && ring.refusals.empty());
+  CHECK(ring.first.begin == without.first.begin && ring.first.end == without.first.end);
 }
 
 // A pass compiled ahead binds exactly what its prepare compiles alone: every publish the same plan, the same compiles.
@@ -806,6 +839,7 @@ int main() {
   test_epoch_recompute_from_position();
   test_prompt_passes_share_binds();
   test_shared_bind_fits_beside_pool();
+  test_session_held_state_shares_binds();
   test_compile_ahead_binds_the_same();
   test_optional_prefetch_inputs();
   std::printf("prefill_pass_bind_test: %d checks, %d failures\n", g_checks, g_fails);
