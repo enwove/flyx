@@ -626,7 +626,7 @@ if(FLYX_STANDALONE_EXE)
     if(WIN32)
       target_link_libraries(flyx-standalone PRIVATE
         user32 gdi32 shell32 ole32 oleaut32 comctl32 comdlg32 dwmapi imm32 uxtheme
-        uiautomationcore ws2_32 bcrypt bcryptprimitives advapi32 ntdll userenv dbghelp
+        uiautomationcore ws2_32 bcrypt advapi32 ntdll userenv dbghelp
         synchronization shcore propsys runtimeobject)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       target_link_libraries(flyx-standalone PRIVATE
