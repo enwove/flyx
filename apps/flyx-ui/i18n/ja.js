@@ -10,6 +10,24 @@ export default {
     // The window.
     "Minimize": "最小化", "Maximize": "最大化", "Restore": "元に戻す",
 
+    // Closing the window.
+    "Close FLYX?": "FLYX を閉じますか？",
+    "In the background the server keeps answering and FLYX waits in the system tray. Quitting stops the server and unloads the model.": "バックグラウンドではサーバーが応答を続け、FLYX は通知領域で待機します。終了するとサーバーが停止し、モデルがアンロードされます。",
+    "In the background the server keeps answering and FLYX waits in the menu bar. Quitting stops the server and unloads the model.": "バックグラウンドではサーバーが応答を続け、FLYX はメニューバーで待機します。終了するとサーバーが停止し、モデルがアンロードされます。",
+    "In the background the server keeps answering and the window is minimized. Quitting stops the server and unloads the model.": "バックグラウンドではサーバーが応答を続け、ウィンドウは最小化されます。終了するとサーバーが停止し、モデルがアンロードされます。",
+    "A request is being answered: quitting cuts it off.": "応答中のリクエストがあります。終了すると中断されます。",
+    "Remember my choice": "選択を記憶する",
+    "It can be changed in Server settings.": "サーバー設定で変更できます。",
+    "Keep in the background": "バックグラウンドで続ける",
+    "Quit with the server": "サーバーごと終了",
+    "The server could not be stopped": "サーバーを停止できませんでした",
+    "Close the console only": "コンソールだけ閉じる",
+    "Open FLYX": "FLYX を開く",
+    "When the window is closed": "ウィンドウを閉じたとき",
+    "Ask each time": "毎回確認する",
+    "Applies while the server runs on this machine.": "サーバーがこのマシンで動作しているときに有効です。",
+    "Stop the server": "サーバーを停止",
+    "As Ctrl-C does. From this machine only.": "Ctrl-C と同じです。このマシンからのみ。",
     // The model page.
     "Open a file…": "ファイルを開く…",
     "Browse…": "参照…",

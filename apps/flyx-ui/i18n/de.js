@@ -10,6 +10,24 @@ export default {
     // The window.
     "Minimize": "Minimieren", "Maximize": "Maximieren", "Restore": "Wiederherstellen",
 
+    // Closing the window.
+    "Close FLYX?": "FLYX schließen?",
+    "In the background the server keeps answering and FLYX waits in the system tray. Quitting stops the server and unloads the model.": "Im Hintergrund antwortet der Server weiter und FLYX wartet im Infobereich. Beenden stoppt den Server und entlädt das Modell.",
+    "In the background the server keeps answering and FLYX waits in the menu bar. Quitting stops the server and unloads the model.": "Im Hintergrund antwortet der Server weiter und FLYX wartet in der Menüleiste. Beenden stoppt den Server und entlädt das Modell.",
+    "In the background the server keeps answering and the window is minimized. Quitting stops the server and unloads the model.": "Im Hintergrund antwortet der Server weiter und das Fenster wird minimiert. Beenden stoppt den Server und entlädt das Modell.",
+    "A request is being answered: quitting cuts it off.": "Eine Anfrage wird gerade beantwortet: Beenden bricht sie ab.",
+    "Remember my choice": "Auswahl merken",
+    "It can be changed in Server settings.": "Änderbar in den Servereinstellungen.",
+    "Keep in the background": "Im Hintergrund lassen",
+    "Quit with the server": "Mit dem Server beenden",
+    "The server could not be stopped": "Der Server ließ sich nicht stoppen",
+    "Close the console only": "Nur die Konsole schließen",
+    "Open FLYX": "FLYX öffnen",
+    "When the window is closed": "Beim Schließen des Fensters",
+    "Ask each time": "Jedes Mal fragen",
+    "Applies while the server runs on this machine.": "Gilt, wenn der Server auf diesem Rechner läuft.",
+    "Stop the server": "Den Server stoppen",
+    "As Ctrl-C does. From this machine only.": "Wie Strg+C. Nur von diesem Rechner.",
     // The model page.
     "Open a file…": "Datei öffnen…",
     "Browse…": "Durchsuchen…",

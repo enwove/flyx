@@ -308,9 +308,9 @@ void add_base_routes(httplib::Server& http, ModelHost& models) {
     send_json(res, 200, {{"name", "flyx"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
                          {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
                                         "/v1/models", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens",
-                                        "/v1/telemetry", "/v1/load", "/v1/unload", "/v1/hub/config", "/v1/hub/search",
-                                        "/v1/hub/files", "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
-                                        "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health"}}});
+                                        "/v1/telemetry", "/v1/load", "/v1/unload", "/v1/shutdown", "/v1/hub/config",
+                                        "/v1/hub/search", "/v1/hub/files", "/v1/hub/cached", "/v1/hub/dir",
+                                        "/v1/requests", "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health"}}});
   });
   http.set_exception_handler([](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
     std::string msg = "internal error";
@@ -757,10 +757,10 @@ int run(int argc, char** argv) {
     if (!r.notice.empty()) std::fprintf(stderr, "flyx-server: %s\n", r.notice.c_str());
   }
   shutdown->wait_until([&](bool failed, int) {
-    return listener_done.load() || view.quit.load() || g_stop_signal != 0 || failed;
+    return listener_done.load() || view.quit.load() || g_stop_signal != 0 || srv.stop.load() || failed;
   }, 50);
   std::string failure_reason;
-  const bool exit_on_failure = !g_stop_signal && !view.quit && shutdown->is_triggered(&failure_reason);
+  const bool exit_on_failure = !g_stop_signal && !view.quit && !srv.stop && shutdown->is_triggered(&failure_reason);
   end_dashboard();
   if (exit_on_failure) {
     {

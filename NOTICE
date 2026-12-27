@@ -44,3 +44,8 @@ This product includes software developed by third parties:
   from Winc, https://github.com/DEEIX-AI/Winc, Copyright 2026 Chenyme and
   DEEIX AI, Apache License 2.0). Pulled via Cargo for the native flyx-ui
   desktop console (not vendored under third_party/).
+
+  tray-icon and muda (https://github.com/tauri-apps), MIT License or Apache
+  License 2.0, Copyright 2022-2022 Tauri Programme within The Commons
+  Conservancy. Pulled via Cargo for the console's tray icon on Windows and
+  macOS (not vendored under third_party/).

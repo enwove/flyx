@@ -25,7 +25,7 @@
 
 ### Native Console Dependencies
 
-The native `flyx-ui` desktop console (`apps/flyx-ui/`, built by default when Rust/Cargo is available via `FLYX_BUILD_UI=AUTO` and required in release packages, pulled via Cargo rather than vendored under `third_party/`) uses [`cpui`](https://github.com/DEEIX-AI/cpui) (DEEIX AI, Apache-2.0) as its CPU-rendered immediate-mode GUI framework.
+The native `flyx-ui` desktop console (`apps/flyx-ui/`, built by default when Rust/Cargo is available via `FLYX_BUILD_UI=AUTO` and required in release packages, pulled via Cargo rather than vendored under `third_party/`) uses [`cpui`](https://github.com/DEEIX-AI/cpui) (DEEIX AI, Apache-2.0) as its CPU-rendered immediate-mode GUI framework, and on Windows and macOS [`tray-icon`](https://github.com/tauri-apps/tray-icon) (Tauri Programme, MIT or Apache-2.0) for its icon while it waits in the background.
 
 ### Marks of Other Products
 

@@ -9,6 +9,7 @@ use crate::api::worker::{
     ActiveTab, BackendWorker, ConnectionConfig, ConnectionNotice, RequestLogPollState, RequestSeq,
     TelemetryPollDelta, UiEvent, WorkerCommand,
 };
+use crate::components::closing::Closing;
 use crate::format::{is_vram_error, parse_vram_needed_bytes};
 use crate::i18n::{Lang, t};
 use crate::storage::{
@@ -591,6 +592,8 @@ pub struct AppState {
 
     // Global confirmation modal
     pub confirm_action: Option<ConfirmAction>,
+    pub closing: Option<Closing>,
+    pub close_remember: bool,
 
     // Persisted viewer data
     pub visited_hints: BTreeSet<String>,
@@ -700,6 +703,8 @@ impl AppState {
             vram_row_status: BTreeMap::new(),
             vram_seq: 0,
             confirm_action: None,
+            closing: None,
+            close_remember: false,
             visited_hints,
             hints_closed: store.hints_closed.clone(),
             folders: store.folders.clone(),

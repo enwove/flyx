@@ -112,6 +112,18 @@ fn default_tab() -> String {
     "overview".to_owned()
 }
 
+/// What closing the window does while a server on this machine answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnClose {
+    #[default]
+    Ask,
+    /// The window goes, the console waits in the tray and the server keeps answering.
+    Background,
+    /// The console ends and the server with it.
+    Quit,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UiStore {
     #[serde(default = "default_version")]
@@ -124,6 +136,8 @@ pub struct UiStore {
     pub theme: ThemeMode,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub on_close: OnClose,
     #[serde(default = "default_server_url")]
     pub server_url: String,
     #[serde(default)]
@@ -152,6 +166,7 @@ impl Default for UiStore {
             lang: None,
             theme: ThemeMode::System,
             sidebar_collapsed: false,
+            on_close: OnClose::Ask,
             server_url: default_server_url(),
             models_tab: ModelsTab::Hub,
             folders: Vec::new(),

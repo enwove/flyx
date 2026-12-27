@@ -69,6 +69,7 @@ struct Server {
   std::vector<std::string> models_dirs{};  // canonicalized --models-dir + FLYX_MODELS_DIR roots
   ListenConfig listener{};         // immutable listener bind identity constructed at startup
   LanManage lan_manage{};          // opt-in (--no-auth or saved setting) for keyless LAN management
+  std::atomic<bool> stop{false};   // POST /v1/shutdown: the process ends as on Ctrl-C
 };
 
 // How long a request waits for its job to start before it answers.  A job refused at the start (its prompt longer than

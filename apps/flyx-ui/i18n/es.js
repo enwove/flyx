@@ -10,6 +10,24 @@ export default {
     // The window.
     "Minimize": "Minimizar", "Maximize": "Maximizar", "Restore": "Restaurar",
 
+    // Closing the window.
+    "Close FLYX?": "¿Cerrar FLYX?",
+    "In the background the server keeps answering and FLYX waits in the system tray. Quitting stops the server and unloads the model.": "En segundo plano, el servidor sigue respondiendo y FLYX espera en la bandeja del sistema. Al salir, el servidor se detiene y el modelo se descarga de la memoria.",
+    "In the background the server keeps answering and FLYX waits in the menu bar. Quitting stops the server and unloads the model.": "En segundo plano, el servidor sigue respondiendo y FLYX espera en la barra de menús. Al salir, el servidor se detiene y el modelo se descarga de la memoria.",
+    "In the background the server keeps answering and the window is minimized. Quitting stops the server and unloads the model.": "En segundo plano, el servidor sigue respondiendo y la ventana se minimiza. Al salir, el servidor se detiene y el modelo se descarga de la memoria.",
+    "A request is being answered: quitting cuts it off.": "Se está respondiendo una solicitud: salir la interrumpe.",
+    "Remember my choice": "Recordar mi elección",
+    "It can be changed in Server settings.": "Se puede cambiar en Configuración del servidor.",
+    "Keep in the background": "Dejar en segundo plano",
+    "Quit with the server": "Salir con el servidor",
+    "The server could not be stopped": "No se pudo detener el servidor",
+    "Close the console only": "Cerrar solo la consola",
+    "Open FLYX": "Abrir FLYX",
+    "When the window is closed": "Al cerrar la ventana",
+    "Ask each time": "Preguntar cada vez",
+    "Applies while the server runs on this machine.": "Se aplica cuando el servidor se ejecuta en este equipo.",
+    "Stop the server": "Detener el servidor",
+    "As Ctrl-C does. From this machine only.": "Igual que Ctrl-C. Solo desde este equipo.",
     // The model page.
     "Open a file…": "Abrir un archivo…",
     "Browse…": "Examinar…",

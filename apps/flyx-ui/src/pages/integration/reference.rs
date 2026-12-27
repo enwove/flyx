@@ -487,6 +487,12 @@ const ENDPOINTS: &[Group] = &[
                     "Its requests end and its memory is freed; requests get 503 until a model is loaded. The settings file still remembers it.",
                 ],
             },
+            Endpoint {
+                method: "POST",
+                path: "/v1/shutdown",
+                what: "Stop the server",
+                notes: &["As Ctrl-C does. From this machine only."],
+            },
         ],
     },
     Group {

@@ -3,8 +3,10 @@
 //! Desktop console runner, CLI parsing, local `flyx serve` launcher, and C ABI
 //! entry point (`flyx_ui_run`) for embedding in `flyx-standalone`.
 
+use crate::api::client::{ApiClient, ApiError};
 use crate::api::types::{CloseDeviceAppRequest, DeviceMemKind};
 use crate::api::worker::{BackendWorker, RepaintSignal, WorkerCommand};
+use crate::components::closing::{self, Closing};
 use crate::components::hints::render_hints;
 use crate::components::sidebar::render_sidebar;
 use crate::components::topbar::{render_notice_bar, render_topbar};
@@ -15,6 +17,7 @@ use crate::pages;
 use crate::state::{AppState, ConfirmAction, ModelView, Tab};
 use crate::telemetry::display_phase;
 use crate::theme::{self, FlyxPalette, ThemeMode};
+use crate::tray::{self, Tray, TrayAction, TrayClicks};
 use cpui::{
     App, AppControl, Bitmap, IconName, Locale, Options, Shortcut, Ui, Waker, Window,
 };
@@ -317,6 +320,11 @@ pub struct FlyxConsoleApp {
     last_window_visible: bool,
     last_locale: Option<Lang>,
     managed_server: Option<ManagedLocalServer>,
+    /// Shown while the console waits in the background.
+    tray: Option<Tray>,
+    tray_clicks: Option<TrayClicks>,
+    /// The server's answer to being told to end.
+    stopping: Option<Receiver<Result<(), ApiError>>>,
 }
 
 impl FlyxConsoleApp {
@@ -328,6 +336,9 @@ impl FlyxConsoleApp {
             last_window_visible: true,
             last_locale: None,
             managed_server: None,
+            tray: None,
+            tray_clicks: None,
+            stopping: None,
         }
     }
 
@@ -479,6 +490,58 @@ impl FlyxConsoleApp {
         }
     }
 
+    /// Ends the console, and the server it started if there is one.
+    fn finish(&mut self, app: &mut AppControl<'_>) {
+        if let Some(worker) = self.state.worker.take() {
+            worker.shutdown();
+        }
+        if let Some(mut srv) = self.managed_server.take() {
+            srv.stop();
+        }
+        app.quit();
+    }
+
+    /// Carries out what closing the window came to, once chosen.
+    fn carry_out_closing(&mut self, ui: &mut Ui<'_>) {
+        match self.state.closing {
+            Some(Closing::ToBackground) => {
+                self.state.closing = None;
+                if tray::HAS_TRAY {
+                    let waker = ui.waker();
+                    self.tray_clicks.get_or_insert_with(|| TrayClicks::listen(&waker));
+                    let icon = Bitmap::from_png(APP_ICON_PNG).ok();
+                    self.tray = icon.and_then(|icon| Tray::show(self.state.lang, &icon));
+                }
+                // Hidden only where something brings it back.
+                if self.tray.is_some() {
+                    ui.hide_window();
+                } else {
+                    ui.minimize_window();
+                }
+            }
+            Some(Closing::Stopping) => self.stop_server(ui.waker()),
+            _ => {}
+        }
+    }
+
+    fn stop_server(&mut self, waker: Waker) {
+        if self.stopping.is_some() {
+            return;
+        }
+        let client = ApiClient::new(&self.state.server_url, self.state.api_key.clone());
+        let (tx, rx) = mpsc::channel();
+        self.stopping = Some(rx);
+        thread::spawn(move || {
+            let _ = tx.send(client.stop_server().map(drop));
+            waker.wake();
+        });
+    }
+
+    fn leave_background(&mut self, app: &mut AppControl<'_>) {
+        self.tray = None;
+        app.focus_window(Window::MAIN);
+    }
+
     fn update_window_title(&self, ui: &mut Ui<'_>) {
         let title = match &self.state.telemetry {
             None => "FLYX".to_owned(),
@@ -549,14 +612,33 @@ impl App for FlyxConsoleApp {
         self.ensure_worker_started(app.waker());
 
         if app.windows().is_empty() {
-            if let Some(worker) = self.state.worker.take() {
-                worker.shutdown();
-            }
-            if let Some(mut srv) = self.managed_server.take() {
-                srv.stop();
-            }
-            app.quit();
+            self.finish(app);
             return;
+        }
+
+        while let Some(action) = self.tray_clicks.as_ref().and_then(TrayClicks::next) {
+            match action {
+                TrayAction::Open => self.leave_background(app),
+                TrayAction::Quit => {
+                    self.state.closing = Some(Closing::Stopping);
+                    self.stop_server(app.waker());
+                }
+            }
+        }
+        if app.reopened() && self.tray.is_some() {
+            self.leave_background(app);
+        }
+        match self.stopping.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            None => {}
+            Some(Ok(())) => {
+                self.finish(app);
+                return;
+            }
+            Some(Err(why)) => {
+                self.stopping = None;
+                self.state.closing = Some(Closing::Failed(why.message));
+                self.leave_background(app);
+            }
         }
 
         let visible = app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
@@ -611,6 +693,13 @@ impl App for FlyxConsoleApp {
         // Global modals
         render_vram_modal(ui, &mut self.state);
         render_confirm_dialog(ui, &mut self.state);
+        closing::render(ui, &mut self.state);
+        self.carry_out_closing(ui);
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        // Already out of sight, only the system asks: it is ending the console.
+        self.tray.is_some() || closing::requested(&mut self.state)
     }
 }
 

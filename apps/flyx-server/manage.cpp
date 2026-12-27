@@ -44,6 +44,7 @@
 //                         most 64 KiB) and its safetensors header (two ranged requests) checked as a load checks them,
 //                         read into memory (the cache is left as it was)
 //   POST /v1/unload       the model served goes; the settings file still names it
+//   POST /v1/shutdown     the server ends, as on Ctrl-C
 //   POST /v1/agents/launch  {"agent": "claude|codex", "dir": PATH} opens a window of PowerShell on the server's
 //                         machine, in folder dir (without it, one the person picks in the desktop's folder dialog),
 //                         running that coding agent against the model served (agent_launch.h), with an optional
@@ -1085,6 +1086,13 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     std::string err;
     if (!s->host->unload(&err)) return send_error(r, 409, err, "conflict");
     send_json(r, 200, s->host->status());
+  });
+  http.Post("/v1/shutdown", [s](const httplib::Request& q, httplib::Response& r) {
+    // Ending the process is for someone sitting at this machine: nobody else could start it again.
+    if (!require_access(*s, q, r, Access::kLocalOnly, "stopping the server")) return;
+    std::fprintf(stderr, "flyx-server: stopping (POST /v1/shutdown)\n");
+    send_json(r, 200, {{"status", "stopping"}});
+    s->stop = true;
   });
   http.Post("/v1/agents/launch", [s](const httplib::Request& q, httplib::Response& r) {
     // The window opens on this machine's desktop, as the folder dialog does: for someone sitting at it.

@@ -274,6 +274,11 @@ impl ApiClient {
         self.post_empty(&self.slow_agent, "/v1/unload")
     }
 
+    /// Ends the server, which only one on this machine lets happen.
+    pub fn stop_server(&self) -> Result<serde_json::Value, ApiError> {
+        self.post_empty(&self.fast_agent, "/v1/shutdown")
+    }
+
     // ---- Hub & Local Library ----
 
     pub fn hub_config(&self) -> Result<HubConfig, ApiError> {

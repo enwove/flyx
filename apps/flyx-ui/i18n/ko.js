@@ -10,6 +10,24 @@ export default {
     // The window.
     "Minimize": "최소화", "Maximize": "최대화", "Restore": "이전 크기로",
 
+    // Closing the window.
+    "Close FLYX?": "FLYX를 닫을까요?",
+    "In the background the server keeps answering and FLYX waits in the system tray. Quitting stops the server and unloads the model.": "백그라운드에서는 서버가 계속 응답하고 FLYX는 시스템 트레이에 머뭅니다. 종료하면 서버가 중지되고 모델이 언로드됩니다.",
+    "In the background the server keeps answering and FLYX waits in the menu bar. Quitting stops the server and unloads the model.": "백그라운드에서는 서버가 계속 응답하고 FLYX는 메뉴 막대에 머뭅니다. 종료하면 서버가 중지되고 모델이 언로드됩니다.",
+    "In the background the server keeps answering and the window is minimized. Quitting stops the server and unloads the model.": "백그라운드에서는 서버가 계속 응답하고 창은 최소화됩니다. 종료하면 서버가 중지되고 모델이 언로드됩니다.",
+    "A request is being answered: quitting cuts it off.": "응답 중인 요청이 있습니다. 종료하면 중단됩니다.",
+    "Remember my choice": "내 선택 기억하기",
+    "It can be changed in Server settings.": "서버 설정에서 바꿀 수 있습니다.",
+    "Keep in the background": "백그라운드에 두기",
+    "Quit with the server": "서버와 함께 종료",
+    "The server could not be stopped": "서버를 중지하지 못했습니다",
+    "Close the console only": "콘솔만 닫기",
+    "Open FLYX": "FLYX 열기",
+    "When the window is closed": "창을 닫을 때",
+    "Ask each time": "매번 묻기",
+    "Applies while the server runs on this machine.": "서버가 이 컴퓨터에서 실행 중일 때 적용됩니다.",
+    "Stop the server": "서버 중지",
+    "As Ctrl-C does. From this machine only.": "Ctrl-C와 같습니다. 이 컴퓨터에서만.",
     // The model page.
     "Open a file…": "파일 열기…",
     "Browse…": "찾아보기…",

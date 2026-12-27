@@ -16,5 +16,6 @@ pub mod state;
 pub mod storage;
 pub mod telemetry;
 pub mod theme;
+pub mod tray;
 
 pub use app::flyx_ui_run;

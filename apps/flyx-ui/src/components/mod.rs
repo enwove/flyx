@@ -4,6 +4,7 @@
 
 pub mod agent_setup;
 pub mod charts;
+pub mod closing;
 pub mod hints;
 pub mod kit;
 pub mod marks;

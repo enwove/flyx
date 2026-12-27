@@ -164,8 +164,9 @@ def check_browser(url):
     for h in ("X-Forwarded-For", "Forwarded", "X-Real-IP", "Via"):
         st, _, body = cl.get_raw("/v1/requests", {h: "203.0.113.7"})
         assert st == 403, (h, st, body[:120])
-        st, r = cl.post("/v1/unload", {}, {h: "203.0.113.7"})
-        assert st == 403, (h, st, r)
+        for path in ("/v1/unload", "/v1/shutdown"):
+            st, r = cl.post(path, {}, {h: "203.0.113.7"})
+            assert st == 403, (h, path, st, r)
     st, r = cl.post("/v1/chat/completions", {"max_tokens": 1, "messages": ME}, {"X-Forwarded-For": "203.0.113.7"})
     assert st == 200, (st, r)  # inference stays what it was: open without a key
 
@@ -265,15 +266,16 @@ def keeps_out(cl, origin, what=""):
 
 def panel_stays_closed(cl, origin):
     """The model panel, the request log, the logs and the telemetry are no other origin's, allowed for inference or not."""
-    for path in ("/v1/load", "/v1/unload", "/v1/requests", "/v1/logs", "/v1/telemetry", "/v1/hub/dir"):
+    for path in ("/v1/load", "/v1/unload", "/v1/shutdown", "/v1/requests", "/v1/logs", "/v1/telemetry", "/v1/hub/dir"):
         st, h, _ = preflight(cl, path, origin)
         assert st == 403 and "Access-Control-Allow-Origin" not in h, (path, origin, st, dict(h))
         st, h, _ = call(cl, "GET", path, {"Origin": origin, "Sec-Fetch-Site": "same-site"})
         assert st == 403 and "Access-Control-Allow-Origin" not in h, (path, origin, st, dict(h))
     # A simple CORS-safelisted POST (text/plain, no preflight) from another localhost port must not invoke management routes.
-    st, h, _ = call(cl, "POST", "/v1/unload",
-                    {"Origin": origin, "Sec-Fetch-Site": "same-site", "Content-Type": "text/plain"}, {})
-    assert st == 403 and "Access-Control-Allow-Origin" not in h, ("/v1/unload", origin, st, dict(h))
+    for path in ("/v1/unload", "/v1/shutdown"):
+        st, h, _ = call(cl, "POST", path,
+                        {"Origin": origin, "Sec-Fetch-Site": "same-site", "Content-Type": "text/plain"}, {})
+        assert st == 403 and "Access-Control-Allow-Origin" not in h, (path, origin, st, dict(h))
 
 
 def check_cors(url):
@@ -340,6 +342,22 @@ def check_cors_flag():
     assert b"--cors '*' without --api-key" in said, said[-400:]
 
 
+def check_shutdown(url):
+    """POST /v1/shutdown answers, then the server ends by itself; with a key, only for its holder."""
+    st, r = Client(url, None).post("/v1/shutdown", {})
+    assert st == 403, (st, r)
+    st, r = Client(url, "secret-key").post("/v1/shutdown", {})
+    assert st == 200 and r == {"status": "stopping"}, (st, r)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port_of(url)), timeout=1).close()
+        except OSError:
+            return
+        time.sleep(0.1)
+    raise AssertionError("the server still listens after /v1/shutdown")
+
+
 CHECKS = [check_depth, check_limits, check_workers_and_port, check_browser, check_statuses, check_error_bodies,
           check_cors]
 
@@ -359,4 +377,7 @@ if __name__ == "__main__":
                                (["--api-key", "secret-key", "--cors", "https://chat.example.com"], check_cors_keyed)]:
             serve(EXE, TMP, ENV, [MODEL], check, ctx=128, options=["--no-spec", *options], expect_name="tiny")
         check_cors_flag()
+        said = serve(EXE, TMP, ENV, [MODEL], check_shutdown, ctx=128, options=["--no-spec", "--api-key", "secret-key"],
+                     expect_name="tiny", stderr=True)
+        assert b"flyx-server: stopping (POST /v1/shutdown)" in said, said[-400:]
     print("hardening: ok")

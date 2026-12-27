@@ -10,6 +10,24 @@ export default {
     // The window.
     "Minimize": "最小化", "Maximize": "最大化", "Restore": "还原",
 
+    // Closing the window.
+    "Close FLYX?": "关闭 FLYX？",
+    "In the background the server keeps answering and FLYX waits in the system tray. Quitting stops the server and unloads the model.": "留在后台：服务继续运行，FLYX 收到系统托盘。连后端一起退出：停止服务并卸载模型。",
+    "In the background the server keeps answering and FLYX waits in the menu bar. Quitting stops the server and unloads the model.": "留在后台：服务继续运行，FLYX 收到菜单栏。连后端一起退出：停止服务并卸载模型。",
+    "In the background the server keeps answering and the window is minimized. Quitting stops the server and unloads the model.": "留在后台：服务继续运行，窗口最小化。连后端一起退出：停止服务并卸载模型。",
+    "A request is being answered: quitting cuts it off.": "有请求正在回答，退出会中断它。",
+    "Remember my choice": "记住我的选择",
+    "It can be changed in Server settings.": "以后可以在服务器设置里改。",
+    "Keep in the background": "留在后台",
+    "Quit with the server": "连后端一起退出",
+    "The server could not be stopped": "无法停止服务器",
+    "Close the console only": "只关闭窗口",
+    "Open FLYX": "打开 FLYX",
+    "When the window is closed": "关闭窗口时",
+    "Ask each time": "每次询问",
+    "Applies while the server runs on this machine.": "服务器在本机运行时生效。",
+    "Stop the server": "停止服务器",
+    "As Ctrl-C does. From this machine only.": "与 Ctrl-C 相同。仅限本机。",
     // The model page.
     "Open a file…": "打开文件…",
     "Browse…": "浏览…",
