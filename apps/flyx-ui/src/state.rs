@@ -145,12 +145,6 @@ pub enum ConfirmAction {
 // Modular Per-Page State Structs (isolated for Wave 3 parallel page builders)
 // ============================================================================
 
-#[derive(Debug, Default)]
-pub struct OverviewState {
-    pub system_hover_t: Option<f64>,
-    pub chart_hover_t: Option<f64>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelView {
     #[default]
@@ -613,7 +607,8 @@ pub struct AppState {
     pub first_telemetry_handled: bool,
 
     // Modular per-page states
-    pub overview: OverviewState,
+    /// The time pointed at in a chart of the overview.
+    pub overview_mark: Option<f64>,
     pub model: ModelPageState,
     pub chat: ChatPageState,
     pub requests: RequestsPageState,
@@ -716,7 +711,7 @@ impl AppState {
             worker: None,
             next_seq: 1,
             first_telemetry_handled: false,
-            overview: OverviewState::default(),
+            overview_mark: None,
             model,
             chat,
             requests: RequestsPageState::default(),

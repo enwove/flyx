@@ -41,10 +41,18 @@ pub fn panel<'u, 'a>(ui: &'u mut Ui<'a>) -> Container<'u, 'a> {
     }
 }
 
+/// What reaches a panel's edges, cut to its corners.
+pub fn clipped(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>)) {
+    // Along its own direction a box that cuts does not grow with its content: hence a row.
+    ui.row().w_fill().rounded(12).overflow_hidden().children(|ui| {
+        ui.column().w_fill().children(f);
+    });
+}
+
 /// A panel's title, with what stands at its right end.
 pub fn panel_head(ui: &mut Ui<'_>, title: &str, aside: impl FnOnce(&mut Ui<'_>)) {
     ui.row().w_fill().min_h(24).gap(12).items_center().children(|ui| {
-        ui.text(title).text_size(15).font_semibold();
+        ui.text(title).text_size(15).font_semibold().layout_priority(1.0);
         ui.spacer();
         aside(ui);
     });

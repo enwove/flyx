@@ -28,16 +28,14 @@ struct ActiveHint {
     secondary: Option<(String, HintAction)>,
 }
 
-/// True when a model is served and the user has not yet visited `Integration`
-/// or dismissed the `"connect"` hint: Overview then offers it.
+/// True when a model is served and the user has not yet visited `Integration`: Overview then
+/// offers it.
 pub fn pending_connect(state: &AppState) -> bool {
     let served = state
         .telemetry
         .as_ref()
         .is_some_and(|tm| tm.model.loaded && tm.model.id.as_deref().is_some_and(|s| !s.is_empty()));
-    served
-        && !state.visited_hints.contains(Tab::Integration.id())
-        && !state.hints_closed.contains("connect")
+    served && !state.visited_hints.contains(Tab::Integration.id())
 }
 
 /// Renders at most one active hint banner at the top of the current page.

@@ -132,7 +132,7 @@ pub fn rate_bytes_s(bytes_per_s: Option<f64>) -> (String, &'static str) {
         return ("-".to_owned(), "MB/s");
     };
     if bps >= 1e9 {
-        (fmt_num(Some(bps / 1e9), 2), "GB/s")
+        (fmt_num(Some(bps / 1e9), if bps >= 1e10 { 0 } else { 1 }), "GB/s")
     } else if bps >= 1e8 {
         (fmt_num(Some(bps / 1e6), 0), "MB/s")
     } else {
@@ -144,7 +144,7 @@ pub fn rate_bytes_s(bytes_per_s: Option<f64>) -> (String, &'static str) {
 pub fn rate_pair_bytes_s(a: f64, b: f64) -> (String, String, &'static str) {
     let peak = a.max(b);
     if peak >= 1e9 {
-        (fmt_num(Some(a / 1e9), 2), fmt_num(Some(b / 1e9), 2), "GB/s")
+        (fmt_num(Some(a / 1e9), 1), fmt_num(Some(b / 1e9), 1), "GB/s")
     } else if peak >= 1e8 {
         (fmt_num(Some(a / 1e6), 0), fmt_num(Some(b / 1e6), 0), "MB/s")
     } else {

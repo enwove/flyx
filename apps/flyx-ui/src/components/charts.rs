@@ -64,13 +64,12 @@ pub fn render_sparkline(
     })
 }
 
-/// One measure over time, drawn as a lane of its own in [`render_time_chart`].
+/// One measure over time in [`render_time_chart`], on an axis of its own.
 #[derive(Debug, Clone)]
 pub struct ChartSeries {
     pub label: String,
     pub unit: &'static str,
     pub color: Color,
-    pub height: f32,
     pub min_top: f64,
     pub fixed_top: Option<f64>,
     /// Ordered `(unix_secs, value)` samples.
@@ -166,92 +165,94 @@ impl Plot {
     }
 }
 
-const AXIS_WIDTH: f32 = 40.0;
-const LANE_GAP: f32 = 28.0;
+/// Room for the figures of the left and of the right axis.
+const AXIS: (f32, f32) = (38.0, 42.0);
+/// The parts the grid cuts both axes into.
+const AXIS_STEPS: u8 = 4;
 
-/// Measures over the same time, each in a lane with its own scale, under one pointer line that
-/// reads them all.
+/// Two measures over the same time: the first by the axis at the left, over a faint area, the
+/// second by the axis at the right. It fills what it is in. `marked` is the time pointed at in
+/// any chart of the page; returns the one pointed at here.
 pub fn render_time_chart(
     ui: &mut Ui<'_>,
     palette: FlyxPalette,
     cfg: &TimeChartConfig,
-    series: &[ChartSeries],
-    hover_t: &mut Option<f64>,
-) {
+    series: &[ChartSeries; 2],
+    marked: Option<f64>,
+) -> Option<f64> {
     let (t0, t1) = (cfg.now_secs - cfg.span_secs.max(1.0), cfg.now_secs);
-    let (pad_top, pad_bottom) = (8.0f32, 22.0f32);
-    let lanes: f32 = series.iter().map(|s| s.height).sum();
-    let height = pad_top + lanes + LANE_GAP * series.len().saturating_sub(1) as f32 + pad_bottom;
-
-    let (drawn, words) = (series.to_vec(), cfg.clone());
-    let hovered = *hover_t;
-    let resp = ui.canvas(Sizing::FILL, height).track_pointer().paint(move |p| {
-        let w = p.size().0 - AXIS_WIDTH;
-        if w <= 24.0 {
+    let (drawn, words) = (series.clone(), cfg.clone());
+    let resp = ui.canvas(Sizing::FILL, Sizing::FILL).track_pointer().paint(move |p| {
+        let (width, height) = p.size();
+        let area = Rect::new(AXIS.0, 8.0, width - AXIS.0 - AXIS.1, height - 30.0);
+        if area.w <= 24.0 || area.h <= 24.0 {
             return;
         }
+        let plots = drawn.each_ref().map(|s| Plot { area, t0, t1, top: axis_top(s), gap: 1.5 });
         let font = Font::ui(11.0).tabular_nums();
-        let mut y = pad_top;
-        for s in &drawn {
-            let plot = Plot {
-                area: Rect::new(AXIS_WIDTH, y, w, s.height),
-                t0,
-                t1,
-                top: compute_axis_top(s),
-                gap: 1.5,
-            };
-            let steps = if s.height > 96.0 { 2 } else { 1 };
-            for step in 0..=steps {
-                let share = step as f32 / steps as f32;
-                let line = (y + s.height * share).round() + 0.5;
-                p.line((AXIS_WIDTH, line), (AXIS_WIDTH + w, line), 1.0, palette.border);
-                let tick = format_axis_tick(plot.top * f64::from(1.0 - share), s.unit);
-                let at = AXIS_WIDTH - 10.0 - p.measure(font, &tick);
-                p.text(font, (at, line - 7.0), &tick, palette.faint);
+        for step in 0..=AXIS_STEPS {
+            let share = f32::from(step) / f32::from(AXIS_STEPS);
+            let y = (area.y + area.h * (1.0 - share)).round() + 0.5;
+            let (from, to) = ((area.x, y), (area.x + area.w, y));
+            if step == 0 {
+                p.line(from, to, 1.0, palette.border);
+            } else {
+                let mut line = Path::new();
+                line.move_to(from.0, from.1).line_to(to.0, to.1);
+                let dashes = [3.0f32, 3.0];
+                p.stroke_path(&line, StrokeStyle::new(1.0).dash(&dashes, 0.0), palette.border);
             }
-            let fill = (s.color.alpha(0.18), s.color.alpha(0.02));
-            plot.draw(p, &s.points, Some(fill), Some((s.color, 1.5, false)));
-            if let Some(t) = hovered {
-                let x = plot.x(t).round() + 0.5;
-                p.line((x, y), (x, y + s.height), 1.0, palette.faint.alpha(0.6));
+            let tick = |i: usize| axis_tick(plots[i].top * f64::from(share), drawn[i].unit);
+            let left = tick(0);
+            let at = area.x - 10.0 - p.measure(font, &left);
+            p.text(font, (at, y - 7.5), &left, palette.faint);
+            p.text(font, (to.0 + 10.0, y - 7.5), tick(1), palette.faint);
+        }
+        if let Some(t) = marked {
+            let x = plots[0].x(t).round() + 0.5;
+            p.line((x, area.y), (x, area.y + area.h), 1.0, palette.faint.alpha(0.6));
+        }
+        for (i, (s, plot)) in drawn.iter().zip(&plots).enumerate() {
+            let fill = (i == 0).then(|| (s.color.alpha(0.18), s.color.alpha(0.04)));
+            plot.draw(p, &s.points, fill, Some((s.color, 1.5, false)));
+            if let Some(t) = marked {
                 plot.mark(p, &s.points, t, s.color, palette.surface);
             }
-            y += s.height + LANE_GAP;
         }
-        let below = p.size().1 - 14.0;
-        p.text(font, (AXIS_WIDTH, below), &words.start_label, palette.faint);
-        let end = AXIS_WIDTH + w - p.measure(font, &words.now_label);
+        let below = height - 14.0;
+        p.text(font, (area.x, below), &words.start_label, palette.faint);
+        let end = area.x + area.w - p.measure(font, &words.now_label);
         p.text(font, (end, below), &words.now_label, palette.faint);
     });
 
     let rect = resp.rect();
-    *hover_t = ui
+    let area = Rect::new(rect.x + AXIS.0, rect.y, rect.w - AXIS.0 - AXIS.1, rect.h);
+    let t = ui
         .input()
         .pointer
-        .filter(|_| resp.hovered() && rect.w > AXIS_WIDTH + 24.0)
-        .map(|(x, _)| (x - rect.x - AXIS_WIDTH) / (rect.w - AXIS_WIDTH))
+        .filter(|_| resp.hovered() && area.w > 24.0)
+        .map(|(x, _)| (x - area.x) / area.w)
         .filter(|share| (0.0..=1.0).contains(share))
         .map(|share| t0 + f64::from(share) * (t1 - t0))
         // The line stands on the sample it reads.
-        .map(|t| series.iter().find_map(|s| nearest_point(&s.points, t, 3.0)).map_or(t, |at| at.0));
-    if let Some(t) = *hover_t {
-        render_readout(ui, palette, rect, t, (t - t0) / (t1 - t0), series);
-    }
+        .map(|t| series.iter().find_map(|s| nearest_point(&s.points, t, 3.0)).map_or(t, |at| at.0))?;
+    render_readout(ui, palette, area, t, (t - t0) / (t1 - t0), series);
+    Some(t)
 }
 
-/// What the lanes read at `t`, on a card beside the pointer line.
+/// What the two measures read at `t`, on a card beside the pointer line.
 fn render_readout(
     ui: &mut Ui<'_>,
     p: FlyxPalette,
-    chart: Rect,
+    area: Rect,
     t: f64,
     share: f64,
-    series: &[ChartSeries],
+    series: &[ChartSeries; 2],
 ) {
-    const WIDTH: f32 = 196.0;
-    let line = chart.x + AXIS_WIDTH + share as f32 * (chart.w - AXIS_WIDTH);
+    const WIDTH: f32 = 184.0;
+    let line = area.x + share as f32 * area.w;
     let left = if share > 0.5 { line - WIDTH - 14.0 } else { line + 14.0 };
-    ui.overlay(Place::At(left, chart.y + 8.0))
+    ui.overlay(Place::At(left, area.y + 8.0))
         .w(WIDTH)
         .px(12)
         .py(10)
@@ -269,11 +270,46 @@ fn render_readout(
                     dot(ui, 7.0, s.color);
                     ui.text(&s.label).text_size(12).muted().truncate();
                     ui.spacer();
-                    let value = format!("{}{}", fmt_num(value, decimals), s.unit);
+                    let unit = if value.is_some() { s.unit } else { "" };
+                    let value = format!("{}{unit}", fmt_num(value, decimals));
                     ui.text(value).text_size(12.5).font_medium().tabular_nums(true);
                 });
             }
         });
+}
+
+/// The head of a panel of charts: its title, what is drawn and, at the right, of when or what.
+pub fn chart_head(ui: &mut Ui<'_>, title: &str, aside: &str, drawn: impl FnOnce(&mut Ui<'_>)) {
+    ui.row().w_fill().min_h(24).gap(12).items_center().children(|ui| {
+        ui.row().w_fill().flex_wrap().gap_x(14).gap_y(4).items_center().children(|ui| {
+            ui.text(title).text_size(15).font_semibold();
+            drawn(ui);
+        });
+        ui.text(aside).text_size(12.5).muted().truncate();
+    });
+}
+
+/// How a chart's legend shows a measure.
+pub enum Swatch {
+    Line,
+    Dashed,
+    Area,
+}
+
+/// A measure's sign and name, for the legend of a chart.
+pub fn legend(ui: &mut Ui<'_>, swatch: Swatch, color: Color, label: &str) {
+    ui.row().gap(6).items_center().children(|ui| {
+        ui.canvas(12.0, 8.0).pointer_events_none().paint(move |p| match swatch {
+            Swatch::Line => p.rounded(Rect::new(0.0, 3.0, 12.0, 2.0), 1.0, color),
+            Swatch::Dashed => {
+                for i in 0..3 {
+                    p.rounded(Rect::new(i as f32 * 4.5, 3.0, 3.0, 2.0), 1.0, color);
+                }
+            }
+            Swatch::Area => p.rounded(Rect::new(1.0, 0.0, 10.0, 8.0), 2.0, color.alpha(0.45)),
+        });
+        ui.text(label).text_size(12).muted();
+    });
 }
 
 /// What a small chart of the machine draws: all of it, its share that is flyx's as an area, and
@@ -299,10 +335,11 @@ pub fn render_tile_chart(
     let top = chart.top;
     ui.canvas(Sizing::FILL, height).track_pointer().paint(move |p| {
         let (w, h) = p.size();
-        let area = Rect::new(0.0, 2.0, w, (h - 3.0).max(1.0));
+        let area = Rect::new(0.0, 1.0, w, (h - 2.0).max(1.0));
         let plot = Plot { area, t0, t1, top, gap: 2.5 };
         let ink = palette.chart;
-        p.line((0.0, h - 0.5), (w, h - 0.5), 1.0, palette.border);
+        // The top of the scale.
+        p.line((0.0, 0.5), (w, 0.5), 1.0, palette.border);
         plot.draw(p, &all, Some((ink.alpha(0.16), ink.alpha(0.02))), Some((ink, 1.25, false)));
         if let Some(own) = &own {
             plot.draw(p, own, Some((ink.alpha(0.28), ink.alpha(0.28))), None);
@@ -391,24 +428,21 @@ pub fn render_meter(
     })
 }
 
-fn compute_axis_top(s: &ChartSeries) -> f64 {
+/// The top of a measure's axis, which [`AXIS_STEPS`] cuts into round figures.
+fn axis_top(s: &ChartSeries) -> f64 {
+    let steps = f64::from(AXIS_STEPS);
     let highest = s.points.iter().map(|&(_, v)| v).filter(|v| v.is_finite()).fold(0.0, f64::max);
-    s.fixed_top.unwrap_or_else(|| nice_top(highest * 1.08, s.min_top.max(1.0)))
+    s.fixed_top.unwrap_or_else(|| steps * nice_top(highest / steps, s.min_top.max(1.0) / steps))
 }
 
-fn format_axis_tick(v: f64, unit: &str) -> String {
-    let base = if v >= 10_000.0 {
-        format!("{:.0}k", v / 1_000.0)
-    } else if v >= 100.0 || (v - v.round()).abs() < 1e-6 {
-        format!("{:.0}", v)
-    } else {
-        format!("{:.1}", v)
-    };
-    if unit.is_empty() {
-        base
-    } else {
-        format!("{base}{unit}")
+fn axis_tick(v: f64, unit: &str) -> String {
+    let whole = (v - v.round()).abs() < 1e-6;
+    if v >= 10_000.0 {
+        let thousands = v / 1_000.0;
+        let decimals = usize::from((thousands - thousands.round()).abs() > 1e-6);
+        return format!("{thousands:.decimals$}k{unit}");
     }
+    format!("{}{unit}", fmt_num(Some(v), if whole { 0 } else { 1 }))
 }
 
 pub(crate) fn nearest_point(pts: &[(f64, f64)], target_t: f64, max_dist: f64) -> Option<(f64, f64)> {

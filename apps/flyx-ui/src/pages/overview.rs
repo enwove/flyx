@@ -1,16 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! The overview: the current model with what it does and its speeds over time, the latest
-//! requests, and, folded, the machine, the sessions and the engine.
+//! The overview: what the engine does now, its speeds and its drafts over the last two minutes,
+//! the machine under them, then the latest requests, the sessions, the engine and its device.
 
 use crate::api::types::{
     DeviceMemKind, LoadStateKind, LoadWant, RecentRequest, SessionSlotInfo, TelemetrySnapshot,
 };
 use crate::api::worker::WorkerCommand;
-use crate::components::charts::{ChartSeries, TimeChartConfig, render_meter, render_time_chart};
+use crate::components::charts::{
+    ChartSeries, Swatch, TimeChartConfig, chart_head, legend, render_meter, render_time_chart,
+};
 use crate::components::hints::pending_connect;
-use crate::components::kit::{Tone, badge, dot, link, on_well, panel, panel_head};
-use crate::components::marks::{Mark, render_mark};
+use crate::components::kit::{Tone, badge, clipped, hairline, link, panel, panel_head};
+use crate::components::sidebar::memory_row;
 use crate::components::system_strip::render_system_strip;
 use crate::format::{
     clock_hms, context_limit_summary, fetch_eta_secs, fmt_num, fmt_u64, gb, is_vram_error, ktok,
@@ -20,68 +22,24 @@ use crate::i18n::{Lang, t, t_err};
 use crate::pages::requests::render_status;
 use crate::state::{AppState, Tab};
 use crate::telemetry::{
-    DisplayPhase, PhaseTone, TelemetryHistory, acceptance_pct, cache_hit_pct, display_phase,
-    prefill_rate, served_recent, ttft_seconds,
+    DisplayPhase, PerSecondCounters, PhaseTone, TelemetryHistory, acceptance_pct, cache_hit_pct, display_phase,
+    memory_of, prefill_rate, served_recent, ttft_seconds,
 };
 use crate::theme::FlyxPalette;
-use cpui::{Align, Color, CursorIcon, IconName, Ui};
-use std::cell::Cell;
+use cpui::{Align, CursorIcon, Rect, Sizing, Ui};
 
 const RECENT_ROW_LIMIT: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ChartWindow {
-    #[default]
-    Min1,
-    Min2,
-    Min10,
-}
-
-impl ChartWindow {
-    const ALL: [Self; 3] = [Self::Min1, Self::Min2, Self::Min10];
-
-    fn minutes(self) -> u32 {
-        match self {
-            Self::Min1 => 1,
-            Self::Min2 => 2,
-            Self::Min10 => 10,
-        }
-    }
-
-    fn span_secs(self) -> f64 {
-        f64::from(self.minutes()) * 60.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ChartView {
-    #[default]
-    Speed,
-    Drafts,
-}
-
-/// What the page shows of itself, kept while the console runs.
-#[derive(Debug, Clone, Copy, Default)]
-struct View {
-    window: ChartWindow,
-    chart: ChartView,
-    details: bool,
-}
-
-thread_local! {
-    static VIEW: Cell<View> = const {
-        Cell::new(View { window: ChartWindow::Min1, chart: ChartView::Speed, details: false })
-    };
-}
+/// The time the charts show.
+const SPAN_SECS: f64 = 120.0;
+/// The gap between panels, as between those the page stacks itself.
+const GAP: f32 = 16.0;
 
 enum OverviewAction {
     OpenModelLibrary,
     OpenModelCurrent,
-    OpenChat,
     OpenRequests,
     OpenRequestDetail(String),
     OpenIntegration,
-    CloseConnect,
     OpenLogs,
     OpenVramModal(DeviceMemKind, u64),
     CancelFetch,
@@ -104,6 +62,7 @@ enum NowButton {
     ReloadRemembered(Box<LoadWant>),
     ExploreLibrary,
     ViewRequest(Option<String>),
+    SetUpClient,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,31 +95,50 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     let Some(snap) = state.telemetry.clone() else {
         return;
     };
-    let mut view = VIEW.get();
+    let lang = state.lang;
+    let phase = display_phase(Some(&snap));
     let mut actions: Vec<OverviewAction> = Vec::new();
 
-    render_model(ui, state, &snap, &mut view, &mut actions);
-    if pending_connect(state) {
-        render_connect(ui, state.lang, &mut actions);
+    render_now(ui, state, &snap, phase, &mut actions);
+    // All charts span the same time, so the one pointed at marks its moment in every other.
+    let marked = state.overview_mark;
+    let mut pointed = None;
+    if snap.model.loaded {
+        two_to_one(ui, |ui| {
+            pointed = render_throughput(ui, state, &snap, phase, marked).or(pointed);
+            pointed = render_speculation(ui, state, &snap, phase, marked).or(pointed);
+        });
     }
-    render_recent(ui, &snap, state.lang, &mut actions);
-    render_details(ui, state, &snap, &mut view.details, &mut actions);
+    pointed = render_system_strip(ui, state, marked).or(pointed);
+    state.overview_mark = pointed;
+    two_to_one(ui, |ui| {
+        render_recent(ui, &snap, lang, &mut actions);
+        render_sessions(ui, &snap, lang, &mut actions);
+    });
+    render_about(ui, &snap, lang, &mut actions);
 
-    VIEW.set(view);
     for action in actions {
         apply_action(state, action);
     }
+}
+
+/// Two panels side by side, the first twice as wide; one over the other on a narrow page.
+fn two_to_one(ui: &mut Ui<'_>, panels: impl FnOnce(&mut Ui<'_>)) {
+    let grid = if ui.available_width() < 760.0 {
+        ui.grid_cols(1)
+    } else {
+        ui.grid_cols(2).col_weights(&[2.0, 1.0])
+    };
+    grid.w_fill().gap(GAP).items_stretch().children(panels);
 }
 
 fn apply_action(state: &mut AppState, action: OverviewAction) {
     match action {
         OverviewAction::OpenModelLibrary => state.open_model_library(),
         OverviewAction::OpenModelCurrent => state.open_model_current(),
-        OverviewAction::OpenChat => state.switch_tab(Tab::Chat),
         OverviewAction::OpenRequests => state.switch_tab(Tab::Requests),
         OverviewAction::OpenRequestDetail(id) => state.open_request_detail(id),
         OverviewAction::OpenIntegration => state.switch_tab(Tab::Integration),
-        OverviewAction::CloseConnect => state.dismiss_hint("connect".to_owned()),
         OverviewAction::OpenLogs => state.switch_tab(Tab::Logs),
         OverviewAction::OpenVramModal(kind, need) => state.open_vram_modal(kind, need),
         OverviewAction::CancelFetch => state.send_cmd(WorkerCommand::CancelFetch),
@@ -171,19 +149,18 @@ fn apply_action(state: &mut AppState, action: OverviewAction) {
     }
 }
 
-fn render_model(
+/// What the engine does now, on one line over how far it is.
+fn render_now(
     ui: &mut Ui<'_>,
-    state: &mut AppState,
+    state: &AppState,
     snap: &TelemetrySnapshot,
-    view: &mut View,
+    phase: DisplayPhase,
     actions: &mut Vec<OverviewAction>,
 ) {
     let p = FlyxPalette::from_ui(ui);
     let lang = state.lang;
-    let phase = display_phase(Some(snap));
-    let now = build_now_summary(snap, phase, lang);
+    let mut now = build_now_summary(snap, phase, lang);
     let failed = now.load_failed_error.is_some();
-    let named = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
 
     if phase == DisplayPhase::None && !failed {
         panel(ui).px(24).py(56).gap(6).items_center().children(|ui| {
@@ -201,14 +178,10 @@ fn render_model(
         });
         return;
     }
-
-    let title = match phase {
-        DisplayPhase::Fetching | DisplayPhase::Loading | DisplayPhase::None => {
-            named(&snap.load.target)
-        }
-        _ => named(&snap.model.id),
+    if phase == DisplayPhase::Idle && now.buttons.is_empty() && pending_connect(state) {
+        now.buttons.push(NowButton::SetUpClient);
     }
-    .unwrap_or_else(|| t(lang, "the model").into_owned());
+
     let (tone, word) = if state.offline {
         (Tone::Bad, "Offline")
     } else if failed {
@@ -222,66 +195,47 @@ fn render_model(
         };
         (tone, phase.label())
     };
-
-    panel(ui).p(24).gap(20).children(|ui| {
-        ui.column().w_fill().gap(6).children(|ui| {
-            ui.row().w_fill().min_h(32).gap(12).items_center().children(|ui| {
-                ui.text(title).text_size(20).font_bold().truncate();
-                ui.row().layout_priority(1.0).children(|ui| badge(ui, tone, true, &t(lang, word)));
-                ui.spacer();
-                ui.row().gap(8).layout_priority(1.0).children(|ui| {
-                    if !failed {
-                        now_buttons(ui, lang, &now.buttons, actions);
-                    }
-                    if snap.model.loaded && !phase.is_busy_load() {
-                        if ui.button(t(lang, "View details")).ghost().clicked() {
-                            actions.push(OverviewAction::OpenModelCurrent);
-                        }
-                        let chat = ui.button(t(lang, "Chat")).outline();
-                        if chat.icon(IconName::MessageSquare).clicked() {
-                            actions.push(OverviewAction::OpenChat);
-                        }
-                    }
-                });
-            });
-            render_now(ui, p, &now);
-        });
-
-        if let Some(error) = &now.load_failed_error {
-            ui.text(error).text_size(13).text_color(p.bad).w_fill().selectable();
-            ui.row().gap(8).children(|ui| now_buttons(ui, lang, &now.buttons, actions));
-        }
-        if phase.is_busy_load() {
-            ui.progress(now.progress_frac).w_fill();
-        }
-        if snap.model.loaded {
-            render_chart(ui, state, snap, phase, view);
-        }
-    });
-}
-
-/// What the engine does now, on one line.
-fn render_now(ui: &mut Ui<'_>, p: FlyxPalette, now: &NowSummary) {
-    if now.load_failed_error.is_some() {
-        return;
-    }
-    ui.row().w_fill().gap(16).items_center().children(|ui| {
-        let segments = now.segments.clone();
-        ui.rich_text::<()>(move |rt| {
-            for segment in &segments {
-                match segment {
-                    NowSegment::Plain(s) => rt.text(s).text_color(p.muted),
-                    NowSegment::Bold(s) => rt.text(s).tabular_nums(true),
-                    NowSegment::Error(s) => rt.text(s).text_color(p.bad),
-                };
+    panel(ui).children(|ui| clipped(ui, |ui| {
+        ui.row().w_fill().min_h(56).px(24).py(10).gap(14).items_center().children(|ui| {
+            badge(ui, tone, false, &t(lang, word));
+            let segments = now.segments.clone();
+            ui.rich_text::<()>(move |rt| {
+                for segment in &segments {
+                    match segment {
+                        NowSegment::Plain(s) => rt.text(s),
+                        NowSegment::Bold(s) => rt.text(s).font_bold().tabular_nums(true),
+                        NowSegment::Error(s) => rt.text(s).text_color(p.bad),
+                    };
+                }
+            })
+            .text_size(14)
+            .w_fill();
+            if !now.side.is_empty() {
+                ui.text(&now.side).text_size(13).tabular_nums(true).muted();
             }
-        })
-        .text_size(13)
-        .w_fill();
-        if !now.side.is_empty() {
-            ui.text(&now.side).text_size(13).tabular_nums(true).text_color(p.faint);
+            if !failed {
+                now_buttons(ui, lang, &now.buttons, actions);
+            }
+        });
+        if let Some(error) = &now.load_failed_error {
+            ui.column().w_fill().px(24).pt(2).pb(18).gap(14).children(|ui| {
+                ui.text(error).text_size(13).muted().w_fill().selectable();
+                ui.row().gap(8).children(|ui| now_buttons(ui, lang, &now.buttons, actions));
+            });
         }
-    });
+        // Along the lower edge, how far it is; where that is not known, that it goes on.
+        let (from, to) = if now.indeterminate {
+            ui.request_repaint();
+            let at = (ui.elapsed().as_secs_f32() / 1.6).fract() * 1.3 - 0.3;
+            (at.max(0.0), (at + 0.3).min(1.0))
+        } else {
+            (0.0, now.progress_frac.unwrap_or(0.0) as f32)
+        };
+        ui.canvas(Sizing::FILL, 2.0).pointer_events_none().paint(move |painter| {
+            let (w, h) = painter.size();
+            painter.rounded(Rect::new(w * from, 0.0, w * (to - from), h), 0.0, p.accent);
+        });
+    }));
 }
 
 fn now_buttons(
@@ -312,6 +266,7 @@ fn now_buttons(
                     None => OverviewAction::OpenRequests,
                 },
             ),
+            NowButton::SetUpClient => ("Set up a client", OverviewAction::OpenIntegration),
         };
         // The way out of a page with nothing to show comes first, and alone in color.
         let leads = i == 0
@@ -326,199 +281,119 @@ fn now_buttons(
     }
 }
 
-struct Stat<'a> {
-    lamp: Option<Color>,
-    label: &'a str,
-    value: String,
-    unit: &'a str,
-    /// When or of what the figure is.
-    note: &'a str,
+/// A figure and what it is, beside it or, where there is little room, under it.
+fn render_figure(ui: &mut Ui<'_>, value: &str, what: &str, beside: bool) {
+    let figure = |ui: &mut Ui<'_>| {
+        ui.text(value).text_size(26).font_semibold().tabular_nums(true);
+        ui.text(what).text_size(12.5).muted().truncate();
+    };
+    if beside {
+        ui.row().gap(8).items_baseline().children(figure);
+    } else {
+        ui.column().w_fill().children(figure);
+    }
 }
 
-fn render_stat(ui: &mut Ui<'_>, p: FlyxPalette, lang: Lang, stat: &Stat<'_>) {
-    ui.column().gap(4).children(|ui| {
-        ui.row().gap(6).items_center().children(|ui| {
-            if let Some(color) = stat.lamp {
-                dot(ui, 7.0, color);
-            }
-            ui.text(t(lang, stat.label)).text_size(12.5).muted();
-        });
-        let (_, value) = ui.row().gap(4).items_baseline().children_with_response(|ui| {
-            ui.text(&stat.value).text_size(20).font_semibold().tabular_nums(true);
-            if !stat.unit.is_empty() {
-                ui.text(stat.unit).text_size(12).text_color(p.faint);
-            }
-        });
-        if !stat.note.is_empty() {
-            ui.tooltip(&value, t(lang, stat.note));
-        }
-    });
+/// `what` with when it was, if that is known.
+fn figure_name(lang: Lang, what: &str, when: &str) -> String {
+    match when {
+        "" => t(lang, what).into_owned(),
+        _ => t(lang, &format!("{what}, {when}")).into_owned(),
+    }
 }
 
-fn render_chart(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    snap: &TelemetrySnapshot,
-    phase: DisplayPhase,
-    view: &mut View,
-) {
-    let p = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
-    let served = served_recent(snap);
-    let speeds = compute_speeds(snap, phase, &served);
-    let spec = compute_speculation(snap, phase, &served);
+/// A chart in what its panel has left, where the panel beside it may be the taller.
+fn chart_area(ui: &mut Ui<'_>, chart: impl FnOnce(&mut Ui<'_>) -> Option<f64>) -> Option<f64> {
+    ui.column().w_fill().h_fill().min_h(216).children(chart)
+}
+
+fn chart_config(history: &TelemetryHistory, snap: &TelemetrySnapshot, lang: Lang) -> TimeChartConfig {
     let now_s = if snap.sampled_at > 0.0 { snap.sampled_at } else { now_unix_s() };
     // The newest second counted is a little old: the chart ends there, not on a gap.
-    let newest = state.history.by_second.keys().next_back().map(|&second| second as f64);
-    let now_s = newest.filter(|t| (now_s - 5.0..now_s).contains(t)).unwrap_or(now_s);
-    let span = view.window.span_secs();
-
-    // Drafts are shown only where a drafter makes some.
-    let drafts = spec.drafter_summary.is_some();
-    if !drafts {
-        view.chart = ChartView::Speed;
-    }
-    let percent = |v: Option<f64>, decimals| match v {
-        Some(v) => format!("{}%", fmt_num(Some(v), decimals)),
-        None => "-".to_owned(),
-    };
-    let (stats, series) = match view.chart {
-        ChartView::Speed => (
-            vec![
-                Stat {
-                    lamp: Some(p.chart),
-                    label: "Decode speed",
-                    value: fmt_num(speeds.decode, 1),
-                    unit: "tok/s",
-                    note: speeds.decode_when,
-                },
-                Stat {
-                    lamp: Some(p.chart_2),
-                    label: "Prefill speed",
-                    value: fmt_num(speeds.prefill, 0),
-                    unit: "tok/s",
-                    note: speeds.prefill_when,
-                },
-                Stat {
-                    lamp: None,
-                    label: "Peak",
-                    value: fmt_num(compute_peak_decode(&state.history, now_s, span), 0),
-                    unit: "tok/s",
-                    note: "",
-                },
-                Stat {
-                    lamp: None,
-                    label: "TTFT",
-                    value: secs(served.first().and_then(|r| ttft_seconds(r))),
-                    unit: "",
-                    note: "last request",
-                },
-                Stat {
-                    lamp: None,
-                    label: "Cache hit",
-                    value: percent(compute_overall_cache_hit(snap, &served), 1),
-                    unit: "",
-                    note: "",
-                },
-            ],
-            build_throughput_series(&state.history, now_s, span, p, lang),
-        ),
-        ChartView::Drafts => (
-            vec![
-                Stat {
-                    lamp: Some(p.chart),
-                    label: "Tok/round",
-                    value: fmt_num(spec.tokens_per_round, 2),
-                    unit: "",
-                    note: spec.when,
-                },
-                Stat {
-                    lamp: Some(p.chart_2),
-                    label: "Drafts accepted",
-                    value: percent(spec.acceptance_pct, 0),
-                    unit: "",
-                    note: spec.when,
-                },
-                Stat {
-                    lamp: None,
-                    label: "Drafter",
-                    value: t(lang, spec.drafter_summary.as_deref().unwrap_or("")).into_owned(),
-                    unit: "",
-                    note: "",
-                },
-            ],
-            build_spec_series(&state.history, now_s, span, snap.model.max_width, p, lang),
-        ),
-    };
-
-    let head = ui.row().w_fill().flex_wrap().justify_between().items_center();
-    head.gap_x(24).gap_y(16).children(|ui| {
-        ui.row().flex_wrap().gap_x(36).gap_y(12).children(|ui| {
-            for stat in &stats {
-                render_stat(ui, p, lang, stat);
-            }
-        });
-        ui.row().gap(8).items_center().children(|ui| {
-            on_well(ui, |ui| {
-                if drafts {
-                    ui.segmented(&mut view.chart).small().children(|g| {
-                        g.item(ChartView::Speed, t(lang, "Speed"));
-                        g.item(ChartView::Drafts, t(lang, "Drafting"));
-                    });
-                }
-                ui.segmented(&mut view.window).small().children(|g| {
-                    for window in ChartWindow::ALL {
-                        g.item(window, t(lang, &format!("{} min", window.minutes())));
-                    }
-                });
-            });
-        });
-    });
-
-    let cfg = TimeChartConfig {
-        span_secs: span,
-        now_secs: now_s,
-        start_label: t(lang, &format!("-{} min", view.window.minutes())).into_owned(),
+    let newest = history.by_second.keys().next_back().map(|&second| second as f64);
+    TimeChartConfig {
+        span_secs: SPAN_SECS,
+        now_secs: newest.filter(|t| (now_s - 5.0..now_s).contains(t)).unwrap_or(now_s),
+        start_label: t(lang, "-2 min").into_owned(),
         now_label: t(lang, "now").into_owned(),
-    };
-    render_time_chart(ui, p, &cfg, &series, &mut state.overview.chart_hover_t);
+    }
 }
 
-/// Until the first client is set up: what the server is for, on one line.
-fn render_connect(ui: &mut Ui<'_>, lang: Lang, actions: &mut Vec<OverviewAction>) {
+fn render_throughput(
+    ui: &mut Ui<'_>,
+    state: &AppState,
+    snap: &TelemetrySnapshot,
+    phase: DisplayPhase,
+    marked: Option<f64>,
+) -> Option<f64> {
     let p = FlyxPalette::from_ui(ui);
-    panel(ui).pl(24).pr(12).py(10).children(|ui| {
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                render_mark(ui, Mark::Claude, 16.0, p.muted);
-                render_mark(ui, Mark::Codex, 16.0, p.muted);
-            });
-            ui.text(t(lang, "Use this model in Claude Code, Codex or another client."))
-                .text_size(13)
-                .muted()
-                .w_fill();
-            if ui.button(t(lang, "Set up a client")).outline().small().clicked() {
-                actions.push(OverviewAction::OpenIntegration);
-            }
-            let close = ui.button(t(lang, "Close")).ghost().small().icon(IconName::Close);
-            if close.icon_only().tooltip(t(lang, "Close")).clicked() {
-                actions.push(OverviewAction::CloseConnect);
-            }
+    let lang = state.lang;
+    let speeds = compute_speeds(snap, phase, &served_recent(snap));
+    let cfg = chart_config(&state.history, snap, lang);
+    panel(ui).px(24).pt(18).pb(16).gap(12).children(|ui| {
+        chart_head(ui, &t(lang, "Throughput"), &t(lang, "last 2 minutes"), |ui| {
+            legend(ui, Swatch::Line, p.chart, &t(lang, "decode, left axis"));
+            legend(ui, Swatch::Line, p.chart_2, &t(lang, "prefill, right axis"));
         });
-    });
+        ui.row().w_fill().flex_wrap().gap_x(28).gap_y(4).children(|ui| {
+            let decode = figure_name(lang, "decode tok/s", speeds.decode_when);
+            render_figure(ui, &fmt_num(speeds.decode, 1), &decode, true);
+            let prefill = figure_name(lang, "prefill tok/s", speeds.prefill_when);
+            render_figure(ui, &fmt_num(speeds.prefill, 0), &prefill, true);
+        });
+        let series = build_throughput_series(&state.history, cfg.now_secs, p, lang);
+        chart_area(ui, |ui| render_time_chart(ui, p, &cfg, &series, marked))
+    })
+}
+
+fn render_speculation(
+    ui: &mut Ui<'_>,
+    state: &AppState,
+    snap: &TelemetrySnapshot,
+    phase: DisplayPhase,
+    marked: Option<f64>,
+) -> Option<f64> {
+    let p = FlyxPalette::from_ui(ui);
+    let lang = state.lang;
+    let spec = compute_speculation(snap, phase, &served_recent(snap));
+    let cfg = chart_config(&state.history, snap, lang);
+    panel(ui).px(24).pt(18).pb(16).gap(12).children(|ui| {
+        let drafter = spec.drafter_summary.as_deref().unwrap_or("no drafter");
+        ui.row().w_fill().min_h(24).gap(12).items_center().children(|ui| {
+            let title = ui.text(t(lang, "Speculative decoding")).text_size(15).font_semibold();
+            title.layout_priority(1.0);
+            let drafter = t(lang, drafter);
+            let aside = ui.text(&*drafter).text_size(12.5).muted().w_fill().text_align(Align::End);
+            aside.truncate().tooltip(&drafter);
+        });
+        ui.grid_cols(2).w_fill().gap(16).children(|ui| {
+            let rounds = figure_name(lang, "tok/round", spec.when);
+            render_figure(ui, &fmt_num(spec.tokens_per_round, 2), &rounds, false);
+            let accepted = figure_name(lang, "accepted", spec.when);
+            let share = spec.acceptance_pct;
+            let share = share.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}%"));
+            render_figure(ui, &share, &accepted, false);
+        });
+        ui.row().w_fill().flex_wrap().gap_x(14).gap_y(4).children(|ui| {
+            legend(ui, Swatch::Line, p.chart, &t(lang, "tokens a round, left axis"));
+            legend(ui, Swatch::Line, p.chart_2, &t(lang, "drafts accepted, right axis"));
+        });
+        let widest = snap.model.max_width;
+        let series = build_spec_series(&state.history, cfg.now_secs, widest, p, lang);
+        chart_area(ui, |ui| render_time_chart(ui, p, &cfg, &series, marked))
+    })
 }
 
 /// The columns of the latest requests: name, share of the width, and whether it is a figure.
-const RECENT_COLUMNS: [(&str, f32, bool); 9] = [
+const RECENT_COLUMNS: [(&str, f32, bool); 8] = [
     ("Finished", 1.1, false),
     ("API", 1.2, false),
-    ("Status", 1.3, false),
-    ("Prompt", 1.0, true),
-    ("Output", 0.9, true),
-    ("Cache hit", 1.0, true),
-    ("TTFT", 1.0, true),
+    ("Status", 1.5, false),
+    ("Output", 0.8, true),
     ("Tok/s", 0.9, true),
-    ("Tok/round", 1.0, true),
+    ("TTFT", 1.0, true),
+    ("Cache hit", 1.1, true),
+    ("Tok/round", 1.1, true),
 ];
 
 fn render_recent(
@@ -529,11 +404,11 @@ fn render_recent(
 ) {
     let p = FlyxPalette::from_ui(ui);
     let served = served_recent(snap);
-    panel(ui).px(16).pt(20).pb(12).children(|ui| {
+    panel(ui).px(16).pt(18).pb(12).children(|ui| {
         // A narrow page leaves out the last columns first.
         let shown = match ui.available_width() {
-            w if w < 620.0 => 6,
-            w if w < 760.0 => 8,
+            w if w < 440.0 => 5,
+            w if w < 520.0 => 7,
             _ => RECENT_COLUMNS.len(),
         };
         let columns = &RECENT_COLUMNS[..shown];
@@ -571,9 +446,7 @@ fn render_recent(
                 ui.text(name).text_size(12).text_color(p.faint).w_fill().text_align(align).truncate();
             });
         });
-        ui.column().w_fill().px(8).pb(4).children(|ui| {
-            ui.column().w_fill().h(1).bg(p.border).children(|_| {});
-        });
+        ui.column().w_fill().px(8).pb(4).children(hairline);
         for (i, r) in served.iter().take(RECENT_ROW_LIMIT).enumerate() {
             ui.key(("recent", r.id.as_deref().unwrap_or(""), i), |ui| {
                 let line = ui.column().w_fill().px(8).h(36).justify_center().rounded(8);
@@ -611,74 +484,12 @@ fn recent_cell(r: &RecentRequest, i: usize) -> String {
     match i {
         0 => clock_hms(r.finished_at),
         1 => r.label.clone(),
-        3 => fmt_u64(r.prompt_tokens.into()),
-        4 => fmt_u64(r.output_tokens.into()),
-        5 => cache_hit_pct(r).map_or_else(|| "-".to_owned(), |v| format!("{v:.1}%")),
-        6 => secs(ttft_seconds(r)),
-        7 => above_zero(r.decode_tok_s, 1),
+        3 => fmt_u64(r.output_tokens.into()),
+        4 => above_zero(r.decode_tok_s, 1),
+        5 => secs(ttft_seconds(r)),
+        6 => cache_hit_pct(r).map_or_else(|| "-".to_owned(), |v| format!("{v:.1}%")),
         _ => above_zero(r.tokens_per_round, 2),
     }
-}
-
-/// The machine, the sessions and the engine, folded until asked for.
-fn render_details(
-    ui: &mut Ui<'_>,
-    state: &mut AppState,
-    snap: &TelemetrySnapshot,
-    open: &mut bool,
-    actions: &mut Vec<OverviewAction>,
-) {
-    let p = FlyxPalette::from_ui(ui);
-    let lang = state.lang;
-    panel(ui).children(|ui| {
-        let head = ui.row().w_fill().px(24).h(56).gap(12).items_center();
-        let (_, response) = head.children_with_response(|ui| {
-            ui.text(t(lang, "System and sessions")).text_size(15).font_semibold();
-            ui.spacer();
-            if let Some(device) = &snap.device {
-                ui.text(short_device(&device.name)).text_size(13).muted().truncate();
-            }
-            let arrow = if *open { IconName::ChevronUp } else { IconName::ChevronDown };
-            ui.icon(arrow).size(16).text_color(p.muted);
-        });
-        if response.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        if response.clicked() {
-            *open = !*open;
-        }
-        ui.reveal("details", *open).children(|ui, _| {
-            ui.column().w_fill().px(24).pt(4).pb(24).gap(28).children(|ui| {
-                render_system_strip(ui, state);
-                ui.column().w_fill().h(1).bg(p.border).children(|_| {});
-                let columns = if ui.available_width() < 720.0 { 1 } else { 3 };
-                ui.grid_cols(columns).w_fill().gap_x(40).gap_y(28).children(|ui| {
-                    render_sessions(ui, snap, lang, actions);
-                    let notes = snap.model.memory.as_deref().unwrap_or("");
-                    render_facts(ui, &t(lang, "Engine"), &engine_facts(snap, lang), notes);
-                    render_facts(ui, &t(lang, "Device"), &device_facts(snap, lang), "");
-                });
-            });
-        });
-    });
-}
-
-/// `facts` under a title, and under them the parts of `notes`, a line each.
-fn render_facts(ui: &mut Ui<'_>, title: &str, facts: &[(String, String)], notes: &str) {
-    let p = FlyxPalette::from_ui(ui);
-    ui.column().w_fill().gap(10).children(|ui| {
-        ui.text(title).text_size(13).font_semibold();
-        for (name, value) in facts {
-            ui.row().w_fill().gap(16).justify_between().items_start().children(|ui| {
-                ui.text(name).text_size(12.5).muted();
-                let value = ui.text(value).text_size(12.5).tabular_nums(true);
-                value.text_align(Align::End);
-            });
-        }
-        for note in notes.split(" | ").filter(|note| !note.is_empty()) {
-            ui.text(note).text_size(11.5).text_color(p.faint).w_fill();
-        }
-    });
 }
 
 fn render_sessions(
@@ -689,22 +500,21 @@ fn render_sessions(
 ) {
     let p = FlyxPalette::from_ui(ui);
     let sessions = &snap.memory.sessions;
-    let busy = display_phase(Some(snap)).is_busy_inference();
-    ui.column().w_fill().gap(10).children(|ui| {
-        ui.row().w_fill().justify_between().items_center().children(|ui| {
-            ui.text(t(lang, "Sessions")).text_size(13).font_semibold();
+    panel(ui).px(24).pt(18).pb(20).gap(12).children(|ui| {
+        panel_head(ui, &t(lang, "Sessions"), |ui| {
             if let Some(most) = snap.model.max_sessions {
                 let count = format!("{} of {most} on the GPU", sessions.len());
-                ui.text(t(lang, &count)).text_size(12).text_color(p.faint);
+                ui.text(t(lang, &count)).text_size(12.5).muted();
             }
         });
         if sessions.is_empty() {
-            ui.text(t(lang, "No conversation yet.")).text_size(12.5).muted();
+            ui.row().w_fill().py(20).center().children(|ui| {
+                ui.text(t(lang, "No conversation yet.")).text_size(13).muted();
+            });
         }
         for s in sessions {
-            let active = busy && snap.state.session == Some(s.id);
             ui.key(("session", s.id), |ui| {
-                render_session(ui, lang, s, snap.model.context.unwrap_or(0), active);
+                render_session(ui, lang, s, snap.model.context.unwrap_or(0));
             });
         }
         if let Some(limit) = context_limit_summary(&snap.model) {
@@ -728,30 +538,94 @@ fn render_sessions(
     });
 }
 
-fn render_session(ui: &mut Ui<'_>, lang: Lang, s: &SessionSlotInfo, context: u32, active: bool) {
+/// How full a session is; what it holds, for the pointer.
+fn render_session(ui: &mut Ui<'_>, lang: Lang, s: &SessionSlotInfo, context: u32) {
     let p = FlyxPalette::from_ui(ui);
     let room = if s.capacity > 0 { s.capacity } else { context };
-    ui.column().w_fill().gap(5).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            dot(ui, 6.0, if active { p.jade } else { p.mem_other });
-            ui.text(format!("#{}", s.id)).text_size(12.5).tabular_nums(true);
-            if let Some(key) = s.session_key.as_deref().filter(|key| !key.is_empty()) {
-                ui.text(key).text_size(11.5).mono().text_color(p.faint).truncate();
-            }
-            ui.spacer();
-            let used = format!("{} / {}", ktok(s.tokens.into()), ktok(room.into()));
-            ui.text(used).text_size(12.5).tabular_nums(true);
-        });
+    let line = ui.row().w_fill().min_h(24).gap(12).items_center();
+    let (_, response) = line.children_with_response(|ui| {
+        ui.text(format!("#{}", s.id)).text_size(13).tabular_nums(true);
         render_meter(ui, p, f64::from(s.tokens) / f64::from(room.max(1)), 4.0);
-        let held: Vec<String> = [("VRAM", s.device_bytes), ("RAM", s.host_bytes)]
-            .iter()
-            .filter(|(_, bytes)| *bytes > 0)
-            .map(|(name, bytes)| format!("{} {}", t(lang, name), mem(*bytes)))
-            .collect();
-        if !held.is_empty() {
-            let held = format!("KV · {}", held.join(" · "));
-            ui.text(held).text_size(11.5).tabular_nums(true).text_color(p.faint);
+        let used = format!("{} / {}", fmt_u64(s.tokens.into()), ktok(room.into()));
+        ui.text(used).text_size(12.5).tabular_nums(true).muted();
+    });
+    let held = [("VRAM", s.device_bytes), ("RAM", s.host_bytes)]
+        .into_iter()
+        .filter(|(_, bytes)| *bytes > 0)
+        .map(|(name, bytes)| format!("{} {}", t(lang, name), mem(bytes)));
+    let key = s.session_key.clone().filter(|key| !key.is_empty());
+    let said: Vec<String> = key.into_iter().chain(held).collect();
+    if !said.is_empty() {
+        ui.tooltip(&response, said.join(" · "));
+    }
+}
+
+/// The engine, its device and the machine it runs on.
+fn render_about(
+    ui: &mut Ui<'_>,
+    snap: &TelemetrySnapshot,
+    lang: Lang,
+    actions: &mut Vec<OverviewAction>,
+) {
+    let engine = engine_facts(snap, lang);
+    let device = snap.device.as_ref();
+    let shown = 1 + u32::from(!engine.is_empty()) + u32::from(device.is_some());
+    let columns = if ui.available_width() < 760.0 { 1 } else { shown };
+    ui.grid_cols(columns).w_fill().gap(GAP).items_stretch().children(|ui| {
+        if !engine.is_empty() {
+            render_facts(ui, &t(lang, "Engine"), "", &engine, |ui| {
+                let p = FlyxPalette::from_ui(ui);
+                let notes = snap.model.memory.as_deref().unwrap_or("");
+                let mut notes = notes.split(" | ").filter(|note| !note.is_empty()).peekable();
+                if notes.peek().is_some() {
+                    hairline(ui);
+                }
+                ui.column().w_fill().gap(4).children(|ui| {
+                    for note in notes {
+                        ui.text(note).text_size(11.5).text_color(p.faint).w_fill();
+                    }
+                });
+            });
         }
+        if let Some(d) = device {
+            let name = short_device(&d.name);
+            render_facts(ui, &t(lang, "Device"), name, &device_facts(snap, lang), |_| {});
+        }
+        render_facts(ui, &t(lang, "Host"), "", &host_facts(snap, lang), |ui| {
+            let held = memory_of(snap);
+            for (kind, name, split) in [
+                (DeviceMemKind::Vram, "VRAM", held.vram),
+                (DeviceMemKind::Ram, "RAM", held.ram),
+            ] {
+                if let Some(split) = split
+                    && memory_row(ui, lang, name, split)
+                {
+                    actions.push(OverviewAction::OpenVramModal(kind, 0));
+                }
+            }
+        });
+    });
+}
+
+/// A panel of `facts`, a line each, over what else there is to say.
+fn render_facts(
+    ui: &mut Ui<'_>,
+    title: &str,
+    aside: &str,
+    facts: &[(String, String)],
+    more: impl FnOnce(&mut Ui<'_>),
+) {
+    panel(ui).px(24).pt(18).pb(20).gap(10).children(|ui| {
+        panel_head(ui, title, |ui| {
+            ui.text(aside).text_size(12.5).muted().truncate();
+        });
+        for (name, value) in facts {
+            ui.row().w_fill().gap(16).justify_between().items_start().children(|ui| {
+                ui.text(name).text_size(13).muted();
+                ui.text(value).text_size(13).tabular_nums(true).text_align(Align::End);
+            });
+        }
+        more(ui);
     });
 }
 
@@ -797,7 +671,6 @@ fn device_facts(snap: &TelemetrySnapshot, lang: Lang) -> Vec<(String, String)> {
         }
     };
     if let Some(d) = &snap.device {
-        say("GPU", Some(short_device(&d.name).to_owned()));
         say("Temp, fan", d.temp_c.map(|c| match d.fan {
             Some(fan) => format!("{c:.0} °C, {fan}%"),
             None => format!("{c:.0} °C"),
@@ -812,8 +685,14 @@ fn device_facts(snap: &TelemetrySnapshot, lang: Lang) -> Vec<(String, String)> {
         say("SM clock", clock.map(|mhz| format!("{} MHz{limits}", fmt_u64(mhz as u64))));
         say("PCIe", d.pcie_gen.zip(d.pcie_width).map(|(gen_, w)| format!("gen {gen_} x{w}")));
     }
-    say("Uptime", Some(secs(Some(snap.server.uptime_s))));
-    say("Server", Some(snap.server.version.clone()));
+    facts
+}
+
+fn host_facts(snap: &TelemetrySnapshot, lang: Lang) -> Vec<(String, String)> {
+    let mut facts = vec![(t(lang, "Uptime").into_owned(), secs(Some(snap.server.uptime_s)))];
+    if !snap.server.version.is_empty() {
+        facts.push((t(lang, "Server").into_owned(), snap.server.version.clone()));
+    }
     facts
 }
 
@@ -861,6 +740,9 @@ fn build_now_summary(
             }
         }
         DisplayPhase::Decode => {
+            if snap.rates.decode_tok_s.is_finite() && snap.rates.decode_tok_s > 0.0 {
+                side.push(format!("{} tok/s", fmt_num(Some(snap.rates.decode_tok_s), 1)));
+            }
             let max_new = st.max_new_tokens.unwrap_or(0);
             let limit = if max_new > 0 {
                 max_new
@@ -1062,19 +944,6 @@ fn compute_speeds(
     }
 }
 
-fn compute_peak_decode(history: &TelemetryHistory, now_s: f64, span_secs: f64) -> Option<f64> {
-    let t_start = (now_s - span_secs.max(1.0)).floor() as i64;
-    let t_end = now_s.ceil() as i64;
-    history
-        .by_second
-        .range(t_start..=t_end)
-        .map(|(_, c)| c.out as f64)
-        .filter(|&v| v > 0.0)
-        .fold(None, |acc: Option<f64>, v| {
-            Some(acc.map_or(v, |cur| cur.max(v)))
-        })
-}
-
 fn format_drafter_summary(snap: &TelemetrySnapshot) -> Option<String> {
     let drafter = snap.model.active_drafter()?;
     let mut out = drafter.to_owned();
@@ -1149,102 +1018,69 @@ fn compute_speculation(
     }
 }
 
-fn compute_overall_cache_hit(
-    snap: &TelemetrySnapshot,
-    served: &[&RecentRequest],
-) -> Option<f64> {
-    if snap.totals.prompt_tokens > 0 {
-        let frac = (snap.totals.reused_tokens as f64 / snap.totals.prompt_tokens as f64)
-            .clamp(0.0, 1.0);
-        return Some(frac * 100.0);
-    }
-    served.first().and_then(|r| cache_hit_pct(r))
+/// What `of` says of each second the charts show, `(unix_secs, value)`.
+fn seconds_of(
+    history: &TelemetryHistory,
+    now_s: f64,
+    of: fn(&PerSecondCounters) -> Option<f64>,
+) -> Vec<(f64, f64)> {
+    history
+        .by_second
+        .range((now_s - SPAN_SECS).floor() as i64..=now_s.ceil() as i64)
+        .filter_map(|(&second, c)| Some((second as f64, of(c)?)))
+        .collect()
 }
 
 fn build_throughput_series(
     history: &TelemetryHistory,
     now_s: f64,
-    span_secs: f64,
-    palette: FlyxPalette,
+    p: FlyxPalette,
     lang: Lang,
-) -> Vec<ChartSeries> {
-    let t_start = (now_s - span_secs.max(1.0)).floor() as i64;
-    let t_end = now_s.ceil() as i64;
-
-    let mut decode_pts = Vec::new();
-    let mut prefill_pts = Vec::new();
-    for (&sec, c) in history.by_second.range(t_start..=t_end) {
-        let t = sec as f64;
-        decode_pts.push((t, c.out as f64));
-        if let Some(p) = c.pre {
-            prefill_pts.push((t, p as f64));
-        }
-    }
-
-    vec![
+) -> [ChartSeries; 2] {
+    [
         ChartSeries {
-            label: t(lang, "Decode speed").into_owned(),
+            label: t(lang, "Decode").into_owned(),
             unit: "",
-            color: palette.chart,
-            height: 144.0,
+            color: p.chart,
             min_top: 10.0,
             fixed_top: None,
-            points: decode_pts,
+            points: seconds_of(history, now_s, |c| Some(f64::from(c.out))),
         },
         ChartSeries {
-            label: t(lang, "Prefill speed").into_owned(),
+            label: "Prefill".to_owned(),
             unit: "",
-            color: palette.chart_2,
-            height: 56.0,
+            color: p.chart_2,
             min_top: 100.0,
             fixed_top: None,
-            points: prefill_pts,
+            points: seconds_of(history, now_s, |c| c.pre.map(f64::from)),
         },
     ]
 }
 
+/// `max_width`: the most drafts a round of the drafter's, for the scale to reach.
 fn build_spec_series(
     history: &TelemetryHistory,
     now_s: f64,
-    span_secs: f64,
     max_width: Option<u32>,
-    palette: FlyxPalette,
+    p: FlyxPalette,
     lang: Lang,
-) -> Vec<ChartSeries> {
-    let t_start = (now_s - span_secs.max(1.0)).floor() as i64;
-    let t_end = now_s.ceil() as i64;
-
-    let mut tpr_pts = Vec::new();
-    let mut acc_pts = Vec::new();
-    for (&sec, c) in history.by_second.range(t_start..=t_end) {
-        let t = sec as f64;
-        if let Some(tpr) = c.tokens_per_round() {
-            tpr_pts.push((t, tpr));
-        }
-        if let Some(acc) = c.acceptance() {
-            acc_pts.push((t, acc));
-        }
-    }
-
-    let min_tpr_top = (max_width.unwrap_or(1).saturating_add(1)).max(2) as f64;
-    vec![
+) -> [ChartSeries; 2] {
+    [
         ChartSeries {
             label: t(lang, "Tok/round").into_owned(),
             unit: "",
-            color: palette.chart,
-            height: 144.0,
-            min_top: min_tpr_top,
+            color: p.chart,
+            min_top: f64::from(max_width.unwrap_or(1).saturating_add(1).max(2)),
             fixed_top: None,
-            points: tpr_pts,
+            points: seconds_of(history, now_s, PerSecondCounters::tokens_per_round),
         },
         ChartSeries {
             label: t(lang, "Drafts accepted").into_owned(),
             unit: "%",
-            color: palette.chart_2,
-            height: 56.0,
+            color: p.chart_2,
             min_top: 100.0,
             fixed_top: Some(100.0),
-            points: acc_pts,
+            points: seconds_of(history, now_s, PerSecondCounters::acceptance),
         },
     ]
 }
@@ -1256,7 +1092,7 @@ mod tests {
         DeviceStats, EnginePhase, EngineStateInfo, FetchProgress, LoadStatus, MemoryInfo, PlanInfo,
         RatesInfo, RecentPlanInfo, TelemetryModelInfo, TotalsInfo,
     };
-    use crate::telemetry::{MachineSample, PerSecondCounters};
+    use crate::telemetry::MachineSample;
 
     fn make_history() -> TelemetryHistory {
         let mut h = TelemetryHistory::default();
@@ -1298,29 +1134,20 @@ mod tests {
     }
 
     #[test]
-    fn chart_window_filters_throughput_and_spec_series() {
+    fn the_charts_show_the_last_two_minutes() {
         let h = make_history();
-        let pal = FlyxPalette::dark();
+        let p = FlyxPalette::dark();
 
-        // 60s window excludes sec=450 (which had a huge out=500 spike) and sec=900
-        assert_eq!(compute_peak_decode(&h, 1000.0, 60.0), Some(100.0));
-        // 10m window includes sec=450
-        assert_eq!(compute_peak_decode(&h, 1000.0, 600.0), Some(500.0));
+        // The burst of 500 tokens at 450 is long past.
+        let [decode, prefill] = build_throughput_series(&h, 1000.0, p, Lang::En);
+        assert_eq!(decode.points, [(900.0, 10.0), (950.0, 50.0), (995.0, 95.0), (998.0, 98.0), (1000.0, 100.0)]);
+        assert_eq!(prefill.points.iter().map(|p| p.1).fold(0.0, f64::max), 1200.0);
 
-        let tp_60 = build_throughput_series(&h, 1000.0, 60.0, pal, Lang::En);
-        assert_eq!(tp_60.len(), 2);
-        assert_eq!(tp_60[0].points.len(), 4); // 950, 995, 998, 1000
-        assert_eq!(tp_60[1].points.len(), 4);
-
-        let tp_10m = build_throughput_series(&h, 1000.0, 600.0, pal, Lang::En);
-        assert_eq!(tp_10m[0].points.len(), 6);
-
-        let spec_60 = build_spec_series(&h, 1000.0, 60.0, Some(6), pal, Lang::En);
-        assert_eq!(spec_60.len(), 2);
-        assert!((spec_60[0].min_top - 7.0).abs() < 1e-6);
-        // 1 + 30/10 = 4.0 tok/round, 30/40 = 75%
-        assert!((spec_60[0].points[0].1 - 4.0).abs() < 1e-6);
-        assert!((spec_60[1].points[0].1 - 75.0).abs() < 1e-6);
+        // 1 + 30/10 = 4 tok/round, 30/40 = 75%, on a scale the widest round of 6 drafts fits.
+        let [rounds, accepted] = build_spec_series(&h, 1000.0, Some(6), p, Lang::En);
+        assert_eq!(rounds.min_top, 7.0);
+        assert_eq!(rounds.points[0], (900.0, 4.0));
+        assert_eq!(accepted.points[0], (900.0, 75.0));
     }
 
     #[test]
@@ -1374,6 +1201,7 @@ mod tests {
         };
         let d = build_now_summary(&decode_snap, DisplayPhase::Decode, Lang::En);
         assert!((d.progress_frac.unwrap() - 0.25).abs() < 1e-6);
+        assert!(d.side.starts_with("145.6 tok/s"));
 
         // 3. Fetching with ETA & Cancel button
         let fetch_snap = TelemetrySnapshot {
@@ -1434,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_speeds_speculation_cache_and_engine_facts() {
+    fn computes_speeds_speculation_and_engine_facts() {
         let snap = TelemetrySnapshot {
             model: TelemetryModelInfo {
                 id: Some("qwen3-30b".into()),
@@ -1526,8 +1354,6 @@ mod tests {
             Some("dflash2 · nvfp4, up to 8")
         );
 
-        assert!((compute_overall_cache_hit(&snap, &served).unwrap() - 75.0).abs() < 1e-6);
-
         let facts = engine_facts(&snap, Lang::En);
         let fact = |name: &str| facts.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
         assert_eq!(fact("Context"), Some("65,536"));
@@ -1537,8 +1363,6 @@ mod tests {
 
     #[test]
     fn now_summary_of_loading_unloaded_and_idle() {
-        assert_eq!(ChartWindow::ALL.map(ChartWindow::span_secs), [60.0, 120.0, 600.0]);
-
         // Loading & Unloaded & Idle-ready phases
         let loading_snap = TelemetrySnapshot {
             load: LoadStatus {

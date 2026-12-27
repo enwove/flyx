@@ -182,9 +182,10 @@ fn render_live(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
 
         ui.grid_cols(2).w_fill().gap(10).pt(8).children(|ui| {
             let decode = fmt_num(f.decode, 1);
-            figure(ui, palette, &t(lang, "Decode speed"), &decode, "tok/s", &t(lang, f.decode_when));
+            figure(ui, palette, &t(lang, "Decode"), &decode, "tok/s", &t(lang, f.decode_when));
             let prefill = fmt_num(f.prefill, 0);
-            figure(ui, palette, &t(lang, "Prefill speed"), &prefill, "tok/s", &t(lang, f.prefill_when));
+            // The same word in every language; its key is the phase's, "reading the prompt".
+            figure(ui, palette, "Prefill", &prefill, "tok/s", &t(lang, f.prefill_when));
         });
         ui.column().w_fill().pt(8).pb(12).children(|ui| {
             let (line, fill) = (palette.chart, palette.chart_fill);
@@ -195,7 +196,7 @@ fn render_live(ui: &mut Ui<'_>, state: &mut AppState, palette: FlyxPalette) {
             (DeviceMemKind::Ram, "RAM", mem.ram),
         ] {
             if let Some(split) = split
-                && memory_row(ui, palette, lang, name, split)
+                && memory_row(ui, lang, name, split)
             {
                 open_mem = Some(kind);
             }
@@ -241,7 +242,8 @@ fn row(ui: &mut Ui<'_>, name: &str, value: &str) {
 }
 
 /// One memory's bar with its shares; pressed, it opens the list of what is using it.
-fn memory_row(ui: &mut Ui<'_>, p: FlyxPalette, lang: Lang, name: &str, m: MemorySplit) -> bool {
+pub fn memory_row(ui: &mut Ui<'_>, lang: Lang, name: &str, m: MemorySplit) -> bool {
+    let p = FlyxPalette::from_ui(ui);
     let (_, response) = ui
         .column()
         .w_fill()
