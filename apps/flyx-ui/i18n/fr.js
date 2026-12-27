@@ -19,6 +19,22 @@ export default {
     // The integration page.
 
     // The overview, requests, logs and settings.
+    "Decode speed": "Vitesse de décodage",
+    "Prefill speed": "Vitesse de prefill",
+    "Peak": "Pic",
+    "Drafts accepted": "Brouillons acceptés",
+    "1 min": "1 min",
+    "2 min": "2 min",
+    "10 min": "10 min",
+    "System and sessions": "Système et sessions",
+    "Choose one from Hugging Face or a file on this machine.": "Choisissez-en un sur Hugging Face ou un fichier de cette machine.",
+    "Use this model in Claude Code, Codex or another client.": "Utilisez ce modèle dans Claude Code, Codex ou un autre client.",
+    "GPU memory planned": "Mémoire GPU prévue",
+    "Paged in RAM": "Paginé en RAM",
+    "Reading the prompt…": "Lecture du prompt…",
+    "Documents kept": "Documents en cache",
+    "Power draw": "Consommation",
+    "Prompt": "Prompt",
 
     // Shared.
     "Server settings": "Paramètres du serveur",

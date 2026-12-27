@@ -147,8 +147,7 @@ pub enum ConfirmAction {
 #[derive(Debug, Default)]
 pub struct OverviewState {
     pub system_hover_t: Option<f64>,
-    pub throughput_hover_t: Option<f64>,
-    pub spec_hover_t: Option<f64>,
+    pub chart_hover_t: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

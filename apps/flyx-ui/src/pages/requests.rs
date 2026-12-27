@@ -8,13 +8,14 @@ use crate::api::types::{
     EnginePhase, LoggedToolCall, RecentPlanInfo, RecentRequest, RequestLogEntry,
 };
 use crate::api::worker::{RequestLogPollState, WorkerCommand};
+use crate::components::kit::{Tone, dot};
 use crate::components::markdown_view::render_assistant_markdown;
 use crate::format::{clock_hms, fmt_num, fmt_u64, secs};
 use crate::i18n::{Lang, t, t_err};
 use crate::state::{AppState, RequestReaderTab};
 use crate::telemetry::{acceptance_pct, ttft_seconds};
 use crate::theme::FlyxPalette;
-use cpui::{Color, IconName, Key, Rect, Ui};
+use cpui::{IconName, Key, Rect, Ui};
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -476,23 +477,39 @@ pub fn entry_cache_hit_pct(entry: &RequestLogEntry) -> Option<f64> {
     Some(frac * 100.0)
 }
 
-fn status_color(palette: FlyxPalette, status: &str) -> Color {
+fn status_tone(status: &str) -> Tone {
     match status {
-        "stop" => palette.ok,
-        "tool_calls" => palette.info,
-        "length" => palette.warn,
-        "error" => palette.bad,
-        _ => palette.faint,
+        "stop" => Tone::Ok,
+        "tool_calls" => Tone::Info,
+        "length" => Tone::Warn,
+        "error" => Tone::Bad,
+        _ => Tone::Neutral,
     }
 }
 
-fn status_bg(palette: FlyxPalette, status: &str) -> Color {
-    match status {
-        "stop" => palette.ok_bg(),
-        "tool_calls" => palette.info_bg(),
-        "length" => palette.warn_bg(),
-        "error" => palette.bad_bg(),
-        _ => palette.surface_2,
+/// How a request ended: a lamp and a word, with what went wrong under the pointer.
+pub fn render_status(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    status: &str,
+    cancel_reason: Option<&str>,
+    error: Option<&str>,
+) {
+    let p = FlyxPalette::from_ui(ui);
+    let word = t(lang, status_label(status, cancel_reason));
+    let lamp = match status_tone(status) {
+        Tone::Neutral => p.mem_other,
+        tone => tone.colors(&p).0,
+    };
+    let (_, response) = ui.row().w_fill().gap(7).items_center().children_with_response(|ui| {
+        dot(ui, 6.0, lamp);
+        let text = ui.text(&*word).text_size(13).truncate();
+        if status == "error" {
+            text.text_color(p.bad);
+        }
+    });
+    if let Some(error) = error.filter(|e| !e.is_empty()) {
+        ui.tooltip(&response, t_err(lang, error));
     }
 }
 
@@ -1040,8 +1057,8 @@ fn render_request_list_pane(
                     for &idx in filtered_indices {
                         let e = &entries[idx];
                         let is_selected = selected_id == Some(e.id.as_str());
-                        let dot_col = status_color(palette, &e.status);
-                        let badge_bg = status_bg(palette, &e.status);
+                        let dot_col = status_tone(&e.status).colors(&palette).0;
+                        let badge_bg = status_tone(&e.status).colors(&palette).1;
                         let row_bg = if is_selected {
                             palette.primary_soft
                         } else if e.status == "error" {
@@ -1278,7 +1295,7 @@ fn render_telemetry_fallback_list(
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().children(|ui| {
                     for (idx, r) in filtered.iter().enumerate() {
-                        let dot_col = status_color(palette, &r.status);
+                        let dot_col = status_tone(&r.status).colors(&palette).0;
                         ui.key(("recent-row", idx), |ui| {
                             ui.row()
                                 .w_fill()
@@ -1372,8 +1389,8 @@ fn render_detail_inspector(
                 .filter(|v| *v > 0.0)
         });
     let cache_pct = entry_cache_hit_pct(entry);
-    let st_col = status_color(palette, &entry.status);
-    let st_bg = status_bg(palette, &entry.status);
+    let st_col = status_tone(&entry.status).colors(&palette).0;
+    let st_bg = status_tone(&entry.status).colors(&palette).1;
     let st_name = status_label(&entry.status, entry.cancel_reason.as_deref());
 
     ui.column()

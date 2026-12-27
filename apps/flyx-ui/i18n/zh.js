@@ -19,6 +19,22 @@ export default {
     // The integration page.
 
     // The overview, requests, logs and settings.
+    "Decode speed": "Decoding 速度",
+    "Prefill speed": "Prefill 速度",
+    "Peak": "峰值",
+    "Drafts accepted": "接受率",
+    "1 min": "1 分钟",
+    "2 min": "2 分钟",
+    "10 min": "10 分钟",
+    "System and sessions": "系统与会话",
+    "Choose one from Hugging Face or a file on this machine.": "从 Hugging Face 或本机文件中选择一个。",
+    "Use this model in Claude Code, Codex or another client.": "在 Claude Code、Codex 或其他客户端中使用这个模型。",
+    "GPU memory planned": "计划使用的显存",
+    "Paged in RAM": "换出到内存",
+    "Reading the prompt…": "正在读取 prompt…",
+    "Documents kept": "缓存的文档",
+    "Power draw": "功耗",
+    "Prompt": "Prompt",
 
     // Shared.
     "Server settings": "服务器设置",

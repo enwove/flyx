@@ -19,6 +19,22 @@ export default {
     // The integration page.
 
     // The overview, requests, logs and settings.
+    "Decode speed": "デコード速度",
+    "Prefill speed": "prefill 速度",
+    "Peak": "ピーク",
+    "Drafts accepted": "ドラフト採択率",
+    "1 min": "1 分",
+    "2 min": "2 分",
+    "10 min": "10 分",
+    "System and sessions": "システムとセッション",
+    "Choose one from Hugging Face or a file on this machine.": "Hugging Face か、このマシンのファイルから選んでください。",
+    "Use this model in Claude Code, Codex or another client.": "このモデルを Claude Code や Codex などのクライアントで使えます。",
+    "GPU memory planned": "割り当て済み GPU メモリ",
+    "Paged in RAM": "RAM へページアウト",
+    "Reading the prompt…": "プロンプトを読み込み中…",
+    "Documents kept": "キャッシュ済み文書",
+    "Power draw": "消費電力",
+    "Prompt": "プロンプト",
 
     // Shared.
     "Server settings": "サーバー設定",

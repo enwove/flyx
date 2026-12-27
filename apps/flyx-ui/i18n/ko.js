@@ -19,6 +19,22 @@ export default {
     // The integration page.
 
     // The overview, requests, logs and settings.
+    "Decode speed": "디코딩 속도",
+    "Prefill speed": "prefill 속도",
+    "Peak": "최고",
+    "Drafts accepted": "드래프트 수락률",
+    "1 min": "1분",
+    "2 min": "2분",
+    "10 min": "10분",
+    "System and sessions": "시스템 및 세션",
+    "Choose one from Hugging Face or a file on this machine.": "Hugging Face 또는 이 컴퓨터의 파일에서 선택하세요.",
+    "Use this model in Claude Code, Codex or another client.": "이 모델을 Claude Code, Codex 또는 다른 클라이언트에서 사용하세요.",
+    "GPU memory planned": "계획된 GPU 메모리",
+    "Paged in RAM": "RAM으로 페이징",
+    "Reading the prompt…": "프롬프트를 읽는 중…",
+    "Documents kept": "캐시된 문서",
+    "Power draw": "소비 전력",
+    "Prompt": "프롬프트",
 
     // Shared.
     "Server settings": "서버 설정",

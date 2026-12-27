@@ -129,6 +129,15 @@ pub fn choice(ui: &mut Ui<'_>, chosen: bool, label: &str, icon: Option<IconSourc
     })
 }
 
+/// A line of text to press that leads somewhere else, flush with what it stands under.
+pub fn link(ui: &mut Ui<'_>, label: &str) -> bool {
+    let mut theme = ui.theme();
+    theme.accent = FlyxPalette::from_ui(ui).accent;
+    ui.row()
+        .mx(-3)
+        .children(|ui| ui.with_theme(theme, |ui| ui.button(label).link().small().clicked()))
+}
+
 /// Shows segmented controls inside `f` on a well, their chosen segment raised in both themes.
 pub fn on_well<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     let p = FlyxPalette::from_ui(ui);
