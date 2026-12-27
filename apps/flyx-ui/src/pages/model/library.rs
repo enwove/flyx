@@ -398,7 +398,8 @@ fn render_local(ui: &mut Ui<'_>, state: &mut AppState, local: &mut LibraryUi, na
 
     let in_folder = matches!(local.place, Place::Folder(_));
     let shown = if in_folder {
-        state.model.dir_listing.as_ref().map(|d| d.models.clone())
+        let dir = state.model.dir_listing.as_ref().filter(|_| state.model.dir_error.is_none());
+        dir.map(|d| d.models.clone())
     } else {
         state.model.cached.as_ref().map(|c| {
             let mut all = c.models.clone();
@@ -490,7 +491,16 @@ fn render_local_list(
     let error = if in_folder { &state.model.dir_error } else { &state.model.cached_error }.clone();
     let looking = if in_folder { state.model.dir_loading } else { state.model.cached_loading };
     let dir = state.model.dir_listing.as_ref().filter(|_| in_folder && query.is_empty());
-    let above = dir.filter(|d| d.path.is_some()).map(|d| d.parent.clone().unwrap_or_default());
+    let dir = dir.filter(|_| error.is_none());
+    // Above a drive are the drives, and above them nothing. A folder that did not open has one too.
+    let above = match (&local.place, dir) {
+        (Place::Folder(path), None) if error.is_some() => {
+            Some(parent_dir(path, win_paths(state)).unwrap_or_default())
+        }
+        (_, dir) => dir
+            .filter(|d| d.path.as_deref().is_some_and(|path| !path.is_empty()))
+            .map(|d| d.parent.clone().unwrap_or_default()),
+    };
     let dirs = dir.map(|d| d.dirs.clone()).unwrap_or_default();
     let (mut pressed, mut open, mut again) = (None, None, false);
 
@@ -619,6 +629,9 @@ fn render_places(ui: &mut Ui<'_>, state: &mut AppState, local: &mut LibraryUi) {
                     }
                 });
             });
+            if open.is_some() {
+                ui.close_popover();
+            }
             let Some(path) = here.filter(|h| !h.is_empty()) else {
                 return;
             };
@@ -634,9 +647,6 @@ fn render_places(ui: &mut Ui<'_>, state: &mut AppState, local: &mut LibraryUi) {
                 ui.close_popover();
             }
         });
-        if open.is_some() {
-            ui.close_popover();
-        }
     });
     if let Some(path) = open {
         open_folder(state, local, path);
@@ -959,6 +969,15 @@ const FIT_W: f32 = 124.0;
 const LAMP_W: f32 = 10.0;
 const DISK_W: f32 = 18.0;
 const MORE_W: f32 = 28.0;
+/// About what the "serving" badge takes beside a file's name, and the least room there that the
+/// file's notes are worth.
+const BADGE_W: f32 = 76.0;
+const NOTES_LEAST: f32 = 72.0;
+
+/// About how wide a file's name is in its row's text size.
+fn name_width(name: &str) -> f32 {
+    name.chars().map(|c| if c.is_ascii_uppercase() || !c.is_ascii() { 9.5 } else { 7.6 }).sum()
+}
 
 /// A group's title, and over the first group what the columns are.
 fn table_head(ui: &mut Ui<'_>, p: FlyxPalette, lang: Lang, title: &str, cols: Option<Columns>) {
@@ -1003,18 +1022,23 @@ fn file_row(
         let (_, response) = line.children_with_response(|ui| {
             pick_mark(ui, p, row.role == Role::Model, chosen);
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(&row.name)
-                    .text_size(13.5)
-                    .font_medium()
-                    .text_color(if row.loadable { p.text } else { p.faint })
-                    .truncate()
-                    .layout_priority(1.0);
+                // Notes without room for a word are in the name's tooltip.
+                let notes = row.notes.join(" · ");
+                let badge = if row.serving { BADGE_W } else { 0.0 };
+                let beside = ui.available_width() - name_width(&row.name) - badge >= NOTES_LEAST;
+                {
+                    let name = ui.text(&row.name).text_size(13.5).font_medium();
+                    let name = name.text_color(if row.loadable { p.text } else { p.faint });
+                    let name = name.truncate().layout_priority(1.0);
+                    if !beside {
+                        let sep = if notes.is_empty() { "" } else { " · " };
+                        name.tooltip(format!("{}{sep}{notes}", row.name));
+                    }
+                }
                 if row.serving {
                     kit::badge(ui, Tone::Ok, true, &t(lang, "serving"));
                 }
-                // In a thin pane the badge has the room the notes would take.
-                if !row.notes.is_empty() && (cols.fit_words || !row.serving) {
-                    let notes = row.notes.join(" · ");
+                if beside && !notes.is_empty() {
                     ui.text(&notes).text_size(12).text_color(p.faint).truncate().tooltip(&notes);
                 }
             });

@@ -732,6 +732,7 @@ export default {
     conversations_kept_browser_will: (m) => m[1] === "1" ? "Se eliminará la conversación guardada en este navegador." : "Se eliminarán las " + m[1] + " conversaciones guardadas en este navegador.",
     kept_memory: "$1 guardadas en memoria",
     machine: "$1 en este equipo",
+    no_such_folder: "$1: no existe esa carpeta o archivo en este equipo",
     gpu: "$1 de $2 en la GPU",
     prompt_tokens_reused: "$1 de $2 tokens de prompt reutilizados",
     new_tokens: "$1 tokens nuevos",

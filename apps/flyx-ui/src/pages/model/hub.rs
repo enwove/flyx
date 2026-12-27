@@ -27,7 +27,8 @@ use std::time::Duration;
 
 const DEFAULT_HF_ORIGIN: &str = "https://huggingface.co";
 const HF_MIRROR_PRESET: &str = "https://hf-mirror.com";
-const SEARCH_PAGE_LIMIT: u32 = 20;
+/// More than a tall window shows, for hardly more time than a few take.
+const SEARCH_PAGE_LIMIT: u32 = 50;
 
 const HUB_SORTS: &[(&str, &str)] = &[
     ("trending", "Trending"),
@@ -282,9 +283,9 @@ fn render_repo_list(ui: &mut Ui<'_>, state: &mut AppState, p: FlyxPalette, narro
         }
     }
 
-    if results.models.is_empty() {
-        let searching = state.model.hub_searching;
-        let error = state.model.hub_search_error.as_deref().filter(|_| !searching);
+    let searching = state.model.hub_searching;
+    let error = state.model.hub_search_error.as_deref().filter(|_| !searching);
+    if results.models.is_empty() || error.is_some() {
         let (text, action) = match error {
             Some(err) => (t_err(lang, err).into(), Some(t(lang, "Retry"))),
             None if searching => (t(lang, "Asking Hugging Face ..."), None),
@@ -297,7 +298,9 @@ fn render_repo_list(ui: &mut Ui<'_>, state: &mut AppState, p: FlyxPalette, narro
         let chosen = state.model.selected_repo.clone();
         let chosen = chosen.as_deref().map(|r| split_repo_and_rev(r).0).unwrap_or_default();
         ui.key(("repos", state.model.hub_page, &results.query, &results.arch), |ui| {
-            ui.scroll().w_fill().h_fill().p(12).gap(2).children(|ui| {
+            // Until the page asked for is here, the one before it stands back.
+            let list = ui.scroll().w_fill().h_fill().p(12).gap(2);
+            list.opacity(if searching { 0.4 } else { 1.0 }).children(|ui| {
                 for item in &results.models {
                     if repo_row(ui, p, lang, item, item.id == chosen, narrow) {
                         open_repo(state, &item.id);

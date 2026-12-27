@@ -1039,6 +1039,10 @@ mod tests {
     #[test]
     fn t_err_multi_sentence_and_cjk_space_collapse() {
         assert_eq!(t_err(Lang::Zh, ""), "");
+        assert_eq!(
+            t_err(Lang::Zh, "D:\\x y: no such folder or file on this machine"),
+            "D:\\x y：本机没有这个文件夹或文件"
+        );
 
         let err = "Not enough VRAM: 12.0 / 24.0 GB used by other apps. Close other apps to free at least 4.5 GB VRAM, or use a smaller quantization.";
         let zh = t_err(Lang::Zh, err);

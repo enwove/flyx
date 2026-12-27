@@ -730,6 +730,7 @@ export default {
     conversations_kept_browser_will: "このブラウザーに保存された $1 件の会話を削除します。",
     kept_memory: "メモリに $1 件保持",
     machine: "このマシンに $1 個",
+    no_such_folder: "$1：このマシンにそのフォルダーやファイルはありません",
     gpu: "GPU 上に $1 / $2 個",
     prompt_tokens_reused: "prompt $2 token のうち $1 token を再利用",
     new_tokens: "新規 $1 token",

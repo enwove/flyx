@@ -730,6 +730,7 @@ export default {
     conversations_kept_browser_will: "이 브라우저에 저장된 대화 $1개가 삭제됩니다.",
     kept_memory: "메모리에 $1개 보관",
     machine: "이 컴퓨터에 $1개",
+    no_such_folder: "$1: 이 컴퓨터에 그런 폴더나 파일이 없습니다",
     gpu: "GPU에 $1 / $2개",
     prompt_tokens_reused: "prompt token $2개 중 $1개 재사용",
     new_tokens: "새 token $1개",

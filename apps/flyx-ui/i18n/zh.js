@@ -523,6 +523,7 @@ export default {
     conversations_kept_browser_will: "保存在这个浏览器里的 $1 个对话将被删除。",
     kept_memory: "内存中保留 $1 条",
     machine: "本机共 $1 个",
+    no_such_folder: "$1：本机没有这个文件夹或文件",
     gpu: "GPU 上 $1 / $2 个",
     prompt_tokens_reused: "$2 个 prompt token 中复用了 $1 个",
     new_tokens: "$1 个新 token",

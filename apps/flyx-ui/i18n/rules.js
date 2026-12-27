@@ -134,6 +134,7 @@ const PATTERNS = [
   ["lora_adapter_gb_not", /^(.+) is a LoRA adapter \(([\d.]+) GB\), not a model: it runs beside the model it was trained for\.$/],
   ["images_attached", /^\[(\d+) images attached\]$/],
   ["reading_which_drafter", /^Reading which drafter (.+) is \.\.\.$/],
+  ["no_such_folder", /^(.+): no such folder or file on this machine$/],
 ];
 
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
