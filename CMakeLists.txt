@@ -20,7 +20,7 @@ if(FLYX_COMPILER_CACHE)
   endif()
 endif()
 option(FLYX_STATIC_RUNTIME "Link the C++ runtime statically (release packages need only libc and the driver)" OFF)
-option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends linked in" OFF)
+option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends and builtin flyx-ui linked in" OFF)
 set(FLYX_BUILD_UI "AUTO" CACHE STRING "Build native flyx-ui console: AUTO (when Cargo and UI deps are present), ON (require), OFF (skip)")
 set_property(CACHE FLYX_BUILD_UI PROPERTY STRINGS AUTO ON OFF)
 # The device code's line tables (-lineinfo): which source line each instruction came from, for profilers.  They and
@@ -503,21 +503,6 @@ if(FLYX_CUDA)
   endif()
 endif()
 
-if(FLYX_STANDALONE_EXE)
-  add_library(flyx_cpu_ref_static STATIC backends/cpu_ref/cpu_ref.cpp)
-  target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
-  target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
-                             ${CMAKE_SOURCE_DIR}/third_party)
-  add_executable(flyx-standalone apps/flyx-cli/entry.cpp)
-  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1)
-  target_link_libraries(flyx-standalone PRIVATE flyx_cli_objects flyx_cpu_ref_static)
-  if(TARGET flyx_cuda_static)
-    target_compile_definitions(flyx-standalone PRIVATE FLYX_HAVE_BUILTIN_CUDA=1)
-    target_link_libraries(flyx-standalone PRIVATE flyx_cuda_static)
-  endif()
-  flyx_program(flyx-standalone)
-endif()
-
 string(TOUPPER "${FLYX_BUILD_UI}" _flyx_build_ui_upper)
 if(_flyx_build_ui_upper MATCHES "^(ON|TRUE|1)$")
   set(_flyx_ui_mode "REQUIRED")
@@ -583,6 +568,7 @@ if(_flyx_ui_enabled)
             "-DMANIFEST=${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
             "-DTARGET_DIR=${FLYX_UI_TARGET_DIR}"
             "-DPROFILE=${FLYX_UI_CARGO_PROFILE}"
+            "-DKIND=bin"
             "-DCARGO_OUT=${FLYX_UI_CARGO_OUT}"
             "-DRUNTIME_OUT=${FLYX_UI_OUT}"
             "-DSTATIC_CRT=${_flyx_ui_static_crt}"
@@ -591,6 +577,67 @@ if(_flyx_ui_enabled)
     VERBATIM)
   install(PROGRAMS "${FLYX_UI_OUT}"
           DESTINATION bin)
+endif()
+
+if(FLYX_STANDALONE_EXE)
+  add_library(flyx_cpu_ref_static STATIC backends/cpu_ref/cpu_ref.cpp)
+  target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
+  target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
+                             ${CMAKE_SOURCE_DIR}/third_party)
+  add_executable(flyx-standalone apps/flyx-cli/entry.cpp)
+  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1)
+  target_link_libraries(flyx-standalone PRIVATE flyx_cli_objects flyx_cpu_ref_static)
+  if(TARGET flyx_cuda_static)
+    target_compile_definitions(flyx-standalone PRIVATE FLYX_HAVE_BUILTIN_CUDA=1)
+    target_link_libraries(flyx-standalone PRIVATE flyx_cuda_static)
+  endif()
+  if(_flyx_ui_enabled)
+    if(WIN32)
+      set(FLYX_UI_STATIC_NAME "flyx_ui.lib")
+    else()
+      set(FLYX_UI_STATIC_NAME "libflyx_ui.a")
+    endif()
+    set(FLYX_UI_STATIC_CARGO_OUT
+        "${FLYX_UI_TARGET_DIR}/$<IF:$<CONFIG:Debug>,debug,release>/${FLYX_UI_STATIC_NAME}")
+    if(_flyx_is_multi_config)
+      set(FLYX_UI_STATIC_DIR "${CMAKE_BINARY_DIR}/flyx-ui-static/$<CONFIG>")
+    else()
+      set(FLYX_UI_STATIC_DIR "${CMAKE_BINARY_DIR}/flyx-ui-static")
+    endif()
+    set(FLYX_UI_STATIC_OUT "${FLYX_UI_STATIC_DIR}/${FLYX_UI_STATIC_NAME}")
+    add_custom_target(flyx-ui-static
+      BYPRODUCTS "${FLYX_UI_STATIC_OUT}"
+      COMMAND "${CMAKE_COMMAND}"
+              "-DCARGO=${FLYX_CARGO}"
+              "-DMANIFEST=${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
+              "-DTARGET_DIR=${FLYX_UI_TARGET_DIR}"
+              "-DPROFILE=${FLYX_UI_CARGO_PROFILE}"
+              "-DKIND=staticlib"
+              "-DCARGO_OUT=${FLYX_UI_STATIC_CARGO_OUT}"
+              "-DRUNTIME_OUT=${FLYX_UI_STATIC_OUT}"
+              "-DSTATIC_CRT=${_flyx_ui_static_crt}"
+              -P "${CMAKE_SOURCE_DIR}/cmake/build_ui.cmake"
+      COMMENT "Building builtin flyx-ui static library"
+      VERBATIM)
+    add_dependencies(flyx-standalone flyx-ui-static)
+    target_compile_definitions(flyx-standalone PRIVATE FLYX_HAVE_BUILTIN_UI=1)
+    target_link_libraries(flyx-standalone PRIVATE "${FLYX_UI_STATIC_OUT}")
+    if(WIN32)
+      target_link_libraries(flyx-standalone PRIVATE
+        user32 gdi32 shell32 ole32 oleaut32 comctl32 comdlg32 dwmapi imm32 uxtheme
+        uiautomationcore ws2_32 bcrypt bcryptprimitives advapi32 ntdll userenv dbghelp
+        synchronization shcore propsys runtimeobject)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      target_link_libraries(flyx-standalone PRIVATE
+        fontconfig wayland-client ${CMAKE_DL_LIBS} Threads::Threads m)
+    elseif(APPLE)
+      target_link_libraries(flyx-standalone PRIVATE
+        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics"
+        "-framework CoreText" "-framework Foundation" "-framework QuartzCore"
+        "-framework Security" "-framework UniformTypeIdentifiers")
+    endif()
+  endif()
+  flyx_program(flyx-standalone)
 endif()
 
 # ---- install: the layout of the release package ------------------------------------------

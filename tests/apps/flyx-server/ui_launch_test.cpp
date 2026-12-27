@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,20 +22,25 @@ using flyx::server::UiLaunchDeps;
 using flyx::server::UiLaunchOutcome;
 using flyx::server::UiLaunchResult;
 using flyx::server::UiMode;
+using flyx::server::builtin_ui_enabled;
 using flyx::server::kUiExecutableName;
 using flyx::server::launch_ui;
 using flyx::server::parse_ui_mode;
+using flyx::server::set_builtin_ui_enabled;
 
 namespace {
 
 struct MockUiEnv {
   bool desktop = true;
   std::string found_exe;
+  std::string self_exe;
+  std::optional<bool> builtin_ui;
   bool spawn_ok = true;
   std::string spawn_err;
 
   int desktop_calls = 0;
   int find_calls = 0;
+  int self_exe_calls = 0;
   std::string last_find_name;
   int spawn_calls = 0;
   std::string spawned_exe;
@@ -63,6 +69,11 @@ struct MockUiEnv {
       spawned_env_unset = env_unset;
       if (!spawn_ok && err) *err = spawn_err;
       return spawn_ok;
+    };
+    d.builtin_ui = builtin_ui;
+    d.current_executable = [this]() {
+      ++self_exe_calls;
+      return self_exe;
     };
     return d;
   }
@@ -350,12 +361,164 @@ void test_find_executable_sibling_and_path() {
 #endif
 }
 
+void test_builtin_ui_launch() {
+  for (const UiMode mode : {UiMode::Auto, UiMode::Native}) {
+    const std::string tag = mode == UiMode::Auto ? "builtin/auto" : "builtin/native";
+
+    // Keyed builtin launch: spawns current executable with `ui --url <base>`, key in FLYX_UI_API_KEY env only,
+    // and never searches PATH / sibling dir when current_executable() succeeds.
+    {
+      MockUiEnv mock;
+      mock.builtin_ui = true;
+      mock.desktop = true;
+      mock.self_exe = "/opt/flyx/flyx-standalone";
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      const UiLaunchDeps deps = mock.deps();
+      const std::string secret = "builtin-secret-token-42";
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080/", secret, deps);
+      check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), tag + " opens builtin UI");
+      check(mock.desktop_calls == 1 && mock.self_exe_calls == 1 && mock.find_calls == 0,
+            tag + " uses current_executable without calling find_executable");
+      check(mock.spawn_calls == 1 && mock.spawned_exe == "/opt/flyx/flyx-standalone",
+            tag + " spawns current executable");
+      check(mock.spawned_args == std::vector<std::string>{"ui", "--url", "http://127.0.0.1:8080"},
+            tag + " passes ui --url <base>");
+      check(!args_contain_substring(mock.spawned_args, secret), tag + " API key never appears in argv");
+      check(mock.spawned_env_set.size() == 1 && mock.spawned_env_set[0].first == flyx::env::kUiApiKey &&
+                mock.spawned_env_set[0].second == secret,
+            tag + " API key passed via FLYX_UI_API_KEY env override");
+      check(mock.spawned_env_unset.empty(), tag + " keyed launch does not unset FLYX_UI_API_KEY");
+      check(r.notice == "opened flyx-ui for http://127.0.0.1:8080", tag + " opened notice");
+      check_no_browser_mention(r.notice, tag + " opened");
+    }
+
+    // Unkeyed builtin launch: strips FLYX_UI_API_KEY, FLYX_API_KEY, and FLYX_KEY from child env.
+    {
+      MockUiEnv mock;
+      mock.builtin_ui = true;
+      mock.desktop = true;
+      mock.self_exe = "/opt/flyx/flyx-standalone";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), tag + " unkeyed opens builtin UI");
+      check(mock.self_exe_calls == 1 && mock.find_calls == 0 && mock.spawn_calls == 1,
+            tag + " unkeyed skips find_executable");
+      check(mock.spawned_args == std::vector<std::string>{"ui", "--url", "http://127.0.0.1:8080"},
+            tag + " unkeyed passes ui --url <base>");
+      check(mock.spawned_env_set.empty(), tag + " unkeyed sets no env overrides");
+      check(has_string(mock.spawned_env_unset, flyx::env::kUiApiKey), tag + " unkeyed strips FLYX_UI_API_KEY");
+      check(has_string(mock.spawned_env_unset, flyx::env::kApiKey), tag + " unkeyed strips FLYX_API_KEY");
+      check(has_string(mock.spawned_env_unset, flyx::env::kKeyAlias), tag + " unkeyed strips FLYX_KEY");
+    }
+
+    // Empty current_executable() falls back gracefully to external flyx-ui without prepending "ui".
+    {
+      MockUiEnv mock;
+      mock.builtin_ui = true;
+      mock.desktop = true;
+      mock.self_exe = "";
+      mock.found_exe = "/opt/flyx/bin/flyx-ui";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kOpenedNative && r.opened(), tag + " fallback opens external flyx-ui");
+      check(mock.self_exe_calls == 1 && mock.find_calls == 1 && mock.last_find_name == kUiExecutableName,
+            tag + " fallback queries find_executable after empty current_executable");
+      check(mock.spawn_calls == 1 && mock.spawned_exe == "/opt/flyx/bin/flyx-ui",
+            tag + " fallback spawns external flyx-ui");
+      check(mock.spawned_args == std::vector<std::string>{"--url", "http://127.0.0.1:8080"},
+            tag + " fallback omits ui subcommand for external flyx-ui");
+    }
+
+    // Empty current_executable() and missing external flyx-ui returns unavailable cleanly.
+    {
+      MockUiEnv mock;
+      mock.builtin_ui = true;
+      mock.desktop = true;
+      mock.self_exe = "";
+      mock.found_exe = "";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(),
+            tag + " unavailable when both current_executable and flyx-ui are missing");
+      check(mock.self_exe_calls == 1 && mock.find_calls == 1 && mock.spawn_calls == 0,
+            tag + " does not spawn when both paths empty");
+      check(r.notice == "flyx-ui was not found beside flyx or on PATH: server listening at http://127.0.0.1:8080",
+            tag + " missing fallback notice");
+      check_no_browser_mention(r.notice, tag + " missing fallback");
+    }
+
+    // Headless / SSH still gates builtin launch before querying executable path or spawning.
+    {
+      MockUiEnv mock;
+      mock.builtin_ui = true;
+      mock.desktop = false;
+      mock.self_exe = "/opt/flyx/flyx-standalone";
+      const UiLaunchDeps deps = mock.deps();
+      const UiLaunchResult r = launch_ui(mode, "http://127.0.0.1:8080/", "", deps);
+      check(r.outcome == UiLaunchOutcome::kUnavailable && !r.opened(), tag + " respects headless session");
+      check(mock.desktop_calls == 1 && mock.self_exe_calls == 0 && mock.find_calls == 0 && mock.spawn_calls == 0,
+            tag + " headless skips current_executable, find, and spawn");
+      check_no_browser_mention(r.notice, tag + " headless");
+    }
+  }
+
+  // UiMode::None still skips everything even when builtin_ui is true.
+  {
+    MockUiEnv mock;
+    mock.builtin_ui = true;
+    mock.desktop = true;
+    mock.self_exe = "/opt/flyx/flyx-standalone";
+    const UiLaunchDeps deps = mock.deps();
+    const UiLaunchResult r = launch_ui(UiMode::None, "http://127.0.0.1:8080", "secret", deps);
+    check(r.outcome == UiLaunchOutcome::kSkipped && !r.opened() && r.notice.empty(),
+          "builtin UiMode::None launches nothing");
+    check(mock.desktop_calls == 0 && mock.self_exe_calls == 0 && mock.find_calls == 0 && mock.spawn_calls == 0,
+          "builtin UiMode::None makes zero OS calls");
+  }
+
+  // Global set_builtin_ui_enabled(true/false) round-trip and default inheritance when deps.builtin_ui is unset.
+  {
+    struct RestoreGuard {
+      ~RestoreGuard() { set_builtin_ui_enabled(false); }
+    } restore;
+    check(!builtin_ui_enabled(), "builtin_ui_enabled defaults to false");
+    set_builtin_ui_enabled(true);
+    check(builtin_ui_enabled(), "set_builtin_ui_enabled(true) updates flag");
+
+    MockUiEnv mock;
+    mock.desktop = true;
+    mock.self_exe = "/opt/flyx/flyx-standalone";
+    mock.found_exe = "/opt/flyx/bin/flyx-ui";
+    const UiLaunchResult r = launch_ui(UiMode::Auto, "http://127.0.0.1:8080", "", mock.deps());
+    check(r.outcome == UiLaunchOutcome::kOpenedNative && mock.spawned_exe == "/opt/flyx/flyx-standalone" &&
+              mock.spawned_args == std::vector<std::string>{"ui", "--url", "http://127.0.0.1:8080"} &&
+              mock.find_calls == 0,
+          "unset deps.builtin_ui inherits global builtin_ui_enabled()");
+
+    set_builtin_ui_enabled(false);
+    check(!builtin_ui_enabled(), "set_builtin_ui_enabled(false) restores flag");
+  }
+}
+
+void test_executable_path() {
+  const std::string exe = flyx::os::executable_path();
+  check(!exe.empty(), "os::executable_path() returns non-empty path");
+  std::error_code ec;
+  const fs::path exe_path = flyx::os::to_path(exe);
+  check(fs::is_regular_file(exe_path, ec) && !ec, "os::executable_path() points to an existing regular file");
+  const fs::path dir_path = flyx::os::to_path(flyx::os::executable_dir());
+  check(fs::equivalent(exe_path.parent_path(), dir_path, ec) && !ec,
+        "os::executable_dir() matches parent directory of os::executable_path()");
+}
+
 }  // namespace
 
 int main() {
   test_parse_ui_mode();
   test_mode_none();
   test_native_launch_modes();
+  test_builtin_ui_launch();
+  test_executable_path();
   test_find_executable_sibling_and_path();
   return flyx::test::finish("ui_launch_test");
 }

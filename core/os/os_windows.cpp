@@ -792,18 +792,24 @@ void raw_utf8_stdio() {
   _setmode(_fileno(stderr), _O_BINARY);
 }
 
-std::string executable_dir() {
+std::string executable_path() {
+  constexpr size_t kMaxPath = 32768;
   std::wstring buf(MAX_PATH, L'\0');
   for (;;) {
     const DWORD n = GetModuleFileNameW(nullptr, buf.data(), DWORD(buf.size()));
-    if (n == 0) return ".";
+    if (n == 0) return {};
     if (n < buf.size()) {
       buf.resize(n);
-      break;
+      return narrow(buf);
     }
-    buf.resize(buf.size() * 2);
+    if (buf.size() >= kMaxPath) return {};
+    buf.resize(std::min(buf.size() * 2, kMaxPath));
   }
-  std::string s = narrow(buf);
+}
+
+std::string executable_dir() {
+  const std::string s = executable_path();
+  if (s.empty()) return ".";
   const auto k = s.find_last_of("\\/");
   if (k == std::string::npos) return ".";
   if (k == 2 && s[1] == ':') return s.substr(0, 3);

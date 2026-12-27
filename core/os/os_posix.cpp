@@ -404,27 +404,37 @@ std::vector<std::string> utf8_arguments(int argc, char** argv) { return std::vec
 
 void raw_utf8_stdio() {}
 
-std::string executable_dir() {
+std::string executable_path() {
 #if defined(__APPLE__)
   uint32_t size = 0;
   _NSGetExecutablePath(nullptr, &size);
-  if (size == 0) return ".";
+  if (size == 0) return {};
   std::string buf(size, '\0');
-  if (_NSGetExecutablePath(buf.data(), &size) != 0) return ".";
+  if (_NSGetExecutablePath(buf.data(), &size) != 0) return {};
   std::string s(buf.c_str());
   char resolved[PATH_MAX];
   if (realpath(s.c_str(), resolved)) s = resolved;
-  const auto k = s.rfind('/');
-  return k == std::string::npos ? "." : (k == 0 ? "/" : s.substr(0, k));
+  return s;
 #else
-  char buf[PATH_MAX];
-  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
-  if (n <= 0) return ".";
-  buf[n] = 0;
-  std::string s(buf);
+  std::string buf(PATH_MAX, '\0');
+  for (;;) {
+    const ssize_t n = readlink("/proc/self/exe", buf.data(), buf.size());
+    if (n <= 0) return {};
+    if (size_t(n) < buf.size()) {
+      buf.resize(size_t(n));
+      return buf;
+    }
+    if (buf.size() >= 65536) return {};
+    buf.resize(buf.size() * 2);
+  }
+#endif
+}
+
+std::string executable_dir() {
+  const std::string s = executable_path();
+  if (s.empty()) return ".";
   const auto k = s.rfind('/');
   return k == std::string::npos ? "." : (k == 0 ? "/" : s.substr(0, k));
-#endif
 }
 
 std::string getenv_str(const char* name, const std::string& fallback) {

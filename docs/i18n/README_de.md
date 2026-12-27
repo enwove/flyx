@@ -53,7 +53,7 @@
 - **Bis zu 6× schnellere Generierung** — Integriertes spekulatives Dekodieren (MTP, DFlash2, DSpark und Prompt-Lookup): auf einer RTX 5090 **712.1 tok/s** mit Qwen4-35B-A3B (`NVFP4 + DFlash2`; **625.6 tok/s** auf H100 SXM) und **405.6 tok/s** mit Muse-Glimmer-1.5-30B (`UD-IQ2_M + DFlash2`; **228.4 tok/s** auf einer 16-GB-RTX 5070 Ti) ([Leistung](#leistung)).
 - **Bis zu 1M nativer Kontext auf einem Consumer-PC** — Führt Inkling-2-Mini mit 1M Kontext auf 16 GB VRAM + 32 GB RAM aus.
 - **Pro GPU abgestimmt, keine manuellen Flags** — Liefert gemessene Kernel-Tuning-Tabellen für 23 NVIDIA-GPUs mit und bestimmt Kontextlänge, K/V-Präzision und GPU/RAM-Aufteilung automatisch anhand des verfügbaren Speichers. Kein Rätselraten bei Offload-Schichten, Batch-Größen oder Cache-Typen.
-- **Keine Installation, keine Abhängigkeiten** — CUDA- und C++-Laufzeiten sind statisch eingebunden; nur der NVIDIA-Treiber (≥ 580) wird benötigt. Kein CUDA Toolkit, Python oder Docker. Ausgeliefert als eigenständiges Windows-ZIP (`flyx.exe` + `flyx-ui.exe`, empfohlen für den Desktop), als portable ~77 MB große Headless-CLI/API-`.exe` oder als Linux-Tarball (`flyx` + `flyx-ui`).
+- **Keine Installation, keine Abhängigkeiten** — CUDA- und C++-Laufzeiten sind statisch eingebunden; nur der NVIDIA-Treiber (≥ 580) wird benötigt. Kein CUDA Toolkit, Python oder Docker. Ausgeliefert als portable Einzeldatei-`.exe` für Windows (Backends + native `flyx-ui`-Konsole statisch eingebettet, ohne Entpacken auf die Festplatte), als Windows-ZIP (`flyx.exe` + `flyx-ui.exe` + C/Python-SDK) oder als Linux-Tarball (`flyx` + `flyx-ui`).
 - **Native CPUI-Desktop-Konsole & Terminal-Monitor** — `flyx serve` startet automatisch `flyx-ui` (0 MiB VRAM / ~14 MB RAM, 7 Sprachen) mit geführten Hinweisen zum Suchen/Herunterladen von Hugging-Face- oder lokalen Modellen, Chatten (Text & Bilder), lokalisierten API-Dokumenten sowie Live-Überwachung von Durchsatz, VRAM/RAM-Aufteilung, Sitzungen, Anfragen und Protokollen ([Monitor-Leitfaden](../monitor.md)).
 - **Ein-Klick-Integration für Coding-Agenten** — Spricht OpenAI (Chat Completions, Responses) und Anthropic Messages inklusive Tool-Calls und Multi-Turn-Präfix-Wiederverwendung. Starten Sie **Claude Code** oder **Codex CLI** unter **Integration** direkt in Ihrem Projektordner (Windows) oder kopieren Sie sofort ausführbare Befehle für **DeepSeek Harness, OpenCode und Pi**.
 - **Verifizierte Genauigkeit** — Jeder GPU-Kernel wird gegen eine `float64`-Referenz geprüft; standardmäßiges FP8-K/V bleibt auf 27B innerhalb von **KL 0.0009–0.0016** zu 16-Bit; spekulatives Dekodieren liefert **Token-für-Token identische** Ausgaben wie die normale Dekodierung ([Numerik](../design/numerics.md)).
@@ -92,7 +92,7 @@ Dekodiergeschwindigkeit in Token/s (`v0.4.1`, greedy, FP8-K/V), verifiziert auf 
 
 Laden Sie das aktuelle Release von [GitHub Releases](https://github.com/enwove/flyx/releases) herunter — es wird lediglich ein NVIDIA-Treiber (≥ 580) benötigt:
 
-- **Windows:** Laden Sie das ZIP-Archiv herunter (`flyx-0.4.2-windows-x86_64-cuda13.zip`, empfohlen für den Desktop — enthält `bin\flyx.exe` und `bin\flyx-ui.exe`), entpacken Sie es und führen Sie `.\bin\flyx.exe serve` aus (oder starten Sie `bin\flyx-ui.exe`). Der Server startet und öffnet die native `flyx-ui`-Konsole automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist). Eine eigenständige `.exe`-Datei (`flyx-0.4.2-windows-x86_64-cuda13.exe`) steht zudem für den portablen Headless-CLI/API-Betrieb bereit.
+- **Windows:** Doppelklicken Sie auf die Einzeldatei-`.exe` (`flyx-0.4.2-windows-x86_64-cuda13.exe` — bettet beide Backends und die native `flyx-ui`-Konsole direkt ohne Dateiextraktion ein). Sie startet `flyx serve` und öffnet die native Konsole automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist). Alternativ entpacken Sie das ZIP-Archiv (`flyx-0.4.2-windows-x86_64-cuda13.zip`, das zudem `bin\flyx.exe`, `bin\flyx-ui.exe` und die C/Python-Bindings enthält) und führen `.\bin\flyx.exe serve` aus.
 - **Linux / WSL2:** Archiv entpacken und starten:
 
 ```sh
@@ -118,7 +118,7 @@ In der `flyx-ui`-Konsole → wählen oder laden Sie ein Modell unter **Modell** 
 |---|---|
 | OpenAI-SDKs (Chat Completions, Responses, Completions) | `http://127.0.0.1:8080/v1` |
 | Anthropic-SDKs & Claude Code (`ANTHROPIC_BASE_URL`) | `http://127.0.0.1:8080` |
-| Native Konsole (`flyx-ui`) | Wird von `flyx serve` automatisch gestartet (`flyx-ui --url http://127.0.0.1:8080`) |
+| Native Konsole (`flyx-ui`) | Wird von `flyx serve` automatisch gestartet (oder `flyx ui --url http://127.0.0.1:8080`) |
 | Telemetrie-JSON (`flyx monitor`) | `http://127.0.0.1:8080/v1/telemetry` |
 
 <details>
@@ -167,7 +167,7 @@ print(reply["content"])
 | Vision | Bildeingabe mit einem `mmproj`-Projektor, automatisch aus dem Hub-Repository des Modells geladen | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | Modellformate | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; Format 2 mit eigenen LoRA-Adaptern des Zielmodells, V-LoRA, ungemergt ausgeführt) | Alle Teile eines geteilten GGUF müssen im selben Ordner liegen. |
 | GPUs | RTX-30-/40-/50-Serie, L4, L40S, A100, H100 (`sm_80`–`sm_120`; `sm_100` im Linux-Release) | Eine GPU pro Prozess (`CUDA_VISIBLE_DEVICES`); Treiber ≥ 580 |
-| Plattformen | Windows (natives MSVC), Linux, WSL2 | Windows-ZIP (`flyx.exe` + `flyx-ui.exe`) / Headless-`.exe` / Wheel; Linux-Tarball (`flyx` + `flyx-ui`) / `manylinux`-Wheel |
+| Plattformen | Windows (natives MSVC), Linux, WSL2 | Windows-Einzeldatei-`.exe` (mit integriertem `flyx-ui`) / ZIP (`flyx.exe` + `flyx-ui.exe`) / Wheel; Linux-Tarball (`flyx` + `flyx-ui`) / `manylinux`-Wheel |
 
 ## Dokumentation
 

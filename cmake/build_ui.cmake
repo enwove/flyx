@@ -1,7 +1,8 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# Build the native flyx-ui console through Cargo and stage the executable into CMake's runtime output directory:
+# Build the native flyx-ui console (executable or static library) through Cargo and stage the artifact:
 #   cmake -DCARGO=<cargo> -DMANIFEST=<Cargo.toml> -DTARGET_DIR=<dir> -DPROFILE=<dev|release> \
-#         -DCARGO_OUT=<exe> -DRUNTIME_OUT=<exe> -DSTATIC_CRT=<ON|OFF> -P cmake/build_ui.cmake
+#         [-DKIND=<bin|staticlib>] -DCARGO_OUT=<artifact> -DRUNTIME_OUT=<artifact> -DSTATIC_CRT=<ON|OFF> \
+#         -P cmake/build_ui.cmake
 # Constructing CARGO_ENCODED_RUSTFLAGS here at build time (in-process) avoids embedding raw 0x1f control bytes
 # in generated Ninja / MSBuild XML files, avoids CMake semicolon list-splitting, and honors build-time RUSTFLAGS.
 cmake_minimum_required(VERSION 3.24)
@@ -11,6 +12,17 @@ foreach(var IN ITEMS CARGO MANIFEST TARGET_DIR PROFILE CARGO_OUT RUNTIME_OUT STA
     message(FATAL_ERROR "build_ui.cmake requires -D${var}=<value>")
   endif()
 endforeach()
+
+if(NOT DEFINED KIND OR "${KIND}" STREQUAL "")
+  set(KIND "bin")
+endif()
+if(KIND STREQUAL "bin")
+  set(_target_args --bin flyx-ui)
+elseif(KIND STREQUAL "staticlib")
+  set(_target_args --lib)
+else()
+  message(FATAL_ERROR "build_ui.cmake: invalid -DKIND='${KIND}' (expected bin or staticlib)")
+endif()
 
 set(ENV{CARGO_TARGET_DIR} "${TARGET_DIR}")
 unset(ENV{CARGO_BUILD_TARGET})
@@ -34,8 +46,15 @@ if(STATIC_CRT)
   endif()
 endif()
 
+set(_profile_args)
+if(PROFILE STREQUAL "release")
+  set(_profile_args --release)
+elseif(NOT PROFILE STREQUAL "dev")
+  set(_profile_args --profile "${PROFILE}")
+endif()
+
 execute_process(
-  COMMAND "${CARGO}" build --locked --profile "${PROFILE}" --manifest-path "${MANIFEST}"
+  COMMAND "${CARGO}" build --locked ${_target_args} ${_profile_args} --manifest-path "${MANIFEST}"
   RESULT_VARIABLE _cargo_rc
 )
 if(NOT _cargo_rc EQUAL 0)
