@@ -236,13 +236,21 @@ void test_prompt_e4m3() {
   const std::vector<PrecisionRecord> worse = {{kModel, kFp8, 0.002, 0.002, kFull, kFull, "code"},
                                               {kModel, kFp8, 0.035, 0.002, kFull, 0, "code", true}};
   check(!prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, worse).allowed, "aggressive's is under 0.03");
-  check(prompt_e4m3_precision(kD, kQwen38, kFp8, kFp8, 262144).allowed &&
-            !prompt_e4m3_precision(kA, kQwen38, kNvfp4, kFp8, 262144).allowed,
+  check(prompt_e4m3_precision(kD, kQwen38, kFp8, kFp8, 262144).allowed,
         "Qwen3.8-27B's records: e4m3 prompts over FP8 K/V, verified at its whole context");
+  const PrecisionVerdict qwen = prompt_e4m3_precision(kD, kQwen38, kNvfp4, kFp8, 262144);
+  check(qwen.allowed && qwen.why.find("0.0025 more than FP8 K/V on prose") != std::string::npos,
+        "and over NVFP4 K/V, their loss counted from FP8's");
+  check(prompt_e4m3_precision(kA, kQwen38, kCopy, kFp8, 262144).allowed &&
+            !prompt_e4m3_precision(kD, kQwen38, kCopy, kFp8, 262144).allowed,
+        "and through the 2-bit copy, whose recall and tasks were not run with them: aggressive only");
   const PrecisionVerdict inkling = prompt_e4m3_precision(kA, kInkling2Mini, kFp8, kFp8, 262144);
   check(inkling.allowed && inkling.why.find("0.0003 less than FP8 K/V on prose") != std::string::npos &&
             !prompt_e4m3_precision(kD, kInkling2Mini, kFp8, kFp8, 262144).allowed,
         "Inkling-2-Mini's records: e4m3 prompts over FP8 K/V, closer to exact than FP8 alone, aggressive only");
+  const PrecisionVerdict muse = prompt_e4m3_precision(kA, kMuse, kNvfp4, kNvfp4, 262144);
+  check(muse.allowed && muse.why.find("0.0007 more than NVFP4 K/V on prose") != std::string::npos,
+        "Muse-Glimmer-1.5-30B's records: e4m3 prompts over its own NVFP4 K/V");
 }
 
 void test_setups() {

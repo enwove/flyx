@@ -359,11 +359,14 @@ attention sums in binary16 on this GeForce card (`flash_sums`); the rows with fl
 | FP8, prompt attention and rounds' queries in e4m3 (`flash_fp8`, `rows_attention_q=fp8`, an option `--auto` does not take) | 0.00849, 0.0949, 97.91%, 1.9544 | 0.00259, 0.0243, 97.74%, 8.7668 |
 | NVFP4 | 0.01493, 0.1336, 97.41%, 1.9765 | 0.00487, 0.0408, 96.55%, 8.7675 |
 | NVFP4, float32 sums | 0.01278, 0.1358, 97.29%, 1.9470 | 0.00507, 0.0451, 96.26%, 8.7662 |
+| NVFP4, prompt attention in e4m3 (`flash_fp8`; `--ctx 244480`, reference ppl: code 1.9449, prose 9.1758) | 0.01488, 0.1332, 97.22%, 1.9687 | 0.00496, 0.0453, 96.64%, 9.2031 |
 | FP8 through the 2-bit copy, 38,368 positions on the GPU | 0.02476, 0.1694, 97.40%, 2.0105 | 0.00442, 0.0322, 96.91%, 8.7866 |
+| the same copy, prompt attention in e4m3 (`flash_fp8`; the context and reference of NVFP4's with it) | 0.01241, 0.1174, 97.57%, 1.9742 | 0.00446, 0.0354, 96.88%, 9.2296 |
 
 A setting's loss is its KL less FP8's, the model's own format, on the same text, the larger of the two: NVFP4 0.0024
-(prose), the copy 0.0105 (code), e4m3 prompt attention under 0.0001 (prose; on code 0.0054 less than FP8), and rounds'
-queries in e4m3 beside it 0.0001 (prose; on code 0.0058 less). The control is what two equally precise settings differ
+(prose), with e4m3 prompt attention 0.0025 (prose), the copy 0.0105 (code), with e4m3 prompt
+attention 0.0020 (prose; on code 0.0019 less than FP8), e4m3 prompt attention over FP8 under 0.0001 (prose; on code
+0.0054 less), and rounds' queries in e4m3 beside it 0.0001 (prose; on code 0.0058 less). The control is what two equally precise settings differ
 by (`PrecisionRecord::noise_kl`): on code this deep, at a few line ends the model is torn between ending its reply and
 going on, and any change of rounding, the finer activations' too, moves those positions by several nats.
 
@@ -381,6 +384,7 @@ Real tasks (`bench/quality/tasks.py`, right answers of 64 recalled codes, HumanE
 | FP8 through the copy, 4,096 positions on the GPU | UD-Q4_K_XL, RTX 3090 | 247,000 tokens | 64 | 156 | 156 |
 | FP8 | NVFP4-MTP-N4_0, RTX 5090 | 247,000 tokens | 64 | 156 | 156 |
 | FP8, prompt attention in e4m3 | NVFP4-MTP-N4_0, RTX 5090 | 247,000 tokens | 64 | 156 | 156 |
+| NVFP4, prompt attention in e4m3 | UD-Q4_K_XL, RTX 4090 | 247,000 tokens | 64 | 156 | 159 |
 
 Of the settings compared at one depth on one card, the sign test tells none from FP8: p 1.00 where the counts are equal
 or one apart, and 0.50 to 0.79 for NVFP4's 158 HumanEval answers against FP8's 156 after 247,000 tokens on the RTX 5090.
@@ -395,6 +399,16 @@ code 2.4547, prose 6.9619), its prompt attention in e4m3 taking the far key tile
 
 With its prompt attention in e4m3 the KL is below FP8's on both texts (0.0003 less on prose, 0.0005 on code). Recall
 and real tasks were not run on it, so `default` does not take it.
+
+Muse-Glimmer-1.5-30B's records, whose own K/V format is NVFP4, the same way on an RTX 5090 (driver 595.112.13,
+Muse-Glimmer-1.5-30B-NVFP4; reference ppl: code 2.2891, prose 7.9931):
+
+| Setting | Code: KL mean, p99, same top-1, ppl | Prose: the same |
+|---|---|---|
+| NVFP4 | 0.00946, 0.1166, 97.11%, 2.2960 | 0.00444, 0.0410, 97.08%, 8.0089 |
+| NVFP4, prompt attention in e4m3 (`flash_fp8`) | 0.00972, 0.1168, 97.19%, 2.3035 | 0.00511, 0.0425, 97.05%, 8.0225 |
+
+e4m3 prompt attention adds 0.0007 (prose; on code 0.0003).
 
 ## Launchers
 

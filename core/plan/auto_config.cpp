@@ -32,11 +32,20 @@ constexpr PrecisionRecord kRecords[] = {
     {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.01241, 0.00777, 244192, 0, "code", true},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.00446, 0.00201, 244192, 0, "prose", true},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01488, 0.00777, 244192, 262144, "code", true},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00496, 0.00201, 244192, 262144, "prose", true},
     // Inkling-2-Mini: the same texts and positions.
     {kInkling2Mini, {KvFormat::fp8, false}, 0.01060, 0, 244192, 0, "code"},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.00301, 0, 244192, 0, "prose"},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", true},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", true},
+    // Muse-Glimmer-1.5-30B, whose own K/V are NVFP4: the same texts and positions.
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00946, 0, 244192, 0, "code"},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00444, 0, 244192, 0, "prose"},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00972, 0, 244192, 0, "code", true},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00511, 0, 244192, 0, "prose", true},
 };
 
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
