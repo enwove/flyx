@@ -3960,7 +3960,16 @@ void mxfp4_pass_limits() {
     require(!limit(mixed_d) && why.find("8-bit inputs") != std::string::npos &&
                 why.find("32-bit") != std::string::npos,
             "... and refused with every block's down experts MXFP4");
+    // gateless blocks' passes take it beside any other block: their up alone, latent wide where they have a latent
     two[0].moe.down = 2;
+    two[1].moe.act = FLYX_MOE_RELU2, two[1].moe.act_limit = 0.f;
+    require(limit(mixed_d), "gateless experts of 4096 x 1024 rows of 512 units, 2^31: loads");
+    two[1].moe.inter = 2048;
+    require(!limit(mixed_d) && why.find("8-bit inputs") != std::string::npos, "... of 2^32 units: refused");
+    two[1].moe.latent = 8192;
+    require(limit(mixed_d), "... of 2^32 units at the hidden width, on a latent of half of it: loads");
+    two[1] = b;
+    two[1].moe.n_experts = 4096, two[1].moe.inter = 1024, two[1].moe.hidden = 16384, two[1].moe.top_k = 4;
     mixed[0].activations = mixed[1].activations = FLYX_ACT_BF16;
     require(!limit(mixed_d) && why.find("bf16 inputs") != std::string::npos &&
                 why.find("32-bit") != std::string::npos,
@@ -4178,12 +4187,14 @@ void mxfp4_pass_needs() {
     f.down = experts(down_dtype);
     return f;
   };
-  auto needs = [](std::vector<Block> blocks) {
+  auto row_needs_of = [](std::vector<Block> blocks) {
     flyx_bmodel m;
     m.hidden = 64;
     m.blocks = std::move(blocks);
-    return row_needs(&m).moe_mxfp4;
+    return row_needs(&m);
   };
+  auto needs = [&](std::vector<Block> blocks) { return row_needs_of(std::move(blocks)).moe_mxfp4; };
+  auto q8_passes = [&](std::vector<Block> blocks) { return row_needs_of(std::move(blocks)).moe_mxfp4_q8_passes; };
   const int mx = FLYX_DT_GGML_MXFP4, q8 = FLYX_DT_GGML_Q8_0;
   require(needs({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx), block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}),
           "gpt-oss's layers: the MXFP4 pass kernels, a pass at once");
@@ -4197,6 +4208,21 @@ void mxfp4_pass_needs() {
   decoded.gate_up.blk = {};
   decoded.down.blk = {};
   require(!needs({decoded}), "gpt-oss's experts decoded at load (blocks=bf16): not");
+  // the 8-bit pass kernel (RowNeeds::moe_mxfp4_q8_passes): gpt-oss's and gateless experts', these without the whole
+  // pass's workspace
+  auto gateless = [&](int up_dtype, int down_dtype) {
+    return block(FLYX_MOE_RELU2, false, up_dtype, down_dtype);
+  };
+  require(q8_passes({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}), "gpt-oss's layers: the 8-bit pass kernel");
+  require(q8_passes({gateless(mx, mx)}) && !needs({gateless(mx, mx)}),
+          "gateless MXFP4 experts: the 8-bit pass kernel, in slices");
+  require(q8_passes({gateless(q8, mx)}) && q8_passes({gateless(mx, mx), gateless(q8, q8)}) &&
+              q8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, q8, q8)}),
+          "... with one projection MXFP4, or beside a layer without MXFP4 experts");
+  require(!q8_passes({gateless(q8, q8)}), "gateless Q8_0 experts: not");
+  require(!q8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}) &&
+              !q8_passes({gateless(mx, mx), block(FLYX_MOE_SITU, false, mx, mx)}),
+          "gateless MXFP4 experts beside gated ones that take the GGML blocks' kernels: not");
 }
 
 // A prefill pass's MoE stage (state.cpp's moe_stage_size).  Experts in bf16 take a pass's rows from its bf16 view
@@ -4241,8 +4267,9 @@ void moe_stage_views() {
 
 // NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
 // from its own description: the manifest's workspace of a prompt pass (models' target_workspace, op_sizing's sizing)
-// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no MXFP4 pass
-// experts (mxfp4_pass_block takes gpt-oss's gated ones alone): their stage keeps a bf16 view of up to 256 rows, which
+// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no
+// whole-pass MXFP4 experts (mxfp4_pass_block takes gpt-oss's gated ones alone; gateless ones run the 8-bit pass kernel
+// in the GGML blocks' workspace): their stage keeps a bf16 view of up to 256 rows, which
 // the manifest counts too.
 void latent_mxfp4_stage_bounded() {
   static const uint8_t payload[16] = {};

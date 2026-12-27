@@ -3572,11 +3572,11 @@ bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f) {
   if (!m || !dl) return false;
   // Adapters are a load's (bind's moe_lora): their layer's GEMMs run without the tables (MoeRun).
   if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b || f.lora) return false;
-  // The prompt MMQ kernel for every bank, read through the tables.
+  // gpt-oss's passes run GroupedMoe::mxfp4, which no gather takes.
+  if (m->need.moe_mxfp4) return false;
+  // The prompt MMQ kernel, or the 8-bit MXFP4 pass kernel with its bits, for every bank, read through the tables.
   const KernelOptions& o = m->opt.kernels;
-  const bool mxfp4_passes = m->need.moe_mxfp4;
-  return o.moe_tables && moe_pass_mmq_weights(f.gate_up, mxfp4_passes, o) &&
-         moe_pass_mmq_weights(f.down, mxfp4_passes, o);
+  return o.moe_tables && moe_pass_mmq_weights(f.gate_up, o) && moe_pass_mmq_weights(f.down, o);
 }
 
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f) {

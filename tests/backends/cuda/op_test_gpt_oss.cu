@@ -1590,9 +1590,10 @@ __global__ void k_q8_pass_ref(const int8_t* xa, const float* xs, const uint8_t* 
 // The 8-bit pass kernels (moe_mxfp4_q8_pass) at each task size against k_q8_pass_ref, bit for bit (numerics.md K and
 // C): the gate|up GEMM's sums (the kernels writing float32: at 32 and 64 rows a task, their sizes) and
 // the down GEMM's (H_dn outputs); the activation fused in the gate|up GEMM, moe_act_rows' bits of those sums, and
-// staged for the down GEMM by it (oq, os), moe_stage_q8's bits of the activations.  The staging and the down GEMM
-// where I % 32 == 0 (the down GEMM's rows, in blocks of 32).  The routing: q8_pass_counts', expert 0's rows the first
-// slot of rows 0.., then expert 1's, and so on (every slot of a row another expert).
+// staged for the down GEMM by it (oq, os), moe_stage_q8's bits of the activations; the same matrix as gateless
+// experts' up of 2 I rows (FLYX_MOE_RELU2, plain and with a limit), its relu2 staged for the down GEMM.  The staging
+// and the down GEMM where I % 32 == 0 (the down GEMM's rows, in blocks of 32).  The routing: q8_pass_counts', expert
+// 0's rows the first slot of rows 0.., then expert 1's, and so on (every slot of a row another expert).
 void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
   seed("gpt_oss_q8_pass", E, top_k, H, I, H_dn, R);
   const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
@@ -1647,6 +1648,27 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
     CK(cuda_copy(q_ref.data(), sref.q8_a, q_ref.size(), cudaMemcpyDeviceToHost));
     CK(cuda_copy(s_ref.data(), sref.q8_d, s_ref.size() * 4, cudaMemcpyDeviceToHost));
   }
+  // gateless experts': relu2 of every sum, of both limits, staged [M][2 I]
+  constexpr int kLimits = 2;
+  double rms = 0;
+  for (double v : raw) rms += v * v;
+  rms = std::sqrt(rms / double(raw.size()));
+  const MoeAct relu[kLimits] = {{FLYX_MOE_RELU2, 0.f, 0.f, nullptr}, {FLYX_MOE_RELU2, 0.f, float(rms), nullptr}};
+  std::vector<int8_t> rq_ref[kLimits], rq_got(size_t(M) * 2 * I);
+  std::vector<float> rs_ref[kLimits], rs_got(size_t(M) * (2 * I / 32));
+  int8_t* d_rq = dev<int8_t>(rq_got.size());
+  float* d_rs = dev<float>(std::max<size_t>(rs_got.size(), 1));
+  if (dn) {
+    MoeScratch wide = gpt_oss_scratch(R, top_k, E, H, 2 * I);
+    for (int l = 0; l < kLimits; ++l) {
+      moe_act_rows(d_raw, 2 * I, 2 * I, relu[l], d_eidx, d_out, 2 * I, M, 0);
+      moe_stage_q8(d_out, 2 * I, 2 * I, M, wide, false, 0);
+      rq_ref[l].resize(rq_got.size()), rs_ref[l].resize(rs_got.size());
+      CK(cuda_copy(rq_ref[l].data(), wide.q8_a, rq_got.size(), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(rs_ref[l].data(), wide.q8_d, rs_got.size() * 4, cudaMemcpyDeviceToHost));
+    }
+    free_scratch(wide);
+  }
   auto same = [](const Vec& a, const Vec& b) {  // the float32 values' bits (down() widens them exactly)
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -1675,7 +1697,7 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
     CK(cuda_copy(msc.pairs, pairs.data(), pairs.size() * sizeof(int), cudaMemcpyHostToDevice));
     CK(cuda_copy(msc.tasks, tasks.data(), tasks.size() * sizeof(MoeTask), cudaMemcpyHostToDevice));
     CK(cuda_copy(msc.n_tasks, &n_tasks, sizeof(int), cudaMemcpyHostToDevice));
-    bool s_gu = true, s_act = true, s_q8 = true, s_dn = true;
+    bool s_gu = true, s_act = true, s_q8 = true, s_relu = true, s_dn = true;
     if (f32) {
       CK(cudaMemset(d_out, 0xFF, n_out * sizeof(float)));
       moe_mxfp4_q8_pass(false, false, tok, msc.q8_a, msc.q8_d, w_gu, 2 * I, I, H, msc, n_tasks, top_k, MoeAct{},
@@ -1692,24 +1714,36 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
       CK(cuda_copy(q_got.data(), d_oq, q_got.size(), cudaMemcpyDeviceToHost));
       CK(cuda_copy(s_got.data(), d_os, s_got.size() * 4, cudaMemcpyDeviceToHost));
       s_q8 = q_got == q_ref && std::memcmp(s_got.data(), s_ref.data(), s_got.size() * 4) == 0;
+      for (int l = 0; l < kLimits; ++l) {
+        CK(cudaMemset(d_rq, 0x55, rq_got.size()));
+        CK(cudaMemset(d_rs, 0x55, rs_got.size() * 4));
+        moe_mxfp4_q8_pass(true, false, tok, msc.q8_a, msc.q8_d, w_gu, 2 * I, 2 * I, H, msc, n_tasks, top_k, relu[l],
+                          nullptr, 2 * I, TL, d_rq, d_rs);
+        CK(cuda_copy(rq_got.data(), d_rq, rq_got.size(), cudaMemcpyDeviceToHost));
+        CK(cuda_copy(rs_got.data(), d_rs, rs_got.size() * 4, cudaMemcpyDeviceToHost));
+        s_relu = s_relu && rq_got == rq_ref[l] &&
+                 std::memcmp(rs_got.data(), rs_ref[l].data(), rs_got.size() * 4) == 0;
+      }
       CK(cudaMemset(d_out, 0xFF, n_out * sizeof(float)));
       moe_mxfp4_q8_pass(false, true, tok, sref.q8_a, sref.q8_d, w_dn, H_dn, H_dn, I, msc, n_tasks, top_k, MoeAct{},
                         d_out, H_dn, TL);
       s_dn = same(down(d_out, dns.size()), dns);
     }
     CK(cudaGetLastError());
-    const bool ok = s_gu && s_act && s_q8 && s_dn;
+    const bool ok = s_gu && s_act && s_q8 && s_relu && s_dn;
     const std::string what = std::string(f32 ? "gate|up, activation" : "") + (f32 && dn ? ", " : "") +
-                             (dn ? "staged, down" : "");
-    std::printf("  %-4s %-48s%s%s%s%s\n", ok ? "ok" : "FAIL",
+                             (dn ? "staged, gateless staged, down" : "");
+    std::printf("  %-4s %-48s%s%s%s%s%s\n", ok ? "ok" : "FAIL",
                 ("the 8-bit pass kernels' bits (" + what + "), tasks of " + std::to_string(tok) + " rows, " + tag)
                     .c_str(),
-                s_gu ? "" : " gate|up", s_act ? "" : " activation", s_q8 ? "" : " staged", s_dn ? "" : " down");
+                s_gu ? "" : " gate|up", s_act ? "" : " activation", s_q8 ? "" : " staged",
+                s_relu ? "" : " gateless", s_dn ? "" : " down");
     g_fail += !ok;
   }
   for (void* p : {static_cast<void*>(d_eidx), static_cast<void*>(d_x), static_cast<void*>(d_gub),
                   static_cast<void*>(d_raw), static_cast<void*>(d_act), static_cast<void*>(d_dn),
-                  static_cast<void*>(d_out), static_cast<void*>(d_oq), static_cast<void*>(d_os)})
+                  static_cast<void*>(d_out), static_cast<void*>(d_oq), static_cast<void*>(d_os),
+                  static_cast<void*>(d_rq), static_cast<void*>(d_rs)})
     CK(cudaFree(p));
   for (const ExpertMat* w : {&w_gu, &w_dn}) {
     if (!w->packed()) continue;
@@ -1723,8 +1757,8 @@ void q8_pass_case(int E, int top_k, int H, int I, int H_dn, int R) {
 }
 
 // What the 8-bit pass kernels refuse before they launch: a gate|up pass writing float32 at a task size it has no kernel
-// for; and what the bf16 and 8-bit ones assert, a load having refused it (kernel_limits): a shape whose copies'
-// offsets would not fit 32 bits.  The pointers point at no memory: never read.
+// for, a gateless expert's activation in float32; and what the bf16 and 8-bit ones assert, a load having refused it
+// (kernel_limits): a shape whose copies' offsets would not fit 32 bits.  The pointers point at no memory: never read.
 void q8_pass_refusals_case() {
   const auto fake = uintptr_t(1) << 20;
   ExpertMat w{};
@@ -1762,11 +1796,19 @@ void q8_pass_refusals_case() {
     values = values && refused(true, 128, 1, 32, 1 << 18, 4096, past, in_bf16);
   }
   const bool f32 = refused(false, 128, 4, 64, 64, 64, "tasks of 32 or 64 rows");
+  bool relu = false;
+  try {
+    moe_mxfp4_q8_pass(true, false, 64, reinterpret_cast<const int8_t*>(fake), reinterpret_cast<const float*>(fake), w,
+                      64, 64, 64, sc, 1, 4, MoeAct{FLYX_MOE_RELU2, 0.f, 0.f, nullptr}, reinterpret_cast<float*>(fake),
+                      64, TL);
+  } catch (const std::exception& e) {
+    relu = std::string(e.what()).find("a gateless expert's activation") != std::string::npos;
+  }
   CK(cudaGetLastError());
-  const bool ok = units && values && f32;
-  std::printf("  %-4s %-48s%s%s%s\n", ok ? "ok" : "FAIL",
+  const bool ok = units && values && f32 && relu;
+  std::printf("  %-4s %-48s%s%s%s%s\n", ok ? "ok" : "FAIL",
               "the pass kernels' refusals before a launch: offsets past 32 bits (bf16, 8-bit), float32 gate|up tasks",
-              units ? "" : " units", values ? "" : " values", f32 ? "" : " task size");
+              units ? "" : " units", values ? "" : " values", f32 ? "" : " task size", relu ? "" : " gateless float32");
   g_fail += !ok;
 }
 

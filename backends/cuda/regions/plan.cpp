@@ -284,8 +284,9 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
   bool rel_attn = false;
   int max_top_k = 0;  // a pass's MoE scratch holds this many pairs a row, for every MoE block (MoeScratch::max_top_k)
   // Every MoE block's down experts MXFP4: RowNeeds::moe_mxfp4 of the description (the bound model's also needs them
-  // kept packed), the models whose prefill passes moe_mxfp4_q8_pass may take (MoeScratch::mxfp4_passes).  Another
-  // model's MXFP4 experts with 8-bit inputs take the GGML blocks kernels, of 64-bit offsets.
+  // kept packed), the models whose gated experts' prefill passes moe_mxfp4_q8_pass may take (MoeScratch::mxfp4_passes;
+  // gateless blocks' it may take beside any other).  Another model's MXFP4 experts with 8-bit inputs take the GGML
+  // blocks kernels, of 64-bit offsets.
   bool mxfp4_downs = true;
   for (int i = 0; i < d.n_blocks; ++i)
     if (const flyx_block& b = d.blocks[i]; b.kind == FLYX_BLOCK_MOE) {
@@ -336,19 +337,22 @@ bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::stri
         if (staged_per_row > 0)
           *prefill_launch_rows = int(std::min<int64_t>(*prefill_launch_rows, UINT32_MAX / staged_per_row));
       }
-      // MXFP4 experts with bf16 inputs, and with 8-bit ones in a model of MXFP4 down experts alone (mxfp4_downs): the
-      // pass kernels' 32-bit offsets (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass: moe_mxfp4_pass_offsets_fit) into the
-      // experts' units of 32 values (gate|up's E x 2 I rows of H values, down's E x H of I) and into the rows a prefill
-      // pass stages for them (as many pairs per row as the model's largest top_k, H values each
-      // for gate|up, I for down)
+      // MXFP4 experts with bf16 inputs, and with 8-bit ones in a model of MXFP4 down experts alone (mxfp4_downs) or in
+      // a gateless block: the pass kernels' 32-bit offsets (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass:
+      // moe_mxfp4_pass_offsets_fit) into the experts' units of 32 values (gate|up's E x 2 I rows of H values, a
+      // gateless up's E x I; down's E x H of I; H the latent where the experts have one) and into the rows a prefill
+      // pass stages for them (as many pairs per row as the model's largest top_k, H values each for gate|up, I for
+      // down)
+      const bool gateless = e.act == FLYX_MOE_RELU2;
+      const int64_t width = e.latent > 0 ? e.latent : e.hidden;
       for (int w : {e.gate_up, e.gate, e.up, e.down}) {
         if (w < 0 || w >= d.n_weights) continue;
         const flyx_weight& wt = d.weights[w];
         if (!wt.t || wt.t->dtype != FLYX_DT_GGML_MXFP4 || wt.t->ndim != 3 ||
-            (wt.activations != FLYX_ACT_BF16 && (wt.activations != FLYX_ACT_Q8 || !mxfp4_downs)))
+            (wt.activations != FLYX_ACT_BF16 && (wt.activations != FLYX_ACT_Q8 || !(mxfp4_downs || gateless))))
           continue;
         const bool down = w == e.down;
-        const int64_t N = down ? int64_t(e.hidden) : 2 * int64_t(e.inter), K = down ? e.inter : e.hidden;
+        const int64_t N = down ? width : (gateless ? 1 : 2) * int64_t(e.inter), K = down ? e.inter : width;
         if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, 0, max_top_k))
           return no("MoE block " + std::to_string(i) + ": " + (wt.activations == FLYX_ACT_BF16 ? "bf16" : "8-bit") +
                     " inputs on MXFP4 experts (" + (down ? "down" : "gate|up") + ": " + std::to_string(e.n_experts) +

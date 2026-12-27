@@ -451,7 +451,9 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // moe_mxfp4_mxfp8.cu): gpt-oss's, its gate and up stacked (in the file, or apart there and stacked at load) and its
 // down MXFP4 weights of `desc`, kept packed (packed_blocks), with the clamped SwiGLU (FLYX_MOE_SWIGLU_OAI).  Experts
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
-// GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).
+// GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).  Gateless
+// MXFP4 experts (FLYX_MOE_RELU2) take the 8-bit pass kernel alone (RowNeeds::moe_mxfp4_q8_passes), no bf16 or MXFP8
+// inputs: not this.
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
@@ -711,8 +713,12 @@ struct RowNeeds {
   bool moe_nvfp4 = false;                   // NVFP4 expert planes: a prefill scratch holds their FP4 inputs
   size_t moe_mmq_inputs = 0;  // largest staged input per prompt token among eligible expert projections
   // every MoE block's experts MXFP4 pass experts (mxfp4_pass_moe: gpt-oss's): a pass's rows through the experts at
-  // once, on the MXFP4 pass kernels (MoeScratch::mxfp4_passes)
+  // once, on the MXFP4 pass kernels
   bool moe_mxfp4 = false;
+  // MoE blocks whose passes' MXFP4 experts with 8-bit inputs take moe_mxfp4_q8_pass (MoeScratch::mxfp4_passes):
+  // moe_mxfp4's, or gateless experts (FLYX_MOE_RELU2) where no gated block has MXFP4 ones.  Gateless passes keep the
+  // workspace and the slices of any GGML blocks' (the kernel gives a row the same bits in any slice).
+  bool moe_mxfp4_q8_passes = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)

@@ -8,7 +8,8 @@
 // sums of them, as the dense prefill GEMMs and the 1..16-row ones).
 //
 // Swap-AB, as moe_mxfp4_bf16_pass: A the weight rows (fused gate|up: an m16 tile 8 columns' gate rows then their up
-// rows, the activation's pair in one thread), B the task's rows, C[weight row][row].  A block: 16 MT WM weight rows x
+// rows, the activation's pair in one thread; a gateless expert's up: every weight row a column), B the task's rows,
+// C[weight row][row].  A block: 16 MT WM weight rows x
 // a task's 8 NT rows of one expert, WM warps of MT m16 x NT n8 tiles (every warp all the task's rows, the n8 tiles past
 // them skipped in chunks of NT / 4: an unrolled main loop a chunk count, or at 128 rows one loop leaving each unit's
 // tiles at a block-uniform branch; the float32 gate|up kernels' 32-row tasks one n8 tile or all four, their 64-row ones
@@ -17,7 +18,8 @@
 // multistage loop issues a stage's copies between its MMAs), each thread's copies' offsets computed once, a stage's
 // units unrolled with no per-MMA branch.  With oq and os the fused gate|up pass writes its activations as the down pass
 // reads them, the bits k_moe_stage_q8 makes of them (moe_act8_store; red: a block of 32 columns' largest magnitudes
-// where its columns span warps).
+// where its columns span warps).  A gateless expert's up pass has twice a gate|up one's columns a block: it stores them
+// in two halves of the task's rows, each through the shared memory one gate|up pass's activations take.
 //
 // A unit's 16 bytes: byte b's low nibble value b, its high nibble value b + 16.  The s8 MMA's A registers of rows g and
 // g + 8 are values 4 t4 .. 4 t4 + 3 and 16 + 4 t4 .. 16 + 4 t4 + 3: the low and the high nibbles of bytes 4 t4 .. 4 t4
@@ -61,12 +63,20 @@ struct Q8PassSmem {
   float red[RED > 0 ? RED : 1];
 };
 
+// The floats of moe_act8_store's red: none where a warp holds a block of 32 columns (CT eights of them).
+template <bool ACT8, int CT, int WM, int BN>
+constexpr int kAct8Red = ACT8 && CT < 4 ? WM * BN : 0;
+
+// What a pass kernel does with its sums: nothing (the down GEMM, a gate|up GEMM's raw rows), the activation of a gate
+// and an up row (MoeAct), or a gateless expert's, relu2 of an up row (FLYX_MOE_RELU2; staged for the down pass alone).
+enum class PassAct { none, glu, relu2 };
+
 // Row r's scale in a unit's: rows 2 t4, 2 t4 + 1 of n8 tiles 2 p and 2 p + 1 at 16 p + 4 t4 .. + 3.
 __device__ __forceinline__ int xs_pos(int r) {
   return (r & ~15) | (((r >> 1) & 3) << 2) | (((r >> 3) & 1) << 1) | (r & 1);
 }
 
-template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB, bool ACT8>
+template <PassAct ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB, bool ACT8>
 __global__ void __launch_bounds__(32 * WM, MINB)
     k_moe_mxfp4_q8_pass(const int8_t* xa, const float* xsc, const uint8_t* __restrict__ W,
                         const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H, int K,
@@ -74,10 +84,13 @@ __global__ void __launch_bounds__(32 * WM, MINB)
                         float* __restrict__ out, int ld_out, int8_t* __restrict__ oq, float* __restrict__ os,
                         ExpertGroupTable gt) {
   constexpr int BM = 16 * MT * WM, BN = 8 * NT, NTH = 32 * WM;
-  constexpr int COLS = FUSE_ACT ? BM / 2 : BM;  // output columns a block
-  constexpr int RED = ACT8 && MT < 4 ? WM * BN : 0, ACTB = ACT8 ? MT * NT * 2 * NTH : 1;
-  static_assert(!ACT8 || FUSE_ACT);
-  static_assert(!ACT8 || WM % (4 / MT) == 0, "ACT8: a block of 32 columns (4 / MT warps' columns) within one CTA");
+  constexpr bool GLU = ACT == PassAct::glu;
+  constexpr int COLS = GLU ? BM / 2 : BM;  // output columns a block
+  constexpr int CT = GLU ? MT : 2 * MT;    // a warp's output columns, in eights
+  constexpr int RED = kAct8Red<ACT8, CT, WM, BN>, ACTB = ACT8 ? MT * NT * 2 * NTH : 1;
+  static_assert(ACT8 ? ACT != PassAct::none : ACT != PassAct::relu2);
+  static_assert(!ACT8 || (CT <= 4 && WM % (4 / CT) == 0),
+                "ACT8: a block of 32 columns (4 / CT warps' columns) within one CTA");
   static_assert(SU % 2 == 0 && NT % 4 == 0, "pairs of units (ldmatrix, 4-byte scales), chunks of NT / 4 n8 tiles");
   using S_t = Q8PassSmem<BM, BN, NS, SU, RED, ACTB>;
   constexpr int XR = S_t::kXrow, WR = S_t::kWrow, SR = S_t::kSrow;
@@ -92,7 +105,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
   const int units = K >> 5, stages = (units + SU - 1) / SU;
-  const int N_work = FUSE_ACT ? I_or_H : N_exp;
+  const int N_work = GLU ? I_or_H : N_exp;
   const int c0 = int(blockIdx.x) * COLS;
   for (int i = tid; i < nb; i += NTH) sm.pids[i] = pairs[tk.p0 + i];
   __syncthreads();
@@ -121,7 +134,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
     xssrc[q] = i < XSC && r < nb ? uint32_t(rid(sm.pids[r])) * uint32_t(units) + uint32_t(xsu[q]) : ~0u;
     xsdst[q] = uint32_t(xsu[q] * BN + xs_pos(opaque(r)));
   }
-  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
+  const Mxfp4PassWeights<GLU, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
   // stage j's copies in two parts (the rows; their scales, the weights and theirs, then the group's commit), issued
   // between the units of the stage before it: no burst of copies ahead of a unit's ldmatrix
   auto stage = [&](int j, int part) {
@@ -154,7 +167,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
     for (int nt = 0; nt < NT; ++nt) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
-  const bool active = (FUSE_ACT ? c0 + 8 * MT * wm : c0 + 16 * MT * wm) < N_work;
+  const bool active = c0 + 8 * CT * wm < N_work;
   // a lane's offsets in a stage: its ldmatrix rows (lanes 8 m .. 8 m + 7: matrix m) of a pair of n8 tiles (m: tile
   // m / 2, values 16 (m % 2) ..) and of a warp's m16 tile (m: weight rows 8 (m % 2) .., unit m / 2 of a pair); the
   // scales of weight rows 16 (MT wm + mt) + g and + 8
@@ -261,20 +274,40 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   const float rs = expert.gain();
   // C[weight row][row]: the lane's weight rows 16 t + g (+ 8), rows 2 t4 (+ 1) of each n8 tile
   if constexpr (ACT8) {  // the down pass's inputs as k_moe_stage_q8 stages the activations (past N_work: none)
-    const int cw = c0 + 8 * MT * wm;
+    const int cw = c0 + 8 * CT * wm;
     __syncthreads();  // every warp past its last stage: the activations in the stages, as moe_act8_store reads them
     float* sa = sm.act;
+    if constexpr (GLU) {
 #pragma unroll
-    for (int mt = 0; mt < MT; ++mt)
+      for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-      for (int nt = 0; nt < NT; ++nt)
+        for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-        for (int k = 0; k < 2; ++k)
-          sa[((mt * NT + nt) * 2 + k) * NTH + tid] =
-              moe_act_val(mact, acc[mt][nt][k] * rs, acc[mt][nt][k + 2] * rs, e_global,
-                          min(cw + 8 * mt + g, N_work - 1), I_or_H);
-    moe_act8_store<false, MT, NT, BN, NTH>(sa, cw, N_work, 0, nb, sm.pids, sm.red, wm,
-                                           reinterpret_cast<uint8_t*>(oq), os);
+          for (int k = 0; k < 2; ++k)
+            sa[((mt * NT + nt) * 2 + k) * NTH + tid] =
+                moe_act_val(mact, acc[mt][nt][k] * rs, acc[mt][nt][k + 2] * rs, e_global,
+                            min(cw + 8 * mt + g, N_work - 1), I_or_H);
+      moe_act8_store<false, MT, NT, BN, NTH>(sa, cw, N_work, 0, nb, sm.pids, sm.red, wm,
+                                             reinterpret_cast<uint8_t*>(oq), os);
+    } else {
+      // weight rows 16 mt + g and + 8: columns 8 (2 mt) + g and 8 (2 mt + 1) + g of the warp's.  Half the task's rows
+      // at a time: a thread reads back only what it wrote, so the halves share sa.
+      constexpr int HN = NT / 2;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        if (half * 8 * HN >= nb) break;  // (the block's every thread alike)
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+          for (int nt = 0; nt < HN; ++nt)
+#pragma unroll
+            for (int k = 0; k < 2; ++k)
+              sa[((ct * HN + nt) * 2 + k) * NTH + tid] =
+                  relu2(__fmul_rn(acc[ct >> 1][half * HN + nt][k + 2 * (ct & 1)], rs), mact.b);
+        moe_act8_store<false, CT, HN, BN, NTH>(sa, cw, N_work, half * 8 * HN, nb, sm.pids, sm.red, wm,
+                                               reinterpret_cast<uint8_t*>(oq), os);
+      }
+    }
   } else {
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt)
@@ -284,7 +317,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         for (int k = 0; k < 4; ++k) {
           const int tr = 8 * nt + 2 * t4 + (k & 1);
           if (tr >= nb) continue;
-          if constexpr (FUSE_ACT) {
+          if constexpr (GLU) {
             if (k >= 2) continue;  // the up row's sum: k + 2
             const int col = c0 + 8 * (MT * wm + mt) + g;
             if (col >= N_work) continue;
@@ -299,15 +332,15 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   }
 }
 
-template <int TOK, bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB, bool ACT8>
+template <int TOK, PassAct ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB, bool ACT8>
 void launch_q8_pass_cfg(const int8_t* xa, const float* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                         const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,
                         const Launch& L, int8_t* oq, float* os, const ExpertGroupTable* gt) {
-  constexpr int BM = 16 * MT * WM, BN = 8 * NT, NTH = 32 * WM, COLS = FUSE_ACT ? BM / 2 : BM;
-  constexpr int RED = ACT8 && MT < 4 ? WM * BN : 0, ACTB = ACT8 ? MT * NT * 2 * NTH : 1;
+  constexpr int BM = 16 * MT * WM, BN = 8 * NT, NTH = 32 * WM, COLS = ACT == PassAct::glu ? BM / 2 : BM;
+  constexpr int RED = kAct8Red<ACT8, ACT == PassAct::glu ? MT : 2 * MT, WM, BN>, ACTB = ACT8 ? MT * NT * 2 * NTH : 1;
   static_assert(BN == TOK, "a block's rows: its task's");
   using S_t = Q8PassSmem<BM, BN, NS, SU, RED, ACTB>;
-  auto* kernel = k_moe_mxfp4_q8_pass<FUSE_ACT, IS_DOWN, MT, NT, WM, NS, SU, MINB, ACT8>;
+  auto* kernel = k_moe_mxfp4_q8_pass<ACT, IS_DOWN, MT, NT, WM, NS, SU, MINB, ACT8>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("moe_mxfp4_q8_pass: the device refused its shared memory");
   const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
@@ -330,25 +363,25 @@ void launch_q8_pass_cfg(const int8_t* xa, const float* xs, const ExpertMat& W, i
 // 896 tokens and 0.8-4.1% on the L4 from 832; the 128-row down in stages of 4 units is 2.4-3.6% faster end to end on
 // the RTX PRO 6000 from 2,048 tokens and within 2.2% on the L40S and the L4, but 3.0-5.7% slower alone from 256 rows an
 // expert (cuda_bench moe_pass q8 32, uniform routing).
-template <bool FUSE_ACT, bool IS_DOWN, bool ACT8, int TOK>
+template <PassAct ACT, bool IS_DOWN, bool ACT8, int TOK>
 void launch_q8_pass(const int8_t* xa, const float* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                     const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,
                     const Launch& L, int8_t* oq, float* os, const ExpertGroupTable* gt) {
   if constexpr (TOK == 32)
-    launch_q8_pass_cfg<TOK, FUSE_ACT, IS_DOWN, 1, 4, 8, 2, 8, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
-                                                                       top_k, mact, out, ld_out, L, oq, os, gt);
+    launch_q8_pass_cfg<TOK, ACT, IS_DOWN, 1, 4, 8, 2, 8, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
+                                                                  top_k, mact, out, ld_out, L, oq, os, gt);
   else if constexpr (TOK == 64 && IS_DOWN)
-    launch_q8_pass_cfg<TOK, FUSE_ACT, IS_DOWN, 1, 8, 8, 2, 8, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
-                                                                       top_k, mact, out, ld_out, L, oq, os, gt);
+    launch_q8_pass_cfg<TOK, ACT, IS_DOWN, 1, 8, 8, 2, 8, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
+                                                                  top_k, mact, out, ld_out, L, oq, os, gt);
   else if constexpr (TOK == 64)
-    launch_q8_pass_cfg<TOK, FUSE_ACT, IS_DOWN, 2, 8, 4, 2, 4, 2, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
-                                                                       top_k, mact, out, ld_out, L, oq, os, gt);
+    launch_q8_pass_cfg<TOK, ACT, IS_DOWN, 2, 8, 4, 2, 4, 2, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
+                                                                  top_k, mact, out, ld_out, L, oq, os, gt);
   else if constexpr (IS_DOWN)
-    launch_q8_pass_cfg<TOK, FUSE_ACT, IS_DOWN, 2, 16, 8, 2, 2, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
-                                                                        top_k, mact, out, ld_out, L, oq, os, gt);
+    launch_q8_pass_cfg<TOK, ACT, IS_DOWN, 2, 16, 8, 2, 2, 1, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
+                                                                   top_k, mact, out, ld_out, L, oq, os, gt);
   else
-    launch_q8_pass_cfg<TOK, FUSE_ACT, IS_DOWN, 2, 16, 4, 2, 2, 2, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
-                                                                        top_k, mact, out, ld_out, L, oq, os, gt);
+    launch_q8_pass_cfg<TOK, ACT, IS_DOWN, 2, 16, 4, 2, 2, 2, ACT8>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles,
+                                                                   top_k, mact, out, ld_out, L, oq, os, gt);
 }
 
 }  // namespace
@@ -385,6 +418,10 @@ void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, c
     throw std::runtime_error("moe_mxfp4_q8_pass: tasks of 32, 64 or 128 rows");
   if ((oq || os) && (!fuse_act || is_down || !oq || !os || I_or_H % 32))
     throw std::runtime_error("moe_mxfp4_q8_pass: the down GEMM's inputs from gate|up with its activation alone");
+  const bool gateless = fuse_act && mact.kind == FLYX_MOE_RELU2;
+  if (gateless && (is_down || !oq || W.N != I_or_H || mact.bias))
+    throw std::runtime_error("moe_mxfp4_q8_pass: a gateless expert's activation staged for the down GEMM alone, of its "
+                             "up rows without biases");
   if (!is_down && !oq && tok == 128)
     throw std::runtime_error("moe_mxfp4_q8_pass: a gate|up pass writing float32 takes tasks of 32 or 64 rows");
   if (gt && (!gt->group_base || gt->group_experts <= 0))
@@ -396,18 +433,21 @@ void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, c
   auto go = [&](auto tc) {
     constexpr int T = decltype(tc)::value;
     if (is_down)
-      launch_q8_pass<false, true, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out,
-                                            L, nullptr, nullptr, gt);
+      launch_q8_pass<PassAct::none, true, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                    ld_out, L, nullptr, nullptr, gt);
+    else if (gateless)
+      launch_q8_pass<PassAct::relu2, false, true, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                     ld_out, L, oq, os, gt);
     else if (oq)  // the staged epilogue's own kernel
-      launch_q8_pass<true, false, true, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L,
-                                           oq, os, gt);
+      launch_q8_pass<PassAct::glu, false, true, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                   ld_out, L, oq, os, gt);
     else if constexpr (T != 128) {
       if (fuse_act)
-        launch_q8_pass<true, false, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out,
-                                              L, nullptr, nullptr, gt);
+        launch_q8_pass<PassAct::glu, false, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                      ld_out, L, nullptr, nullptr, gt);
       else
-        launch_q8_pass<false, false, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out,
-                                               L, nullptr, nullptr, gt);
+        launch_q8_pass<PassAct::none, false, false, T>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
+                                                       ld_out, L, nullptr, nullptr, gt);
     }
   };
   if (tok == 128) go(std::integral_constant<int, 128>{});

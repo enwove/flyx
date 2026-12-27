@@ -5,9 +5,10 @@
 // a pass's 64-row MMQ tiles fetch each block of an expert's weights over the bus one block ahead of its use, far below
 // the bus's rate, and an expert of more than one tile fetches them again; copied, the bus is kept busy by many loads
 // in flight and the GEMMs read device memory.
-// Bits: every pair is the prompt MMQ kernel's sum (moe_pass_mmq_takes: the kernel whatever a bank's count of experts)
-// over the same staged rows, whether its expert is read through the group table (bank {0, E}) or from its copy (bank
-// {E + w S, S}); the down pairs are reduced once in moe_sum_slots, k_moe_weighted_sum's order, as the direct pass's
+// Bits: every pair is the prompt MMQ kernel's sum (moe_pass_mmq_takes: that kernel, or a gateless expert's
+// moe_mxfp4_q8_pass, which gives its bits at every tile shape, whatever a bank's count of experts) over the same
+// staged rows, whether its expert is read through the group table (bank {0, E}) or from its copy (bank {E + w S, S});
+// the down pairs are reduced once in moe_sum_slots, k_moe_weighted_sum's order, as the direct pass's
 // launch_weighted_sum.
 #pragma once
 
@@ -110,8 +111,8 @@ inline int pass_gather_slots(const PassGatherLayer& pl, int pairs, size_t ring_b
 }
 
 // Whether a slice of `rows` rows gathers (null) or why not: one gate|up matrix and no biases or adapters, the shapes
-// whose GEMMs are the prompt MMQ kernel's for every bank (moe_pass_mmq_takes), the banks' scratch (check_bank) and a
-// ring holding a wave of one copy.
+// whose GEMMs have the prompt MMQ kernel's bits for every bank (moe_pass_mmq_takes), the banks' scratch (check_bank)
+// and a ring holding a wave of one copy.
 inline const char* paged_pass_gather_refusal(const PassGatherLayer& pl, const PassGatherSlice& r) {
   const PagedGatherLayer& l = pl.layer;
   const int E = l.n_experts, K = l.top_k;

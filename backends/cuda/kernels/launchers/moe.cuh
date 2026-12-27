@@ -132,10 +132,11 @@ struct MoeScratch {
   int chunk_rows = 0;
   int max_experts = 0;
   int max_top_k = 0;
-  // Every MoE layer gpt-oss's (flyx_bmodel's need.moe_mxfp4: mxfp4_pass_moe; chunk_rows the whole pass): a pass of
-  // more than FLYX_MAX_ROWS rows on MXFP4 experts with 8-bit inputs takes moe_mxfp4_q8_pass (option moe_mmq=1).  The
-  // MXFP4 layers of other models (Gemma 4's among them: GELU is not the clamped SwiGLU) take the 64-row kernel of every
-  // moe_mmq_type, with option moe_mmq=0 the kernels with the rounds' bits (tasks of 16 or 32 rows).
+  // The model's MXFP4 experts are gpt-oss's or gateless ones (flyx_bmodel's need.moe_mxfp4_q8_passes; chunk_rows the
+  // whole pass): a pass of more than FLYX_MAX_ROWS rows on them with 8-bit inputs takes moe_mxfp4_q8_pass (option
+  // moe_mmq=1).  The MXFP4 layers of other models (Gemma 4's among them: GELU is not the clamped SwiGLU) take the
+  // 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the kernels with the rounds' bits (tasks of 16 or 32
+  // rows).
   bool mxfp4_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
@@ -393,7 +394,8 @@ inline bool moe_mxfp4_pass_offsets_fit(int64_t n_experts, int64_t N, int64_t K, 
 // (moe_mxfp4_q8_pass_rows: 32, 64 or 128 by the rows an expert averages for the down pass and a gate|up pass staging
 // its activations, 32 or 64 for a gate|up pass writing float32: f32_gate_up), the tasks grouped so.
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
-// moe_stage_q8 stages them (int8 [pairs][I_or_H], float32 scales [pairs][I_or_H / 32]), in place of out.
+// moe_stage_q8 stages them (int8 [pairs][I_or_H], float32 scales [pairs][I_or_H / 32]), in place of out.  A gateless
+// expert's (mact FLYX_MOE_RELU2, W its up of I_or_H rows) are staged so alone: fuse_act without oq is refused.
 // Its copies' offsets are 32-bit, as moe_mxfp4_bf16_pass's (moe_mxfp4_pass_offsets_fit).
 int moe_mxfp4_q8_pass_rows(int pairs, int n_experts, bool f32_gate_up);
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
@@ -627,17 +629,18 @@ struct BankDispatch {
   bool defer_reduce = false;
 };
 // A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.  mxfp4: MXFP4 blocks
-// too (gateless experts': their generic block kernels resolve a group's planes from the table as the other types' do;
-// the gated activations' MXFP4 layers, gpt-oss's, keep their own paths, moe_grouped_mxfp4_takes).
+// too (gateless experts': their block kernels, moe_mxfp4_q8_pass in a pass among them, resolve a group's planes from
+// the table as the other types' do; the gated activations' MXFP4 layers, gpt-oss's, keep their own paths,
+// moe_grouped_mxfp4_takes).
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                               const Launch& L, bool mxfp4 = false);
 // Whether moe_bank_gate_up (fuse_act; inter I) and moe_bank_down over W in a prompt pass of `rows` rows take the 64-row
-// MMQ prompt kernel whatever a bank's count of experts (moe_mma_rows): a row's bits the same in a bank of copies as
-// through the group table (regions/paged_pass_gather.h).
+// MMQ prompt kernel, or moe_mxfp4_q8_pass (its bits), whatever a bank's count of experts (moe_mma_rows): a row's
+// bits the same in a bank of copies as through the group table (regions/paged_pass_gather.h).
 bool moe_pass_mmq_takes(const ExpertMat& W, int rows, bool fuse_act, int I, const MoeScratch* sc, const Launch& L);
 // The part of moe_pass_mmq_takes that W's format and the options decide, before any pass: what a sequence's sizing
-// reads (paged_pass_gathers).  mxfp4_passes: MoeScratch::mxfp4_passes (RowNeeds::moe_mxfp4).
-bool moe_pass_mmq_weights(const ExpertMat& W, bool mxfp4_passes, const KernelOptions& o);
+// reads (paged_pass_gathers).
+bool moe_pass_mmq_weights(const ExpertMat& W, const KernelOptions& o);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,

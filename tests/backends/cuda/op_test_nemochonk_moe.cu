@@ -1039,8 +1039,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
 
   // float64, each GEMM on the 8-bit rows it takes of its input
-  for (const int rows : {16, kRows}) {
-    const ExpertRun& run = res[size_t(rows)];
+  auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how) {
     const int M = rows * top_k;
     Vec want_u(size_t(M) * I), want_a(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
     for (int p = 0; p < M; ++p) {
@@ -1053,11 +1052,52 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       ops::linear_expert_f64(ar.data(), I, wd.f64.data(), e, H, yo.data());
       for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(p)] * yo[size_t(c)];
     }
-    const std::string rt = tag + " rows " + std::to_string(rows);
+    const std::string rt = how + tag + " rows " + std::to_string(rows);
     expect("RELU2 experts' up" + rt, run.u, want_u, 5e-5);
     expect_each("RELU2 experts' relu2" + rt, run.a, want_a, 1e-6);
     expect("RELU2 experts' output" + rt, run.y, want_y, 5e-5);
-    if (rows == kRows) expect_regimes("RELU2 experts' up values" + tag, run.u);
+  };
+  for (const int rows : {16, kRows}) against_f64(res[size_t(rows)], rows, "");
+  expect_regimes("RELU2 experts' up values" + tag, res[kRows].u);
+  // the 8-bit MXFP4 pass kernel (MoeScratch::mxfp4_passes, moe_mxfp4_q8_pass) in the pass of 40: against float64, and
+  // the prompt MMQ kernel's bits of each projection that has MXFP4 blocks
+  const bool pass_kernel = dn_dtype == FLYX_DT_GGML_MXFP4;
+  if (pass_kernel) {
+    msc.mxfp4_passes = true;
+    const int M = kRows * top_k;
+    const std::string rt = tag + " rows " + std::to_string(kRows);
+    const ExpertRun run = unified(wu.w, wd.w, kRows, 0);
+    against_f64(run, kRows, " on the 8-bit pass kernel");
+    expect_bits("RELU2 experts on the 8-bit pass kernel: up = the MMQ kernel's" + rt, run.u, res[kRows].u);
+    expect_bits("RELU2 experts on the 8-bit pass kernel: output = the MMQ kernel's" + rt, run.y, res[kRows].y);
+    // its input from swiglu_moe_q8 (q8_ready: the float32 rows unread)
+    poison(y, size_t(kRows) * H);
+    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, kRows, top_k, I, H, act, false, raw, I, &msc, TL);
+    swiglu_moe_q8(raw, I, I, M, msc, false, 0, FLYX_MOE_RELU2, kLimit);
+    const Q8Rows want = moe_q8_planes(msc, M, I, false);
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
+             NextNorm{}, true);
+    expect_bits("RELU2 experts on the 8-bit pass kernel: swiglu_moe_q8 into the down GEMM" + rt,
+                down(y, size_t(kRows) * H), res[kRows].y);
+    // up's activations staged by its own GEMM (act8)
+    const bool staged = moe_mxfp4_act8_staged(wu.w, kRows, TL, &msc) && moe_mxfp4_act8_staged(wd.w, kRows, TL, &msc);
+    expect_true("moe_mxfp4_act8_staged takes MXFP4 experts alone" + rt, staged == (up_dtype == FLYX_DT_GGML_MXFP4));
+    if (staged) {
+      auto* act8 = reinterpret_cast<uint8_t*>(av);
+      poison_all();
+      poison_moe_q8(msc, M, I);
+      const int ga = moe_gate_up(d_x, H, wu.w, d_eidx, kRows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
+                                 nullptr, act8);
+      MoeScratch got = msc;
+      got.q8_a = reinterpret_cast<int8_t*>(act8);
+      got.q8_d = reinterpret_cast<float*>(act8 + size_t(M) * I);
+      expect_true("RELU2 experts' up staging relu2 = up GEMM, swiglu_moe_q8" + rt,
+                  moe_q8_planes(got, M, I, false) == want);
+      moe_down(nan_act, I, wd.w, d_eidx, d_ew, kRows, top_k, H, I, y, H, false, &msc, TL, nullptr, ga, nullptr, act8);
+      expect_bits("RELU2 experts' up staging relu2 into the down GEMM = the MMQ kernels'" + rt,
+                  down(y, size_t(kRows) * H), res[kRows].y);
+    }
+    msc.mxfp4_passes = false;
   }
   {  // moe_act_rows = relu2; R: the first rows of 16 and a row alone, the bits they have among 16
     const int M = 16 * top_k;
@@ -1165,7 +1205,11 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     expect_bits("RELU2 experts in paged groups: swiglu_moe_q8 into the down GEMM" + rt, down(y, size_t(rows) * H),
                 res[size_t(rows)].y);
   }
-  {  // a pass: the group tables where moe_grouped_blocks_takes (MXFP4 too) (GroupedMoe::blocks), else a bank a group
+  // a pass: the group tables where moe_grouped_blocks_takes (MXFP4 too) (GroupedMoe::blocks), else a bank a group; on
+  // the prompt MMQ kernels, then MXFP4 blocks on the 8-bit pass kernel
+  for (const bool q8_pass : {false, true}) {
+    if (q8_pass && !pass_kernel) continue;
+    msc.mxfp4_passes = q8_pass;
     const int rows = kRows, M = rows * top_k;
     poison_all();
     int grouped = 0;
@@ -1189,11 +1233,22 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       moe_sum_slots(msc.down_buf, d_ew, rows, top_k, H, y, false, 0, true, msc.down16, d_eidx, nullptr);
     }
     const ExpertRun p = result(rows);
-    const std::string rt = tag + " rows " + std::to_string(rows) +
+    const std::string rt = tag + " rows " + std::to_string(rows) + (q8_pass ? ", the 8-bit pass kernel" : "") +
                            (up_table ? ", up's tables" : ", up a bank a group") +
                            (dn_table ? ", down's tables" : ", down a bank a group");
     expect_bits("RELU2 experts in paged groups, a pass: up = resident" + rt, p.u, res[size_t(rows)].u);
     expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, res[size_t(rows)].y);
+    if (q8_pass && up_table && dn_table && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc)) {
+      poison_all();
+      auto* act8 = reinterpret_cast<uint8_t*>(av);
+      grouped = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
+                                 nullptr, BankRange{}, act8, nullptr, &up_gt);
+      moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, grouped,
+                    {BankRange{}, false}, nullptr, false, &dn_gt, act8);
+      expect_bits("RELU2 experts in paged groups, a pass, up staging relu2: output = resident" + rt,
+                  down(y, size_t(rows) * H), res[size_t(rows)].y);
+    }
+    msc.mxfp4_passes = false;
   }
   {  // a pass gathered (paged_pass_gather.h): the cold experts it routes to copied in waves of every one, 3 and 1
     const int rows = kRows, M = rows * top_k, dev_experts = kDevGroups * G;
@@ -1229,45 +1284,53 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       return pass_gather_header_bytes(E, M) + 2 * std::max(pass_gather_half_bytes(l.layer.gate_planes, false, slots),
                                                            pass_gather_half_bytes(l.layer.down_planes, false, slots));
     };
-    for (const int slots : {l.cold_experts, 3, 1}) {
-      r.ring_bytes = ring_for(slots);
-      r.ring = dev<uint8_t>(r.ring_bytes);
-      const std::string rt = tag + " rows " + std::to_string(rows) + ", waves of " + std::to_string(slots);
-      const char* why = paged_pass_gather_refusal(l, r);
-      expect_true("RELU2 experts in paged groups, a pass gathered: taken" + rt +
-                      (why ? std::string(" (") + why + ")" : ""),
-                  !why);
-      expect_true("RELU2 experts in paged groups, a pass gathered: its ring holds the waves" + rt,
-                  pass_gather_slots(l, M, r.ring_bytes) == slots);
-      if (!why) {
-        poison_all();
-        run_paged_pass_gather(l, r);
-        const ExpertRun p = result(rows);
-        expect_bits("RELU2 experts in paged groups, a pass gathered: up = resident" + rt, p.u, res[size_t(rows)].u);
-        expect_bits("RELU2 experts in paged groups, a pass gathered: relu2 = resident" + rt, p.a, res[size_t(rows)].a);
-        expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y,
-                    res[size_t(rows)].y);
-        // the plan in the ring's header: the copies, their experts in expert order, each pair's id (a copy's from E on)
-        int count = -1;
-        std::vector<int> order(static_cast<size_t>(E)), gids(static_cast<size_t>(M));
-        const uint8_t* at = r.ring;
-        CK(cuda_copy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
-        at += checkpoint_align(sizeof(int));
-        CK(cuda_copy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        at += checkpoint_align(order.size() * sizeof(int));
-        CK(cuda_copy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        bool plan = count == int(cold.size());
-        for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
-        for (int q = 0; plan && q < M; ++q) {
-          const int e = eidx[size_t(q)], gid = gids[size_t(q)];
-          plan = resident[size_t(e)] ? gid == e : gid >= E && gid - E < count && order[size_t(gid - E)] == e;
+    for (const bool q8_pass : {false, true}) {
+      if (q8_pass && !pass_kernel) continue;
+      msc.mxfp4_passes = q8_pass;
+      for (const int slots : {l.cold_experts, 3, 1}) {
+        r.ring_bytes = ring_for(slots);
+        r.ring = dev<uint8_t>(r.ring_bytes);
+        const std::string rt = tag + " rows " + std::to_string(rows) +
+                               (q8_pass ? ", the 8-bit pass kernel" : "") + ", waves of " + std::to_string(slots);
+        const char* why = paged_pass_gather_refusal(l, r);
+        expect_true("RELU2 experts in paged groups, a pass gathered: taken" + rt +
+                        (why ? std::string(" (") + why + ")" : ""),
+                    !why);
+        expect_true("RELU2 experts in paged groups, a pass gathered: its ring holds the waves" + rt,
+                    pass_gather_slots(l, M, r.ring_bytes) == slots);
+        if (!why) {
+          poison_all();
+          run_paged_pass_gather(l, r);
+          const ExpertRun p = result(rows);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: up = resident" + rt, p.u, res[size_t(rows)].u);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: relu2 = resident" + rt, p.a,
+                      res[size_t(rows)].a);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y,
+                      res[size_t(rows)].y);
+          // the plan in the ring's header: the copies, their experts in expert order, each pair's id (a copy's from
+          // E on)
+          int count = -1;
+          std::vector<int> order(static_cast<size_t>(E)), gids(static_cast<size_t>(M));
+          const uint8_t* at = r.ring;
+          CK(cuda_copy(&count, at, sizeof(int), cudaMemcpyDeviceToHost));
+          at += checkpoint_align(sizeof(int));
+          CK(cuda_copy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
+          at += checkpoint_align(order.size() * sizeof(int));
+          CK(cuda_copy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
+          bool plan = count == int(cold.size());
+          for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
+          for (int q = 0; plan && q < M; ++q) {
+            const int e = eidx[size_t(q)], gid = gids[size_t(q)];
+            plan = resident[size_t(e)] ? gid == e : gid >= E && gid - E < count && order[size_t(gid - E)] == e;
+          }
+          expect_true("pass_gather_plan: " + std::to_string(count) + " copies of " + std::to_string(cold.size()) +
+                          " cold experts routed to" + rt,
+                      plan && count > 0);
         }
-        expect_true("pass_gather_plan: " + std::to_string(count) + " copies of " + std::to_string(cold.size()) +
-                        " cold experts routed to" + rt,
-                    plan && count > 0);
+        CK(cudaFree(r.ring));
       }
-      CK(cudaFree(r.ring));
     }
+    msc.mxfp4_passes = false;
     // refused: a ring of no whole copy; a round's rows (not the prompt MMQ kernel's); every expert on the device
     r.ring_bytes = ring_for(1) - 1;
     r.ring = dev<uint8_t>(r.ring_bytes);
@@ -1819,8 +1882,10 @@ void relu2_bf16_experts_case(int H, int I) {
 // tables, its plan checked; refused for a ring of no copy, a round's rows and no cold expert); gathered rounds (a
 // decode round that copies its cold experts: gather_plan, gather_copy_grouped's copies in one buffer, gate|up's then
 // down's, the grouped GEMMs in place over every expert and a bank on the copies, moe_sum_slots) of 1, 4 and 8 rows,
-// every cold expert of the round copied, then one alone (the others read in place from host memory).  Then bf16 rows
-// (bind's bf16 experts).
+// every cold expert of the round copied, then one alone (the others read in place from host memory).  A pass of 40 with
+// MXFP4 blocks on the 8-bit pass kernel (MoeScratch::mxfp4_passes) too: against float64 and the prompt MMQ kernel's
+// bits, resident, on the group tables and gathered, its down GEMM's input from moe_act_rows, from swiglu_moe_q8 and, up
+// MXFP4 too, staged by the up GEMM (act8).  Then bf16 rows (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
   struct Types {
