@@ -90,10 +90,5 @@ GemmBlocksQ8LaunchInfo gemm_blocks_q8_last_launch();
 // A round (1..16 rows) on GGML block weights whose inputs are 8 bits (W.q8), on the rows blocks_stage left in the
 // launch's scratch (gemm_blocks_round.cu).
 void gemm_blocks_round_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L);
-// The same on a stack's n runs (2 or 3, their columns side by side in y) in one launch: whether it takes them (their
-// types compiled together, gemm_blocks_ops.h, and the first run's rules run it on dp4a), and the launch.
-bool gemm_blocks_round_q8_stack_takes(const BlockMat* W, int n, int rows, const Launch& L);
-void gemm_blocks_round_q8_stack(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
-                                const Launch& L);
 
 }  // namespace flyx::cuda

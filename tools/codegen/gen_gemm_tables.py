@@ -330,12 +330,6 @@ ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; th
 WARPS_TYPES = frozenset({"IQ2_S", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
 WARPS8_TYPES = frozenset({"IQ2_S", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K"})
 ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
-# The most rows of a round whose stack of runs of different types goes in one launch (gemm_blocks_round.cu
-# stack_cfg; kRoundStackRows): only those rounds' configurations are compiled with a stack's runs after the first.
-# Qwen3.8-27B UD-IQ3_XXS on an RTX 5070 Ti (stacks=0 against the default, 4 runs each way): 1 row +0.6%, 2 rows
-# +0.7% decode with the stack, 4 and 8 rows none (the side stream takes the narrow runs as well); the stacks of
-# rounds of 3 to 16 rows were 55 of the 70 MB (uncompressed, sm_80/89/120) of the stack kernels' code.
-ROUND_STACK_ROWS = 2
 
 
 def round_key(d: dict) -> tuple:
@@ -1342,7 +1336,6 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
     dt_idx = {dt: i for i, dt in enumerate(GGML_TYPES)}
     n_b, n_dt = len(ARCH_BUCKETS), len(GGML_TYPES)
     round_dp4a = [[0] * n_dt for _ in range(n_b)]
-    round_stack = [[0] * n_dt for _ in range(n_b)]
     round_glu = [[0] * n_dt for _ in range(n_b)]
     round_tc = [[0] * n_dt for _ in range(n_b)]
     blocks_q8 = [[0] * n_dt for _ in range(n_b)]
@@ -1415,8 +1408,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                             if (not types or dt in types) and lo <= rows <= hi and n <= nmax:
                                 blocks_q8[bi][di] |= 1 << cfg
                                 break
-        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
-        # in rounds of at most ROUND_STACK_ROWS rows)
+        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128)
         # The GPU whose own table holds a list takes its first rule that matches; another GPU that takes the list (its
         # table inherits it, or it runs the table as its architecture's) the first that is not the own GPU's (own).
         lists = [resolve(sid, "blocks_round") for sid in bskus]
@@ -1431,8 +1423,6 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
                                     r_cfg, _, _, _, s_cfg, p_cfg = c.rounds[cfg]
-                                    if 2048 < n <= 65536 and s_cfg != 2 and rows <= ROUND_STACK_ROWS:
-                                        round_stack[bi][di] |= 1 << cfg
                                     if rows == 1 and n >= 128 and s_cfg != 2 and p_cfg == 1 and r_cfg <= 4:
                                         round_glu[bi][di] |= 1 << cfg
                                 elif eng == 1:
@@ -1492,7 +1482,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                     moe_down[bi][band][di] |= 1 << cfg
                                 break
     return {
-        "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
+        "round_dp4a": round_dp4a, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
         "bf16": bf16_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe, "moe_down": moe_down,
         "moe_down_half": moe_down_half,
@@ -1592,12 +1582,10 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                ", ".join(i8_rules(rs) for rs in i8_by_sku) + "};")
     out.append(f"inline constexpr int kSkuCount = {len(skus)};")
     def emit_table(struct_name, fields, array_name, entries, *, qual="constexpr", empty=None, count=None,
-                   struct_comment="", array_comment=None):
+                   struct_comment=""):
         if fields is not None:
             suffix = f"  // {struct_comment}" if struct_comment else ""
             out.append(f"struct {struct_name} {{ {fields}; }};{suffix}")
-        if array_comment:
-            out.append(array_comment)
         out.append(f"inline {qual} {struct_name} {array_name}[] = {{")
         out.extend(f"    {{{', '.join(str(v) for v in r)}}}," for r in entries)
         if not entries and empty is not None:
@@ -1687,8 +1675,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
     out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.  own 1: the GPU's own")
     out.append("// (own = true), which a GPU takes only where sku is its own table (own_table).")
     emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel, own", "kBlocksRound",
-               typed_rows("blocks_round"),
-               array_comment="// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
+               typed_rows("blocks_round"))
     out.append("// MoE layers' packed expert dp4a GEMMs: the original tiles' configuration (FLYX_MOE_DP4A), every type's;")
     out.append("// the fused gate|up GEMM's rules: block type (-1: every type no rule names), passes of lo..hi rows, the")
     out.append("// first rule that matches.")
@@ -1755,9 +1742,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
             out.append("    {" + ", ".join(f"{v:#x}u" for v in row) + "},")
         out.append("};")
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
-    out.append(f"// The most rows of a round whose stack of runs goes in one launch (ROUND_STACK_ROWS; kReachRoundStack's).")
-    out.append(f"inline constexpr int kRoundStackRows = {ROUND_STACK_ROWS};")
-    emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
     # kReachRoundTc bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8
     # 9:split1_16 10:warps8_8 11:warps8_16 12:split_wide (ROUND_WIDE_TC_BIT, a wide round's 17 to 32 rows)

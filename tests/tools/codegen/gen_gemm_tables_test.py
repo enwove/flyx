@@ -1958,32 +1958,6 @@ if every_t and built_t and blackwell_t:
           gen.parse_built_archs("all-major") is None and gen.parse_built_archs("") is None,
           "FLYX_CUDA_ARCHS parses to compute capabilities, or unknown")
 
-# A stack's runs after the first share a launch only in rounds of at most kRoundStackRows rows: the configurations of
-# wider rounds are compiled alone, not with a stack's runs.
-STACK_ROWS = """
-sku = "a"
-architectures = ["12.0"]
-[rules]
-blocks_round = [
-  { rows = [1, 1], columns = 1, ahead = 2 },
-  { rows = [2, 2], columns = 1, ahead = 0 },
-  { rows = [3, 4], columns = 2, ahead = 0 },
-  { rows = [5, 8], columns = 2, ahead = 2 },
-  { rows = [9, 16], tensor_cores = "rows" },
-]
-"""
-stack_t, err = generate({"a": STACK_ROWS})
-check(stack_t is not None, "a table of round rules generates", err)
-if stack_t:
-    cfg = lambda r, c, u: 1 << int(re.search(r"X\((\d+), %d, %d, %d, 8, 0, 1\)" % (r, c, u), stack_t).group(1))
-    narrow, wide = cfg(1, 1, 2) | cfg(2, 1, 0), cfg(4, 2, 0) | cfg(8, 2, 2)
-    dp4a, stack = reach_mat(stack_t, "kReachRoundDp4a")[5], reach_mat(stack_t, "kReachRoundStack")[5]
-    check(f"kRoundStackRows = {gen.ROUND_STACK_ROWS};" in stack_t and gen.ROUND_STACK_ROWS == 2,
-          "the stacks' most rows are emitted")
-    check(all(m & (narrow | wide) == narrow | wide for m in dp4a), "every configuration is compiled for rounds", dp4a)
-    check(all(m & narrow == narrow and not m & wide for m in stack), "only the 1..2-row ones with a stack's runs",
-          stack)
-
 # WarpsType<F> parity and IQ2_S/IQ2_XS/IQ3_XXS/IQ3_S warps/warps8 rules (PR #515), plus 9-12 / 13-16 / 9-16 dp4a
 # rules emitted by `cuda_bench tune blocks_round`.
 with open(os.path.join(ROOT, "backends/cuda/kernels/gemm_blocks_round_impl.cuh"), encoding="utf-8") as f:

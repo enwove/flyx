@@ -15,7 +15,6 @@
 // meanwhile (a block of threads that fills an SM's shared memory alone ran
 // at the speed of its waits, whatever its instructions).
 #include <algorithm>
-#include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -628,54 +627,18 @@ bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y,
   return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K, tma_runs, L.st);
 }
 
-// The runs in launches: alone, or two or three neighbours in one where a round's launch takes them.  The fewest
-// launches; of those, the one whose narrowest launch is widest (a narrow run is the costly one alone: GDN qkv, z,
-// b|a as qkv alone, then z with b|a, rather than qkv with z, then b|a alone).
+// A launch a run.  A round's narrow ones go beside its wide ones, on the side stream: alone after a wide launch the
+// GDN's b|a, 96 columns, added 9.3 us a layer to a 10-row round.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                              const Launch& L, const float* bias) {
-  struct Plan {
-    int launches = 0, narrowest = 0, take = 1;  // the runs from i on; take: how many its first launch takes
+  auto launch = [&](bool narrow, bool wide, const Launch& on) {  // the runs of these widths
+    for (int i = 0, n0 = 0; i < n; n0 += W[i].rows, ++i)
+      if (W[i].rows <= kSideColumns ? narrow : wide)
+        gemm_blocks_staged(W[i], K, y + n0, ldy, rows, accumulate, on, bias ? bias + n0 : nullptr);
   };
-  std::vector<Plan> plan(size_t(n) + 1);
-  plan[size_t(n)].narrowest = INT_MAX;
-  for (int i = n - 1; i >= 0; --i) {
-    int columns = 0;
-    for (int take = 1; take <= 3 && i + take <= n; ++take) {
-      columns += W[i + take - 1].rows;
-      if (take > 1 && !(opts(L).stacks && gemm_blocks_round_q8_stack_takes(W + i, take, rows, L))) continue;
-      const Plan& rest = plan[size_t(i + take)];
-      const Plan p{rest.launches + 1, std::min(columns, rest.narrowest), take};
-      Plan& best = plan[size_t(i)];
-      if (best.launches == 0 || p.launches < best.launches ||
-          (p.launches == best.launches && p.narrowest > best.narrowest))
-        best = p;
-    }
-  }
-  struct Go {
-    int i, take, n0, columns;
-  };
-  std::vector<Go> go;
-  for (int i = 0, n0 = 0; i < n; i += plan[size_t(i)].take) {
-    Go g{i, plan[size_t(i)].take, n0, 0};
-    for (int j = i; j < i + g.take; ++j) g.columns += W[j].rows;
-    n0 += g.columns;
-    go.push_back(g);
-  }
-  auto launch = [&](const Go& g, const Launch& on) {
-    const float* b = bias ? bias + g.n0 : nullptr;
-    if (g.take == 1) return gemm_blocks_staged(W[g.i], K, y + g.n0, ldy, rows, accumulate, on, b);
-    gemm_blocks_round_q8_stack(W + g.i, g.take, K, y + g.n0, ldy, rows, accumulate, on);
-    if (b) add_bias(y + g.n0, ldy, b, rows, g.columns, on.st);
-  };
-  // A round's narrow launches beside its wide ones, on the side stream: alone after a wide launch (the split kernel
-  // takes no stack) the GDN's b|a, 96 columns, added 9.3 us a layer to a 10-row round.
-  int narrow = 0;
-  for (const Go& g : go) narrow += g.columns <= kSideColumns;
-  if (!(L.side && L.side->st && !L.glu && opts(L).side_stream && rows <= 16 && narrow > 0 &&
-        narrow < int(go.size()))) {
-    for (const Go& g : go) launch(g, L);
-    return;
-  }
+  const auto narrow = std::count_if(W, W + n, [](const BlockMat& w) { return w.rows <= kSideColumns; });
+  if (!(L.side && L.side->st && !L.glu && opts(L).side_stream && rows <= 16 && narrow > 0 && narrow < n))
+    return launch(true, true, L);
   const Scratch beside = side_scratch(scratch(L));
   Launch on = L;
   on.st = L.side->st;
@@ -684,13 +647,11 @@ void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy,
   if (cudaEventRecord(L.side->fork, L.st) != cudaSuccess || cudaStreamWaitEvent(on.st, L.side->fork, 0) != cudaSuccess)
     throw std::runtime_error(std::string("flyx-cuda: a fork onto the side stream: ") +
                              cudaGetErrorString(cudaGetLastError()));
-  for (const Go& g : go)
-    if (g.columns <= kSideColumns) launch(g, on);
+  launch(true, false, on);
   if (cudaEventRecord(L.side->join, on.st) != cudaSuccess)
     throw std::runtime_error(std::string("flyx-cuda: a join from the side stream: ") +
                              cudaGetErrorString(cudaGetLastError()));
-  for (const Go& g : go)
-    if (g.columns > kSideColumns) launch(g, L);
+  launch(false, true, L);
   if (cudaStreamWaitEvent(L.st, L.side->join, 0) != cudaSuccess)
     throw std::runtime_error(std::string("flyx-cuda: a join from the side stream: ") +
                              cudaGetErrorString(cudaGetLastError()));

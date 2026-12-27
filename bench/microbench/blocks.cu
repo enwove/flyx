@@ -864,12 +864,10 @@ void bench_glu(int argc, char** argv) {
   if (!same) std::exit(1);
 }
 
-// A stack of projections of one input (rows of different block types side by side) on the rows staged once, as the
-// engine runs it (regions/linear.cpp gemm_packed: gemm_blocks_staged_runs): cuda_bench stack ROWS K TYPE:N [TYPE:N
-// ...].  us for each run alone; for the stack a launch a run (KernelOptions::stacks off), what the runs after the
+// A stack of projections of one input (rows of different block types side by side) on the rows staged once, a launch a
+// run: cuda_bench stack ROWS K TYPE:N [TYPE:N ...].  us for each run alone, for the stack, and what the runs after the
 // first add to it against what their bytes take at the first run's rate (one launch for the whole stack could cost no
-// less); and the stack as the engine runs it, with a run and the next in one launch where that pair is compiled,
-// whose outputs it checks against the first's, bit for bit.
+// less).
 void bench_stack(int argc, char** argv) {
   struct Run {
     const BlockType* t = nullptr;
@@ -915,26 +913,6 @@ void bench_stack(int argc, char** argv) {
     b.q8 = true;
     gemm_blocks_staged(b, K, y + n0, ldy, rows, false, L);
   };
-  std::vector<BlockMat> mats(runs.size());
-  auto engine = [&] {
-    for (size_t r = 0; r < runs.size(); ++r) {
-      mats[r] = runs[r].w[i % runs[r].w.size()];
-      mats[r].q8 = true;
-    }
-    gemm_blocks_staged_runs(mats.data(), int(mats.size()), K, y, ldy, rows, false, L);
-    ++i;
-  };
-  auto outputs = [&](bool stacks) {  // the first copies' outputs
-    g_bench_opts.stacks = stacks;
-    CK(cudaMemset(y, 0xFF, size_t(rows) * ldy * 4));
-    i = 0;
-    engine();
-    std::vector<float> out(size_t(rows) * ldy);
-    CK(cudaMemcpy(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost));
-    return out;
-  };
-  const std::vector<float> apart = outputs(false), merged_out = outputs(true);
-  const bool same = std::memcmp(apart.data(), merged_out.data(), apart.size() * 4) == 0;
   std::vector<double> alone;
   for (size_t r = 0; r < runs.size(); ++r) {
     auto run = [&] {
@@ -954,9 +932,6 @@ void bench_stack(int argc, char** argv) {
   };
   for (int k = 0; k < 20; ++k) stack();
   const double together = time_ms(stack, 40) * 1e3;
-  g_bench_opts.stacks = true;
-  for (int k = 0; k < 20; ++k) engine();
-  const double merged = time_ms(engine, 40) * 1e3;
   size_t rest = 0;
   double sum = 0;
   for (size_t r = 0; r < runs.size(); ++r) {
@@ -967,9 +942,7 @@ void bench_stack(int argc, char** argv) {
   }
   const double at_first = rest / (runs[0].bytes / alone[0]);
   std::printf("stack, %d rows, K %d: %.2f us (alone, summed: %.2f); the runs after the first add %.2f us, their bytes "
-              "at the first's rate %.2f; as the engine runs it %.2f us (%s bits)\n", rows, K, together, sum,
-              together - alone[0], at_first, merged, same ? "the same" : "OTHER");
-  if (!same) std::exit(1);
+              "at the first's rate %.2f\n", rows, K, together, sum, together - alone[0], at_first);
 }
 
 // A group's runs in one round launch (gemm_blocks_round_group):

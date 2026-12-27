@@ -37,7 +37,7 @@ constexpr int kRoundParts[] = {
     FLYX_BLOCKS_ROUND(X)
 #undef X
 };
-// Whether a configuration's rows go through shared memory a window of K at a time (one run a launch, no stack).
+// Whether a configuration's rows go through shared memory a window of K at a time (one run a launch).
 constexpr bool kRoundWindows[] = {
 #define X(i, R, C, U, NW, S, P) S == 2,
     FLYX_BLOCKS_ROUND(X)
@@ -76,39 +76,6 @@ RoundWideFn round_wide_ops(int dtype) {
                                     round_wide_ops_iq_high})
     if (const RoundWideFn launch = group(dtype)) return launch;
   return nullptr;
-}
-
-// The launcher of a stack's n runs of these types in one launch; nullptr where they are not compiled together.
-RoundStackFn round_stack_ops(const int* dtype, int n) {
-  for (RoundStackFn (*group)(const int*, int) : {round_stack_ops_legacy, round_stack_ops_k, round_stack_ops_iq_low,
-                                                  round_stack_ops_iq_high})
-    if (const RoundStackFn launch = group(dtype, n)) return launch;
-  return nullptr;
-}
-
-// The widest run after the first that a launch takes: those are taken a column a turn, and a wide one loses what its
-// own configuration shares among a warp's columns (a row's values loaded once for them): the GDN's z (6144 columns)
-// after qkv, of another type, went 19.1 -> 20.2 us at 1 row and 30.3 -> 33.9 at 8 on the 27B's 2-bit file, where
-// attention's k and v (1024 columns each) after q went 22.1 -> 14.0 and 40.2 -> 24.0.
-constexpr int kStackNextColumns = 2048;
-
-// A stack's n runs in one launch: its launcher and the first run's dp4a configuration by the rules (the first run's
-// columns go as they would alone); -1 where the types are not compiled together, the round has more rows than
-// stacks are compiled for (tables::kRoundStackRows: in wider rounds the side stream takes the narrow runs as well),
-// a run after the first is wider than kStackNextColumns, or the rules run the first run on the tensor cores.
-int stack_cfg(const BlockMat* W, int n, int rows, const Launch& L, RoundStackFn* launch) {
-  if (n < 2 || n > 3 || rows < 1 || rows > tables::kRoundStackRows || L.glu || W[0].rows <= 2048 ||
-      W[0].rows > 65536)
-    return -1;
-  int dtype[3];
-  for (int i = 0; i < n; ++i) {
-    if (!W[i].q8 || (i > 0 && W[i].rows > kStackNextColumns)) return -1;
-    dtype[i] = W[i].dtype;
-  }
-  *launch = round_stack_ops(dtype, n);
-  if (!*launch) return -1;
-  const tables::BlocksRoundRule& rule = launch_round_rule(L, W[0].dtype, W[0].rows, rows);
-  return rule.kernel == 0 && !kRoundWindows[rule.cfg] ? rule.cfg : -1;
 }
 
 // A round's kernel: 0 dp4a, 1 the tensor cores with the rows in the MMA's first operand, 2 with the columns there
@@ -290,22 +257,6 @@ bool gemm_blocks_round_kernel_compiled(int dtype, int kernel, int rows) {
 #endif
 }
 
-bool gemm_blocks_round_q8_stack_takes(const BlockMat* W, int n, int rows, const Launch& L) {
-  RoundStackFn launch = nullptr;
-  return stack_cfg(W, n, rows, L, &launch) >= 0;
-}
-
-void gemm_blocks_round_q8_stack(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
-                                const Launch& L) {
-  RoundStackFn launch = nullptr;
-  const int cfg = stack_cfg(W, n, rows, L, &launch);
-  if (cfg < 0 || K % 32 || !launch(cfg, W, K, y, ldy, rows, accumulate, L)) {
-    std::fprintf(stderr, "flyx-cuda: a stack of %d runs that one round launch does not take (rows %d, K %d)\n", n,
-                 rows, K);
-    std::abort();
-  }
-}
-
 bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, const Launch& L) {
   // One row (decoding): a group a block lost to the GEMM and k_swiglu apart at 3 and 4 rows for most block types and
   // at 2 for some (Q6_K 2 rows 106.7 against 95.9 us), and drafted rounds of 2 to 4 rows lost 1-2.5% on the 27B;
@@ -317,8 +268,7 @@ bool gemm_blocks_round_glu_takes(const BlockMat* W, int n, int rows, int I, cons
   if (I / 32 < device_sm_count()) return false;
   int columns = 0;
   for (int i = 0; i < n; ++i) {
-    // a run after the first that could share a launch with the one before (gemm_blocks_staged_runs): none
-    if (!W[i].q8 || (i > 0 && W[i].rows <= kStackNextColumns)) return false;
+    if (!W[i].q8) return false;
     const tables::BlocksRoundRule& r = launch_round_rule(L, W[i].dtype, W[i].rows, rows);
     if (r.kernel != 0 || kRoundWindows[r.cfg] || kRoundParts[r.cfg] != 1 || kRoundRows[r.cfg] > kRoundGluRows ||
         rows > kRoundRows[r.cfg])
@@ -448,23 +398,6 @@ bool gemm_blocks_round_group_split(bool columns, const RoundGroupRun* runs, int 
   for (int i = 1; i < n; ++i)
     if (runs[i].W.dtype != runs[0].W.dtype) return false;
   return launch(kernel, -1, runs, n, inputs, K, rows, L, asked);
-}
-
-bool gemm_blocks_round_stack_compiled(const int* dtype, int n) {
-  return n >= 2 && n <= 3 && round_stack_ops(dtype, n) != nullptr;
-}
-
-bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, float* y, int ldy, int rows,
-                                    bool accumulate, const Launch& L) {
-  if (rows < 1 || rows > 16 || K % 32 || cfg < 0 || cfg >= FLYX_BLOCKS_ROUND_COUNT || rows > kRoundRows[cfg]) {
-    std::fprintf(stderr, "flyx-cuda: a round on a stack takes 1..16 rows (at most the configuration's) and K %% 32 "
-                         "== 0 (rows %d, K %d, configuration %d)\n", rows, K, cfg);
-    std::abort();
-  }
-  int dtype[3] = {0, 0, 0};
-  for (int i = 0; i < n && i < 3; ++i) dtype[i] = W[i].dtype;
-  const RoundStackFn launch = n >= 2 && n <= 3 ? round_stack_ops(dtype, n) : nullptr;
-  return launch && launch(cfg, W, K, y, ldy, rows, accumulate, L);
 }
 
 }  // namespace flyx::cuda

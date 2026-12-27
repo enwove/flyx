@@ -53,27 +53,6 @@ bool round_warps_k(int dtype);
 bool round_warps_iq_low(int dtype);
 bool round_warps_iq_high(int dtype);
 
-// A stack's n runs (2 or 3, the first of the group's types dtype[0]) in one launch of the dp4a kernel in the first
-// run's configuration cfg (false, nothing run: a configuration no rule gives that type, not compiled for stacks);
-// nullptr for types not compiled together.  A stack's projections share their input but not always their type (a
-// GGUF file picks one per tensor), and each run of one type was a launch of its own: a narrow run cost a launch's
-// whole latency for a few columns, the 27B's GDN b|a (96 columns of Q8_0 after the in-projection's other 16384) 2.6
-// us at 1 row, 5.4 at 4, 10.2 at 8, where its bytes take 0.3, the 2-bit file's attention k and v (1024 columns each,
-// of other types than q) 3 to 14 us a layer (`cuda_bench stack`). Compiled:
-// every type then Q8_0 (which GGUF files keep for small projections: GDN b and a, attention k and
-// v), and the attention stacks of other types the 27B's files have; the runs after the first are narrow ones
-// (gemm_blocks_round.cu: kStackNextColumns).  Two wide runs gain little or lose (the 27B's gate and up of different
-// types: the second launch costs only its bytes; GDN qkv then z: z a column a turn is slower).  Only rounds of up to
-// tables::kRoundStackRows rows (2) take them: with the narrow runs on the side stream, the 27B's UD-IQ3_XXS decoded
-// 0.6% faster with stacks at 1 row and 0.7% at 2, and no faster at 4 or 8 (gen_gemm_tables.py ROUND_STACK_ROWS), so
-// the configurations of wider rounds are not compiled with a stack's runs.
-using RoundStackFn = bool (*)(int cfg, const BlockMat* W, int K, float* y, int ldy, int rows, bool accumulate,
-                              const Launch& L);
-RoundStackFn round_stack_ops_legacy(const int* dtype, int n);
-RoundStackFn round_stack_ops_k(const int* dtype, int n);
-RoundStackFn round_stack_ops_iq_low(const int* dtype, int n);
-RoundStackFn round_stack_ops_iq_high(const int* dtype, int n);
-
 // A group's runs of one type in one launch (gemm_blocks_round_group; gemm_blocks_round_group.cu): kernel 0 dp4a in
 // configuration cfg, 3 the streams split among blocks, 4 the same with the columns in the MMA's first operand (up to
 // 8 rows).  false: nothing run (a configuration in windows or not compiled for the type, a split launch without

@@ -41,11 +41,9 @@ void blocks_stage(const float* x, int ldx, int K, int rows, const Launch& L, boo
 void blocks_stage_presplit(int K, int rows, const Launch& L, bool q8 = false);
 void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L,
                         const float* bias = nullptr);
-// A stack's n runs on the same staged rows, their columns side by side in y: a launch a run, or in rounds two or three
-// neighbouring runs in one where their types are compiled together (gemm_blocks_ops.h) and the first run's rules run
-// it on dp4a (KernelOptions::stacks): the fewest launches.  In a round with a side stream (Launch::side,
-// KernelOptions::side_stream), launches of up to kSideColumns columns go there, beside the wider ones.  The same bits
-// either way.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
+// A stack's n runs on the same staged rows, their columns side by side in y, a launch a run.  In a round with a side
+// stream (Launch::side, KernelOptions::side_stream) the runs of up to kSideColumns columns go there, beside the wider
+// ones: the same bits.  bias: the stack's columns' (or null), as gemm_blocks_staged adds it.
 void gemm_blocks_staged_runs(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                              const Launch& L, const float* bias = nullptr);
 // Whether a round of `rows` rows on a gate|up stack (runs W[0..n-1], 2 I columns) writes its GLU as well
@@ -155,12 +153,6 @@ void gemm_blocks_round_q8_cfg(int cfg, const BlockMat& W, int K, float* y, int l
 bool gemm_blocks_round_cfg_compiled(int dtype, int cfg);
 bool gemm_blocks_round_kernel_compiled(int dtype, int kernel, int rows);
 bool gemm_blocks_round_glu_compiled(int dtype, int cfg);
-// A stack's n runs (2 or 3; their columns side by side in y) in one launch, the first run in configuration cfg;
-// false, and nothing run, where their types are not compiled together (gemm_blocks_round_stack_compiled) or cfg not
-// for stacks (only the configurations a rule gives the first run's type are).
-bool gemm_blocks_round_stack_compiled(const int* dtype, int n);
-bool gemm_blocks_round_q8_stack_cfg(int cfg, const BlockMat* W, int n, int K, float* y, int ldy, int rows,
-                                    bool accumulate, const Launch& L);
 int gemm_blocks_round_default(int tuning, int own, int dtype, int N, int rows);
 int gemm_blocks_round_default_kernel(int tuning, int own, int dtype, int N, int rows);
 // A round's GEMMs on several weights of one block type in one launch: run i's columns

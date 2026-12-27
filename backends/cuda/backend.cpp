@@ -641,7 +641,6 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_flag_opt("gdn_round", &KernelOptions::gdn_round),
       kernel_flag_opt("gdn_round_cluster", &KernelOptions::gdn_round_cluster),
-      kernel_flag_opt("stacks", &KernelOptions::stacks),
       kernel_flag_opt("round_glu", &KernelOptions::round_glu),
       {"moe_dp4a",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

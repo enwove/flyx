@@ -59,8 +59,6 @@ struct KernelOptions {
   bool gdn_round_cluster = true;  // ... that kernel in clusters of blocks on sm_90 and later (false: one CTA a head,
                                   // k_gdn_round_nocluster, the only one below sm_90, whose code alone has it in a
                                   // release build: a round there takes the kernels of gdn_round=0; the same bits)
-  bool stacks = true;         // a stack's run and the next of another block type in one round launch where compiled
-                              // (gemm_blocks_staged_runs)
   bool round_glu = true;      // a round's GLU, act(gate) up, in its dp4a gate|up GEMM (gemm_blocks_round_glu_takes)
                               // or its NVFP4 one of 1..16 rows (gemm_fp4_glu_takes): the same bits
   int moe_tc = -1;            // measurement: bf16 experts' prefill GEMMs on this of kMoeBf16PassConfigs (kTcConfigs

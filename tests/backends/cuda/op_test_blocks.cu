@@ -1279,105 +1279,6 @@ void test_blocks() {
 // The DFlash2 drafter's Q8_0 copy of its bf16 projections (quantize_q8_0): every code and scale as the
 // host computes them from the bf16 rows, laid out as blocks_pack lays out a GGUF's Q8_0 blocks; a block of zeros
 // takes d = 0 and codes 0.
-// A stack's runs in one round launch (gemm_blocks_ops.h: round_stack_ops_<group>): for every stack of two or three
-// types compiled together, every configuration of the dp4a kernel compiled for it, at the rows it holds, gives each
-// run's columns the bits of the run alone; so does a stack as the engine runs it (a run before the stack's), and
-// accumulating.
-void test_blocks_round_stacks() {
-  std::printf("GGML block weights, a stack's runs in one round launch\n");
-  seed("blocks round stacks");
-  const int K = 11 * 256, R = 16, widths[3] = {70, 37, 29};  // every run ends in a warp's columns past N
-  const int ld = 70 + 37 + 29 + 70;                         // room for a run before the stack
-  const Vec x = randv(size_t(R) * K), y0 = randv(size_t(R) * ld);
-  float* dx = up(x);
-  float* dy = dev<float>(size_t(R) * ld);
-  auto fill = [&](int rows, bool accumulate) {
-    if (accumulate)
-      CK(cuda_copy(dy, std::vector<float>(y0.begin(), y0.begin() + size_t(rows) * ld).data(), size_t(rows) * ld * 4,
-                   cudaMemcpyHostToDevice));
-    else CK(cudaMemset(dy, 0xFF, size_t(rows) * ld * 4));
-    blocks_stage(dx, K, K, rows, TL, true);
-  };
-  auto same_rows = [&](const Vec& got, const Vec& want, int columns, bool accumulate) {
-    for (size_t i = 0; i < want.size(); ++i) {
-      if (int(i % ld) < columns) {
-        if (!std::isfinite(got[i]) || got[i] != want[i]) return false;
-      } else if (accumulate) {
-        if (got[i] != float(y0[i]) || want[i] != float(y0[i])) return false;
-      } else if (!std::isnan(got[i]) || !std::isnan(want[i])) {
-        return false;  // neither launch may write a padding column
-      }
-    }
-    return true;
-  };
-  int stacks = 0;
-  const int nt = int(std::size(kBlockTypes));
-  for (int n : {2, 3})
-    for (int code = 0; code < (n == 2 ? nt * nt : nt * nt * nt); ++code) {
-      const BlockType* t[3] = {&kBlockTypes[code % nt], &kBlockTypes[code / nt % nt], &kBlockTypes[code / nt / nt % nt]};
-      const int dtype[3] = {t[0]->dtype, t[1]->dtype, t[2]->dtype};
-      if (!gemm_blocks_round_stack_compiled(dtype, n)) continue;
-      ++stacks;
-      BlockMat W[4];  // the stack's runs, then (W[n]) the first again, the run before it in the engine's stack
-      for (int r = 0; r <= n; ++r) {
-        const BlockType& bt = *t[r < n ? r : 0];
-        W[r] = up_blocks(bt.dtype, random_blocks(bt, size_t(widths[r < n ? r : 0]) * K / flyx_block_values(bt.dtype)),
-                         widths[r < n ? r : 0]);
-        W[r].q8 = true;
-      }
-      int cols = 0;
-      for (int r = 0; r < n; ++r) cols += W[r].rows;
-      std::string tag;
-      for (int r = 0; r < n; ++r) tag += std::string(r ? " then " : "") + t[r]->name;
-      tag += ": ";
-      auto alone = [&](const BlockMat* runs, int count, int rows, bool accumulate) {  // a launch a run
-        fill(rows, accumulate);
-        for (int r = 0, n0 = 0; r < count; n0 += runs[r].rows, ++r)
-          gemm_blocks_staged(runs[r], K, dy + n0, ld, rows, accumulate, TL);
-        CK(cudaGetLastError());
-        return down(dy, size_t(rows) * ld);
-      };
-      bool same = true;
-      int ran = 0;
-      for (int rows : {1, 2, 3, 5, 8, 9, 16}) {
-        const Vec want = alone(W, n, rows, false);
-        for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
-          if (rows > kBlocksRoundConfigs[c].rows) continue;
-          fill(rows, false);
-          if (!gemm_blocks_round_q8_stack_cfg(c, W, n, K, dy, ld, rows, false, TL)) continue;
-          CK(cudaGetLastError());
-          ++ran;
-          same = same && same_rows(down(dy, size_t(rows) * ld), want, cols, false);
-        }
-      }
-      same = same && ran > 0;
-      std::printf("  %-4s %severy configuration compiled for it (%d launches) gives the bits of a launch a run\n",
-                  same ? "ok" : "FAIL", tag.c_str(), ran);
-      g_fail += !same;
-      BlockMat engine[4] = {W[n]};  // the first type's run, then the stack
-      for (int r = 0; r < n; ++r) engine[r + 1] = W[r];
-      for (bool accumulate : {false, true})
-        for (int rows : {1, 4, 8}) {
-          const Vec want = alone(engine, n + 1, rows, accumulate);
-          fill(rows, accumulate);
-          gemm_blocks_staged_runs(engine, n + 1, K, dy, ld, rows, accumulate, TL);
-          CK(cudaGetLastError());
-          const bool match = same_rows(down(dy, size_t(rows) * ld), want, W[n].rows + cols, accumulate);
-          std::printf("  %-4s %safter a run of the first type, as the engine runs it, %d rows%s\n",
-                      match ? "ok" : "FAIL", tag.c_str(), rows, accumulate ? ", accumulating" : "");
-          g_fail += !match;
-        }
-      for (int r = 0; r <= n; ++r) {
-        CK(cudaFree(const_cast<uint8_t*>(W[r].data)));
-        CK(cudaFree(const_cast<uint16_t*>(W[r].scales)));
-      }
-    }
-  std::printf("  %-4s stacks compiled: %d\n", stacks ? "ok" : "FAIL", stacks);
-  g_fail += !stacks;
-  CK(cudaFree(dx));
-  CK(cudaFree(dy));
-}
-
 // A round's GLU in its gate|up GEMM (Launch::glu): the 8-bit rows swiglu_split leaves, bit for bit (integers,
 // scales, sums), and the gate|up rows as without it, from every dp4a configuration compiled with the GLU that holds
 // the round's rows, the gate and up of one type (one run, one launch) or of two (a launch each); and as the engine
@@ -1388,7 +1289,7 @@ void test_blocks_round_glu() {
   int dev_id = 0, sm_count = 0;
   CK(cudaGetDevice(&dev_id));
   CK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev_id));
-  // Wide I fills all device SMs (I / 32 >= sm_count) and exceeds 2048 so up is never stacked after gate.
+  // Wide I fills all device SMs (I / 32 >= sm_count).
   const int K = 4 * 256, I = std::max(2560, ((sm_count + 1) / 2) * 64), ld = 2 * I + 64;
   const Scratch& sc = *TL.scratch;
   const Vec x = randv(size_t(16) * K);
@@ -1501,20 +1402,28 @@ void test_blocks_round_glu() {
     }
   }
 
-  // Narrow intermediate (I = 640, e.g. Flash-Next shared expert): gemm_blocks_round_glu_takes rejects when
-  // I / 32 < sm_count, and the fused RoundGlu vs unfused gemm_blocks_staged_runs + swiglu_split paths remain
-  // bit-identical.
+  // Narrow intermediates (I = 640, e.g. Flash-Next's shared expert; 2048 with the gate and up of two types, which a
+  // GPU of at most 64 SMs runs fused): gemm_blocks_round_glu_takes rejects when I / 32 < sm_count, and the fused
+  // RoundGlu vs unfused gemm_blocks_staged_runs + swiglu_split paths remain bit-identical.
   {
-    const int I_narrow = 640;
-    for (const int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_Q4_K}) {
-      const BlockType& bt = block_type(dt);
-      BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(2) * I_narrow * K / flyx_block_values(bt.dtype)),
-                             2 * I_narrow);
-      W.q8 = true;
-      const bool takes = gemm_blocks_round_glu_takes(&W, 1, 1, I_narrow, TL);
+    const struct {
+      int I, gate, up;
+    } narrow[] = {{640, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ1_S},
+                  {640, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q4_K},
+                  {2048, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_S}};
+    for (const auto& [I_narrow, gate, up_type] : narrow) {
+      const BlockType &bg = block_type(gate), &bu = block_type(up_type);
+      const int n = gate == up_type ? 1 : 2, N = 2 * I_narrow / n;
+      BlockMat W[2];
+      for (int r = 0; r < n; ++r) {
+        const BlockType& bt = r ? bu : bg;
+        W[r] = up_blocks(bt.dtype, random_blocks(bt, size_t(N) * K / flyx_block_values(bt.dtype)), N);
+        W[r].q8 = true;
+      }
+      const bool takes = gemm_blocks_round_glu_takes(W, n, 1, I_narrow, TL);
       const bool occ_ok = (I_narrow / 32 < sm_count) ? !takes : true;
       start(1, I_narrow);
-      gemm_blocks_staged_runs(&W, 1, K, dy, ld, 1, false, TL);
+      gemm_blocks_staged_runs(W, n, K, dy, ld, 1, false, TL);
       swiglu_split(dy, ld, I_narrow, 1, TL, true);
       CK(cudaGetLastError());
       const Bytes want = read(sc.q8, sc.q8_scale, sc.q8_sums, 1, I_narrow);
@@ -1525,19 +1434,23 @@ void test_blocks_round_glu() {
       int ran = 0;
       for (int c = 0; c < kBlocksRoundConfigCount; ++c) {
         const BlocksRoundConfig& k = kBlocksRoundConfigs[c];
-        if (k.rows > 4 || k.parts != 1 || k.staged == 2 || !gemm_blocks_round_glu_compiled(W.dtype, c)) continue;
+        if (k.rows > 4 || k.parts != 1 || k.staged == 2 || !gemm_blocks_round_glu_compiled(W[n - 1].dtype, c) ||
+            (n == 2 && !gemm_blocks_round_cfg_compiled(W[0].dtype, c)))
+          continue;
         start(1, I_narrow);
-        gemm_blocks_round_q8_cfg(c, W, K, dy, ld, 1, false, L);
+        for (int r = 0; r < n; ++r) gemm_blocks_round_q8_cfg(c, W[r], K, dy + r * N, ld, 1, false, L);
         CK(cudaGetLastError());
         ++ran;
         bit_ok = bit_ok && (read(sc.q8_glu, sc.q8_glu_scale, sc.q8_glu_sums, 1, I_narrow) == want);
       }
       const bool ok = occ_ok && bit_ok && ran > 0;
-      std::printf("  %-4s %s narrow I=%d occupancy (%s on %d SMs) & bit-identity (%d launches)\n",
-                  ok ? "ok" : "FAIL", bt.name, I_narrow, takes ? "fused" : "unfused", sm_count, ran);
+      std::printf("  %-4s %s gate, %s up, narrow I=%d occupancy (%s on %d SMs) & bit-identity (%d launches)\n",
+                  ok ? "ok" : "FAIL", bg.name, bu.name, I_narrow, takes ? "fused" : "unfused", sm_count, ran);
       g_fail += !ok;
-      CK(cudaFree(const_cast<uint8_t*>(W.data)));
-      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+      for (int r = 0; r < n; ++r) {
+        CK(cudaFree(const_cast<uint8_t*>(W[r].data)));
+        CK(cudaFree(const_cast<uint16_t*>(W[r].scales)));
+      }
     }
   }
   CK(cudaFree(dx));

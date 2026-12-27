@@ -320,7 +320,6 @@ void run_shard_blocks() {
   test_blocks_decode_once();
   test_blocks_decode_once_pdl();
   test_blocks_decode_once_glu();
-  test_blocks_round_stacks();
   test_blocks_round_glu();
   test_blocks_round_side();
   test_blocks_round_group();
