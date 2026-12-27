@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Zero-dependency build script that extracts the 7-language dashboard i18n tables and
-// rules from `../flyx-server/dashboard/i18n/`, deduplicates all strings into one static
+// Zero-dependency build script that extracts the 7-language console i18n tables and
+// rules from `i18n/`, deduplicates all strings into one static
 // UTF-8 pool, compiles all regex rules into Thompson NFA bytecode with literal anchors,
 // and folds arrow-function rules into generated Rust match arms.
 
@@ -23,12 +23,7 @@ const EXPECTED_PARAS: &[&str] = &[
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
-    let i18n_dir = Path::new(&manifest_dir)
-        .parent()
-        .expect("apps dir")
-        .join("flyx-server")
-        .join("dashboard")
-        .join("i18n");
+    let i18n_dir = Path::new(&manifest_dir).join("i18n");
 
     println!("cargo::rerun-if-changed=build.rs");
     println!(

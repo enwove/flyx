@@ -79,7 +79,7 @@ pub fn endpoint_path(api: &str) -> &'static str {
     }
 }
 
-/// Short API display name matching `dashboard/pages/requests.js::apiName`.
+/// Short API display name for the requests table.
 pub fn api_short_name(api: &str) -> &str {
     match api {
         "completions" => "text",
@@ -88,7 +88,7 @@ pub fn api_short_name(api: &str) -> &str {
     }
 }
 
-/// Human-readable status label matching `dashboard/lib/ui.js::statusName`.
+/// Human-readable request status label.
 pub fn status_label(status: &str, cancel_reason: Option<&str>) -> &'static str {
     match status {
         "stop" => "Done",
@@ -151,7 +151,7 @@ fn value_parts_text(v: &Value) -> String {
 }
 
 /// Normalizes Chat Completions, Messages, Responses, and Completions request payloads
-/// into ordered conversation steps, matching `dashboard/components/conversation.js::stepsOf`.
+/// into ordered conversation steps.
 pub fn steps_of(entry: &RequestLogEntry) -> Vec<ConversationStep> {
     let q = &entry.request;
     let mut out: Vec<ConversationStep> = Vec::new();

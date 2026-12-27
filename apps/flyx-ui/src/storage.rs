@@ -225,7 +225,7 @@ pub fn load_store_from(path: &Path) -> UiStore {
     }
 }
 
-/// Enforces chat count & serialized byte quotas matching `dashboard/lib/chats.js`.
+/// Enforces stored chat count and serialized byte quotas.
 pub fn prune_chats(chats: &mut Vec<SavedChat>) {
     chats.retain(|c| !c.msgs.is_empty());
     if chats.len() > MAX_STORED_CHATS {

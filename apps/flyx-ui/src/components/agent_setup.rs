@@ -2,7 +2,7 @@
 
 //! Reusable Coding Agents setup panel (Claude Code, Codex CLI, DeepSeek Harness,
 //! OpenCode, Pi, Others) with one-click PowerShell launcher, working directory
-//! picker, and copyable snippets matching `dashboard/components/agent_setup.js`.
+//! picker, and copyable launch snippets.
 
 use crate::api::types::{AgentLaunchRequest, ClaudePermissionMode};
 use crate::api::worker::WorkerCommand;

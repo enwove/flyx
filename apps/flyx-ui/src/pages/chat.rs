@@ -2859,7 +2859,7 @@ pub fn fit_thumbnail_size(w: u32, h: u32, max_w: f32, max_h: f32) -> (f32, f32) 
 // Pure Helpers (Tested in Unit Tests Below)
 // ============================================================================
 
-/// Generates a compact base-36 unique chat identifier matching `dashboard/lib/chats.js`.
+/// Generates a compact base-36 unique chat identifier.
 pub fn new_chat_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2960,7 +2960,7 @@ pub fn build_user_wire_message(msg: &ChatMessage) -> ChatWireMessage {
 /// Builds the full `POST /v1/chat/completions` streaming request payload from
 /// conversation history and sampling parameters.
 ///
-/// Mirrors `dashboard/pages/chat.js` history rules:
+/// History rules:
 /// - Prepends the system prompt when non-empty.
 /// - Failed assistant turns drop both the failed assistant message and its preceding user turn.
 /// - Stopped assistant turns with non-empty content stay in history.

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! FLYX visual design tokens matching `apps/flyx-server/dashboard/style.css`.
+//! FLYX visual design tokens and light/dark themes.
 
 use cpui::{Appearance, Color, Theme};
 use serde::{Deserialize, Serialize};

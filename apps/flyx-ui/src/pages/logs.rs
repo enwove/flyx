@@ -116,7 +116,7 @@ fn contains_word_ci(haystack_lower: &str, needle_lower: &str) -> bool {
     false
 }
 
-/// Infers log severity matching `dashboard/pages/logs.js::levelOf`:
+/// Infers log severity:
 /// - `Error`: `/\b(error|failed|fatal)\b|did not load|cannot /i`
 /// - `Warn`: `/\bwarn(ing)?\b/i`
 /// - `Info`: everything else
@@ -136,7 +136,7 @@ pub fn infer_log_level(text: &str) -> LogLevel {
     }
 }
 
-/// Extracts `(source, body)` matching `dashboard/pages/logs.js::sourceOf`.
+/// Extracts `(source, body)` from a prefixed log line.
 pub fn parse_log_source(text: &str) -> (&str, &str) {
     if let Some((prefix, body)) = text.split_once(": ")
         && !prefix.is_empty()
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn infers_log_levels_matching_dashboard_rules() {
+    fn infers_log_levels() {
         assert_eq!(
             infer_log_level("flyx-server: listening on http://127.0.0.1:8080"),
             LogLevel::Info

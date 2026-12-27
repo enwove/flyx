@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Rolling 600-second telemetry history buffers and derived inference/system metrics
-//! matching `apps/flyx-server/dashboard/lib/telemetry.js`.
+//! Rolling 600-second telemetry history buffers and derived inference/system metrics.
 
 use crate::api::types::{
     EnginePhase, LoadStateKind, RecentRequest, TelemetrySnapshot,
