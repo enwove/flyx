@@ -4556,6 +4556,9 @@ int score_head(flyx_plan* bp, flyx_seq* bs, int32_t target_id, int32_t top_logpr
   return 0;
 }
 
+// A round of several sequences holds FLYX_MAX_ROWS rows in all, whatever the model.
+int32_t batch_rows(flyx_bmodel*) { return FLYX_MAX_ROWS; }
+
 // The float64 reference runs each sequence's round in turn: what each gets alone, by definition.
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n) {
@@ -4758,6 +4761,7 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_cache_layers
     read_logprobs,
     score_head,
+    batch_rows,
 };
 
 }  // namespace

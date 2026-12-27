@@ -1161,6 +1161,9 @@ std::vector<Benchmark> attention_benchmarks() {
        [](int c, char** v) { return bench_qsa(c, v), 0; }},
       {"gdn", "[27b]", "a gated delta net layer between its projections, in rounds and prefill passes", kScratch,
        [](int c, char** v) { return bench_gdn(std::string(arg_or(c, v, 2, "")) == "27b"), 0; }},
+      {"seqs", "[SEQS [ROWS [CTX [REPS [KV [MODEL]]]]]]",
+       "a round of several sequences on a GDN layer and an attention block: a launch a sequence against one for all",
+       kScratch, [](int c, char** v) { return bench_seqs(c, v), 0; }},
   };
 }
 

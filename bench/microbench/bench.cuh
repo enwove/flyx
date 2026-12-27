@@ -513,6 +513,7 @@ int bench_granules(int argc, char** argv);   // paging.cu
 int bench_qwen4(int argc, char** argv);      // qwen4_bench.cu
 void bench_relflash(int argc, char** argv);  // relflash.cu
 void bench_relround(int argc, char** argv);  // relround.cu
+void bench_seqs(int argc, char** argv);      // round_seqs.cu
 void bench_sublayer(int argc, char** argv);  // sublayer.cu
 // The GPU's SM clock (MHz) and board power (W) now, from NVML's library, opened once (paging.cu): false where NVML
 // cannot say.

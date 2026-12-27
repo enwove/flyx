@@ -8,6 +8,7 @@ Fixed prefill prompt fixtures for reproducible `flyx` benchmarks and A/B runs.
 | `long.txt` | 26,549 | 6,000 | `fd80b763ee1f42a62976a274b3c68fdc` | Random common English words (~6,000 rows) |
 | `prompt_6k.txt` | 20,889 | 5,760 | `a2715ef912616413e720d5ad6d59bb5f` | Technical architecture prose fixture |
 | `make_coding_prompt.py` | script | `1K–256K` | — | Deterministic long-context coding & NIAH prompt generator built from tracked repo sources |
+| `make_long_chat_prompts.py` | script | `200K` | — | Four long chat prompts with needles, as a prompt set, from the sources at a commit and a novel |
 
 Long chat prompts for measurements after long prompts (`flyx run MODEL -f FILE --chat --no-think`, the file one
 user message): `Summarize this document in a few paragraphs.`, a blank line, then an earlier draft of one of flyx's
@@ -33,6 +34,14 @@ thinking off):
 from public evaluation sets downloaded with `hf download` (the revisions that section names): the first 30 of GSM8K, MATH-500, HumanEval, MBPP and
 MT-Bench's first turns, as questions (`python -I bench/prompts/eval_sets.py HF_DIR OUT`), and with `--think` the
 first four as token ids with thinking on.
+
+`make_long_chat_prompts.py` writes four chat prompts of up to `--tokens` tokens each (200,000 by default) as a prompt
+set, from flyx's sources at a commit (`--rev`, read with `git archive`) and Project Gutenberg's #2600 (War and Peace,
+sha256 `e4bcf9042609b62c7de72a6f1b311f54c412943a9d641b7efcf79a464b5f31c8`), with needles at fixed depths and a task
+after each (a parser to write, the backend's files to explain, a Python file to repeat with docstrings, the novel to
+summarize), counted with the target's Hugging Face tokenizer and chat template:
+`python -I bench/prompts/make_long_chat_prompts.py --rev 86360f0 --book 2600-0.txt --hf Qwen3.8-27B -o long200k.jsonl`
+(`transformers` 5.24.0, `tokenizers` 0.23.3) writes the set of MD5 `9bae93700eb1cec1a8629333ab30ed9a`.
 
 ## Usage
 

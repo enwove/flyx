@@ -440,6 +440,9 @@ class Engine {
   }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
+  // The rows a round of several sessions holds in all (the backend's batch_rows: FLYX_MAX_ROWS to
+  // FLYX_MAX_WIDE_ROWS); each session's own round there is one of FLYX_MAX_ROWS rows at most.
+  int batch_rows() const { return batch_rows_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
   // Bench applies a width to a single sequential request. Restore the previous width even if lowering fails.
@@ -839,6 +842,7 @@ class Engine {
   // The rows of a head a drafter's pick scores for each row it drafts (flyx_backend_abilities, 0: the whole head).
   int draft_pick_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
+  int batch_rows_ = FLYX_MAX_ROWS;
   int unmerged_chunk_ = 0;  // The load's own chunk while a request's wider one is lowered (prefill_base()).
   int compute_unified_decode_round_width() const;
   int compute_sequential_draft_steps() const;

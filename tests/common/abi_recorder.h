@@ -732,6 +732,12 @@ inline int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_
                          " top=" + std::to_string(top_logprobs) + rc(r));
   return r;
 }
+inline int32_t batch_rows(flyx_bmodel* m) {
+  const std::string a = handle("bm", m);
+  const int32_t r = real().batch_rows(m);
+  push("batch_rows", a + rc(r));
+  return r;
+}
 inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   std::string a = handle("bm", m);
   if (req)
@@ -823,6 +829,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(expert_cache_layers);
     FLYX_ABI_RECORD(read_logprobs);
     FLYX_ABI_RECORD(score_head);
+    FLYX_ABI_RECORD(batch_rows);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

@@ -29,6 +29,7 @@ if(TARGET flyx_cuda_kernels)
                             microbench/inkling_prefill.cu microbench/relflash.cu microbench/relround.cu
                             microbench/sublayer.cu microbench/loopctl.cu microbench/qwen4_bench.cu
                             microbench/graphs.cu microbench/paging.cu microbench/expert_cache.cu
+                            microbench/round_seqs.cu
                             microbench/tune.cu microbench/tune_files.cpp microbench/cold_dot.cpp)
   # flyx_core: the model file reader, for the matrices `cuda_bench tune FILE...` weighs its rules by
   target_link_libraries(cuda_bench PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu flyx_core)

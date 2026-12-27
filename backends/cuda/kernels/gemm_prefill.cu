@@ -450,17 +450,29 @@ void gemm_fp4_mma(const float* x, int ldx, const uint8_t* Q, const uint8_t* S, c
 // 97 us, against 291 in 3's tiles and 179 in 4's): tc_auto_config's rule for a
 // short pass of bf16 weights, and 7 a bf16 experts' pass where the GPU's table
 // says moe_bf16_k64 (moe_bf16_pass; else 0).  4: 64 x 128 in 4 stages, what 7
-// runs as where K % 64 != 0 (an experts' pass of such widths).
+// runs as where K % 64 != 0 (an experts' pass of such widths).  8 (kTcTma):
+// bf16 weights on gemm_tc_tma's kernels (gemm_prefill_tma.cu: TMA copies into
+// a four-stage ring, tiles of 256 x 128 that a block an SM walks) where the
+// device runs them (sm_120a) and the call fits their maps; elsewhere, and
+// with NVFP4 weights, 1's tile.  An explicit cfg's or a GPU table's alone.
 namespace {
 // Those configurations by number (kTcConfigs), each one's kernel: WN x WM warps of 64 x (BN / WN) (a block tile of
 // 64 WM x BN), ST stages, k-tiles of BK.  k32: where k-tiles of 64 cannot be (NVFP4 weights, K % 64 != 0), the
-// configuration in k-tiles of 32 one runs as (its block tile, the same bits).
+// configuration in k-tiles of 32 one runs as (its block tile, the same bits).  tma: bf16 weights go to gemm_tc_tma,
+// and to this kernel where that launches nothing.
 struct TcTile {
   int wn, wm, st, bn, bk, k32;
+  bool tma = false;
 };
 constexpr TcTile kTcTiles[kTcConfigs] = {
-    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2}, {2, 1, 2, 32, 32, 3},
-    {4, 1, 4, 128, 32, 4}, {4, 1, 3, 64, 64, 2},  {2, 1, 4, 32, 64, 3}, {4, 1, 2, 128, 64, 4}};
+    {4, 1, 2, 128, 32, 0}, {4, 2, 3, 128, 32, 1}, {4, 1, 2, 64, 32, 2},  {2, 1, 2, 32, 32, 3}, {4, 1, 4, 128, 32, 4},
+    {4, 1, 3, 64, 64, 2},  {2, 1, 4, 32, 64, 3},  {4, 1, 2, 128, 64, 4}, {4, 2, 3, 128, 32, 8, true}};
+constexpr bool tc_tma_is(int cfg) {
+  for (int c = 0; c < kTcConfigs; ++c)
+    if (kTcTiles[c].tma != (c == cfg)) return false;
+  return true;
+}
+static_assert(tc_tma_is(kTcTma), "kTcTma: the configuration on gemm_tc_tma");
 
 // f(std::integral_constant<int, c>{}) for the configuration c that configuration C runs as: C, or its k32 where its
 // k-tiles of 64 cannot be.
@@ -502,6 +514,9 @@ template <bool FP4, bool GLU, int C>
 void launch_tc_cfg(const bf16* a, const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K,
                    float* y, int ldy, int M, bool accumulate, cudaStream_t st, bf16* glu, int act) {
   constexpr TcTile t = kTcTiles[C];
+  if constexpr (t.tma && !FP4) {
+    if (gemm_tc_tma(a, W, N, K, y, ldy, M, accumulate, st, glu, act)) return;
+  }
   constexpr int BM = 64 * t.wm;
   using Smem = TcSmem<FP4, BM, t.bn, t.st, t.bk>;
   auto* const kernel = k_gemm_tc<FP4, t.wn, t.wm, t.st, GLU, t.bn, false, t.bk>;

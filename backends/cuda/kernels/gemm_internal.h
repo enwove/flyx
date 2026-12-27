@@ -19,6 +19,10 @@ void gemm_skinny_launch(int cfg, bool l1, const float* x, int ldx, const bf16* W
 void gemm_tc_staged(const bf16* W, const uint8_t* Q, const uint8_t* S, const float* RS, int N, int K, float* y, int ldy,
                     int M, bool accumulate, const Launch& L);
 
+// Testing: gemm_tc_tma_supported's probe finds no image of its kernels (`fault`), as a driver that loads none of
+// them says, on every device from its next call; false: the devices' own answers from their next calls.
+void gemm_tc_tma_probe_fault_for_test(bool fault);
+
 // What the block-weight kernels decode with (gemm_blocks.cu), built once on
 // the host (gemm_blocks_tables.cu) from ggml's own tables.  Values are
 // binary16 bit patterns of integers: pairs are two in a word (the first in
