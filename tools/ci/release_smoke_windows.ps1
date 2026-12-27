@@ -5,10 +5,12 @@
 #   pwsh tools/ci/release_smoke_windows.ps1 -Exe EXE -Zip ZIP -Wheel WHEEL -Model tiny.flyx -Results results.tsv `
 #     -Tag v0.2.2
 #
-# EXE is the single-file executable, ZIP the package (bin\flyx.exe, bin\flyx-ui.exe, lib\flyx.dll and the backends,
+# EXE is the single-file executable (with both backends and the built-in native flyx-ui console statically linked in,
+# zero extraction), ZIP the package (bin\flyx.exe, bin\flyx-ui.exe, lib\flyx.dll and the backends,
 # python\), WHEEL the Windows wheel, MODEL the tiny test model (tools/ci/tiny_model.py), TAG the release's tag.  The
 # three files' names say the tag's version; then every check runs whatever the one before it gave, for the executable
-# and for the package's flyx.exe alike (and bin\flyx-ui.exe in the ZIP: presence, --version, and zero CRT/CUDA DLLs):
+# (including `flyx ui --version` and Windows/UI system DLL check) and for the package's flyx.exe alike (and
+# bin\flyx-ui.exe in the ZIP: presence, --version, and zero CRT/CUDA DLLs):
 #   - the DLLs it imports are Windows' own (no Visual C++ runtime, no CUDA DLL, no driver DLL: dumpbin /dependents);
 #   - flyx --version says the tag's version; flyx --help;
 #   - a run on the CUDA backend is refused with a reason, not a crash (no driver here);
@@ -81,12 +83,25 @@ if (Test-Path $vswhere) {
   }
 }
 
-function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs) {
+$SystemDlls = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-(?!crt-).*)\.dll$'
+$UiSystemDlls = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
+$ForbiddenDlls = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
+
+function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs, [switch] $BuiltinUi) {
   if ($dumpbin) {
     $deps = & $dumpbin /nologo /dependents $Flyx | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
-    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)' }
-    if ($bad) { Write-Result "$Name`: DLLs it imports" 'FAIL' "needs $($bad -join ', ') (all: $($deps -join ', '))" }
-    else { Write-Result "$Name`: DLLs it imports" 'ok' ($deps -join ', ') }
+    if ($LASTEXITCODE -or -not $deps) { Write-Result "$Name`: DLLs it imports" 'FAIL' 'could not inspect imports' }
+    else {
+      $bad = $deps | Where-Object { $_ -match $ForbiddenDlls }
+      $other = if ($BuiltinUi) {
+        $deps | Where-Object { $_ -notmatch $SystemDlls -and $_ -notmatch $UiSystemDlls }
+      } else {
+        $deps | Where-Object { $_ -notmatch $SystemDlls -and $_ -ne 'flyx.dll' }
+      }
+      if ($bad) { Write-Result "$Name`: DLLs it imports" 'FAIL' "forbidden imports $($bad -join ', ') (all: $($deps -join ', '))" }
+      elseif ($other) { Write-Result "$Name`: DLLs it imports" 'FAIL' "unexpected imports $($other -join ', ') (all: $($deps -join ', '))" }
+      else { Write-Result "$Name`: DLLs it imports" 'ok' ($deps -join ', ') }
+    }
   } else { Write-Result "$Name`: DLLs it imports" 'skipped' 'no dumpbin on this machine' }
 
   $r = Invoke-Program $Flyx @('--version')
@@ -97,6 +112,14 @@ function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs) {
   else { Write-Result "$Name`: flyx --version" 'ok' $says }
   $r = Invoke-Program $Flyx @('--help')
   Write-Result "$Name`: flyx --help" ($r.Code -eq 0 ? 'ok' : 'FAIL') "exit $($r.Code): $((($r.Out + $r.Err) -split "`n")[0])"
+
+  if ($BuiltinUi) {
+    $r = Invoke-Program $Flyx @('ui', '--version')
+    $says = $r.Out.Trim()
+    if ($r.Code -ne 0) { Write-Result "$Name`: flyx ui --version" 'FAIL' "exit $($r.Code): $($r.Out)$($r.Err)" }
+    elseif ($says -notmatch '^flyx-ui\s+\S+') { Write-Result "$Name`: flyx ui --version" 'FAIL' "unexpected output '$says'" }
+    else { Write-Result "$Name`: flyx ui --version" 'ok' $says }
+  }
 
   $r = Invoke-Program $Flyx @('run', $Model, '-p', 'hello', '-n', '1', '--ctx', '128', '--backend', 'cuda')
   $said = "exit $($r.Code): $($r.Out)$($r.Err)"
@@ -149,13 +172,11 @@ function Test-Ui([string] $Name, [string] $FlyxUi) {
   Write-Result "$Name`: bin\flyx-ui.exe" 'ok' (Split-Path -Leaf $FlyxUi)
 
   if ($dumpbin) {
-    $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
-    $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
     $deps = & $dumpbin /nologo /dependents $FlyxUi | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
     if ($LASTEXITCODE -or -not $deps) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' 'could not inspect imports' }
     else {
-      $bad = $deps | Where-Object { $_ -match $uiForbidden }
-      $other = $deps | Where-Object { $_ -notmatch $uiSystem }
+      $bad = $deps | Where-Object { $_ -match $ForbiddenDlls }
+      $other = $deps | Where-Object { $_ -notmatch $UiSystemDlls }
       if ($bad) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "forbidden imports $($bad -join ', ') (all: $($deps -join ', '))" }
       elseif ($other) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "unexpected imports $($other -join ', ') (all: $($deps -join ', '))" }
       else { Write-Result "$Name`: flyx-ui DLLs it imports" 'ok' ($deps -join ', ') }
@@ -177,7 +198,7 @@ try {
     Write-Result 'package names' 'FAIL' "$names, the tag $Tag"
   } else { Write-Result 'package names' 'ok' $names }
 
-  Test-Cli 'exe' $Exe @('--no-binding')
+  Test-Cli 'exe' $Exe @('--no-binding') -BuiltinUi
 
   $unpacked = Join-Path $Work 'zip'
   try {

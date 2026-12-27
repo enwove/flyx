@@ -3,6 +3,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -11,6 +12,10 @@
 namespace flyx::server {
 
 inline constexpr const char* kUiExecutableName = "flyx-ui";
+
+// Marks whether this binary embeds `flyx-ui` directly (`flyx ui` self-reexec with zero disk extraction).
+void set_builtin_ui_enabled(bool enabled);
+bool builtin_ui_enabled();
 
 enum class UiMode {
   Auto,
@@ -42,14 +47,17 @@ struct UiLaunchDeps {
                      const std::vector<std::pair<std::string, std::string>>& env_overrides,
                      const std::vector<std::string>& env_unset, std::string* err)>
       spawn_gui_detached;
+  std::optional<bool> builtin_ui;
+  std::function<std::string()> current_executable;
 };
 
 UiLaunchDeps default_ui_launch_deps();
 
 // Launches the native CPUI console (`flyx-ui`) according to `mode`:
 // - None: launches nothing.
-// - Auto / Native: requires a desktop session and `flyx-ui`; passes `--url <base>` in argv and FLYX_UI_API_KEY only
-//   in the environment (stripping auth env vars when `api_key` is empty).
+// - Auto / Native: requires a desktop session and either spawns the current executable with `ui --url <base>` (when
+//   builtin UI is enabled) or locates `flyx-ui` and passes `--url <base>`; passes FLYX_UI_API_KEY only in the
+//   environment (stripping auth env vars when `api_key` is empty).
 UiLaunchResult launch_ui(UiMode mode, std::string_view base_url, std::string_view api_key,
                          const UiLaunchDeps& deps = default_ui_launch_deps());
 

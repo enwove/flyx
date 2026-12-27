@@ -172,9 +172,12 @@ Located in `apps/flyx-ui/`, written in Rust on [`cpui`](https://github.com/DEEIX
 
 `flyx-ui` talks exclusively to `flyx-server`'s HTTP/SSE API (`/v1/telemetry`, `/v1/load`, `/v1/hub/*`, `/v1/chat/completions`, `/v1/requests`, `/v1/logs`, `/v1/device/*`, `/v1/settings/*`, `/v1/agents/launch`). When `flyx serve` launches `flyx-ui` (`--ui auto` or `--ui native`), any active `--api-key` is passed via the `FLYX_UI_API_KEY` environment variable rather than on the command line, and API keys are never persisted to disk.
 
-Run `flyx-ui` directly to connect to any local or remote server (or click **Start local flyx serve** from the offline connect card):
+On single-file standalone builds (`flyx-standalone`, shipped as the portable Windows `.exe`), `flyx-ui` is statically linked directly into `flyx` with zero file extraction: double-clicking the `.exe` starts `flyx serve` and re-execs itself detached as `flyx ui --url <base>`, which enters `flyx-ui` before CUDA is ever initialized (0 MiB VRAM).
+
+Run `flyx ui` (or `flyx-ui` directly) to connect to any local or remote server (or click **Start local flyx serve** from the offline connect card):
 
 ```sh
+flyx ui [--url URL] [--page TAB] [--lang CODE] [--theme MODE]
 flyx-ui [--url URL] [--page TAB] [--lang CODE] [--theme MODE]
 ```
 

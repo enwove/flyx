@@ -11,7 +11,8 @@
 #   dist\flyx-<version>-py3-none-win_amd64.whl
 #       the ctypes binding with the same DLLs inside (no torch)
 #   dist\flyx-<version>-windows-x86_64-cuda13.exe  (with -Exe)
-#       single-file portable headless CLI/API executable with both backends linked in
+#       single-file portable executable with both backends and the built-in native CPUI console (flyx-ui)
+#       statically linked in (zero file extraction)
 #
 # Needs Visual Studio 2022 or newer Build Tools (C++), CMake >= 3.24, Ninja, Python 3.11+, and Rust/Cargo (for
 # bin\flyx-ui.exe).  The CUDA 13.5 compiler is
@@ -167,9 +168,16 @@ try {
     Copy-Item -LiteralPath $BuiltExe -Destination $Standalone
     $deps = dumpbin /nologo /dependents $Standalone | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
     if ($LASTEXITCODE -or -not $deps) { throw "could not inspect imports of standalone flyx.exe" }
-    $other = $deps | Where-Object { $_ -notmatch $system }
+    $bad = $deps | Where-Object { $_ -match $uiForbidden }
+    if ($bad) { throw "standalone flyx.exe has forbidden imports: $($bad -join ', ')" }
+    $other = $deps | Where-Object { $_ -notmatch $system -and $_ -notmatch $uiSystem }
     if ($other) { throw "standalone flyx.exe needs: $($other -join ', ')" }
     Write-Host "  ok   standalone exe needs only Windows' own DLLs"
+    $uiVer = (& $Standalone ui --version | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $uiVer -notmatch '^flyx-ui\s+\S+') {
+      throw "standalone flyx.exe ui --version failed (exit $LASTEXITCODE): $uiVer"
+    }
+    Write-Host "  ok   standalone exe builtin UI: $uiVer"
     if ($Assets) {
       & "$Venv\Scripts\python.exe" "$PSScriptRoot\smoke_model.py" --no-binding $Standalone "$Assets\tiny.flyx"
       if ($LASTEXITCODE) { throw "standalone exe smoke test failed" }

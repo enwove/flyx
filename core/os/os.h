@@ -227,6 +227,8 @@ std::vector<std::string> utf8_arguments(int argc, char** argv);
 // stdout and stderr write the bytes they are given (no "\n" -> "\r\n" on Windows), a console shows them as UTF-8.
 void raw_utf8_stdio();
 
+// Full UTF-8 path to the running executable, or "" on failure.
+std::string executable_path();
 std::string executable_dir();
 std::string getenv_str(const char* name, const std::string& fallback = "");
 bool env_exists(const char* name);

@@ -8,6 +8,7 @@
 //   flyx tokenize MODEL "text"                                   print token ids
 //   flyx template MODEL MESSAGES.json [--no-think]               render the chat template
 //   flyx serve    MODEL [--port 8080] [options]                  OpenAI / Anthropic HTTP API (apps/flyx-server/)
+//   flyx ui       [--url URL] [options]                          native CPUI desktop console (flyx-ui)
 //   flyx monitor  [URL]                                          live panel of a running server
 //   flyx pack     MODEL -o FILE.flyx [options]                   a GGUF and its drafters in one file (pack.cpp)
 //
@@ -39,6 +40,7 @@
 #include "apps/common/version.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
+#include "apps/flyx-server/ui_launch.h"
 #include "core/ascii.h"
 #include "core/exec/activations.h"
 #include "core/exec/engine.h"
@@ -119,6 +121,7 @@ constexpr int kPromptSetMaxNew = 512;
                "                       a quote computes its passes on (default: as many as the CPU pools keep\n"
                "                       busy; every count gives the same plan).\n"
                "       flyx serve [MODEL] [options]   (the HTTP API; flyx serve --help lists its options)\n"
+               "       flyx ui [--url URL] [--page TAB] [--lang CODE] [--theme MODE]   (the native desktop console)\n"
                "       flyx --version\n"
                "  MODEL                a .gguf or .flyx file, or a Hugging Face name (org/name:QUANT), fetched into\n"
                "                       the Hugging Face cache\n"
@@ -1529,6 +1532,36 @@ int cmd_solve_plan(const Args& a) {
   return 0;
 }
 
+int cmd_ui(int argc, char** argv) {
+  for (int i = 2; i < argc; ++i) {
+    if (asks_help(argv[i])) {
+      std::printf("usage: flyx ui [options]   (launch the native flyx-ui console)\n"
+                  "  --url URL       server URL (default: saved or http://127.0.0.1:8080)\n"
+                  "  --page TAB      initial tab: overview|model|requests|chat|logs|integration|settings\n"
+                  "  --lang CODE     UI language: en|zh|es|fr|de|ja|ko\n"
+                  "  --theme MODE    theme: system|light|dark\n"
+                  "  --version       print flyx-ui version\n"
+                  "  FLYX_UI_API_KEY in the environment sets the API key (falls back to FLYX_API_KEY / FLYX_KEY)\n");
+      return 0;
+    }
+  }
+  const std::string exe = os::find_executable(server::kUiExecutableName);
+  if (exe.empty()) {
+    std::fprintf(stderr, "error: %s was not found beside flyx or on PATH\n", server::kUiExecutableName);
+    return 1;
+  }
+  std::vector<std::string> ui_args;
+  ui_args.reserve(size_t(std::max(0, argc - 2)));
+  for (int i = 2; i < argc; ++i) ui_args.emplace_back(argv[i]);
+  std::string err;
+  if (!os::spawn_gui_detached(exe, ui_args, {}, {}, &err)) {
+    std::fprintf(stderr, "error: could not start %s (%s)\n", server::kUiExecutableName,
+                 err.empty() ? "spawn failed" : err.c_str());
+    return 1;
+  }
+  return 0;
+}
+
 // Whether the executable was called by this name (the last part of argv[0], without a ".exe").
 bool called_as(const char* argv0, std::string_view name) {
   std::string_view s = argv0 ? argv0 : "";
@@ -1557,6 +1590,7 @@ int run_command(int argc, char** argv) {
   // launch the server (which opens the native flyx-ui console) instead of flashing usage text and exiting.
   if (argc == 1 && flyx::os::owns_console()) return flyx::server::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return flyx::server::run(argc - 1, argv + 1);
+  if (argc >= 2 && std::strcmp(argv[1], "ui") == 0) return cmd_ui(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) return flyx::pack::run(argc, argv);
   Args a = parse(argc, argv);

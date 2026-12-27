@@ -53,7 +53,7 @@
 - **최대 6× 빠른 생성** — 추측 디코딩(MTP, DFlash2, DSpark, 프롬프트 룩업)을 내장했습니다. RTX 5090에서 Qwen4-35B-A3B(`NVFP4 + DFlash2`)는 **712.1 tok/s**(H100 SXM에서 **625.6 tok/s**), Muse-Glimmer-1.5-30B(`UD-IQ2_M + DFlash2`)는 **405.6 tok/s**(16 GB RTX 5070 Ti에서 **228.4 tok/s**)에 이릅니다([성능](#성능)).
 - **소비자용 PC에서 최대 1M 네이티브 컨텍스트** — 16 GB VRAM + 32 GB RAM에서 Inkling-2-Mini를 1M 컨텍스트로 실행합니다.
 - **GPU별 사전 튜닝, 수동 플래그 불필요** — 23종의 NVIDIA GPU에 대한 실측 커널 튜닝 테이블을 내장하고 있으며, 가용 메모리를 기준으로 컨텍스트 길이, K/V 정밀도, GPU/RAM 배치를 자동 결정합니다. 오프로드 레이어 수, 배치 크기, 캐시 타입을 직접 맞출 필요가 없습니다.
-- **설치 불필요, 의존성 제로** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. 데스크톱용 권장 패키지인 Windows ZIP(`flyx.exe` + `flyx-ui.exe`), 휴대용 헤드리스 CLI/API 단일 `.exe`(약 77 MB), 또는 Linux tar.gz(`flyx` + `flyx-ui`)로 제공됩니다.
+- **설치 불필요, 의존성 제로** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. 백엔드와 네이티브 `flyx-ui` 콘솔이 디스크 압축 해제 없이 정적으로 내장된 휴대용 단일 Windows `.exe`, Windows ZIP(`flyx.exe` + `flyx-ui.exe` + C/Python SDK), 또는 Linux tar.gz(`flyx` + `flyx-ui`)로 제공됩니다.
 - **네이티브 CPUI 데스크톱 콘솔 및 터미널 모니터** — `flyx serve` 실행 시 네이티브 `flyx-ui` 콘솔(0 MiB VRAM / 약 14 MB RAM, 7개 언어 지원)이 자동으로 열리며, 단계별 안내와 함께 Hugging Face 또는 로컬 모델 검색·다운로드, 채팅(텍스트 및 이미지), 현지화된 API 문서 확인, 실시간 처리량·VRAM/RAM 분할·세션·요청·로그 모니터링을 제공합니다([모니터 가이드](../monitor.md)).
 - **원클릭 코딩 에이전트 연동** — 도구 호출과 멀티턴 프롬프트 재사용을 지원하는 OpenAI(Chat Completions, Responses) 및 Anthropic Messages API를 제공합니다. **연동(Integration)** 탭에서 프로젝트 폴더를 선택해 **Claude Code** 또는 **Codex CLI**를 바로 실행할 수 있으며(Windows), **DeepSeek Harness, OpenCode, Pi**용 실행 명령도 원클릭 복사할 수 있습니다.
 - **검증된 정확도** — 모든 GPU 커널을 `float64` 레퍼런스 구현과 대조 테스트합니다. 기본 FP8 K/V는 27B 모델에서 16-bit 대비 **KL 0.0009–0.0016** 이내를 유지하며, 추측 디코딩의 출력은 기본 디코딩과 **토큰 단위로 완전히 동일**합니다([수치 규격](../design/numerics.md)).
@@ -92,7 +92,7 @@ GPU별 튜닝 테이블을 적용해 5종의 GPU에서 검증한 디코딩 속�
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** 데스크톱 사용에는 ZIP(`flyx-0.4.2-windows-x86_64-cuda13.zip`, `bin\flyx.exe` 및 `bin\flyx-ui.exe` 포함)을 다운로드해 압축을 풀고 `.\bin\flyx.exe serve`를 실행(또는 `bin\flyx-ui.exe` 실행)하는 것을 권장합니다. 서버가 시작되고 네이티브 `flyx-ui` 콘솔이 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택). 휴대용 헤드리스 CLI/API 용도로 단일 `.exe`(`flyx-0.4.2-windows-x86_64-cuda13.exe`)도 함께 제공됩니다.
+- **Windows:** 단일 `.exe`(`flyx-0.4.2-windows-x86_64-cuda13.exe` — 두 백엔드와 네이티브 `flyx-ui` 콘솔을 디스크 압축 해제 없이 직접 내장)를 더블클릭하면 `flyx serve`가 시작되고 네이티브 콘솔이 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택). 또는 ZIP(`flyx-0.4.2-windows-x86_64-cuda13.zip`, `bin\flyx.exe`, `bin\flyx-ui.exe` 및 C/Python 바인딩 포함)을 풀어 `.\bin\flyx.exe serve`를 실행할 수 있습니다.
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh
@@ -118,7 +118,7 @@ flyx run unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL --image photo.png --chat -p "Descri
 |---|---|
 | OpenAI SDK (Chat Completions, Responses, Completions) | `http://127.0.0.1:8080/v1` |
 | Anthropic SDK 및 Claude Code (`ANTHROPIC_BASE_URL`) | `http://127.0.0.1:8080` |
-| 네이티브 콘솔 (`flyx-ui`) | `flyx serve`로 자동 실행 (`flyx-ui --url http://127.0.0.1:8080`) |
+| 네이티브 콘솔 (`flyx-ui`) | `flyx serve`로 자동 실행 (또는 `flyx ui --url http://127.0.0.1:8080`) |
 | 텔레메트리 JSON (`flyx monitor`) | `http://127.0.0.1:8080/v1/telemetry` |
 
 <details>
@@ -167,7 +167,7 @@ print(reply["content"])
 | 비전 | `mmproj` 프로젝터를 통한 이미지 입력(모델의 Hub 저장소에서 자동으로 가져옴) | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | 모델 형식 | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; 포맷 2는 타깃 모델의 LoRA 어댑터인 V-LoRA를 병합 없이 실행 가능) | 분할 GGUF 파일은 모두 같은 폴더에 둡니다. |
 | GPU | RTX 30 / 40 / 50 시리즈, L4, L40S, A100, H100 (`sm_80`–`sm_120`; Linux 릴리스는 `sm_100` 포함) | 프로세스당 단일 GPU (`CUDA_VISIBLE_DEVICES`); 드라이버 ≥ 580 |
-| 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 ZIP (`flyx.exe` + `flyx-ui.exe`) / 헤드리스 `.exe` / wheel; Linux는 tar.gz (`flyx` + `flyx-ui`) / `manylinux` wheel |
+| 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 단일 `.exe` (`flyx-ui` 내장) / ZIP (`flyx.exe` + `flyx-ui.exe`) / wheel; Linux는 tar.gz (`flyx` + `flyx-ui`) / `manylinux` wheel |
 
 ## 문서
 
