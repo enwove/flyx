@@ -390,6 +390,7 @@ fn build_agent_snippets(
         }
 
         AgentKind::Codex => {
+            let base_url = format!("{}/v1", origin.trim_end_matches('/'));
             let mut toml = format!(
                 "model_provider = \"flyx\"\n\
                  model = {}\n\
@@ -397,9 +398,10 @@ fn build_agent_snippets(
                  web_search = \"disabled\"\n\n\
                  [model_providers.flyx]\n\
                  name = \"flyx\"\n\
-                 base_url = \"{origin}/v1\"\n\
+                 base_url = {}\n\
                  wire_api = \"responses\"\n",
-                serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""))
+                serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\"")),
+                serde_json::to_string(&base_url).unwrap_or_else(|_| format!("\"{base_url}\"")),
             );
             if keyed {
                 toml.push_str("env_key = \"FLYX_KEY\"\n");
@@ -413,12 +415,17 @@ fn build_agent_snippets(
         AgentKind::DeepSeek => {
             let max_out = agent_output_limit(context);
             let env_key = if keyed { "FLYX_KEY" } else { "FLYX_LOCAL_KEY" };
+            let base_url = format!("{}/v1", origin.trim_end_matches('/'));
+            let base_yaml =
+                serde_json::to_string(&base_url).unwrap_or_else(|_| format!("\"{base_url}\""));
+            let model_yaml =
+                serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""));
             let yml = format!(
                 "llm-pi-ai:\n\
                  \x20 api: openai-completions\n\
                  \x20 apiKeyEnv: {env_key}\n\
-                 \x20 baseURL: {origin}/v1\n\
-                 \x20 model: {model}\n\
+                 \x20 baseURL: {base_yaml}\n\
+                 \x20 model: {model_yaml}\n\
                  \x20 contextWindow: {context}\n\
                  \x20 maxTokens: {max_out}\n"
             );
@@ -519,5 +526,40 @@ fn build_agent_snippets(
             );
             vec![("Self-setup prompt".to_owned(), prompt)]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_model_and_origin_in_toml_and_yaml_snippets() {
+        let origin = "http://127.0.0.1:8080/a\"b";
+        let model = "org/model: \"v1\"\ninjected: true";
+
+        let codex = build_agent_snippets(
+            AgentKind::Codex,
+            origin,
+            model,
+            32768,
+            false,
+            ShellKind::Bash,
+            None,
+        );
+        assert!(codex[0].1.contains(r#"model = "org/model: \"v1\"\ninjected: true""#));
+        assert!(codex[0].1.contains(r#"base_url = "http://127.0.0.1:8080/a\"b/v1""#));
+
+        let deepseek = build_agent_snippets(
+            AgentKind::DeepSeek,
+            origin,
+            model,
+            32768,
+            false,
+            ShellKind::Bash,
+            None,
+        );
+        assert!(deepseek[0].1.contains(r#"baseURL: "http://127.0.0.1:8080/a\"b/v1""#));
+        assert!(deepseek[0].1.contains(r#"model: "org/model: \"v1\"\ninjected: true""#));
     }
 }

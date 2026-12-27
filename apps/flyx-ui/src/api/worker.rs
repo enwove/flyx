@@ -580,6 +580,7 @@ fn poller_loop(
     let mut last_req_poll = Instant::now() - Duration::from_secs(10);
     let mut last_req_state: Option<RequestLogPollState> = None;
     let mut log_cursor: u64 = 0;
+    let mut logs_need_reset = false;
     let mut prev_logs_enabled: Option<bool> = None;
     let mut last_logs_error: Option<(u16, String)> = None;
 
@@ -609,6 +610,7 @@ fn poller_loop(
             last_req_poll = Instant::now() - Duration::from_secs(10);
             last_req_state = None;
             log_cursor = 0;
+            logs_need_reset = true;
             prev_logs_enabled = None;
             last_logs_error = None;
             last_started_at = None;
@@ -630,6 +632,7 @@ fn poller_loop(
                     last_req_etag = None;
                     last_req_poll = Instant::now() - Duration::from_secs(10);
                     log_cursor = 0;
+                    logs_need_reset = true;
                     last_logs_error = None;
                     diff.reset();
                 }
@@ -691,28 +694,37 @@ fn poller_loop(
                             let restarted = resp.next < log_cursor;
                             if restarted {
                                 log_cursor = 0;
+                                logs_need_reset = true;
                                 if let Ok(fresh) = client.logs(0, 2000) {
                                     log_cursor = fresh.next;
                                     prev_logs_enabled = Some(fresh.enabled);
+                                    let reset = restarted || logs_need_reset;
                                     let _ = event_tx.send(UiEvent::LogsAppended {
                                         enabled: fresh.enabled,
-                                        reset: true,
+                                        reset,
                                         lines: fresh.lines,
                                         missed: fresh.missed,
                                     });
+                                    logs_need_reset = false;
                                     repaint.request_repaint();
                                 }
                             } else {
                                 let enabled_changed = prev_logs_enabled != Some(resp.enabled);
                                 log_cursor = resp.next;
                                 prev_logs_enabled = Some(resp.enabled);
-                                if !resp.lines.is_empty() || resp.missed > 0 || enabled_changed {
+                                if logs_need_reset
+                                    || !resp.lines.is_empty()
+                                    || resp.missed > 0
+                                    || enabled_changed
+                                {
+                                    let reset = restarted || logs_need_reset;
                                     let _ = event_tx.send(UiEvent::LogsAppended {
                                         enabled: resp.enabled,
-                                        reset: false,
+                                        reset,
                                         lines: resp.lines,
                                         missed: resp.missed,
                                     });
+                                    logs_need_reset = false;
                                     repaint.request_repaint();
                                 }
                             }

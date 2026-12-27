@@ -271,6 +271,7 @@ fn local_utc_offset_secs() -> i64 {
             daylight_date: SystemTime,
             daylight_bias: i32,
         }
+        #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetTimeZoneInformation(lp: *mut TimeZoneInformation) -> u32;
         }

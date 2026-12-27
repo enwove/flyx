@@ -57,21 +57,27 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
             ))
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     {
-        std::process::Command::new("open")
+        use std::process::{Command, Stdio};
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let mut child = Command::new(opener)
             .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))
+            .map_err(|e| format!("Could not launch browser ({e}); URL copied to clipboard."))?;
+        let _ = std::thread::Builder::new()
+            .name("url-open".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        Ok(())
     }
 }
 
@@ -136,19 +142,19 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                         .selectable()
                         .clicked_key();
                     if let Some(url) = clicked {
-                        let _ = open_external_url(&url);
+                        open_or_copy_url(ui, lang, &url);
                     }
                 }
 
                 Block::Paragraph(runs) => {
-                    render_inline_paragraph(ui, runs);
+                    render_inline_paragraph(ui, lang, runs);
                 }
 
                 Block::BulletItem(runs) => {
                     ui.row().w_fill().gap(8).items_start().children(|ui| {
                         ui.text("•").muted();
                         ui.column().w_fill().children(|ui| {
-                            render_inline_paragraph(ui, runs);
+                            render_inline_paragraph(ui, lang, runs);
                         });
                     });
                 }
@@ -157,7 +163,7 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                     ui.row().w_fill().gap(8).items_start().children(|ui| {
                         ui.text(format!("{number}.")).mono().muted();
                         ui.column().w_fill().children(|ui| {
-                            render_inline_paragraph(ui, runs);
+                            render_inline_paragraph(ui, lang, runs);
                         });
                     });
                 }
@@ -178,7 +184,7 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                                 .selectable()
                                 .clicked_key();
                             if let Some(url) = clicked {
-                                let _ = open_external_url(&url);
+                                open_or_copy_url(ui, lang, &url);
                             }
                         });
                     });
@@ -245,12 +251,17 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                                 .gap(8)
                                 .children(|ui| {
                                     for cell in headers {
-                                        ui.rich_text::<String>(|rt| {
-                                            push_inline_runs(rt, cell, true);
-                                        })
-                                        .text_sm()
-                                        .w_fill()
-                                        .selectable();
+                                        let clicked = ui
+                                            .rich_text::<String>(|rt| {
+                                                push_inline_runs(rt, cell, true);
+                                            })
+                                            .text_sm()
+                                            .w_fill()
+                                            .selectable()
+                                            .clicked_key();
+                                        if let Some(url) = clicked {
+                                            open_or_copy_url(ui, lang, &url);
+                                        }
                                     }
                                 });
                             for (ri, row) in rows.iter().enumerate() {
@@ -264,7 +275,7 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
                                         .children(|ui| {
                                             for ci in 0..cols {
                                                 if let Some(cell) = row.get(ci) {
-                                                    render_inline_paragraph(ui, cell);
+                                                    render_inline_paragraph(ui, lang, cell);
                                                 } else {
                                                     ui.text("");
                                                 }
@@ -279,14 +290,23 @@ pub fn render_blocks(ui: &mut Ui<'_>, lang: Lang, blocks: &[Block]) {
     });
 }
 
-fn render_inline_paragraph(ui: &mut Ui<'_>, runs: &[InlineRun]) {
+fn open_or_copy_url(ui: &mut Ui<'_>, lang: Lang, url: &str) {
+    if let Err(msg) = open_external_url(url) {
+        ui.copy_text(url);
+        ui.toast(t(lang, "Copied link"))
+            .description(msg)
+            .warning();
+    }
+}
+
+fn render_inline_paragraph(ui: &mut Ui<'_>, lang: Lang, runs: &[InlineRun]) {
     let clicked = ui
         .rich_text::<String>(|rt| push_inline_runs(rt, runs, false))
         .w_fill()
         .selectable()
         .clicked_key();
     if let Some(url) = clicked {
-        let _ = open_external_url(&url);
+        open_or_copy_url(ui, lang, &url);
     }
 }
 

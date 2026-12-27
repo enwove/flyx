@@ -558,12 +558,17 @@ impl App for FlyxConsoleApp {
                     self.state.tab,
                     Tab::Chat | Tab::Requests | Tab::Logs
                 );
+                let show_offline_card = self.state.offline
+                    && self.state.telemetry.is_none()
+                    && !matches!(self.state.tab, Tab::Settings | Tab::Chat);
 
                 if full_height_page {
                     ui.column().fill().p(16).gap(12).children(|ui| {
-                        render_notice_bar(ui, &mut self.state);
+                        if !show_offline_card {
+                            render_notice_bar(ui, &mut self.state);
+                        }
                         render_hints(ui, &mut self.state);
-                        if self.state.offline && self.state.telemetry.is_none() {
+                        if show_offline_card {
                             render_offline_connect_card(ui, &mut self.state);
                         } else {
                             render_active_page(ui, &mut self.state);
@@ -572,9 +577,11 @@ impl App for FlyxConsoleApp {
                 } else {
                     ui.scroll().fill().children(|ui| {
                         ui.column().w_fill().p(16).gap(14).children(|ui| {
-                            render_notice_bar(ui, &mut self.state);
+                            if !show_offline_card {
+                                render_notice_bar(ui, &mut self.state);
+                            }
                             render_hints(ui, &mut self.state);
-                            if self.state.offline && self.state.telemetry.is_none() {
+                            if show_offline_card {
                                 render_offline_connect_card(ui, &mut self.state);
                             } else {
                                 render_active_page(ui, &mut self.state);

@@ -224,6 +224,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     }
 
     let mut clear_requested = false;
+    let mut resume_requested = false;
     let mut refresh_requested = false;
     let mut copy_requested = false;
     let mut save_requested = false;
@@ -331,7 +332,7 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                 };
                 if pause_btn.clicked() {
                     if state.logs.paused {
-                        state.logs.resume();
+                        resume_requested = true;
                         refresh_requested = true;
                     } else {
                         state.logs.paused = true;
@@ -582,6 +583,9 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                 .file_name("flyx.log")
                 .filter("Log files", &["log", "txt"]),
         );
+    }
+    if resume_requested {
+        state.logs.resume();
     }
     if clear_requested {
         state.logs.entries.clear();

@@ -498,17 +498,21 @@ pub fn build_client_snippet(
 
         ClientSnippet::Continue => {
             let key_val = if keyed { "${{ secrets.FLYX_KEY }}" } else { "flyx" };
+            let model_yaml =
+                serde_json::to_string(model).unwrap_or_else(|_| format!("\"{model}\""));
+            let base_yaml = serde_json::to_string(&openai_base)
+                .unwrap_or_else(|_| format!("\"{openai_base}\""));
             format!(
                 "# ~/.continue/config.yaml\n\
                  name: FLYX Local\n\
                  version: 1.0.0\n\
                  schema: v1\n\
                  models:\n\
-                 \x20 - name: {model}\n\
+                 \x20 - name: {model_yaml}\n\
                  \x20   provider: openai\n\
-                 \x20   apiBase: {openai_base}\n\
+                 \x20   apiBase: {base_yaml}\n\
                  \x20   apiKey: {key_val}\n\
-                 \x20   model: {model}\n\
+                 \x20   model: {model_yaml}\n\
                  \x20   defaultCompletionOptions:\n\
                  \x20     contextLength: {ctx}\n\
                  \x20     maxTokens: {max_out_agent}"
@@ -1848,6 +1852,19 @@ mod tests {
         );
         assert!(cont.contains("secrets.FLYX_KEY"));
         assert!(cont.contains("contextLength: 65536"));
+        assert!(cont.contains("name: \"Qwen3-32B:Q4_K_M\""));
+        assert!(cont.contains("apiBase: \"http://127.0.0.1:8080/v1\""));
+
+        let cont_tricky = build_client_snippet(
+            ClientSnippet::Continue,
+            "http://127.0.0.1:8080/a\"b",
+            "org/model: \"v1\"\ninjected: true",
+            32768,
+            false,
+            ShellKind::Bash,
+        );
+        assert!(cont_tricky.contains(r#"name: "org/model: \"v1\"\ninjected: true""#));
+        assert!(cont_tricky.contains(r#"apiBase: "http://127.0.0.1:8080/a\"b/v1""#));
     }
 
     #[test]

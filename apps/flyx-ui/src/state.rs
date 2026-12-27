@@ -777,6 +777,13 @@ impl AppState {
         self.offline = false;
         self.notice = None;
         self.settings.loaded_once = false;
+        self.logs.entries.clear();
+        self.logs.paused_buffer.clear();
+        self.logs.missed = 0;
+        self.logs.error = None;
+        self.requests.entries.clear();
+        self.requests.selected_id = None;
+        self.requests.poll_state = None;
         self.send_cmd(WorkerCommand::SetConnection(self.connection_config()));
         self.persist_store();
     }

@@ -3314,13 +3314,24 @@ fn dispatch_load_model(ui: &mut Ui<'_>, state: &mut AppState, want: LoadWant) {
 // Pure Parsing, Fit Badge & Payload Helpers (Unit Tested)
 // ============================================================================
 
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    if s.len() >= n
+        && s.is_char_boundary(n)
+        && s.as_bytes()[..n].eq_ignore_ascii_case(prefix.as_bytes())
+    {
+        Some(&s[n..])
+    } else {
+        None
+    }
+}
+
 /// Returns a validated `http(s)://...` origin without trailing slash, defaulting
 /// to `https://huggingface.co`.
 pub fn safe_hub_origin(raw: Option<&str>) -> String {
     if let Some(u) = raw.map(str::trim)
-        && (u.len() > 7)
-        && (u[..7].eq_ignore_ascii_case("http://")
-            || (u.len() > 8 && u[..8].eq_ignore_ascii_case("https://")))
+        && (strip_ascii_ci_prefix(u, "https://").is_some_and(|rest| !rest.is_empty())
+            || strip_ascii_ci_prefix(u, "http://").is_some_and(|rest| !rest.is_empty()))
     {
         return u.trim_end_matches('/').to_owned();
     }
@@ -3330,13 +3341,9 @@ pub fn safe_hub_origin(raw: Option<&str>) -> String {
 /// Extracts `host[:port]` from an HTTP(S) URL, falling back to `"huggingface.co"`.
 pub fn host_of(url: &str) -> &str {
     let trimmed = url.trim();
-    let without_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
+    let without_scheme = strip_ascii_ci_prefix(trimmed, "https://")
+        .or_else(|| strip_ascii_ci_prefix(trimmed, "http://"))
+        .unwrap_or(trimmed);
     let host = without_scheme.split('/').next().unwrap_or("");
     if host.is_empty() {
         "huggingface.co"
@@ -3352,13 +3359,16 @@ pub fn strip_hub_prefix<'a>(raw: &'a str, extra_origin: Option<&str>) -> &'a str
     if let Some(extra) = extra_origin {
         let clean = safe_hub_origin(Some(extra));
         let with_slash = format!("{clean}/");
-        if s.len() > with_slash.len() && s[..with_slash.len()].eq_ignore_ascii_case(&with_slash) {
-            return &s[with_slash.len()..];
+        if let Some(rest) = strip_ascii_ci_prefix(s, &with_slash)
+            && !rest.is_empty()
+        {
+            return rest;
         }
         let host_prefix = format!("{}/", host_of(&clean));
-        if s.len() > host_prefix.len() && s[..host_prefix.len()].eq_ignore_ascii_case(&host_prefix)
+        if let Some(rest) = strip_ascii_ci_prefix(s, &host_prefix)
+            && !rest.is_empty()
         {
-            return &s[host_prefix.len()..];
+            return rest;
         }
     }
     const PREFIXES: &[&str] = &[
@@ -3373,8 +3383,10 @@ pub fn strip_hub_prefix<'a>(raw: &'a str, extra_origin: Option<&str>) -> &'a str
         "hf-mirror.com/",
     ];
     for p in PREFIXES {
-        if s.len() > p.len() && s[..p.len()].eq_ignore_ascii_case(p) {
-            return &s[p.len()..];
+        if let Some(rest) = strip_ascii_ci_prefix(s, p)
+            && !rest.is_empty()
+        {
+            return rest;
         }
     }
     s
@@ -3775,26 +3787,44 @@ pub fn build_load_want(
         let kind = d_kind
             .map(str::trim)
             .filter(|k| is_file_drafter_kind(k))
-            .map(ToOwned::to_owned)
+            .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         (Some(true), Some(kind), vec![d_spec.to_owned()])
+    } else if !form.spec {
+        (Some(false), Some(String::new()), Vec::new())
     } else if !has_loaded || same_model {
         match form.draft_source {
             DraftSourceMode::Saved => (
-                Some(form.spec),
-                form.saved_drafter.clone(),
+                Some(true),
+                Some(form.saved_drafter.clone().unwrap_or_default()),
                 form.saved_drafters.clone(),
             ),
-            DraftSourceMode::Custom if form.spec && !form.drafter.trim().is_empty() => (
-                Some(true),
-                Some(form.drafter_kind.trim().to_owned()),
-                vec![form.drafter.trim().to_owned()],
-            ),
-            _ => (Some(form.spec), Some(String::new()), Vec::new()),
+            DraftSourceMode::Custom if !form.drafter.trim().is_empty() => {
+                let kind = form.drafter_kind.trim();
+                let valid_kind = if is_file_drafter_kind(kind) {
+                    kind.to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                (
+                    Some(true),
+                    Some(valid_kind),
+                    vec![form.drafter.trim().to_owned()],
+                )
+            }
+            _ => {
+                let kind = form.drafter_kind.trim();
+                let valid_kind = if is_file_drafter_kind(kind) {
+                    kind.to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                (Some(true), Some(valid_kind), Vec::new())
+            }
         }
     } else {
         // Cross-model isolation: do not carry an unrelated model's custom drafter.
-        (Some(form.spec), Some(String::new()), Vec::new())
+        (Some(true), Some(String::new()), Vec::new())
     };
 
     let (vision, mmproj) = if let Some(mm) = paired_mmproj {
@@ -3829,7 +3859,7 @@ pub fn build_load_want(
         .filter(|&v| v >= 16)
         .or_else(|| has_loaded.then_some(0));
 
-    let width = form.width.trim().parse::<u32>().ok().filter(|&v| v > 0);
+    let width = form.width.trim().parse::<u32>().ok().filter(|&v| v <= 64);
     let draft_trees = match form.draft_trees.trim() {
         "on" => Some(true),
         "off" => Some(false),
@@ -4094,6 +4124,34 @@ mod tests {
     }
 
     #[test]
+    fn handles_non_ascii_utf8_queries_and_endpoints_without_panicking() {
+        for sample in ["千问大模型", "a千问", "modèles_français", "日本語モデル"] {
+            assert_eq!(safe_hub_origin(Some(sample)), DEFAULT_HF_ORIGIN);
+            assert_eq!(host_of(sample), sample);
+            assert_eq!(strip_hub_prefix(sample, None), sample);
+            assert_eq!(strip_hub_prefix(sample, Some(sample)), sample);
+            assert_eq!(
+                strip_hub_prefix(sample, Some("https://hf-mirror.com")),
+                sample
+            );
+            assert_eq!(parse_hub_spec(sample, None), None);
+            assert_eq!(parse_hub_spec(sample, Some("https://hf-mirror.com")), None);
+        }
+
+        // Exact prefix without trailing path must not strip to empty
+        assert_eq!(
+            strip_hub_prefix("https://huggingface.co/", None),
+            "https://huggingface.co/"
+        );
+        assert_eq!(
+            strip_hub_prefix("HTTPS://HUGGINGFACE.CO/Qwen/Qwen3-8B", None),
+            "Qwen/Qwen3-8B"
+        );
+        assert_eq!(safe_hub_origin(Some("https://")), DEFAULT_HF_ORIGIN);
+        assert_eq!(safe_hub_origin(Some("http://")), DEFAULT_HF_ORIGIN);
+    }
+
+    #[test]
     fn formats_quant_fit_badges_for_gpu_host_too_big_and_fallback() {
         let gpu_fit = FileFit {
             kind: FileFitKind::Gpu,
@@ -4212,6 +4270,64 @@ mod tests {
         assert_eq!(want.mmproj.as_deref(), Some("Qwen/Qwen3-8B:mmproj-f16.gguf"));
         assert_eq!(want.lora, None);
         assert_eq!(want.name, None);
+    }
+
+    #[test]
+    fn build_load_want_validates_width_drafter_kind_and_disabled_spec() {
+        // Width 0..=64 accepted, >64 rejected
+        let mut form = LoadFormState {
+            width: "0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &form, None, None, None).width,
+            Some(0)
+        );
+        form.width = "64".into();
+        assert_eq!(
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &form, None, None, None).width,
+            Some(64)
+        );
+        form.width = "65".into();
+        assert_eq!(
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &form, None, None, None).width,
+            None
+        );
+
+        // Invalid drafter_kind is stripped; valid file drafter kind is preserved
+        let custom_invalid = LoadFormState {
+            spec: true,
+            draft_source: DraftSourceMode::Custom,
+            drafter: "org/my-drafter".into(),
+            drafter_kind: "bogus".into(),
+            ..Default::default()
+        };
+        let want_invalid =
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &custom_invalid, None, None, None);
+        assert_eq!(want_invalid.drafter.as_deref(), Some(""));
+        assert_eq!(want_invalid.drafters, vec!["org/my-drafter".to_owned()]);
+
+        let custom_valid = LoadFormState {
+            drafter_kind: "DFlash2".into(),
+            ..custom_invalid
+        };
+        let want_valid =
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &custom_valid, None, None, None);
+        assert_eq!(want_valid.drafter.as_deref(), Some("dflash2"));
+
+        // Disabled speculation does not forward saved_drafters
+        let disabled_spec = LoadFormState {
+            spec: false,
+            draft_source: DraftSourceMode::Saved,
+            saved_drafter: Some("dflash2".into()),
+            saved_drafters: vec!["org/saved-drafter".into()],
+            ..Default::default()
+        };
+        let want_off =
+            build_load_want("Qwen/Qwen3-8B:Q4_K_M", &disabled_spec, None, None, None);
+        assert_eq!(want_off.speculative, Some(false));
+        assert_eq!(want_off.drafter.as_deref(), Some(""));
+        assert!(want_off.drafters.is_empty());
     }
 
     #[test]

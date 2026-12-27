@@ -181,6 +181,14 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
                 state.chat.history_open = true;
             }
         }
+        if state.chat.messages.is_empty()
+            || local
+                .editing_turn
+                .as_ref()
+                .is_some_and(|(idx, _)| *idx >= state.chat.messages.len())
+        {
+            local.editing_turn = None;
+        }
         // Cache telemetry recent entries by id so finished turn footers persist
         // even after the server's 40-item ring buffer advances.
         if let Some(tm) = &state.telemetry {
@@ -2601,7 +2609,7 @@ fn load_attachment_from_path(path: &Path) -> Result<(ChatAttachment, Option<Bitm
     if meta.len() == 0 {
         return Err("Image file is empty.".to_owned());
     }
-    if meta.len() as usize > MAX_IMAGE_BYTES {
+    if meta.len() > MAX_IMAGE_BYTES as u64 {
         return Err("Image exceeds the 32 MiB size limit.".to_owned());
     }
     let bytes = std::fs::read(path)

@@ -358,11 +358,18 @@ pub fn render_notice_bar(ui: &mut Ui<'_>, state: &mut AppState) {
             IconName::Key,
             palette.warn,
         )
-    } else {
+    } else if notice.offline {
         (
             palette.hint_bad_bg(),
             palette.hint_bad_border(),
             IconName::WifiOff,
+            palette.bad,
+        )
+    } else {
+        (
+            palette.hint_bad_bg(),
+            palette.hint_bad_border(),
+            IconName::Lock,
             palette.bad,
         )
     };
@@ -370,6 +377,7 @@ pub fn render_notice_bar(ui: &mut Ui<'_>, state: &mut AppState) {
     let mut submit_key = false;
     let mut retry_poll = false;
     let mut start_local = false;
+    let mut open_settings = false;
 
     ui.row()
         .w_fill()
@@ -437,12 +445,37 @@ pub fn render_notice_bar(ui: &mut Ui<'_>, state: &mut AppState) {
                         retry_poll = true;
                     }
                 });
+            } else {
+                ui.row().gap(6).items_center().children(|ui| {
+                    if state.tab != Tab::Settings
+                        && ui
+                            .button(t(lang, "Settings"))
+                            .outline()
+                            .small()
+                            .icon(IconName::Settings)
+                            .clicked()
+                    {
+                        open_settings = true;
+                    }
+                    if ui
+                        .button(t(lang, "Retry"))
+                        .outline()
+                        .small()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        retry_poll = true;
+                    }
+                });
             }
         });
 
     if submit_key {
         let key = state.api_key_draft.clone();
         state.apply_api_key(key);
+    }
+    if open_settings {
+        state.switch_tab(Tab::Settings);
     }
     if retry_poll {
         state.send_cmd(WorkerCommand::NudgeTelemetry);
