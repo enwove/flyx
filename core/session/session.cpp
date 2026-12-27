@@ -660,7 +660,7 @@ bool Session::saves(int c, const plan::SnapshotRates& rates) const {
          plan::snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
 }
 
-std::optional<double> Session::round_trip_ms(bool kept, double row_ms) const {
+std::optional<plan::StateRoundTrip> Session::round_trip(bool kept, double row_ms) const {
   std::unique_lock lock(e_->resource_plan_mu(), std::try_to_lock);
   if (!lock.owns_lock()) return std::nullopt;
   const plan::SnapshotRates rates = plan::planned_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk()),
@@ -673,8 +673,9 @@ std::optional<double> Session::round_trip_ms(bool kept, double row_ms) const {
   uint64_t bytes = 0;
   if (newest >= 0 && e_->api()->snapshot_bytes(seq_, newest, 0, &bytes) != 0) return std::nullopt;
   const size_t held = newest >= 0 ? ck_[newest].prefix.size() : 0;
-  return double(bytes) / rates.save_bytes_per_ms + double(bytes) / rates.load_bytes_per_ms +
-         double(tokens_.size() - held) * row_ms;
+  return plan::StateRoundTrip{.save_ms = double(bytes) / rates.save_bytes_per_ms,
+                              .load_ms = double(bytes) / rates.load_bytes_per_ms,
+                              .recompute_ms = double(tokens_.size() - held) * row_ms};
 }
 
 int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {

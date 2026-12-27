@@ -1390,12 +1390,13 @@ void test_sessions_weighing() {
   int requests = 0;
   bool refused = false;
   double now = 0.0;
+  bool shown = true;  // the reply's first output, which weighs 10
   // `tokens` decoded by plain rounds, `sessions` sessions together for half a second, then a weighing with none ahead.
   const auto weigh = [&](int sessions, double tokens) {
     requests = 0;
     planner.sessions_decoding(now, sessions);
     planner.sessions_decoding(now += 500.0, 0);
-    if (tokens > 0.0) planner.generation_decoded(plain(tokens));
+    if (tokens > 0.0) planner.generation_decoded(plain(tokens), plain(tokens));
     return planner.weigh_decode_layouts({.budget = 0,
                                          .request =
                                              [&] {
@@ -1407,10 +1408,14 @@ void test_sessions_weighing() {
                                              },
                                          .rounds = [&] { return rounds; },
                                          .prices_at = kLayoutPriceContext,
-                                         .cache_layers = {}});
+                                         .cache_layers = {},
+                                         .objective = {.first_output_weight = 10.0},
+                                         .first_output_shown = shown,
+                                         .given = 1});
   };
   const auto lost = [&](const DecodeHomeChoice& c, double tokens) {
-    return c.sessions && !c.sessions->move && !c.moved() && near(c.sessions->lost_ms, tokens * token_ms, 1e-9);
+    return c.sessions && c.sessions->timing == MoveTiming::stay && !c.moved() &&
+           near(c.sessions->lost_ms, tokens * token_ms, 1e-9);
   };
   const DecodeHomeChoice first = weigh(2, few);
   check(requests == 1 && first.weighing.together == 2 && lost(first, few) && first.sessions->from == 1 &&
@@ -1429,8 +1434,19 @@ void test_sessions_weighing() {
   check(planner.workload().sessions == 1 && planner.decode_round().sessions == 1,
         "sessions weighing: the layouts are one session's until the move");
 
-  const DecodeHomeChoice move = weigh(2, enough);
-  check(move.moved() && move.sessions && move.sessions->move && move.sessions->lost_ms == move_ms && move.taken &&
+  shown = false;
+  for (const double more : {enough, 0.0}) {  // asked again, the same: the loss is entered by neither
+    const DecodeHomeChoice waits = weigh(2, more);
+    check(waits.once_shown && !waits.moved() && !waits.taken && waits.sessions &&
+              waits.sessions->timing == MoveTiming::once_shown && planner.workload().sessions == 1 &&
+              near(waits.sessions->lost_ms, (few + enough) * token_ms, 1e-9),
+          "sessions weighing: before the reply's first output the move waits for it, its loss as it was");
+  }
+  shown = true;
+  // Nothing decoded since: what the waiting weighing measured, the loss before it and the sessions counted.
+  const DecodeHomeChoice move = weigh(2, 0.0);
+  check(move.weighing.mix.tokens == enough && move.moved() && move.sessions &&
+            move.sessions->timing == MoveTiming::now && move.sessions->lost_ms == move_ms && move.taken &&
             move.taken->layouts.size() == 1 && move.taken->layouts[0].round.sessions == 2 && !move.drafters,
         "sessions weighing: the loss pays, the layouts prepared again for two");
   Workload two = one;

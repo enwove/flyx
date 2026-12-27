@@ -3359,7 +3359,7 @@ void test_bound_pass_width_quotes() {
     std::vector<BoundPassWidthQuote> quotes;
     for (int rows = 2 * FLYX_MAX_ROWS; rows <= 4096 && uint64_t(rows) * row_bytes * kSessions < budget; rows *= 2)
       quotes.push_back(quote(rows, row_bytes));
-    const int chosen = choose_bound_pass_rows(quotes, base_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+    const int chosen = choose_bound_pass_rows(quotes, base_ms, kPriorPassTokens, 0.0);
     std::printf("bound pass room, %s (a token %.3f ms without it): %d rows;", what, base_ms, chosen);
     for (const auto& q : quotes)
       std::printf(" %d: %.0f MiB, a token %.3f ms, saves %.0f ms;", q.rows, double(q.device_bytes) / double(kMiB),
@@ -3441,7 +3441,7 @@ void test_bound_pass_room_keeps_full_context_sessions() {
       quotes.push_back({rows, room * uint64_t(p.full_sessions()), d.exec_ms, bound_pass_saving_ms(d, pass, rows)});
       *widest_quoted = uint64_t(rows);
     }
-    return choose_bound_pass_rows(quotes, decode.exec_ms, DecodeLayoutAmortization{}.bound_pass_tokens);
+    return choose_bound_pass_rows(quotes, decode.exec_ms, kPriorPassTokens, 0.0);
   };
   uint64_t quoted = 0;
   const int kept = choose(promise, &quoted);
@@ -4314,7 +4314,7 @@ void test_sessions_weighing_with_drafter() {
     requests = round_asks = 0;
     planner.sessions_decoding(now, 2);
     planner.sessions_decoding(now += 500.0, 0);
-    planner.generation_decoded(mix);
+    planner.generation_decoded(mix, mix);
     return planner.weigh_decode_layouts({.budget = 0,
                                          .request =
                                              [&] {
@@ -4335,7 +4335,7 @@ void test_sessions_weighing_with_drafter() {
   constexpr double kSlow = 1.2, kSlower = 2.0;
   check(lost_a_token(first, in, kSlow) > 0.0, "sessions beside a drafter: the other prepared layout leads too");
   const DecodeHomeChoice stay = weigh(timed(first[in], few, kSlow));
-  check(stay.sessions && !stay.sessions->move && near_to(stay.sessions->rate, rate) &&
+  check(stay.sessions && stay.sessions->timing == MoveTiming::stay && near_to(stay.sessions->rate, rate) &&
             near_to(stay.sessions->other, other) && stay.sessions->move_ms == move_ms &&
             near_to(stay.sessions->lost_ms, few * token_ms),
         "sessions beside a drafter: both counts' layouts on the whole budget and the cache's layers, the loss short");
@@ -4344,8 +4344,8 @@ void test_sessions_weighing_with_drafter() {
         "sessions beside a drafter: the sessions stay, the prepared layouts weighed too, the rounds asked once");
 
   const DecodeHomeChoice move = weigh(drafted(enough));
-  check(move.moved() && move.sessions && move.sessions->move && move.taken && !move.drafters && requests == 1 &&
-            round_asks == 1,
+  check(move.moved() && move.sessions && move.sessions->timing == MoveTiming::now &&
+            move.taken && !move.drafters && requests == 1 && round_asks == 1,
         "sessions beside a drafter: the loss pays, no other weighing");
   if (!move.taken) return;
   const std::vector<PreparedLayout>& got = planner.prepared_layouts();
@@ -5121,7 +5121,7 @@ void test_reply_objective() {
   };
   const auto weighs = [](const WorkloadChoice& load, const WorkloadChoice& request, bool streams, double weight,
                          bool queue_counts) {
-    return reply_objective(load, request, streams) == ReplyObjective{weight, queue_counts};
+    return reply_objective(load, request, streams, /*shows_output=*/true) == ReplyObjective{weight, queue_counts};
   };
   const WorkloadChoice none;
   check(kChatFirstOutputWeight == 10.0, "the objective: chat's first output weighs 10");
@@ -5170,7 +5170,7 @@ void test_reply_objective() {
   // The kind in force: the request's, else the load's, else auto.  Only where it is batch is the queue's wait left out.
   const std::optional<Kind> kinds[] = {std::nullopt, Kind::automatic, Kind::chat, Kind::agent, Kind::batch};
   const std::optional<double> weights[] = {std::nullopt, 0.0, 7.0};
-  bool kind_ok = true, queue_ok = true;
+  bool kind_ok = true, queue_ok = true, unshown_ok = true;
   for (const auto& load_kind : kinds)
     for (const auto& request_kind : kinds)
       for (const auto& load_weight : weights)
@@ -5179,10 +5179,13 @@ void test_reply_objective() {
             const Kind in_force = request_kind ? *request_kind : load_kind.value_or(Kind::automatic);
             const WorkloadChoice load = choice(load_kind, load_weight), request = choice(request_kind, request_weight);
             kind_ok = kind_ok && workload_in_force(load, request) == in_force;
-            queue_ok = queue_ok && reply_objective(load, request, streams).queue_counts == (in_force != Kind::batch);
+            const bool counts = in_force != Kind::batch;
+            queue_ok = queue_ok && reply_objective(load, request, streams, true).queue_counts == counts;
+            unshown_ok = unshown_ok && reply_objective(load, request, streams, false) == ReplyObjective{0.0, counts};
           }
   check(kind_ok, "the objective: the kind in force the request's, else the load's, else auto, whatever the weights");
   check(queue_ok, "the objective: the queue's wait counted unless the kind in force is batch, whatever the weights");
+  check(unshown_ok, "the objective: a request that shows no output weighs 0 whatever is given, and queues alike");
   // A load as the bench record and the telemetry report it: a request of no choice of its own, its reply streamed.
   check(reported_objective(none) == ReportedObjective{Kind::automatic, 10.0} &&
             reported_objective(choice(Kind::agent)) == ReportedObjective{Kind::agent, 0.0} &&

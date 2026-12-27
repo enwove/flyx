@@ -147,14 +147,16 @@ double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
 }
 
 plan::ReplyObjective Engine::reply_objective(const GenerateRequest& req) const {
-  return plan::reply_objective(opt_.workload, req.workload, req.streams);
+  return plan::reply_objective(opt_.workload, req.workload, req.streams, req.shows_output());
 }
 
 std::string Engine::workload_text() const {
   // What the load's choice gives a request with none of its own, streamed and whole: the text says the planner's rules
   // and states none itself.
-  const plan::ReplyObjective streamed = plan::reply_objective(opt_.workload, {}, /*streams=*/true);
-  const plan::ReplyObjective whole = plan::reply_objective(opt_.workload, {}, /*streams=*/false);
+  const plan::ReplyObjective streamed =
+      plan::reply_objective(opt_.workload, {}, /*streams=*/true, /*shows_output=*/true);
+  const plan::ReplyObjective whole =
+      plan::reply_objective(opt_.workload, {}, /*streams=*/false, /*shows_output=*/true);
   const auto weight = [](const plan::ReplyObjective& objective) {
     char text[32];
     // 15 significant digits: a weight given in as many reads back as it was given, not as one rounded off.
@@ -170,25 +172,38 @@ std::string Engine::workload_text() const {
   return text;
 }
 
-bool Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget) {
+plan::MoveTiming Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
+                                              const plan::ReplyObjective& objective, bool first_output_shown,
+                                              int given) {
   const plan::DecodeHomeChoice c =
       unified_planner_.weigh_decode_layouts({.budget = budget,
                                              .request = request,
                                              .rounds = [this] { return layout_rounds(); },
                                              .prices_at = prices_.at,
-                                             .cache_layers = plan_allocator_.expert_cache_live_layers()});
+                                             .cache_layers = plan_allocator_.expert_cache_live_layers(),
+                                             .objective = objective,
+                                             .first_output_shown = first_output_shown,
+                                             .given = given});
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();  // the layouts are solved for another count of sessions
   if (c.install) install_round_prices(*c.install);
-  return c.moved();
+  return c.once_shown ? plan::MoveTiming::once_shown : c.moved() ? plan::MoveTiming::now : plan::MoveTiming::stay;
 }
 
 void Engine::log_decode_home(const plan::DecodeHomeChoice& c) const {
+  const auto when = [](plan::MoveTiming timing) {
+    switch (timing) {
+      case plan::MoveTiming::now: return ": moving";
+      case plan::MoveTiming::once_shown: return ": moving once the reply's first output is shown";
+      case plan::MoveTiming::stay: break;
+    }
+    return "";
+  };
   if (const auto& s = c.sessions)
     log::info("flyx: %d session%s decoding together: the layout for %d %.1f tokens/s, for %d %.1f tokens/s: lost %.1f "
               "of a %.1f ms move, %.0f tokens ahead%s",
               s->to, s->to == 1 ? "" : "s", s->from, 1000.0 * s->rate, s->to, 1000.0 * s->other, s->lost_ms,
-              s->move_ms, s->ahead, s->move ? ": moving" : "");
+              s->move_ms, s->ahead, when(s->timing));
   if (c.taken) log_layouts_taken(*c.taken);
   if (const auto& d = c.drafters) {
     const auto place = [](plan::ReplyClass cls) {
@@ -197,7 +212,7 @@ void Engine::log_decode_home(const plan::DecodeHomeChoice& c) const {
     log::info("flyx: drafter weights %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
               "of a %.1f ms move, %.0f tokens ahead%s",
               place(d->from_class), 1000.0 * d->rate, d->factor, place(d->to_class), 1000.0 * d->other,
-              d->other_factor, d->lost_ms, d->move_ms, d->ahead, d->move ? ": moving" : "");
+              d->other_factor, d->lost_ms, d->move_ms, d->ahead, when(d->timing));
   }
 }
 

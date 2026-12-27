@@ -1858,6 +1858,13 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
             "the objective, " + load_name + ": " + a.what + (a.streams ? ", streamed" : ", whole") + " (weight " +
                 std::to_string(got.first_output_weight) +
                 (got.queue_counts ? ", the queue's wait counted)" : ", the queue's wait not counted)"));
+      // One that shows no output has none to weigh, whatever was asked; its wait in the queue is its kind's.
+      GenerateRequest prepared = request, scored = request;
+      prepared.prefill_only = true;
+      scored.score = std::make_shared<ScoreSpec>();
+      const plan::ReplyObjective silent{0.0, a.worth.queue_counts};
+      check(sched.engine()->reply_objective(prepared) == silent && sched.engine()->reply_objective(scored) == silent,
+            "the objective, " + load_name + ": " + a.what + ", of a prompt only prepared or scored: weight 0");
     }
   };
   const Choice none;
@@ -1897,6 +1904,61 @@ void check_reply_objective(const char* model, EngineOptions eo, const SchedulerO
             {{Kind::chat}, true, {10.0, true}, "a request's chat over the load's weight"}});
   resolves({Kind::chat, 0.0}, "a load of chat and weight 0", "chat", 0,
            {{none, true, {0.0, true}, "the load's weight of 0 over its chat's 10"}});
+}
+
+// What the scheduler tells the planner of its requests (UnifiedPlanner::reply_estimates): the weight of those queued,
+// one admitted no longer among them where its decode layouts are weighed, and the mean first output weight of the
+// replies begun.
+std::atomic<const Engine*> replaying{nullptr};  // until its next prompt reused whole
+std::atomic<double> queued_at_replay{-1.0};
+
+void check_requests_told(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto mock = *cpu;
+  // A prompt reused whole: its decode home comes first, in the step that admitted it, then this.  A session asks once,
+  // without a generation, whether the head replays at all.
+  mock.replay_head = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    if (const Engine* e = g ? replaying.exchange(nullptr) : nullptr)
+      queued_at_replay = e->unified_planner().reply_estimates().queued;
+    return cpu->replay_head(p, s, g);
+  };
+  flyx_test_delegate(&mock);
+  eo.backend = "test-host-kv";
+  so.max_sessions = 1;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "requests told: " + err);
+    const auto queued = [&] { return sched.engine()->unified_planner().reply_estimates().queued; };
+    Request same = raw(sched, "again", "Keep generating.", 2), batch = raw(sched, "batch", "Sort these.", 2),
+            agent = raw(sched, "agent", "Call a tool.", 2);
+    batch.gen.workload.kind = plan::WorkloadKind::batch;
+    agent.gen.workload.kind = plan::WorkloadKind::agent;
+    Request scored = raw(sched, "score", "Rate this.", 1);  // shows no output: 1, though chat is what is asked
+    scored.gen.workload.kind = plan::WorkloadKind::chat;
+    scored.score.emplace();
+    scored.score_text_continuations = {" one", " two"};
+    auto busy = send(sched, raw(sched, "busy", "Keep generating.", 1500));
+    busy->wait_started();
+    replaying = sched.engine();
+    auto again = send(sched, same), second = send(sched, batch), third = send(sched, agent),
+         rated = send(sched, scored);
+    double waiting = 0.0;  // chat's 11, batch's none, agent's 1, the score's 1
+    while (!busy->job->finished() && (waiting = queued()) != 13.0) std::this_thread::yield();
+    check(waiting == 13.0, "requests told: those queued behind a running one, each at its weight (" +
+                               std::to_string(waiting) + ")");
+    for (const auto* r : {&busy, &again, &second, &third, &rated}) (*r)->wait();
+    check(busy->done && again->done && second->done && third->done && rated->done && again->reused > 0 &&
+              queued_at_replay == 2.0,
+          "requests told: a request admitted is queued no more as its layouts are weighed, those behind it are (" +
+              std::to_string(queued_at_replay.load()) + ")");
+    check(sched.engine()->unified_planner().reply_estimates().first_output_weight == 5.0,
+          "requests told: the mean weight of the four replies, two streams read as chat, the score none");
+    replaying = nullptr;
+  }
+  flyx_test_delegate(nullptr);
 }
 
 void check_fused_batch_publisher() {
@@ -1984,6 +2046,7 @@ int main(int argc, char** argv) {
     return flyx::test::finish("scheduler_test");
   }
   if (mode.empty()) check_reply_objective(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_requests_told(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
   std::string err;
   if (!sched.ok(&err)) {

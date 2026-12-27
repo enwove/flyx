@@ -10,7 +10,10 @@
 namespace flyx {
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
-    : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req),
+    : Generation(s, req, s->engine()->reply_objective(req), std::move(sink)) {}
+
+Generation::Generation(Session* s, const GenerateRequest& req, const plan::ReplyObjective& objective, TextSink sink)
+    : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req), objective_(objective),
       reply_(s->engine()->tokenizer(), req.stop, std::move(sink), req.stream_token_ids) {
   s_->set_in_use(true);
   e_->generation_began();
@@ -22,7 +25,7 @@ Generation::~Generation() {
   decoded_.tokens = double(emitted_);
   decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
   decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
-  e_->unified_planner().generation_decoded(decoded_);
+  e_->unified_planner().generation_decoded(decoded_, plan::decoded_since(decoded_, timed_from_));
   e_->generation_ended();
   s_->set_in_use(false);
 }

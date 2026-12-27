@@ -975,7 +975,8 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
 void Engine::reset_workload() {
   // What the load prepares serves every reply: where neither a workload nor a weight says who reads them, it weighs a
   // first output as a reply that does not stream does.
-  const plan::ReplyObjective objective = plan::reply_objective(opt_.workload, {}, /*streams=*/false);
+  const plan::ReplyObjective objective =
+      plan::reply_objective(opt_.workload, {}, /*streams=*/false, /*shows_output=*/true);
   unified_planner_.start_workload(has_drafter(), decode_shape_.round_width, plans_.given_widths,
                                   objective.first_output_weight);
 }

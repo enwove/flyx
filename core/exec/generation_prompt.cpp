@@ -148,7 +148,7 @@ bool Generation::prefill() {
     score_spec = {score_targets.data(), req_.score->top_logprobs, score_out.data()};
     in.score = &score_spec;
   }
-  const bool sample = pass.last && replies();
+  const bool sample = pass.last && req_.shows_output();
   int rc = 0;
   {
     // The next pass's bind compiles while this pass runs, reading this generation's plan and the allocator that
@@ -179,7 +179,7 @@ bool Generation::prefill() {
 }
 
 void Generation::warm_lookup() {
-  if (replies() && e_->options().lookup && !e_->lookup_widths().empty() && !(req_.grammar && req_.grammar_reference) &&
+  if (req_.shows_output() && e_->options().lookup && !e_->lookup_widths().empty() && !(req_.grammar && req_.grammar_reference) &&
       e_->options().cycle.empty())
     s_->rounds().warm_lookup(s_->tokens());
 }
@@ -239,6 +239,7 @@ bool Generation::finish_prefill() {
   // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
   // host memory, ~30 ms on the 27B) stay off the time to the first token.
   const bool more = deliver(r, req_.logprobs ? lps : nullptr);
+  note_shown();
   // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
   // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
   // prefill_ms (off the unified loop there is no resource plan to publish).

@@ -159,8 +159,8 @@ typedef struct {
   /* This reply's own choice: workload and first_output_weight as flyx_load_options takes them (NULL: not given; any
    * other value fails the call). The first given of this request's weight, its workload, the load's weight and the
    * load's workload holds. whole_reply != 0: the caller reads the reply only once it is whole, so auto weighs it as
-   * an agent's, not a chat's; on_event gets its events all the same. flyx_score and flyx_capture_activations are
-   * read whole whatever it says. */
+   * an agent's, not a chat's; on_event gets its events all the same. flyx_score and flyx_capture_activations show
+   * no output: a first output weighs 0 there whatever these say. */
   const char* workload;
   const double* first_output_weight;
   int32_t whole_reply;

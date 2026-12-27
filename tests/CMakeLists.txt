@@ -927,8 +927,8 @@ add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
 # on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
-# When decoding leaves its decode layout for another: once the time lost against it pays for the move; the sessions
-# decoding together that layouts are priced for (no model, no GPU).
+# When decoding leaves its decode layout for another: once the time lost against it pays for the move, which may wait
+# for a reply's first output; the sessions decoding together that layouts are priced for (no model, no GPU).
 add_test(NAME layout_rental COMMAND layout_rental_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
@@ -950,8 +950,8 @@ add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
-# The planner's run-time choices: layouts weighed at a lone home, rounds in flight, conversations at rest parked (pure
-# CPU).
+# The planner's run-time choices: layouts weighed at a lone home and when a move is made, rounds in flight,
+# conversations at rest parked, what the load's replies are taken to be (pure CPU).
 add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
 # The batches of several sessions' rounds, the host's turn and the host's steps beside the rounds in flight, against the
 # rules written out (no model).

@@ -133,10 +133,13 @@ struct GenerateRequest {
   // "workload" and "first_output_weight"; the C API's, from flyx_request's; none: the load's holds), and whether the
   // reply is streamed to its reader.  A reply the command line generates is, its tokens handed on as they come; the
   // server's as the request asks, and the C API's unless flyx_request::whole_reply says the caller takes it whole (the
-  // binding's when a call passes no callback); a score or an activation capture, whose result is returned whole, is
-  // not (prepare_request, for every entry point).  Engine::reply_objective resolves the two against the load's choice.
+  // binding's when a call passes no callback).  plan::reply_objective resolves the two against the load's choice, once a
+  // request (Scheduler::submit; Engine::reply_objective for a reply without a scheduler).
   plan::WorkloadChoice workload;
   bool streams = true;
+  // Whether it shows a reply at all: a prompt only prepared or scored, or captured from, gives none, and how it is read
+  // does not matter.
+  bool shows_output() const { return !prefill_only && !score; }
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
@@ -217,6 +220,9 @@ class Generation {
   // `req` (and the grammar and cancel flag it points to) must outlive the
   // generation.  sink may be empty.  The session is in use until the
   // generation is destroyed.
+  // `objective`: what the reply's time is worth, resolved with the request (the scheduler's jobs'); else here
+  // (Engine::reply_objective).
+  Generation(Session* s, const GenerateRequest& req, const plan::ReplyObjective& objective, TextSink sink);
   Generation(Session* s, const GenerateRequest& req, TextSink sink);
   ~Generation();
   // Fresh text prompt, no checkpoints. Solve through the same pass split as prefill without launching it.
@@ -383,7 +389,6 @@ class Generation {
   // The prompt and what the client saw of the reply become the session's conversation (Session::publish).
   void keep_conversation(const std::vector<int32_t>& reply, size_t published, int32_t stop_token);
   // Whether rounds follow the prompt.
-  bool replies() const { return !req_.prefill_only && !req_.score; }
   bool cancelled() const;
   // The penalties, where the request has any, count these `n` tokens as the reply's.
   bool penalize(const int32_t* reply, int n);
@@ -435,6 +440,7 @@ class Generation {
   Engine* e_;
   const flyx_backend_api* api_;
   const GenerateRequest& req_;
+  const plan::ReplyObjective objective_;
   // The prompt's embedding rows with the held images' a prefill reaches (encode_held), where held_from_ names one.
   std::vector<int32_t> held_rows_;
   std::vector<float> held_embeds_;
@@ -471,8 +477,14 @@ class Generation {
   // The rounds by round plan and the lookup rounds by width, with their tokens and the rounds' wall time; emitted_ at
   // the end (UnifiedPlanner::generation_decoded).
   plan::DecodedMix decoded_;
-  // As the rounds began: whether this was the engine's only generation, its generation epoch and round prices (the
-  // rounds' time is the layout's where both stay: DecodedMix::ms).
+  // What of it was decoded before the last layout move between the rounds (none: no move).
+  plan::DecodedMix timed_from_;
+  // As the rounds in the layout the reply is in begin, at its first or after that move: the clock and the rounds read;
+  // whether this is the engine's only generation, its generation epoch and round prices (the rounds' time is the
+  // layout's where both stay: DecodedMix::ms).
+  void begin_timed_rounds();
+  double timed_from_ms_ = 0.0;
+  int timed_from_round_ = 0;
   bool decode_alone_ = false;
   bool memory_moved_ = false;  // other programs took device memory, or gave it back, as this decoded (or before it)
   uint64_t decode_generation_epoch_ = 0, decode_prices_epoch_ = 0;
@@ -520,6 +532,13 @@ class Generation {
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
+  // After each round's tokens: the reply's first output, once shown, is told the planner
+  // (UnifiedPlanner::note_first_shown); a layout move that waited for it (MoveTiming::once_shown) is weighed again at a
+  // decode home of its own, asked for here once the reply decodes alone.
+  void note_shown();
+  bool shown_noted_ = false;
+  bool move_waits_ = false;        // for the first output to be shown
+  bool rehome_for_move_ = false;   // the replan due is for that weighing alone
   // This prompt's pass ran on the bound decode layout (unified_bound_prefill_pass): nothing was solved or published for
   // it, and the decode home after it keeps that layout where it still serves the rounds (ensure_decode_home).
   bool unified_prefill_on_bound_ = false;

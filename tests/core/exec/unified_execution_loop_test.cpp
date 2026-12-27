@@ -13,6 +13,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -5050,10 +5051,14 @@ void test_bound_pass_room_procedure() {
     uint64_t demand = 0;  // of a session there, the K/V outside the manifest
     int chunk = 0;        // an explicit prefill_chunk
     bool live = false;    // a shape's budgets are read live
+    double weight = 0.0;  // the workload's first output's
   };
   const Case cases[] = {
       {.what = "a publish timed", .widths = 4},
       {.what = "a publish measured", .observed = true, .widths = 4},
+      {.what = "a publish timed, a first output that weighs 10", .widths = 4, .weight = 10.0},
+      {.what = "a publish measured, a first output that weighs 10", .observed = true, .widths = 4, .weight = 10.0},
+      {.what = "a first output that weighs 0.25", .widths = 4, .weight = 0.25},
       {.what = "no mapping costs", .vmm = false, .widths = 4},
       {.what = "paged sessions", .paged = 48ull << 20, .widths = 4},
       {.what = "paged sessions of a limit of 3", .paged = 48ull << 20, .limit = 3, .committed = 2, .widths = 4},
@@ -5093,6 +5098,7 @@ void test_bound_pass_room_procedure() {
       {.what = "passes narrower than two rounds", .widest = 31},
   };
   int widths = 0, saving = 0, mapping = 0, chosen = 0, timed = 0, dearer = 0, narrowed = 0;
+  std::map<std::string, int> rooms;
   for (const Case& c : cases) {
     const std::string what = std::string("bound pass room, ") + c.what + ": ";
     struct Side {
@@ -5191,6 +5197,7 @@ void test_bound_pass_room_procedure() {
       run();
       return a.scripted_ms();
     };
+    a.rig.planner.start_workload(c.drafts, 0, {}, c.weight);
     const BoundPassRoom got = a.rig.planner.bound_pass_room(decode[0], 1, rounds, facts, build);
 
     BoundPassRoom want;
@@ -5247,7 +5254,7 @@ void test_bound_pass_room_procedure() {
         PlanRequest pass = req;
         pass.work = work(b, rows, 0, false);
         pass.work.bound_pass_rows = rows;
-        OwnLayoutExtras extras;
+        OwnLayoutExtras& extras = q.extras;
         if (!c.observed) {
           PlanRequest own = pass;
           own.work.bound_pass_rows = 0;
@@ -5271,20 +5278,24 @@ void test_bound_pass_room_procedure() {
           if (own_layout.ok) {
             std::sort(times.begin(), times.end());
             pass.publish_overhead_ms = times[1] / 2.0;
-            if (vmm)
-              extras.maps_ms = own_layout_vmm_ms(walk_device_need(own_layout.walk_result),
-                                                 walk_device_need(d.walk_result), vmm->granule_bytes,
+            if (vmm) {
+              const uint64_t own_need = walk_device_need(own_layout.walk_result);
+              const uint64_t decode_need = walk_device_need(d.walk_result);
+              extras.maps_ms = own_layout_vmm_ms(own_need, decode_need, vmm->granule_bytes,
                                                  vmm->map_ms_per_granule + vmm->access_ms_per_granule +
                                                      vmm->unmap_ms_per_granule);
+              extras.unmaps_ms =
+                  own_layout_vmm_ms(own_need, decode_need, vmm->granule_bytes, vmm->unmap_ms_per_granule);
+            }
             extras.move_back_ms = own_layout.move_to_decode_ms;
           }
         }
-        want.publish_ms.push_back(pass.publish_overhead_ms);
-        want.extras.push_back(extras);
+        q.publish_ms = pass.publish_overhead_ms;
         if (const auto saved = bound_pass_saving_ms(with_room, pass, rows)) q.saved_ms = *saved + extras.ms();
         want.quotes.push_back(q);
       }
       want.tokens = 1024;
+      want.first_output_weight = c.weight;
       // The widest that pays, then at the end of the context: its token there dearer than one without the room by more
       // than at the start costs that much more, and a prompt that fills the context may run no narrower.
       const auto shrink = [](PrefillBudgets b, uint64_t bytes) {
@@ -5327,7 +5338,15 @@ void test_bound_pass_room_procedure() {
       std::optional<HandPlanShape> bare_shape;
       std::vector<bool> priced(want.quotes.size());
       for (;;) {
-        want.rows = choose_bound_pass_rows(want.quotes, want.base.ms, 1024);
+        want.rows = 0;
+        // What a prompt saves before its reply's first token at 1 + the weight: all but the publish back, the graphs it
+        // drops, the move back and the unmapping.
+        for (const BoundPassWidthQuote& q : want.quotes) {
+          if (!q.saved_ms || q.narrows_prompt) continue;
+          const double after = q.publish_ms + 25.0 + q.extras.move_back_ms + q.extras.unmaps_ms;
+          const double saved = *q.saved_ms + c.weight * (*q.saved_ms - after);
+          if (saved > 1024 * std::max(0.0, q.token_ms - want.base.ms)) want.rows = q.rows;
+        }
         if (want.rows == 0) break;
         size_t i = 0;
         while (want.quotes[i].rows != want.rows) ++i;
@@ -5355,19 +5374,20 @@ void test_bound_pass_room_procedure() {
     bool alike = got.priced == want.priced && got.rows == want.rows && got.full_sessions == want.full_sessions &&
                  got.sessions == want.sessions && got.tokens == want.tokens && got.base.round == want.base.round &&
                  same_bits(got.base.ms, want.base.ms) && got.round_tokens == want.round_tokens &&
-                 got.quotes.size() == want.quotes.size() && got.publish_ms.size() == got.quotes.size() &&
-                 got.extras.size() == got.quotes.size();
+                 got.quotes.size() == want.quotes.size() &&
+                 got.first_output_weight == want.first_output_weight;
     for (size_t i = 0; alike && i < want.quotes.size(); ++i) {
       const BoundPassWidthQuote &g = got.quotes[i], &w = want.quotes[i];
       alike = g.rows == w.rows && g.device_bytes == w.device_bytes && same_bits(g.token_ms, w.token_ms) &&
               g.narrows_prompt == w.narrows_prompt &&
               g.saved_ms.has_value() == w.saved_ms.has_value() &&
               same_bits(g.saved_ms.value_or(0.0), w.saved_ms.value_or(0.0)) &&
-              same_bits(got.publish_ms[i], want.publish_ms[i]) &&
-              same_bits(got.extras[i].maps_ms, want.extras[i].maps_ms) &&
-              same_bits(got.extras[i].move_back_ms, want.extras[i].move_back_ms);
+              same_bits(g.publish_ms, w.publish_ms) &&
+              same_bits(g.extras.maps_ms, w.extras.maps_ms) &&
+              same_bits(g.extras.unmaps_ms, w.extras.unmaps_ms) &&
+              same_bits(g.extras.move_back_ms, w.extras.move_back_ms);
       saving += w.saved_ms.has_value();
-      mapping += want.extras[i].maps_ms > 0.0;
+      mapping += w.extras.maps_ms > 0.0;
     }
     flyx::test::check(alike, what + "as written out (" + std::to_string(got.rows) + " rows of " +
                                  std::to_string(got.quotes.size()) + " widths, " + std::to_string(want.rows) + " of " +
@@ -5379,6 +5399,7 @@ void test_bound_pass_room_procedure() {
                       what + std::to_string(got.full_sessions) + " full-context sessions");
     flyx::test::check(want.quotes.size() == c.widths, what + std::to_string(want.quotes.size()) + " widths priced");
     widths += int(want.quotes.size());
+    rooms[c.what] = got.rows;
     chosen += want.rows > 0;
     timed += int(b.solves);
   }
@@ -5388,6 +5409,11 @@ void test_bound_pass_room_procedure() {
                         " with a saving, " + std::to_string(mapping) + " that map more, " + std::to_string(chosen) +
                         " rooms chosen, " + std::to_string(timed) + " solves timed; at the end of the context " +
                         std::to_string(dearer) + " dearer, " + std::to_string(narrowed) + " that narrow a prompt");
+  const int whole_time = rooms.at("a publish timed"),
+            first_output = rooms.at("a publish timed, a first output that weighs 10");
+  flyx::test::check(first_output > whole_time, "bound pass room: a first output that weighs 10 takes a room of " +
+                                                   std::to_string(first_output) + " rows, whole time " +
+                                                   std::to_string(whole_time));
 }
 
 // A session the bound decode layout was not walked for (another context: other K/V) joins it with its first short

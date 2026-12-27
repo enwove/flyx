@@ -66,15 +66,14 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
 
 void Engine::log_bound_pass_room(const plan::BoundPassRoom& room) const {
   std::string table;
-  for (size_t i = 0; i < room.quotes.size(); ++i) {
-    const plan::BoundPassWidthQuote& q = room.quotes[i];
+  for (const plan::BoundPassWidthQuote& q : room.quotes) {
     char one[280];
     std::snprintf(one, sizeof one,
                   "%s%d rows: %.1f MiB, a token %.3f ms, saves %s (a publish %.1f ms, maps %.1f ms, the move back "
                   "%.1f ms)%s",
                   table.empty() ? "" : "; ", q.rows, double(q.device_bytes) / 1048576.0, q.token_ms,
                   q.saved_ms ? (std::to_string(int(*q.saved_ms + 0.5)) + " ms").c_str() : "(not on the layout)",
-                  room.publish_ms[i], room.extras[i].maps_ms, room.extras[i].move_back_ms,
+                  q.publish_ms, q.extras.maps_ms, q.extras.move_back_ms,
                   q.narrows_prompt ? ", narrows a full context's prompt" : "");
     table += one;
   }
@@ -83,9 +82,10 @@ void Engine::log_bound_pass_room(const plan::BoundPassRoom& room) const {
     std::snprintf(by, sizeof by, "round %s: %.2f tokens", round_name(size_t(room.base.round)).c_str(),
                   room.round_tokens[size_t(room.base.round)]);
   log::info("flyx: prompt passes on the bound decode layout: room for %d rows in each of %llu sessions (%d at full "
-            "context without it; a token %.3f ms without it (%s), weighed over %d tokens): %s",
+            "context without it; a token %.3f ms without it (%s), weighed over %d tokens, a millisecond before a "
+            "prompting reply's first token weighing %.4g): %s",
             room.rows, static_cast<unsigned long long>(room.sessions), room.full_sessions, room.base.ms, by,
-            room.tokens, table.empty() ? "no width priced" : table.c_str());
+            room.tokens, 1.0 + room.first_output_weight, table.empty() ? "no width priced" : table.c_str());
 }
 
 bool Engine::keep_bound_pass_rows(int rows, std::string* err) {

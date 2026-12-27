@@ -73,11 +73,20 @@ A conversation at rest keeps its state on the device in room the weights do not 
 the head is off the device, admission solves the decode layout again without the conversations at rest
 (`Scheduler::make_way`) and asks the planner how many of them to park
 (`UnifiedPlanner::idle_states_to_park`; none where the layout holds every layer): the number, least recently
-used first, that saves the request the most time beyond what their states' way to host memory and back costs
-at the measured rates (`plan::conversations_to_park`). A new conversation takes the slot of one that leaves
-over. What it saves (`plan::idle_state_saving_ms`) is the time of its rounds on the weights that take the room
-(at most `DecodeLayoutAmortization::idle_state_rounds`, 64) and of the prompt rows that slot's session already
-holds and no stored snapshot does.
+used first, that pays the most beyond what their states' way to host memory and back costs at the measured
+rates (`plan::conversations_to_park`). A new conversation takes the slot of one that leaves over. What the
+request saves (`plan::idle_state_saving_ms`) is the time of its rounds on the weights that take the room, as
+many as the load's replies take (`plan::parking_rounds`: 64 until one is measured) within the tokens it may
+decode, and of the prompt rows that slot's session already holds and no stored snapshot does.
+
+Each side is weighed by [the objective](#the-objective) (`plan::parking_cost_ms`). The way out comes before the
+admitted request's first output and holds up the queue: a millisecond of it costs what it costs the two. The way
+back comes before the first output of the request the conversation returns with, whose weight is taken to be the
+mean of the replies begun; every state that leaves is charged for it. The prompt rows saved come before the
+request's first output too. One request alone seldom pays for a state's way, so what keeping the states lost the
+requests admitted before counts beside what this one saves, as for a layout move (a rental), until some leave or
+none is at rest; none leaves for a request that saves nothing itself. `-v` prints a line for each admission that
+weighed any.
 
 ## The objective
 
@@ -91,7 +100,15 @@ cost = (1 + first_output_weight) * (time until the first output) + (time after i
 ```
 
 (`ReplyObjective::cost_ms`). At weight 0 a reply costs its whole time and nothing else. The time a request waits in
-the queue before its prompt runs is part of the time until its first output where `queue_counts` holds.
+the queue before its prompt runs is part of the time until its first output where `queue_counts` holds, so a
+millisecond that holds up a queued request costs `1 + first_output_weight` of that request's, else nothing
+(`plan::queued_weight`).
+
+The planner's run-time choices trade by it: when decoding [moves to another layout](#drafter-weights), the room kept for
+[a prompt pass on the decode layout](#prompt-passes-on-the-decode-layout), and the
+[conversations at rest](#what-happens-at-load) that leave the device. At weight 0 with nothing queued each trades whole
+milliseconds. A request that shows no output (a prompt only prepared, scored or captured from) weighs 0 whatever was
+chosen.
 
 Two arguments choose the objective, each given for the load and for one request:
 
@@ -120,12 +137,13 @@ slowed below its reader's pace makes them wait again.
 
 A request carries two facts to the engine: its own choice, which the server reads from the two fields and the C API
 from `flyx_request`'s, and whether its reply is streamed to its reader (`GenerateRequest::workload`, `streams`).
-`Engine::reply_objective` holds them against the load's `EngineOptions::workload` with `plan::reply_objective`: a
-request's objective is worked out there and nowhere else. A request of the command line carries no choice and is
-read as a stream: `flyx run` and `chat` hand each token on as it comes, and `flyx bench` measures such a reply. One
-of `flyx_generate` is read as a stream unless its `whole_reply` says the caller takes it whole, as the Python binding
-says for a call with neither `on_text` nor `on_event`. A score or an activation capture, whose result is returned
-whole, is read whole by every entry point (`prepare_request`). The load says its choice in its log
+`plan::reply_objective` holds them against the load's `EngineOptions::workload`, once a request: by the scheduler as it
+is submitted, for its wait in the queue, its admission and its reply alike, and by `Engine::reply_objective` for a
+reply generated without a scheduler (`flyx run`, `chat`, `bench`, the C API). A request of the command line carries no
+choice and is read as a stream: `flyx run` and `chat` hand each token on as it comes, and `flyx bench` measures such a
+reply. One of `flyx_generate` is read as a stream unless its `whole_reply` says the caller takes it whole, as the
+Python binding says for a call with neither `on_text` nor `on_event`. How a score or an activation capture is read does
+not matter: it shows no output (`GenerateRequest::shows_output`). The load says its choice in its log
 (`flyx-server: workload ...`, and `-v` on the command line), `flyx bench --json` records it as `workload` and
 `first_output_weight` (`plan::reported_objective`), `GET /v1/telemetry` reports it so in `model`, and `flyx monitor`
 shows it where its line has room.
@@ -142,10 +160,11 @@ moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass
 `host_steps_beside_rounds`), the conversations at rest that leave the device for a request (`idle_states_to_park`).
 Those of a load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement
 departs from what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it
-what they measured (`generation_decoded`, `sessions_decoding`). The engine carries a choice out: it publishes the
-layout, installs the round prices the choice names and writes the log lines from the numbers it returns. What every
-round asks, the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the host's steps
-and whether a heat check is due (`heat_check_due`), solves nothing and takes no lock.
+what they measured (`reply_begun`, `generation_decoded`, `note_first_shown`, `request_admitted`, `sessions_decoding`,
+`requests_queued`). The engine carries a choice out: it publishes the layout, installs the round prices the choice names
+and writes the log lines from the numbers it returns. What every round asks, the round a work batch is stamped with
+(`decode_round`), the rounds in flight, the batches, the host's steps and whether a heat check is due
+(`heat_check_due`), solves nothing and takes no lock.
 
 The speculation's choices by tokens a millisecond are pure functions beside the planner (`plan::FastestRound`,
 `fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes.
@@ -163,6 +182,12 @@ load's. The planner prepares the decode layouts for the workload (`UnifiedPlanne
 for its class's round (`plan::class_round`), and the round of the layout decoding is in (`plan::DecodeLayoutRound`)
 stamps every work batch with its class's draft share, its drafts and the room below, and every runtime snapshot with its
 sessions.
+
+What the run-time choices assume of the replies is one prior for every load (`plan::kPriorDecodeRounds`, the decode
+rounds one takes; `plan::kPriorTokensUntilShown`, the tokens it has given when its first output is shown;
+`plan::kPriorPassTokens`, the tokens decoded for each wide prompt pass). The first two give way to what the load
+measures of its replies (`plan::reply_estimates`: their mean tokens, rounds, tokens until the first output is shown and
+first-output weight). No solve reads them.
 
 The workload also states, for each class, the rows a reply's prompt pass adds and the decode rounds a reply takes, and
 what the replies' first output weighs. A load starts from a workload that states no prompt pass, for every
@@ -269,19 +294,29 @@ again (`plan::layout_move_ms`, and the load's own decode solve for the solve). A
 other generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have
 ended), the planner (`UnifiedPlanner::weigh_decode_layouts`) adds the time what was decoded since it last looked
 (`plan::DecodedMix`) lost in the current layout against the other (`plan::LayoutRental`), moves once that loss, with
-what the generation about to decode would lose (`plan::tokens_ahead`: the load's generations' mean, within the request's
-budget), reaches the move's cost, and forgets the loss when the current layout leads again. Each layout is rated at its
-prices scaled by what the replies decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time
-where no other generation began or ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed
-too): the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU beside the host's
-other work), so a layout priced faster whose replies take longer is rated at what they took. Like renting skis before
-buying: weighed after every token, this would spend at most twice what the better of never moving and moving at once
-would have spent, however long the other layout leads; weighed only where a move can happen, the tokens until the next
-weighing are lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds. A move
-names the new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start from
-that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
-(`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the longer of
-the two (the repacks after the CPU's bounce of the pageable copies).
+what the generation about to decode would lose (`plan::tokens_ahead`: the mean of the load's replies, within the
+request's budget), reaches the move's cost, and forgets the loss when the current layout leads again. A move holds up
+whoever waits, so when it is made is weighed too (`plan::move_timing`). Before the reply's first output is shown it
+delays that output, at the reply's `first_output_weight`; made once the output is shown, it costs the reply its whole
+time alone, and the tokens until then are decoded where the reply is. The planner takes the cheaper: with a first output
+that weighs nothing the move is made at the decode home, and with a person reading the stream it waits for the first
+output unless the tokens until that output would lose more than the wait is worth (a long reasoning no one is shown). A
+move that waits enters nothing and loses no measurement; the generation asks again at a decode home of its own once its
+first output is shown and it decodes alone (`Generation::note_shown`), and leaves the move to the next reply where it
+ends before that. The wait is a rental too: once decoding has lost, since the move first waited, what waiting saves, a
+move that pays at that output's weight waits no more (`LayoutRental::leave`), so replies that end with their first
+output, a tool call shown whole, do not keep it waiting without end. Each layout is rated at its prices scaled by what
+the replies decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation
+began or ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too; of a reply that
+moved, the rounds since): the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU
+beside the host's other work), so a layout priced faster whose replies take longer is rated at what they took. Like
+renting skis before buying: weighed after every token, this would spend at most twice what the better of never moving
+and moving at once would have spent, however long the other layout leads; weighed only where a move can happen, the
+tokens until the next weighing are lost or saved whole, so each weighing counts them, and keeps that bound as far as
+their count holds. A move names the new layout's round prices, which the engine installs, so the chooser and the
+scheduler's batches start from that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU
+takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the
+longer of the two (the repacks after the CPU's bounce of the pageable copies).
 
 ## Per-request plans
 
@@ -534,19 +569,21 @@ layout, as the planner prices that layout's move to decode (`UnifiedPlan::move_t
 its move in is priced from the weights bound at the time, which the load has not bound yet), and the round graphs the
 publish back drops, which the pass keeps (`plan::kLayoutGraphRecaptureMs`, 25 ms, as a swap of experts is priced). It
 keeps the
-widest width whose pass saves more than the room adds to a decoded token over a conversation's tokens
-(`DecodeLayoutAmortization::bound_pass_tokens`, 1,024: the conversation's first prompt is the wide one, its later
+widest width whose pass saves more, by [the objective](#the-objective), than the room adds to a decoded token over a
+conversation's tokens (`plan::kPriorPassTokens`, 1,024: the conversation's first prompt is the wide one, its later
 prompts read the replies back, and four replies of 256 tokens follow it; `plan::choose_bound_pass_rows`); none where no
-width does. Plain decoding's token is the round the solve prices. A drafter's rounds run at the width the speculation
-chooser picks and give more than a token each, where the solve prices one round at the expected width (its verify rows
-and draft steps): a token is the layout's round plans priced as the chooser starts from them
-(`plan::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens the acceptance a
-session starts from expects of it, the round giving the most tokens a millisecond (`plan::decoded_token_price`). The
-width chosen so is then priced at the end of the served context, where the K/V has taken the bytes the layout leaves
-unused at the start, that outside the manifest too (the MTP layer's, `flyx_seq_size::demand_device`;
-`plan::settle_bound_pass_rows`): the decoded token costs the more of the two positions, and a room that narrows the
-passes of a prompt that fills the context (`plan::narrower_prompt_passes`) is not kept; the next width that pays is
-priced the same way. That prompt's last 262,144 tokens are solved, in a bounded number of walks
+width does. Of what a pass saves, the publish back, the graphs it drops, its move and its unmapping come after the
+reply's first token (`plan::after_first_token_ms`) and weigh 1; the rest holds that token up and weighs
+`1 + first_output_weight`, at the load's weight. Plain decoding's token is the round the solve prices. A drafter's
+rounds run at the width the speculation chooser picks and give more than a token each, where the solve prices one round
+at the expected width (its verify rows and draft steps): a token is the layout's round plans priced as the chooser
+starts from them (`plan::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens
+the acceptance a session starts from expects of it, the round giving the most tokens a millisecond
+(`plan::decoded_token_price`). The width chosen so is then priced at the end of the served context, where the K/V has
+taken the bytes the layout leaves unused at the start, that outside the manifest too (the MTP layer's,
+`flyx_seq_size::demand_device`; `plan::settle_bound_pass_rows`): the decoded token costs the more of the two positions,
+and a room that narrows the passes of a prompt that fills the context (`plan::narrower_prompt_passes`) is not kept; the
+next width that pays is priced the same way. That prompt's last 262,144 tokens are solved, in a bounded number of walks
 (`plan::PrefillSearchPolicy`), so that a load with a 1M context and little host RAM does not search for minutes. The
 room never takes what the load promises its sessions (`plan::BoundPassSessionPromise`): where the decode layout holds
 every weight, the load holds as many sessions at full context as fit past the weights, up to its session limit
@@ -915,7 +952,8 @@ load, a lone user's ([the workload](#the-workload)), and the planner measures th
 scheduler reports them (`UnifiedPlanner::sessions_decoding`, `plan::DecodeConcurrency`: the wall time while any decodes,
 each stretch weighed by how many do). Where they differ, at a lone session's decode home it prices the current layout
 and the one solved for the measured count, both for that many sessions (`plan::price_layout_rounds`), and moves once
-decoding in the current one has lost what the move costs (`plan::LayoutRental`, as for the drafters' layouts); the
+decoding in the current one has lost what the move costs (`plan::LayoutRental`, timed by who it holds up as for the
+drafters' layouts); the
 planner then prepares the layouts again for that count, decoding in the one a load starts in (`plan::start_layout`).
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no

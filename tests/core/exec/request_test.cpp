@@ -124,11 +124,11 @@ void check_logprobs_validation(Engine& e, Session& s) {
   check_generate_refused(g_typical, want_relaxed, "generate rejects logprobs with accept_typical > 0");
 }
 
-// A score and an activation capture are returned whole whatever entry point asks for them, a generated reply is handed
-// on as it comes: prepare_request reads each so (GenerateRequest::streams), and under a load that names no workload
-// Engine::reply_objective gives the one a whole reply's objective (agent's: its first output weighs 0), the other a
-// stream's (chat's: 10).  A workload the request names holds over how it is read.
-void whole_results(Engine& e, const Session& s) {
+// A score and an activation capture show no output as prepare_request makes them (GenerateRequest::shows_output): under
+// a load that names no workload Engine::reply_objective weighs none for them, a generated reply's as a stream's (chat's:
+// 10).  Nor does a workload the request names give a score one: chat's weight is none there, batch's wait in the queue
+// still batch's.
+void results_without_output(Engine& e, const Session& s) {
   Request generated;
   generated.chat = false;
   generated.tokens = {5, 6, 7, 8};
@@ -138,23 +138,26 @@ void whole_results(Engine& e, const Session& s) {
   Request captured = generated;
   captured.capture.emplace();
   captured.capture->hooks = {{0, "mlp.down_proj", false, true}};
-  Request scored_as_chat = scored;
+  Request scored_as_chat = scored, scored_as_batch = scored, generated_as_batch = generated;
   scored_as_chat.gen.workload.kind = plan::WorkloadKind::chat;
+  scored_as_batch.gen.workload.kind = generated_as_batch.gen.workload.kind = plan::WorkloadKind::batch;
   struct Case {
     const Request* request;
-    bool streams;
+    bool shows_output;
     plan::ReplyObjective worth;
     const char* what;
   };
   for (const Case& c : {Case{&generated, true, {10.0, true}, "a generated reply: a stream, chat's objective"},
-                        Case{&scored, false, {0.0, true}, "a score: returned whole, agent's objective"},
-                        Case{&captured, false, {0.0, true}, "an activation capture: returned whole, agent's objective"},
-                        Case{&scored_as_chat, false, {10.0, true}, "a score that names chat: chat's objective"}}) {
+                        Case{&scored, false, {0.0, true}, "a score: no output to weigh"},
+                        Case{&captured, false, {0.0, true}, "an activation capture: no output to weigh"},
+                        Case{&scored_as_chat, false, {0.0, true}, "a score that names chat: no output to weigh"},
+                        Case{&scored_as_batch, false, {0.0, false}, "a score that names batch: batch's"},
+                        Case{&generated_as_batch, true, {0.0, false}, "a stream that names batch: batch's"}}) {
     RenderedChat rc;
     PreparedRequest p;
     std::string err;
     const bool ok = ready(e, s, *c.request, &rc, &p, &err);
-    check(ok && p.gen.streams == c.streams && e.reply_objective(p.gen) == c.worth,
+    check(ok && p.gen.shows_output() == c.shows_output && e.reply_objective(p.gen) == c.worth,
           std::string(c.what) + " (" + err + ")");
   }
 }
@@ -1002,7 +1005,7 @@ int main(int argc, char** argv) {
   empty.chat = false;
   check(!ready(e, s, empty, &rc, &p, &err) && err == "empty prompt", "no prompt at all is refused");
   check_logprobs_validation(e, s);
-  whole_results(e, s);
+  results_without_output(e, s);
   check(tok.prefix().empty(), "a tokenizer without a post-processor's tokens: no prefix (raw text as it is, above)");
   if (argc > 3) raw_prompt_after_prefix(argv[3]);
   if (argc > 4) harmony_budget(argv[4]);

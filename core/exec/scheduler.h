@@ -99,6 +99,7 @@ class Job {
 
   std::weak_ptr<CancelGate> gate_;
   Request in_;
+  plan::ReplyObjective objective_;   // what its time is worth, queued and running: resolved at submit
   RenderedChat prompt_;              // rendered at submit; its text also recognises the same conversation
   struct Pending {
     PreparedRequest request;
@@ -216,17 +217,20 @@ class Scheduler {
   bool prepare_next();
   void prepare_beside_rounds();  // steps of prepare_next beside the rounds in flight, as the planner paces them
   std::vector<Engine::KvForecast> running_forecasts() const;  // the running requests' (Engine::fits_shared_kv)
+  // What the queued jobs' wait weighs (plan::queued_weight each), `but` left out (mu_ held).
+  double queued_weight(const Job* but = nullptr) const;
   // Starts the queued requests that can start (mu_ held; released while one is made ready).
   void admit(std::unique_lock<std::mutex>& lock);
   // Gives a job its session and makes it ready.  kWaits: that session is
   // running another request; kOver: the job ended here (its error is sent).
-  Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
+  // `queued`: what the other queued jobs' wait weighs (plan::queued_weight each).
+  Start start(const std::shared_ptr<Job>& job, double queued, std::unique_ptr<Running>* out);
   // Applies the planner's choice of the conversations at rest that leave the device for an admitted request
   // (UnifiedPlanner::idle_states_to_park): it gains rounds, by the weights that take their room, and prompt rows, those
-  // it shares with the one whose session it takes over.  `end`, `history`, `active`, `plan` and *growth: the request's
-  // admission (Engine::fits_shared_kv); *growth becomes the one it has then.
-  void make_way(const GenerateRequest& gen, int end, const Session* history,
-                const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
+  // it shares with the one whose session it takes over.  `queued`: start's; `end`, `history`, `active`, `plan` and
+  // *growth: the request's admission (Engine::fits_shared_kv); *growth becomes the one it has then.
+  void make_way(const GenerateRequest& gen, const plan::ReplyObjective& objective, double queued, int end,
+                const Session* history, const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
                 Engine::KvForecast* growth, PrefixCache::Choice* choice);
   // One unit of work for every running request the device is ready for.
   void advance_all();

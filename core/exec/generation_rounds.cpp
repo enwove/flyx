@@ -124,10 +124,8 @@ bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
 }  // namespace
 
 void Generation::begin_rounds(bool more) {
-  decoding_ms_ = os::now_ms();
-  decode_alone_ = e_->generations() == 1 && !memory_moved_;
-  decode_generation_epoch_ = e_->generation_epoch();
-  decode_prices_epoch_ = e_->round_prices_epoch();
+  begin_timed_rounds();
+  decoding_ms_ = timed_from_ms_;
 
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
@@ -277,6 +275,27 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
   return -1;
 }
 
+void Generation::note_shown() {
+  if (!shown_noted_) {
+    if (!shown()) return;
+    shown_noted_ = true;
+    e_->unified_planner().note_first_shown(emitted_);
+  }
+  // Weighed again only where a move can be made and the reply decodes on: a move at its end would hold that up for
+  // tokens it never decodes.  Beside another generation none can: asked after every round until the reply is alone.
+  if (move_waits_ && unified_active_ && !unified_replan_due_ && launching_ && emitted_ < max_new_ && !batched_ &&
+      e_->generations() <= 1)
+    unified_replan_due_ = rehome_for_move_ = true;
+}
+
+void Generation::begin_timed_rounds() {
+  timed_from_ms_ = os::now_ms();
+  timed_from_round_ = result_.usage.rounds;
+  decode_alone_ = e_->generations() == 1;
+  decode_generation_epoch_ = e_->generation_epoch();
+  decode_prices_epoch_ = e_->round_prices_epoch();
+}
+
 // The planner's choice (UnifiedPlanner::in_flight_limit) on this reply's facts.
 int Generation::in_flight_limit() const {
   return e_->unified_planner().in_flight_limit({.masks_every_round = every_,
@@ -338,6 +357,7 @@ bool Generation::round(bool wait, bool* busy) {
   const int bad = rejected(read.r, again);
   if (bad >= 0) return choose_again(read.r, bad, lps);
   if (!deliver(read.r, lps) || read.r.stopped) launching_ = false;
+  note_shown();
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (launching_ && unified_active_) check_home();
   return true;
@@ -452,6 +472,7 @@ bool Generation::choose_again(const flyx_round_result& r, int bad, const flyx_to
   head.n_tokens = bad;
   head.stopped = 0;
   const bool more = deliver(head, lps);
+  note_shown();
   for (int k = 0; k < in_flight_; ++k) {  // the rounds behind it ran on what is now undone
     flyx_round_result behind{};
     if (const int rc = api_->read(s_->seq(), &behind); rc != 0) return refused("read", rc);
@@ -487,12 +508,13 @@ bool Generation::finish_up() {
   }
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;
-  u.decode_ms = os::now_ms() - decoding_ms_;
-  // The rounds' wall time where this generation decoded them alone (no other began or ended meanwhile) in the layout it
-  // began them in: what they took there, all of them, the clock's untimed rounds too.
-  if (decode_alone_ && u.rounds > 0 && e_->generation_epoch() == decode_generation_epoch_ &&
+  const double now = os::now_ms();
+  u.decode_ms = now - decoding_ms_;
+  // The wall time of the rounds in the layout the reply ended in, where this generation decoded them alone (no other
+  // began or ended meanwhile): what they took there, all of them, the clock's untimed rounds too.
+  if (decode_alone_ && u.rounds > timed_from_round_ && e_->generation_epoch() == decode_generation_epoch_ &&
       e_->round_prices_epoch() == decode_prices_epoch_)
-    decoded_.ms = u.decode_ms;
+    decoded_.ms = now - timed_from_ms_;
   if (memory_moved_) {  // rounds that waited for the pages Windows moved
     forget_round_times();
     s_->rounds().forget_ratios();

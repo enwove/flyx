@@ -56,7 +56,7 @@ void Generation::unified_bind_session(int pos_begin) {
   solved_pass_.reset();
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
-  unified_replan_due_ = false;
+  unified_replan_due_ = rehome_for_move_ = false;
   unified_prefill_on_bound_ = false;
   heat_ledger_.routes = {};
   heat_ledger_.pending_transfer_ms.reset();
@@ -98,18 +98,24 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   // Alone on the engine, the session may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one
   // for the sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never
-  // taken from the bound layout's, which the bound launch knows by its rounds' width alone.
-  const bool moved =
-      e_->generations() <= 1 &&
-      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
-                               std::max(0, max_new_ - emitted_));
+  // taken from the bound layout's, which the bound launch knows by its rounds' width alone.  A move that waited for the
+  // reply's first output is left to the next reply where this one has ended.
+  const bool ended = finish_ || emitted_ >= max_new_ || (phase_ == Phase::kRounds && !launching_);
+  bool moved = false;
+  if (e_->generations() <= 1 && !(move_waits_ && ended)) {
+    const plan::MoveTiming timing = e_->weigh_decode_layouts(
+        [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+        std::max(0, max_new_ - emitted_), objective_, shown(), emitted_);
+    move_waits_ = timing == plan::MoveTiming::once_shown;
+    moved = timing == plan::MoveTiming::now;
+  }
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   if (std::exchange(unified_prefill_on_bound_, false) && !moved && !e_->device_budget_moved()) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;
       unified_decode_replan_at_ = dec_work.decode_replan_at();
-      unified_replan_due_ = false;
+      unified_replan_due_ = rehome_for_move_ = false;
       return true;
     }
   }
@@ -125,7 +131,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   e_->decode_home_solved();
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
-  unified_replan_due_ = false;
+  unified_replan_due_ = rehome_for_move_ = false;
   if (heat_ledger_.pending_transfer_ms) {
     unified_loop_.observe_rebalance(*heat_ledger_.pending_transfer_ms, prep);
     heat_ledger_.pending_transfer_ms.reset();
@@ -136,6 +142,12 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     // each keeping the context growth its rounds measured (RoundCosts::layout_changed): a tree read slow at a long
     // context is not priced at its short-context load again.
     forget_round_times();
+  }
+  if (moved && result_.usage.rounds > 0) {
+    // What it decoded before is the layout's it left.
+    timed_from_ = decoded_;
+    timed_from_.tokens = double(emitted_);
+    begin_timed_rounds();
   }
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
@@ -172,15 +184,17 @@ bool Generation::settle_next_home() {
     else
       heat_ledger_.pending_transfer_ms.reset();
   }
-  heat_ledger_.routes = {};
+  if (!rehome_for_move_) heat_ledger_.routes = {};
   return require_decode_home();
 }
 
 void Generation::check_home() {
   const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
   if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
+    rehome_for_move_ = false;
     unified_replan_due_ = true;
   } else if (e_->follow_device_memory()) {
+    rehome_for_move_ = false;
     memory_moved_ = unified_replan_due_ = true;
   } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,
                                                                   .max_new = max_new_,

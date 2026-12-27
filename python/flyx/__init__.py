@@ -542,8 +542,8 @@ class Session:
               first_output_weight=None) -> dict:
         """Teacher-force a continuation after a prompt and return per-token logprobs.
 
-        workload, first_output_weight: as Engine takes them, this score's own, over the load's; a score is read
-        whole."""
+        workload, first_output_weight: as Engine takes them, this score's own, over the load's; a score shows
+        no output, so its first output weighs 0 whatever they say."""
         n_prompt = int(tokens is not None) + int(text is not None) + int(messages is not None)
         if n_prompt != 1:
             raise ValueError("pass exactly one of tokens, text, or messages")

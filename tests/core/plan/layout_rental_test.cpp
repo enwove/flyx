@@ -7,7 +7,9 @@
 //   * the tokens expected before the next call count with the loss: a move before them where they would lose the rest
 //     of the move's cost, never counted as lost where it stays;
 //   * a call where the other layout no longer leads forgets the loss, as does one with a rate not above 0 (unknown);
-//     an endless rate of the other loses a finite time a token.
+//     an endless rate of the other loses a finite time a token;
+//   * a move that waits for a reply's first output keeps the loss, and waits no more once what was lost since it first
+//     waited reaches what waiting saves; a move, or a loss forgotten, ends the wait.
 //   plan::DecodeConcurrency, the sessions decoding together:
 //   * none decoded: 0; one session alone: 1;
 //   * stretches weighed by their wall time, idle time between them left out, rounded to the nearest session;
@@ -40,14 +42,17 @@ using flyx::plan::DecodedMix;
 using flyx::plan::LayoutRental;
 using flyx::plan::LayoutTimes;
 using flyx::plan::mixed_rate;
+using flyx::plan::MoveTiming;
 using flyx::plan::rounds_ms;
 using flyx::test::check;
 
 namespace {
 
+bool moves(MoveTiming timing) { return timing == MoveTiming::now; }
+
 void stays_while_current_leads() {
   LayoutRental r;
-  check(!r.leave(1000.0, 0.10, 0.10, 1.0) && !r.leave(1000.0, 0.10, 0.05, 1.0) && r.lost_ms() == 0.0,
+  check(!moves(r.leave(1000.0, 0.10, 0.10, 1.0)) && !moves(r.leave(1000.0, 0.10, 0.05, 1.0)) && r.lost_ms() == 0.0,
         "current layout as fast or faster: no move, nothing lost");
 }
 
@@ -55,43 +60,75 @@ void moves_when_the_loss_pays_for_it() {
   // 10 against 20 tokens a ms: 0.05 ms lost a token; a move of 100 ms pays after 2,000 tokens.
   LayoutRental r;
   const double current = 10.0, other = 20.0, move = 100.0;
-  const bool stayed = !r.leave(1000.0, current, other, move);
+  const bool stayed = !moves(r.leave(1000.0, current, other, move));
   check(stayed && std::fabs(r.lost_ms() - 50.0) < 1e-9,
         "half the move's cost lost: stay (" + std::to_string(r.lost_ms()) + " ms)");
-  check(r.leave(1000.0, current, other, move) && r.lost_ms() == 0.0,
+  check(moves(r.leave(1000.0, current, other, move)) && r.lost_ms() == 0.0,
         "the move's cost lost: move, the loss starts over");
 }
 
 void counts_the_tokens_ahead() {
   // 0.05 ms lost a token, a 100 ms move: 1,000 tokens decoded lose half of it.
   LayoutRental r;
-  check(!r.leave(1000.0, 10.0, 20.0, 100.0, 999.0) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
+  check(!moves(r.leave(1000.0, 10.0, 20.0, 100.0, 999.0)) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
         "999 tokens ahead lose less than the rest of the move: stay, only the tokens decoded lost");
-  check(!r.leave(0.0, 10.0, 20.0, 100.0, -1000.0) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
+  check(!moves(r.leave(0.0, 10.0, 20.0, 100.0, -1000.0)) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
         "tokens ahead below none count as none");
-  check(r.leave(0.0, 10.0, 20.0, 100.0, 1000.0) && r.lost_ms() == 0.0,
+  check(moves(r.leave(0.0, 10.0, 20.0, 100.0, 1000.0)) && r.lost_ms() == 0.0,
         "1,000 tokens ahead lose the rest: move before them, the loss starts over");
   LayoutRental fresh;
-  check(fresh.leave(4.0, 10.0, 20.0, 100.0, 2000.0),
+  check(moves(fresh.leave(4.0, 10.0, 20.0, 100.0, 2000.0)),
         "a short generation decoded, a long one ahead that alone loses the move: move before it");
-  check(!LayoutRental{}.leave(4.0, 20.0, 10.0, 100.0, 1e9), "the current layout leads: tokens ahead move nothing");
+  check(!moves(LayoutRental{}.leave(4.0, 20.0, 10.0, 100.0, 1e9)),
+        "the current layout leads: tokens ahead move nothing");
 }
 
 void forgets_when_the_other_stops_leading() {
   LayoutRental r;
-  check(!r.leave(1500.0, 10.0, 20.0, 100.0) && r.lost_ms() > 0.0, "the other layout leads: the loss grows");
-  check(!r.leave(10.0, 10.0, 8.0, 100.0) && r.lost_ms() == 0.0,
+  check(!moves(r.leave(1500.0, 10.0, 20.0, 100.0)) && r.lost_ms() > 0.0, "the other layout leads: the loss grows");
+  check(!moves(r.leave(10.0, 10.0, 8.0, 100.0)) && r.lost_ms() == 0.0,
         "the current layout leads again: the loss is forgotten");
-  check(!r.leave(1500.0, 10.0, 20.0, 100.0), "the loss counted again from nothing: no move yet");
+  check(!moves(r.leave(1500.0, 10.0, 20.0, 100.0)), "the loss counted again from nothing: no move yet");
+}
+
+void waits_with_its_loss() {
+  // 0.05 ms lost a token, 71.8 ms lost, 128 tokens ahead, a move of 76 ms before the first output of a reply that
+  // weighs it 10 times: the move waits, the loss kept for the next call.
+  LayoutRental r;
+  check(r.leave(1436.0, 10.0, 20.0, 76.0, 128.0, {.first_output_weight = 10.0}) == MoveTiming::once_shown &&
+            std::fabs(r.lost_ms() - 71.8) < 1e-9,
+        "a move that waits for the reply's first output: the loss is kept");
+  check(moves(r.leave(0.0, 10.0, 20.0, 76.0, 128.0)) && r.lost_ms() == 0.0, "once it is shown: the move");
+}
+
+void waits_until_that_costs_what_it_saves() {
+  // 0.05 ms lost a token, a move of 100 ms before a first output that weighs 10: waiting saves 1000 ms.
+  const flyx::plan::MoveWaiters who{.first_output_weight = 10.0};
+  constexpr MoveTiming waits = MoveTiming::once_shown;
+  LayoutRental r;
+  check(r.leave(40000.0, 10.0, 20.0, 100.0, 0.0, who) == waits &&
+            r.leave(19980.0, 10.0, 20.0, 100.0, 0.0, who) == waits,
+        "2000 ms lost before the wait and 999 since: it goes on");
+  LayoutRental copy = r;
+  check(moves(copy.leave(40.0, 10.0, 20.0, 100.0, 0.0, who)) && copy.lost_ms() == 0.0, "1001 since: the move");
+  check(copy.leave(60000.0, 10.0, 20.0, 100.0, 0.0, who) == waits, "the next move waits anew");
+  // A weighing whose loss is not entered leaves since when the move waits, and nothing else.
+  LayoutRental entered;
+  entered.keep_wait(r);
+  check(entered.lost_ms() == 0.0 && entered.leave(59980.0, 10.0, 20.0, 100.0, 0.0, who) == waits &&
+            moves(entered.leave(40.0, 10.0, 20.0, 100.0, 0.0, who)),
+        "the loss weighed again: the wait counted from where it began");
+  check(!moves(r.leave(1.0, 20.0, 10.0, 100.0, 0.0, who)) && r.leave(60000.0, 10.0, 20.0, 100.0, 0.0, who) == waits,
+        "the other layout led no more: the wait is forgotten with the loss");
 }
 
 void unknown_rates_forget() {
   LayoutRental r;
-  check(!r.leave(1500.0, 10.0, 20.0, 100.0) && r.lost_ms() > 0.0, "the other layout leads: the loss grows");
-  check(!r.leave(1000.0, 0.0, INFINITY, 100.0) && r.lost_ms() == 0.0,
+  check(!moves(r.leave(1500.0, 10.0, 20.0, 100.0)) && r.lost_ms() > 0.0, "the other layout leads: the loss grows");
+  check(!moves(r.leave(1000.0, 0.0, INFINITY, 100.0)) && r.lost_ms() == 0.0,
         "no current rate (0 against an endless other): the loss is forgotten, never NaN");
-  check(!r.leave(1000.0, 10.0, NAN, 100.0) && r.lost_ms() == 0.0, "no other rate: the loss is forgotten");
-  check(!r.leave(500.0, 10.0, INFINITY, 100.0) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
+  check(!moves(r.leave(1000.0, 10.0, NAN, 100.0)) && r.lost_ms() == 0.0, "no other rate: the loss is forgotten");
+  check(!moves(r.leave(500.0, 10.0, INFINITY, 100.0)) && std::fabs(r.lost_ms() - 50.0) < 1e-9,
         "an endless other rate: the current layout's time lost, finite (" + std::to_string(r.lost_ms()) + " ms)");
 }
 
@@ -173,7 +210,7 @@ void mix_prices_its_rounds_at_each_layout() {
   check(std::abs(held_plain - held_chain) < 1e-12, "rounds the layout's best round beats: their tokens at its chain");
   check(held_plain > read_plain, "a chat decoded by plain rounds with the drafter in host memory leads with it held");
   LayoutRental back;
-  check(back.leave(plain_chat.tokens, read_plain, held_plain, 151.4, 112.0), "and decoding moves back there");
+  check(moves(back.leave(plain_chat.tokens, read_plain, held_plain, 151.4, 112.0)), "and decoding moves back there");
   // Two sessions whose rounds share a launch as cheaply as one session's: each one's round is half of the pair's and
   // the chain gives twice the tokens, so the pair decodes the mix twice as fast.
   check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_rounds, held_lookup, 2) - 2.0 * held) < 1e-12,
@@ -238,7 +275,7 @@ void times_weigh_each_layout_at_what_its_replies_took() {
   check(read_rate > held_rate && read_timed < held_timed,
         "priced faster, timed slower: the layout whose replies kept to its prices leads");
   LayoutRental r;
-  check(!r.leave(128.0, held_timed, read_timed, 122.6, 112.0) && r.lost_ms() == 0.0,
+  check(!moves(r.leave(128.0, held.rate(held_rate), read.rate(read_rate), 122.6, 112.0)) && r.lost_ms() == 0.0,
         "decoding stays where the replies were faster");
 }
 
@@ -250,6 +287,8 @@ int main() {
   moves_when_the_loss_pays_for_it();
   counts_the_tokens_ahead();
   forgets_when_the_other_stops_leading();
+  waits_with_its_loss();
+  waits_until_that_costs_what_it_saves();
   unknown_rates_forget();
   concurrency_alone_and_none();
   concurrency_weighs_time_and_skips_idle();

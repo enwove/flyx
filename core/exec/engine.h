@@ -344,15 +344,17 @@ class Engine {
   void generation_began() const { note_generation(+1); }
   void generation_ended() const { note_generation(-1); }
   int generations() const { return generations_.load(); }
-  // What a request's time is worth: the load's choice, the request's own and whether its reply streams
-  // (GenerateRequest::workload, streams), resolved here for every request by plan::reply_objective; and the load's
-  // choice as its log tells it.
+  // What a prepared request's time is worth, by plan::reply_objective: the load's choice, the request's own, whether
+  // its reply streams and whether it shows an output (GenerateRequest::workload, streams, shows_output).  The scheduler
+  // resolves its jobs' as they are submitted.  And the load's choice as its log tells it.
   plan::ReplyObjective reply_objective(const GenerateRequest& req) const;
   std::string workload_text() const;
   // The planner's weighing of the decode layouts (UnifiedPlanner::weigh_decode_layouts) at a session's decode home with
-  // no other generation running (Generation::ensure_decode_home), carried out: `request` and `budget` its DecodeHome's,
-  // its lines logged, a move's round prices installed.  True: a layout changed.
-  bool weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget);
+  // no other generation running (Generation::ensure_decode_home), carried out: the arguments are its DecodeHome's, its
+  // lines logged, a move's round prices installed.  now: a layout changed; once_shown: the reply asks again once its
+  // first output is shown.
+  plan::MoveTiming weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
+                                        const plan::ReplyObjective& objective, bool first_output_shown, int given);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move of the drafters' or
   // the sessions' layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.
   uint64_t round_prices_epoch() const { return round_prices_epoch_.load(); }

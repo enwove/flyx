@@ -659,13 +659,14 @@ two optional body fields:
 The first of these that is given holds: the request's `first_output_weight`, the request's `workload`, the load's
 `first_output_weight`, the load's `workload` (the server's `--first-output-weight` and `--workload`, each replaced by a
 `POST /v1/load` that gives it; its `"first_output_weight": "auto"` leaves the load no weight, whatever the flag). With
-none, the workload is `auto`: a request with `stream: true` is read as `chat`, any other as `agent`. The wait in the
-queue is left out only where the workload in force, the request's or else the load's, is `batch`. A field that is
-`null` is one left out. Any other value is refused with HTTP 400 naming the field, by `/v1/messages/count_tokens` and
-`POST /v1/load` too. `GET /v1/load` reports the load's two in `loaded` (a workload not given as `null`, no weight as
-`"auto"`), and `GET /v1/telemetry` in `model` as `flyx bench --json` records them: the workload in force for a request
-that names none, and what that request's first output weighs when it is streamed. The C API and the Python binding
-take both ([8](#8-python-and-c-apis)).
+none, the workload is `auto`: a request with `stream: true` is read as `chat`, any other as `agent`. A score or an
+activation capture shows no output, so its first output weighs 0 whatever either field or the load says. The wait in
+the queue is left out, for them too, only where the workload in force, the request's or else the load's, is `batch`. A
+field that is `null` is one left out. Any other value is refused with HTTP 400 naming the field, by
+`/v1/messages/count_tokens` and `POST /v1/load` too. `GET /v1/load` reports the load's two in `loaded` (a workload not
+given as `null`, no weight as `"auto"`), and `GET /v1/telemetry` in `model` as `flyx bench --json` records them: the
+workload in force for a request that names none, and what that request's first output weighs when it is streamed. The C
+API and the Python binding take both ([8](#8-python-and-c-apis)).
 
 ### Sampling defaults
 
@@ -757,6 +758,6 @@ Concurrency & lifecycle:
 Check `flyx_api_version() == FLYX_API_VERSION` (`10u`) before using struct layouts. Core entrypoints:
 - Engine lifecycle: `flyx_load(path, &opts, &err)`, `flyx_unload(engine)`, `flyx_backend_name(engine)`, `flyx_tokenize(engine, text, out, cap)`.
 - Session lifecycle: `flyx_session_new(engine)`, `flyx_generate(session, &req, on_event, user, &usage, &err)` (with optional `req.logprobs` / `req.top_logprobs` delivering `ev->logprobs` on `FLYX_EVENT_TEXT`), `flyx_capture_activations(session, &req, &cap, &out, &usage, &err)`, `flyx_capture_result_free(out)`, `flyx_score(session, &prompt_req, &score_req, &out, &usage, &err)`, `flyx_score_result_free(out)`, `flyx_cancel(session)` (thread-safe), `flyx_session_free(session)`.
-- The [objective](#the-replys-objective): `flyx_load_options` takes the load's `workload` and `first_output_weight`, `flyx_request` a reply's own (NULL: not given). `req.whole_reply` non-zero says the caller reads the reply only once it is whole, so `auto` weighs it as an agent's; `flyx_score` and `flyx_capture_activations` read theirs whole. A refused value fails the call (`flyx_load` returns NULL, the others -1) with the server's words in `err`.
+- The [objective](#the-replys-objective): `flyx_load_options` takes the load's `workload` and `first_output_weight`, `flyx_request` a reply's own (NULL: not given). `req.whole_reply` non-zero says the caller reads the reply only once it is whole, so `auto` weighs it as an agent's; `flyx_score` and `flyx_capture_activations` show no output, and their first output weighs 0. A refused value fails the call (`flyx_load` returns NULL, the others -1) with the server's words in `err`.
 - Events (`flyx_event_kind`): `FLYX_EVENT_TEXT` (1), `FLYX_EVENT_DONE` (2), `FLYX_EVENT_REASONING` (3), `FLYX_EVENT_TOOL_CALL` (4). Return non-zero from `on_event` to cancel.
 - Wait for `flyx_generate` and concurrent calls on a session to return before calling `flyx_session_free`; open sessions hold a reference keeping the engine loaded past `flyx_unload`.

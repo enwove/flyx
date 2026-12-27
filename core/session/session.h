@@ -171,11 +171,11 @@ class Session {
   // those of its current tokens only.  Returns how many tokens the longest
   // holds (0: none); *why says what was kept or why not.
   int save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore = nullptr);
-  // The device time (ms) of giving this conversation's state up and taking it up again: its newest checkpoint's way
-  // to host memory and back where `kept` (a store takes it) and it is one save_to keeps, at the rates the planner
-  // prices a decode round with, and `row_ms` for each token past it, or for all of them, in the prompt pass that runs
-  // for the next message anyway.  nullopt where a rate is missing.
-  std::optional<double> round_trip_ms(bool kept, double row_ms) const;
+  // The device time of giving this conversation's state up and taking it up again: its newest checkpoint's way to host
+  // memory and back where `kept` (a store takes it) and it is one save_to keeps, at the rates the planner prices a
+  // decode round with, and `row_ms` for each token past it, or for all of them, in the prompt pass that runs for the
+  // next message anyway.  nullopt where a rate is missing.
+  std::optional<plan::StateRoundTrip> round_trip(bool kept, double row_ms) const;
   // Whether save_to keeps checkpoint c: of the tokens the session holds now, and worth its snapshot at `rates`
   // (plan::snapshot_worth).
   bool saves(int c, const plan::SnapshotRates& rates) const;

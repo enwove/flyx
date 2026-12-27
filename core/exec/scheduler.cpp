@@ -552,6 +552,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     job->prompt_.conversation_end = job->prompt_.text.size();
   }
   job->in_ = std::move(in);
+  job->objective_ = plan::reply_objective(eo_.workload, job->in_.gen.workload, job->in_.gen.streams,
+                                          job->in_.shows_output());
   const bool is_capture = job->in_.capture.has_value();
   const bool is_score = job->in_.score.has_value();
   const bool prewarm = job->in_.gen.prefill_only && !is_capture && !is_score;
@@ -628,6 +630,13 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
   return job;
 }
 
+double Scheduler::queued_weight(const Job* but) const {
+  double weight = 0.0;
+  for (const auto& job : queue_)
+    if (job.get() != but) weight += plan::queued_weight(job->objective_);
+  return weight;
+}
+
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
@@ -676,6 +685,8 @@ void Scheduler::loop() {
     // their next step.
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
+    // Those a running request's layout move would hold up: none that admit() just started.
+    engine_->unified_planner().requests_queued(queued_weight());
 
     lock.unlock();
     advance_all();
@@ -760,9 +771,10 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
       ++i;  // no slot to start this job, but later cancellations do not need one
       continue;
     }
+    const double queued = queued_weight(job.get());
     lock.unlock();
     std::unique_ptr<Running> r;
-    const Start how = start(job, &r);
+    const Start how = start(job, queued, &r);
     lock.lock();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
@@ -876,32 +888,37 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogpro
   }
 }
 
-void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* history,
-                         const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
-                         Engine::KvForecast* growth, PrefixCache::Choice* choice) {
+void Scheduler::make_way(const GenerateRequest& gen, const plan::ReplyObjective& objective, double queued, int end,
+                         const Session* history, const std::vector<Engine::KvForecast>& active,
+                         const plan::SessionPlan& plan, Engine::KvForecast* growth, PrefixCache::Choice* choice) {
   std::vector<uint64_t> ids;
   const Session* runs_in = nullptr;
   const SnapshotStore::Entry* restore = nullptr;
   int stored = 0;
   std::vector<Engine::KvForecast> without;
-  const size_t n = engine_->unified_planner().idle_states_to_park(
+  const plan::IdleChoice c = engine_->unified_planner().idle_states_to_park(
       {.holds_layers = growth->holds_layers,
        .reply_tokens = end - int(gen.prompt.size()),
        .round_ms = growth->round_ms,
-       .prompt_row_ms = growth->prompt_row_ms},
-      [&] {
-        std::vector<double> round_trip_ms;
+       .prompt_row_ms = growth->prompt_row_ms,
+       .objective = objective,
+       .queued = queued},
+      [&]() -> std::optional<std::vector<plan::StateRoundTrip>> {
+        std::vector<plan::StateRoundTrip> trips;
         for (const Session* s : prefix_cache_->at_rest(history)) {
-          const auto ms = s->round_trip_ms(store_.keeps(), growth->prompt_row_ms);
-          if (!ms) break;
+          const auto trip = s->round_trip(store_.keeps(), growth->prompt_row_ms);
+          if (!trip) {
+            if (trips.empty()) return std::nullopt;
+            break;
+          }
           ids.push_back(s->plan_session_id());
-          round_trip_ms.push_back(*ms);
+          trips.push_back(*trip);
         }
         runs_in = history ? history : prefix_cache_->reserved();
         restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
         stored = restore ? int(restore->prefix.size()) : 0;
         without.resize(ids.size() + 1);
-        return round_trip_ms;
+        return trips;
       },
       [&](size_t gone) -> std::optional<plan::IdleStateQuote> {
         const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
@@ -910,12 +927,17 @@ void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* his
         const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
         return plan::IdleStateQuote{.round_ms = without[gone].round_ms, .shared_rows = shared};
       });
+  const size_t n = c.parking.park;
+  if (c.at_rest > 0 && engine_->options().verbose)
+    log::info("flyx: %zu of %zu conversations at rest leave the device: %.1f ms saved over %.1f rounds and %.1f ms "
+              "lost keeping them, against %.1f for their way out (x%.4g) and back (x%.4g)",
+              n, c.at_rest, c.parking.saved_ms, c.rounds, c.lost_ms, c.parking.cost_ms, c.now_weight, c.back_weight);
   if (!n) return;
   *growth = without[n];
   prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice, restore);
 }
 
-Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out) {
+Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, double queued, std::unique_ptr<Running>* out) {
   const Request& in = job->in_;
   auto r = std::make_unique<Running>();
   r->job = job;
@@ -980,7 +1002,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       job->waits_for_ = "shared KV pages for the requested context";
       return Start::kPressure;
     }
-    make_way(gen, end, history, active, plan, &r->growth, &choice);
+    make_way(gen, job->objective_, queued, end, history, active, plan, &r->growth, &choice);
   }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
@@ -1008,6 +1030,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
+  engine_->unified_planner().request_admitted();
   next_due_ |= !history;
   next_fits_.reset();  // the running requests changed
   r->session = s;
@@ -1069,7 +1092,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     return !self->job->cancelled_.load();
   };
   gen.shown = [self] { return self->job->ttft_ms_ >= 0; };
-  r->gen = std::make_unique<Generation>(s, gen, std::move(sink));
+  r->gen = std::make_unique<Generation>(s, gen, job->objective_, std::move(sink));
   job->started();
   *out = std::move(r);
   return Start::kRunning;
