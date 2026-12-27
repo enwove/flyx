@@ -67,20 +67,21 @@ bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scal
 bool gemm_i8_row_tma(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, int N, int K,
                      float* y, int ldy, int M, bool accumulate, cudaStream_t st, int tile = 0);
 // The same products and bits on W's Q8_0 codes and binary16 block scales as they are (W [N][K], w_scale [N][K / 32],
-// 4-byte aligned), into y (= or +=) or, y16 given, rounded once to bf16 into y16 (never onto it): 64 x 128 tiles
-// whose consumers take W's per-row scales and convert each fragment of W's codes in registers as i8_row_repack_w_q8_0
-// converts them, so W is read once.  Where the tiles leave SMs idle, K runs on CTAs of their own and their int32 sums
-// meet in `split`: the same bits however K is split (into none where split has no room).  splits: 0 the launcher's
-// choice, else that many runs (tests, benchmarks; false where split cannot hold them).
+// 4-byte aligned), into y (= or +=) or, y16 given, rounded once to bf16 into y16 (never onto it): 64 x 128 tiles, or
+// 128 x 128 from 256 rows where K is 1024 or more, whose consumers take W's per-row scales and convert each fragment of
+// W's codes in registers as i8_row_repack_w_q8_0 converts them, so W is read once.  Where the tiles leave SMs idle, K
+// runs on CTAs of their own and their int32 sums meet in `split`: the same bits however K is split (into none where
+// split has no room).  splits: 0 the launcher's choice, else that many runs (false where split cannot hold them); tile:
+// 0 the launcher's choice, 64 or 128 to force one (tests, benchmarks).
 struct I8RowSplit {
-  void* parts = nullptr;  // 16-byte aligned: 32 KiB a run of a tile (its 64 x 128 int32 sums)
+  void* parts = nullptr;  // 16-byte aligned: 32 or 64 KiB a run of a tile (its 64 or 128 x 128 int32 sums)
   size_t parts_bytes = 0;
   int* counts = nullptr;  // four a tile, zero before the call; each call leaves them zero
   int count_n = 0;
 };
 bool gemm_i8_row_tma_q8w(const int8_t* A, const float* a_row_scale, const uint8_t* W, const uint16_t* w_scale, int N,
                          int K, float* y, bf16* y16, int ldy, int M, bool accumulate, const I8RowSplit& split,
-                         cudaStream_t st, int splits = 0);
+                         cudaStream_t st, int splits = 0, int tile = 0);
 // The same products rounded once to bf16 (to nearest) into y16 [M][ld_y], never onto it.
 bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,
                           int ld_y, int M, int N, int K, cudaStream_t st, int tile = 0);

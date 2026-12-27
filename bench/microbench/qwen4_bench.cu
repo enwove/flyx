@@ -16,7 +16,7 @@
 //               staged rows and the weights repacked a pass, gemm_i8_row_tma), i8_row_q8w (the staged rows repacked,
 //               the weights' codes converted in the GEMM's registers, gemm_i8_row_tma_q8w), i8_row_f32 (the float32
 //               rows quantized a row, the weights repacked), and each GEMM alone on operands repacked once
-//               (i8_row_gemm, i8_row_q8w_gemm).  Rows > 16.
+//               (i8_row_gemm, i8_row_q8w_gemm; i8_row_q8w64 / i8_row_q8w128 on that tile).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_moe_scatter_rmsnorm (the same after a MoE: its 8 experts' rows
 //               weighted and the gated shared expert's added on the way), hc_down_silu_q8 (the stacked 260 x 8192
@@ -345,6 +345,16 @@ void bench_q8_prefill(const Args& a) {
         {"i8_row_gemm",
          [&](const BlockMat&, int R) {
            return i8_ok && gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }},
+        {"i8_row_q8w64",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st, 0, 64);
+         }},
+        {"i8_row_q8w128",
+         [&](const BlockMat& W, int R) {
+           return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
+                                               q8w_split, b.st, 0, 128);
          }},
     };
     size_t at = 0;
@@ -1030,7 +1040,8 @@ void bench_experts(const Args& a) {
 void list_ops() {
   for (const Q8Shape& s : kQ8Shapes)
     std::printf("q8_prefill %-20s Q8_0 %dx%d, x%d (blocks_q8, q8_pass, q8_tma, dispatch, q8_tma64, q8_tma128, "
-                "i8_row, i8_row_f32, i8_row_q8w, i8_row_q8w_gemm, i8_row_gemm)\n", s.name, s.N, s.K, s.count);
+                "i8_row, i8_row_f32, i8_row_q8w, i8_row_q8w_gemm, i8_row_gemm, i8_row_q8w64, i8_row_q8w128)\n",
+                s.name, s.N, s.K, s.count);
   std::printf("hc_decode  %-20s scatter + per-stream RMSNorm, staged in 8 bits, 4 x 2048\n", "hc_scatter_rmsnorm");
   std::printf("hc_decode  %-20s the same after a MoE: 8 experts' rows weighted + the gated shared expert's\n",
               "hc_moe_scatter_rmsnorm");

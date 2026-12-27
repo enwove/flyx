@@ -767,12 +767,13 @@ void staged_room(const Scratch& sc, int rows, int K, int8_t*& a_row, float*& a_r
   a_rs = reinterpret_cast<float*>(a_row + size_t(rows) * size_t(K));
 }
 
-// From kI8RowRepackRows rows W is repacked (i8_row_repack_w_q8_0) and the wide tile runs on it: at 1024 rows 0.82-0.92x
-// the time of the GEMM that converts W's codes in its registers (W read once a 64-row tile), which runs below them
-// (Qwen4-35B-A3B's Q8_0 projections, `cuda_bench qwen4 --ops q8_prefill`, RTX 5060 Ti).  Where the room holds less than
-// W's per-row form, a slice of W's rows at a time (an output reads its own row of W alone: a slice's columns have
-// their bits whatever the others'), and where it holds fewer than kI8RowSliceRows of them, the latter GEMM.  Its split
-// of K takes the rest of the room and the scratch's tile counters.  The same bits every way.
+// From kI8RowRepackRows rows W is repacked (i8_row_repack_w_q8_0) and the wide tile runs on it: 0.93-1.08x the time of
+// the GEMM that converts W's codes in its registers at 512 rows, 0.77-0.99x at 1,024, 0.71-0.85x at 2,048; that GEMM
+// runs below them (Qwen4-35B-A3B's Q8_0 projections of N and K from 2,048, `cuda_bench qwen4 --ops q8_prefill`, RTX
+// 5090).  Where the room holds less than W's per-row form, a slice of W's rows at a time (an output reads its own row of
+// W alone: a slice's columns have their bits whatever the others'), and where it holds fewer than kI8RowSliceRows of
+// them, the latter GEMM.  Its split of K takes the rest of the room and the scratch's tile counters.  The same bits
+// every way.
 constexpr int kI8RowRepackRows = 512;
 constexpr int kI8RowSliceRows = 256;  // the wide tile's columns
 // The rows of W whose per-row form the room holds: all of them, else a multiple of kI8RowSliceRows (0: fewer).

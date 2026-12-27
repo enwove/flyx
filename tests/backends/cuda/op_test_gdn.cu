@@ -8166,10 +8166,10 @@ void test_hc_prefill_tma_mix() {
 }
 
 // gemm_i8_row_tma_q8w (W's Q8_0 codes converted in the GEMM's registers) gives i8_row_repack_w_q8_0 then
-// gemm_i8_row_tma's bits, float32 (= and +=) and bf16, on every K split (one run, the launcher's choice, 2, 3, 7),
-// and leaves the split's counts zero.  The repack's codes are checked against the host's float32 steps first: random
-// blocks have scales of both signs and every code, so rows whose largest |scale| is negative take q = -128 past 127
-// (the clamp).
+// gemm_i8_row_tma's bits, float32 (= and +=) and bf16, on both tiles (64 and 128 rows) and every K split (one run,
+// the launcher's choice, 2, 3, 7), and leaves the split's counts zero.  The repack's codes are checked against the
+// host's float32 steps first: random blocks have scales of both signs and every code, so rows whose largest |scale|
+// is negative take q = -128 past 127 (the clamp).
 void test_i8_row_q8w() {
   if (!gemm_i8_row_tma_supported()) return;
   auto check_flag = [](bool ok, const std::string& label) {
@@ -8179,7 +8179,7 @@ void test_i8_row_q8w() {
   const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
   const BlockLayout bl = blocks_layout(bt.dtype);
   I8RowSplit split;
-  split.parts_bytes = size_t(4) << 20;
+  split.parts_bytes = size_t(8) << 20;
   split.parts = dev<uint8_t>(split.parts_bytes);
   split.count_n = 4096;
   split.counts = dev<int>(size_t(split.count_n));
@@ -8188,7 +8188,7 @@ void test_i8_row_q8w() {
     int M, N, K;
   };
   for (const Shape sh : {Shape{131, 263, 192}, Shape{1, 130, 64}, Shape{32, 1024, 4096}, Shape{64, 520, 1024},
-                         Shape{200, 300, 1024}}) {
+                         Shape{200, 300, 1024}, Shape{300, 260, 1024}}) {
     const int M = sh.M, N = sh.N, K = sh.K;
     const std::string tag = "M=" + std::to_string(M) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
     seed("i8_row_q8w", M, N, K);
@@ -8249,26 +8249,29 @@ void test_i8_row_q8w() {
       check_flag(gemm_i8_row_tma(d_a, d_as, d_w, d_ws, N, K, d_ref, N, M, acc, 0), tag + " gemm_i8_row_tma takes it");
       CK(cudaDeviceSynchronize());
       const std::vector<float> want = host(d_ref);
-      for (const int splits : {1, 0, 2, 3, 7}) {
-        CK(cuda_copy(d_got, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
-        const bool ran =
-            gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, d_got, nullptr, N, M, acc, split, 0, splits);
-        CK(cudaDeviceSynchronize());
-        const std::vector<float> got = host(d_got);
-        check_flag(ran && std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
-                   tag + " q8w == repack + gemm (acc=" + std::to_string(acc) +
-                                                   ", splits=" + std::to_string(splits) + ")");
-      }
+      for (const int tile : {0, 64, 128})
+        for (const int splits : {1, 0, 2, 3, 7}) {
+          CK(cuda_copy(d_got, y0f.data(), y0f.size() * sizeof(float), cudaMemcpyHostToDevice));
+          const bool ran =
+              gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, d_got, nullptr, N, M, acc, split, 0, splits, tile);
+          CK(cudaDeviceSynchronize());
+          const std::vector<float> got = host(d_got);
+          check_flag(ran && std::memcmp(got.data(), want.data(), want.size() * sizeof(float)) == 0,
+                     tag + " q8w == repack + gemm (acc=" + std::to_string(acc) + ", tile=" + std::to_string(tile) +
+                         ", splits=" + std::to_string(splits) + ")");
+        }
     }
     check_flag(gemm_i8_row_tma_bf16(d_a, d_as, d_w, d_ws, d_ref16, N, M, N, K, 0), tag + " bf16 reference takes it");
-    for (const int splits : {1, 0, 3}) {
-      CK(cudaMemset(d_got16, 0xFF, size_t(M) * N * sizeof(bf16)));
-      const bool ran = gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, nullptr, d_got16, N, M, false, split, 0,
-                                           splits);
-      CK(cudaDeviceSynchronize());
-      check_flag(ran && host16(d_got16) == host16(d_ref16),
-                 tag + " q8w bf16 == gemm_i8_row_tma_bf16 (splits=" + std::to_string(splits) + ")");
-    }
+    for (const int tile : {64, 128})
+      for (const int splits : {1, 0, 3}) {
+        CK(cudaMemset(d_got16, 0xFF, size_t(M) * N * sizeof(bf16)));
+        const bool ran = gemm_i8_row_tma_q8w(d_a, d_as, d_wq, d_wsc, N, K, nullptr, d_got16, N, M, false, split, 0,
+                                             splits, tile);
+        CK(cudaDeviceSynchronize());
+        check_flag(ran && host16(d_got16) == host16(d_ref16),
+                   tag + " q8w bf16 == gemm_i8_row_tma_bf16 (tile=" + std::to_string(tile) +
+                       ", splits=" + std::to_string(splits) + ")");
+      }
     std::vector<int> counts(size_t(split.count_n));
     CK(cuda_copy(counts.data(), split.counts, counts.size() * sizeof(int), cudaMemcpyDeviceToHost));
     check_flag(std::all_of(counts.begin(), counts.end(), [](int c) { return c == 0; }),

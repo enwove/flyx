@@ -26,6 +26,9 @@
 //     of 64 x 32 (MI=4, NI=4) that convert each fragment of W in registers as i8_row_repack_w_q8_0 converts it (each
 //     code once a tile), and where the tiles leave SMs idle K in runs on CTAs of their own, their int32 sums added by
 //     the run that ends last: a pass's GEMM without W's per-row form in memory.
+//   - k_gemm_i8_row_q8w128: the same on 128-row tiles (1 x 4 consumer warps of 128 x 32: MI=8), each code converted
+//     once for twice the rows, 4 stages of 16 KiB, 1 CTA/SM (its 128 sums a thread and the conversion's registers
+//     do not fit the 168 of two CTAs).
 //   - k_gemm_i8_row_hc_down_split: a Hyper-Connection's down/inject (256 + streams columns) as one 128 x 264 tile,
 //     10 warps (the wide tile's 8, an inject warp, the producer), A read once, hc_down_split's silu and act's per-row
 //     INT8 in the epilogue.
@@ -135,7 +138,6 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
   constexpr int MI = BT / (16 * WM), NI = BN / (8 * WN), kConsumers = WM * WN;
   static_assert(BT == 16 * MI * WM && BN == 8 * NI * WN && NI % 2 == 0 && BT <= 256 && BN <= 256,
                 "whole fragments, B read in pairs, a TMA box at most 256 rows");
-  static_assert((STAGES & (STAGES - 1)) == 0, "the ring's stage index wraps by mask");
   using S = Smem<BT, BN, STAGES>;
   extern __shared__ unsigned char raw[];
   // Keep shared-space provenance: every ldmatrix address is a 32-bit shared address computed from sbase.
@@ -187,8 +189,7 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
         mbar_expect_tx(&sm.full[stage], unsigned(BT + BN) * kBK);
         tma_load_2d(sm.a[stage], &p.a, kt * kBK, t0, &sm.full[stage]);
         tma_load_2d(sm.w[stage], &p.w, kt * kBK, n0, &sm.full[stage]);
-        stage = (stage + 1) & (STAGES - 1);
-        phase ^= stage == 0 ? 1u : 0u;
+        if (++stage == STAGES) stage = 0, phase ^= 1u;
       }
     }
     return;
@@ -270,7 +271,7 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
     }
 
     for (int kt = kt0; kt < kt1; ++kt, ++it) {
-      const unsigned stage = it & unsigned(STAGES - 1);
+      const unsigned stage = it % unsigned(STAGES);
       uint32_t sc[kSc];
       if constexpr (WQ8) {
 #pragma unroll
@@ -439,7 +440,13 @@ template <bool OUT_BF16>
 __global__ void __launch_bounds__(160, 2) k_gemm_i8_row_q8w(const __grid_constant__ Params p) {
   gemm_i8_row_body<64, 128, 1, 4, 4, OUT_BF16, true>(p);
 }
-constexpr size_t kSmemWide = kSmemBytes<128, 256, 4>, kSmemNarrow = kSmemBytes<64, 128, 4>;
+// The same on 128-row tiles (1 x 4 consumer warps of 128 x 32): each code converted once for 128 rows of A.
+template <bool OUT_BF16>
+__global__ void __launch_bounds__(160, 1) k_gemm_i8_row_q8w128(const __grid_constant__ Params p) {
+  gemm_i8_row_body<128, 128, 1, 4, 4, OUT_BF16, true>(p);
+}
+constexpr size_t kSmemWide = kSmemBytes<128, 256, 4>, kSmemNarrow = kSmemBytes<64, 128, 4>,
+                 kSmemQ8w128 = kSmemBytes<128, 128, 4>;
 
 // ---- a Hyper-Connection's down/inject projection with its split fused ----
 // W [256 + streams][K] in one pass over A: 128-row tiles of all 256 + streams columns, so A is read once (the
@@ -850,26 +857,27 @@ bool launch_i8_row(const int8_t* A, const float* a_rs, const int8_t* W, const fl
   return true;
 }
 
-// W's Q8_0 codes and block scales straight into the 1 x 4 narrow tile (WQ8): its consumers take W's per-row scales
-// and convert each fragment of codes as i8_row_repack_w_q8_0 converts them.  K splits into runs only where the tiles
-// fill less than half the SMs' slots (more tiles keep the memory busy enough): as many runs as fill them, at least
-// 8 steps (512 values of K) a run, within the split's room.  want_splits > 0: that many (tests, benchmarks).
-bool launch_i8_row_q8w(const int8_t* A, const float* a_rs, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                       float* y, bf16* y16, int ldy, int M, bool accumulate, const I8RowSplit& split, cudaStream_t st,
-                       int want_splits) {
+// W's Q8_0 codes and block scales straight into the 1 x 4 tiles (WQ8): their consumers take W's per-row scales and
+// convert each fragment of codes as i8_row_repack_w_q8_0 converts them.  Tiles of 64 rows, or of 128 (each code
+// converted once for twice the rows) from 256 rows where K is 1024 or more: 0.75-0.95x the 64-row tile's time at 256 to
+// 1024 rows on Qwen4-35B-A3B's Q8_0 projections of K 2048 to 8192, 1.1-1.15x on its HC up projection's K of 256,
+// whose few steps end before the conversion sets the pace (`cuda_bench qwen4 --ops q8_prefill`, i8_row_q8w64 /
+// i8_row_q8w128, RTX 5090).  K splits into runs only where the tiles fill less than half the SMs' slots (more tiles
+// keep the memory busy enough): as many runs as fill them, at least 8 steps (512 values of K) a run, within the
+// split's room.
+constexpr int kQ8w128Rows = 256, kQ8w128K = 1024;
+int64_t q8w_slots(int bt) { return (bt == 128 ? 1 : 2) * int64_t(device_sm_count()); }  // CTAs an SM by tile
+struct Q8wPlan {
+  int bt = 64, tiles_m = 0, tiles_n = 0, splits = 0;  // splits 0: want_splits does not fit the split's room
+};
+Q8wPlan q8w_plan(int M, int N, int K, const I8RowSplit& split, int want_splits, int tile) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
-  if (M < 1 || N < 1 || K < kBK || K % kBK || K > kMaxK || ldy < N || !A || !W || !w_scale || !a_rs ||
-      (y16 ? accumulate || y : !y) || !al16(A) || !al16(W) || (reinterpret_cast<uintptr_t>(w_scale) & 3) ||
-      !gemm_i8_row_tma_supported())
-    return false;
-  Params p{};
-  if (!map_codes(&p.a, A, K, M, 64) || !map_codes(&p.w, W, K, N, 128)) return false;
-  p.a_rs = a_rs, p.w_scale = w_scale, p.y = y, p.y16 = y16;
-  p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.accumulate = int(accumulate);
-  p.tiles_m = (M + 63) / 64, p.tiles_n = (N + 127) / 128;
-  const int64_t tiles = int64_t(p.tiles_m) * p.tiles_n, slots = 2 * int64_t(device_sm_count());
+  Q8wPlan q;
+  q.bt = tile ? tile : (M >= kQ8w128Rows && K >= kQ8w128K ? 128 : 64);
+  q.tiles_m = (M + q.bt - 1) / q.bt, q.tiles_n = (N + 127) / 128;
+  const int64_t tiles = int64_t(q.tiles_m) * q.tiles_n, slots = q8w_slots(q.bt);
   const int ktiles = K / kBK;
-  const size_t unit_bytes = size_t(64) * 128 * sizeof(int32_t);  // a run's sums of a tile
+  const size_t unit_bytes = size_t(q.bt) * 128 * sizeof(int32_t);  // a run's sums of a tile
   const auto fits = [&](int64_t s) {
     return split.parts && split.counts && al16(split.parts) && tiles * 4 <= split.count_n &&
            size_t(tiles * s) * unit_bytes <= split.parts_bytes;
@@ -877,23 +885,49 @@ bool launch_i8_row_q8w(const int8_t* A, const float* a_rs, const uint8_t* W, con
   int splits = 1;
   if (want_splits > 0) {
     splits = std::min(want_splits, ktiles);
-    if (splits > 1 && !fits(splits)) return false;
+    if (splits > 1 && !fits(splits)) return q;
   } else if (2 * tiles <= slots) {
     splits = int(std::min<int64_t>(slots / tiles, ktiles / 8));
     while (splits > 1 && !fits(splits)) --splits;
   }
-  splits = std::max(splits, 1);
-  p.kt_run = (ktiles + splits - 1) / splits;
+  q.splits = std::max(splits, 1);
+  return q;
+}
+// want_splits > 0: that many runs; tile 64 or 128: those tiles (tests, benchmarks).
+bool launch_i8_row_q8w(const int8_t* A, const float* a_rs, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                       float* y, bf16* y16, int ldy, int M, bool accumulate, const I8RowSplit& split, cudaStream_t st,
+                       int want_splits, int tile) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  if (M < 1 || N < 1 || K < kBK || K % kBK || K > kMaxK || ldy < N || !A || !W || !w_scale || !a_rs ||
+      (y16 ? accumulate || y : !y) || !al16(A) || !al16(W) || (reinterpret_cast<uintptr_t>(w_scale) & 3) ||
+      (tile != 0 && tile != 64 && tile != 128) || !gemm_i8_row_tma_supported())
+    return false;
+  const Q8wPlan q = q8w_plan(M, N, K, split, want_splits, tile);
+  if (q.splits < 1) return false;
+  Params p{};
+  if (!map_codes(&p.a, A, K, M, q.bt) || !map_codes(&p.w, W, K, N, 128)) return false;
+  p.a_rs = a_rs, p.w_scale = w_scale, p.y = y, p.y16 = y16;
+  p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.accumulate = int(accumulate);
+  p.tiles_m = q.tiles_m, p.tiles_n = q.tiles_n;
+  const int ktiles = K / kBK;
+  p.kt_run = (ktiles + q.splits - 1) / q.splits;
   p.splits = (ktiles + p.kt_run - 1) / p.kt_run;  // no empty run
   if (p.splits > 1) {
     p.part = static_cast<int4*>(split.parts);
     p.arrived = reinterpret_cast<unsigned*>(split.counts);
   }
-  const unsigned grid = unsigned(std::min<int64_t>(tiles * p.splits, slots));
-  if (y16)
+  const int64_t tiles = int64_t(p.tiles_m) * p.tiles_n;
+  const unsigned grid = unsigned(std::min<int64_t>(tiles * p.splits, q8w_slots(q.bt)));
+  if (q.bt == 128) {
+    if (y16)
+      k_gemm_i8_row_q8w128<true><<<grid, 160, kSmemQ8w128, st>>>(p);
+    else
+      k_gemm_i8_row_q8w128<false><<<grid, 160, kSmemQ8w128, st>>>(p);
+  } else if (y16) {
     k_gemm_i8_row_q8w<true><<<grid, 160, kSmemNarrow, st>>>(p);
-  else
+  } else {
     k_gemm_i8_row_q8w<false><<<grid, 160, kSmemNarrow, st>>>(p);
+  }
   return true;
 }
 
@@ -911,7 +945,8 @@ bool gemm_i8_row_tma_supported() {
         return i == 0 ? has(k_gemm_i8_row_128x256<false>) && has(k_gemm_i8_row_128x256<true>) &&
                             has(k_gemm_i8_row_hc_down_split<false>) && has(k_gemm_i8_row_hc_down_split<true>)
                       : has(k_gemm_i8_row_64x128<false>) && has(k_gemm_i8_row_64x128<true>) &&
-                            has(k_gemm_i8_row_q8w<false>) && has(k_gemm_i8_row_q8w<true>);
+                            has(k_gemm_i8_row_q8w<false>) && has(k_gemm_i8_row_q8w<true>) &&
+                            has(k_gemm_i8_row_q8w128<false>) && has(k_gemm_i8_row_q8w128<true>);
       },
       [](int i) {
         auto set = [](auto k, size_t sm) {
@@ -922,7 +957,9 @@ bool gemm_i8_row_tma_supported() {
                             set(k_gemm_i8_row_hc_down_split<true>, kSmemDownSplit)
                       : set(k_gemm_i8_row_64x128<false>, kSmemNarrow) &&
                             set(k_gemm_i8_row_64x128<true>, kSmemNarrow) &&
-                            set(k_gemm_i8_row_q8w<false>, kSmemNarrow) && set(k_gemm_i8_row_q8w<true>, kSmemNarrow);
+                            set(k_gemm_i8_row_q8w<false>, kSmemNarrow) && set(k_gemm_i8_row_q8w<true>, kSmemNarrow) &&
+                            set(k_gemm_i8_row_q8w128<false>, kSmemQ8w128) &&
+                            set(k_gemm_i8_row_q8w128<true>, kSmemQ8w128);
       });
 }
 
@@ -978,8 +1015,8 @@ bool gemm_i8_row_tma(const int8_t* A, const float* a_row_scale, const int8_t* W,
 
 bool gemm_i8_row_tma_q8w(const int8_t* A, const float* a_row_scale, const uint8_t* W, const uint16_t* w_scale, int N,
                          int K, float* y, bf16* y16, int ldy, int M, bool accumulate, const I8RowSplit& split,
-                         cudaStream_t st, int splits) {
-  return launch_i8_row_q8w(A, a_row_scale, W, w_scale, N, K, y, y16, ldy, M, accumulate, split, st, splits);
+                         cudaStream_t st, int splits, int tile) {
+  return launch_i8_row_q8w(A, a_row_scale, W, w_scale, N, K, y, y16, ldy, M, accumulate, split, st, splits, tile);
 }
 
 bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,

@@ -272,14 +272,15 @@ not a round's, `q8_tma=1`, `act_group <= 32`, `act_fp4 = 0`, `K % 64 == 0`, zero
 a staged row's per-row form in `q8` where it holds 2K + 4 bytes a row of the scratch's, `Scratch::pass_rows`). A and W are int8 with one float32 scale a row, every product's sum over the whole of K exact
 in int32 (K up to 131,008), each output `rn(float(sum) * rn(a_scale * w_scale))`, bit-identical across tile sizes
 (`128x256` and `64x128`) and grid counts; `gemm_i8_row_tma_q8w` gives the same bits on W's Q8_0 codes as they are,
-converting each fragment in its consumers' registers as `i8_row_repack_w_q8_0` converts it (W read once a 64-row tile:
-below 512 rows, and where the room holds fewer than 256 of W's rows in per-row form; from 512 rows W's per-row form
-whole or a slice of its rows at a time, an output reading its own row of W alone), with K's runs on CTAs of their own
-where its tiles leave SMs idle, their int32 partial sums added by the last (`test_i8_row_q8w`: the repack and the
-GEMM's bits at every split, onto y or not, and in bf16; `test_moe_prompt_fast`: W whole, in slices and converted).
-Inputs come directly from float32 rows via `i8_row_quant_f32` (`gemm_blocks` non-staged passes), from direct per-row
-INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`, `gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down_split`'s
-fused `act_i8` epilogue, and
+converting each fragment in its consumers' registers as `i8_row_repack_w_q8_0` converts it (W read once a tile of 64
+rows, or of 128 from 256 rows where K is 1024 or more: below 512 rows, and where the room holds fewer than 256 of W's
+rows in per-row form; from 512 rows W's per-row form whole or a slice of its rows at a time, an output reading its own
+row of W alone), with K's runs on CTAs of their own where its tiles leave SMs idle, their int32 partial sums added by
+the last (`test_i8_row_q8w`: the repack and the GEMM's bits on both tiles at every split, onto y or not, and in bf16;
+`test_moe_prompt_fast`: W whole, in slices and converted). Inputs come directly from float32 rows via
+`i8_row_quant_f32` (`gemm_blocks` non-staged passes), from direct per-row INT8 producers
+(`hc_scatter_rmsnorm_bf16_row_i8`, `gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down_split`'s fused `act_i8`
+epilogue, and
 `moe_quant_a4_4over6_i8`, which writes a MoE layer's x for its shared expert beside the routed experts' FP4 planes,
 `i8_row_quant_f32`'s bytes, and on which `gemm_blocks_i8_row_staged` runs that expert's gate and up GEMM with
 `gemm_blocks`' bits: `test_moe_prompt_fast`), or from `Q8_0` weights/staged activations via single-pass
