@@ -333,7 +333,6 @@ add_library(flyx_core STATIC
   core/speculation/tree_calibration.cpp
   core/speculation/lookup.cpp
   core/speculation/chooser.cpp
-  core/speculation/batch_schedule.cpp
   core/speculation/calibrate.cpp)
 target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)

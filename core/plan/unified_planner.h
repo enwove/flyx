@@ -42,6 +42,7 @@
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
+#include "flyx/backend_types.h"
 
 namespace flyx::plan {
 
@@ -1108,6 +1109,138 @@ inline bool snapshot_worth(size_t tokens, double recompute_flops, uint64_t bytes
   return recompute_flops / rates.recompute_flops_per_ms > copy_ms;
 }
 
+// ---- Rounds of several sessions
+//
+// Each running session has a small set of candidate rounds (its chooser's): its preferred solo choice plus other
+// batchable widths (plain, the drafter's other widths, narrower lookup widths; behind lookup rounds the controller's
+// rounds, none of them preferred; for a session that prefers plain decoding at its own prices, its drafter's narrowest
+// round).  A shared batch reads the target's weights once for all of its rows (at most FLYX_MAX_ROWS), and sessions
+// sharing a drafter also share its weight reads in lockstep/grouped batches.  BatchCostModel estimates a batch's cost
+// from the round and lookup timings calibrated at load; plan_batches() compares unconstrained First-Fit Decreasing
+// packing against 1-batch joint width allocation maximizing proportional fairness, the geometric mean of every
+// session's expected tokens per millisecond, (prod E_i)^(1/m) / T_total: it equals E/T for solo and homogeneous
+// batches while preventing high-acceptance sessions from starving slower peers in heterogeneous batches.
+//
+// A lookup round takes only the rows the other sessions' rounds leave.  Whether a session has one to take is its
+// chooser's word (it offers lookup rounds only where one is due); a session whose candidates hold lookup rounds and
+// others is planned by the others first, the one batch without lookup rounds, then its lookup round stands in for its
+// planned round where the batch's rows hold it beside the others' rounds as planned (no session gives a row up for it)
+// and the batch is the better one at its price with the host's turn (plan_batches' turn_ms: a session that looks its
+// drafts up keeps one round in flight, so the next batch waits for this one to be read).  A lookup round goes out in
+// the sessions' one batch or not at all: never in a batch of its own beside the batch.  (Where one batch holds the
+// sessions' narrowest rounds, so for up to FLYX_MAX_ROWS sessions: else there is no one batch, and each session runs
+// its preferred round, a lookup round among them.)
+
+// A round a session may run next, as the batches weigh it: the fields of its chooser's candidate they read.
+struct BatchOption {
+  bool lookup = false;           // its drafts are looked up: no drafter runs
+  int width = 0;                 // the drafts it verifies: width + 1 rows
+  int drafter = -1;              // the drafter that drafts them (-1: none, or looked up)
+  double expected_tokens = 1.0;  // the tokens it is expected to give
+  double solo_ms = 1.0;          // its measured time alone (ms)
+  bool batchable = true;         // false: it runs alone (a tree, relaxed acceptance)
+  bool preferred = false;        // the session's round alone
+};
+
+// A batch's time (ms): target_ms(rows), each session's own work past the first, shared_draft_ms of its rounds.  Built
+// from the engine's round and lookup timings; its caller keeps it and builds it again when they change.
+class BatchCostModel {
+ public:
+  // Marginal fraction of a session's solo draft cost paid by additional sessions sharing the same drafter
+  // in a batch: lockstep MTP and grouped DFlash2 read drafter weights and the 1-bit draft head once across
+  // concurrent sessions, leaving per-session mixer/attention/table overhead beyond the widest member.
+  static constexpr double kSharedDraftShare = 0.15;
+  // Each session past the first in a batch runs its own mixers (attention, gated delta nets, its commit): this share
+  // of a round of one row.
+  static constexpr double kExtraSessionShare = 0.10;
+  // Where the timings leave the target's time a row open, each a share of a round's time: with one knot, a row is
+  // kTargetRowShare of what a drafted round takes over the knot per draft (the rest is drafting), the least over the
+  // drafted rounds; with none slower, kPriorRowSlope of the knot; never more than kMostRowSlope of it.  With no knot,
+  // kPriorRowSlope of the fastest round a row.
+  static constexpr double kTargetRowShare = 0.5;
+  static constexpr double kPriorRowSlope = 0.05;
+  static constexpr double kMostRowSlope = 0.15;
+
+  // Builds the cost model from the engine's calibrated round and lookup timings.
+  void build(const std::vector<int>& widths, const std::vector<int>& drafters, const std::vector<double>& round_ms,
+             const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
+
+  // Target-only verification time (ms) for `rows` rows (1..FLYX_MAX_ROWS),
+  // piecewise-linearly interpolated from the calibrated plain and lookup timings.
+  double target_ms(int rows) const;
+  // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
+  // includes per-session mixer/state overhead beyond the single session already in target_ms().
+  double batch_ms(int rows, int n_sessions, double draft_ms) const;
+  // Marginal drafting time (ms) of `option` beyond target verification.
+  double draft_ms(const BatchOption& option) const;
+  // Total drafting time (ms) of a batch whose members may share drafters:
+  // for each drafter d >= 0 present, max_d + kSharedDraftShare * (sum_d - max_d).
+  double shared_draft_ms(const std::vector<const BatchOption*>& options) const;
+
+ private:
+  struct Knot {
+    int rows = 1;
+    double ms = 1.0;
+  };
+  std::vector<Knot> knots_;
+};
+
+// The host's turn between launches of several sessions' rounds (UnifiedPlanner::plan_batches' turn_ms): what the
+// device waits from a round's end to the next launch where that launch goes out with no round in flight behind it.  Two
+// moving averages: the host's own part (from the first round read since the last launch to such a launch) and the
+// scheduler's sleep between two looks at the device while it only waits, of which a round's end is seen half on
+// average.
+class HostTurn {
+ public:
+  static constexpr double kKeep = 0.9;          // a moving average's weight of what it held
+  static constexpr double kTake = 0.1;          // and of a new value (0.1 itself: 1 - kKeep rounds below it)
+  static constexpr double kSeenInSleep = 0.5;   // the part of a sleep a round's end waits to be seen, on average
+  // The scheduler slept `ms` between two looks at the device.
+  void slept(double ms) { sleep_ms_ = average(sleep_ms_, ms); }
+  // A round was read at now_ms (the first since the last launch starts the host's part).
+  void read(double now_ms) {
+    if (first_read_ms_ == 0) first_read_ms_ = now_ms;
+  }
+  // A session runs alone: its rounds keep two in flight, no turn to time.
+  void forget_read() { first_read_ms_ = 0; }
+  // Rounds launched at now_ms; alone: none in flight behind them.  A wait of `longest_ms` or more is no turn (the
+  // sessions paused).
+  void launched(double now_ms, bool alone, double longest_ms);
+  double ms() const { return host_ms_ + kSeenInSleep * sleep_ms_; }
+
+ private:
+  static double average(double held, double x) { return held > 0 ? kKeep * held + kTake * x : x; }
+  double host_ms_ = 0, sleep_ms_ = 0;
+  double first_read_ms_ = 0;  // 0: no round read since the last launch
+};
+
+struct ScheduledRound {
+  size_t session = 0;  // index into plan_batches' sessions
+  size_t option = 0;   // index into that session's options
+  // The rows a lookup round of this session's would have in its batch (its chooser's room): FLYX_MAX_ROWS less the
+  // other rounds' rows; FLYX_MAX_WIDE_ROWS (any) where the round goes out alone.
+  int room = FLYX_MAX_WIDE_ROWS;
+};
+
+struct ScheduledBatch {
+  std::vector<ScheduledRound> items;
+};
+
+// A turn of the host's steps beside the rounds in flight (the next conversation's session got a step at a time while
+// the device runs the replies' rounds), on the caller's clock (ms).
+struct HostStepsAt {
+  double begun_ms = 0.0;           // the turn begins
+  double last_turn_ms = 0.0;       // the last turn began (0: none yet in this run of replies)
+  bool every_reply_begun = false;  // every running reply in its rounds, a round in flight, its first output shown
+};
+struct HostSteps {  // the caller's, for one turn
+  double begun_ms = 0.0;  // the turn began
+  double round_ms = 0.0;  // the time between the last two turns: the next round is due that long after begun_ms
+  double at_ms = 0.0;     // the last step ended (begun_ms before the first)
+  double step_ms = 0.0;   // the last step's time
+  bool another = false;   // the next step runs
+};
+
 // Decode layout `from` walked again for another session's manifest `target` (its request `target_req`): each object
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
@@ -1528,13 +1661,15 @@ struct ContextQuote {
 // on this machine for this workload and what each costs; a launch reads and keeps what they solved (active_decode,
 // count_kept_round, bound_decode, bound_decode_pass, join_bound_decode, keep_decode_layout).  Its choices pick among
 // what the solves prepared and what the callers quote, by those prices.  Those of every launch or round end
-// (in_flight_limit, heat_check_due) solve nothing and take no lock.  Those of a load, a heat check or a lone decode
-// home solve again where an option is not solved yet or a measurement departs from what the solves assumed.  The
-// choices: the layouts a load decodes in and when decoding moves between them (start_workload, prepare_load_layouts,
+// (in_flight_limit, heat_check_due, plan_batches, the host's steps) solve nothing and take no lock; plan_batches
+// enumerates a bounded set, the rounds the sessions offer.  Those of a load, a heat check or a lone decode home solve
+// again where an option is not solved yet or a measurement departs from what the solves assumed.  The choices: the
+// layouts a load decodes in and when decoding moves between them (start_workload, prepare_load_layouts,
 // price_published_layouts, weigh_decode_layouts); the experts moved within a reply (heat_check_due,
 // check_heat_rebalance); the prompt pass every session keeps room for (bound_pass_room); the K/V positions --auto keeps
-// exact (exact_kv_positions); the rounds a reply keeps in flight (in_flight_limit); the conversations at rest that
-// leave the device for a request (idle_states_to_park).
+// exact (exact_kv_positions); the rounds a reply keeps in flight (in_flight_limit); the batches several sessions'
+// rounds go out in (plan_batches); the host's steps beside the rounds in flight (host_steps_beside_rounds,
+// host_step_ended); the conversations at rest that leave the device for a request (idle_states_to_park).
 //
 // Threads.  Every member function runs at load or close with no generation running, or under the engine's resource plan
 // lock, one call at a time, except:
@@ -1542,8 +1677,10 @@ struct ContextQuote {
 //    layout;
 //  * generation_decoded(), sessions_decoding(): any thread; they write only the measurements, under measured_mu_, a
 //    leaf: nothing is taken and no caller's function runs while it is held;
-//  * in_flight_limit(), idle_states_to_park(): any thread; they read none of the planner's state;
-//  * heat_check_due(): any thread; it reads none of the planner's state and writes only the caller's ledger.
+//  * in_flight_limit(), idle_states_to_park(), plan_batches(), host_steps_beside_rounds(): any thread; they read none
+//    of the planner's state;
+//  * heat_check_due(), host_step_ended(): any thread; they read none of the planner's state and write only the
+//    caller's ledger and steps.
 // No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, HeatCheckSource's,
 // BoundPassBuilders', idle_states_to_park's callables, exact_kv_positions' quote) runs on the calling thread with
 // measured_mu_ released, and may call the planner as this contract allows: exact_kv_positions' quote solves on it.
@@ -1713,6 +1850,24 @@ class UnifiedPlanner {
       return idle_state_saving_ms(idle, *without);
     });
   }
+
+  // The batches the sessions' next rounds go out in, in launch order: each session of `sessions` that offers any
+  // option is assigned one, and they are grouped into batches of at most FLYX_MAX_ROWS total rows, priced by `cost`
+  // and the host's turn `turn_ms` (ms: what the device waits from a round's end to the next launch where that goes
+  // out only once the round is read; a batch holding a lookup round pays it; 0 where not above 0).  Non-batchable
+  // sessions (tree rounds, relaxed acceptance) are isolated into solo batches so they never prevent other sessions
+  // from sharing a batch.  Preferred rounds that already share one batch are never trimmed: the plan may only give a
+  // session more rows than its preferred round.  A lookup round goes out in the rows the other sessions' rounds leave
+  // in the one batch, or not at all (the session then takes another of its options).  Every round carries its room
+  // (ScheduledRound::room).
+  std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost, double turn_ms,
+                                           const std::vector<std::vector<BatchOption>>& sessions) const;
+  // A turn of host steps beside the rounds in flight: its first step runs once every reply has begun (what waits for
+  // its first output, or for its next round to be launched, waits for nothing else).
+  HostSteps host_steps_beside_rounds(const HostStepsAt& at) const;
+  // A step of `steps` ended at `now_ms`: another runs while no device is ready for the host and one as long as this
+  // one ends before the next round is due.
+  void host_step_ended(HostSteps* steps, bool device_ready, double now_ms) const;
 
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();

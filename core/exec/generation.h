@@ -242,7 +242,7 @@ class Generation {
   // ---- rounds of several sessions -----------------------------------------
   // Batched, a generation does not launch its rounds: the scheduler asks each for the rounds it
   // could launch now (round_candidates: the chooser's, its state unchanged), picks one each and
-  // which go out together (core/speculation/batch_schedule.h), has each take its pick
+  // which go out together (UnifiedPlanner::plan_batches), has each take its pick
   // (commit_round: its plan and parameters), launches them together (launch_batch) and tells
   // each (launched, or launch_failed).  Reading the results stays the generation's.  A tree
   // runs alone: plain rounds of several sessions read the weights once for all of them.
@@ -286,8 +286,8 @@ class Generation {
   // session's binding is active; falls back to full ensure_decode_home() whenever re-publication is needed.
   bool ensure_batch_decode_home(std::string* err = nullptr, bool* oom = nullptr);
   bool unified_active() const { return unified_active_; }
-  // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
-  // Follow with commit_round() for the selected candidate before launching (room: its ScheduledRound's).
+  // Candidate rounds for joint batch scheduling (UnifiedPlanner::plan_batches); does not advance chooser state.
+  // Follow with commit_round() for the selected candidate before launching (room: its plan::ScheduledRound's).
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {

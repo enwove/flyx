@@ -49,7 +49,7 @@
 // round ahead nor takes a lookup round.
 //
 // Among several sessions' rounds (the scheduler's: candidates(), commit()) the
-// same rule says whether a lookup round is due, and the scheduler places it,
+// same rule says whether a lookup round is due, and the planner places it,
 // rating it as that rule does (lookup_tokens): it goes out only in the rows the
 // other sessions' rounds leave it (commit()'s `room`), and holding one round in
 // flight makes every session's next round wait for the host.  So the session
@@ -76,6 +76,10 @@
 
 namespace flyx {
 
+namespace plan {
+struct BatchOption;  // core/plan/unified_planner.h
+}
+
 // A round to launch.
 struct RoundChoice {
   bool lookup = false;    // its drafts are given (RoundChooser::drafts()); no drafter runs
@@ -95,17 +99,16 @@ struct RoundChoice {
 };
 
 // One option a session can run on its next round, for joint scheduling across
-// concurrent sessions (core/speculation/batch_schedule.h).
+// concurrent sessions (UnifiedPlanner::plan_batches weighs it as batch_option(candidate)).
 struct RoundCandidate {
   RoundChoice choice{};
   double expected_tokens = 1.0;  // expected tokens this round will produce
   double solo_ms = 1.0;          // measured solo cost in ms
   bool batchable = true;         // false for rounds that must run alone (trees, relaxed acceptance)
   bool preferred = false;        // the solo unconstrained choice
-  int context_length = 0;        // KV positions already present
-  uint64_t session = 0;
-  std::optional<uint64_t> session_kv_layout;
 };
+// The candidate as UnifiedPlanner::plan_batches weighs it: its choice's lookup, width and drafter, and its numbers.
+plan::BatchOption batch_option(const RoundCandidate& candidate);
 
 class RoundChooser {
  public:

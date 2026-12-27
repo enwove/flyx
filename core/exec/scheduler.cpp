@@ -1075,23 +1075,23 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
   return Start::kRunning;
 }
 
-// Beside the rounds in flight, once every reply has begun: what waits for its first token, or for its next round to be
-// launched, waits for nothing else.  A step of prepare_next, and more while one as long ends before the next round
-// does, by the time since the last ones went out.
+// Beside the rounds in flight: steps of prepare_next as the planner paces them (UnifiedPlanner::
+// host_steps_beside_rounds, host_step_ended), on this thread's clock.
 void Scheduler::prepare_beside_rounds() {
+  const plan::UnifiedPlanner& planner = engine_->unified_planner();
   const double begun = os::now_ms();
-  const double prev = std::exchange(rounds_at_, begun);
-  const double round_ms = prev > 0 ? begun - prev : 0.0;
-  if (!std::all_of(running_.begin(), running_.end(), [](const auto& r) {
-        return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
-      }))
-    return;
-  int steps = 0;
-  for (double at = begun, step_ms = 0; (steps == 0 || at + step_ms - begun < round_ms) && prepare_next(); ++steps) {
+  const double last = std::exchange(rounds_at_, begun);
+  plan::HostSteps steps = planner.host_steps_beside_rounds(
+      {.begun_ms = begun,
+       .last_turn_ms = last,
+       .every_reply_begun = std::all_of(running_.begin(), running_.end(), [](const auto& r) {
+         return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
+       })});
+  while (steps.another && prepare_next()) {
     for (const auto& r : running_) r->gen->untime_round();
-    if (std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); })) return;
-    step_ms = os::now_ms() - at;
-    at += step_ms;
+    const bool ready =
+        std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); });
+    planner.host_step_ended(&steps, ready, os::now_ms());
   }
 }
 
@@ -1127,8 +1127,10 @@ void Scheduler::advance_all() {
   }
 }
 
+static_assert(plan::ScheduledRound{}.room == RoundChooser::kAnyRoom, "a round alone keeps the chooser's any room");
+
 // Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
+// rows (UnifiedPlanner::plan_batches). In step: they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
 // than each keeping its own two in flight at its own times.
 bool Scheduler::launch_rounds() {
@@ -1143,22 +1145,19 @@ bool Scheduler::launch_rounds() {
     if (idx == batch_cands_.size()) batch_cands_.emplace_back();
     batch_cands_[idx].clear();
     if (r->gen->round_candidates(&batch_cands_[idx])) {
-      const Session* session = r->gen->session();
-      const int ctx_pos = session ? static_cast<int>(session->resident_tokens()) : 0;
-      for (auto& cand : batch_cands_[idx]) {
-        cand.context_length = ctx_pos;
-        cand.session = session ? session->plan_session_id() : 0;
-        cand.session_kv_layout = 0;
-      }
       batch_ready_.push_back(r->gen.get());
       ++idx;
     }
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
+  batch_options_.resize(idx);
+  for (size_t s = 0; s < idx; ++s) {
+    batch_options_[s].clear();
+    for (const RoundCandidate& c : batch_cands_[s]) batch_options_[s].push_back(batch_option(c));
+  }
   if (batch_cost_epoch_ != engine_->round_prices_epoch()) build_batch_cost();
-  batch_cost_.set_turn(turn_.ms());
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  const auto batches = engine_->unified_planner().plan_batches(batch_cost_, turn_.ms(), batch_options_);
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
   // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
   bool alone = true;
@@ -1174,8 +1173,9 @@ bool Scheduler::launch_rounds() {
     batch_seqs_.resize(n);
     batch_gens_.resize(n);
     for (size_t i = 0; i < n; ++i) {
-      Generation* g = batch_ready_[b.items[i].session];
-      g->commit_round(b.items[i].choice, &batch_nr_[i], b.items[i].room);
+      const plan::ScheduledRound& item = b.items[i];
+      Generation* g = batch_ready_[item.session];
+      g->commit_round(batch_cands_[item.session][item.option].choice, &batch_nr_[i], item.room);
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;

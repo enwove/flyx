@@ -302,6 +302,7 @@ flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(piece_runs_test core/plan/piece_runs_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(unified_planner_choices_test core/plan/unified_planner_choices_test.cpp)
+flyx_add_unit_test(unified_planner_batches_test core/plan/unified_planner_batches_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
 flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
@@ -952,6 +953,9 @@ add_test(NAME unified_planner COMMAND unified_planner_test)
 # The planner's run-time choices: layouts weighed at a lone home, rounds in flight, conversations at rest parked (pure
 # CPU).
 add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
+# The batches of several sessions' rounds, the host's turn and the host's steps beside the rounds in flight, against the
+# rules written out (no model).
+add_test(NAME unified_planner_batches COMMAND unified_planner_batches_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)

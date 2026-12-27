@@ -138,13 +138,14 @@ pick among what the solves prepared and what the callers quote, by those prices:
 decoding moves between them (`prepare_load_layouts`, `price_published_layouts`, `weigh_decode_layouts`), the experts
 moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass every session keeps room for
 (`bound_pass_room`), the K/V positions `--auto` keeps exact (`exact_kv_positions`), the rounds a reply keeps in flight
-(`in_flight_limit`), the conversations at rest that leave the device for a request (`idle_states_to_park`). Those of a
-load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement departs from
-what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it what they
-measured (`generation_decoded`, `sessions_decoding`). The engine carries a choice out: it publishes the layout, installs
-the round prices the choice names and writes the log lines from the numbers it returns. What every round asks, the round
-a work batch is stamped with (`decode_round`), the rounds in flight and whether a heat check is due (`heat_check_due`),
-solves nothing and takes no lock.
+(`in_flight_limit`), the batches several sessions' rounds go out in and the host's steps beside them (`plan_batches`,
+`host_steps_beside_rounds`), the conversations at rest that leave the device for a request (`idle_states_to_park`).
+Those of a load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement
+departs from what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it
+what they measured (`generation_decoded`, `sessions_decoding`). The engine carries a choice out: it publishes the
+layout, installs the round prices the choice names and writes the log lines from the numbers it returns. What every
+round asks, the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the host's steps
+and whether a heat check is due (`heat_check_due`), solves nothing and takes no lock.
 
 ## The workload
 

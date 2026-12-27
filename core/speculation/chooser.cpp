@@ -5,10 +5,21 @@
 #include <cmath>
 
 #include "core/os/env.h"
+#include "core/plan/unified_planner.h"
 #include "core/speculation/round_costs.h"
 #include "nlohmann/json.hpp"
 
 namespace flyx {
+
+plan::BatchOption batch_option(const RoundCandidate& candidate) {
+  return {.lookup = candidate.choice.lookup,
+          .width = candidate.choice.width,
+          .drafter = candidate.choice.drafter,
+          .expected_tokens = candidate.expected_tokens,
+          .solo_ms = candidate.solo_ms,
+          .batchable = candidate.batchable,
+          .preferred = candidate.preferred};
+}
 
 void RoundChooser::configure(const std::vector<int>* widths, const std::vector<int>* drafters,
                              const std::vector<double>* cost_ms, const std::vector<int>* lookup_widths,
