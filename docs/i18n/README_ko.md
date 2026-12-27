@@ -32,7 +32,7 @@
   <a href="../../llms.txt">llms.txt</a>
 </p>
 
-**FLYX**는 의존성 제로 로컬 LLM 추론 엔진으로, Windows에서는 약 77 MB 단일 `.exe` 하나에 담깁니다. 빠른 추측 디코딩, 네이티브 롱 컨텍스트, GPU별 자동 튜닝을 제공하며 별도의 설정이 필요하지 않습니다. 지원하는 GGUF 모델을 변환 없이 그대로 실행하고 OpenAI 및 Anthropic 호환 API를 통해 브라우저, 스크립트, 코딩 에이전트에 바로 연결할 수 있습니다.
+**FLYX**는 의존성 제로 로컬 LLM 추론 엔진과 CPU 렌더링 네이티브 데스크톱 콘솔(`flyx-ui`, 0 MiB VRAM / 약 14 MB RAM)을 함께 제공합니다. 빠른 추측 디코딩, 네이티브 롱 컨텍스트, GPU별 자동 튜닝을 제공하며 별도의 설정이 필요하지 않습니다. 지원하는 GGUF 모델을 변환 없이 그대로 실행하고 OpenAI 및 Anthropic 호환 API를 통해 네이티브 콘솔, 스크립트, 코딩 에이전트에 바로 연결할 수 있습니다.
 
 ## 뉴스
 
@@ -44,8 +44,8 @@
 - **`v0.2.3`** — 더 빠른 롱 컨텍스트, `.flyx` 팩, Qwen4Exp, Inkling-2-Mini 이미지 입력 및 문서 입력.
 
 <p align="center">
-  <img src="../media/dashboard-light.png" width="900" alt="실시간 처리량, 롱 컨텍스트 세션, VRAM/RAM 사용량 및 최근 에이전트 요청을 표시하는 FLYX 내장 웹 대시보드">
-  <br><sub>내장 웹 대시보드: 모델 관리, 채팅, 실시간 처리량 및 메모리 분석, 원클릭 코딩 에이전트 연동.</sub>
+  <img src="../media/dashboard-light.png" width="900" alt="실시간 처리량, 롱 컨텍스트 세션, VRAM/RAM 사용량 및 최근 에이전트 요청을 표시하는 FLYX 네이티브 CPUI 데스크톱 콘솔 (flyx-ui)">
+  <br><sub>네이티브 CPUI 데스크톱 콘솔 (<code>flyx-ui</code>, 0 MiB VRAM / 약 14 MB RAM): 모델 관리, 채팅, 실시간 처리량 및 메모리 분석, 원클릭 코딩 에이전트 연동.</sub>
 </p>
 
 ## 주요 기능
@@ -53,8 +53,8 @@
 - **최대 6× 빠른 생성** — 추측 디코딩(MTP, DFlash2, DSpark, 프롬프트 룩업)을 내장했습니다. RTX 5090에서 Qwen4-35B-A3B(`NVFP4 + DFlash2`)는 **712.1 tok/s**(H100 SXM에서 **625.6 tok/s**), Muse-Glimmer-1.5-30B(`UD-IQ2_M + DFlash2`)는 **405.6 tok/s**(16 GB RTX 5070 Ti에서 **228.4 tok/s**)에 이릅니다([성능](#성능)).
 - **소비자용 PC에서 최대 1M 네이티브 컨텍스트** — 16 GB VRAM + 32 GB RAM에서 Inkling-2-Mini를 1M 컨텍스트로 실행합니다.
 - **GPU별 사전 튜닝, 수동 플래그 불필요** — 23종의 NVIDIA GPU에 대한 실측 커널 튜닝 테이블을 내장하고 있으며, 가용 메모리를 기준으로 컨텍스트 길이, K/V 정밀도, GPU/RAM 배치를 자동 결정합니다. 오프로드 레이어 수, 배치 크기, 캐시 타입을 직접 맞출 필요가 없습니다.
-- **설치 불필요, 의존성 제로, 약 77 MB** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. Windows에서는 약 77 MB 단일 `.exe`(더블 클릭 실행), Linux에서는 tar.gz 압축 파일로 제공됩니다.
-- **내장 웹 대시보드 및 터미널 모니터** — 실행 즉시 7개 언어를 지원하는 브라우저 UI가 열리며, 단계별 안내와 함께 Hugging Face 또는 로컬 모델 검색·다운로드, 채팅(텍스트 및 이미지), 현지화된 API 문서 확인, 실시간 처리량·VRAM/RAM 분할·세션·요청·로그 모니터링을 제공합니다([모니터 가이드](../monitor.md)).
+- **설치 불필요, 의존성 제로** — CUDA 및 C++ 런타임이 정적으로 링크되어 있어 NVIDIA 드라이버(≥ 580)만 있으면 됩니다. CUDA Toolkit, Python, Docker가 필요 없습니다. 데스크톱용 권장 패키지인 Windows ZIP(`flyx.exe` + `flyx-ui.exe`), 휴대용 헤드리스 CLI/API 단일 `.exe`(약 77 MB), 또는 Linux tar.gz(`flyx` + `flyx-ui`)로 제공됩니다.
+- **네이티브 CPUI 데스크톱 콘솔 및 터미널 모니터** — `flyx serve` 실행 시 네이티브 `flyx-ui` 콘솔(0 MiB VRAM / 약 14 MB RAM, 7개 언어 지원)이 자동으로 열리며, 단계별 안내와 함께 Hugging Face 또는 로컬 모델 검색·다운로드, 채팅(텍스트 및 이미지), 현지화된 API 문서 확인, 실시간 처리량·VRAM/RAM 분할·세션·요청·로그 모니터링을 제공합니다([모니터 가이드](../monitor.md)).
 - **원클릭 코딩 에이전트 연동** — 도구 호출과 멀티턴 프롬프트 재사용을 지원하는 OpenAI(Chat Completions, Responses) 및 Anthropic Messages API를 제공합니다. **연동(Integration)** 탭에서 프로젝트 폴더를 선택해 **Claude Code** 또는 **Codex CLI**를 바로 실행할 수 있으며(Windows), **DeepSeek Harness, OpenCode, Pi**용 실행 명령도 원클릭 복사할 수 있습니다.
 - **검증된 정확도** — 모든 GPU 커널을 `float64` 레퍼런스 구현과 대조 테스트합니다. 기본 FP8 K/V는 27B 모델에서 16-bit 대비 **KL 0.0009–0.0016** 이내를 유지하며, 추측 디코딩의 출력은 기본 디코딩과 **토큰 단위로 완전히 동일**합니다([수치 규격](../design/numerics.md)).
 
@@ -92,7 +92,7 @@ GPU별 튜닝 테이블을 적용해 5종의 GPU에서 검증한 디코딩 속�
 
 [GitHub Releases](https://github.com/enwove/flyx/releases)에서 최신 버전을 다운로드하세요. NVIDIA 드라이버(≥ 580)만 있으면 됩니다:
 
-- **Windows:** `flyx-0.4.2-windows-x86_64-cuda13.exe`를 더블 클릭(또는 PowerShell에서 `.\flyx-0.4.2-windows-x86_64-cuda13.exe serve` 실행)하면 서버가 시작되고 대시보드가 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택).
+- **Windows:** 데스크톱 사용에는 ZIP(`flyx-0.4.2-windows-x86_64-cuda13.zip`, `bin\flyx.exe` 및 `bin\flyx-ui.exe` 포함)을 다운로드해 압축을 풀고 `.\bin\flyx.exe serve`를 실행(또는 `bin\flyx-ui.exe` 실행)하는 것을 권장합니다. 서버가 시작되고 네이티브 `flyx-ui` 콘솔이 자동으로 열립니다(`8080` 포트가 사용 중이면 다른 빈 포트를 자동 선택). 휴대용 헤드리스 CLI/API 용도로 단일 `.exe`(`flyx-0.4.2-windows-x86_64-cuda13.exe`)도 함께 제공됩니다.
 - **Linux / WSL2:** 압축을 풀고 다음을 실행합니다:
 
 ```sh
@@ -112,13 +112,13 @@ flyx serve unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS
 flyx run unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL --image photo.png --chat -p "Describe the image."
 ```
 
-브라우저에서 `http://127.0.0.1:8080`을 열고 **모델(Model)** 탭에서 모델을 선택하거나 다운로드한 뒤, **연동(Integration)** 탭에서 **Claude Code / Codex**를 바로 실행하거나 다른 에이전트 명령을 복사하세요.
+`flyx-ui` 콘솔의 **모델(Model)** 탭에서 모델을 선택하거나 다운로드한 뒤, **연동(Integration)** 탭에서 **Claude Code / Codex**를 바로 실행하거나 다른 에이전트 명령을 복사하세요.
 
 | 클라이언트 / 엔드포인트 | 기본 URL |
 |---|---|
 | OpenAI SDK (Chat Completions, Responses, Completions) | `http://127.0.0.1:8080/v1` |
 | Anthropic SDK 및 Claude Code (`ANTHROPIC_BASE_URL`) | `http://127.0.0.1:8080` |
-| 웹 대시보드 | `http://127.0.0.1:8080/` |
+| 네이티브 콘솔 (`flyx-ui`) | `flyx serve`로 자동 실행 (`flyx-ui --url http://127.0.0.1:8080`) |
 | 텔레메트리 JSON (`flyx monitor`) | `http://127.0.0.1:8080/v1/telemetry` |
 
 <details>
@@ -163,11 +163,11 @@ print(reply["content"])
 | 항목 | 지원 범위 | 참고 |
 |---|---|---|
 | 아키텍처 | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, 텍스트와 비전), Muse Glimmer 1.5 (`muse-glimmer`, 30B 밀집, 텍스트와 비전, DFlash2 및 2-bit StrataFlux), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, 희소 MoE), gpt-oss-20b / 120b (`gpt-oss`, 희소 MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (희소 MoE), E2B / E4B (`gemma4`, GGUF 및 `.flyx`; 전용 어시스턴트를 MTP 드래프터로 사용), Llama (MiniCPM5-1B) | Llama는 `.flyx`만 지원; Gemma 4는 CUDA에서 12B, 31B, 26B-A4B 및 해당 어시스턴트 지원; E2B / E4B는 현재 CPU 레퍼런스만 ([자세히](../models.md#gemma-4-on-cuda)) |
-| 추측 드래프터 | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, 프롬프트 룩업 | MTP와 DSpark는 자동으로 연결됩니다. DFlash2, DFlash, DSpine, EAGLE-4는 별도 파일입니다(`--drafter-file` 또는 대시보드의 **Draft with it**) |
+| 추측 드래프터 | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, 프롬프트 룩업 | MTP와 DSpark는 자동으로 연결됩니다. DFlash2, DFlash, DSpine, EAGLE-4는 별도 파일입니다(`--drafter-file` 또는 `flyx-ui`의 **Draft with it**) |
 | 비전 | `mmproj` 프로젝터를 통한 이미지 입력(모델의 Hub 저장소에서 자동으로 가져옴) | Qwen3.5 / Qwen3.8 / Qwen4Exp / Muse Glimmer 1.5 / Inkling-2-Mini |
 | 모델 형식 | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; 포맷 2는 타깃 모델의 LoRA 어댑터인 V-LoRA를 병합 없이 실행 가능) | 분할 GGUF 파일은 모두 같은 폴더에 둡니다. |
 | GPU | RTX 30 / 40 / 50 시리즈, L4, L40S, A100, H100 (`sm_80`–`sm_120`; Linux 릴리스는 `sm_100` 포함) | 프로세스당 단일 GPU (`CUDA_VISIBLE_DEVICES`); 드라이버 ≥ 580 |
-| 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 단일 `.exe` / ZIP / wheel; Linux는 tar.gz / `manylinux` wheel |
+| 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 ZIP (`flyx.exe` + `flyx-ui.exe`) / 헤드리스 `.exe` / wheel; Linux는 tar.gz (`flyx` + `flyx-ui`) / `manylinux` wheel |
 
 ## 문서
 

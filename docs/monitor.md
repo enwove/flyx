@@ -1,6 +1,6 @@
-# Monitoring, Telemetry, and Dashboard
+# Monitoring, Telemetry, and Native Console
 
-`flyx serve` exposes real-time metrics over `GET /v1/telemetry`, renders a live terminal dashboard (unless `--no-monitor` or non-TTY), and serves a built-in web UI at `GET /` (`/dashboard`, auto-opened unless `--no-browser` or headless/SSH).
+`flyx serve` exposes real-time metrics over `GET /v1/telemetry`, renders a live terminal monitor (unless `--no-monitor` or non-TTY), and launches the native CPU-rendered desktop console (`flyx-ui`) automatically on interactive desktops (unless `--ui none` or headless/SSH).
 
 ---
 
@@ -123,9 +123,9 @@ Field semantics (defined in `apps/flyx-server/telemetry.cpp`):
 - `totals.images`: requests' images (`count`), and of them those the GPU's memory capped (`capped`: encoded at fewer tokens than their budget, [models](models.md)). A `recent[]` entry of a request with images carries `images`: `{"count", "capped", "tokens", "tokens_uncapped"}`, the tokens (embedding rows) its images took and those their budgets give.
 - `totals.documents`: PDF and Office documents in requests ([document input](server.md#document-input)): `read` the ones parsed, `cache_hits` those found already parsed (a conversation resending a document), `cached` and `cached_bytes` what the parse cache holds now (at most 32 documents, 64 MiB).
 - `model.context_limit`: Present when memory limits the automatic context below the training length or, if unknown, the supported maximum. Omitting `--ctx` and passing `--ctx max` have the same effect. `by` is `gpu` or `host`; `wanted` the context it would have had; `short` whether what it got is under 32,768 tokens; `left` the bytes that side had (GPU: what the sessions share after the weights and the workspace; host: what K/V may take); `need_more` extra bytes needed on `by`'s side to reach `wanted` (`null` if unknown); `gpu_tokens` the K/V positions placed on the GPU (`0..context`, the rest in host RAM). For `gpu`: `others` is what other programs and the driver hold of the GPU, `runtime` flyx's own CUDA runtime beside the model where the system counts a process's share (Windows), else `null` with that runtime inside `others`; `closable` whether other programs hold enough for closing them to matter. Example: `{"by": "gpu", "wanted": 262144, "short": true, "left": 823806362, "need_more": 5120000000, "gpu_tokens": 8192, "others": 3600134144, "closable": true, "runtime": 540585984}`.
-- `server.enable_thinking`: What a request that sets no thinking mode gets, as inference resolves the server's defaults: `false` under `--no-think` or a `--chat-template-kwargs` with `enable_thinking: false` or `reasoning_effort: "none"`, `true` where they turn it on (an `enable_thinking: true`, another `reasoning_effort`), `null` where they say nothing of either (the chat template's own default). The dashboard's Chat shows it until the viewer picks a mode, and sends `enable_thinking` only then.
+- `server.enable_thinking`: What a request that sets no thinking mode gets, as inference resolves the server's defaults: `false` under `--no-think` or a `--chat-template-kwargs` with `enable_thinking: false` or `reasoning_effort: "none"`, `true` where they turn it on (an `enable_thinking: true`, another `reasoning_effort`), `null` where they say nothing of either (the chat template's own default). The `flyx-ui` Chat page shows it until the user picks a mode, and sends `enable_thinking` only then.
 - `server.cors`: Which pages a browser lets call the inference API from another origin (`--cors`): `loopback` this machine's own pages, `any` every page, `origins` the ones named.
-- `model.loaded_at`: When the served model finished loading (unix seconds). The totals and `recent[]` are the server's, across the models it served one after another; the figures of "the last request" beside the served model's drafter (the dashboard's sidebar and Overview, `flyx monitor`'s tiles) are of the requests since `loaded_at`.
+- `model.loaded_at`: When the served model finished loading (unix seconds). The totals and `recent[]` are the server's, across the models it served one after another; the figures of "the last request" beside the served model's drafter (`flyx-ui`'s sidebar and Overview, `flyx monitor`'s tiles) are of the requests since `loaded_at`.
 - `sampling_defaults` is a top-level object for the loaded model, or `null` when unloaded. `profile_model` is the matched publisher checkpoint ID or `null`. `thinking_profile` names the operator's selection (`thinking` or `thinking_coding`).
 - `sampling_defaults.thinking`, `non_thinking` and `thinking_coding` each contain `temperature`, `top_p`, `top_k`, `presence_penalty` and `frequency_penalty`. Each field has a numeric `value` and an `origin`, for example `{"value": 0, "origin": "model_metadata"}`. Origins in the load snapshot are `fallback`, `model_metadata`, `model_profile`, `model_recommended` or `cli`. The thinking row reflects the operator's selection. Per-request overrides affect only that request.
 - `thinking_vision` and `non_thinking_vision` are additional rows for checkpoints with image-specific defaults. `warnings` lists invalid file settings and unsupported sampler settings that would change generation. [Sampling defaults](server.md#sampling-defaults)
@@ -157,28 +157,42 @@ flyx monitor http://127.0.0.1:18080 --key YOUR_KEY --interval 1
 flyx monitor http://127.0.0.1:8080 --once --for 4   # single plain-text frame after 4 s of history
 ```
 
-The panel shows the model's state and the running request, then tiles: decode speed, speculation and time to first token, then the machine as the web dashboard's System strip shows it. That is the CPU (with flyx's cores), RAM and VRAM (flyx's part `█`, other programs' `▒`), the disks (read and written), the GPU's link (to and from the GPU) and the GPU (load, temperature, power, and what limits its clocks where the tile has room). The link, GPU and VRAM tiles appear only when the server reports device figures. The machine's tiles go six to a row at 161 columns or more, three at 80 or more, and two below that. Under the tiles come the sessions' context fill, the totals and the recent requests. The panel polls `/v1/telemetry?pcie=1`, so the server samples the GPU link for as long as a monitor or the `flyx serve` panel runs. `--once` writes a frame cut to `COLUMNS` (default 120) when stdout is not a terminal.
+The panel shows the model's state and the running request, then tiles: decode speed, speculation and time to first token, then the machine as `flyx-ui`'s System strip shows it. That is the CPU (with flyx's cores), RAM and VRAM (flyx's part `█`, other programs' `▒`), the disks (read and written), the GPU's link (to and from the GPU) and the GPU (load, temperature, power, and what limits its clocks where the tile has room). The link, GPU and VRAM tiles appear only when the server reports device figures. The machine's tiles go six to a row at 161 columns or more, three at 80 or more, and two below that. Under the tiles come the sessions' context fill, the totals and the recent requests. The panel polls `/v1/telemetry?pcie=1`, so the server samples the GPU link for as long as a monitor or the `flyx serve` panel runs. `--once` writes a frame cut to `COLUMNS` (default 120) when stdout is not a terminal.
 
 | Mode | Hotkeys |
 |---|---|
-| `flyx serve` embedded panel | `l` full log · `o` open browser dashboard · `space` freeze · `q` twice stop server |
+| `flyx serve` embedded panel | `l` full log · `o` open `flyx-ui` · `space` freeze · `q` twice stop server |
 | `flyx monitor` standalone | `q` quit monitor (server keeps running) · `space` freeze · `r` refresh |
 
 ---
 
-## 3. Built-in Web Dashboard
+## 3. Native Desktop Console (`flyx-ui`)
 
-Located in `apps/flyx-server/dashboard/`, written as zero-build ES modules using vendored Preact + `htm` (`third_party/preact/`, `third_party/htm/`) and embedded directly into the `flyx` executable.
+Located in `apps/flyx-ui/`, written in Rust on [`cpui`](https://github.com/DEEIX-AI/cpui) (a CPU-rendered immediate-mode GUI using **0 MiB GPU VRAM** and ~14 MB RAM, leaving all GPU memory available for model weights and KV cache).
 
-| Path | Role |
+`flyx-ui` talks exclusively to `flyx-server`'s HTTP/SSE API (`/v1/telemetry`, `/v1/load`, `/v1/hub/*`, `/v1/chat/completions`, `/v1/requests`, `/v1/logs`, `/v1/device/*`, `/v1/settings/*`, `/v1/agents/launch`). When `flyx serve` launches `flyx-ui` (`--ui auto` or `--ui native`), any active `--api-key` is passed via the `FLYX_UI_API_KEY` environment variable rather than on the command line, and API keys are never persisted to disk.
+
+Run `flyx-ui` directly to connect to any local or remote server (or click **Start local flyx serve** from the offline connect card):
+
+```sh
+flyx-ui [--url URL] [--page TAB] [--lang CODE] [--theme MODE]
+```
+
+| Flag / Env | Values |
 |---|---|
-| `index.html`, `style.css`, `app.js` | Shell, light/dark themes, keyboard navigation (`1`–`7`, `[`), telemetry poller |
-| `pages/` | `overview.js`, `model.js`, `requests.js`, `chat.js`, `logs.js`, `integration.js`, `settings.js` |
-| `components/` | `topbar.js`, `sidebar.js`, `conversation.js`, `agent_setup.js`, `system_strip.js` |
-| `lib/` | `html.js`, `api.js`, `telemetry.js`, `i18n.js`, `theme.js`, `format.js`, `charts.js`, `markdown.js`, `ui.js`, `actions.js`, `chats.js` |
-| `i18n/` | Localization dictionaries: `zh`, `es`, `fr`, `de`, `ja`, `ko` |
+| `--url <URL>` | Target `flyx-server` address (default: saved URL or `http://127.0.0.1:8080`) |
+| `--page <TAB>` | Initial tab: `overview`, `model`, `requests`, `chat`, `logs`, `integration`, `settings` |
+| `--lang <CODE>` | UI language: `en`, `zh`, `es`, `fr`, `de`, `ja`, `ko` (auto-detected from OS locale by default) |
+| `--theme <MODE>` | Theme: `system`, `light`, `dark` |
+| `FLYX_UI_API_KEY` | Bearer API key held in session memory only (falls back to `FLYX_API_KEY` / `FLYX_KEY`) |
 
-When `--api-key` is active, auto-opening the browser passes the key in the URL fragment (`#key=...`) so it never appears in HTTP request lines.
+| Path (`apps/flyx-ui/`) | Role |
+|---|---|
+| `src/main.rs`, `src/state.rs`, `src/theme.rs`, `src/storage.rs` | App shell, light/dark/system themes, keyboard navigation (`Ctrl/Cmd+1`–`7`, `Ctrl/Cmd+[`), managed local server launcher, atomic `ui.json` persistence |
+| `src/pages/` | `overview.rs`, `model.rs`, `model_hub.rs`, `requests.rs`, `chat.rs`, `logs.rs`, `integration.rs`, `settings.rs` |
+| `src/components/` | `topbar.rs`, `sidebar.rs`, `charts.rs`, `system_strip.rs`, `agent_setup.rs`, `hints.rs`, `markdown_view.rs`, `vram_modal.rs` |
+| `src/api/` | `client.rs`, `worker.rs`, `sse.rs`, `types.rs` (background HTTP/SSE telemetry and streaming worker) |
+| `src/i18n.rs`, `build.rs` | Compile-time localization for 7 languages: `en`, `zh`, `es`, `fr`, `de`, `ja`, `ko` |
 
 What the pages do:
 
@@ -187,25 +201,24 @@ What the pages do:
 | Overview | Live phase; throughput (decode tokens out on the left axis, prompt tokens computed on the right, with the decode and prefill speeds of now, the running request or the last one); speculative decoding (tokens a round on the left axis, the share of drafts accepted on the right, with both of now or the last request); the System strip over the same two minutes, a tile each for the machine's CPU, RAM, disks (read and written), the GPU's link (to and from the GPU, `?pcie=1`), the GPU (load, temperature, power) and VRAM, each its figure now, its scale's top and its samples, flyx's part of the CPU, RAM and VRAM the deeper fill, pointing at a tile marking the same second in all of them (the GPU's three tiles only with a device's figures); recent requests with each one's cache hit (prompt tokens reused), "View all" with the count since start; engine facts; device: temperature, clocks, PCIe; host: VRAM and RAM as bars of flyx's part and the rest in use, uptime. With no model loaded, a button to the model library. A context memory cut short (`model.context_limit.short`) is flagged in the engine facts with its cause. |
 | Model | Two views behind tabs. **Current model**: state, facts (including active drafter precision), Reload/Unload actions and load progress of what is served, and its load settings across sub-tabs (General: context, K/V, API model id; Speculative decoding, with status dot reflecting whether a drafter is actually loaded, active drafter details inside the tab (with two in use, as a drafter file loaded without a kind runs beside the model's own MTP layer, a line says one of them drafts each round and either can be dropped for the next reload, or kept again), and `draft_weights` auto/nvfp4/q8/exact under Advanced; Vision encoder: projector file, active projector details, storage, precision, max tokens/image; plus the equivalent command line; a change is applied by reloading). Where memory cut the context under the model's own, a line says which memory did (the GPU's part left for sessions and what other programs hold of it, or the host memory K/V may take) and what would give more; as a warning when the context is short. With nothing loaded: only *load the last model again* and *explore the model library*. Each place a load starts has a gear beside its button (the library's load and *load the last model again*) that opens these same load settings in a dialog over the page before the load starts: from what is loaded, else from the last load beside *load the last model again*, else from the defaults a load takes; with the model they are for and what is known of it before it loads (its file's size, its fit tag as below, a Hugging Face repository's own context), an option left at auto being decided as the model loads. The gear is marked with the count of settings changed; what is chosen there goes in that load's one `POST /v1/load` (a field the server refuses says why in the dialog, which stays open), and a load whose settings were never opened posts what it always did. A drafter or projector picked in the list goes into these settings when the gear opens, and like the list's picks it goes with that model's load only: once another model is chosen, the settings it replaced come back. **Model library**: *Hugging Face* (multi-architecture browsing with filter pills and pagination via `GET /v1/hub/search`, configurable Hub mirror via `GET`/`POST /v1/hub/config`, a repository's quantizations (its GGUFs, or the `.flyx` tiers `flyx pack` wrote, tagged `.flyx`), companion drafters and `mmproj` projectors with up to one drafter + one projector selectable together from `GET /v1/hub/files`; standalone model repositories of an unsupported architecture are not loadable) and *On this machine* (folders with distinct icons for models, drafters, and `mmproj` projectors in each: the Hugging Face cache, `--models-dir`, and folders added through the system's folder dialog, `POST /v1/hub/dir`). Each GGUF's tag, a Hub file's or one on this machine (in its row and its detail), says where a load with default options puts its bytes, as the server counts them (`ggufs[].fit`, `models[].fit`): the GPU as far as the memory a model may take goes (`memory.ledger_budget` with a model loaded, else the device's free memory less `memory.device_reserve`; a model a keep-alive unload released counts as gone, its memory free again), the rest in host memory when the planner places experts and layers there (on Windows within the page-locked memory it lends a load, past which the experts' pages cannot be mapped), and a table the model reads from its file (Qwen4's n-gram table, in a split file of its own) in the host memory left, else mapped from the disk: *fits*, *fits with RAM* or *file too big*, `?` where a split's other file was not read (the model's architecture not known here, or its header unreadable) and whether it is that table decides it. A file the server did not count compares its size alone with the GPU's memory (*file fits* or *file too big*), `?` where the server does not say; its context, drafter and projector are not in it, and the engine sizes them as it loads. The model served shows *fits* from the engine's own bill. Switching to a different model does not silently carry the previous model's custom companions or API model id; companion files can be applied directly or paired with a model load in one step. |
 | Requests, Logs | The request log with a conversation reader; the server's log lines. |
-| Chat | A streamed conversation with the served model (with image upload, paste, and drag-and-drop when a vision encoder is loaded). The Thinking box starts at the server's default (`server.enable_thinking`), and a request names `enable_thinking` only once the viewer has picked a mode. Conversations are kept in the browser (`localStorage`, at most 100 and about 3 MB; the history button lists, reopens and deletes them, *New conversation* beside it at the top right starts another); the server stores none. |
-| Server settings | Choose whether to serve on the local network after restart, optionally allow LAN dashboard/management without an API key on trusted networks, copy the active API address for a client, and choose whether a start without a model loads the last one served. |
-| Integration | Setup for Claude Code, Codex CLI, DeepSeek Harness, OpenCode and Pi, a text to hand any other agent, SDK snippets, and the API reference. For the agents in `server.agent_launch` (Claude Code and Codex CLI on Windows), with the browser on the server's machine: **Open in PowerShell** asks for the project folder in a dialog (the one used last in this browser, or another chosen in the system's folder dialog) and starts the agent there in a new window (`POST /v1/agents/launch`). |
+| Chat | A streamed conversation with the served model (with image upload, paste, and drag-and-drop when a vision encoder is loaded). The Thinking box starts at the server's default (`server.enable_thinking`), and a request names `enable_thinking` only once the user has picked a mode. Conversations are kept locally in `ui.json` (at most 100 conversations; the history panel lists, reopens, and deletes them, *New conversation* starts another); the server stores none. |
+| Server settings | Choose whether to serve on the local network after restart, optionally allow LAN management without an API key on trusted networks, copy the active API address for a client, and choose whether a start without a model loads the last one served. |
+| Integration | Setup for Claude Code, Codex CLI, DeepSeek Harness, OpenCode and Pi, a text to hand any other agent, SDK snippets, and the API reference. For the agents in `server.agent_launch` (Claude Code and Codex CLI on Windows), when `flyx-ui` runs on the server's machine: **Open in PowerShell** asks for the project folder in a dialog (the one used last, or another chosen in the system's folder dialog) and starts the agent there in a new window (`POST /v1/agents/launch`). |
 
-The sidebar keeps decode speed, prefill speed, tokens per round, TTFT, VRAM, RAM, context, queue, GPU and CPU load in view on every page. The top bar's theme menu (beside the language) shows the dashboard light, dark, or as the system's setting says (the default, following it as it changes); the choice is applied before the page is first drawn, so a dark page never flashes white. Folders added to the library, the chat history, the language and the theme are the browser's own (per browser and address).
+The sidebar keeps decode speed, prefill speed, tokens per round, TTFT, VRAM, RAM, context, queue, GPU and CPU load in view on every page. The top bar's theme menu (beside the language) shows the console light, dark, or following the OS appearance. Preferences, saved folders, and chat history are persisted atomically to `%APPDATA%\flyx\ui.json` (Windows) or `$XDG_CONFIG_HOME/flyx/ui.json` (Unix); API keys are kept in memory only.
 
-### Live Dashboard Development (No Rebuild)
+### Building and Testing `flyx-ui`
 
 ```sh
-flyx serve MODEL --dashboard-dir apps/flyx-server/dashboard
+cargo test --manifest-path apps/flyx-ui/Cargo.toml
+cargo clippy --manifest-path apps/flyx-ui/Cargo.toml --all-targets -- -D warnings
+cargo run --manifest-path apps/flyx-ui/Cargo.toml -- --url http://127.0.0.1:8080
 ```
 
 Validation tools:
-- Missing translations check: `python tools/dashboard_sweep.py --lang ja --dir apps/flyx-server/dashboard`
-- Offline Integration guide check (all 7 languages, keyed/open): `python tests/apps/flyx-server/check_dashboard_integration.py` (uses Playwright + PyYAML; pass `--browser msedge` for Edge)
-- Offline Model page check (load settings, shell quoting of the command line, the library): `python tests/apps/flyx-server/check_dashboard_model.py`
-- Offline Chat check (reply streams, the browser-kept history): `python tests/apps/flyx-server/check_dashboard_chat.py`
-- Offline theme check (light unchanged, dark before the first paint and across a reload, the system's setting, no storage, all 7 languages): `python tests/apps/flyx-server/check_dashboard_theme.py`
-- Live endpoint & asset serving check: `python tests/apps/flyx-server/check_server.py --url http://127.0.0.1:8080`
+- Rust unit tests and strict Clippy lints (run in CI on Ubuntu, macOS, and Windows via `.github/workflows/ui.yml`)
+- C++ launcher unit test: `ctest --preset cpu --output-on-failure -R '^ui_launch$'`
+- Live HTTP API endpoint check: `python tests/apps/flyx-server/check_server.py --url http://127.0.0.1:8080`
 
 ### Sampled PCIe traffic
 

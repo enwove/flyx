@@ -15,10 +15,10 @@
 # Hugging Face name opens at run time.  That is why the image is 218 MB (52 MB of binaries) on two architectures where
 # a CUDA server image that links dynamically and ships the toolkit is gigabytes.
 #
-# Running it: the entrypoint prints the address to open, with the key the server runs under — FLYX_API_KEY, or one it
+# Running it: the entrypoint prints the Bearer API key and `flyx-ui` connection command — FLYX_API_KEY, or one it
 # generates and keeps in the volume.  A key is what a published port takes: a request that arrives through one is not
-# localhost to the server, and a keyless server refuses the dashboard's own reads (docs/building.md's Docker section).
-# --init forwards signals to PID 1 during a long model load.
+# localhost to the server, and a keyless server refuses management and telemetry reads (docs/building.md's Docker
+# section).  --init forwards signals to PID 1 during a long model load.
 #
 #   docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local
 #   docker run --gpus all --init -p 8080:8080 -e FLYX_API_KEY=secret -v flyx-data:/data flyx:local
@@ -49,11 +49,12 @@ ARG FLYX_CUDA_ARCHS=80-real;89-real;90-real;100-real;120-real;120-virtual
 ARG FLYX_JOBS=0
 WORKDIR /src
 COPY . .
-# CMakePresets.json's release-linux without its tests: static runtimes, the release architectures, compressed
-# fatbins, tuning candidates pruned to what the GPU tables actually select.
+# CMakePresets.json's release-linux without its tests or native UI: static runtimes, the release architectures,
+# compressed fatbins, tuning candidates pruned to what the GPU tables actually select.
 RUN cmake -S . -B /flyx-build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DFLYX_TESTS=OFF \
+      -DFLYX_BUILD_UI=OFF \
       -DFLYX_CUDA="${FLYX_CUDA}" \
       -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF -DFLYX_CUDA_COMPRESS=size \
       -DFLYX_TUNE_CANDIDATES=OFF -DFLYX_CUDA_ARCHS="${FLYX_CUDA_ARCHS}" \

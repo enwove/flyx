@@ -63,11 +63,11 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
   loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
   variants/           Compiled kernel configs (candidates.toml) and per-GPU tuning tables (<arch>/tables/<sku>.toml)
 apps/                 flyx-cli (unified `flyx` binary + terminal monitor), flyx-server (`serve`: openai_chat.cpp,
-                      openai_responses.cpp, anthropic_messages.cpp, embedded dashboard),
-                      common/ (shared engine/sampling flag parser, defaults.h, model_source.cpp)
+                      openai_responses.cpp, anthropic_messages.cpp, ui_launch.cpp), flyx-ui/ (native CPUI desktop
+                      console in Rust), common/ (shared engine/sampling flag parser, defaults.h, model_source.cpp)
 python/               flyx/ (ctypes binding), convert/ (HF/ModelOpt -> .flyx), reference/ (PyTorch float64 ref)
 tests/                Mirrors source tree + tests/e2e/ (golden, GGUF, real-model checks)
-third_party/          Vendored libs (nlohmann/json, utf8proc, cpp-httplib, jinja, xgrammar, ggml, preact, htm, stb)
+third_party/          Vendored libs (nlohmann/json, utf8proc, cpp-httplib, jinja, xgrammar, ggml, stb)
 bench/                cuda_bench, tree_bench, ab/, external/, prompts/, quality/, replay/, trace/
 tools/                codegen/ (gen_gemm_tables.py), windows/ (vsenv.ps1), ci/, check_layering.py, check_numerics.py,
                       check_docs.py, compare_bits.py (two `cuda_op_test --bits` runs' copies compared)

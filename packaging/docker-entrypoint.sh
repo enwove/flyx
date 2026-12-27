@@ -4,7 +4,7 @@
 # Container entrypoint: `flyx serve` from the environment the image and packaging/docker-compose.yml set,
 # so a container needs no shell arguments (docs/building.md's Docker section):
 #
-#   docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local    # the log prints the URL to open
+#   docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local    # prints API key & flyx-ui cmd
 #   docker run --gpus all --init -p 127.0.0.1:8080:8080 \
 #     -e FLYX_MODEL=unsloth/Inkling-2-Mini-GGUF:UD-IQ3_XXS flyx:local                    # serve this model at once
 #   docker run --gpus all --init -p 127.0.0.1:8080:8080 \
@@ -15,7 +15,7 @@
 # Every container listens on every interface: a port published by Docker reaches nothing bound to the container's own
 # loopback.  A key is not optional in practice, and this script supplies one (see below): through a published port a
 # request carries the bridge's gateway address and the machine's name in `Host`, which is neither localhost nor an
-# address the container trusts, so without a key the endpoints the dashboard reads answer 403.
+# address the container trusts, so without a key management and telemetry endpoints answer 403.
 set -euo pipefail
 
 # FLYX_ARGS: more flags for the server, split on whitespace, newlines included, with no shell evaluation of it.  A
@@ -75,8 +75,8 @@ for word in "${flags[@]}"; do
   previous="$word"
 done
 if [[ -z $decided ]]; then
-  # The address printed below is the one a browser opens; the key goes to stderr, where the operator of the container
-  # reads it, and a read-only volume says so rather than failing: the key then lasts for the run.
+  # Print the generated Bearer API key and native `flyx-ui` connection command, and warn on stderr if the volume
+  # is read-only (the key then lasts for the run only).
   keyfile="${HOME:-/data}/docker-api-key"
   key=""
   if [[ -r $keyfile ]]; then
@@ -89,8 +89,8 @@ if [[ -z $decided ]]; then
     fi
   fi
   export FLYX_API_KEY="$key"
-  echo "flyx-server: the dashboard at http://127.0.0.1:${port}/#key=$key"
-  echo "flyx-server: the same key as Authorization: Bearer $key"
+  echo "flyx-server: API key: Authorization: Bearer $key"
+  echo "flyx-server: connect flyx-ui: FLYX_UI_API_KEY=$key flyx-ui --url http://127.0.0.1:${port}"
 fi
 
 if (($#)); then
