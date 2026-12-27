@@ -117,3 +117,45 @@ fn failed(ui: &mut Ui<'_>, state: &mut AppState, why: &str) {
         });
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::types::TelemetrySnapshot;
+
+    fn serving(url: &str, on_close: OnClose) -> AppState {
+        let mut state =
+            AppState::from_store_and_overrides(Some(url.to_owned()), None, None, None, None);
+        state.telemetry = Some(TelemetrySnapshot::default());
+        state.offline = false;
+        state.store.on_close = on_close;
+        state
+    }
+
+    #[test]
+    fn a_server_here_is_asked_about_or_dealt_with_as_remembered() {
+        let here = "http://127.0.0.1:8080";
+        for (saved, next) in [
+            (OnClose::Ask, Closing::Asking),
+            (OnClose::Background, Closing::ToBackground),
+            (OnClose::Quit, Closing::Stopping),
+        ] {
+            let mut state = serving(here, saved);
+            assert!(!requested(&mut state), "{saved:?} keeps the window");
+            assert_eq!(state.closing, Some(next));
+        }
+        let mut stopping = serving(here, OnClose::Quit);
+        assert!(!requested(&mut stopping));
+        assert!(requested(&mut stopping), "a second close does not wait for the server");
+    }
+
+    #[test]
+    fn with_no_server_here_the_console_just_ends() {
+        let mut elsewhere = serving("http://192.168.1.5:8080", OnClose::Quit);
+        assert!(requested(&mut elsewhere));
+        let mut gone = serving("http://127.0.0.1:8080", OnClose::Quit);
+        gone.offline = true;
+        assert!(requested(&mut gone));
+        assert_eq!((elsewhere.closing, gone.closing), (None, None));
+    }
+}
