@@ -30,7 +30,8 @@
         "FLYX_CUDA_ARCHS": "80-real;89-real;90-real;100-real;120-real;120-virtual",
         "FLYX_CUDA_LINEINFO": "OFF",
         "FLYX_CUDA_COMPRESS": "size",
-        "FLYX_TUNE_CANDIDATES": "OFF"
+        "FLYX_TUNE_CANDIDATES": "OFF",
+        "FLYX_HOST_SIZE": "ON"
       }
     },
     {

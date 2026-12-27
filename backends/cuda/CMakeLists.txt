@@ -155,6 +155,10 @@ add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOU
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
 # The paged runtime's transfer engine and its CUDA streams and events.
 target_sources(flyx_cuda_host PRIVATE runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
+# (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
+flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp
+              runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp runtime/paged/weight_pack.cpp
+              runtime/paged/sparse_kv_fetcher.cpp)
 target_precompile_headers(flyx_cuda_host PRIVATE
     <cuda.h> <cuda_runtime.h>
     <algorithm> <atomic> <chrono> <cmath> <cstdint> <cstdio> <cstring>
@@ -162,6 +166,7 @@ target_precompile_headers(flyx_cuda_host PRIVATE
     <span> <stdexcept> <string> <unordered_map> <unordered_set> <vector>
     ${CMAKE_SOURCE_DIR}/include/flyx/backend_abi.h)
 add_library(flyx-cuda MODULE backend.cpp)
+flyx_for_size(flyx-cuda)
 target_link_libraries(flyx-cuda PRIVATE flyx_cuda_host)
 set_target_properties(flyx-cuda PROPERTIES PREFIX "lib" CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
 

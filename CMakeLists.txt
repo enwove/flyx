@@ -29,6 +29,7 @@ set_property(CACHE FLYX_BUILD_UI PROPERTY STRINGS AUTO ON OFF)
 option(FLYX_CUDA_LINEINFO "Line tables in the device code, for profilers" ON)
 option(FLYX_TUNE_CANDIDATES "Compile every tuning candidate configuration (needed by cuda_bench tune)" ON)
 set(FLYX_CUDA_COMPRESS "" CACHE STRING "nvcc --compress-mode of the device code (empty: nvcc's default)")
+option(FLYX_HOST_SIZE "Compile the host code for size, all but the files whose speed counts (MSVC; the release package)" OFF)
 
 # CUDA architectures: FLYX_CUDA_ARCHS when given (the release package lists its own), otherwise those of the GPUs in
 # this machine as nvidia-smi reports them, so that a build runs where it was built: their machine code only (-real),
@@ -80,7 +81,9 @@ if(FLYX_STATIC_RUNTIME AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 if(FLYX_STATIC_RUNTIME AND MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")  # the CRT in each binary
-  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Gy>)
+  # Every function and every global a section of its own, of which the linker takes the ones used, once: ggml's
+  # codebooks (a static table a source that includes them) are 2.2 MB of the single executable otherwise.
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/Gy> $<$<COMPILE_LANGUAGE:C,CXX>:/Gw>)
   add_link_options(/OPT:REF /OPT:ICF)
 endif()
 if(MSVC)
@@ -116,6 +119,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
                       $<$<COMPILE_LANGUAGE:CXX>:-Wno-unused-parameter>)
 endif()
 
+# flyx_for_size(TARGET [FAST FILE...]): with FLYX_HOST_SIZE, TARGET's sources compiled for size (/Os after the release
+# build's /O2: the same inlining and intrinsics, no unrolled or vectorized loops, a fifth less code), all but the FAST
+# files: loops over a prompt, a file's bytes, a picture or a plan's candidates, whose time a user waits for. Such a
+# target has no precompiled header: cl would give every file the optimization the header was compiled with.
+function(flyx_for_size target)
+  cmake_parse_arguments(ARG "" "" "FAST" ${ARGN})
+  if(NOT (FLYX_HOST_SIZE AND MSVC))
+    return()
+  endif()
+  get_target_property(sources ${target} SOURCES)
+  foreach(source IN LISTS ARG_FAST)
+    if(NOT source IN_LIST sources)
+      message(FATAL_ERROR "flyx_for_size(${target}): ${source} is not a source of it")
+    endif()
+  endforeach()
+  if(ARG_FAST)
+    list(REMOVE_ITEM sources ${ARG_FAST})
+  endif()
+  list(FILTER sources INCLUDE REGEX "\\.(c|cc|cpp)$")
+  set_property(SOURCE ${sources} APPEND PROPERTY COMPILE_OPTIONS /Os)
+  set_target_properties(${target} PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
+endfunction()
+
 # ---- third party ------------------------------------------------------------------
 add_library(flyx_utf8proc STATIC third_party/utf8proc/utf8proc.c)
 target_compile_definitions(flyx_utf8proc PUBLIC UTF8PROC_STATIC)
@@ -137,6 +163,7 @@ target_include_directories(flyx_jinja SYSTEM INTERFACE third_party/jinja)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(flyx_jinja PRIVATE -w)  # third-party code, kept as upstream wrote it
 endif()
+flyx_for_size(flyx_jinja)
 
 # XGrammar's C++ core, for constrained decoding (third_party/xgrammar/README.flyx.md).
 file(GLOB_RECURSE FLYX_XGRAMMAR_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/third_party/xgrammar/cpp/*.cc)
@@ -147,6 +174,11 @@ target_compile_definitions(flyx_xgrammar PUBLIC XGRAMMAR_ENABLE_CPPTRACE=0)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(flyx_xgrammar PRIVATE -w)  # third-party code, kept as upstream wrote it
 endif()
+# Compiling a grammar against a vocabulary and masking a token are fast; reading a schema into a grammar is not timed.
+set(FLYX_XGRAMMAR_FAST compiled_grammar earley_parser fsm grammar_compiler grammar_functor grammar_matcher
+    tokenizer_info)
+list(TRANSFORM FLYX_XGRAMMAR_FAST REPLACE "(.+)" "${CMAKE_SOURCE_DIR}/third_party/xgrammar/cpp/\\1.cc")
+flyx_for_size(flyx_xgrammar FAST ${FLYX_XGRAMMAR_FAST})
 
 find_package(Threads REQUIRED)
 
@@ -252,6 +284,12 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
+flyx_for_size(flyx_core FAST
+  core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/vision/image.cpp core/speculation/lookup.cpp
+  core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
+  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/stream_arena.cpp core/plan/unified_planner.cpp
+  core/exec/plan_allocator.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
@@ -280,6 +318,7 @@ if(NOT MSVC)
   set_source_files_properties(models/vision/mistral_image.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)
+flyx_for_size(flyx_models FAST models/vision/preprocess.cpp models/vision/mistral_image.cpp)
 
 # C API as a shared library (Python bindings and other embedders link this).
 # Compiling capi.cpp directly into the shared target lets the linker pull only the core objects the C API uses
@@ -320,6 +359,7 @@ set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
                       FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
                       FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
+flyx_for_size(flyx_app_support)
 target_include_directories(flyx_app_support PRIVATE ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(flyx_app_support flyx_version)
 # Both executables share the commands and server. Only the entry point registers built-in backends.
@@ -332,6 +372,7 @@ add_library(flyx_cli_objects OBJECT
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp)
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
+flyx_for_size(flyx_cli_objects)
 target_include_directories(flyx_cli_objects PRIVATE ${CMAKE_BINARY_DIR}/generated)
 add_dependencies(flyx_cli_objects flyx_version)
 if(WIN32)
@@ -355,7 +396,10 @@ set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
 target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
-target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
+get_target_property(FLYX_NO_PCH flyx_app_support DISABLE_PRECOMPILE_HEADERS)
+if(NOT FLYX_NO_PCH)
+  target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
+endif()
 
 # ---- backends: one loadable module each ---------------------------------------------
 # Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,
@@ -479,6 +523,7 @@ add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 set_target_properties(flyx-cpu_ref PROPERTIES PREFIX "lib")
+flyx_for_size(flyx-cpu_ref)
 
 if(FLYX_CUDA)
   include(CheckLanguage)
