@@ -8,10 +8,10 @@ Build prerequisites, CMake presets, CMake options, and release packaging for Lin
 
 | Target | Required Tools |
 |---|---|
-| **Linux / WSL2 (CUDA)** | CUDA 13 (`nvcc` on `PATH`), CMake ≥ 3.24, Ninja, `g++` ≥ 11, Python 3.11+ for table generation, Python 3.12+ for the pinned test requirements, `libcurl` (not linked: loaded at run time for HF Hub fetch, which the hub tests exercise) |
-| **Windows (native MSVC + CUDA)** | Visual Studio 2022 or newer with C++ Build Tools, CMake ≥ 3.24, Ninja, Python 3.11+ (Python 3.12+ for tests), CUDA 13 (`nvcc`, or auto-installed from PyPI wheels by `packaging\package_windows.ps1`) |
-| **CPU-only CLI (`-DFLYX_CUDA=OFF -DFLYX_TESTS=OFF`)** | CMake ≥ 3.24, Ninja, C++20 compiler (no Python required) |
-| **Runtime (release packages)** | Linux x86-64 requires glibc ≥ 2.35, the NVIDIA driver ≥ 580 for CUDA, and the system's `libcurl` to fetch models by name. Windows requires the NVIDIA driver ≥ 580 for CUDA (CUDA and C++ runtimes linked statically). The wheel requires Python ≥ 3.9. |
+| **Linux / WSL2 (CUDA)** | CUDA 13 (`nvcc` on `PATH`), CMake ≥ 3.24, Ninja, `g++` ≥ 11, Python 3.11+ for table generation, Python 3.12+ for the pinned test requirements, `libcurl` (not linked: loaded at run time for HF Hub fetch, which the hub tests exercise). For the native `flyx-ui` console (`FLYX_BUILD_UI=AUTO` / `ON`): Rust/Cargo (stable, edition 2024), `pkg-config`, `libfontconfig1-dev`, and `libwayland-dev` (pass `-DFLYX_BUILD_UI=OFF` for headless builds). |
+| **Windows (native MSVC + CUDA)** | Visual Studio 2022 or newer with C++ Build Tools, CMake ≥ 3.24, Ninja, Python 3.11+ (Python 3.12+ for tests), CUDA 13 (`nvcc`, or auto-installed from PyPI wheels by `packaging\package_windows.ps1`). For the native `flyx-ui.exe` console (`FLYX_BUILD_UI=AUTO` / `ON`): Rust/Cargo (stable, edition 2024; pass `-DFLYX_BUILD_UI=OFF` for headless builds). |
+| **CPU-only CLI (`-DFLYX_CUDA=OFF -DFLYX_TESTS=OFF -DFLYX_BUILD_UI=OFF`)** | CMake ≥ 3.24, Ninja, C++20 compiler (no Python or Rust required) |
+| **Runtime (release packages)** | Linux x86-64 engine binaries (`bin/flyx`, `lib/*.so`) require glibc ≥ 2.35, the NVIDIA driver ≥ 580 for CUDA, and the system's `libcurl` to fetch models by name; `bin/flyx-ui` additionally uses standard Linux desktop libraries (`libfontconfig`, `libwayland-client`, etc.). Windows requires only Windows and the NVIDIA driver ≥ 580 for CUDA (both `bin\flyx.exe` and `bin\flyx-ui.exe` link their runtimes statically). The wheel requires Python ≥ 3.9. |
 
 **CUDA 13.0.88 on Linux.** On glibc 2.41 or newer (Ubuntu 26.04 and recent Fedora and Arch releases), `nvcc` fails because the declarations of `rsqrt` and `rsqrtf` in `crt/math_functions.h` have different exception specifications from glibc's. Use Ubuntu 24.04, build in the Ubuntu 22.04 CUDA 13 container with [packaging/package_linux_docker.sh](../packaging/package_linux_docker.sh), or use a newer CUDA toolkit that supports your host distribution.
 
@@ -37,7 +37,7 @@ cmake --preset dev && cmake --build --preset dev
 ctest --preset dev --output-on-failure
 ```
 
-Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` symlink on Linux), `libflyx.so` / `flyx.dll` (C API), `libflyx-cuda.so` / `libflyx-cuda.dll`, `libflyx-cpu_ref.so` / `libflyx-cpu_ref.dll`, and test/benchmark executables.
+Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` symlink on Linux), `flyx-ui` / `flyx-ui.exe` (native CPUI desktop console, when `FLYX_BUILD_UI` is enabled), `libflyx.so` / `flyx.dll` (C API), `libflyx-cuda.so` / `libflyx-cuda.dll`, `libflyx-cpu_ref.so` / `libflyx-cpu_ref.dll`, and test/benchmark executables.
 
 ---
 
@@ -49,7 +49,8 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_CUDA_ARCHS` | local GPU / Linux: `80-real;89-real;90-real;100-real;120-real;120-virtual`, Win: `80-real;89-real;120-real` (no PTX: a GPU of a later architecture than sm_120 needs the Linux package or a build of its own) | Semicolon-separated SM architectures (≥ 8.0). |
 | `FLYX_TESTS` | `ON` (`dev`) / `OFF` (`release-windows`) | Build unit, op, golden, and server tests (plus `flyx-trace` when CUPTI is present). |
 | `FLYX_STATIC_RUNTIME` | `OFF` / `ON` | Statically link C++/CUDA runtimes for portable release binaries. |
-| `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` executable with `cuda` and `cpu_ref` backends linked in. |
+| `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` headless CLI/API executable with `cuda` and `cpu_ref` backends linked in. |
+| `FLYX_BUILD_UI` | `AUTO` (`dev`) / `ON` (`release`) | Build the native CPUI desktop console (`flyx-ui`, `apps/flyx-ui/`). `AUTO` (default) builds `flyx-ui` whenever Cargo and (on Linux) `pkg-config`, `libfontconfig1-dev`, and `libwayland-dev` are present, skipping it otherwise; `ON` requires them and fails configure if missing (set by `base-release-pkg` for release packages); `OFF` skips the UI for headless server or CI builds. |
 | `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. The line tables and the PTX text they point into are most of the device code's bytes, which the NVIDIA driver handles with the code at every load and keeps in its compute cache (1 GiB by default, `CUDA_CACHE_MAXSIZE`, its oldest entries dropped first): builds with line tables used in turns can push each other's kernels out of it, and each then finalizes them again at its next load ([`CUDA_BINARY_LOADER_THREAD_COUNT`](server.md#4-environment-variables)). |
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
 | `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes each cubin to the configurations of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`). |
@@ -73,14 +74,14 @@ JOBS=6 bash packaging/package_linux_docker.sh
 
 The helper uses the pinned CUDA 13.0.2 development image for Ubuntu 22.04. An optional positional argument selects another CUDA development image. `JOBS` limits parallel compiles. The container runs the release tests, then smoke-tests the unpacked tarball and installed wheel before placing both in `dist/`.
 
-For a native build on the same baseline, activate a Python 3.12+ environment, install the Linux build prerequisites above and GNU binutils, then run
+For a native build on the same baseline, activate a Python 3.12+ environment, install the Linux build prerequisites above (including Rust/Cargo, `pkg-config`, `libfontconfig1-dev`, `libwayland-dev`, and GNU binutils), then run
 
 ```sh
 python -m pip install -r tests/requirements.txt wheel auditwheel patchelf
 JOBS=6 bash packaging/package.sh
 ```
 
-`packaging/smoke.sh` checks the dynamic symbols of every packaged ELF before starting the CLI. After auditwheel repair, `packaging/package.sh` checks both the wheel's manylinux platform tags and its bundled ELF files. Both scripts pass `MAX_GLIBC` (default `2.35`) to the checker. To inspect an extracted tarball and a wheel independently, run
+`packaging/smoke.sh` verifies `bin/flyx-ui` is packaged, checks the dynamic symbols of every packaged ELF against `MAX_GLIBC` (default `2.35`), enforces the strict libc-only allowlist on `bin/flyx` and `lib/*.so` (and standard desktop runtime libraries on `bin/flyx-ui`, forbidding `libstdc++` and CUDA libraries), and runs the CLI and server smoke tests. After auditwheel repair, `packaging/package.sh` checks both the wheel's manylinux platform tags and its bundled ELF files. Both scripts pass `MAX_GLIBC` (default `2.35`) to the checker. To inspect an extracted tarball and a wheel independently, run
 
 ```sh
 python3 packaging/check_glibc.py --max-glibc 2.35 /path/to/extracted-package dist/*.whl
@@ -94,9 +95,9 @@ powershell -ExecutionPolicy Bypass -File packaging\package_windows.ps1 -Assets D
 
 - Installs CUDA 13.0 PyPI wheels into `~\.venvs\flyx-win` automatically when that environment has no `nvcc` yet, and builds with it (an installed CUDA toolkit is not used).
 - Produces:
-  - `dist\flyx-<version>-windows-x86_64-cuda13.zip` (`bin\flyx.exe`, `lib\flyx.dll`, `lib\flyx.lib`, `lib\flyx\`, `include\`, `python\`; self-contained with zero runtime DLL dependencies beyond Windows + NVIDIA driver; note Windows uses `flyx.exe serve`, with no `flyx-server.exe`).
+  - `dist\flyx-<version>-windows-x86_64-cuda13.zip` (`bin\flyx.exe`, `bin\flyx-ui.exe`, `lib\flyx.dll`, `lib\flyx.lib`, `lib\flyx\`, `include\`, `python\`; recommended desktop download; both executables link the CRT statically with zero external runtime DLL dependencies beyond Windows + NVIDIA driver; note Windows uses `flyx.exe serve`, with no `flyx-server.exe`).
   - `dist\flyx-<version>-py3-none-win_amd64.whl` (self-contained ctypes Python wheel with the same DLLs bundled inside, no PyTorch required).
-  - With `-Exe`: `dist\flyx-<version>-windows-x86_64-cuda13.exe` (single-file portable executable with both `cuda` and `cpu_ref` backends linked in, zero external DLLs; double-clicking in Explorer starts `flyx serve` and opens the web dashboard).
+  - With `-Exe`: `dist\flyx-<version>-windows-x86_64-cuda13.exe` (single-file portable headless CLI/API executable with both `cuda` and `cpu_ref` backends linked in, zero external DLLs).
 - Pass `-BuildDir DIR` for a custom build directory; `-Assets DIR` points to `tiny.flyx` from a test build to smoke-test both the unpacked ZIP (`cpu_ref`, `cuda`, HTTP server) and the wheel in an isolated virtual environment.
 - Windows executables embed `core/os/utf8.manifest` (UTF-8 active code page); CUDA 13.1+ MSVC `/Zc:preprocessor` flags are handled automatically by `CMakeLists.txt`.
 
@@ -121,7 +122,7 @@ python packaging/smoke_model.py <archive>/bin/flyx <tiny.flyx> --backend cpu_ref
 
 ## 5. Docker
 
-[Dockerfile.server](../packaging/Dockerfile.server) builds the engine and its HTTP server from this checkout into one image; [docker-compose.yml](../packaging/docker-compose.yml) runs it with the GPU reservation, the volumes and the environment. The project publishes no image of its own — the build is the release package's configuration, [CMakePresets.json](../CMakePresets.json)'s `release-linux` cache variables passed directly (static CUDA and C++ runtimes, compressed fatbins, tuning candidates pruned to what the GPU tables select) with `-DFLYX_TESTS=OFF`, so the runtime stage needs no CUDA toolkit, only what the NVIDIA Container Toolkit mounts in from the host driver and the system's `libcurl`.
+[Dockerfile.server](../packaging/Dockerfile.server) builds the engine and its HTTP server from this checkout into one image; [docker-compose.yml](../packaging/docker-compose.yml) runs it with the GPU reservation, the volumes and the environment. The project publishes no image of its own — the build is the release package's configuration, [CMakePresets.json](../CMakePresets.json)'s `release-linux` cache variables passed directly (static CUDA and C++ runtimes, compressed fatbins, tuning candidates pruned to what the GPU tables select) with `-DFLYX_TESTS=OFF -DFLYX_BUILD_UI=OFF`, so the runtime stage needs no CUDA toolkit or desktop UI libraries, only what the NVIDIA Container Toolkit mounts in from the host driver and the system's `libcurl`.
 
 Building needs nothing but Docker; running the result needs the **NVIDIA Container Toolkit** and a driver ≥ 580 (the CPU-only image needs neither). The builder is the pinned Ubuntu 22.04 CUDA 13 image [packaging/Dockerfile.linux](../packaging/Dockerfile.linux) names, which [packaging/package_linux_docker.sh](../packaging/package_linux_docker.sh) builds its release tarballs in, and the runtime stage is the same Ubuntu 22.04: the glibc the binary asks for is fixed by the image, so the host needs no particular glibc of its own — the 2.35 baseline is what the *tarballs* demand of a host that runs them directly. The image pins its runtime base by digest as well, and the build ends by checking both: the CUDA plugin is installed, and the newest glibc symbol the binary references is at or below 2.35.
 
@@ -130,7 +131,7 @@ docker build -f packaging/Dockerfile.server -t flyx:local .                     
 docker build -f packaging/Dockerfile.server -t flyx:local --build-arg FLYX_CUDA_ARCHS=89-real .    # one GPU: a fifth of the compiles
 docker build -f packaging/Dockerfile.server -t flyx:local --build-arg FLYX_CUDA=OFF .              # the float64 reference backend
 
-docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local                  # the log prints the URL to open
+docker run --gpus all --init -p 127.0.0.1:8080:8080 -v flyx-data:/data flyx:local                  # prints API key & flyx-ui command
 docker run --gpus all --init -p 8080:8080 -e FLYX_API_KEY=secret -v flyx-data:/data flyx:local     # published to the network
 ```
 
@@ -152,18 +153,18 @@ The compose file publishes `127.0.0.1:8080` and sets `init: true`, so the two `d
 `packaging/docker-entrypoint.sh` starts `flyx serve` from the environment, so a container needs no arguments; arguments given to `docker run` replace that line and keep the same binding (a port published by Docker reaches nothing bound to the container's own loopback). It binds `0.0.0.0` always and it supplies a key when nothing names one, which is what serving through a published port takes. Two consequences of that serving are worth knowing before the first `403`:
 
 - a request that arrives through the port carries the bridge's gateway address rather than localhost, so the endpoints that fetch and load models answer `loading models is for this machine (use --api-key KEY, or --no-auth on a trusted LAN)` even from the machine itself;
-- a browser names the machine in its `Host` header, and inside a container that name is none of the addresses the server trusts, so the dashboard's own reads are refused and the page reports `GET /v1/telemetry answered HTTP 403` under a `No model loaded` panel.
+- a client names the host machine in its `Host` header, and inside a container that name is none of the addresses the server trusts, so keyless management and telemetry reads (`GET /v1/telemetry`, `GET /v1/load`, etc.) are refused with `HTTP 403`.
 
-One key answers both. `FLYX_API_KEY` names it (its alias `FLYX_KEY` works the same); with nothing set, the entrypoint generates one, keeps it in the volume as `docker-api-key` so a restart keeps the address a browser has bookmarked, and prints what to open — `flyx-server: the dashboard at http://127.0.0.1:8080/#key=…`. The key travels to the server in the environment, never on its command line, where every local user would read it in `/proc/<pid>/cmdline`. Open that address once: the dashboard takes the key from the fragment, remembers it, and sends `Authorization: Bearer` on every call after that. `--no-auth` (in `FLYX_ARGS` or in the container's arguments) declines the generated key, and the dashboard's remote-management toggle ([server.md](server.md)) opens management to the LAN; neither is an answer under bridge networking, because both still check `Host` against the container's own addresses — they are the keyless answer for `network_mode: host`, where the container has the machine's addresses and a LAN page's `Host` matches one of them.
+One key answers both. `FLYX_API_KEY` names it (its alias `FLYX_KEY` works the same); with nothing set, the entrypoint generates one, keeps it in the volume as `docker-api-key` so a restart keeps the same key, and prints both the `Authorization: Bearer <key>` header value and the native console command — `FLYX_UI_API_KEY=<key> flyx-ui --url http://127.0.0.1:8080`. The key travels to the server in the environment, never on its command line, where every local user would read it in `/proc/<pid>/cmdline`. `--no-auth` (in `FLYX_ARGS` or in the container's arguments) declines the generated key, and `flyx-ui`'s remote-management toggle ([server.md](server.md)) opens management to the LAN; neither is an answer under bridge networking, because both still check `Host` against the container's own addresses — they are the keyless answer for `network_mode: host`, where the container has the machine's addresses and a LAN client's `Host` matches one of them.
 
 | Variable | Effect |
 |---|---|
-| `FLYX_MODEL` | Served at startup: a Hugging Face name (`org/repo:QUANT`, fetched into the cache) or a file under `/models` by its full path. Unset starts unloaded; the dashboard then loads one. |
+| `FLYX_MODEL` | Served at startup: a Hugging Face name (`org/repo:QUANT`, fetched into the cache) or a file under `/models` by its full path. Unset starts unloaded; load one via `flyx-ui` or `POST /v1/load`. |
 | `FLYX_ARGS` | More `flyx serve` flags, split on whitespace, no shell evaluation ([server.md](server.md) lists them). A value with a space in it belongs in the container's arguments instead. |
 | `FLYX_PORT` | The port the server listens on and Compose publishes. Default 8080. |
 | `FLYX_HOST` | The address the server binds *inside* the container. Default `0.0.0.0`, which a port mapping needs; it does not limit what the host publishes. |
 | `FLYX_PUBLISH_ADDR` | Compose only: the host address the port is published on. Default `127.0.0.1`; `0.0.0.0` serves the network. |
-| `FLYX_API_KEY` | Names the key the API and the dashboard use (alias `FLYX_KEY`). Unset (and no `--api-key`, `--no-auth`), the entrypoint generates one, keeps it in the volume as `docker-api-key`, and prints the URL with it. |
+| `FLYX_API_KEY` | Names the key the API and `flyx-ui` use (alias `FLYX_KEY`). Unset (and no `--api-key`, `--no-auth`), the entrypoint generates one, keeps it in the volume as `docker-api-key`, and prints the Bearer key and `flyx-ui` connect command. |
 | `GPU_DEVICE` | Compose only: the card to serve, its number as `nvidia-smi` shows it, reserved by `device_ids`. Default `0`. |
 | `CUDA_VISIBLE_DEVICES` | With `count: all` (every card visible to the container) this picks the card; with `device_ids` the container sees one card and the variable must name it `0`, so the compose file leaves it alone. |
 | `HF_TOKEN`, `HF_ENDPOINT` | Gated repositories; a mirror's endpoint. |

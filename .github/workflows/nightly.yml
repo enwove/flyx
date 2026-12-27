@@ -72,7 +72,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $t = [Diagnostics.Stopwatch]::StartNew()
-          cmake --preset cpu-windows
+          cmake --preset cpu-windows -DFLYX_BUILD_UI=OFF
           cmake --build --preset cpu-windows
           "== configure and build: $([int]$t.Elapsed.TotalSeconds)s"
 

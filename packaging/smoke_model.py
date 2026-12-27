@@ -22,7 +22,7 @@ def check_server(exe, model, env, work, port, backend):
     http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     key = "smoke%25&+"
     args = [exe, "serve", model, "--backend", backend, "--host", "127.0.0.1",
-            "--port", str(port), "--ctx", "512", "--no-monitor", "--no-browser", "--api-key", key]
+            "--port", str(port), "--ctx", "512", "--no-monitor", "--ui", "none", "--api-key", key]
     log = work / "server.log"
     with log.open("wb") as output:
         server = subprocess.Popen(args, env=env, cwd=work, stdout=output, stderr=subprocess.STDOUT)

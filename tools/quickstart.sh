@@ -131,7 +131,7 @@ fi
 if want serve; then CUR=serve
   PORT=${PORT:-18080}
   config=$(mktemp -d)
-  XDG_CONFIG_HOME="$config" "$BUILD/bin/flyx" serve "$MODEL" --port "$PORT" --no-browser --no-monitor > "$LOGS/server.log" 2>&1 &
+  XDG_CONFIG_HOME="$config" "$BUILD/bin/flyx" serve "$MODEL" --port "$PORT" --ui none --no-monitor > "$LOGS/server.log" 2>&1 &
   SRV=$!
   finish_server() {
     kill "$SRV" 2>/dev/null || true

@@ -9,7 +9,8 @@
 # PACKAGE_DIR is the unpacked tarball (flyx-<version>-linux-x86_64-cuda13/), WHEEL the release's wheel, MODEL the
 # tiny test model (tiny.flyx: tools/ci/tiny_model.py), TAG the release's tag (v0.2.2).  Every check runs whatever the
 # one before it gave:
-#   - the libraries each binary needs are there (ldd: none missing, no GLIBC symbol version newer than this libc);
+#   - the libraries each engine binary needs are there (ldd: none missing, no GLIBC symbol version newer than this
+#     libc), and bin/flyx-ui is present and executable;
 #   - flyx --version says the tag's version, as do the tarball's and the wheel's names; flyx --help, flyx-server
 #     --help (the link is the server);
 #   - a run on the CUDA backend is refused with a reason, not a crash (no driver here);
@@ -58,6 +59,14 @@ for f in bin/flyx lib/libflyx.so lib/flyx/libflyx-cpu_ref.so lib/flyx/libflyx-cu
   if [[ -n $missing ]]; then result "libraries of $f" FAIL "$missing"
   else result "libraries of $f" ok "$(awk '{print $1}' <<< "$out" | one_line)"; fi
 done
+
+# Minimal containers do not ship desktop libraries (e.g. libfontconfig1), so keep the ldd check above scoped to the
+# engine binaries and verify bin/flyx-ui presence and executable bit here (full ldd check runs in packaging/smoke.sh).
+if test -x "$P/bin/flyx-ui"; then
+  result "bin/flyx-ui" ok "present and executable"
+else
+  result "bin/flyx-ui" FAIL "missing or not executable"
+fi
 
 out=$("$P/bin/flyx" --version 2>&1); rc=$?
 starts=$(( rc == 0 ))

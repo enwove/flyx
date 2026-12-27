@@ -5,9 +5,9 @@
 #
 #   cp packaging/.env.example packaging/.env         # optional: model, API key, GPU, architectures
 #   docker compose -f packaging/docker-compose.yml up -d --build
-#   docker compose -f packaging/docker-compose.yml logs -f flyx      # the line to open: .../#key=<the generated key>
+#   docker compose -f packaging/docker-compose.yml logs -f flyx      # prints the generated API key and flyx-ui command
 #
-# The port is published on 127.0.0.1, where the dashboard and the API answer to your own machine; set
+# The port is published on 127.0.0.1, where the API answers to your own machine (connect `flyx-ui` or SDKs there); set
 # FLYX_PUBLISH_ADDR=0.0.0.0 in packaging/.env to publish every interface.  Either way the server runs with a key:
 # FLYX_API_KEY if you set one, and a random one the entrypoint prints (and keeps in the volume) if you do not, because
 # a request that arrives through a published port is not localhost to the server (docs/building.md's Docker section).
@@ -51,7 +51,7 @@ services:
       - "${FLYX_PUBLISH_ADDR:-127.0.0.1}:${FLYX_PORT:-8080}:${FLYX_PORT:-8080}"
     volumes:
       - flyx-data:/data
-      # Own .gguf files, read-only: the dashboard lists them and FLYX_MODEL loads one by its full path
+      # Own .gguf files, read-only: flyx-ui lists them and FLYX_MODEL loads one by its full path
       # (/models/<file>.gguf; a bare name resolves against /data, then the Hub).  Uncommented,
       # MODELS_DIR also lands in the image's build context, which packaging/Dockerfile.server.dockerignore excludes.
       # - ${MODELS_DIR:-./data/models}:/models:ro
