@@ -521,7 +521,13 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       Engine eng;
       const std::string path = dc.model_override.empty() ? model_path : dc.model_override;
       load_or_throw(eng, path, opt, tag + "/" + dc.name + " load");
-      if (dc.drafter == "all" || dc.drafter.empty())
+      // Nothing named: where the load searches setups, --auto keeps the DFlash2 file beside the MTP layer only where
+      // the rounds of both were measured on the model (plan::SetupSearch), never on this one.
+      const bool weighed = dc.drafter.empty() && eng.unified_manifest_load();
+      if (weighed)
+        check(std::string(eng.drafter()) == "mtp",
+              tag + "/" + dc.name + ": the MTP layer alone (" + eng.drafter() + "), the DFlash2 rounds not measured");
+      else if (dc.drafter == "all" || dc.drafter.empty())
         check(eng.model().drafters() == 2, tag + "/" + dc.name + " loaded 2 drafters");
       if (dc.drafter == "dflash2" || dc.drafter == "dspine" || dc.drafter == "eagle4" || dc.name == "dspark_hf") {
         std::string bad;
