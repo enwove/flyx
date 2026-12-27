@@ -5,6 +5,10 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Native CPU-rendered desktop console for flyx-server"
 
+[lib]
+name = "flyx_ui"
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 base64 = "0.23"
 cpui = { version = "0.4.3", features = ["jpeg", "webp"] }

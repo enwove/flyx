@@ -10,11 +10,12 @@
 cargo test --manifest-path apps/flyx-ui/Cargo.toml
 cargo clippy --manifest-path apps/flyx-ui/Cargo.toml --all-targets -- -D warnings
 cargo build --release --manifest-path apps/flyx-ui/Cargo.toml
+cargo build --release --lib --manifest-path apps/flyx-ui/Cargo.toml
 ```
 
 On Linux, install `pkg-config`, `libfontconfig1-dev`, and `libwayland-dev` before building.
 
-CMake can also build `flyx-ui` beside `flyx` when `-DFLYX_BUILD_UI=ON` is passed.
+CMake can also build `flyx-ui` beside `flyx` when `-DFLYX_BUILD_UI=ON` is passed. The library crate (`flyx_ui`) also compiles as a `staticlib` exporting the C ABI entry point `flyx_ui_run(argc, argv)` from `src/app.rs` for direct embedding into single-file `flyx-standalone` binaries without disk extraction.
 
 ## Running
 

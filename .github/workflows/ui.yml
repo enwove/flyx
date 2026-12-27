@@ -59,3 +59,8 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --manifest-path apps/flyx-ui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build staticlib
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo build --locked --manifest-path apps/flyx-ui/Cargo.toml --lib
