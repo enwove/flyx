@@ -27,7 +27,7 @@ constexpr ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}
 // The models measured, as model_shape reads them.
 constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0},
                      kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128},
-                     kQwen4{"qwen4exp", 2048, 40, 16, 2, 256, 256};
+                     kQwen4{"qwen4exp", 2048, 40, 16, 2, 256, 256}, kNano{"nemochonk", 3072, 40, 16, 1, 256, 512};
 
 // A model as model_shape reads it: its blocks, and each layer's mixer and FFN among them.
 class Described final : public flyx::interfaces::Model {
@@ -251,6 +251,11 @@ void test_prompt_e4m3() {
   const PrecisionVerdict muse = prompt_e4m3_precision(kA, kMuse, kNvfp4, kNvfp4, 262144);
   check(muse.allowed && muse.why.find("0.0007 more than NVFP4 K/V on prose") != std::string::npos,
         "Muse-Glimmer-1.5-30B's records: e4m3 prompts over its own NVFP4 K/V");
+  const KvSetup own{KvFormat::binary16, false};
+  const PrecisionVerdict nano = prompt_e4m3_precision(kA, kNano, own, own, 262144);
+  check(nano.allowed && nano.why.find("KL 0.0022 on code") != std::string::npos &&
+            !prompt_e4m3_precision(kD, kNano, own, own, 262144).allowed,
+        "Mistral 5 Nano's records: its index scores in e4m3 over its own binary16 K/V, aggressive only");
 }
 
 void test_setups() {

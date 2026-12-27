@@ -412,6 +412,18 @@ Muse-Glimmer-1.5-30B-NVFP4; reference ppl: code 2.2891, prose 7.9931):
 
 e4m3 prompt attention adds 0.0007 (prose; on code 0.0003).
 
+Mistral 5 Nano's records (NemoChonk-Nano-95B-A7B, ggml-org's MXFP4 file), over its own binary16 K/V on an RTX 5080
+(driver 580.65.06), the same texts and positions. `flash_fp8` puts its prompt passes' index scores in e4m3, which
+decide the positions a row attends to; its attention stays in binary16. The reference is the same setup without it, its
+experts with 8-bit inputs (the backend runs them on no others), so the KL is what e4m3 adds (reference ppl: code 2.3783,
+prose 6.1799):
+
+| Setting | Code: KL mean, p99, same top-1, ppl | Prose: the same |
+|---|---|---|
+| binary16, index scores in e4m3 (`flash_fp8`) | 0.00224, 0.02507, 98.62%, 2.3807 | 0.00172, 0.01539, 97.92%, 6.1774 |
+
+Recall and real tasks were not run on it, so `default` does not take it.
+
 ## Launchers
 
 QSA’s score scratch targets 32 MiB. Its sizing loop stops at a 16-row floor even if the score matrix then exceeds the target. Packed staging decodes up to 8,192 positions per chunk and encodes up to 2,048 at once. Narrow selection uses the two-stage selector above 16,384 groups when its scratch is available, with 32 selection chunks. The hosted cache uses eight-row tiles. Split attention targets one partition per 64 selected positions (up to 32), with the count determined by the shape so other rows cannot change a row’s reduction. These scratch and dispatch sizes describe the current CUDA implementation. Packed block sizes follow the [host store formats](../server.md#qsa-storage-sizes).
