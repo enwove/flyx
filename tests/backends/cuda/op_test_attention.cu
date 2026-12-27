@@ -985,6 +985,85 @@ double e4m3_value(uint8_t b) { return ops::e4m3_to_double(b); }
 
 // Value scales across FlashWindow boundaries: none for keys 0..63 (kGqaVeUnset), 1e-20 up to ctx + 8, 1e25 for the
 // next four, 1e10 after (the first rows' masked future keys among them: never 0 * INF = NaN); V decoded with them.
+// What k_flash_gqa_fp8 (flash_fp8) is held to: the reference with q rounded as the kernel rounds it, each query times
+// 2^k, k = 3 - floor((e + 2) / 2) for |q|^2 in [2^e, 2^(e + 1)), to the nearest e4m3, and back.
+Vec e4m3_queries(const Vec& q, int hd) {
+  Vec q8(q.size());
+  for (size_t at = 0; at < q.size(); at += hd) {
+    double n2 = 0;
+    for (int d = 0; d < hd; ++d) n2 += q[at + d] * q[at + d];
+    int ex = 0;
+    std::frexp(n2, &ex);  // |q|^2 in [2^(ex - 1), 2^ex)
+    const int k = 3 - int(std::floor((ex + 1) / 2.0));
+    for (int d = 0; d < hd; ++d)
+      q8[at + d] = std::ldexp(
+          e4m3_value(__nv_cvt_float_to_fp8(float(std::ldexp(q[at + d], k)), __NV_SATFINITE, __NV_E4M3)), -k);
+  }
+  return q8;
+}
+// What is left is P in e4m3, each p v-scale within 2^-4 of itself, or within 2^-17 of its tile's sum of them (e4m3's
+// least half step where the sum is 128): `bound`, what that moves an output by at most, less the binary16 sums'
+// rounding, which the limit's 1 does not leave room for.  scales: V's row scales, a position's nkv together; gate: a
+// row's gate logits at gate + r * ld.
+struct E4m3Outputs {
+  Vec want, bound;
+};
+E4m3Outputs e4m3_attend(const Vec& q8, const Vec& K, const Vec& V, const std::vector<float>& scales, int nh, int nkv,
+                        int hd, int rows, int ctx, const double* gate, int ld) {
+  constexpr int kTile = 64;
+  E4m3Outputs e{Vec(q8.size(), 0.0), Vec(q8.size(), 0.0)};
+  std::vector<double> p;
+  for (int r = 0; r < rows; ++r)
+    for (int h = 0; h < nh; ++h) {
+      const int n = ctx + r + 1, kvh = h / (nh / nkv);
+      const double* qv = &q8[(size_t(r) * nh + h) * hd];
+      p.assign(n, 0.0);
+      double most = -INFINITY, sum = 0;
+      for (int i = 0; i < n; ++i) {
+        const double* kr = &K[(size_t(i) * nkv + kvh) * hd];
+        double dot = 0;
+        for (int d = 0; d < hd; ++d) dot += qv[d] * kr[d];
+        p[i] = dot / std::sqrt(hd);
+        most = std::max(most, p[i]);
+      }
+      for (int i = 0; i < n; ++i) sum += p[i] = std::exp(p[i] - most);
+      double* o = &e.want[(size_t(r) * nh + h) * hd];
+      double* w = &e.bound[(size_t(r) * nh + h) * hd];
+      auto scale = [&](int i) { return std::fabs(double(scales[size_t(i) * nkv + kvh])); };
+      double mass = 0;  // the tile's
+      for (int i = 0; i < n; ++i) {
+        if (i % kTile == 0) {
+          mass = 0;
+          for (int k = i; k < std::min(n, i + kTile); ++k) mass += p[k] * scale(k);
+        }
+        const double* vr = &V[(size_t(i) * nkv + kvh) * hd];
+        const double off = std::max(p[i] / 16, scale(i) > 0 ? std::ldexp(mass / scale(i), -17) : 0.0);
+        for (int d = 0; d < hd; ++d) o[d] += p[i] * vr[d], w[d] += off * std::fabs(vr[d]);
+      }
+      for (int d = 0; d < hd; ++d) {
+        const double gv = ops::sigmoid(gate[size_t(r) * ld + h * hd + d]) / sum;
+        o[d] *= gv, w[d] *= gv;
+      }
+    }
+  return e;
+}
+void expect_within(const std::string& what, const Vec& got, const E4m3Outputs& e) {
+  double worst = 0;
+  for (size_t i = 0; i < e.want.size(); ++i)
+    worst = std::max(worst, std::isfinite(got[i]) ? std::fabs(got[i] - e.want[i]) / (e.bound[i] + 1e-300)
+                                                  : INFINITY);
+  const bool ok = worst <= 1.0;
+  std::printf("  %-4s %-48s %.2f (limit 1)\n", ok ? "ok" : "FAIL", (what + ", error / P's rounding").c_str(), worst);
+  if (!ok) ++g_fail;
+}
+// The device and the loaded code of sm_89 and later, as the backend keeps flash_fp8 (the kernel traps below that), at
+// the kernel's head dims.
+bool has_flash_fp8(int hd) {
+  cudaDeviceProp prop{};
+  CK(cudaGetDeviceProperties(&prop, 0));
+  return prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89 && (hd == 128 || hd == 256);
+}
+
 struct EdgeValues {
   std::vector<float> scales;
   Vec decoded;
@@ -1259,66 +1338,12 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       CK(cudaFree(dVs_edge));
     }
   }
-  // The device and the loaded code of sm_89 and later, as the backend keeps flash_fp8 (the kernel traps below that).
-  if (prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89 && (hd == 128 || hd == 256)) {
-    // FP8 tensor cores (flash_fp8) against the reference with q rounded as the kernel rounds it: each query times 2^k,
-    // k = 3 - floor((e + 2) / 2) for |q|^2 in [2^e, 2^(e + 1)), to the nearest e4m3, and back.
-    const Vec qk = down(dq, size_t(rows) * nh * hd);
-    Vec q8(qk.size());
-    for (size_t at = 0; at < qk.size(); at += hd) {
-      double n2 = 0;
-      for (int d = 0; d < hd; ++d) n2 += qk[at + d] * qk[at + d];
-      int ex = 0;
-      std::frexp(n2, &ex);  // |q|^2 in [2^(ex - 1), 2^ex)
-      const int k = 3 - int(std::floor((ex + 1) / 2.0));
-      for (int d = 0; d < hd; ++d)
-        q8[at + d] = std::ldexp(
-            e4m3_value(__nv_cvt_float_to_fp8(float(std::ldexp(qk[at + d], k)), __NV_SATFINITE, __NV_E4M3)), -k);
-    }
-    // What is left is P in e4m3, each p v-scale within 2^-4 of itself: an output within 2^-4 of the |v| its query's
-    // probabilities weigh (`weighed`), less the binary16 sums' rounding, which the limit's 1 does not leave room for.
-    auto reference = [&](const Vec& Vd, Vec& want, Vec& weighed) {
-      want.assign(out.size(), 0.0);
-      weighed.assign(out.size(), 0.0);
-      std::vector<double> p;
-      for (int r = 0; r < rows; ++r)
-        for (int h = 0; h < nh; ++h) {
-          const int n = ctx + r + 1, kvh = h / (nh / nkv);
-          const double* qv = &q8[(size_t(r) * nh + h) * hd];
-          p.assign(n, 0.0);
-          double most = -INFINITY, sum = 0;
-          for (int i = 0; i < n; ++i) {
-            const double* kr = &Kr[(size_t(i) * nkv + kvh) * hd];
-            double dot = 0;
-            for (int d = 0; d < hd; ++d) dot += qv[d] * kr[d];
-            p[i] = dot / std::sqrt(hd);
-            most = std::max(most, p[i]);
-          }
-          for (int i = 0; i < n; ++i) sum += p[i] = std::exp(p[i] - most);
-          double* o = &want[(size_t(r) * nh + h) * hd];
-          double* w = &weighed[(size_t(r) * nh + h) * hd];
-          for (int i = 0; i < n; ++i) {
-            const double* vr = &Vd[(size_t(i) * nkv + kvh) * hd];
-            for (int d = 0; d < hd; ++d) o[d] += p[i] * vr[d], w[d] += p[i] * std::fabs(vr[d]);
-          }
-          for (int d = 0; d < hd; ++d) {
-            const double gv = ops::sigmoid(qkv[size_t(r) * ld + nh * hd + h * hd + d]) / sum;
-            o[d] *= gv, w[d] *= gv;
-          }
-        }
+  if (has_flash_fp8(hd)) {
+    const Vec q8 = e4m3_queries(down(dq, size_t(rows) * nh * hd), hd);
+    auto reference = [&](const Vec& V, const std::vector<float>& scales) {
+      return e4m3_attend(q8, Kr, V, scales, nh, nkv, hd, rows, ctx, &qkv[nh * hd], ld);
     };
-    auto expect_within = [&](const std::string& what, const Vec& got, const Vec& want, const Vec& weighed) {
-      double worst = 0;
-      for (size_t i = 0; i < want.size(); ++i)
-        worst = std::max(worst, std::isfinite(got[i]) ? std::fabs(got[i] - want[i]) / (weighed[i] / 16 + 1e-300)
-                                                      : INFINITY);
-      const bool ok = worst <= 1.0;
-      std::printf("  %-4s %-48s %.2f (limit 1)\n", ok ? "ok" : "FAIL", (what + ", error / P's half step").c_str(),
-                  worst);
-      if (!ok) ++g_fail;
-    };
-    Vec want, weighed;
-    reference(Vr, want, weighed);
+    const E4m3Outputs want = reference(Vr, Vs);
     KernelOptions fo = *TL.opt;
     fo.flash_fp8 = true;
     Launch LF = TL;
@@ -1334,7 +1359,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       return;
     }
     const Vec whole = down(dout, out.size());
-    expect_within(what, whole, want, weighed);
+    expect_within(what, whole, want);
     if (rows > 1) expect_flash_splits(what, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole, LF);
     expect_windows<uint8_t>(what, dq, dK, dV, dKs, dVs, nh, nkv, hd, rows, ctx + rows, P, dqkv + nh * hd, ld, whole,
                             LF);
@@ -1342,12 +1367,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
       const EdgeValues edge = edge_values(dV, ctx + rows, ctx, nkv, hd);
       float* dVs_edge = dev<float>(edge.scales.size());
       CK(cuda_copy(dVs_edge, edge.scales.data(), edge.scales.size() * sizeof(float), cudaMemcpyHostToDevice));
-      Vec want_edge, weighed_edge;
-      reference(edge.decoded, want_edge, weighed_edge);
       const KvRef kv_edge{dK, dV, dKs, dVs_edge};
       attention_flash(dq, kv_edge, nh, nkv, hd, rows, sc, P, dqkv + nh * hd, ld, dout, nh * hd, LF);
       const Vec got_edge = down(dout, out.size());
-      expect_within(what + ", value scales 0 to 1e25", got_edge, want_edge, weighed_edge);
+      expect_within(what + ", value scales 0 to 1e25", got_edge, reference(edge.decoded, edge.scales));
       expect_windows<uint8_t>(what + ", value scales 0 to 1e25", dq, dK, dV, dKs, dVs_edge, nh, nkv, hd, rows,
                               ctx + rows, P, dqkv + nh * hd, ld, got_edge, LF);
       CK(cudaFree(dVs_edge));
@@ -1367,7 +1390,7 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
         };
         go(0, rows);
         const Vec split_all = down(dout, out.size());
-        expect_within(split, split_all, want, weighed);
+        expect_within(split, split_all, want);
         for (int cut : {1, 16, 17, 32, 33}) {
           go(0, cut);
           go(cut, rows - cut);
@@ -1734,6 +1757,37 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
   }
   // 5) attention_flash: k_flash_gqa_scaled at head dims 128 and 256, else k_flash_prefill: against float64, split
   // passes bit-exact, k_flash_prefill packed vs 1-head, a window of keys at a time.
+  // Windowed flash across kFlashWindowAlign.
+  auto windows = [&](const std::string& what, const Launch& LS, const Vec& whole) {
+    const int W = kFlashWindowAlign, first = 2 * W;
+    if (total > first) {
+      float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
+      float* dw = dev<float>(out.size());
+      uint8_t *sk = dev<uint8_t>(size_t(W) * pr), *sv = dev<uint8_t>(size_t(W) * pr);
+      for (int lo = 0; lo < total; lo += (lo == 0 ? first : W)) {
+        const int hi = std::min(total, lo + (lo == 0 ? first : W));
+        FlashWindow fw;
+        fw.k_lo = lo;
+        fw.k_hi = hi;
+        fw.state = state;
+        fw.first = lo == 0;
+        fw.last = hi == total;
+        KvRef wk = kv;
+        if (lo > 0) {
+          CK(cuda_copy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          CK(cuda_copy(sv, dV + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
+          wk.k = sk - size_t(lo) * pr;
+          wk.v = sv - size_t(lo) * pr;
+        }
+        attention_flash(dq, wk, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dw, nh * hd, LS, 0, fw);
+      }
+      expect(what + "windows: same bits " + tag, down(dw, out.size()), whole, 0);
+      CK(cudaFree(state));
+      CK(cudaFree(dw));
+      CK(cudaFree(sk));
+      CK(cudaFree(sv));
+    }
+  };
   for (const int sums : flash_sums_of(hd)) {
     const FlashSums run(sums);
     const Launch& LS = run.L;
@@ -1767,35 +1821,40 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
       CK(cudaFree(d1));
       CK(cudaFree(d2));
     }
-    // Windowed flash across kFlashWindowAlign.
-    const int W = kFlashWindowAlign, first = 2 * W;
-    if (total > first) {
-      float* state = dev<float>(size_t(rows) * nh * kFlashStateFloats(hd));
-      float* dw = dev<float>(out.size());
-      uint8_t *sk = dev<uint8_t>(size_t(W) * pr), *sv = dev<uint8_t>(size_t(W) * pr);
-      for (int lo = 0; lo < total; lo += (lo == 0 ? first : W)) {
-        const int hi = std::min(total, lo + (lo == 0 ? first : W));
-        FlashWindow fw;
-        fw.k_lo = lo;
-        fw.k_hi = hi;
-        fw.state = state;
-        fw.first = lo == 0;
-        fw.last = hi == total;
-        KvRef wk = kv;
-        if (lo > 0) {
-          CK(cuda_copy(sk, dK + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
-          CK(cuda_copy(sv, dV + size_t(lo) * pr, size_t(hi - lo) * pr, cudaMemcpyDeviceToDevice));
-          wk.k = sk - size_t(lo) * pr;
-          wk.v = sv - size_t(lo) * pr;
-        }
-        attention_flash(dq, wk, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dw, nh * hd, LS, 0, fw);
+    windows(what, LS, whole);
+  }
+  // FP8 tensor cores (flash_fp8): the values go in over 8, rounded to e4m3, as the reference takes them.
+  KernelOptions fp8_opts = *TL.opt;
+  fp8_opts.flash_fp8 = true;
+  Launch LF = TL;
+  LF.opt = &fp8_opts;
+  const std::string fp8_what = "attention, nvfp4 cache, FP8 tensor cores ";
+  auto fp8_reference = [&](const std::vector<uint8_t>& V, const std::vector<float>& factors) {
+    auto rounded = [&](const std::vector<uint8_t>& row_bytes, const std::vector<float>& by) {
+      const std::vector<float> ones(nkv, 1.f);
+      Vec x(size_t(total) * nkv * hd);
+      for (int pos = 0; pos < total; ++pos) {
+        double* at = x.data() + size_t(pos) * nkv * hd;
+        ops::kv_nvfp4_unpack(row_bytes.data() + size_t(pos) * pr, ones.data(), nkv, hd, at);
+        for (int i = 0; i < nkv * hd; ++i)
+          at[i] = e4m3_value(__nv_cvt_float_to_fp8(float(at[i] / 8), __NV_SATFINITE, __NV_E4M3)) * 8 *
+                  double(by[size_t(pos) * nkv + i / hd]);
       }
-      expect(what + "windows: same bits " + tag, down(dw, out.size()), whole, 0);
-      CK(cudaFree(state));
-      CK(cudaFree(dw));
-      CK(cudaFree(sk));
-      CK(cudaFree(sv));
+      return x;
+    };
+    return e4m3_attend(e4m3_queries(down(dq, out.size()), hd), rounded(K4, Ks), rounded(V, factors), factors, nh,
+                       nkv, hd, rows, ctx, &qkv[nh * hd], ld);
+  };
+  if (has_flash_fp8(hd)) {
+    if (!attention_flash_fp8(dq, kv, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, Out{dout, nullptr, nullptr},
+                             nh * hd, LF, 0, FlashWindow{}, FlashSplit{})) {
+      std::printf("  FAIL %s: refused\n", (fp8_what + tag).c_str());
+      ++g_fail;
     }
+    const Vec whole = down(dout, out.size());
+    expect_within(fp8_what + tag, whole, fp8_reference(V4, Vs));
+    if (rows > 1) expect_flash_splits(fp8_what + tag, dq, kv, nh, nkv, hd, rows, P, dqkv + nh * hd, ld, whole, LF);
+    windows(fp8_what, LF, whole);
   }
   // 6) Deferred V-scale edges: row factors spanning 2^+-40, masked huge V scale (1e25), and all-zero V rows.
   if (total >= 16) {
@@ -1847,6 +1906,9 @@ void test_attention_nvfp4(int hd, int rot, int nh, int nkv, int rows, int ctx, d
         expect("attention, nvfp4 extreme V-scale & zero V (flash, sums in " + std::to_string(sums) + ") " + tag,
                down(dout, out.size()), out_e, 3e-3);
     }
+    if (has_flash_fp8(hd) &&
+        attention_flash(dq, kve, nh, nkv, hd, rows, scale, P, dqkv + nh * hd, ld, dout, nh * hd, LF))
+      expect_within(fp8_what + "extreme V-scale & zero V " + tag, down(dout, out.size()), fp8_reference(V4e, Vse));
     CK(cudaFree(dVe));
     CK(cudaFree(dVse));
   }
