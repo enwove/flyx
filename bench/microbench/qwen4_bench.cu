@@ -29,7 +29,10 @@
 //               (gemm_q8_0_tma_hc_mix reading hc_norm, or recomputing it from wide and inv_rms): hc_up_mix the up
 //               projection and mix alone (the act staged once), hc_block also the norm and its staging in 8 bits for
 //               the down projection (unfused: hc_norm then blocks_stage of it; fused: staged by the norm, no hc_norm),
-//               the down GEMM itself left out (the same in both).  Rows > 16; bits against unfused.
+//               the down GEMM itself left out (the same in both).  hc_up_mix also on bf16 streams (hc_wide16) with
+//               act in per-row INT8, gemm_i8_row_tma_hc_mix_wide16 on each way: i8_row_w (W repacked, the tile on its
+//               per-row form), i8_row_q8w (W's codes converted in the tile's registers).  Rows > 16; bits against
+//               unfused, i8_row_q8w's against i8_row_w's (other bits by design).
 //   router      the 256-expert router over 2048 (bf16 weights, softmax, top 8, weights normalized): route_round
 //               (linear_f32 + moe_route, rows <= 16: a round's), route_pass (linear_f32_pass + moe_route),
 //               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most),
@@ -59,12 +62,14 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
 
 using namespace flyx::cuda;
@@ -602,6 +607,9 @@ void bench_hc_prefill(const Args& a) {
     float* inv = b.mem.zeroed<float>(size_t(most) * kStreams);
     float* gains = b.mem.zeroed<float>(size_t(most) * kWide);
     float* x = b.mem.zeroed<float>(size_t(most) * H);
+    int8_t *a_row = nullptr, *w_row = nullptr;  // the per-row INT8 paths' (hc_up_mix)
+    float *a_rs = nullptr, *w_rs = nullptr;
+    bf16* wide16 = nullptr;
     CK(cudaDeviceSynchronize());
     const Launch L = b.launch();
     const Scratch& sc = b.scratch;
@@ -635,6 +643,23 @@ void bench_hc_prefill(const Args& a) {
                {"fused_norm", [&](const BlockMat& W, int R) { up_mix(W, R, 1, false); }, act_q8 + 4.0 * (kWide + H)},
                {"fused_inv", [&](const BlockMat& W, int R) { up_mix(W, R, 2, false); },
                 act_q8 + 4.0 * (kWide + kStreams + H)}};
+      if (gemm_i8_row_tma_supported()) {
+        a_row = b.mem.zeroed<int8_t>(size_t(most) * kRank);
+        a_rs = b.mem.zeroed<float>(size_t(most));
+        w_row = b.mem.zeroed<int8_t>(size_t(kWide) * kRank);
+        w_rs = b.mem.zeroed<float>(kWide);
+        wide16 = b.mem.zeroed<bf16>(size_t(most) * kWide);
+        hc_rows_bf16(FLYX_HC_EXPAND, wide, wide16, nullptr, most, kStreams, H, b.st);
+        i8_row_quant_f32(act, most, kRank, a_row, a_rs, b.st);
+        for (const auto& [name, route] : {std::pair{"i8_row_w", 1}, std::pair{"i8_row_q8w", 2}})
+          paths.push_back({name, [&, route = route](const BlockMat& W, int R) {
+                             if (!gemm_i8_row_tma_hc_mix_wide16(a_row, a_rs, W.data, W.scales, wide16, norm_w, 0.f,
+                                                                inv, x, R, kStreams, H, kRank, w_row, w_rs, b.st,
+                                                                nullptr, nullptr, route))
+                               throw std::logic_error("qwen4 hc_up_mix: the per-row INT8 mix refused the shape");
+                           },
+                           kRank + 4.0 + 2.0 * kWide + 4.0 * (kStreams + H)});
+      }
     } else {
       paths = {{"unfused",
                 [&](const BlockMat& W, int R) {
@@ -670,8 +695,9 @@ void bench_hc_prefill(const Args& a) {
         CK(cudaGetLastError());
         Row r{"hc_prefill", op, p.name, R};
         r.fnv = device_fnv1a(x, size_t(R) * H);
-        if (!ref) ref = r.fnv;
-        r.bits = r.fnv == ref ? (out.empty() ? "ref" : "same") : "DIFF";
+        const bool new_ref = out.empty() || std::string(p.name) == "i8_row_w";
+        if (new_ref) ref = r.fnv;
+        r.bits = new_ref ? "ref" : r.fnv == ref ? "same" : "DIFF";
         r.s = time_op([&] { p.run(up[at++ % up.size()], R); }, b.st, a.reps);
         CK(cudaGetLastError());
         r.tflops = 2.0 * R * kWide * kRank / r.s.med / 1e6;
@@ -1062,7 +1088,8 @@ void list_ops() {
   std::printf("hc_decode  %-20s Q8_0 down | inject 260x8192 + SiLU\n", "hc_down_silu_q8");
   std::printf("hc_decode  %-20s Q8_0 up 8192x256 + sigmoid mix, next input staged in 8 bits\n", "hc_up_mix_q8");
   std::printf("hc_decode  %-20s the three back to back, x80 a token\n", "hc_full_block");
-  std::printf("hc_prefill %-20s up 8192x256 + mix: unfused, fused_norm, fused_inv (> 16 rows)\n", "hc_up_mix");
+  std::printf("hc_prefill %-20s up 8192x256 + mix: unfused, fused_norm, fused_inv, i8_row_w, i8_row_q8w (> 16 rows)\n",
+              "hc_up_mix");
   std::printf("hc_prefill %-20s norm + down's 8-bit input + up + mix: unfused, fused, x80 a pass\n", "hc_block");
   std::printf("router     %-20s linear_f32 + moe_route, 256 experts over 2048 (<= 16 rows)\n", "route_round");
   std::printf("router     %-20s linear_f32_pass + moe_route\n", "route_pass");

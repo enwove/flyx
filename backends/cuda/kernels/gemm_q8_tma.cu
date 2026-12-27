@@ -34,11 +34,12 @@
 // ahead of the MMA loop with L1::no_allocate + L2::256B (L2::128B for WIDE16's 64 bf16 columns) + L2::evict_first
 // streaming hints.  Its one-run bf16-stream instances may also stage x's rows in 8 bits for the next block's GEMM
 // (STAGE_Q8: k_stage_q8's bits, no second read of x), still <= 64 regs/thread with 0 spills.
-// k_gemm_i8_row_tma_hc_mix (Wave 12B, gemm_i8_row_tma_hc_mix_wide16): the K = 256 per-row INT8 variant of the same
-// 64 x 64 hc_mix tile.  A one-pass warp-per-row converter (k_q8_row_i8_repack) turns each Q8_0 row into 256 int8 codes
-// and one float scale; the kernel accumulates exact int32 sums over the eight k = 32 MMAs and scales each stream's
-// gains once in the epilogue, keeping the same bf16-stream prefetch, mix term, STAGE_Q8 staging and dead-x skip
-// (16 warps, 512 threads, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread, 0 spills, 33 KiB SMEM).
+// k_gemm_i8_row_tma_hc_mix (gemm_i8_row_tma_hc_mix_wide16): the K = 256 per-row INT8 variant of the same
+// 64 x 64 hc_mix tile, on A's per-row INT8 rows and W in its per-row form (W_ROW: i8_row_repack_w_q8_0's) or
+// its Q8_0 codes as they are, each B fragment converted in registers as that converts it (the q8w GEMM's
+// arithmetic): the same bits.  Exact int32 sums over the eight k = 32 MMAs, each stream's gains scaled once in the
+// epilogue, keeping the same bf16-stream prefetch, mix term, STAGE_Q8 staging and dead-x skip (16 warps, 512 threads,
+// 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread, 33 KiB SMEM).
 #include <cuda.h>
 
 #include <cstddef>
@@ -49,6 +50,7 @@
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -974,73 +976,31 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   }
 }
 
-// ---- Wave 12B: per-row INT8 K = 256 HC mix (gemm_i8_row_tma_hc_mix_wide16) ----
-// A Q8_0 row (8 blocks of 32 values, one block scale each) is repacked in one pass to a single per-row scale d = m / 127
-// (m the row's largest dequantized magnitude) and int8 codes round(code * block_scale / d).  The 64 x 64 tile then
-// accumulates exact int32 dot products with eight k = 32 MMAs per stream and multiplies float(sum) * d_a * d_w once in
-// the epilogue, before the same bf16-stream mix term, STAGE_Q8 staging and dead-x skip as k_gemm_q8_0_tma_hc_mix.
-template <bool F16_SCALE>
-__global__ void __launch_bounds__(256) k_q8_row_i8_repack(const void* __restrict__ codes,
-                                                          const void* __restrict__ scales, int rows,
-                                                          int8_t* __restrict__ out_codes,
-                                                          float* __restrict__ out_scale) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int row = int(blockIdx.x) * 8 + warp;
-  if (row >= rows) return;
-  const int blk = lane >> 2;  // each lane's 8 bytes lie in one block of 32 values
-  const uint2 c = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(codes) + size_t(row) * 256 + lane * 8);
-  float s;
-  if constexpr (F16_SCALE)
-    s = __half2float(__ushort_as_half(static_cast<const uint16_t*>(scales)[size_t(row) * 8 + blk]));
-  else
-    s = static_cast<const float*>(scales)[size_t(row) * 8 + blk];
-  int v[8];
-  v[0] = int(int8_t(uint8_t(c.x))), v[1] = int(int8_t(uint8_t(c.x >> 8)));
-  v[2] = int(int8_t(uint8_t(c.x >> 16))), v[3] = int(int8_t(uint8_t(c.x >> 24)));
-  v[4] = int(int8_t(uint8_t(c.y))), v[5] = int(int8_t(uint8_t(c.y >> 8)));
-  v[6] = int(int8_t(uint8_t(c.y >> 16))), v[7] = int(int8_t(uint8_t(c.y >> 24)));
-  int amax = 0;
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const int a = v[i] < 0 ? -v[i] : v[i];
-    amax = max(amax, a);
-  }
-  float m = fabsf(s) * float(amax);
-#pragma unroll
-  for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-  const bool live = (m > 0.f) && (m <= 3.402823466e38f) && isfinite(s);
-  const float d0 = live ? q8_scale_of(m) : 0.f;
-  const bool ok = live && d0 > 0.f && isfinite(d0);
-  const float d = ok ? d0 : 0.f;
-  const float ratio = ok ? s / d : 0.f;
-  uint32_t lo = 0, hi = 0;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int q = max(-127, min(127, __float2int_rn(float(v[i]) * ratio)));
-    lo |= uint32_t(uint8_t(int8_t(q))) << (8 * i);
-  }
-#pragma unroll
-  for (int i = 4; i < 8; ++i) {
-    const int q = max(-127, min(127, __float2int_rn(float(v[i]) * ratio)));
-    hi |= uint32_t(uint8_t(int8_t(q))) << (8 * (i - 4));
-  }
-  *reinterpret_cast<uint2*>(out_codes + size_t(row) * 256 + lane * 8) = make_uint2(lo, hi);
-  if (lane == 0) out_scale[row] = d;
-}
-
+// ---- per-row INT8 K = 256 HC mix (gemm_i8_row_tma_hc_mix_wide16) ----
+// A's rows in their per-row INT8 form (one float32 scale a row) and W's rows in theirs (W_ROW), or as Q8_0 has them (8
+// blocks of 32 codes, a binary16 scale each): then the 64 x 64 tile converts each of W's B fragments in registers as
+// i8_row_repack_w_q8_0 converts it (d = the row's largest |s_b|, each code rn(q rn(s_b rn(1 / d)))), so the int32 sums
+// are the same.  Eight k = 32 MMAs a stream, then float(sum) * d_a * d once in the epilogue, before the same
+// bf16-stream mix term, STAGE_Q8 staging and dead-x skip as k_gemm_q8_0_tma_hc_mix.
 struct HcI8MixParams {
-  TmaMap a, w;             // per-row INT8 codes [M][256] and [streams H][256], boxes of 64 rows x 128 bytes
-  const float* a_scale;    // [M]
-  const float* w_scale;    // [streams H]
-  const bf16* wide16;      // [M][streams][H] in bf16
-  const float* norm_w;     // [streams][H]
-  const float* inv_rms;    // [M][streams]
-  float* x;                // [M][H] (may be null with STAGE_Q8: the next block reads only q8_out)
-  int8_t* q8_out;          // STAGE_Q8: k_stage_q8's bits [M][H], disjoint from tmp_a / tmp_as (the launcher)
-  float* q8_scale_out;     // [M][H / 32]
+  TmaMap a, w;               // A's per-row INT8 codes [M][256], W's per-row or Q8_0 ones [streams H][256]: 64 x 128
+  const float* a_scale;      // [M]
+  const uint16_t* w_scale;   // [streams H][8]: W's Q8_0 block scales (binary16; not W_ROW)
+  const float* w_row_scale;  // [streams H]: W's per-row scales (W_ROW)
+  const bf16* wide16;        // [M][streams][H] in bf16
+  const float* norm_w;       // [streams][H]
+  const float* inv_rms;      // [M][streams]
+  float* x;                  // [M][H] (may be null with STAGE_Q8: the next block reads only q8_out)
+  int8_t* q8_out;            // STAGE_Q8: k_stage_q8's bits [M][H], disjoint from A's codes and scales (the launcher)
+  float* q8_scale_out;       // [M][H / 32]
   float norm_offset;
   int M, streams, H;
 };
+// A binary16 scale of a row's eight Q8_0 blocks held as four 32-bit words (block b in word b / 2, its high half if b is
+// odd), as a float.
+__device__ __forceinline__ float block_scale_at(uint32_t word, int odd) {
+  return __half2float(__ushort_as_half(uint16_t(word >> (16 * odd))));
+}
 
 struct I8MixSmem {
   uint8_t a[2][64 * kBK];  // A's two K tiles, kept across all streams
@@ -1049,11 +1009,12 @@ struct I8MixSmem {
 };
 constexpr size_t kI8MixSmemBytes = sizeof(I8MixSmem) + 1024;
 
-// A CTA computes a 64 x 64 tile of x: 16 warps (WM = 4, WN = 4, NI = 2, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread,
-// 0 spills).  K is always 256 (two 128-byte TMA stages, four k = 32 blocks a stage); A's stages stay resident while W's
-// stages ping-pong from stream to stream, with no scale cp.async and no I2F/FMA inside the K loop.  The wide16 / inv_rms
-// prefetch, streaming hints, mix term, STAGE_Q8 staging and dead-x skip are those of k_gemm_q8_0_tma_hc_mix.
-template <bool STAGE_Q8>
+// A CTA computes a 64 x 64 tile of x: 16 warps (WM = 4, WN = 4, NI = 2, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread).
+// K is always 256 (two 128-byte TMA stages, four k = 32 blocks a stage); A's stages stay resident while W's stages
+// ping-pong from stream to stream, with no scale cp.async and no I2F inside the K loop (each W fragment's conversion
+// is float32 steps alone, requant4).  The wide16 / inv_rms prefetch, streaming hints, mix term, STAGE_Q8 staging and
+// dead-x skip are those of k_gemm_q8_0_tma_hc_mix.
+template <bool STAGE_Q8, bool W_ROW>
 __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_constant__ HcI8MixParams p) {
   constexpr int BT = 64, BN = 64, WM = 4, WN = 4, STAGES = 2, NI = 2;
   constexpr int kWarps = WM * WN;
@@ -1102,13 +1063,16 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
 
   const int a_row = wm * 16 + (lane & 15), ha = lane >> 4, x7 = lane & 7;
   const int b_row0 = wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3), hb = (lane >> 3) & 1;
-  // A's row scales are constant across streams; plain loads after pdl_wait (tmp_as is the repack kernel's output).
+  // A's row scales are constant across streams; plain loads after pdl_wait (they may be the kernel before's output).
   float da[2];
   {
     const int r = t0 + wm * 16 + g;
     da[0] = r < p.M ? p.a_scale[r] : 0.f;
     da[1] = r + 8 < p.M ? p.a_scale[r + 8] : 0.f;
   }
+  // Not W_ROW: the stream's W rows this thread's B fragments hold (prefetch_stream), their block scales and rn(1 / d).
+  uint32_t wsc[NI][4];
+  float winv[NI];
 
   auto mma_stage = [&](int s) {
 #pragma unroll
@@ -1122,6 +1086,15 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
         uint32_t b4[4];
         ldmatrix_x4(b4, sm.w[s] + (b_row0 + np * 16) * kBK + b_col);
         bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+      }
+      // Step u of stage s is W's Q8_0 block 4 s + u: its codes times rn(s_b rn(1 / d)), as i8_row_repack_w_q8_0.
+      if constexpr (!W_ROW) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const uint32_t word = s ? wsc[ni][2 + (u >> 1)] : wsc[ni][u >> 1];
+          const float f = __fmul_rn(block_scale_at(word, u & 1), winv[ni]);
+          bf[ni][0] = requant4(bf[ni][0], f), bf[ni][1] = requant4(bf[ni][1], f);
+        }
       }
 #pragma unroll
       for (int ni = 0; ni < NI; ++ni) mma_s8_acc(cacc[ni], af, bf[ni][0], bf[ni][1]);
@@ -1165,26 +1138,35 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
         }
       }
     }
-    const bool fast_w = (i0 + BN <= p.H) && ((p.H & 1) == 0);
-    if (fast_w) {
+    const int last = p.streams * p.H - 1;
+    if constexpr (W_ROW) {  // the epilogue's columns' scales, a row past W reading W's last (never stored)
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const float2 v = *reinterpret_cast<const float2*>(p.w_scale + size_t(c) * p.H + col0 + ni * 8);
-        dw[ni][0] = v.x, dw[ni][1] = v.y;
-      }
-    } else {
+      for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int col = col0 + ni * 8;
-        if (col >= p.H) {
-          dw[ni][0] = 0.f, dw[ni][1] = 0.f;
-          continue;
-        }
-        const float* ptr = p.w_scale + size_t(c) * p.H + col;
-        dw[ni][0] = ptr[0];
-        dw[ni][1] = col + 1 < p.H ? ptr[1] : 0.f;
-      }
+        for (int j = 0; j < 2; ++j) dw[ni][j] = p.w_row_scale[min(c * p.H + col0 + 8 * ni + j, last)];
+      return;
     }
+    // B fragment ni holds W row 8 ni + lane / 4 of the warp's 8 NI columns of stream c (ldmatrix gives lane l row l / 4
+    // of each 8-row matrix): its eight block scales, d = max |s_b| from 0 by fmaxf, and rn(1 / d), as
+    // i8_row_repack_w_q8_0 takes them.  A row past the stream's H feeds only columns never stored (a row past W reads
+    // W's last row's scales).  The epilogue's column 8 ni + 2 t (+ 1) is the row of lane 4 (2 t (+ 1)): its d is dw.
+    float dmine[NI];
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int r = min(c * p.H + i0 + wn * (8 * NI) + 8 * ni + (lane >> 2), last);
+      const uint2* s2 = reinterpret_cast<const uint2*>(p.w_scale + size_t(r) * 8);
+      const uint2 lo = __ldg(s2), hi = __ldg(s2 + 1);
+      wsc[ni][0] = lo.x, wsc[ni][1] = lo.y, wsc[ni][2] = hi.x, wsc[ni][3] = hi.y;
+      float m = 0.f;
+#pragma unroll
+      for (int b = 0; b < 8; ++b) m = fmaxf(m, fabsf(block_scale_at(wsc[ni][b >> 1], b & 1)));
+      dmine[ni] = m;
+      winv[ni] = m > 0.f ? __frcp_rn(m) : 0.f;
+    }
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int j = 0; j < 2; ++j) dw[ni][j] = __shfl_sync(0xffffffffu, dmine[ni], 4 * (2 * t + j));
   };
 
   auto epilogue_stream = [&](int c, const uint32_t (&wp)[2][NI], const float (&inv)[2],
@@ -1395,8 +1377,10 @@ bool gemm_q8_0_tma_supported() {
                             has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>) &&
                             has(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>) &&
                             has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>) &&
-                            has(k_gemm_i8_row_tma_hc_mix<false>) &&
-                            has(k_gemm_i8_row_tma_hc_mix<true>)
+                            has(k_gemm_i8_row_tma_hc_mix<false, false>) &&
+                            has(k_gemm_i8_row_tma_hc_mix<false, true>) &&
+                            has(k_gemm_i8_row_tma_hc_mix<true, false>) &&
+                            has(k_gemm_i8_row_tma_hc_mix<true, true>)
                       : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
                             has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
                             has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
@@ -1421,8 +1405,10 @@ bool gemm_q8_0_tma_supported() {
                             set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>) &&
                             set(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>, kSmemBytes<64, 64, 2>) &&
                             set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>) &&
-                            set(k_gemm_i8_row_tma_hc_mix<false>, kI8MixSmemBytes) &&
-                            set(k_gemm_i8_row_tma_hc_mix<true>, kI8MixSmemBytes)
+                            set(k_gemm_i8_row_tma_hc_mix<false, false>, kI8MixSmemBytes) &&
+                            set(k_gemm_i8_row_tma_hc_mix<false, true>, kI8MixSmemBytes) &&
+                            set(k_gemm_i8_row_tma_hc_mix<true, false>, kI8MixSmemBytes) &&
+                            set(k_gemm_i8_row_tma_hc_mix<true, true>, kI8MixSmemBytes)
                       : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                             set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
                             set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
@@ -1573,27 +1559,26 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
   return true;
 }
 
-// Wave 12B/13C: K = 256 per-row INT8 HC mix.  Repacks W (binary16 block scales) and, when A_q8 is non-null, A (float32
-// block scales) in one pass each into tmp_w / tmp_ws and tmp_a / tmp_as, then launches the 64 x 64 TMA kernel.  When
-// A_q8 and a_scale are both null, tmp_a / tmp_as already hold per-row INT8 A and row scales (from
-// gemm_i8_row_tma_hc_down_split), skipping the A repack.  STAGE_Q8 instances handle both writing x and skipping dead x
-// when only q8_out is read by the next block.
-bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, const uint8_t* W_q8,
+// K = 256 per-row INT8 HC mix on A's per-row INT8 rows and W's Q8_0 codes: W repacked where w_row is given (0.55-0.75x
+// the time of the tile that converts W's codes in its registers from 64 to 6,144 rows: `cuda_bench qwen4 --ops
+// hc_up_mix`, RTX 5090), else that tile.  STAGE_Q8 instances handle both writing x and skipping dead x when only q8_out
+// is read by the next block.
+bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A, const float* a_row_scale, const uint8_t* W_q8,
                                    const uint16_t* w_scale, const bf16* wide16, const float* norm_w,
                                    float norm_offset, const float* inv_rms, float* x, int M, int streams, int H,
-                                   int K, int8_t* tmp_a, float* tmp_as, int8_t* tmp_w, float* tmp_ws,
-                                   cudaStream_t st, int8_t* q8_out, float* q8_scale_out) {
+                                   int K, int8_t* w_row, float* w_row_scale, cudaStream_t st, int8_t* q8_out,
+                                   float* q8_scale_out, int route) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   const int64_t N = int64_t(streams) * H;
-  const bool repack_a = A_q8 != nullptr;
-  if (K != 256 || M < 1 || streams < 1 || H < 1 || (!x && !q8_out) ||
-      (repack_a ? (!a_scale || !al16(A_q8) || !al16(a_scale)) : (a_scale != nullptr)) || !W_q8 || !w_scale ||
-      !wide16 || !norm_w || !inv_rms || !tmp_a || !tmp_as || !tmp_w || !tmp_ws || N + 64 > INT32_MAX ||
-      (M + 63) / 64 > 65535 || !al16(W_q8) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !al16(tmp_a) ||
-      !al16(tmp_as) || !al16(tmp_w) || !al16(tmp_ws) || !gemm_q8_0_tma_supported())
+  const bool room = w_row && w_row_scale && al16(w_row);
+  const bool repack = route ? route == 1 : room;
+  if (K != 256 || M < 1 || streams < 1 || H < 1 || (!x && !q8_out) || !A || !a_row_scale || !al16(A) ||
+      (reinterpret_cast<uintptr_t>(a_row_scale) & 3) || !W_q8 || !w_scale || !wide16 || !norm_w || !inv_rms ||
+      N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(W_q8) || (reinterpret_cast<uintptr_t>(w_scale) & 7) ||
+      route < 0 || route > 2 || (repack && !room) || !gemm_q8_0_tma_supported())
     return false;
-  // x staged in 8 bits: whole groups of 32, and outputs disjoint from the per-row A codes / scales the kernel reads
-  // while other CTAs write them (tmp_a / tmp_as, not the original Q8_0 inputs the repack already consumed).
+  // x staged in 8 bits: whole groups of 32, and outputs disjoint from A's codes and scales, which other CTAs read
+  // while one writes them.
   const bool stage = q8_out != nullptr;
   if (stage) {
     const auto disjoint = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
@@ -1603,26 +1588,28 @@ bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, con
     const size_t codes = size_t(M) * size_t(H), a_codes = size_t(M) * size_t(K);
     const size_t a_sc_bytes = size_t(M) * sizeof(float);
     if (!q8_scale_out || H % 32 || !al16(q8_out) || (reinterpret_cast<uintptr_t>(q8_scale_out) & 3) ||
-        !disjoint(q8_out, codes, tmp_a, a_codes) ||
-        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_as, a_sc_bytes) ||
-        !disjoint(q8_out, codes, tmp_as, a_sc_bytes) ||
-        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_a, a_codes))
+        !disjoint(q8_out, codes, A, a_codes) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), a_row_scale, a_sc_bytes) ||
+        !disjoint(q8_out, codes, a_row_scale, a_sc_bytes) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), A, a_codes))
       return false;
   }
   HcI8MixParams p{};
-  if (!map_codes(&p.a, tmp_a, K, M) || !map_codes(&p.w, tmp_w, K, int(N))) return false;
-  p.a_scale = tmp_as, p.w_scale = tmp_ws, p.wide16 = wide16, p.norm_w = norm_w, p.inv_rms = inv_rms;
+  if (!map_codes(&p.a, A, K, M) ||
+      !map_codes(&p.w, repack ? static_cast<const void*>(w_row) : static_cast<const void*>(W_q8), K, int(N)) ||
+      (repack && !i8_row_repack_w_q8_0(W_q8, w_scale, int(N), K, w_row, w_row_scale, st)))
+    return false;
+  p.a_scale = a_row_scale, p.w_scale = w_scale, p.w_row_scale = w_row_scale;
+  p.wide16 = wide16, p.norm_w = norm_w, p.inv_rms = inv_rms;
   p.x = x, p.q8_out = q8_out, p.q8_scale_out = q8_scale_out, p.norm_offset = norm_offset;
   p.M = M, p.streams = streams, p.H = H;
-  const int rw = int(N);
-  if (repack_a) k_q8_row_i8_repack<false><<<unsigned((M + 7) / 8), 256, 0, st>>>(A_q8, a_scale, M, tmp_a, tmp_as);
-  k_q8_row_i8_repack<true><<<unsigned((rw + 7) / 8), 256, 0, st>>>(W_q8, w_scale, rw, tmp_w, tmp_ws);
   const dim3 grid((H + 63) / 64, (M + 63) / 64);
   constexpr size_t smem = kI8MixSmemBytes;
-  if (stage)
-    k_gemm_i8_row_tma_hc_mix<true><<<grid, 512, smem, st>>>(p);
+  const auto go = [&](auto k) { k<<<grid, 512, smem, st>>>(p); };
+  if (repack)
+    stage ? go(k_gemm_i8_row_tma_hc_mix<true, true>) : go(k_gemm_i8_row_tma_hc_mix<false, true>);
   else
-    k_gemm_i8_row_tma_hc_mix<false><<<grid, 512, smem, st>>>(p);
+    stage ? go(k_gemm_i8_row_tma_hc_mix<true, false>) : go(k_gemm_i8_row_tma_hc_mix<false, false>);
   return true;
 }
 }  // namespace flyx::cuda

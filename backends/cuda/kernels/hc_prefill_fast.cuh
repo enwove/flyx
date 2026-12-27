@@ -94,16 +94,20 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
                                  float* x, int M, int streams, int H, int K, int runs, cudaStream_t st,
                                  int8_t* q8_out = nullptr, float* q8_scale_out = nullptr);
 
-// Wave 12B: the same fused HC mix on per-row INT8 rows for K = 256 (gemm_q8_tma.cu).  A_q8 / W_q8 (Q8_0 codes and
-// scales) are repacked in one pass into per-row INT8 tmp_a [M][256] / tmp_w [streams H][256] with one float scale a row
-// (tmp_as [M], tmp_ws [streams H]); the 64 x 64 TMA kernel then accumulates exact int32 dots (eight k = 32 MMAs a
-// stream) and converts float(sum) * a_scale * w_scale once per stream before the bf16-stream mix.  K must be 256; all
-// four tmp buffers 16-byte aligned and sized as above.  q8_out non-null stages x's rows in 8 bits as
-// gemm_q8_0_tma_hc_mix_wide16 (x may then be null); false (nothing launched): the shapes or pointers do not fit it.
-bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, const uint8_t* W_q8,
+// The same fused HC mix on per-row INT8 rows for K = 256 (gemm_q8_tma.cu): A [M][256] int8 with one float32 scale a
+// row (a_row_scale [M]: hc_down's epilogue, i8_row_repack_a_q8_0 or i8_row_quant_f32), W_q8 / w_scale the up
+// projection's Q8_0 codes [streams H][256] and binary16 block scales as they are.  The 64 x 64 TMA kernel accumulates
+// exact int32 dots (eight k = 32 MMAs a stream) on W's per-row form and converts float(sum) * a_scale * d once per
+// stream before the bf16-stream mix.  i8_row_repack_w_q8_0 writes that form into w_row [streams H][256] (16-byte
+// aligned) and w_row_scale [streams H] first; with w_row null the kernel converts W's codes in registers as that
+// does: the same bits.  route: 0 the launcher's choice, 1 W repacked, 2 converted in registers (tests, benchmarks).
+// q8_out non-null stages x's rows in 8 bits as gemm_q8_0_tma_hc_mix_wide16 (x may then be null); false (nothing
+// launched): the shapes or pointers do not fit it (K 256, A and W_q8 16-byte aligned, w_scale 8-byte; route 1, no
+// w_row).
+bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A, const float* a_row_scale, const uint8_t* W_q8,
                                    const uint16_t* w_scale, const bf16* wide16, const float* norm_w,
                                    float norm_offset, const float* inv_rms, float* x, int M, int streams, int H,
-                                   int K, int8_t* tmp_a, float* tmp_as, int8_t* tmp_w, float* tmp_ws,
-                                   cudaStream_t st, int8_t* q8_out = nullptr, float* q8_scale_out = nullptr);
+                                   int K, int8_t* w_row, float* w_row_scale, cudaStream_t st,
+                                   int8_t* q8_out = nullptr, float* q8_scale_out = nullptr, int route = 0);
 
 }  // namespace flyx::cuda

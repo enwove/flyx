@@ -443,6 +443,23 @@ __device__ __forceinline__ void q8_of_group(const float (&v)[N], float dg, int (
     for (int e = 0; e < N; ++e) p[e] = q8_of(v[e], dg);
   }
 }
+// Four Q8_0 codes (a 32-bit word's bytes) in a row's per-row INT8 form: each times r = rn(s_b rn(1 / d)) (s_b their
+// block's scale, d the row's largest |s_b|), rounded to nearest (ties to even) and kept within int8, in full-rate
+// float32 steps (no I2F or F2I): code q's byte + 128 under 0x4B000000's exponent is the float 2^23 + 128 + q, so
+// subtracting 2^23 + 128 gives q exactly; adding 1.5 * 2^23 to the product rounds it to an integer (ties to even) in
+// the low byte of the sum's bits.  |r| is at most 1 + 2^-23, so only the top of int8 can be passed (q = -128 times r
+// near -1): one fminf keeps every code as clamp(rn(q r)) would for finite r.  i8_row_repack_w_q8_0, the q8w GEMM and
+// the per-row INT8 HC mix all convert W so.
+__device__ __forceinline__ uint32_t requant4(uint32_t v, float r) {
+  const uint32_t u = v ^ 0x80808080u;
+  uint32_t t[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float q = __fsub_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540u + unsigned(j))), 8388736.f);
+    t[j] = __float_as_uint(__fadd_rn(fminf(__fmul_rn(q, r), 127.f), 12582912.f));
+  }
+  return __byte_perm(__byte_perm(t[0], t[1], 0x0040u), __byte_perm(t[2], t[3], 0x0040u), 0x5410u);
+}
 // A group of 32 values in MXFP8 (ops/dtype/ref.h round_mxfp8), as the expert GEMMs read them: s = the exponent field
 // of their largest magnitude m less 8, within [1, 254] (mxfp8_exp_of), and a value's nearest e4m3 of
 // value / 2^(s - 127) with __NV_SATFINITE, its magnitude's code and its sign (mxfp8_of).  |v| 2^(127 - s) is one

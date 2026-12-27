@@ -21,6 +21,14 @@ bool gemm_i8_row_tma_supported();
 // q8, whose per-row form goes past them where q8 holds 2K + 4 bytes a row of the scratch's (Scratch::pass_rows).  A
 // query.
 bool gemm_blocks_i8_row_takes(const BlockMat& W, int K, bool staged, const Launch& L);
+// The scratch's room a prompt pass's per-row INT8 GEMM may write past its rows (W's per-row form, its split's sums),
+// [lo, hi): from past q8_scale's scales (staged rows: their scales are read), or from q8_scale itself (rows that come
+// to per-row INT8 another way, whose GEMMs never read it), to the end of run_sums or glu, within the target's own
+// budget (Gate 4); none where the scratch has no prompt pass's areas.
+struct I8RowRoom {
+  uintptr_t lo = 0, hi = 0;
+};
+I8RowRoom i8_row_room(const Scratch& sc, bool past_q8_scale);
 // Whether gemm_blocks takes `rows` float32 rows of width K straight to per-row INT8 (i8_row_quant_f32) for W: the
 // weights gemm_blocks_i8_row_takes takes, past 16 rows, not a round's, where q8 holds K values a row of the scratch's
 // (Scratch::pass_rows) under the target-only scratch bounds.

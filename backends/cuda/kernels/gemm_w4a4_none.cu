@@ -55,7 +55,7 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, co
 }
 bool gemm_i8_row_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,
                                    const float*, float, const float*, float*, int, int, int, int, int8_t*, float*,
-                                   int8_t*, float*, cudaStream_t, int8_t*, float*) {
+                                   cudaStream_t, int8_t*, float*, int) {
   return false;
 }
 bool gemm_i8_row_tma_supported() { return false; }

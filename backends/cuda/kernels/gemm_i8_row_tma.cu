@@ -116,22 +116,6 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// Four codes (a 32-bit word's bytes) times r, each rounded to nearest (ties to even) and kept within int8, in
-// full-rate float32 steps (no I2F or F2I): code q's byte + 128 under 0x4B000000's exponent is the float
-// 2^23 + 128 + q, so subtracting 2^23 + 128 gives q exactly; adding 1.5 * 2^23 to the product rounds it to an integer
-// (ties to even) in the low byte of the sum's bits.  r = rn(s_b rn(1 / d)) with |s_b| <= d is at most 1 + 2^-23 in
-// magnitude, so only the top of int8 can be passed (q = -128 times r near -1): one fminf keeps every code as
-// clamp(rn(q r)) would for finite r.
-__device__ __forceinline__ uint32_t requant4(uint32_t v, float r) {
-  const uint32_t u = v ^ 0x80808080u;
-  uint32_t t[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const float q = __fsub_rn(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540u + unsigned(j))), 8388736.f);
-    t[j] = __float_as_uint(__fadd_rn(fminf(__fmul_rn(q, r), 127.f), 12582912.f));
-  }
-  return __byte_perm(__byte_perm(t[0], t[1], 0x0040u), __byte_perm(t[2], t[3], 0x0040u), 0x5410u);
-}
 // One CTA's tiles of y: BT = 16 MI WM rows by BN = 8 NI WN columns a tile, WM x WN consumer warps and one producer warp.
 template <int BT, int BN, int WM, int WN, int STAGES, bool OUT_BF16, bool WQ8>
 __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
@@ -1142,11 +1126,13 @@ bool gemm_i8_row_tma_hc_down(const int8_t* A, const float* a_row_scale, const ui
   // about two thirds of the fused tile's time a wave (87 and 134 us at K 8192, RTX 5090).  So the q8w GEMM is sooner
   // where its tiles fit one wave of the SMs' slots (Qwen4-35B-A3B's HC down | inject: 21-93 us to 134 at 150 to 6144
   // rows; at 8192, two waves, 181 to 134; `cuda_bench qwen4 --ops hc_down_inj`, hc_down_q8w / hc_down_fused).
+  // Where w_row cannot take W's per-row form, the GEMM and the split at any rows: the same bits.
   const Q8wPlan q = q8w_plan(M, N, K, split, 0, 0);
-  const bool narrow = route ? route == 2 : int64_t(q.tiles_m) * q.tiles_n <= q8w_slots(q.bt);
-  if (!narrow) {
+  const bool room = w_row && w_row_scale && al16(w_row);
+  const bool fused = route ? route == 1 : room && int64_t(q.tiles_m) * q.tiles_n > q8w_slots(q.bt);
+  if (fused) {
     DownSplitParams p;
-    if (!w_row || !w_row_scale || !al16(w_row) || !down_split_params(A, a_row_scale, w_row, w_row_scale, rank, streams, K, act_f32, act_i8,
+    if (!room || !down_split_params(A, a_row_scale, w_row, w_row_scale, rank, streams, K, act_f32, act_i8,
                                     act_row_scale, inject_out, M, p) ||
         !i8_row_repack_w_q8_0(W, w_scale, N, K, w_row, w_row_scale, st))
       return false;
