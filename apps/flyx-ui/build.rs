@@ -20,9 +20,58 @@ const EXPECTED_PARAS: &[&str] = &[
     "more",
 ];
 
+/// Links flyx's icon into flyx-ui.exe: the taskbar and the Explorer show the one in the file. Only
+/// into the binary, as flyx.exe, which links the library, has its own.
+fn embed_windows_icon(manifest_dir: &Path, out_dir: &Path) {
+    let target = |name: &str| env::var(name).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "windows" || target("CARGO_CFG_TARGET_ENV") != "msvc" {
+        return;
+    }
+    let ico_path = manifest_dir.join("../flyx-cli/flyx.ico");
+    println!("cargo::rerun-if-changed={}", ico_path.display());
+    let ico = fs::read(&ico_path).unwrap_or_else(|e| panic!("{}: {e}", ico_path.display()));
+    let res_path = out_dir.join("icon.res");
+    fs::write(&res_path, icon_resource(&ico)).unwrap_or_else(|e| panic!("icon.res: {e}"));
+    println!("cargo::rustc-link-arg-bins={}", res_path.display());
+}
+
+/// The pictures of an .ico file as a compiled resource script (.res), under the name 1.
+fn icon_resource(ico: &[u8]) -> Vec<u8> {
+    const RT_ICON: u16 = 3;
+    const RT_GROUP_ICON: u16 = 14;
+    fn add(res: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
+        res.extend((data.len() as u32).to_le_bytes());
+        res.extend(32u32.to_le_bytes()); // the size of this header
+        for ordinal in [kind, name] {
+            res.extend(0xffffu16.to_le_bytes());
+            res.extend(ordinal.to_le_bytes());
+        }
+        res.extend([0; 16]); // version, flags, language, characteristics
+        res.extend(data);
+        res.resize(res.len().next_multiple_of(4), 0);
+    }
+    let at = |i: usize| u32::from_le_bytes(ico[i..i + 4].try_into().expect("four bytes")) as usize;
+    let count = u16::from_le_bytes([ico[4], ico[5]]);
+
+    let mut res = Vec::new();
+    add(&mut res, 0, 0, &[]); // what tells a 32-bit .res file
+    // The group lists what the file's directory does, by resource name instead of by offset.
+    let mut group = ico[..6].to_vec();
+    for i in 0..count {
+        let entry = 6 + 16 * usize::from(i);
+        let (size, offset) = (at(entry + 8), at(entry + 12));
+        add(&mut res, RT_ICON, i + 1, &ico[offset..offset + size]);
+        group.extend(&ico[entry..entry + 12]);
+        group.extend((i + 1).to_le_bytes());
+    }
+    add(&mut res, RT_GROUP_ICON, 1, &group);
+    res
+}
+
 fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR not set");
+    embed_windows_icon(Path::new(&manifest_dir), Path::new(&out_dir));
     let i18n_dir = Path::new(&manifest_dir).join("i18n");
 
     println!("cargo::rerun-if-changed=build.rs");
