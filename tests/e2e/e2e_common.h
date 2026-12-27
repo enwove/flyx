@@ -25,21 +25,25 @@ inline bool same_tokens(const std::vector<int32_t>& got, const std::vector<int32
   return false;
 }
 
-// Throw a formatted runtime_error naming the repo-relative source location when `ok` is false.
-inline void require(bool ok, std::string_view message,
+// Throw a formatted runtime_error naming the repo-relative source location when `ok` is false.  The message is taken
+// by reference: it is often the error string that `ok`'s own call writes (require(e.load(file, opt, &err), err)), and
+// arguments may be evaluated right to left.
+template <class Text>
+inline void require(bool ok, const Text& message,
                     std::source_location where = std::source_location::current()) {
   if (!ok)
     throw std::runtime_error(std::string(repo_path(where.file_name())) + ":" + std::to_string(where.line()) + ": " +
                              std::string(message));
 }
 
-// Fail fast with a repo-relative source location when `ok` is false.
-inline void require_or_exit(bool ok, std::string_view message,
+// Fail fast with a repo-relative source location when `ok` is false (the message by reference, as above).
+template <class Text>
+inline void require_or_exit(bool ok, const Text& message,
                             std::source_location where = std::source_location::current()) {
   if (!ok) {
-    const std::string_view file = repo_path(where.file_name());
+    const std::string_view file = repo_path(where.file_name()), text = message;
     std::fprintf(stderr, "FAIL [%.*s:%u]: %.*s\n", int(file.size()), file.data(), unsigned(where.line()),
-                 int(message.size()), message.data());
+                 int(text.size()), text.data());
     std::exit(1);
   }
 }

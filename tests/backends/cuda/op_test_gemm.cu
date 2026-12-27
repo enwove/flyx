@@ -371,11 +371,13 @@ void test_gemm_fp4_tma() {
         }
     }
     // On a GPU with the kernel, every instance the candidates name ran on it, and where a configuration keeps partial
-    // sums for the shape, the split schedule wrote some; the counters back to zero.
+    // sums for the shape, the split schedule wrote some; the counters back to zero.  On a GPU without it, a build of
+    // the tuning tables' configurations alone (FLYX_TUNE_CANDIDATES off) may have none of these to run.
     const std::vector<uint32_t> counts = bits_of(reinterpret_cast<const float*>(sc_split.round_count),
                                                  sc_split.round_count_cap);
     const bool zeroed = std::all_of(counts.begin(), counts.end(), [](uint32_t v) { return v == 0; });
-    const bool covered = checked > 0 && zeroed && (!split_probed || split_wrote > 0) &&
+    const bool covered = (checked > 0 || (!tma && !kEveryKernel)) && zeroed &&
+                         (!split_probed || split_wrote > 0) &&
                          (!tma || (direct_runs > 0 && alone > 0 && ran == instances));
     const bool ok_err = err <= 2e-5 && covered;
     std::printf("  %-4s nvfp4 tma %s, rows 1..16 against float64 (%d columns)   rel err %.2e (tol 2e-05)\n",
