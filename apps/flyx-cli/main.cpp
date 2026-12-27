@@ -1554,7 +1554,7 @@ int run_command(int argc, char** argv) {
   }
   if (called_as(argv[0], "flyx-server")) return flyx::server::run(argc, argv);
   // Double-clicking flyx.exe in Windows Explorer starts with no arguments in a console of its own:
-  // launch the server (which opens the web dashboard) instead of flashing usage text and exiting.
+  // launch the server (which opens the native flyx-ui console) instead of flashing usage text and exiting.
   if (argc == 1 && flyx::os::owns_console()) return flyx::server::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return flyx::server::run(argc - 1, argv + 1);
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);

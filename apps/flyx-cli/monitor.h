@@ -16,9 +16,8 @@ struct ServeView {
   std::string model;                                        // the file being served
   std::string url;                                          // server address for GET /v1/telemetry
   std::string key;                                          // server API key, if configured
-  std::string page;                                         // web page address, shown and opened with `o`
   std::function<std::vector<std::string>(size_t)> recent_logs;  // newest N stderr lines, oldest first
-  std::function<std::string()> open_page;                   // opens the UI (flyx-ui or browser); returns notice text
+  std::function<std::string()> open_ui;                     // opens flyx-ui; returns notice text
   std::atomic<bool> listening{false};                       // the model is loaded and the server answers
   std::atomic<bool> quit{false};                            // a signal or server exit; also set when user quits
 };

@@ -653,26 +653,6 @@ bool is_wsl() {
   return release.find("microsoft") != std::string::npos || release.find("wsl") != std::string::npos;
 }
 
-// Starts a program with its standard streams on /dev/null and reaps it on a thread of its own: false when it did not
-// start.
-bool spawn_detached(const std::vector<std::string>& args) {
-  std::vector<char*> argv;
-  for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
-  argv.push_back(nullptr);
-  posix_spawn_file_actions_t fa;
-  posix_spawn_file_actions_init(&fa);
-  for (int fd = 0; fd < 3; ++fd) posix_spawn_file_actions_addopen(&fa, fd, "/dev/null", fd ? O_WRONLY : O_RDONLY, 0);
-  pid_t pid = 0;
-  const int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), process_environ());
-  posix_spawn_file_actions_destroy(&fa);
-  if (rc != 0) return false;
-  std::thread([pid] {
-    int status = 0;
-    waitpid(pid, &status, 0);
-  }).detach();
-  return true;
-}
-
 // Runs a program to its end with what it writes to standard output in *out: its exit status, 127 when it did not
 // start (as a shell says of a program it does not find), -1 when it ended some other way.
 int run_for_output(const std::vector<std::string>& args, std::string* out) {
@@ -742,17 +722,6 @@ void write_all(int fd, const char* p, size_t n) {
 }  // namespace
 
 bool gpu_memory_paged() { return is_wsl(); }
-
-bool open_url(const std::string& url) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) return false;  // the browser would be the server's
-#if defined(__APPLE__)
-  return spawn_detached({"open", url});
-#else
-  if (is_wsl()) return spawn_detached({"explorer.exe", url});  // Windows' default browser
-  if (!env_exists(env::kDisplay) && !env_exists(env::kWaylandDisplay)) return false;
-  return spawn_detached({"xdg-open", url});
-#endif
-}
 
 std::string find_executable_in(const std::string& name, const std::string& sibling_dir, const std::string& path_env) {
   if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) return {};

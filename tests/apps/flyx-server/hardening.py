@@ -130,20 +130,29 @@ def check_workers_and_port(url):
     finally:
         for s in stalled:
             s.close()
-    second = subprocess.run([EXE, "serve", MODEL, "--backend", "cpu_ref", "--ctx", "128", "--port", str(port), "--no-monitor", "--no-browser"],
+    second = subprocess.run([EXE, "serve", MODEL, "--backend", "cpu_ref", "--ctx", "128", "--port", str(port), "--no-monitor", "--ui", "none"],
                             cwd=TMP, env=ENV, capture_output=True, timeout=60)
     assert second.returncode == 1 and b"cannot listen on" in second.stderr, (second.returncode, second.stderr[-300:])
     alive(cl, "a second server on the port")
 
 
 def check_browser(url):
-    """A link to the dashboard followed from another site opens it, while another site's script reads nothing; a
-    request a proxy passed on does not manage the server without a key."""
+    """Cross-site browser requests (including navigations) are rejected when keyless; GET / always returns JSON
+    without /dashboard, and removed /dashboard* and /favicon.ico routes return 404; a request a proxy passed on does
+    not manage the server without a key."""
     cl = Client(url, None)
     nav = {"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document", "Accept": "text/html"}
     for path in ("/", "/dashboard", "/dashboard/"):
         st, _, body = cl.get_raw(path, {**nav, "Sec-Fetch-Site": "cross-site"})
-        assert st == 200 and body.lstrip().lower().startswith(b"<!doctype html"), (path, st, body[:80])
+        assert st in (403, 404), (path, st, body[:120])
+    for headers in ({}, {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}):
+        st, hdrs, body = cl.get_raw("/", headers)
+        assert st == 200 and hdrs.get("Content-Type", "").startswith("application/json"), (headers, st, dict(hdrs))
+        root = json.loads(body)
+        assert root.get("name") == "flyx" and "/dashboard" not in root.get("endpoints", []), root
+    for path in ("/dashboard", "/dashboard/", "/dashboard/app.js", "/favicon.ico"):
+        st, _, body = cl.get_raw(path)
+        assert st == 404, (path, st, body[:120])
     for path, headers in [("/v1/telemetry", {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Origin": "https://example.com"}),
                           ("/v1/models", {**nav, "Sec-Fetch-Site": "cross-site"}),
                           ("/", {**nav, "Sec-Fetch-Site": "cross-site", "Host": "example.com"})]:

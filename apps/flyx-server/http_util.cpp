@@ -19,7 +19,6 @@
 #include "apps/common/numbers.h"
 #include "apps/flyx-server/server.h"
 #include "core/ascii.h"
-#include "core/document/inflate.h"
 #include "core/hub/sha256.h"
 #include "core/os/path.h"
 #include "core/render/chat_json.h"
@@ -131,77 +130,6 @@ bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& pay
   frame.append(dumped);
   frame.append("\n\n", 2);
   return sink.write(frame.data(), frame.size());
-}
-
-bool accepts_gzip(std::string_view accept_encoding) {
-  auto trim = [](std::string_view v) {
-    while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
-    while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
-    return v;
-  };
-  size_t pos = 0;
-  while (pos < accept_encoding.size()) {
-    const size_t comma = accept_encoding.find(',', pos);
-    std::string_view item = trim(accept_encoding.substr(pos, comma == std::string_view::npos ? comma : comma - pos));
-    pos = comma == std::string_view::npos ? accept_encoding.size() : comma + 1;
-    const size_t semi = item.find(';');
-    const std::string_view coding = trim(item.substr(0, semi));
-    if (!ascii_iequals(coding, "gzip")) continue;
-    if (semi == std::string_view::npos) return true;
-    std::string_view params = item.substr(semi + 1);
-    bool allowed = true;
-    while (!params.empty()) {
-      const size_t next = params.find(';');
-      std::string_view p = trim(params.substr(0, next));
-      params = next == std::string_view::npos ? std::string_view{} : params.substr(next + 1);
-      const size_t eq = p.find('=');
-      if (eq == std::string_view::npos) continue;
-      if (!ascii_iequals(trim(p.substr(0, eq)), "q")) continue;
-      const std::string_view qv = trim(p.substr(eq + 1));
-      bool nonzero = false;
-      for (const char c : qv)
-        if (c >= '1' && c <= '9') nonzero = true;
-      allowed = nonzero;
-    }
-    if (allowed) return true;
-  }
-  return false;
-}
-
-bool gunzip_embedded(const unsigned char* data, size_t size, size_t raw_size, std::string* out) {
-  if (!data || !out || size < 18 || data[0] != 0x1fu || data[1] != 0x8bu || data[2] != 8u) return false;
-  const uint8_t flg = data[3];
-  size_t pos = 10;
-  if (flg & 0x04u) {  // FEXTRA
-    if (pos + 2 > size - 8) return false;
-    const size_t xlen = size_t(data[pos]) | (size_t(data[pos + 1]) << 8);
-    pos += 2 + xlen;
-  }
-  if (flg & 0x08u) {  // FNAME
-    while (pos < size - 8 && data[pos] != 0) ++pos;
-    if (pos >= size - 8) return false;
-    ++pos;
-  }
-  if (flg & 0x10u) {  // FCOMMENT
-    while (pos < size - 8 && data[pos] != 0) ++pos;
-    if (pos >= size - 8) return false;
-    ++pos;
-  }
-  if (flg & 0x02u) pos += 2;  // FHCRC
-  if (pos > size - 8) return false;
-  std::vector<uint8_t> inflated;
-  if (document::inflate(data + pos, size - 8 - pos, /*zlib=*/false, raw_size, &inflated) != document::Inflated::kOk)
-    return false;
-  if (inflated.size() != raw_size) return false;
-  auto le32 = [](const unsigned char* p) -> uint32_t {
-    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
-  };
-  const uint32_t want_crc = le32(data + size - 8);
-  const uint32_t want_isize = le32(data + size - 4);
-  if (want_isize != static_cast<uint32_t>(raw_size)) return false;
-  if (document::crc32(inflated.data(), inflated.size()) != want_crc) return false;
-  out->assign(reinterpret_cast<const char*>(inflated.data()), inflated.size());
-  return true;
 }
 
 bool read_optional_bool(const ojson& body, const char* key, bool* value, std::string* err) {
@@ -503,7 +431,7 @@ std::string_view origin_authority(std::string_view origin) {
 namespace {
 
 // The inference API: what a page of an allowed origin may call.  Not the model panel, the request log, the logs,
-// the telemetry or the dashboard's own files: those stay this origin's.
+// or the telemetry: those stay this origin's.
 bool inference_path(const std::string& path) {
   for (const std::string_view api : {"/v1/chat/completions", "/v1/completions", "/v1/activations", "/v1/score",
                                      "/v1/responses", "/v1/messages", "/v1/models"})
@@ -1030,12 +958,8 @@ bool browser_request_safe(const Server& s, const httplib::Request& req) {
   const bool local = is_loopback_ip(req.remote_addr);
   // A page of an origin --cors lets in, calling the inference API: its being another site's is not held against it.
   const bool cors = cors_allowed(s, req);
-  // A link to the dashboard followed from another site (a README, a chat) is a navigation to a static page: the
-  // site that held the link reads nothing of it.  Its Host is still checked below for loopback peers.
-  const bool page_visit = req.method == "GET" && ascii_iequals(req.get_header_value("Sec-Fetch-Mode"), "navigate") &&
-                          (req.path == "/" || req.path == "/dashboard" || req.path == "/dashboard/");
   const std::string sfs = req.get_header_value("Sec-Fetch-Site");
-  if (!sfs.empty() && ascii_iequals(sfs, "cross-site") && !page_visit && !cors) return false;
+  if (!sfs.empty() && ascii_iequals(sfs, "cross-site") && !cors) return false;
   const std::string host = req.get_header_value("Host");
   // Enforce loopback Host for loopback peers (stops DNS rebinding against 127.0.0.1). Non-loopback LAN inference
   // clients may arrive via custom DNS, Tailscale MagicDNS, Docker port-mapping, or HTTP/1.0; keyless LAN management
@@ -1168,7 +1092,7 @@ bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool ant
   std::string msg = state == "fetching" || state == "loading"
                         ? "the model is being " + std::string(state == "fetching" ? "fetched" : "loaded") +
                               (target.empty() ? "" : " (" + target + ")") + ": try again shortly"
-                        : "no model is loaded: name one in the dashboard (GET / in a browser) or POST /v1/load";
+                        : "no model is loaded: load one in flyx-ui or POST /v1/load";
   res.set_header("Retry-After", "5");
   if (anthropic) send_anthropic_error(res, 503, msg, "overloaded_error");
   else send_error(res, 503, msg, "server_error");

@@ -180,15 +180,4 @@ void add_network_routes(httplib::Server& http, Server* s, bool host_from_cli);
 void add_request_log_routes(httplib::Server& http, Server* s);  // request_log.cpp: GET /v1/requests
 void add_system_log_routes(httplib::Server& http, Server* s);   // system_log.cpp: GET /v1/logs
 
-// The dashboard's files (apps/flyx-server/dashboard/ and the libraries it imports), built into the executable
-// (cmake/embed_files.cmake): each by its path under /dashboard/.
-struct EmbeddedFile {
-  const char* path;
-  const unsigned char* data;
-  size_t size;
-  size_t raw_size;  // 0 when stored raw; uncompressed byte length when stored as RFC 1952 gzip
-};
-extern const EmbeddedFile kDashboardFiles[];
-extern const size_t kDashboardFilesCount;
-
 }  // namespace flyx::server

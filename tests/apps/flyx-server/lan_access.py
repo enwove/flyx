@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Exercise the saved preference, real listener, dashboard and management policy across launches."""
+"""Exercise the saved preference, real listener, and management policy across launches."""
 import ipaddress
 import json
 import os
@@ -47,10 +47,13 @@ def main(exe, asset, root):
 
     def enable(origin):
         cl = check_listener(origin, "127.0.0.1", saved=False)
-        for path, needle in [("/dashboard", b'id="app"'), ("/dashboard/components/sidebar.js", b"Server settings"),
-                             ("/dashboard/pages/settings.js", NETWORK.encode())]:
-            status, _, body = cl.get_raw(path)
-            assert status == 200 and needle in body, path
+        st, hdrs, body = cl.get_raw("/", {"Accept": "text/html"})
+        info = json.loads(body or b"null")
+        assert st == 200 and hdrs.get("Content-Type", "").startswith("application/json"), (st, dict(hdrs))
+        assert NETWORK in info.get("endpoints", []) and "/dashboard" not in info.get("endpoints", []), info
+        for path in ("/dashboard", "/dashboard/", "/dashboard/pages/settings.js", "/favicon.ico"):
+            status, _, _ = cl.get_raw(path)
+            assert status == 404, (path, status)
         for bad in ({}, {"lan_access": 1}, {"lan_access": "true"}, {"lan_access": True, "port": 8080}):
             assert cl.post(NETWORK, bad)[0] == 400
         for headers in ({"Origin": "https://example.org"}, {"X-Forwarded-For": "192.0.2.2"}):

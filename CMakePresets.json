@@ -26,6 +26,7 @@
       "inherits": "base-ninja",
       "cacheVariables": {
         "FLYX_STATIC_RUNTIME": "ON",
+        "FLYX_BUILD_UI": "ON",
         "FLYX_CUDA_ARCHS": "80-real;89-real;90-real;100-real;120-real;120-virtual",
         "FLYX_CUDA_LINEINFO": "OFF",
         "FLYX_CUDA_COMPRESS": "size",
