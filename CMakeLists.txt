@@ -633,8 +633,8 @@ if(FLYX_STANDALONE_EXE)
         fontconfig wayland-client ${CMAKE_DL_LIBS} Threads::Threads m)
     elseif(APPLE)
       target_link_libraries(flyx-standalone PRIVATE
-        "-framework AppKit" "-framework CoreFoundation" "-framework CoreGraphics"
-        "-framework CoreText" "-framework Foundation" "-framework QuartzCore"
+        objc "-framework AppKit" "-framework Carbon" "-framework CoreFoundation" "-framework CoreGraphics"
+        "-framework CoreText" "-framework Foundation" "-framework IOSurface" "-framework QuartzCore"
         "-framework Security" "-framework UniformTypeIdentifiers")
     endif()
   endif()

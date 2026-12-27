@@ -3,7 +3,6 @@
 #include <exception>
 
 #ifdef FLYX_HAVE_BUILTIN_UI
-#include <cstring>
 #include <string>
 #include <vector>
 
