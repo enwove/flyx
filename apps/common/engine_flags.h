@@ -7,6 +7,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "apps/common/chat_options.h"
 #include "apps/common/sampling_defaults.h"
@@ -39,6 +40,10 @@ bool engine_flag(const std::string& arg, const std::function<std::string()>& val
 // --frequency-penalty; plus --seed, --accept-min-p, --accept-typical when `cli_only` is true).
 bool sampling_flag(const std::string& arg, const std::function<std::string()>& value, SamplingOverrides* out,
                    bool cli_only = false);
+
+// A --shard (--ple-file) value's files, after those in `shards`: the value itself where it names a file (a folder
+// "local, tables" holds it; a leading "~" expanded as fetch_model expands it), else its comma-separated entries.
+void add_shard_files(const std::string& value, std::vector<std::string>* shards);
 
 // Help shared by the CLI and server.
 std::string engine_flags_help();

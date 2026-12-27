@@ -69,6 +69,18 @@ bool sampling_flag(const std::string& a, const std::function<std::string()>& val
   return true;
 }
 
+void add_shard_files(const std::string& value, std::vector<std::string>* shards) {
+  if (names_file(value)) {
+    shards->push_back(value);
+    return;
+  }
+  for (size_t at = 0; at <= value.size();) {
+    const size_t comma = std::min(value.find(',', at), value.size());
+    if (comma > at) shards->push_back(value.substr(at, comma - at));
+    at = comma + 1;
+  }
+}
+
 bool engine_flag(const std::string& a, const std::function<std::string()>& value, EngineOptions* eo) {
   if (a == "--ctx") {
     const std::string v = value();
@@ -141,17 +153,7 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
   } else if (a == "--drafter-file") {
     eo->drafter_files.push_back(value());
   } else if (a == "--shard" || a == "--ple-file") {
-    // One file where the whole value names one (a folder "local, tables" holds it), else a comma-separated list.
-    const std::string v = value();
-    if (names_file(v)) {
-      eo->shards.push_back(v);
-    } else {
-      for (size_t at = 0; at <= v.size();) {
-        const size_t comma = std::min(v.find(',', at), v.size());
-        if (comma > at) eo->shards.push_back(v.substr(at, comma - at));
-        at = comma + 1;
-      }
-    }
+    add_shard_files(value(), &eo->shards);
   } else if (a == "--lora") {
     eo->lora_file = value();
   } else if (a == "--mmproj") {

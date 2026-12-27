@@ -71,7 +71,7 @@ flyx run model-Q4_K_M-no-ple.gguf --shard /fast/ple-model.gguf -p "Hello"
 flyx serve model-Q4_K_M-00001-of-00003.gguf --shard /fast/ple-Q8_0.gguf   # its third split holds the table
 ```
 
-Every n-gram table placement (`--ple auto|gpu|host|disk`) reads a table from such a file as from the model's own. `flyx pack --shard` packs them into one `.flyx` file; the C API takes them as `flyx_load_options.shard_file` (one path a line) and the Python binding as `Engine(..., shard_file=...)`.
+Every n-gram table placement (`--ple auto|gpu|host|disk`) reads a table from such a file as from the model's own. `flyx pack --shard` packs them into one `.flyx` file and `bench/quality/kld --shard` reads them as `flyx run` does; the C API takes them as `flyx_load_options.shard_file` (one path a line) and the Python binding as `Engine(..., shard_file=...)`.
 
 ### Precision
 

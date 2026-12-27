@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "apps/common/engine_flags.h"
 #include "apps/common/model_source.h"
 #include "core/exec/engine.h"
 #include "core/hub/sha256.h"
@@ -39,7 +40,8 @@ namespace {
                "  --no-auto-drafters   only the drafters named: not the repository's MTP file or DSpark drafter\n"
                "  --mmproj F           a vision projector to bundle\n"
                "  --shard F[,F...]     more files of the GGUF model (repeatable; also --ple-file): a split's file\n"
-               "                       from another directory, or an extra shard such as llama.cpp's PLE-only GGUF\n"
+               "                       from another directory, or an extra shard such as llama.cpp's PLE-only GGUF;\n"
+               "                       a value that names a file is that one file, commas in its path and all\n"
                "  --recommended FILE   a JSON object: the settings measured best for this file (its header's\n"
                "                       \"recommended\")\n");
   std::exit(asked ? 0 : 2);
@@ -115,14 +117,7 @@ int run(int argc, char** argv) {
     else if (s == "--drafter-file") drafters.push_back(next());
     else if (s == "--no-auto-drafters") auto_drafters = false;
     else if (s == "--mmproj") mmproj = next();
-    else if (s == "--shard" || s == "--ple-file") {
-      const std::string v = next();
-      for (size_t at = 0; at <= v.size();) {
-        const size_t comma = std::min(v.find(',', at), v.size());
-        if (comma > at) shards.push_back(v.substr(at, comma - at));
-        at = comma + 1;
-      }
-    }
+    else if (s == "--shard" || s == "--ple-file") apps::add_shard_files(next(), &shards);
     else if (s == "--recommended") recommended_file = next();
     else if (!s.empty() && s[0] == '-') bad_usage("unknown option " + s);
     else if (model.empty()) model = s;

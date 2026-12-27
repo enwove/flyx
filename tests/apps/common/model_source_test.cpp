@@ -1038,6 +1038,12 @@ int main(int argc, char** argv) {
                   one.shards == std::vector<std::string>{"~/local, tables/ple.gguf"},
               std::string(flag) + " takes it whole with its \"~\" too");
       }
+      // flyx pack's and kld's --shard: the same files, after the ones given before.
+      std::vector<std::string> given{"split.gguf"};
+      flyx::apps::add_shard_files(from_path(comma_shard), &given);
+      flyx::apps::add_shard_files("~/a.gguf,,~/sub/b.gguf", &given);
+      check(given == std::vector<std::string>{"split.gguf", from_path(comma_shard), "~/a.gguf", "~/sub/b.gguf"},
+            "add_shard_files appends a file's path whole and a list's entries");
       flyx::apps::Fetched sf;
       std::string serr;
       const bool s_ok =

@@ -4,6 +4,7 @@
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
 //       [-v | --verbose]       show backend diagnostics, including CPU expert visits
+//       [--shard F[,F...]]      more files of a GGUF model, as flyx run takes them (repeatable; also --ple-file)
 //       [--kv fp8|nvfp4|16]     the K/V cache's format (what the load takes otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-gpu N]            positions of K/V the GPU keeps (the engine's choice otherwise)
@@ -64,6 +65,7 @@
 #include <system_error>
 #include <vector>
 
+#include "apps/common/engine_flags.h"
 #include "bench/quality/llama_kld_base.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
@@ -342,7 +344,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string model = argv[1];
-  std::vector<std::string> texts, images, llama_refs;
+  std::vector<std::string> texts, images, llama_refs, shards;
   bool positions_given = false;
   std::string save, ref, activations, backend_options, kv, kv_method;
   std::string mmproj, lora, vision_device, vision_quant, chat_template, prompt_text = "Describe this image in detail.";
@@ -394,6 +396,7 @@ int main(int argc, char** argv) {
     else if (k == "--ref-llama-cpp") llama_refs.push_back(v);
     else if (k == "--activations") activations = v;
     else if (k == "--backend-options") backend_options = v;
+    else if (k == "--shard" || k == "--ple-file") apps::add_shard_files(v, &shards);
     else if (k == "--kv") kv = v;
     else if (k == "--kv-method") kv_method = v;
     else if (k == "--kv-gpu") {
@@ -442,6 +445,7 @@ int main(int argc, char** argv) {
     llama_ctx = std::max(llama_ctx, int(bases[i].n_ctx()));
   }
   EngineOptions o;
+  o.shards = shards;
   o.verbose = verbose;
   o.speculative = false;
   o.lookup = false;
