@@ -1,13 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill candidate pricing over a work's passes: definitions. See prefill_pricing.h.
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/run_tasks.h"
 #include "core/plan/walk_index.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <exception>
-#include <thread>
 #include <utility>
 
 namespace flyx::plan {
@@ -61,33 +60,6 @@ PrefillQuote refused(PrefillQuote q, int pass, std::string why) {
   q.fail_pass = pass;
   q.error = std::move(why);
   return q;
-}
-
-// Runs task(0) .. task(n - 1), each once, on up to `threads` threads (the caller's among them), and returns when all
-// are done.  A helper that cannot be started (no thread, or no memory for its state) leaves its share to the others.
-// `task` must not throw.
-template <class Task>
-void run_tasks(size_t n, int threads, const Task& task) {
-  const size_t workers = std::min(n, size_t(std::max(threads, 1)));
-  if (workers <= 1) {
-    for (size_t i = 0; i < n; ++i) task(i);
-    return;
-  }
-  std::atomic<size_t> next{0};
-  const auto drain = [&] {
-    for (size_t i = next.fetch_add(1); i < n; i = next.fetch_add(1)) task(i);
-  };
-  std::vector<std::thread> helpers;
-  helpers.reserve(workers - 1);
-  for (size_t w = 1; w < workers; ++w) {
-    try {
-      helpers.emplace_back(drain);
-    } catch (...) {
-      break;
-    }
-  }
-  drain();
-  for (std::thread& t : helpers) t.join();
 }
 
 // The sums a feasible quote publishes, gathered aside so a refused one publishes none.
@@ -344,7 +316,16 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   // Each pass's index map from the candidates' manifest, once: every quote of a candidate planned on it reuses them.
   if (in.source_manifest) {
     source_manifest_ = in.source_manifest;
-    for (PassFacts& pf : passes_) pf.from_source = build_projection_index_map(source_manifest_.get(), *pf.manifest);
+    std::vector<std::exception_ptr> thrown(passes_.size());
+    run_tasks(passes_.size(), threads_, [&](size_t k) {
+      try {
+        passes_[k].from_source = build_projection_index_map(source_manifest_.get(), *passes_[k].manifest);
+      } catch (...) {
+        thrown[k] = std::current_exception();
+      }
+    });
+    for (const std::exception_ptr& e : thrown)
+      if (e) std::rethrow_exception(e);
   }
 
   // The decode layout by stable key on the last pass's manifest.

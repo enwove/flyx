@@ -6,6 +6,7 @@
 #include "core/plan/pool_layout.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/run_tasks.h"
 #include "core/plan/sort_value.h"
 #include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/stream_arena.h"
@@ -700,6 +701,7 @@ class PrefillPricer {
                                              const ManifestRequest* own_req, std::string* err) const {
     PrefillPassSplit sp;
     if (!split(shape, &sp, err)) return nullptr;
+    build_pass_manifests(sp, shape, own ? own_req : nullptr);
     PrefillPricingInputs in;
     in.split = &sp;
     in.pass_manifest = [&](const PrefillPass& p) -> std::shared_ptr<const ResourceManifest> {
@@ -771,6 +773,44 @@ class PrefillPricer {
     return mr;
   }
 
+  // Builds the split's pass manifests the cache lacks (`own_req`: one the caller holds), quote_threads at a time.  One
+  // that needs a backend call, is refused or empty, or threw is left to cached_pass_manifest.
+  void build_pass_manifests(const PrefillPassSplit& split, const HandPlanShape& shape,
+                            const ManifestRequest* own_req) const {
+    if (!req_.build_manifest_ahead || req_.quote_threads <= 1) return;
+    std::vector<ManifestRequest> missing;
+    PrefillPassCursor at = split.start();
+    PrefillPass p;
+    while (split.next(&at, &p)) {
+      ManifestRequest mr = pass_request(p, shape);
+      if (!(own_req && same_manifest_request(mr, *own_req)) && !find_pass_manifest(mr)) missing.push_back(std::move(mr));
+    }
+    if (missing.size() <= 1) return;
+    std::vector<std::shared_ptr<const ResourceManifest>> built(missing.size());
+    run_tasks(missing.size(), req_.quote_threads, [&](size_t i) {
+      try {
+        if (auto m = req_.build_manifest_ahead(missing[i]))
+          built[i] = std::make_shared<const ResourceManifest>(std::move(*m));
+      } catch (...) {
+      }
+    });
+    for (size_t i = 0; i < missing.size(); ++i)
+      if (built[i]) keep_pass_manifest(missing[i], built[i]);
+  }
+
+  std::shared_ptr<const ResourceManifest> find_pass_manifest(const ManifestRequest& mr) const {
+    const auto it = pass_cache_.find(PassKey{mr.pos_begin, mr.rows, mr.context});
+    if (it == pass_cache_.end()) return nullptr;
+    for (const PassEntry& e : it->second)
+      if (same_manifest_request(e.request, mr)) return e.manifest;
+    return nullptr;
+  }
+
+  void keep_pass_manifest(const ManifestRequest& mr, const std::shared_ptr<const ResourceManifest>& built) const {
+    if (built->refusal.empty() && !built->objects.empty() && !built->steps.empty())
+      pass_cache_[PassKey{mr.pos_begin, mr.rows, mr.context}].push_back(PassEntry{mr, built});
+  }
+
   // An actual pass manifest for `mr`, built here once per distinct request in this plan() call: the stay-at-home
   // plan and the solver's shape of the same width, and any shape priced again (the depth probe re-solves the winner's
   // shape through a fresh PrefillPricing), ask for the same pass requests.  Equality is the complete
@@ -784,14 +824,9 @@ class PrefillPricer {
   // projection, a walk or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and
   // price every pass.
   std::shared_ptr<const ResourceManifest> cached_pass_manifest(const ManifestRequest& mr) const {
-    std::vector<PassEntry>& same_key = pass_cache_[PassKey{mr.pos_begin, mr.rows, mr.context}];
-    for (const PassEntry& e : same_key) {
-      if (same_manifest_request(e.request, mr)) return e.manifest;
-    }
-    std::shared_ptr<const ResourceManifest> built =
-        std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
-    if (!built->refusal.empty() || built->objects.empty() || built->steps.empty()) return built;
-    same_key.push_back(PassEntry{mr, built});
+    if (auto kept = find_pass_manifest(mr)) return kept;
+    auto built = std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
+    keep_pass_manifest(mr, built);
     return built;
   }
 

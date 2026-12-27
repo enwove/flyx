@@ -135,6 +135,8 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
 // The rest of make_plan_request's: what a solve needs beyond that.
 void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
   req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
+  req->build_manifest_ahead =
+      manifest_builder_ahead(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
   req->reusable_tree_manifest = ctx.reusable_tree_manifest;
   req->manifest_revision = ctx.prompt_touch->version();
   req->estimate_step_work = ctx.estimate_step_work;

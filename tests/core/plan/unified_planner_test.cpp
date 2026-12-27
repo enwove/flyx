@@ -15,9 +15,11 @@
 //     deterministic, the same to the bit with its quotes on 4 threads, with its time printed.  `--dump FILE` writes
 //     each plan's digest; `--expect FILE` checks them against such a file (from the same platform: these digests
 //     include every priced double);
+//   - the pass manifests of a long prompt built on threads: the plan one thread gives, each manifest built once;
 //   - a layer-major winner quoted against the best pass-major shape: work every layer step repeats on each sub-pass
 //     turns the choice to the pass-major shape, which quotes lower.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -193,13 +195,17 @@ struct MoeRig {
   int draft_pick_rows = 0;  // ManifestGenOptions::draft_pick_rows
   PlanRequest req;
 
+  ResourceManifest manifest(const ManifestRequest& mr) const {
+    interfaces::ManifestGenOptions opts;
+    opts.draft_pick_rows = draft_pick_rows;
+    return models::common::generate_tree_manifest(tree, mr, opts).manifest;
+  }
+
   explicit MoeRig(const MoeShape& sh, uint32_t seed = 7) : shape(sh), tree(build_moe_tree(sh, seed)) {
     req.speeds = &hw;
     req.build_manifest = [this](const ManifestRequest& mr) {
       const double t0 = now_ms();
-      interfaces::ManifestGenOptions opts;
-      opts.draft_pick_rows = draft_pick_rows;
-      auto m = models::common::generate_tree_manifest(tree, mr, opts).manifest;
+      auto m = manifest(mr);
       build_ms += now_ms() - t0;
       ++builds;
       return m;
@@ -850,6 +856,45 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
       check(it != expect->end() && it->second == h, std::string(c.name) + ": plan digest matches the --expect file");
     }
   }
+}
+
+// A prompt of eight passes: its pass manifests built on four threads (build_manifest_ahead, which leaves every third
+// to build_manifest as one that needs a backend call) and its quotes on them give the plan one thread gives.
+void test_pass_manifests_on_threads() {
+  MoeShape sh;
+  sh.layers = 8;
+  sh.experts = 32;
+  MoeRig rig(sh);
+  rig.req.work.max_ctx = 8 * 16384 + 4096;
+  const auto solve = [&](bool ahead, int* serial, int* threaded) {
+    UnifiedPlanner planner;
+    PlanRequest req = rig.req;
+    req.work.rows = 8 * 16384;
+    req.work.pos_begin = 0;
+    req.work.is_decode_round = false;
+    std::atomic<int> asked{0}, built{0};
+    if (ahead) {
+      req.quote_threads = 4;
+      req.build_manifest_ahead = [&](const ManifestRequest& mr) -> std::optional<ResourceManifest> {
+        if (asked.fetch_add(1) % 3 == 2) return std::nullopt;
+        ++built;
+        return rig.manifest(mr);
+      };
+    }
+    rig.builds = 0;
+    const UnifiedPlan p = planner.plan(req);
+    check(p.ok, "eight passes: plan ok: " + p.error);
+    *serial = rig.builds;
+    *threaded = built;
+    return plan_hash(p);
+  };
+  int serial = 0, none = 0, rest = 0, threaded = 0;
+  const uint64_t one = solve(false, &serial, &none);
+  const uint64_t four = solve(true, &rest, &threaded);
+  check(one == four, "eight passes: manifests built on threads give the same plan to the bit");
+  check(none == 0 && threaded >= 5 && rest + threaded == serial,
+        "eight passes: every manifest built once, on the threads where it may be: " + std::to_string(threaded) + " + " +
+            std::to_string(rest) + " of " + std::to_string(serial));
 }
 
 // A 128K prompt on the MoE rig, whose 20 GiB of experts stream through a 12 GiB device, over a link a tenth as fast
@@ -3228,6 +3273,7 @@ int main(int argc, char** argv) {
   test_bound_pass_width_quotes();
   test_bound_pass_room_keeps_full_context_sessions();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
+  test_pass_manifests_on_threads();
   test_long_prompt_layer_major();
   test_layer_major_winner_against_pass_major();
   if (dump) std::fclose(dump);
