@@ -16,13 +16,17 @@
 //     rebalance_may_pay, rebalance_rounds_left), and the round ends that run it (UnifiedPlanner::heat_check_due),
 //     against the rules written out;
 //   * the K/V positions --auto keeps exact (UnifiedPlanner::exact_kv_positions), the splits asked and the one kept,
-//     against the search written out.
+//     against the search written out;
+//   * the speculation's choices by tokens a millisecond (plan::FastestRound, fastest_lookup, lookup_pays, wider_paid,
+//     wide_lookups_lose), their ties, NaN and 0 ms, against the rules written out, to the bit.
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
@@ -835,6 +839,247 @@ void test_exact_kv_positions() {
   check(failed > 50 && above > 100, "exact K/V: " + std::to_string(failed) + " failed, " + std::to_string(above) +
                                         " kept more than the least");
 }
+
+constexpr double kInf = std::numeric_limits<double>::infinity();
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// The choice over `quotes`, offered in their order.
+FastestRound fastest_of(const std::vector<RoundQuote>& quotes) {
+  FastestRound fastest;
+  for (size_t i = 0; i < quotes.size(); ++i) fastest.offer(int(i), quotes[i]);
+  return fastest;
+}
+
+// Quotes are {ms, tokens}.  The greatest rate, of equal ones the first; a first NaN stays, a later one is passed over.
+void test_fastest_round() {
+  const auto takes = [](const std::vector<RoundQuote>& quotes, int index, double rate) {
+    const FastestRound got = fastest_of(quotes);
+    return got.index() == index && (std::isnan(rate) ? std::isnan(got.rate()) : same_bits(got.rate(), rate));
+  };
+  check(takes({}, -1, 0.0), "fastest round: none offered");
+  check(takes({{1.0, 1.0}, {1.8, 1.8}}, 0, 1.0), "fastest round: of equal rates the first");
+  check(takes({{1.0, 1.0}, {std::nextafter(1.8, 0.0), 1.8}}, 1, std::bit_cast<double>(uint64_t(0x3FF0000000000001))),
+        "fastest round: a rate greater by one bit is taken");
+  check(takes({{0.30000000000000004, 3.0}, {0.1, 1.0}}, 1, 10.0),
+        "fastest round: the rates are compared, not their products");
+  check(takes({{1.0, kNaN}, {1.0, 2.0}}, 0, kNaN) && takes({{1.0, 2.0}, {1.0, kNaN}}, 0, 2.0),
+        "fastest round: a first NaN stays, a later one replaces nothing");
+  check(takes({{0.0, 1.0}, {0.0, 2.0}}, 0, kInf) && takes({{0.0, 0.0}}, 0, kNaN),
+        "fastest round: a round of 0 ms");
+  check(takes({{4.0, 1.0}, {8.0, 3.0}, {16.0, 6.0}}, 1, 0.375), "fastest round: the middle one, before its equal");
+  check(takes({{0.0, 0.0}, {1.0, 1.0}}, 0, kNaN) && takes({{1.0, 1.0}, {0.0, 0.0}, {0.5, 1.0}}, 2, 2.0) &&
+            takes({{1.0, 1.0}, {0.0, 1.0}}, 1, kInf),
+        "fastest round: 0 ms among others");
+  FastestRound first;
+  first.offer(0, {7.24, 1.0});
+  const bool plain = same_bits(first.rate(), 0.13812154696132597);
+  first.offer(1, {2.0, 3.0});
+  const bool faster = same_bits(first.rate(), 1.5) && first.index() == 1;
+  first.offer(2, {0.5, kNaN});
+  check(plain && faster && same_bits(first.rate(), 1.5) && first.index() == 1,
+        "fastest round: the rate of the one held, after each offer");
+}
+
+// The lookup width: the best narrow one, a wide one only once ready and only above it, each quote asked once where a
+// width is narrow.
+void test_fastest_lookup() {
+  std::vector<int> asked;
+  const auto pick = [&asked](const std::vector<int>& widths, const std::vector<RoundQuote>& quotes, int max_lookup,
+                             bool wide_ready) {
+    asked.assign(widths.size(), 0);
+    return fastest_lookup(widths, max_lookup, wide_ready, [&](size_t k) { return ++asked[k], quotes[k]; });
+  };
+  const std::vector<int> widths{3, 7, 15, 31, 47, 63};
+  // A copy whose drafts are each kept with the chance p, at the price of a width no round has timed.
+  const auto copy = [&widths](double p) {
+    std::vector<RoundQuote> quotes;
+    for (const int w : widths) {
+      double tokens = 1.0, all = 1.0;
+      for (int j = 0; j < w; ++j) tokens += (all *= p);
+      quotes.push_back({1.0 + 0.02 * w, tokens});
+    }
+    return quotes;
+  };
+  const std::vector<RoundQuote> breaks = copy(0.9), goes_on = copy(0.99);
+  check(near(breaks[2].tokens / breaks[2].ms, 6.266908, 1e-6) &&
+            near(goes_on[5].tokens / goes_on[5].ms, 20.991306, 1e-6),
+        "lookup width: the copies' rates");
+  check(pick(widths, breaks, 5, false) == 2 && pick(widths, breaks, 5, true) == 2,
+        "lookup width: a copy that breaks off takes 15 drafts, wide rounds ready or not");
+  check(pick(widths, goes_on, 5, false) == 2 && asked == std::vector<int>({1, 1, 1, 0, 0, 0}),
+        "lookup width: a copy that goes on takes 15 drafts before wide rounds are ready, no wide one asked");
+  check(pick(widths, goes_on, 5, true) == 5 && asked == std::vector<int>({1, 1, 1, 1, 1, 1}),
+        "lookup width: and 63 once they are, each width asked once");
+  check(pick(widths, goes_on, 1, true) == 1 && asked == std::vector<int>({1, 1, 0, 0, 0, 0}),
+        "lookup width: no width the proposal does not fill");
+  check(pick({3, 7, 15, 31}, {{1, 1}, {2, 4}, {1, 1}, {4, 8}}, 3, true) == 1,
+        "lookup width: of equal rates the narrow one");
+  check(pick({31, 47}, {{1, 2}, {2, 4}}, 1, false) == 1 && asked == std::vector<int>({0, 0}) &&
+            pick({31, 47}, {{1, 2}, {2, 4}}, 1, true) == 1 && asked == std::vector<int>({1, 2}),
+        "lookup width: none narrow, the widest filled, of equal rates too");
+  check(pick({31, 47}, {{1, 3}, {2, 4}}, 1, true) == 0, "lookup width: none narrow, a faster wide one once ready");
+  check(pick(widths, goes_on, -1, true) == -1 && pick(widths, goes_on, -1, false) == -1 &&
+            asked == std::vector<int>(6, 0),
+        "lookup width: nothing filled, nothing asked");
+}
+
+void test_lookup_pays() {
+  check(!lookup_pays({1.8, 1.8}, {1.0, 1.0}) && lookup_pays({std::nextafter(1.8, 0.0), 1.8}, {1.0, 1.0}) &&
+            !lookup_pays({2.0, 4.0}, {4.0, 8.0}),
+        "lookup pays: a tie keeps the controller's round, one bit more does not");
+  const RoundQuote copy{1.30, 8.14697981114816};  // 15 drafts, each kept with the chance 0.9
+  check(lookup_pays(copy, {10.0, 60.0}) && !lookup_pays(copy, {10.0, 63.0}), "lookup pays: 6.27 tokens a ms");
+  check(!lookup_pays({1.0, kNaN}, {1.0, 1.0}) && !lookup_pays({1.0, 1.0}, {1.0, kNaN}), "lookup pays: a NaN does not");
+}
+
+void test_run_and_wide_pay() {
+  check(wider_paid({20, 10}, {10, 5}) && !wider_paid({20, 9}, {10, 5}) && wider_paid({20, 11}, {10, 5}),
+        "wider rounds pay at the narrower ones' tokens a ms");
+  check(wider_paid({0, 0}, {kInf, 5}), "wider rounds pay before any is measured");
+  const RoundQuote wider{0.30000000000000004, 3}, narrower{0.1, 1};
+  check(wider_paid(wider, narrower) && fastest_of({wider, narrower}).index() == 1,
+        "wider rounds pay where the products tie, though the quotients do not");
+  check(wide_lookups_lose({8, 40}, 1.30) && !wide_lookups_lose({4, 80}, 1.30) && !wide_lookups_lose({1.30, 16}, 1.30),
+        "wide lookup rounds lose below a full narrow round's tokens a ms, not at it");
+}
+
+// Prices and tokens for the rules below: special values, ordinary ones and copies of those drawn before (ties).
+class QuoteDraw {
+ public:
+  explicit QuoteDraw(uint64_t seed) : rng_(seed) {}
+  uint64_t below(uint64_t n) { return rng_() % n; }
+  bool flag(uint64_t of_4) { return below(4) < of_4; }
+  double value() {
+    static const double kSpecial[] = {0.0, -0.0, 5e-324, 1e-3, 0.1, 0.30000000000000004, 1.0, 1.8,
+                                      std::nextafter(1.8, 0.0), 2.0, 3.0, 3.9204, 7.24, 1e308, kInf, kNaN};
+    const uint64_t kind = below(4);
+    double v;
+    if (kind < 2) v = kSpecial[below(std::size(kSpecial))];
+    else if (kind == 2 || drawn_.empty()) v = 1e-3 + std::ldexp(double(rng_() >> 11), -46);
+    else v = drawn_[below(drawn_.size())];
+    drawn_.push_back(v);
+    return v;
+  }
+  RoundQuote quote() {
+    const double ms = value();
+    return {ms, value()};
+  }
+  std::vector<RoundQuote> quotes(uint64_t n) {
+    drawn_.clear();
+    std::vector<RoundQuote> out;
+    for (uint64_t i = 0; i < n; ++i) out.push_back(quote());
+    return out;
+  }
+
+ private:
+  std::mt19937_64 rng_;
+  std::vector<double> drawn_;
+};
+
+// Each choice by tokens a millisecond against its rule written out, on the same seeded quotes.
+void test_fastest_round_loops() {
+  constexpr int kCases = 100000;
+  QuoteDraw draw(20261227);
+  // Runs one rule's cases; `same` says whether a case agrees.
+  const auto by_rule = [](const std::string& rule, auto&& same) {
+    int wrong = 0, first = -1;
+    for (int at = 0; at < kCases; ++at)
+      if (!same() && ++wrong == 1) first = at;
+    check(wrong == 0, rule + ": by the rule written out, " + std::to_string(wrong) + " of " + std::to_string(kCases) +
+                          " cases unlike it, the first " + std::to_string(first));
+  };
+  int ties = 0;
+
+  // A round, or a drafter by its best round: the first eligible one, another only at a greater rate.
+  by_rule("fastest round", [&] {
+    const std::vector<RoundQuote> quotes = draw.quotes(draw.below(13));
+    FastestRound fastest;
+    int best = -1;
+    double best_rate = 0;
+    for (size_t i = 0; i < quotes.size(); ++i) {
+      if (!draw.flag(3)) continue;
+      fastest.offer(int(i), quotes[i]);
+      const double rate = quotes[i].tokens / quotes[i].ms;
+      ties += best >= 0 && rate == best_rate;
+      if (best < 0 || rate > best_rate) {
+        best = int(i);
+        best_rate = rate;
+      }
+    }
+    return fastest.index() == best && same_bits(fastest.rate(), best_rate);
+  });
+  check(ties > kCases / 10, "fastest round: " + std::to_string(ties) + " ties among them");
+
+  // A lookup width: the fastest narrow one, else the widest filled; once ready, a wide one faster than that.  The rate
+  // of the one held is taken again at each comparison.
+  bool asked_once = true;
+  by_rule("lookup width", [&] {
+    const std::vector<RoundQuote> quotes = draw.quotes(1 + draw.below(8));
+    std::vector<int> widths, asked(quotes.size(), 0);
+    for (size_t k = 0; k < quotes.size(); ++k)
+      widths.push_back(draw.flag(2) ? 15 + int(draw.below(2)) : 1 + int(draw.below(63)));
+    const int max_lookup = int(draw.below(quotes.size() + 1)) - 1;
+    const bool wide_ready = draw.flag(2);
+    const auto rate = [&quotes](int k) { return quotes[size_t(k)].tokens / quotes[size_t(k)].ms; };
+    int pref = -1;
+    bool narrow = false;
+    for (int k = 0; k <= max_lookup; ++k)
+      if (widths[size_t(k)] <= 15) {
+        narrow = true;
+        if (pref < 0 || rate(k) > rate(pref)) pref = k;
+      }
+    if (pref < 0) pref = max_lookup;
+    if (wide_ready)
+      for (int k = 0; k <= max_lookup; ++k)
+        if (widths[size_t(k)] > 15 && rate(k) > rate(pref)) pref = k;
+    const int got = fastest_lookup(widths, max_lookup, wide_ready, [&](size_t k) { return ++asked[k], quotes[k]; });
+    for (size_t k = 0; k < asked.size(); ++k) {
+      const bool compared = int(k) <= max_lookup && (widths[k] <= 15 || wide_ready);
+      if (narrow && asked[k] != (compared ? 1 : 0)) asked_once = false;
+    }
+    return got == pref;
+  });
+  check(asked_once, "lookup width: each width compared asked once, no other");
+
+  // A lookup round against the controller's: a greater rate only, the controller's price no less than 1e-3 ms.
+  by_rule("lookup pays", [&] {
+    const std::vector<RoundQuote> two = draw.quotes(2);
+    const double floored = std::max(1e-3, two[0].ms);
+    const bool pays = two[1].tokens / two[1].ms > two[0].tokens / std::max(1e-3, floored);
+    return lookup_pays(two[1], {floored, two[0].tokens}) == pays;
+  });
+
+  // The stop's first throughput: plain decoding's, or a checkpoint's that has a price and gives more.
+  by_rule("first throughput", [&] {
+    static const double kPlain[] = {1.0, 0.5, 7.24, 2e-6, kInf};
+    const double plain_ms = kPlain[draw.below(std::size(kPlain))];
+    const std::vector<RoundQuote> checkpoints = draw.quotes(draw.below(13));
+    double best = 1.0 / plain_ms;
+    FastestRound fastest;
+    fastest.offer(0, {plain_ms, 1.0});
+    for (size_t b = 0; b < checkpoints.size(); ++b)
+      if (checkpoints[b].ms > 1e-6) {
+        best = std::max(best, checkpoints[b].tokens / checkpoints[b].ms);
+        fastest.offer(int(b) + 1, checkpoints[b]);
+      }
+    return same_bits(fastest.rate(), best);
+  });
+
+  // Wider rounds against those they replaced: sums that may be none yet, and one round's at 1e-3 ms or more.
+  by_rule("wider rounds pay", [&] {
+    const std::vector<RoundQuote> two = draw.quotes(2);
+    const RoundQuote &wide = two[0], &alt = two[1];
+    const bool pays = wide.ms <= 0 || wide.tokens * alt.ms >= alt.tokens * wide.ms;
+    const double wide_ms = std::max(1e-3, wide.ms), alt_ms = std::max(1e-3, alt.ms);
+    const bool round_pays = wide.tokens * alt_ms >= alt.tokens * wide_ms;
+    return wider_paid(wide, alt) == pays && wider_paid({wide_ms, wide.tokens}, {alt_ms, alt.tokens}) == round_pays;
+  });
+  by_rule("wide lookup rounds lose", [&] {
+    const std::vector<RoundQuote> two = draw.quotes(2);
+    const double narrow_ms = two[1].ms;
+    return wide_lookups_lose(two[0], narrow_ms) == (two[0].tokens / two[0].ms < 16 / narrow_ms);
+  });
+}
 }  // namespace
 
 int main() {
@@ -855,5 +1100,10 @@ int main() {
   test_heat_check_schedule();
   test_heat_check_due();
   test_exact_kv_positions();
+  test_fastest_round();
+  test_fastest_lookup();
+  test_lookup_pays();
+  test_run_and_wide_pay();
+  test_fastest_round_loops();
   return flyx::test::finish("unified_planner_choices_test");
 }

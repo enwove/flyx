@@ -147,6 +147,9 @@ layout, installs the round prices the choice names and writes the log lines from
 round asks, the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the host's steps
 and whether a heat check is due (`heat_check_due`), solves nothing and takes no lock.
 
+The speculation's choices by tokens a millisecond are pure functions beside the planner (`plan::FastestRound`,
+`fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes.
+
 ## The workload
 
 A decode layout is solved for what the replies are made of (`plan::Workload`): for each class of replies

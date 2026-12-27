@@ -104,6 +104,76 @@ inline bool valid_first_output_weight(double w) { return w >= 0.0 && w <= kMaxFi
 // What a "first_output_weight" that valid_first_output_weight refuses is told, by the server and the C API alike.
 inline constexpr const char* kFirstOutputWeightRefusal = "first_output_weight must be a number from 0 to 1e6";
 
+// The speculation's choices by tokens a millisecond.  core/speculation learns what each round gives (acceptance by
+// position, a copy's chances) and what it costs (RoundCosts), quotes its options and takes the choice from these; its
+// probes (what to measure next) are its own.
+
+// A round's price at the context it runs at (ms) and the tokens it is expected to give.
+struct RoundQuote {
+  double ms = 0.0;
+  double tokens = 1.0;
+};
+
+// Of the quotes offered, the one whose tokens / ms is greatest.  A quote replaces the one held only where its rate is
+// greater, so of equal rates the first offered stays, as a first NaN does, and a NaN offered later replaces nothing:
+// a choice states its tie by the order it offers (its incumbent first).  Indices are the caller's, 0 or more.
+class FastestRound {
+ public:
+  void offer(int index, const RoundQuote& quote) {
+    const double rate = quote.tokens / quote.ms;
+    if (index_ >= 0 && !(rate > rate_)) return;
+    index_ = index;
+    rate_ = rate;
+  }
+  int index() const { return index_; }   // the quote chosen; -1: none offered
+  double rate() const { return rate_; }  // its tokens a millisecond; 0: none offered
+
+ private:
+  int index_ = -1;
+  double rate_ = 0.0;
+};
+
+// The lookup width to launch where a proposal fills widths[0..max_lookup]: of the narrow ones (FLYX_MAX_ROWS - 1
+// drafts at most: one launch's rows) the one expected to give the most tokens a millisecond, else max_lookup; where
+// wide_ready (full narrow rounds in a row have earned wide ones a turn), a wide one expected to give more than that.
+// Of equal rates the narrow one, then the lower index; where none is narrow, max_lookup.  quote_of(k): width k's
+// quote, asked only of the widths compared (no wide one unless wide_ready).
+template <typename QuoteOf>
+int fastest_lookup(const std::vector<int>& widths, int max_lookup, bool wide_ready, QuoteOf&& quote_of) {
+  FastestRound pick;
+  for (int k = 0; k <= max_lookup; ++k)
+    if (widths[size_t(k)] <= FLYX_MAX_ROWS - 1) pick.offer(k, quote_of(size_t(k)));
+  if (!wide_ready || max_lookup < 0) return pick.index() >= 0 ? pick.index() : max_lookup;
+  if (pick.index() < 0) pick.offer(max_lookup, quote_of(size_t(max_lookup)));  // none narrow: the widest filled
+  for (int k = 0; k <= max_lookup; ++k)
+    if (widths[size_t(k)] > FLYX_MAX_ROWS - 1) pick.offer(k, quote_of(size_t(k)));
+  return pick.index();
+}
+
+// Whether a lookup round is expected to give more tokens a millisecond than the round the controller would launch in
+// its place (its drafter's or plain decoding's): a tie keeps the controller's round.
+inline bool lookup_pays(const RoundQuote& lookup, const RoundQuote& drafted) {
+  FastestRound faster;
+  faster.offer(0, drafted);
+  faster.offer(1, lookup);
+  return faster.index() == 1;
+}
+
+// Whether wider rounds gave at least the tokens a millisecond of the narrower rounds they replaced (each side's
+// tokens and ms, one round's or summed), compared as products so a tie pays; none measured yet (wider.ms <= 0) pays.
+inline bool wider_paid(const RoundQuote& wider, const RoundQuote& narrower) {
+  return wider.ms <= 0 || wider.tokens * narrower.ms >= narrower.tokens * wider.ms;
+}
+
+// Whether the wide lookup rounds read (their tokens and ms, summed) gave fewer tokens a millisecond than full narrow
+// rounds at narrow_ms would have (FLYX_MAX_ROWS tokens each: every draft and the next token); a tie keeps them.
+inline bool wide_lookups_lose(const RoundQuote& wide, double narrow_ms) {
+  FastestRound faster;
+  faster.offer(0, wide);
+  faster.offer(1, {.ms = narrow_ms, .tokens = double(FLYX_MAX_ROWS)});
+  return faster.index() == 1;
+}
+
 // One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis),
 // including exact logical expert IDs when per-expert residency/hotness ranking is active.
 struct LayerResidency2D {

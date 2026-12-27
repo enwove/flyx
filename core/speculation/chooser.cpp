@@ -201,8 +201,6 @@ double RoundChooser::lookup_tokens(size_t k, bool probe) const {
   return tokens;
 }
 
-double RoundChooser::lookup_rate(size_t k) const { return lookup_tokens(k) / lookup_cost(k); }
-
 double RoundChooser::lookup_cost(size_t k) const {
   if (lookup_costs_ && lookup_cost_ && k < lookup_cost_->size()) {
     const double cost = std::max(SpecController::kLeastMs, lookup_costs_->cost(k, context_));
@@ -217,14 +215,14 @@ double RoundChooser::lookup_cost(size_t k) const {
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
 }
 
+plan::RoundQuote RoundChooser::lookup_quote(size_t k) const {
+  return {.ms = lookup_cost(k), .tokens = lookup_tokens(k)};
+}
+
 int RoundChooser::lookup_pick(int max_lookup) const {
-  int pref = -1;
-  for (int k = 0; k <= max_lookup; ++k) {
-    const int w = (*lookup_widths_)[size_t(k)];
-    if (w >= FLYX_MAX_ROWS && !wide_ready()) break;  // widths ascend
-    if (pref < 0 || lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
-  }
-  return pref;
+  // Each width the proposal fills, at its copy's chances and its measured cost.
+  return plan::fastest_lookup(*lookup_widths_, max_lookup, wide_ready(),
+                              [this](size_t k) { return lookup_quote(k); });
 }
 
 int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, double drafted) const {
@@ -264,16 +262,20 @@ int RoundChooser::lookup_due(int max_lookup, bool* probe) const {
   const int look = lookup_pick(max_lookup);
   if (look < 0) return -1;
   const size_t i = static_cast<size_t>(spec_.preview(context_, FLYX_MAX_ROWS - 1, true));
-  const double drafted = spec_.round_tokens(i) / std::max(SpecController::kLeastMs, spec_.cost(i, context_));
-  const double rate = lookup_rate(size_t(look));
+  const auto proposed = lookup_quote(size_t(look)), current = spec_.quote(i, context_);
+  const double rate = proposed.tokens / proposed.ms, drafted = current.tokens / current.ms;
   if (const int trial = lookup_price_probe(look, max_lookup, rate, drafted); trial >= 0) return trial;
-  if (rate > drafted) return look;
+  if (plan::lookup_pays(proposed, current)) return look;
   if (!probe_due_) return -1;
   *probe = true;
   int widest = look;  // the widest narrow width: a copy is put to the test in one round
   for (int k = 0; k <= max_lookup; ++k)
     if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) widest = k;
   return widest;
+}
+
+bool RoundChooser::RunState::pays() const {
+  return plan::wider_paid({.ms = wide_ms, .tokens = wide_tok}, {.ms = alt_ms, .tokens = alt_tok});
 }
 
 double RoundChooser::Priced::unscaled(size_t round, int context) const {
@@ -562,7 +564,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           size_t narrow = 0;
           for (size_t k = 0; k < lookup_widths_->size(); ++k)
             if ((*lookup_widths_)[k] == FLYX_MAX_ROWS - 1) narrow = k;
-          if (wide_tokens_ / wide_ms_ < FLYX_MAX_ROWS / lookup_cost(narrow)) {
+          if (plan::wide_lookups_lose({.ms = wide_ms_, .tokens = wide_tokens_}, lookup_cost(narrow))) {
             wide_need_ = std::min(kWideNeedMost, 2 * wide_need_);
             full_runs_ = 0;
           } else {
@@ -632,7 +634,8 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           rs.wide_ms = decay * rs.wide_ms + wide_cost;
           rs.alt_tok = decay * rs.alt_tok + alt_tok;
           rs.alt_ms = decay * rs.alt_ms + alt_cost;
-          const bool round_paid = wide_tok * alt_cost >= alt_tok * wide_cost;
+          const bool round_paid = plan::wider_paid({.ms = wide_cost, .tokens = wide_tok},
+                                                   {.ms = alt_cost, .tokens = alt_tok});
           if (rs.pays() || round_paid)
             rs.probe = kRunProbe;
           else if (was_backoff_probe)

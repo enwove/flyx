@@ -1103,6 +1103,110 @@ int main() {
               " after none)");
   }
 
+  // Of rounds that give equal tokens a millisecond the controller keeps the first in the rounds' order: plain decoding
+  // before a drafter's round; one bit faster, the drafter's round is taken.
+  {
+    const std::vector<int> widths = {0, 1}, drafters = {-1, 0};
+    std::vector<double> cost = {1.0, 1.0};
+    SpecController c;
+    c.reset(&widths, &drafters, &cost);
+    c.commit(1);
+    c.release(1);
+    cost[1] = c.round_tokens(1);
+    const int tied = c.preview();
+    cost[1] = std::nextafter(cost[1], 0.0);
+    const int faster = c.preview();
+    check(c.retry_credit_ms() == 0 && tied == 0 && faster == 1,
+          "plain decoding and a drafter's round at equal tokens a ms: plain decoding (round " + std::to_string(tied) +
+              "; one bit faster, round " + std::to_string(faster) + ")");
+  }
+  // Two drafters whose estimates give equal tokens a millisecond: the lower drafter, though the moving averages rate
+  // the other higher.
+  {
+    const std::vector<int> widths = {0, 1, 1}, drafters = {-1, 0, 1};
+    std::vector<double> cost = {10.0, 1.0, 1.0};
+    SpecController c;
+    c.reset(&widths, &drafters, &cost);
+    c.commit(1);
+    c.commit(2);
+    c.release(1);
+    c.release(2);
+    for (int i = 0; i < 20; ++i) c.observe(2, 1);
+    check(c.round_tokens(2) > c.round_tokens(1) && c.round_tokens(1, true) == 2.0 && c.round_tokens(2, true) == 2.0,
+          "two drafters' estimates capped at their rounds' tokens, the second's moving average higher");
+    const int tied = c.preview();
+    cost[2] = std::nextafter(1.0, 0.0);
+    const int faster = c.preview();
+    check(tied == 1 && faster == 2, "two drafters at equal tokens a ms: the lower one (round " + std::to_string(tied) +
+                                        "; the other one bit faster, round " + std::to_string(faster) + ")");
+  }
+  // Lookup widths at equal tokens a millisecond: the narrower one.  A lookup round that gives as many as the
+  // controller's round: the controller's.
+  {
+    SharedTokens seen;  // an engine whose lookup drafts showed the prior's hazard (no probe)
+    seen.resize(2);
+    seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);
+    std::vector<int32_t> text = range(1000, 100);
+    append(&text, range(5000, 10));
+    append(&text, range(1000, 40));  // a copy of 40 tokens
+    // The lookup widths offered, their expected tokens and the width preferred (-1: none of them).
+    struct Offered {
+      std::vector<int> widths;
+      std::vector<double> tokens;
+      int preferred = -1;
+    };
+    const auto offered = [&text](RoundChooser& c) {
+      std::vector<RoundCandidate> cands;
+      c.candidates(text, 0, &cands);
+      Offered o;
+      for (const RoundCandidate& r : cands)
+        if (r.choice.lookup) {
+          o.widths.push_back(r.choice.width);
+          o.tokens.push_back(r.expected_tokens);
+          if (r.preferred) o.preferred = r.choice.width;
+        }
+      return o;
+    };
+    {
+      const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup_w = {3, 7};
+      const std::vector<double> cost = {8.0, 10.0};
+      std::vector<double> lookup_ms = {1.0, 1.0};
+      RoundChooser c;
+      c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
+      c.begin(true);
+      const Offered first = offered(c);
+      const bool two = first.widths == lookup_w && first.tokens[0] < first.tokens[1];
+      check(two, "a copy of 40 tokens: lookup rounds of 3 and 7 drafts offered");
+      if (two) {
+        lookup_ms = first.tokens;  // each at exactly 1 token a ms, the controller's rounds below
+        const Offered tied = offered(c);
+        lookup_ms[1] = std::nextafter(first.tokens[1], 0.0);
+        const Offered faster = offered(c);
+        check(tied.tokens == first.tokens && tied.preferred == 3 && faster.preferred == 7,
+              "two lookup widths at equal tokens a ms: the narrower (" + std::to_string(tied.preferred) +
+                  " drafts; the wider one bit faster, " + std::to_string(faster.preferred) + ")");
+      }
+    }
+    {
+      const std::vector<int> widths = {0}, drafters = {-1}, lookup_w = {3};
+      const std::vector<double> cost = {1.0};
+      std::vector<double> lookup_ms = {0.5};
+      RoundChooser c;
+      c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
+      c.begin(true);
+      const Offered first = offered(c);
+      check(first.preferred == 3, "a lookup round cheaper than plain decoding's: taken");
+      if (!first.tokens.empty()) {
+        lookup_ms = first.tokens;  // 1 token a ms, as plain decoding
+        const Offered tied = offered(c);
+        lookup_ms[0] = std::nextafter(first.tokens[0], 0.0);
+        const Offered faster = offered(c);
+        check(tied.widths.empty() && faster.preferred == 3,
+              "a lookup round at the controller's round's tokens a ms does not pay; one bit faster, it does");
+      }
+    }
+  }
+
   // A calibrated tree's trunk is each round's own (tree_chain_rows, at most trunks[i]): its rounds teach the chain only
   // the drafts their trunk held, and the controller prices the tree by how far its trunk reaches.  The drafter's chain
   // of 7 is accepted whole every chain round; its tree of 15's trunk is 2 drafts every tree round, both accepted, and a

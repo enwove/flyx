@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Which round a session launches next: the one place that decides it.
+// Which round a session launches next: the one place that decides it, by
+// core/plan's choices over the rounds it quotes (unified_planner.h).
 //
 // Two sources of drafts: the model's drafters, the drafter and width
 // SpecController picks from measured cost and the acceptance each has had,
@@ -9,11 +10,12 @@
 //
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
-// appears earlier, one round is in flight instead of two.  Apart from probes,
-// a lookup round must pay (lookup_due): what the width it would launch (lookup_pick) is
-// expected to give a millisecond (lookup_rate: at the width's measured cost)
-// against what the round the controller would launch in its place is expected
-// to give (the drafter's or plain decoding's tokens at its cost).
+// appears earlier, one round is in flight instead of two.  Apart from probes, where a lookup
+// round pays (lookup_due: plan::lookup_pays): what the width it would launch
+// (lookup_pick: plan::fastest_lookup) is expected to give a millisecond
+// (lookup_quote: at the width's measured cost) against what the round the
+// controller would launch in its place is expected to give (the drafter's or
+// plain decoding's tokens at its cost; a tie keeps the controller's round).
 // A lookup draft is accepted where the copy it continues goes on.  Two things
 // say how likely that is (kept()): the copy's length at the draft (LookupDrafter::
 // copied() at the proposal, one more for each draft before it: a copy that has
@@ -311,8 +313,8 @@ class RoundChooser {
   // Wide lookup rounds (lookup widths past FLYX_MAX_ROWS - 1, as YASAKANI's wide copy passes): taken after
   // wide_need_ lookup rounds of FLYX_MAX_ROWS - 1 drafts in a row were accepted whole (full_runs_); every
   // kWideJudge wide rounds (or at one not accepted whole) their tokens a millisecond, by the rounds' measured costs,
-  // are held against a full round of FLYX_MAX_ROWS - 1: short of it, back to those rounds and wide_need_ doubles (up
-  // to kWideNeedMost), else it is kWideNeed again.
+  // are held against a full round of FLYX_MAX_ROWS - 1 (plan::wide_lookups_lose): short of it, back to those rounds
+  // and wide_need_ doubles (up to kWideNeedMost), else it is kWideNeed again.
   static constexpr int kWideNeed = 2, kWideNeedMost = 16, kWideJudge = 4;
   bool wide_ok_ = false;         // this reply may take wide rounds (no penalty, relaxed acceptance or grammar)
   int full_runs_ = 0, wide_need_ = kWideNeed, wide_rounds_ = 0;
@@ -362,13 +364,14 @@ class RoundChooser {
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   // The tokens a lookup round of width k of the current proposal is expected to give, each draft accepted with the
-  // chance at its copy's length (kept()); probe: as a copy that has gone on (LookupDrafter::kCopyMost).  What
-  // lookup_rate divides by the cost, and what candidates() rates its lookup rounds by.
+  // chance at its copy's length (kept()); probe: as a copy that has gone on (LookupDrafter::kCopyMost).  The
+  // tokens of lookup_quote, and what candidates() rates its lookup rounds by.
   double lookup_tokens(size_t k, bool probe = false) const;
-  double lookup_rate(size_t k) const;  // expected tokens a millisecond of lookup width k
+  plan::RoundQuote lookup_quote(size_t k) const;  // lookup width k: its cost (lookup_cost), tokens (lookup_tokens)
   // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
-  // expected to give more once wide rounds are ready (wide_ready).
+  // expected to give more once wide rounds are ready (wide_ready): plan::fastest_lookup over lookup_quote,
+  // which states the ties.
   int lookup_pick(int max_lookup) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
@@ -389,10 +392,10 @@ class RoundChooser {
   // Only while it pays: every wider round of a drafter (past its run width) is held against the run-width round it
   // replaced, as if that round had kept the same first drafts (its tokens min(accepted, run width) + 1, at its cost),
   // over the last ten or so such rounds of the reply (aged across skipped runs so regime flips recover on a single
-  // winning probe); wider rounds that give fewer tokens a millisecond stop it (prose and lists on the 27B, where a
-  // near-whole chain of 7 says little of the drafts past it), backing off exponentially from kRunProbe up to
-  // kRunProbeMax (one probe in flight at a time) on consecutive losing probes and resetting immediately if a probe pays
-  // or a new reply begins.
+  // winning probe); wider rounds that give fewer tokens a millisecond (plan::wider_paid) stop it (prose and lists
+  // on the 27B, where a near-whole chain of 7 says little of the drafts past it), backing off exponentially from
+  // kRunProbe up to kRunProbeMax (one probe in flight at a time) on consecutive losing probes and resetting immediately
+  // if a probe pays or a new reply begins.
   static constexpr double kRunDecay = 0.9;
   struct RunState {
     double wide_tok = 0, wide_ms = 0, alt_tok = 0, alt_ms = 0;
@@ -400,7 +403,7 @@ class RoundChooser {
     int probe = kRunProbe;    // current re-probe interval while !pays() (kRunProbe..kRunProbeMax)
     int probe_gap = 0;        // skipped runs accumulated before the in-flight backoff probe
     int probe_in_flight = 0;  // wider-chain probes committed while !pays() and not yet read
-    bool pays() const { return wide_ms <= 0 || wide_tok * alt_ms >= alt_tok * wide_ms; }
+    bool pays() const;  // plan::wider_paid: the wider rounds against those they replaced
     bool probe_due() const { return probe_in_flight == 0 && skips >= probe; }
     bool can_widen() const { return pays() || probe_due(); }
   };

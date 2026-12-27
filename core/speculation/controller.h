@@ -13,6 +13,10 @@
 
 namespace flyx {
 
+namespace plan {
+struct RoundQuote;  // core/plan/unified_planner.h
+}
+
 // What an engine's sessions' trees gave a round, by round (the counts kept kKeep a round): what a tree's branches added
 // past its trunk, and by the trunk's accepted drafts k how far its trunk reached and what its branches added there,
 // the means every reply's estimate of the tree starts from (a session's first reply too); how many of its drafter's
@@ -141,14 +145,14 @@ class RoundCostModel {
 };
 
 // Chooses the next round among plain decoding and every drafter's widths
-// by expected tokens per millisecond at the context the round runs at.
+// by plan::FastestRound over the quotes, in order of decreasing expected tokens per millisecond at the context the round runs at.
 // A RoundCostModel prices the round there when reset() is given one.
 // Otherwise the controller uses the fixed load price.
 //   * plain decoding or a drafted round, by each drafter's per-position
 //     acceptance as a moving average (with one drafter, the whole choice), which starts from what the engine's
 //     sessions' rounds accepted there (SharedTokens), and no lower than a guess that has a new session draft first;
 //   * drafted, the drafter: the one whose best round its drafter estimate
-//     rates highest, at its best width by the moving average.  Per position,
+//     rates highest (of equal rates the lower drafter), at its best width by the moving average.  Per position,
 //     the drafter estimate's posterior mean m_i = (kPrior * min(prior_i, m_{i-1}) + hits_i) / n_i,
 //     n_i = kPrior + rounds_i (capping the prior at the preceding position's mean so unobserved tails after an early
 //     rejection stay bounded), its counts kept kKeepCounts a round it drafts and forgotten kForget a round it does
@@ -267,6 +271,9 @@ class SpecController {
   // least (the rates divide by it).
   static constexpr double kLeastMs = 1e-3;
   double cost(size_t round, int context) const;
+  // Round i at a context of `context` tokens: its cost (cost()) and the tokens it is expected to give (round_tokens),
+  // what each choice by tokens a millisecond weighs it by (plan::FastestRound).
+  plan::RoundQuote quote(size_t round, int context, bool drafter_estimate = false) const;
   // Round i is a tree round (such a round runs alone: launch_batch).
   bool is_tree(size_t round) const { return tree(round); }
   double retry_credit_ms() const { return retry_ms_; }  // diagnostic trace
@@ -282,7 +289,8 @@ class SpecController {
   // preceding position's posterior mean `prev_m` so unobserved tails after an early rejection stay bounded.
   void posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const;
   // The round with the most expected tokens per ms among drafter's (kAnyDrafter: every drafter's; with_plain: and
-  // plain decoding's), of max_width drafts at most, a tree only when allow_trees.
+  // plain decoding's), of max_width drafts at most, a tree only when allow_trees: plan::FastestRound over their quotes
+  // in the rounds' order, so of equal rates the lower index.
   int best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width = kAnyWidth,
                  bool allow_trees = true) const;
   int retry_round(size_t plain, int context, int max_width, bool allow_trees) const;
