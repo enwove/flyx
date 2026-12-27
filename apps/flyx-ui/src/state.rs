@@ -365,8 +365,9 @@ pub struct RequestsPageState {
 pub enum LogLevelFilter {
     #[default]
     All,
-    Error,
+    Info,
     Warn,
+    Error,
 }
 
 #[derive(Debug)]
@@ -379,7 +380,6 @@ pub struct LogsPageState {
     pub level_filter: LogLevelFilter,
     pub search: String,
     pub paused: bool,
-    pub stick_to_end: bool,
 }
 
 impl Default for LogsPageState {
@@ -393,7 +393,6 @@ impl Default for LogsPageState {
             level_filter: LogLevelFilter::All,
             search: String::new(),
             paused: false,
-            stick_to_end: true,
         }
     }
 }

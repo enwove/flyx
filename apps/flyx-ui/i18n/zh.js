@@ -52,6 +52,12 @@ export default {
     "from the cache": "来自缓存",
     "Parameters": "参数",
     "Memory plan": "内存规划",
+    "Pause": "暂停",
+    "Resume": "继续",
+    "Paused": "已暂停",
+    "Clear": "清空",
+    "Log saved": "日志已保存",
+    "The log was not saved": "日志保存失败",
 
     // Shared.
     "Server settings": "服务器设置",

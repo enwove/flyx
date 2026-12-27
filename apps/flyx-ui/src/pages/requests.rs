@@ -7,7 +7,7 @@ use crate::api::types::{
     EnginePhase, RecentPlanInfo, RecentRequest, RequestLogEntry, TelemetrySnapshot,
 };
 use crate::api::worker::{RequestLogPollState, WorkerCommand};
-use crate::components::kit::{Tone, badge, dot, figures, on_well, panel, snippet};
+use crate::components::kit::{Tone, badge, dot, figures, note, on_well, panel, snippet};
 use crate::components::markdown_view::render_assistant_markdown;
 use crate::format::{clock_hms, fmt_num, fmt_u64, secs};
 use crate::i18n::{Lang, t, t_err};
@@ -735,11 +735,8 @@ pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
         let filters = (&mut state.requests.search, &mut state.requests.api_filter);
         render_toolbar(ui, lang, filters, &count, &mut asked);
         rule(ui, p.border);
-        if let Some(note) = state.requests.poll_state.as_ref().and_then(poll_note) {
-            ui.row().w_fill().px(24).pt(14).gap(8).items_center().children(|ui| {
-                ui.icon(IconName::Info).size(15).text_color(p.faint);
-                ui.text(t(lang, note)).text_size(12.5).muted().w_fill();
-            });
+        if let Some(why) = state.requests.poll_state.as_ref().and_then(poll_note) {
+            note(ui, &t(lang, why));
         }
 
         let table = Table { lang, entries: &entries, recent, has_log, shown: &shown, live, position };

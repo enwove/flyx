@@ -52,6 +52,12 @@ export default {
     "from the cache": "de la caché",
     "Parameters": "Parámetros",
     "Memory plan": "Plan de memoria",
+    "Pause": "Pausar",
+    "Resume": "Reanudar",
+    "Paused": "En pausa",
+    "Clear": "Vaciar",
+    "Log saved": "Registro guardado",
+    "The log was not saved": "No se guardó el registro",
 
     // Shared.
     "Server settings": "Configuración del servidor",

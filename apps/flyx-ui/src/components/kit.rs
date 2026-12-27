@@ -138,6 +138,15 @@ pub fn link(ui: &mut Ui<'_>, label: &str) -> bool {
         .children(|ui| ui.with_theme(theme, |ui| ui.button(label).link().small().clicked()))
 }
 
+/// A quiet line under a panel's toolbar: why what follows is not the whole of it.
+pub fn note(ui: &mut Ui<'_>, text: &str) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row().w_fill().px(24).pt(14).gap(8).items_center().children(|ui| {
+        ui.icon(IconName::Info).size(15).text_color(p.faint);
+        ui.text(text).text_size(12.5).muted().w_fill();
+    });
+}
+
 /// Shows segmented controls inside `f` on a well, their chosen segment raised in both themes.
 pub fn on_well<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     let p = FlyxPalette::from_ui(ui);

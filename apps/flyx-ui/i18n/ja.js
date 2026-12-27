@@ -52,6 +52,12 @@ export default {
     "from the cache": "キャッシュから",
     "Parameters": "パラメーター",
     "Memory plan": "メモリ計画",
+    "Pause": "一時停止",
+    "Resume": "再開",
+    "Paused": "一時停止中",
+    "Clear": "クリア",
+    "Log saved": "ログを保存しました",
+    "The log was not saved": "ログを保存できませんでした",
 
     // Shared.
     "Server settings": "サーバー設定",

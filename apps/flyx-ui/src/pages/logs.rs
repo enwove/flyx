@@ -1,24 +1,18 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
-//! Full-height live system log viewer (`GET /v1/logs?after=SEQ&limit=2000`)
-//! with client-side level classification, source extraction, virtualized
-//! auto-scrolling list, pause/resume, copy visible, export, and clear controls.
+//! The Logs page: what the server writes to standard error (`GET /v1/logs`), following the
+//! newest line.
 
 use crate::api::types::SystemLogLine;
 use crate::api::worker::WorkerCommand;
+use crate::components::kit::{note, on_well, panel};
 use crate::format::{clock_hms, fmt_u64};
-use crate::i18n::{t, t_err};
-use crate::state::{AppState, LogLevelFilter};
+use crate::i18n::{Lang, t, t_err};
+use crate::state::{AppState, LogLevelFilter, LogsPageState};
 use crate::theme::FlyxPalette;
-use cpui::{FileDialog, IconName, Ui};
-use std::cell::Cell;
+use cpui::{Align, FileDialog, IconName, Ui};
 
 const LOGS_SAVE_DIALOG_KEY: &str = "flyx-logs-save";
-
-thread_local! {
-    /// Distinguishes `Info`-only filtering while preserving `AppState::logs.level_filter`.
-    static INFO_ONLY_FILTER: Cell<bool> = const { Cell::new(false) };
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -37,57 +31,13 @@ impl LogLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LevelChoice {
-    #[default]
-    All,
-    Info,
-    Warn,
-    Error,
-}
-
-impl LevelChoice {
+impl LogLevelFilter {
     pub fn matches(self, level: LogLevel) -> bool {
         match self {
             Self::All => true,
             Self::Info => level == LogLevel::Info,
             Self::Warn => level == LogLevel::Warn,
             Self::Error => level == LogLevel::Error,
-        }
-    }
-
-    fn from_state(filter: LogLevelFilter, info_only: bool) -> Self {
-        match filter {
-            LogLevelFilter::Error => Self::Error,
-            LogLevelFilter::Warn => Self::Warn,
-            LogLevelFilter::All => {
-                if info_only {
-                    Self::Info
-                } else {
-                    Self::All
-                }
-            }
-        }
-    }
-
-    fn write_to_state(self, filter: &mut LogLevelFilter) {
-        match self {
-            Self::All => {
-                *filter = LogLevelFilter::All;
-                INFO_ONLY_FILTER.with(|c| c.set(false));
-            }
-            Self::Info => {
-                *filter = LogLevelFilter::All;
-                INFO_ONLY_FILTER.with(|c| c.set(true));
-            }
-            Self::Warn => {
-                *filter = LogLevelFilter::Warn;
-                INFO_ONLY_FILTER.with(|c| c.set(false));
-            }
-            Self::Error => {
-                *filter = LogLevelFilter::Error;
-                INFO_ONLY_FILTER.with(|c| c.set(false));
-            }
         }
     }
 }
@@ -157,7 +107,7 @@ pub fn parse_log_source(text: &str) -> (&str, &str) {
 /// Filters log lines by severity choice and case-insensitive substring query.
 pub fn filter_log_indices(
     entries: &[SystemLogLine],
-    level: LevelChoice,
+    level: LogLevelFilter,
     query: &str,
 ) -> Vec<usize> {
     let q = query.trim().to_ascii_lowercase();
@@ -165,7 +115,7 @@ pub fn filter_log_indices(
         .iter()
         .enumerate()
         .filter(|(_, line)| {
-            if !level.matches(infer_log_level(&line.text)) {
+            if level != LogLevelFilter::All && !level.matches(infer_log_level(&line.text)) {
                 return false;
             }
             if !q.is_empty() && !line.text.to_ascii_lowercase().contains(&q) {
@@ -194,408 +144,211 @@ pub fn format_visible_logs(entries: &[SystemLogLine], indices: &[usize]) -> Stri
     out
 }
 
+/// What the toolbar was asked for.
+#[derive(Default)]
+struct Asked {
+    copy: bool,
+    save: bool,
+    clear: bool,
+    refresh: bool,
+}
+
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
-    let palette = FlyxPalette::from_ui(ui);
     let lang = state.lang;
+    let p = FlyxPalette::from_ui(ui);
+    let shown = filter_log_indices(&state.logs.entries, state.logs.level_filter, &state.logs.search);
+    save_chosen(ui, state, &shown);
 
-    let info_only = INFO_ONLY_FILTER.with(Cell::get);
-    let mut level_choice = LevelChoice::from_state(state.logs.level_filter, info_only);
-    let filtered = filter_log_indices(&state.logs.entries, level_choice, &state.logs.search);
+    let mut asked = Asked::default();
+    panel(ui).fill().children(|ui| {
+        render_toolbar(ui, lang, &mut state.logs, shown.len(), &mut asked);
+        ui.column().w_fill().h(1).bg(p.border).children(|_| {});
 
-    // Handle pending file-save dialog result (clone path before mutating UI)
-    if let Some(save_path) = ui
-        .file_dialog_result(LOGS_SAVE_DIALOG_KEY)
-        .and_then(|paths| paths.first())
-        .cloned()
-    {
-        let payload = format_visible_logs(&state.logs.entries, &filtered);
-        match std::fs::write(&save_path, payload) {
-            Ok(()) => {
-                ui.toast(t(lang, "Saved log file"))
-                    .description(save_path.display().to_string())
-                    .success();
-            }
-            Err(err) => {
-                ui.toast(t(lang, "Failed to save log"))
-                    .description(err.to_string())
-                    .danger();
-            }
-        }
-    }
-
-    let mut clear_requested = false;
-    let mut resume_requested = false;
-    let mut refresh_requested = false;
-    let mut copy_requested = false;
-    let mut save_requested = false;
-
-    let total_count = state.logs.entries.len();
-    let shown_count = filtered.len();
-
-    let banner_msg: Option<(bool, String)> = if let Some((status, ref msg)) = state.logs.error {
-        let text = match status {
-            401 | 403 => t(
+        let logs = &state.logs;
+        let said = match &logs.error {
+            Some((401 | 403, _)) => Some(t(
                 lang,
                 "The log is for this machine, with --api-key, or with --no-auth on a trusted LAN.",
-            )
-            .into_owned(),
-            404 => t(lang, "This server keeps no system log.").into_owned(),
-            _ => t_err(lang, msg),
-        };
-        Some((true, text))
-    } else if !state.logs.enabled {
-        Some((
-            false,
-            t(
+            )),
+            Some((404, _)) => Some(t(lang, "This server keeps no system log.")),
+            Some((_, error)) => Some(t_err(lang, error).into()),
+            None if !logs.enabled => Some(t(
                 lang,
                 "The system log is off: flyx serve was started with --no-system-log.",
-            )
-            .into_owned(),
-        ))
-    } else if state.logs.missed > 0 {
-        Some((
-            false,
-            t(
-                lang,
-                "Older lines were dropped: the server keeps the last 2,000.",
-            )
-            .into_owned(),
-        ))
-    } else {
-        None
-    };
-
-    ui.column().fill().gap(10).children(|ui| {
-        // Top toolbar
-        ui.row()
-            .w_fill()
-            .px(14)
-            .py(10)
-            .gap(8)
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .flex_wrap()
-            .items_center()
-            .children(|ui| {
-                ui.heading(t(lang, "Logs"));
-
-                // Level filter pills: All / Info / Warn / Error
-                ui.segmented(&mut level_choice).small().children(|g| {
-                    g.item(LevelChoice::All, t(lang, "All"));
-                    g.item(LevelChoice::Info, t(lang, "Info"));
-                    g.item(LevelChoice::Warn, t(lang, "Warn"));
-                    g.item(LevelChoice::Error, t(lang, "Error"));
-                });
-
-                // Search input
-                ui.text_input(&mut state.logs.search)
-                    .placeholder(t(lang, "Filter the log"))
-                    .icon(IconName::Search)
-                    .clearable()
-                    .small()
-                    .w(210);
-
-                ui.spacer();
-
-                // Line count
-                let count_label = if shown_count == total_count {
-                    format!("{} {}", fmt_u64(shown_count as u64), t(lang, "lines"))
-                } else {
-                    format!(
-                        "{} / {} {}",
-                        fmt_u64(shown_count as u64),
-                        fmt_u64(total_count as u64),
-                        t(lang, "lines")
-                    )
-                };
-                ui.text(count_label)
-                    .text_sm()
-                    .mono()
-                    .muted()
-                    .tooltip(t(
-                        lang,
-                        "Lines shown. The server keeps the last 2,000 lines, in memory.",
-                    ));
-
-                // Pause / Resume auto-refresh toggle
-                let pause_btn = if state.logs.paused {
-                    ui.button(t(lang, "Resume"))
-                        .primary()
-                        .small()
-                        .icon(IconName::Play)
-                } else {
-                    ui.button(t(lang, "Pause"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Pause)
-                };
-                if pause_btn.clicked() {
-                    if state.logs.paused {
-                        resume_requested = true;
-                        refresh_requested = true;
-                    } else {
-                        state.logs.paused = true;
-                    }
-                }
-
-                // Auto-scroll (stick_to_end) toggle
-                ui.toggle(&mut state.logs.stick_to_end, t(lang, "Auto-scroll"))
-                    .outline()
-                    .small()
-                    .icon(IconName::ArrowDown);
-
-                // Copy visible
-                if ui
-                    .button(t(lang, "Copy visible"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Copy)
-                    .disabled(filtered.is_empty())
-                    .clicked()
-                {
-                    copy_requested = true;
-                }
-
-                // Export .log
-                if ui
-                    .button(t(lang, "Download"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Download)
-                    .icon_only()
-                    .tooltip(t(lang, "Download visible lines (.log)"))
-                    .disabled(filtered.is_empty())
-                    .clicked()
-                {
-                    save_requested = true;
-                }
-
-                // Clear view
-                if ui
-                    .button(t(lang, "Clear view"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Trash)
-                    .disabled(state.logs.entries.is_empty())
-                    .clicked()
-                {
-                    clear_requested = true;
-                }
-
-                // Refresh
-                if ui
-                    .button(t(lang, "Refresh"))
-                    .outline()
-                    .small()
-                    .icon(IconName::Refresh)
-                    .icon_only()
-                    .tooltip(t(lang, "Refresh logs"))
-                    .clicked()
-                {
-                    refresh_requested = true;
+            )),
+            None => None,
+        };
+        if shown.is_empty() {
+            let nothing = if logs.entries.is_empty() { "Nothing logged yet." } else { "Nothing matches." };
+            ui.column().fill().center().px(24).gap(14).children(|ui| {
+                let text = said.clone().unwrap_or_else(|| t(lang, nothing));
+                ui.text(text).text_size(13).muted().text_align(Align::Center);
+                if logs.error.is_some() {
+                    asked.refresh |= ui.button(t(lang, "Retry")).outline().small().clicked();
                 }
             });
-
-        // Diagnostic / paused notices
-        if let Some((is_err, text)) = banner_msg {
-            if is_err {
-                ui.alert(text).danger();
-            } else {
-                ui.alert(text).warning();
-            }
+            return;
         }
-        if state.logs.paused {
-            let buffered = state.logs.paused_buffer.len();
-            let paused_msg = if buffered > 0 {
-                format!(
-                    "{} ({} {})",
-                    t(
-                        lang,
-                        "Log streaming is paused. Click Resume to append incoming server lines.",
-                    ),
-                    fmt_u64(buffered as u64),
-                    t(lang, "buffered")
-                )
-            } else {
-                t(
-                    lang,
-                    "Log streaming is paused. Click Resume to append incoming server lines.",
-                )
-                .into_owned()
-            };
-            ui.alert(paused_msg).primary();
+        let dropped = "Older lines were dropped: the server keeps the last 2,000.";
+        if let Some(said) = said.or_else(|| (logs.missed > 0).then(|| t(lang, dropped))) {
+            note(ui, &said);
         }
-
-        // Full-height log console panel
-        ui.column()
-            .fill()
-            .bg(palette.surface)
-            .border(1, palette.border)
-            .rounded(8)
-            .overflow_hidden()
-            .children(|ui| {
-                // Table header
-                ui.row()
-                    .w_fill()
-                    .px(12)
-                    .py(7)
-                    .gap(10)
-                    .bg(palette.surface_2)
-                    .items_center()
-                    .children(|ui| {
-                        ui.text(t(lang, "Time")).text_sm().font_medium().muted().w(74);
-                        ui.text(t(lang, "Level")).text_sm().font_medium().muted().w(66);
-                        ui.text(t(lang, "Source")).text_sm().font_medium().muted().w(82);
-                        ui.text(t(lang, "Message"))
-                            .text_sm()
-                            .font_medium()
-                            .muted()
-                            .w_fill();
-                    });
-                ui.separator();
-
-                if filtered.is_empty() {
-                    ui.column().fill().center().p(28).children(|ui| {
-                        let empty_msg = if state.logs.entries.is_empty() {
-                            t(lang, "Nothing logged yet.")
-                        } else {
-                            t(lang, "Nothing matches.")
-                        };
-                        ui.empty(empty_msg).icon(IconName::Terminal);
-                    });
-                    return;
-                }
-
-                // Virtualized full-height monospace viewer with stick_to_end support
-                let entries = &state.logs.entries;
-                let mut list = ui.list(filtered.len()).estimated_row_height(26.0).fill();
-                if state.logs.stick_to_end {
-                    list = list.stick_to_end();
-                }
-                list.row_key(|row| entries[filtered[row]].seq)
-                    .show(|ui, row| {
-                        let line = &entries[filtered[row]];
-                        let lv = infer_log_level(&line.text);
-                        let (src, body) = parse_log_source(&line.text);
-
-                        let (row_bg, pill_bg, pill_fg, msg_col) = match lv {
-                            LogLevel::Error => (
-                                palette.error_row_bg(),
-                                palette.bad_bg(),
-                                palette.bad,
-                                palette.bad,
-                            ),
-                            LogLevel::Warn => (
-                                palette.warn_tone.alpha(0.04),
-                                palette.warn_bg(),
-                                palette.warn,
-                                palette.text,
-                            ),
-                            LogLevel::Info => (
-                                palette.surface,
-                                palette.surface_2,
-                                palette.accent,
-                                palette.text,
-                            ),
-                        };
-
-                        ui.column().w_fill().bg(row_bg).children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .px(12)
-                                .py(4)
-                                .gap(10)
-                                .items_start()
-                                .hover(|s| s.bg(palette.surface_2.alpha(0.55)))
-                                .children(|ui| {
-                                    // Timestamp (muted monospace)
-                                    ui.text(clock_hms(line.t))
-                                        .mono()
-                                        .text_size(11.5)
-                                        .text_color(palette.faint)
-                                        .w(74);
-
-                                    // Level badge
-                                    ui.row().w(66).items_center().children(|ui| {
-                                        ui.row()
-                                            .px(6)
-                                            .py(1)
-                                            .bg(pill_bg)
-                                            .rounded(3)
-                                            .children(|ui| {
-                                                ui.text(lv.pill_label())
-                                                    .mono()
-                                                    .text_size(10.5)
-                                                    .font_semibold()
-                                                    .text_color(pill_fg);
-                                            });
-                                    });
-
-                                    // Source
-                                    ui.text(src)
-                                        .mono()
-                                        .text_size(11.5)
-                                        .muted()
-                                        .truncate()
-                                        .w(82);
-
-                                    // Message with dimmed " | " field separators
-                                    ui.column().w_fill().children(|ui| {
-                                        ui.rich_text::<()>(|rt| {
-                                            for (i, seg) in body.split(" | ").enumerate() {
-                                                if i > 0 {
-                                                    rt.text("  |  ")
-                                                        .mono()
-                                                        .text_color(palette.faint);
-                                                }
-                                                rt.text(seg).mono().text_color(msg_col);
-                                            }
-                                        })
-                                        .text_size(12.0)
-                                        .w_fill()
-                                        .selectable();
-                                    });
-                                });
-                            ui.separator();
-                        });
-                    });
-            });
+        render_lines(ui, lang, &logs.entries, &shown);
     });
 
-    level_choice.write_to_state(&mut state.logs.level_filter);
-
-    if copy_requested {
-        let text = format_visible_logs(&state.logs.entries, &filtered);
-        ui.copy_text(&text);
-        ui.toast(format!(
-            "{} ({} {})",
-            t(lang, "Copied"),
-            fmt_u64(filtered.len() as u64),
-            t(lang, "lines")
-        ));
+    if asked.copy {
+        ui.copy_text(format_visible_logs(&state.logs.entries, &shown));
+        ui.toast(t(lang, "Copied"));
     }
-    if save_requested {
-        ui.show_file_dialog(
-            LOGS_SAVE_DIALOG_KEY,
-            FileDialog::save_file()
-                .title("Save FLYX logs")
-                .file_name("flyx.log")
-                .filter("Log files", &["log", "txt"]),
-        );
+    if asked.save {
+        let file = FileDialog::save_file().title(&*t(lang, "Download")).file_name("flyx.log");
+        ui.show_file_dialog(LOGS_SAVE_DIALOG_KEY, file.filter("*.log", &["log", "txt"]));
     }
-    if resume_requested {
-        state.logs.resume();
-    }
-    if clear_requested {
+    if asked.clear {
         state.logs.entries.clear();
         state.logs.paused_buffer.clear();
         state.logs.missed = 0;
-        ui.toast(t(lang, "Cleared log view"));
     }
-    if refresh_requested {
+    if asked.refresh {
         state.send_cmd(WorkerCommand::NudgeTelemetry);
     }
+}
+
+/// Writes the lines shown to the file picked in the dialog that [`Asked::save`] opened.
+fn save_chosen(ui: &mut Ui<'_>, state: &AppState, shown: &[usize]) {
+    let picked = ui.file_dialog_result(LOGS_SAVE_DIALOG_KEY).and_then(|paths| paths.first());
+    let Some(path) = picked.cloned() else { return };
+    match std::fs::write(&path, format_visible_logs(&state.logs.entries, shown)) {
+        Ok(()) => {
+            ui.toast(t(state.lang, "Log saved")).description(path.display().to_string()).success();
+        }
+        Err(error) => {
+            ui.toast(t(state.lang, "The log was not saved")).description(error.to_string()).danger();
+        }
+    }
+}
+
+fn render_toolbar(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    logs: &mut LogsPageState,
+    shown: usize,
+    asked: &mut Asked,
+) {
+    let p = FlyxPalette::from_ui(ui);
+    let width = ui.available_width();
+    ui.row().w_fill().pl(24).pr(18).h(56).gap(10).items_center().children(|ui| {
+        ui.text_input(&mut logs.search)
+            .placeholder(t(lang, "Filter the log"))
+            .icon(IconName::Search)
+            .clearable()
+            .small()
+            .w((width - 480.0).clamp(140.0, 280.0));
+        on_well(ui, |ui| {
+            ui.segmented(&mut logs.level_filter).small().children(|g| {
+                g.item(LogLevelFilter::All, t(lang, "All"));
+                g.item(LogLevelFilter::Info, t(lang, "Info"));
+                g.item(LogLevelFilter::Warn, t(lang, "Warnings"));
+                g.item(LogLevelFilter::Error, t(lang, "Errors"));
+            });
+        });
+        ui.spacer();
+        if logs.paused {
+            let held = logs.paused_buffer.len();
+            let held = if held > 0 { format!(" · +{}", fmt_u64(held as u64)) } else { String::new() };
+            let text = format!("{}{held}", t(lang, "Paused"));
+            ui.text(text).text_size(12.5).text_color(p.warn).tabular_nums(true);
+        } else if width >= 720.0 {
+            let total = logs.entries.len();
+            let of = if shown == total { String::new() } else { format!(" / {}", fmt_u64(total as u64)) };
+            let count = format!("{}{of} {}", fmt_u64(shown as u64), t(lang, "lines"));
+            ui.text(count).text_size(12.5).muted().tabular_nums(true).tooltip(t(
+                lang,
+                "Lines shown. The server keeps the last 2,000 lines, in memory.",
+            ));
+        }
+        ui.row().gap(2).items_center().children(|ui| {
+            let tool = |ui: &mut Ui<'_>, icon, label: &str, empty: bool| {
+                let button = ui.button(t(lang, label)).ghost().small().icon(icon).icon_only();
+                button.tooltip(t(lang, label)).disabled(empty).clicked()
+            };
+            if logs.paused {
+                if tool(ui, IconName::Play, "Resume", false) {
+                    logs.resume();
+                    asked.refresh = true;
+                }
+            } else {
+                logs.paused = tool(ui, IconName::Pause, "Pause", false);
+            }
+            asked.copy = tool(ui, IconName::Copy, "Copy", shown == 0);
+            asked.save = tool(ui, IconName::Download, "Download", shown == 0);
+            asked.clear = tool(ui, IconName::Trash, "Clear", logs.entries.is_empty());
+        });
+    });
+}
+
+const COLUMNS: [(&str, f32); 3] = [("Time", 68.0), ("Level", 64.0), ("Source", 72.0)];
+
+fn render_lines(ui: &mut Ui<'_>, lang: Lang, entries: &[SystemLogLine], shown: &[usize]) {
+    let p = FlyxPalette::from_ui(ui);
+    ui.row().w_fill().px(24).h(36).gap(16).items_center().children(|ui| {
+        for (name, width) in COLUMNS {
+            ui.text(t(lang, name)).text_size(12).text_color(p.faint).w(width).truncate();
+        }
+        ui.text(t(lang, "Message")).text_size(12).text_color(p.faint);
+    });
+    ui.column().w_fill().px(24).children(|ui| {
+        ui.column().w_fill().h(1).bg(p.border).children(|_| {});
+    });
+    ui.stack().fill().children(|ui| {
+        // At its end the list follows the newest line; scrolled up, it stays where the reader is.
+        let list = ui.list(shown.len()).estimated_row_height(24).fill().stick_to_end();
+        let list = list.row_key(|row| entries[shown[row]].seq).show(|ui, row| {
+            render_line(ui, lang, &entries[shown[row]]);
+            if row + 1 == shown.len() {
+                ui.column().h(12).children(|_| {});
+            }
+        });
+        if !ui.is_scrolled_to_end(&list) {
+            ui.row().self_end().justify_self_center().pb(16).children(|ui| {
+                let follow = ui.button(t(lang, "Follow")).outline().small();
+                if follow.icon(IconName::ArrowDown).clicked() {
+                    ui.scroll_to_end(&list);
+                }
+            });
+        }
+    });
+}
+
+fn render_line(ui: &mut Ui<'_>, lang: Lang, line: &SystemLogLine) {
+    let p = FlyxPalette::from_ui(ui);
+    let (word, ink) = match infer_log_level(&line.text) {
+        LogLevel::Info => ("Info", p.faint),
+        LogLevel::Warn => ("Warning", p.warn),
+        LogLevel::Error => ("Error", p.bad),
+    };
+    let (source, body) = parse_log_source(&line.text);
+    // A line that starts with its level says it once.
+    let source = if source.eq_ignore_ascii_case(word) { "" } else { source };
+    ui.row().w_fill().px(24).py(2).gap(16).items_start().hover(|s| s.bg(p.bg)).children(|ui| {
+        let [(_, time), (_, level), (_, from)] = COLUMNS;
+        let cell = |ui: &mut Ui<'_>, text: &str, width: f32, ink| {
+            ui.text(text).mono().text_size(12).line_height(20).text_color(ink).w(width).truncate();
+        };
+        cell(ui, &clock_hms(line.t), time, p.faint);
+        ui.text(t(lang, word)).text_size(12).line_height(20).text_color(ink).w(level).truncate();
+        cell(ui, source, from, p.muted);
+        // The engine's summaries are fields joined by " | ".
+        let message = ui.rich_text::<()>(|rt| {
+            for (i, field) in body.split(" | ").enumerate() {
+                if i > 0 {
+                    rt.text("  |  ").mono().text_color(p.faint);
+                }
+                rt.text(field).mono();
+            }
+        });
+        message.text_size(12).line_height(20).w_fill().selectable();
+    });
 }
 
 #[cfg(test)]
@@ -666,12 +419,12 @@ mod tests {
             mk_line(4, 103.0, "flyx: req=7 | decode=185.0 tok/s"),
         ];
 
-        assert_eq!(filter_log_indices(&lines, LevelChoice::All, ""), vec![0, 1, 2, 3]);
-        assert_eq!(filter_log_indices(&lines, LevelChoice::Info, ""), vec![0, 3]);
-        assert_eq!(filter_log_indices(&lines, LevelChoice::Warn, ""), vec![1]);
-        assert_eq!(filter_log_indices(&lines, LevelChoice::Error, ""), vec![2]);
-        assert_eq!(filter_log_indices(&lines, LevelChoice::All, "kv cache"), vec![2]);
-        assert_eq!(filter_log_indices(&lines, LevelChoice::Info, "185.0"), vec![3]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::All, ""), vec![0, 1, 2, 3]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::Info, ""), vec![0, 3]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::Warn, ""), vec![1]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::Error, ""), vec![2]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::All, "kv cache"), vec![2]);
+        assert_eq!(filter_log_indices(&lines, LogLevelFilter::Info, "185.0"), vec![3]);
 
         let formatted = format_visible_logs(&lines, &[1, 2]);
         assert!(formatted.contains("[WARN] flyx: WARN low host RAM"));

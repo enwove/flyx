@@ -52,6 +52,12 @@ export default {
     "from the cache": "캐시에서",
     "Parameters": "매개변수",
     "Memory plan": "메모리 계획",
+    "Pause": "일시 정지",
+    "Resume": "다시 시작",
+    "Paused": "일시 정지됨",
+    "Clear": "지우기",
+    "Log saved": "로그를 저장했습니다",
+    "The log was not saved": "로그를 저장하지 못했습니다",
 
     // Shared.
     "Server settings": "서버 설정",
