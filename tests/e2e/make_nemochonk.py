@@ -123,13 +123,19 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-import gguf
-import numpy as np
+# One BLAS thread, set before numpy loads it: the products are of small matrices, over which a thread a core mostly
+# waits for the others (the same bytes in half an hour on 16 threads, in three minutes on one).
+for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_name, "1")
+
+import gguf  # noqa: E402
+import numpy as np  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
