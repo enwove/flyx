@@ -18,7 +18,7 @@ use cpui::Ui;
 pub fn render(ui: &mut Ui<'_>, state: &mut AppState) {
     let served = Served::of(state);
     let lang = state.lang;
-    ui.column().w_fill().max_w(1120).gap(16).children(|ui| {
+    ui.column().w_fill().gap(16).children(|ui| {
         render_agent_setup(ui, state, &served);
         render_api(ui, state, &served);
         reference::render(ui, state, &served);
