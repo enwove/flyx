@@ -8,8 +8,9 @@ nothing noticeable on that model at that length, `aggressive` also where it cost
 Where both levels take the same setup, the two flyx cells are one measurement.
 
 "Fastest" means the whole request done soonest: the wait for the first token, plus 512 new tokens at the decode speed.
-The fastest engine of a row is in bold. A dash means the engine cannot hold the model and the prompt on that GPU.
-Basalt runs only on Blackwell GPUs (sm_120), so it has a dash on the RTX 4090 and RTX 3090.
+The fastest engine of a row is in bold, two where their times are within the runs' noise. A dash means the engine cannot
+hold the model and the prompt on that GPU. Basalt runs only on Blackwell GPUs (sm_120), so it has a dash on the RTX 4090
+and RTX 3090.
 
 ## 1. Qwen3.8-27B
 
@@ -20,17 +21,17 @@ token, then the decode speed in tokens a second.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **45 s, 245 tok/s** | **45 s, 245 tok/s** | 132 s, 38 tok/s | 114 s, 63 tok/s | 49 s, 180 tok/s |
-| RTX 4090 (24 GB) | **165 s, 104 tok/s** | **165 s, 104 tok/s** | 181 s, 62 tok/s | - | - |
-| RTX 3090 (24 GB) | **384 s, 55 tok/s** | **384 s, 55 tok/s** | 386 s, 15 tok/s | - | - |
-| RTX 5080 (16 GB) | 187 s, 44 tok/s | **186 s, 129 tok/s** | 334 s, 18 tok/s | - | - |
+| RTX 5090 (32 GB) | **44 s, 248 tok/s** | **44 s, 248 tok/s** | 134 s, 38 tok/s | 114 s, 63 tok/s | 50 s, 185 tok/s |
+| RTX 4090 (24 GB) | **125 s, 102 tok/s** | **125 s, 102 tok/s** | 182 s, 60 tok/s | - | - |
+| RTX 3090 (24 GB) | **381 s, 58 tok/s** | **381 s, 58 tok/s** | 380 s, 16 tok/s | - | - |
+| RTX 5080 (16 GB) | 145 s, 37 tok/s | **140 s, 115 tok/s** | 316 s, 22 tok/s | - | - |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 15 -tb 15 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048
 
 # llama.cpp, RTX 4090
@@ -67,21 +68,21 @@ The same request, its source text cut to 260,000 of this model's tokens.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **7 s, 829 tok/s** | **7 s, 829 tok/s** | 44 s, 146 tok/s | 13 s, 431 tok/s | 8 s, 857 tok/s |
-| RTX 4090 (24 GB) | **21 s, 384 tok/s** | **21 s, 384 tok/s** | 58 s, 104 tok/s | - | - |
-| RTX 3090 (24 GB) | **41 s, 272 tok/s** | **41 s, 272 tok/s** | 91 s, 75 tok/s | - | - |
-| RTX 5080 (16 GB) | **21 s, 314 tok/s** | **21 s, 314 tok/s** | 66 s, 92 tok/s | - | 23 s, 170 tok/s |
+| RTX 5090 (32 GB) | **8 s, 731 tok/s** | **8 s, 731 tok/s** | 38 s, 153 tok/s | 13 s, 431 tok/s | 8 s, 860 tok/s |
+| RTX 4090 (24 GB) | **21 s, 402 tok/s** | **21 s, 402 tok/s** | 65 s, 99 tok/s | - | - |
+| RTX 3090 (24 GB) | **44 s, 260 tok/s** | **44 s, 260 tok/s** | 90 s, 82 tok/s | - | - |
+| RTX 5080 (16 GB) | **23 s, 241 tok/s** | **23 s, 241 tok/s** | 63 s, 92 tok/s | - | **22 s, 204 tok/s** |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 15 -tb 15 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 --fit off -ngl 999 -ngld 999
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 6 -tb 6 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 11 -tb 11 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 3090
@@ -119,22 +120,22 @@ The same request, its source text cut to 260,000 of this model's tokens.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 29 s, 254 tok/s | **21 s, 257 tok/s** | 203 s, 101 tok/s | 41 s, 96 tok/s | 32 s, 259 tok/s |
-| RTX 4090 (24 GB) | 60 s, 127 tok/s | **46 s, 135 tok/s** | 188 s, 67 tok/s | - | - |
-| RTX 3090 (24 GB) | **124 s, 66 tok/s** | **124 s, 66 tok/s** | 358 s, 41 tok/s | - | - |
-| RTX 5080 (16 GB) | 62 s, 69 tok/s | **43 s, 68 tok/s** | 339 s, 49 tok/s | - | 61 s, 51 tok/s |
+| RTX 5090 (32 GB) | 32 s, 256 tok/s | **23 s, 256 tok/s** | 208 s, 102 tok/s | 41 s, 96 tok/s | 32 s, 256 tok/s |
+| RTX 4090 (24 GB) | 59 s, 131 tok/s | **46 s, 139 tok/s** | 229 s, 64 tok/s | - | - |
+| RTX 3090 (24 GB) | **130 s, 69 tok/s** | **130 s, 69 tok/s** | 394 s, 42 tok/s | - | - |
+| RTX 5080 (16 GB) | 64 s, 85 tok/s | **44 s, 81 tok/s** | 293 s, 51 tok/s | - | 61 s, 68 tok/s |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 15 -tb 15 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit \
   -md dspark-Inkling-2-Mini-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-dspark --spec-draft-n-max 3
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 6 -tb 6 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 11 -tb 11 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 --fit off -ngl 999 -ngld 999
 
 # llama.cpp, RTX 3090
@@ -170,27 +171,27 @@ The same request, its source text cut to 260,000 of this model's tokens.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **44 s, 283 tok/s** | **44 s, 283 tok/s** | 62 s, 74 tok/s | 63 s, 107 tok/s | 66 s, 100 tok/s |
-| RTX 4090 (24 GB) | **62 s, 188 tok/s** | **62 s, 188 tok/s** | 68 s, 75 tok/s | 86 s, 106 tok/s | - |
-| RTX 3090 (24 GB) | **148 s, 137 tok/s** | **148 s, 137 tok/s** | 152 s, 51 tok/s | 405 s, 34 tok/s | - |
-| RTX 5080 (16 GB) | **85 s, 145 tok/s** | **85 s, 145 tok/s** | 131 s, 50 tok/s | - | 122 s, 56 tok/s |
+| RTX 5090 (32 GB) | **43 s, 292 tok/s** | **43 s, 292 tok/s** | 63 s, 68 tok/s | 63 s, 107 tok/s | 59 s, 230 tok/s |
+| RTX 4090 (24 GB) | **58 s, 185 tok/s** | **58 s, 185 tok/s** | 68 s, 61 tok/s | 90 s, 105 tok/s | - |
+| RTX 3090 (24 GB) | **142 s, 138 tok/s** | **142 s, 138 tok/s** | 145 s, 50 tok/s | 366 s, 34 tok/s | - |
+| RTX 5080 (16 GB) | **83 s, 173 tok/s** | **83 s, 173 tok/s** | 142 s, 56 tok/s | - | 109 s, 137 tok/s |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 15 -tb 15 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 4096 -ub 4096 --fit off -ngl 999 -ngld 999 \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 6 -tb 6 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 11 -tb 11 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048 --fit off -ngl 999 -ngld 999 \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
 # llama.cpp, RTX 3090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 28 -tb 28 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 32 -tb 32 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 4096 -ub 4096 --fit off -ngl 999 -ngld 999 \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
@@ -241,21 +242,21 @@ The same request, its source text cut to 260,000 of this model's tokens.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **49 s, 200 tok/s** | **49 s, 200 tok/s** | 65 s, 69 tok/s | 102 s, 202 tok/s | 57 s, 156 tok/s |
-| RTX 4090 (24 GB) | **113 s, 121 tok/s** | **113 s, 121 tok/s** | 115 s, 114 tok/s | 134 s, 39 tok/s | - |
-| RTX 3090 (24 GB) | **253 s, 69 tok/s** | **253 s, 69 tok/s** | 252 s, 37 tok/s | 326 s, 38 tok/s | - |
-| RTX 5080 (16 GB) | **138 s, 48 tok/s** | **138 s, 48 tok/s** | 170 s, 95 tok/s | - | - |
+| RTX 5090 (32 GB) | 47 s, 201 tok/s | **38 s, 213 tok/s** | 66 s, 68 tok/s | 102 s, 202 tok/s | 47 s, 220 tok/s |
+| RTX 4090 (24 GB) | 110 s, 136 tok/s | **95 s, 121 tok/s** | 115 s, 116 tok/s | 134 s, 39 tok/s | - |
+| RTX 3090 (24 GB) | 270 s, 76 tok/s | 270 s, 76 tok/s | **249 s, 39 tok/s** | 326 s, 38 tok/s | - |
+| RTX 5080 (16 GB) | 137 s, 83 tok/s | 120 s, 87 tok/s | 192 s, 35 tok/s | - | **115 s, 133 tok/s** |
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 13 -tb 13 -m Muse-Glimmer-1.5-30B-NVFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 15 -tb 15 -m Muse-Glimmer-1.5-30B-NVFP4.gguf \
   -b 2048 -ub 2048 --fit off -ngl 999 -ngld 999
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --no-mmproj -t 6 -tb 6 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+llama-server -c 262144 -np 1 -fa on --no-mmproj -t 11 -tb 11 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   --fit off -ngl 999 -ngld 999 \
   -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf -ctkd f16 -ctvd f16 --spec-type draft-dflash2 --spec-draft-n-max 7
 
@@ -293,6 +294,10 @@ python3 -m sglang.launch_server --model-path meta-models/Muse-Glimmer-1.5-30B-NV
 
 # Basalt, RTX 5090
 basalt --serve --model Muse-Glimmer-1.5-30B-NVFP4.basalt --max-context 262144 --kv int8
+
+# Basalt, RTX 5080
+basalt --serve --model Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --max-context 262144 --kv nvfp4 --spec 16 \
+  --vram-reserve-mib 300
 ```
 
 </details>
@@ -302,30 +307,29 @@ basalt --serve --model Muse-Glimmer-1.5-30B-NVFP4.basalt --max-context 262144 --
 ### Coding with a 256K prompt
 
 The same request, its source text cut to 260,000 of this model's tokens. NemoChonk-Nano-95B-A7B's experts take 52 GB,
-so on each of these GPUs most of them stay in host memory and cross the PCIe link as the rounds need them: copies from
-host memory ran at 28.8 GB/s on the RTX 5090's machine, 18.5 GB/s on the RTX 4090's and 13.9 GB/s on the RTX 5080's.
+so on each of these GPUs most of them stay in host memory and cross the PCIe link as the rounds need them.
 It was not measured on an RTX 3090.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 28 s, 176 tok/s | 28 s, 176 tok/s | 135 s, 95 tok/s | - | **15 s, 294 tok/s** |
-| RTX 4090 (24 GB) | **61 s, 75 tok/s** | **61 s, 75 tok/s** | 205 s, 48 tok/s | - | - |
-| RTX 5080 (16 GB) | 64 s, 37 tok/s | 64 s, 37 tok/s | 452 s, 29 tok/s | - | **29 s, 97 tok/s** |
+| RTX 5090 (32 GB) | 26 s, 167 tok/s | 18 s, 161 tok/s | 157 s, 77 tok/s | - | **13 s, 225 tok/s** |
+| RTX 4090 (24 GB) | 37 s, 99 tok/s | **28 s, 101 tok/s** | 191 s, 54 tok/s | - | - |
+| RTX 5080 (16 GB) | 46 s, 63 tok/s | 33 s, 62 tok/s | 287 s, 40 tok/s | - | **24 s, 195 tok/s** |
 
 <details>
 <summary>The llama.cpp and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --jinja -t 14 -tb 14 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 15 -tb 15 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --moe-cache-fit
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --jinja -t 55 -tb 55 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 11 -tb 11 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 5080
-llama-server -c 262144 -np 1 -fa on --jinja -t 13 -tb 13 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 24 -tb 24 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # Basalt, RTX 5090 and RTX 5080
@@ -336,41 +340,31 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 
 ## How these were measured
 
-Rented Linux machines with one GPU each, one request at a time, December 2026. For each GPU, flyx, llama.cpp and,
-where it has a number, Basalt ran back to back on one machine, but for the cells the table below puts on another
-machine of that GPU; SGLang, in its own image, on yet another. Every answer was checked for the code hidden in the
-middle of the prompt.
+Rented Linux machines with one GPU each, one request at a time, 27 December 2026. For each GPU, flyx, llama.cpp, Basalt
+and SGLang's Gemma 4 on the RTX 4090 and RTX 3090 ran on the one machine below; SGLang's other cells ran on other
+machines of the same GPU, from 21 to 25 December. Every answer was checked for the code hidden in the middle of the
+prompt.
 
-| GPU | Driver | Power limit | CPU (its container's CPU quota, rounded up) | Cells |
-|---|---|---:|---|---|
-| RTX 5090 | 595.112.13 | 575 W | AMD EPYC 7543 (13) | the others |
-| RTX 5090 | 595.112.13 | 575 W | AMD Ryzen 9 9950X (14) | Qwen4-35B-A3B and Inkling-2-Mini: flyx, Basalt; Mistral 5 Nano |
-| RTX 4090 | 595.112.13 | 450 W | AMD Ryzen 9 7950X (6) | the others |
-| RTX 4090 | 595.112.13 | 450 W | AMD EPYC 7542 (11) | Qwen3.8-27B: llama.cpp |
-| RTX 4090 | 595.112.13 | 450 W | Intel Xeon Gold 6133 (14) | Inkling-2-Mini: flyx |
-| RTX 4090 | 595.112.13 | 450 W | AMD EPYC 75F3 (14) | Qwen4-35B-A3B: flyx |
-| RTX 4090 | 595.112.13 | 450 W | AMD EPYC 7702 (55) | Mistral 5 Nano |
-| RTX 3090 | 595.112.13 | 350 W | AMD EPYC 7H12 (32) | the others |
-| RTX 3090 | 580.65.06 | 310 W | AMD EPYC 7C13 (28) | Gemma 4 26B-A4B: flyx, llama.cpp |
-| RTX 3090 | 595.112.13 | 350 W | AMD EPYC 7H12 (32) | Qwen4-35B-A3B: flyx |
-| RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) | the others |
-| RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) | Qwen4-35B-A3B: llama.cpp; Gemma 4 26B-A4B: Basalt |
-| RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) | Inkling-2-Mini: flyx, Basalt; Muse Glimmer 1.5 30B: flyx |
-| RTX 5080 | 580.178.04 | 350 W | AMD EPYC 7663 (24) | Qwen3.8-27B: flyx; Qwen4-35B-A3B: flyx, Basalt |
-| RTX 5080 | 620.70.06 | 360 W | AMD EPYC 7532 (13) | Mistral 5 Nano |
+| GPU | Driver | Power limit | CPU (its container's CPU quota, rounded up) |
+|---|---|---:|---|
+| RTX 5090 | 595.112.13 | 575 W | AMD EPYC 7543 (15) |
+| RTX 4090 | 595.112.13 | 450 W | AMD EPYC 7542 (11) |
+| RTX 3090 | 595.112.13 | 350 W | AMD EPYC 7763 (32) |
+| RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) |
 
-- **flyx**: built as its release package is, with CUDA 13.5.79 on Ubuntu 24.04, from this page's change as it stood on
-  the day each cell ran (2026-12-21 to 2026-12-25; no single commit holds every cell). A model named by its Hugging Face
-  repository brings its drafter along; the runs named both files, except Qwen3.8-27B on the RTX 4090, RTX 3090 and RTX
-  5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
-- **llama.cpp**: commit `ca717f3`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
+- **flyx**: built as its release package is, with CUDA 13.5.79, from main with the change that this page's `--auto`
+  settings came in with. The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090
+  and RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP
+  layers).
+- **llama.cpp**: commit `a7309679f`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
   above.
-- **SGLang**: v1.0.1, its Docker image; for Muse Glimmer, the image `lmsysorg/sglang:dev-muse-glimmer-15`.
-- **Basalt**: v0.10.0, its release archive `basalt-v0.10.0-linux-x64.tar.gz`, run from the unpacked folder; for Mistral
-  5 Nano, and for Qwen3.8-27B and Qwen4-35B-A3B on the RTX 5090, v0.11.0 (`basalt-v0.11.0-linux-x64.tar.gz`). Its server
-  engine (`basalt --serve`, which reads requests on its standard input) got one short request first, then `GEN 512` with
-  the token ids flyx sends for the same prompt (`flyx template MODEL.gguf prompt.jsonl --no-think` prints them); the
-  times are those of its replies' arrival. None of its answers ended before 512 tokens.
+- **SGLang**: Gemma 4 on the RTX 4090 and RTX 3090 with main at `ee997eeec2`; the other cells with v1.0.1, its Docker
+  image, and Muse Glimmer with the image `lmsysorg/sglang:dev-muse-glimmer-15` (main at `ee997eeec2` did not load its
+  checkpoint).
+- **Basalt**: main at `9ff41db0d`. Its server engine (`basalt --serve`, which reads requests on its standard input) got
+  one short request first, then `GEN 512` with the token ids flyx sends for the same prompt
+  (`flyx template MODEL.gguf prompt.jsonl --no-think` prints them); the times are those of its replies' arrival. None of
+  its answers ended before 512 tokens.
 
 The request, for each model:
 
@@ -407,7 +401,7 @@ with `--api sglang`. The prompt is cut from this repository's own source as of c
 | | RTX 5080 | `unsloth/gemma-4-26B-A4B-it-GGUF` UD-IQ3_XXS | | `jesdga/Gemma-4-Basalt` 26B-A4B-it-NVFP4-F8 |
 | Muse Glimmer 1.5 30B | RTX 5090 | `unsloth/Muse-Glimmer-1.5-30B-GGUF` NVFP4, drafter `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4` | `meta-models/Muse-Glimmer-1.5-30B-NVFP4`, drafter `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` | `jesdga/Muse-Glimmer-1.5-Basalt` NVFP4 |
 | | RTX 4090, RTX 3090 | `meta-models/Muse-Glimmer-1.5-30B-GGUF` INT4-Q4_K, drafter `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K` | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` | |
-| | RTX 5080 | `unsloth/Muse-Glimmer-1.5-30B-GGUF` UD-IQ3_XXS, drafter `dflash-Muse-Glimmer-1.5-30B-Q4_K_M` | | |
+| | RTX 5080 | `unsloth/Muse-Glimmer-1.5-30B-GGUF` UD-IQ3_XXS, drafter `dflash-Muse-Glimmer-1.5-30B-Q4_K_M` | | `florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt` STQ-3.00bpw-Attn3.50 |
 | Mistral 5 Nano | all | `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` MXFP4, drafter `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4` | | `jesdga/Mistral-5-Nano-Basalt` Preview-MXFP4 |
 
 llama.cpp drafts Qwen3.8-27B with the MTP layers in its model file, or with `z-lab/Qwen3.8-27B-DFlash2-GGUF` (Q8_0 on
@@ -425,8 +419,9 @@ What flyx's `--auto` took (`--auto aggressive` the same, but where a row names i
 | Model | GPU | K/V | Drafter |
 |---|---|---|---|
 | Qwen3.8-27B | RTX 5090 | FP8, prompt attention in e4m3 | DFlash2, without the MTP layer |
-| | RTX 4090, RTX 3090, RTX 5080 | NVFP4 | MTP |
-| | RTX 5080, `--auto aggressive` | FP8, the positions past the GPU's first 38,368 read through the 2-bit copy | MTP |
+| | RTX 4090, RTX 5080 | NVFP4, prompt attention in e4m3 | MTP |
+| | RTX 3090 | NVFP4 | MTP |
+| | RTX 5080, `--auto aggressive` | FP8, the positions past the GPU's first 38,368 read through the 2-bit copy, prompt attention in e4m3 | MTP |
 | Qwen4-35B-A3B | RTX 5090, RTX 4090, RTX 3090 | FP8 | DFlash2, without the MTP layer |
 | | RTX 5080 | FP8 | MTP |
 | Inkling-2-Mini | RTX 5090, RTX 4090, RTX 3090 | FP8 | DSpark |
@@ -435,9 +430,13 @@ What flyx's `--auto` took (`--auto aggressive` the same, but where a row names i
 | | RTX 5080, `--auto aggressive` | FP8, prompt attention in e4m3 | none |
 | Gemma 4 26B-A4B | all | binary16 | MTP |
 | Muse Glimmer 1.5 30B | all | NVFP4 | DFlash2, with draft trees |
+| | RTX 5090, RTX 4090, RTX 5080, `--auto aggressive` | NVFP4, prompt attention in e4m3 | DFlash2, with draft trees |
 | Mistral 5 Nano | all | binary16 | MTP |
+| | all, `--auto aggressive` | binary16, the prompt's index scores in e4m3 | MTP |
 
-The fastest settings found for the others, and the next one behind them:
+The fastest settings found for the others, and the next one behind them. The settings were compared, and the "Next"
+times measured, from 21 to 25 December on other machines of the same GPUs, with llama.cpp `ca717f3`, SGLang v1.0.1 and
+Basalt v0.10.0 and v0.11.0; Muse Glimmer's on the RTX 5080 with Basalt, on the machine and the build above:
 
 | Engine | Model | GPU | Fastest | Next |
 |---|---|---|---|---|
@@ -481,6 +480,7 @@ The fastest settings found for the others, and the next one behind them:
 | | Gemma 4 26B-A4B | RTX 5090 | the assistant drafter, `--suffix-draft 0`, `--kv fp8` | with suffix drafts: 66 s, 99 tok/s |
 | | | RTX 5080 | the assistant drafter, `--kv fp8` | `--suffix-draft 0`: 122 s, 49 tok/s |
 | | Muse Glimmer 1.5 30B | RTX 5090 | DFlash2, `--kv int8` | no drafter (`--spec 0`): 56 s, 57 tok/s |
+| | | RTX 5080 | DFlash2 (`--spec 16`), the 3.00-bit pack, `--kv nvfp4 --vram-reserve-mib 300` | the 2.50-bit pack, `--kv int8`: 115 s, 139 tok/s |
 | | Mistral 5 Nano | RTX 5090 | MTP, FP8 K/V (its defaults; `--kv int8` gave the same cell) | no drafter (`--spec 0`): 15 s, 220 tok/s |
 | | | RTX 5080 | MTP, FP8 K/V (its defaults) | `--kv int8`: 30 s, 98 tok/s |
 
@@ -504,7 +504,7 @@ building the decode graphs after the prompt, which a running server has done bef
 Inkling-2-Mini and Muse Glimmer take no `--suffix-draft`, and the Qwen4-35B-A3B packs no `--spec 0`. On the RTX 5080,
 Basalt's Qwen3.8-27B pack leaves 1.2 GiB free beside its weights, and even with most of the K/V in host memory
 (`--kv-resident`) this context needs 1.9 GiB more. Its Muse Glimmer NVFP4 pack needs 3.7 GiB more than the RTX 5080
-has at this context, and v0.10.0 does not load the 3-bit STQ pack.
+has at this context; the 3-bit STQ pack fits.
 
 SGLang runs Muse Glimmer from its NVFP4 checkpoint (16.2 GiB); RTX 30 and 40 cards multiply its 4-bit weights in 16
 bits. On 24 GB its DFlash drafter leaves room for 13,000 tokens of K/V, and on the RTX 5080 the weights alone do not fit.
