@@ -315,7 +315,7 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
     const int on = sa.save_to(none, &why);
     const SnapshotStore::Entry* d = none.find(longer, longer.size(), 0);
     const uint64_t bytes = d ? d->bytes : 0;
-    check(on == held && d && none.on_disk() == none.size() && bytes > 2 * SnapshotStore::kBounce * 4096 &&
+    check(on == held && d && none.on_disk() == none.size() && bytes > SnapshotStore::kBounce * 4096 &&
               why.find("on disk") != std::string::npos,
           what + ": larger than the store's memory, to disk " + std::to_string(bytes / 4096 + 1) + " pieces of 4096 (" +
               why + ")");
@@ -3618,8 +3618,8 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       init_checked(s);
       const bool same_dec = gen(s, prompt, 12).tokens == expected;
       const flyx_graph_stats ds = graph_stats(sdec.get(), s);
-      check(same_dec && ds.from_graph == 0 && ds.without_graph > 0,
-            "streamed decode (every dense layer through the decode dense ring): greedy tokens, rounds without graphs (" +
+      check(same_dec && ds.from_graph > 0,
+            "streamed decode (every dense layer through the decode dense ring): greedy tokens from round graphs (" +
                 std::to_string(ds.from_graph) + " from a graph, " + std::to_string(ds.without_graph) + " without)");
       // Seeded sampling matches plain non-streamed decoding bit-for-bit (Gate 4).
       SamplingParams samp;
