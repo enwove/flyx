@@ -398,17 +398,21 @@ chooser picks and give more than a token each, where the solve prices one round 
 and draft steps): a token is the layout's round plans priced as the chooser starts from them
 (`Engine::price_layout_rounds`, the drafters' reads where the layout keeps them), each over the tokens the acceptance a
 session starts from expects of it, the round giving the most tokens a millisecond (`plan::decoded_token_price`). The
-room never takes what the load promises its sessions (`plan::BoundPassSessionPromise`): where the decode
-layout holds every weight, the load holds as many sessions at full context as fit past the weights, up to its session
-limit (`kDefaultSessions` without one), and a width is quoted only while those sessions keep their K/V, their arenas and
-the room past every weight, whatever the round time; where the layout keeps weights off the device, the committed
-sessions are the promise and the room displaces weights, which the round time prices. The sessions' bills grow by the
-room and the decode layout is solved again with them. `EngineOptions::bound_pass_rows` fixes the width (0: none, every
-prompt publishes its own layout). A backend whose sessions keep no room for such passes (`seq_size` the same with it)
-keeps none, whatever the width. A prompt runs on the bound layout only where the split its own
-layout would take (`plan::PrefillPassSplit`) leaves it one pass: no wider than an explicit `prefill_chunk` (the load's
-or a request's), crossing only the cuts the backend keeps; a load with an explicit `prefill_chunk` keeps no room wider
-than it.
+width chosen so is then priced at the end of the served context, where the K/V has taken the bytes the layout leaves
+unused at the start, that outside the manifest too (the MTP layer's, `flyx_seq_size::demand_device`;
+`plan::settle_bound_pass_rows`): the decoded token costs the more of the two positions, and a room that narrows the
+passes of a prompt that fills the context (`plan::narrower_prompt_passes`) is not kept; the next width that pays is
+priced the same way. The room never takes what the load promises its sessions
+(`plan::BoundPassSessionPromise`): where the decode layout holds every weight, the load holds as many sessions at full
+context as fit past the weights, up to its session limit (`kDefaultSessions` without one), and a width is quoted only
+while those sessions keep their K/V, their arenas and the room past every weight, whatever the round time; where the
+layout keeps weights off the device, the committed sessions are the promise and the room displaces weights, which the
+round time prices. The sessions' bills grow by the room and the decode layout is solved again with them.
+`EngineOptions::bound_pass_rows` fixes the width (0: none, every prompt publishes its own layout). A backend whose
+sessions keep no room for such passes (`seq_size` the same with it) keeps none, whatever the width. A prompt runs on the
+bound layout only where the split its own layout would take (`plan::PrefillPassSplit`) leaves it one pass: no wider than
+an explicit `prefill_chunk` (the load's or a request's), crossing only the cuts the backend keeps; a load with an
+explicit `prefill_chunk` keeps no room wider than it.
 
 What it costs and saves, on one RTX PRO 6000 (96 GB) with 188 GB of RAM, `flyx serve -v --drafter none`. NemoChonk Flash
 MXFP4 with its defaults (16,384 positions, the decode layouts solved for two sessions, the load holding one at full
@@ -439,7 +443,8 @@ chat prompts run on the bound layout. Nano's speeds end to end are in benchmarks
 ([RTX PRO 6000](../benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
 [RTX 5090](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
 holds whether its prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the
-room (348 MiB on the RTX 5090), which the price does not count.
+room (348 MiB on the RTX 5090), and what that costs it is counted only where it narrows the passes of a prompt that
+fills the context.
 
 A session the bound layout was not walked for, a new one or one whose walk the planner last replaced with another
 session's, joins it with its short prompt (`UnifiedPlanner::join_bound_decode`). The layout's manifest names the K/V

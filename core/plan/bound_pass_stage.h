@@ -18,6 +18,7 @@
 #include <span>
 #include <vector>
 
+#include "core/plan/hand_plan.h"
 #include "core/plan/pageable_stage.h"
 
 namespace flyx::plan {
@@ -100,6 +101,8 @@ struct BoundPassWidthQuote {
   // (OwnLayoutExtras: its maps past the decode layout's and its move back).  nullopt: that layout does not serve such
   // a pass (or no layout was solved without the bytes).
   std::optional<double> saved_ms;
+  // Its room narrows the passes of a prompt that fills the served context: not kept, whatever it saves.
+  bool narrows_prompt = false;
 };
 
 // The mapping a prompt's own layout does that a pass on the bound layout does not: the granules its walk needs past
@@ -131,11 +134,43 @@ struct OwnLayoutExtras {
 inline int choose_bound_pass_rows(std::span<const BoundPassWidthQuote> quotes, double base_token_ms, int tokens) {
   int best = 0;
   for (const BoundPassWidthQuote& q : quotes) {
-    if (!q.saved_ms || q.rows <= best) continue;
+    if (!q.saved_ms || q.narrows_prompt || q.rows <= best) continue;
     const double cost = double(std::max(tokens, 0)) * std::max(0.0, q.token_ms - base_token_ms);
     if (*q.saved_ms > cost) best = q.rows;
   }
   return best;
+}
+
+// Whether a prompt of `rows` rows runs narrower passes (or, layer by layer, narrower sub-batches) in `with` than in
+// `without`.  Compared as widths: the planner's prices of two widths lie within its error of each other.
+inline bool narrower_prompt_passes(const HandPlanShape& with, const HandPlanShape& without, int rows) {
+  const auto width = [](int part, int whole) { return part > 0 && part < whole ? part : whole; };
+  const int with_pass = width(with.pass_rows, rows), without_pass = width(without.pass_rows, rows);
+  if (with_pass != without_pass) return with_pass < without_pass;
+  constexpr auto by_layer = interfaces::ManifestOrder::layer_by_layer;
+  return with.order == by_layer && without.order == by_layer &&
+         width(with.sub_rows, with_pass) < width(without.sub_rows, without_pass);
+}
+
+// The width kept: choose_bound_pass_rows' choice, checked at the end of the served context too, where the K/V has taken
+// the bytes the layout leaves unused at the start.  Quote i's decoded token costs the dearer of the two positions
+// (`token_extra_ms(i)`: what its room adds to one at the end), and one whose room narrows the passes of a prompt that
+// fills the context (`narrows_prompt(i)`) is dropped.  Only the widths chosen on the way are priced there.
+template <class TokenExtraMs, class NarrowsPrompt>
+int settle_bound_pass_rows(std::vector<BoundPassWidthQuote>& quotes, double base_token_ms, int tokens,
+                           TokenExtraMs token_extra_ms, NarrowsPrompt narrows_prompt) {
+  int rows = choose_bound_pass_rows(quotes, base_token_ms, tokens);
+  while (rows > 0) {
+    const auto q = std::find_if(quotes.begin(), quotes.end(), [&](const auto& w) { return w.rows == rows; });
+    const size_t i = size_t(q - quotes.begin());
+    q->token_ms = std::max(q->token_ms, base_token_ms + token_extra_ms(i));
+    if (choose_bound_pass_rows(quotes, base_token_ms, tokens) == rows) {
+      q->narrows_prompt = narrows_prompt(i);
+      if (!q->narrows_prompt) break;
+    }
+    rows = choose_bound_pass_rows(quotes, base_token_ms, tokens);
+  }
+  return rows;
 }
 
 // What the load promises its sessions, against which the room is priced: the full-context sessions it holds without

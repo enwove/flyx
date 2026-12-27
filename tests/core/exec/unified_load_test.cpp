@@ -1643,6 +1643,78 @@ int main(int argc, char** argv) {
     probe = saved;
   }
 
+  // The room every session keeps for prompt passes on its bound decode layout is priced at the end of the served context
+  // with the K/V a session maps outside the manifest as it grows (flyx_seq_size::demand_device).  The device holds the
+  // layout, the room and half of that K/V: without the K/V the room is free and kept, with it the room would push
+  // weights to host memory at the end.
+  {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kPassRoom = 4 * kMiB;
+    static uint64_t s_room = 0, s_demand = 0, s_held = 0;
+    const flyx_backend_api saved = probe;
+    static const auto bill = [](const flyx_seq_layout* layout, flyx_seq_size* size) {
+      size->paged = 1;
+      size->host = size->pinned = size->host_mapped = 0;
+      size->device = size->unpaged_device = layout->bound_pass_rows > 0 ? kPassRoom : 0;
+      const int64_t end = layout->demand_end > 0 ? std::min<int64_t>(layout->demand_end, layout->max_ctx) : layout->max_ctx;
+      size->demand_device = layout->max_ctx > 0 ? s_demand * uint64_t(end) / uint64_t(layout->max_ctx) : 0;
+    };
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096 * kMiB;
+      out->paged_device = s_held;
+      out->free = s_room > s_held ? s_room - s_held : 0;
+      out->granularity = 4096;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc == 0) bill(layout, out);
+      return rc;
+    };
+    probe.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, int32_t* homes,
+                               int32_t n) {
+      const int rc = host->seq_kv_geometry(m, layout, size, homes, n);
+      if (rc != 0) return rc;
+      size->kv_cap += 2 * FLYX_MAX_ROWS;
+      bill(layout, size);
+      for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+      return 0;
+    };
+    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t, int64_t, flyx_kv_pool_usage* out) {
+      *out = {};
+      return 0;
+    };
+    probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+      const int rc = host->enter_decode(m, plan);
+      if (rc == 0 && plan) s_held = plan->held_peak_bytes;
+      return rc;
+    };
+    EngineOptions room_opts = o;
+    room_opts.max_ctx = 512;
+    room_opts.vram_reserve = 256 * kMiB;
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    // The rows of the room the load keeps, -1 where it fails, with `free` bytes past the reserve and the pad.
+    const auto rows_kept = [&](uint64_t free, uint64_t demand) {
+      s_room = kept + free;
+      s_demand = demand;
+      s_held = 0;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      return e->load(argv[1], room_opts, &err) ? e->full_session().layout.bound_pass_rows : -1;
+    };
+    const int roomy = rows_kept(256 * kMiB, 0);
+    check(roomy > 0, "a roomy device keeps room for prompt passes: " + std::to_string(roomy) + " rows: " + err);
+    const uint64_t layout_bytes = s_held;
+    constexpr uint64_t kGrown = 4 * kMiB;
+    const uint64_t tight = layout_bytes + kPassRoom + kGrown / 2;
+    const int without = rows_kept(tight, 0), with = rows_kept(tight, kGrown);
+    check(without > 0, "nothing outside the manifest: the room is kept: " + std::to_string(without) + " rows: " + err);
+    check(with == 0, "K/V outside the manifest leaves the room no place at the end of the context: not kept: " +
+                         std::to_string(with) + " rows: " + err);
+    probe = saved;
+  }
+
   // Backend-shrunk out_object_bytes (embed_weights, head_weights, dense_weights): when reserve_resources reports
   // smaller exact slab sizes (e.g., LoRA adapters carved outside paged slabs), Engine must propagate those shrunken
   // sizes through place_weights and enter_decode (both plan->objects and resident slots) and reproduce baseline

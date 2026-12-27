@@ -1575,17 +1575,19 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
       round_tokens.push_back(plans_.drafter_trees[i] ? 0.0
                                                      : SpecController::layout_tokens(prices_.tokens, plans_.drafters[i],
                                                                                      plans_.widths[i]));
-  const auto token_price = [&](const plan::UnifiedPlan& layout) {
+  const auto token_price = [&](const plan::UnifiedPlan& layout, int context) {
     plan::DecodedTokenPrice p;
     if (!round_tokens.empty() && layout.manifest)
       p = plan::decoded_token_price(
-          price_layout_rounds(layout, *layout.manifest, /*context=*/64, /*cache_layers=*/{}).ms, round_tokens);
+          price_layout_rounds(layout, *layout.manifest, context, /*cache_layers=*/{}).ms, round_tokens);
     if (p.round < 0) p.ms = layout.exec_ms;
     return p;
   };
-  const plan::DecodedTokenPrice base = token_price(decode);
+  constexpr int kStart = 64;  // the context a layout solved at the start of a session is priced at
+  const plan::DecodedTokenPrice base = token_price(decode, kStart);
   std::vector<double> publish_ms;
   std::vector<plan::OwnLayoutExtras> own_extras;
+  std::vector<plan::PlanRequest> kept_rounds;
   // Widths from two rounds' rows, doubling.
   for (int rows = 2 * FLYX_MAX_ROWS; rows <= widest; rows *= 2) {
     flyx_seq_layout kept = none;
@@ -1611,7 +1613,7 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
     req.state.decode_budgets = budgets;
     const plan::UnifiedPlan kept_layout = unified_planner_.solve_decode_layout(req, post_ctx, /*use_cache=*/false);
     if (!kept_layout.ok) break;
-    q.token_ms = token_price(kept_layout).ms;
+    q.token_ms = token_price(kept_layout, kStart).ms;
     plan::PlanRequest pass = req;
     pass.work = make_unified_work_batch(rows, 0, false);
     pass.work.bound_pass_rows = rows;
@@ -1650,23 +1652,85 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
     }
     publish_ms.push_back(pass.publish_overhead_ms);
     own_extras.push_back(extras);
+    kept_rounds.push_back(std::move(req));
     if (const auto saved = plan::bound_pass_saving_ms(kept_layout, pass, rows)) q.saved_ms = *saved + extras.ms();
     quotes.push_back(q);
   }
   const int tokens = plan::DecodeLayoutAmortization{}.bound_pass_tokens;
-  const int rows = plan::choose_bound_pass_rows(quotes, base.ms, tokens);
+  // The end of the served context, with a width's room and without any: a decoded token on the decode layout there, and
+  // the passes of a prompt that fills it.  That prompt is solved as the loop solves one, on a planner of its own (the
+  // engine's caches keep only what its rounds solve), the room of the sessions its budgets bill taken off them.
+  // The K/V a session maps outside the manifest as it grows (the MTP layer's) comes off them too: at the start of a
+  // session it is empty, and no session is open here to report it.
+  const int full_ctx = std::max(opt_.max_ctx, 1);
+  const auto less = [](plan::PrefillBudgets b, uint64_t bytes) {
+    if (b.device_bytes > 0) b.device_bytes = b.device_bytes > bytes ? b.device_bytes - bytes : 1;  // 0: unbounded
+    return b;
+  };
+  const uint64_t full_demand = none_size.demand_device;
+  const auto full_token_ms = [&](plan::PlanRequest round) {
+    round.state.budgets = less(round.state.budgets, full_demand);
+    round.state.decode_budgets = round.state.budgets;
+    const plan::UnifiedPlan layout = unified_planner_.solve_decode_layout(round, full_ctx, /*use_cache=*/false);
+    return layout.ok ? token_price(layout, full_ctx).ms : std::numeric_limits<double>::infinity();
+  };
+  plan::UnifiedPlanner full_planner;
+  const auto full_prompt = [&](int rows, uint64_t room, const plan::PrefillBudgets& decode_budgets) {
+    plan::WorkBatch work = make_unified_work_batch(full_ctx, 0, false);
+    work.bound_pass_rows = rows;
+    plan::PlanRequest req = exec::make_plan_request(loop, bound_model, work);
+    req.state = exec::snapshot_runtime_state(loop, work);
+    req.state.active_phase = 0;
+    // No sub-batch is wider than an explicit prefill_chunk.
+    if (opt_.prefill_chunk > 0) req.state.max_prefill_rows = std::min(req.state.max_prefill_rows, prefill_chunk_);
+    const uint64_t taken = room + full_demand;
+    req.state.budgets = less(req.state.budgets, taken);
+    req.state.decode_budgets = less(decode_budgets, full_demand);
+    req.budget_for_shape = [live = req.budget_for_shape, less,
+                            taken](const plan::HandPlanShape& shape) -> std::optional<plan::PrefillBudgets> {
+      const auto b = live(shape);
+      return b ? std::optional(less(*b, taken)) : std::nullopt;
+    };
+    const plan::UnifiedPlan prompt = full_planner.plan(req);
+    std::optional<plan::HandPlanShape> shape;
+    if (prompt.ok) shape = prompt.shape;
+    if (shape && opt_.prefill_chunk > 0)
+      shape->pass_rows = std::min(shape->pass_rows > 0 ? shape->pass_rows : full_ctx, prefill_chunk_);
+    return shape;
+  };
+  std::optional<double> bare_token_ms;
+  const auto full_token_extra_ms = [&](size_t i) {
+    if (!bare_token_ms) {
+      plan::PlanRequest bare = kept_rounds[i];
+      bare.work.bound_pass_rows = 0;
+      bare.state.budgets = *steady_decode_budgets_;
+      bare_token_ms = full_token_ms(bare);
+    }
+    return std::isfinite(*bare_token_ms) ? full_token_ms(kept_rounds[i]) - *bare_token_ms : 0.0;
+  };
+  std::optional<plan::HandPlanShape> bare_prompt;
+  const auto narrows_full_prompt = [&](size_t i) {
+    if (!bare_prompt) bare_prompt = full_prompt(0, 0, *steady_decode_budgets_);
+    if (!bare_prompt) return false;
+    const uint64_t each = quotes[i].device_bytes / sessions;
+    const auto prompt = full_prompt(quotes[i].rows, each * uint64_t(promise.committed_sessions),
+                                    kept_rounds[i].state.budgets);
+    return !prompt || plan::narrower_prompt_passes(*prompt, *bare_prompt, full_ctx);
+  };
+  const int rows = plan::settle_bound_pass_rows(quotes, base.ms, tokens, full_token_extra_ms, narrows_full_prompt);
   if (opt_.verbose) {
     std::string table;
     for (size_t i = 0; i < quotes.size(); ++i) {
       const auto& q = quotes[i];
       const plan::OwnLayoutExtras extras = i < own_extras.size() ? own_extras[i] : plan::OwnLayoutExtras{};
-      char one[240];
+      char one[280];
       std::snprintf(one, sizeof one,
                     "%s%d rows: %.1f MiB, a token %.3f ms, saves %s (a publish %.1f ms, maps %.1f ms, the move back "
-                    "%.1f ms)",
+                    "%.1f ms)%s",
                     table.empty() ? "" : "; ", q.rows, double(q.device_bytes) / 1048576.0, q.token_ms,
                     q.saved_ms ? (std::to_string(int(*q.saved_ms + 0.5)) + " ms").c_str() : "(not on the layout)",
-                    i < publish_ms.size() ? publish_ms[i] : 0.0, extras.maps_ms, extras.move_back_ms);
+                    i < publish_ms.size() ? publish_ms[i] : 0.0, extras.maps_ms, extras.move_back_ms,
+                    q.narrows_prompt ? ", narrows a full context's prompt" : "");
       table += one;
     }
     char by[96] = "the solve's round";

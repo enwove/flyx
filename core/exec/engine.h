@@ -762,8 +762,9 @@ class Engine {
   // that width saves on it (plan::bound_pass_saving_ms, its own layout's publishes at the time solving it takes before
   // any has run, the median of three: plan::publish_from_solves_ms, with the granules that layout maps past the decode
   // layout's: plan::own_layout_vmm_ms); the widest whose prompt pays for its room over a conversation's decoded tokens,
-  // a token priced at the round decoding runs (plan::decoded_token_price, plan::choose_bound_pass_rows,
-  // DecodeLayoutAmortization::bound_pass_tokens).  0: none.  Under resource_plan_mu().
+  // a token priced at the round decoding runs (plan::decoded_token_price, DecodeLayoutAmortization::bound_pass_tokens),
+  // at the dearer of a session's start and the end of the served context, a width whose room narrows the passes of a
+  // prompt that fills the context not kept (plan::settle_bound_pass_rows).  0: none.  Under resource_plan_mu().
   int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
                              int64_t post_ctx);
   // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded

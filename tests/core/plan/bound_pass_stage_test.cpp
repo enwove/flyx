@@ -174,6 +174,57 @@ int main() {
   *moved[0].saved_ms += OwnLayoutExtras{15.4, 286.2}.ms();
   check(choose_bound_pass_rows(moved, 29.540, nano_tokens) == 1024, "with it: 1,024 rows");
 
+  // The width settled at the end of the served context too.  Qwen3.8-27B UD-Q4_K_XL at 262,144 tokens on an RTX 4090:
+  // at the start every width leaves a token its 5.141 ms and the widest saves most; with the K/V full, 1,024 rows
+  // (508 MiB) still leave every layer and the head on the device, wider rooms push them to host memory.
+  using flyx::plan::narrower_prompt_passes;
+  using flyx::plan::settle_bound_pass_rows;
+  const std::vector<BoundPassWidthQuote> start = {{512, mib(238.0), 5.141, 81.0},
+                                                  {1024, mib(508.0), 5.141, 81.0},
+                                                  {2048, mib(814.0), 5.141, 90.0},
+                                                  {16384, mib(5168.0), 5.141, 233.0}};
+  check(choose_bound_pass_rows(start, 5.141, 1024) == 16384, "at the start alone: the widest");
+  const auto no_extra = [](size_t) { return 0.0; };
+  const auto never = [](size_t) { return false; };
+  std::vector<size_t> priced, prompts;
+  auto quotes = start;
+  check(settle_bound_pass_rows(quotes, 5.141, 1024,
+                               [&](size_t i) {
+                                 priced.push_back(i);
+                                 return i == 3 ? 45.0 : i == 2 ? 2.0 : 0.0;
+                               },
+                               [&](size_t i) {
+                                 prompts.push_back(i);
+                                 return false;
+                               }) == 1024,
+        "at both ends: 1,024 rows");
+  check(priced == std::vector<size_t>{3, 2, 1}, "only the widths chosen on the way are priced at the end");
+  check(prompts == std::vector<size_t>{1}, "a prompt is solved only for a width whose tokens pay");
+  quotes = start;
+  check(settle_bound_pass_rows(quotes, 5.141, 1024, [](size_t) { return -1.0; }, never) == 16384,
+        "a cheaper token at the end takes nothing off the start's");
+  quotes = start;
+  check(settle_bound_pass_rows(quotes, 5.141, 1024, no_extra, [](size_t i) { return i >= 1; }) == 512,
+        "a room that narrows a full context's prompt is dropped, whatever it saves");
+  check(!quotes[0].narrows_prompt && quotes[1].narrows_prompt && quotes[3].narrows_prompt, "and marked so");
+  quotes = start;
+  check(settle_bound_pass_rows(quotes, 5.141, 1024, no_extra, [](size_t) { return true; }) == 0,
+        "every width narrows it: no room");
+  std::vector<BoundPassWidthQuote> no_widths;
+  check(settle_bound_pass_rows(no_widths, 5.141, 1024, no_extra, never) == 0, "no widths");
+
+  // Muse Glimmer INT4-Q4_K, 260,088 rows on an RTX 3090: layer by layer in passes of 32,768 rows without the room, of
+  // 8,192 with one of 4,042 MiB.
+  constexpr auto by_layer = flyx::interfaces::ManifestOrder::layer_by_layer;
+  constexpr auto by_pass = flyx::interfaces::ManifestOrder::pass_by_pass;
+  const flyx::plan::HandPlanShape wide{260088, by_layer, 8192, 32768}, narrow{260088, by_layer, 4096, 8192};
+  check(narrower_prompt_passes(narrow, wide, 260088) && !narrower_prompt_passes(wide, narrow, 260088) &&
+            !narrower_prompt_passes(wide, wide, 260088),
+        "narrower passes");
+  check(narrower_prompt_passes({260088, by_layer, 4096, 32768}, wide, 260088), "the same pass, narrower sub-batches");
+  check(!narrower_prompt_passes({260088, by_pass, 0, 32768}, wide, 260088), "the same pass in the other order");
+  check(narrower_prompt_passes(wide, {260088, by_pass, 0, 0}, 260088), "0 rows a pass: the whole prompt in one");
+
   // What a prompt's own layout maps past the decode layout's walk, for the pass and back: whole granules, each mapped,
   // made accessible and unmapped.  NemoChonk Nano MXFP4 resident on an RTX PRO 6000: a 1,003-row prompt's own layout
   // walks 12 MiB past the decode layout's 52.46 GiB, six 2 MiB granules at about 0.12 ms each as its publishes timed
