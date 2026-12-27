@@ -32,6 +32,16 @@ export default {
     // The chat.
 
     // The integration page.
+    "Copy command": "コマンドをコピー",
+    "Any agent": "任意のエージェント",
+    "the server API key": "サーバーの API キー",
+    "Add the model to your Continue configuration.": "Continue の設定にモデルを追加してください。",
+    "In Cursor's settings, under Models, override the OpenAI base URL and add the model.": "Cursor の設定の Models で OpenAI の Base URL を上書きし、モデルを追加してください。",
+    "Cursor calls the model from its own servers: it needs an HTTPS address they can reach, not one of this machine or network.": "Cursor は自社のサーバーからモデルを呼び出します。このマシンやネットワーク内のアドレスではなく、外部から届く HTTPS アドレスが必要です。",
+    "In Cline's settings, choose the API provider OpenAI Compatible.": "Cline の設定で、API プロバイダーに OpenAI Compatible を選んでください。",
+    "no dashboard on the terminal, the log lines as they come": "端末にダッシュボードを表示せず、ログ行をそのまま出力する",
+    "the console opened once flyx serves: this one where there is a desktop (auto), or none": "flyx の起動後に開くコンソール：デスクトップがあればこのウィンドウ（auto）、または開かない（none）",
+    "The endpoints, as JSON": "エンドポイントの一覧（JSON）",
 
     // The overview, requests, logs and settings.
 

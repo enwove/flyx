@@ -180,32 +180,93 @@ pub fn on_well<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     ui.with_theme(theme, f)
 }
 
+/// A fact of [`facts`].
+pub enum Fact<'t> {
+    /// Code, with a button that copies it.
+    Copy(&'t str),
+    Text(&'t str),
+}
+
+/// Facts one under another, their names sharing a column.
+pub fn facts(ui: &mut Ui<'_>, lang: Lang, items: &[(&str, Fact<'_>)]) {
+    let p = FlyxPalette::from_ui(ui);
+    // First lines and buttons share a centre line, however far a value wraps.
+    const LINE: f32 = 26.0;
+    ui.column().w_fill().gap(6).children(|ui| {
+        for (i, (label, fact)) in items.iter().enumerate() {
+            ui.key(("fact", i), |ui| {
+                ui.row().w_fill().gap(16).items_start().children(|ui| {
+                    ui.column().w(224).py(3).children(|ui| {
+                        ui.text(label).text_size(12.5).line_height(20).muted().w_fill();
+                    });
+                    match fact {
+                        Fact::Copy(value) => {
+                            ui.row().w_fill().h(LINE).gap(6).items_center().children(|ui| {
+                                ui.text(value).mono().text_size(12.5).truncate().selectable();
+                                if ui
+                                    .button(t(lang, "Copy"))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Copy)
+                                    .icon_only()
+                                    .tooltip(t(lang, "Copy"))
+                                    .clicked()
+                                {
+                                    copy(ui, lang, value);
+                                }
+                            });
+                        }
+                        Fact::Text(value) => {
+                            ui.column().w_fill().py(3).children(|ui| {
+                                ui.text(value).text_size(12.5).line_height(20).text_color(p.text).w_fill();
+                            });
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
 /// Code to copy: the text in a well, wrapped, its copy button over the top right corner.
 pub fn snippet(ui: &mut Ui<'_>, lang: Lang, code: &str) {
-    let p = FlyxPalette::from_ui(ui);
-    ui.row()
-        .w_fill()
-        .pl(16)
-        .pr(8)
-        .py(8)
-        .gap(8)
-        .bg(p.bg)
-        .border(1, p.border.alpha(p.border.a * 0.7))
-        .rounded(8)
-        .items_start()
-        .children(|ui| {
-            ui.column().w_fill().py(6).children(|ui| {
-                ui.text(code).mono().text_size(12.5).line_height(20).w_fill().selectable();
-            });
-            if ui
-                .button(t(lang, "Copy"))
-                .outline()
-                .small()
-                .icon(IconName::Copy)
-                .clicked()
-            {
-                ui.copy_text(code);
-                ui.toast(t(lang, "Copied"));
-            }
+    well(ui).pl(16).pr(8).py(8).gap(8).items_start().children(|ui| {
+        ui.column().w_fill().py(6).children(|ui| {
+            ui.text(code).mono().text_size(12.5).line_height(20).w_fill().selectable();
         });
+        copy_button(ui, lang, code);
+    });
+}
+
+/// As [`snippet`], for code whose line breaks matter: what is too long for the well scrolls sideways.
+pub fn code(ui: &mut Ui<'_>, lang: Lang, code: &str) {
+    well(ui).children(|ui| {
+        ui.scroll().flex_row().w_fill().px(16).py(14).children(|ui| {
+            ui.text(code).mono().text_size(12.5).line_height(20).selectable();
+        });
+        ui.row().absolute().top(8).right(8).children(|ui| copy_button(ui, lang, code));
+    });
+}
+
+fn well<'u, 'a>(ui: &'u mut Ui<'a>) -> Container<'u, 'a> {
+    let p = FlyxPalette::from_ui(ui);
+    let line = p.border.alpha(p.border.a * 0.7);
+    ui.row().w_fill().bg(p.bg).border(1, line).rounded(8)
+}
+
+fn copy_button(ui: &mut Ui<'_>, lang: Lang, code: &str) {
+    if ui
+        .button(t(lang, "Copy"))
+        .outline()
+        .small()
+        .icon(IconName::Copy)
+        .clicked()
+    {
+        copy(ui, lang, code);
+    }
+}
+
+fn copy(ui: &mut Ui<'_>, lang: Lang, text: &str) {
+    ui.copy_text(text);
+    ui.toast(t(lang, "Copied"));
 }

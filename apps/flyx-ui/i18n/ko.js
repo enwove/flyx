@@ -32,6 +32,16 @@ export default {
     // The chat.
 
     // The integration page.
+    "Copy command": "명령 복사",
+    "Any agent": "모든 에이전트",
+    "the server API key": "서버 API 키",
+    "Add the model to your Continue configuration.": "Continue 설정에 모델을 추가하세요.",
+    "In Cursor's settings, under Models, override the OpenAI base URL and add the model.": "Cursor 설정의 Models에서 OpenAI Base URL을 바꾸고 모델을 추가하세요.",
+    "Cursor calls the model from its own servers: it needs an HTTPS address they can reach, not one of this machine or network.": "Cursor는 자체 서버에서 모델을 호출합니다. 이 컴퓨터나 네트워크의 주소가 아니라 그 서버가 접근할 수 있는 HTTPS 주소가 필요합니다.",
+    "In Cline's settings, choose the API provider OpenAI Compatible.": "Cline 설정에서 API 제공자로 OpenAI Compatible을 선택하세요.",
+    "no dashboard on the terminal, the log lines as they come": "터미널에 대시보드를 표시하지 않고 로그 줄을 그대로 출력",
+    "the console opened once flyx serves: this one where there is a desktop (auto), or none": "flyx가 서비스를 시작하면 여는 콘솔: 데스크톱이 있으면 이 창(auto), 또는 열지 않음(none)",
+    "The endpoints, as JSON": "엔드포인트 목록(JSON)",
 
     // The overview, requests, logs and settings.
 

@@ -538,6 +538,11 @@ fn parse_leading_f64_before(rest: &str, suffix: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
+/// A JSON string literal: also one of TOML, YAML, Python and JavaScript.
+pub fn json_quote(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
+}
+
 /// POSIX single-quote escaping (`format.js:45`).
 pub fn sh_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
