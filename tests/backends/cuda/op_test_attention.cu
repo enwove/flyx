@@ -4563,8 +4563,8 @@ void test_attention_flash_packed() {
   }
 }
 
-// k_flash_prefill's, k_flash_gqa's and k_flash_gqa_scaled's key tiles: passes cut about their edges and the keys in windows bit for bit
-// against one pass, and against float64 (flash_tiles_case)
+// k_flash_prefill's, k_flash_gqa's and k_flash_gqa_scaled's key tiles: passes cut about their edges and the keys in
+// windows bit for bit against one pass, and against float64 (flash_tiles_case)
 void test_attention_flash_tiles() {
   std::printf("prefill attention about the key tiles' edges (numerics.md K)\n");
   // k_flash_prefill, two query heads a block: head dim 128 (q in registers), G 2 and 3 (an odd group's last block has
@@ -4592,6 +4592,65 @@ void test_attention_flash_tiles() {
   flash_tiles_case(128, 6, 2, 100, 300, true, 0, false, false, 0);
   flash_tiles_case(256, 6, 2, 90, 200, true, 0, false, false, 0);
   flash_tiles_case(256, 8, 2, 100, 300, true, 0, false, false, 0);
+}
+
+// k_flash_gqa_scaled's two block widths: a pass with enough blocks for the wide one (two waves of at most four an SM)
+// gives the bits of the same rows in passes of 64, which take the narrow one (held to float64 in the cases above and in
+// test_attention_nvfp4).
+void flash_wide_case(int hd, bool nvfp4) {
+  constexpr int kHeads = 64, kKvHeads = 4, kCut = 64;
+  int sms = 0;
+  CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  const int rows = (2 * 4 * sms * 192 / kHeads / kCut + 1) * kCut;  // blocks of at most 12 warps of 16 queries
+  const std::string tag =
+      "hd " + std::to_string(hd) + (nvfp4 ? " nvfp4" : " fp8") + ", " + std::to_string(rows) + " rows";
+  seed("flash wide blocks", hd, nvfp4 ? 1 : 0);
+  const size_t row = size_t(kHeads) * hd, n = size_t(rows) * row;
+  std::vector<float> few(65537), q(n);  // a prime period: no two rows alike
+  for (float& x : few) x = float(randv(1)[0]);
+  for (size_t i = 0; i < n; ++i) q[i] = few[i % few.size()];
+  const PackedCache fp8(rows, kKvHeads, hd, true, rows);
+  KvRef kv = fp8.kv;
+  std::vector<uint8_t> planes[2];
+  std::vector<float> scales[2];
+  if (nvfp4) {
+    const size_t pr = ops::kv_nvfp4_row_bytes(kKvHeads, hd), values = size_t(kKvHeads) * hd;
+    for (int v = 0; v < 2; ++v) {
+      const std::vector<float> x = as_f32(v ? fp8.V : fp8.K);
+      planes[v].resize(size_t(rows) * pr);
+      scales[v].resize(size_t(rows) * kKvHeads);
+      for (int r = 0; r < rows; ++r)
+        ops::kv_nvfp4_pack(&x[size_t(r) * values], kKvHeads, hd, &planes[v][size_t(r) * pr],
+                           &scales[v][size_t(r) * kKvHeads]);
+    }
+    kv = KvRef{up_plane(planes[0]), up_plane(planes[1]), up_plane(scales[0]), up_plane(scales[1])};
+    kv.fmt = kv_storage::KvFormat::nvfp4;
+  }
+  float *dq = up_plane(q), *whole = dev<float>(n), *cut = dev<float>(n);
+  DevParams* P = params(0);
+  const float sc = float(1.0 / std::sqrt(double(hd)));
+  bool took = attention_flash(dq, kv, kHeads, kKvHeads, hd, rows, sc, P, nullptr, 0, whole, int(row), TL);
+  for (int r = 0; r < rows; r += kCut) {
+    const size_t at = size_t(r) * row;
+    took = attention_flash(dq + at, kv, kHeads, kKvHeads, hd, kCut, sc, P, nullptr, 0, cut + at, int(row), TL, r) &&
+           took;
+  }
+  CK(cudaDeviceSynchronize());
+  std::vector<float> a(n), b(n);
+  CK(cuda_copy(a.data(), whole, n * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cuda_copy(b.data(), cut, n * sizeof(float), cudaMemcpyDeviceToHost));
+  const bool same = took && std::memcmp(a.data(), b.data(), n * sizeof(float)) == 0;
+  std::printf("  %-4s flash, wide blocks = passes of 64 rows, %s: same bits\n", same ? "ok" : "FAIL", tag.c_str());
+  g_fail += !same;
+  if (nvfp4)
+    for (void* p : std::initializer_list<void*>{kv.k, kv.v, kv.ks, kv.vs}) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{dq, whole, cut, P}) CK(cudaFree(p));
+}
+
+void test_attention_flash_wide() {
+  std::printf("prefill attention in blocks of more warps\n");
+  for (const int hd : {128, 256})
+    for (const bool nvfp4 : {false, true}) flash_wide_case(hd, nvfp4);
 }
 
 

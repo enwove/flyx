@@ -16,15 +16,15 @@ namespace {
 
 using kv_storage::KvFormat;
 
-// 128 queries of one KV head a block, 16 a warp, (row, head) pairs in order; key tiles of 64 on absolute positions
-// (windows and split parts start on multiples of kFlashWindowAlign); a query computed alone in its warp, so its bits
-// depend neither on its pass's rows nor on where they start.  The cache's e4m3 bytes go into mma.m16n8k32 as they
-// are, the query and P rounded to e4m3, and the products summed in binary16, which GeForce tensor cores do at twice
-// the rate of float32 sums and, on e4m3, twice that of binary16 inputs.  An FP8 tile is not converted: K's and V's bytes
-// are read where cp.async leaves them, a key's 16-byte chunks swizzled by key & 7.  The queries' A fragments live in shared
-// memory too (a lane reads back only its own), which keeps head dim 256 within 255 registers and without spills.
-// What bounds the speed is the instructions beside the MMAs (the moves of binary16 sums into float32 above all), so a
-// sum covers as much as binary16 holds: a whole score, a tile's P V.
+// 128 or 192 queries of one KV head a block (WARPS), 16 a warp, (row, head) pairs in order; key tiles of 64 on
+// absolute positions (windows and split parts start on multiples of kFlashWindowAlign); a query computed alone in its
+// warp, so its bits depend neither on its pass's rows nor on where they start.  The cache's e4m3 bytes go into
+// mma.m16n8k32 as they are, the query and P rounded to e4m3, and the products summed in binary16, which GeForce tensor
+// cores do at twice the rate of float32 sums and, on e4m3, twice that of binary16 inputs.  An FP8 tile is not
+// converted: K's and V's bytes are read where cp.async leaves them, a key's 16-byte chunks swizzled by key & 7.  The
+// queries' A fragments live in shared memory too (a lane reads back only its own), which keeps head dim 256 within 255
+// registers and without spills. What bounds the speed is the instructions beside the MMAs (the moves of binary16 sums
+// into float32 above all), so a sum covers as much as binary16 holds: a whole score, a tile's P V.
 //
 // Q K^T: each query times the power of two that takes its norm to at most kE4m3QueryNorm, then rounded to e4m3 (the
 // rounding the reference makes first); a score is one binary16 sum over the head's dims, moved into float32 once: a
@@ -40,7 +40,12 @@ using kv_storage::KvFormat;
 // scale has eight such magnitudes, in a table of the 256 scales in shared memory, which one byte_perm looks four codes
 // up in.  The block's warps convert a tile once, into one e4m3 tile, K's and after the softmax V's: with two the
 // blocks of head dim 128 would take more shared memory than FP8's, two of which fill an SM's.
-constexpr int kKeys = 64, kQueries = 16, kWarps = 8;
+constexpr int kKeys = 64, kQueries = 16;
+constexpr int kLoaders = 256;  // the block's threads that copy its tiles
+// A block's warps: kNarrow, and kWide at head dim 128 where an SM holds as many such blocks (sm_120 two), the tiles
+// then loaded and converted for half as many queries more: RTX 5080, `cuda_bench flash 32 2 65536 8192 128 0 8`, 17%
+// (FP8) and 8% (NVFP4) off a prompt's passes; one block of 16 or 20 is slower.
+constexpr int kNarrow = 8, kWide = 12;
 constexpr float kNvfp4Over = 8.f;
 static_assert(kFlashWindowAlign % kKeys == 0, "windows and split parts start on a tile");
 
@@ -48,13 +53,13 @@ template <int HD, KvFormat F>
 constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's codes, then its chunk of block scales
 template <int HD, KvFormat F>
 constexpr size_t kTilesBytes = size_t(2) * 2 * kKeys * kRowBytes<HD, F>;  // as cached: [buffer][K, V][key][bytes]
-template <int HD>
-constexpr size_t kQueryBytes = size_t(kWarps) * (HD / 32) * 32 * sizeof(uint4);  // [warp][32-dim step][lane]
+template <int HD, int WARPS>
+constexpr size_t kQueryBytes = size_t(WARPS) * (HD / 32) * 32 * sizeof(uint4);  // [warp][32-dim step][lane]
 template <int HD, KvFormat F>  // NVFP4: the e4m3 tile [key][HD] and the scales' magnitudes
 constexpr size_t kConvertBytes = F == KvFormat::nvfp4 ? size_t(kKeys) * HD + 256 * sizeof(uint2) : 0;
-template <int HD, KvFormat F>
+template <int HD, KvFormat F, int WARPS>
 constexpr size_t kSmemFp8 =
-    kTilesBytes<HD, F> + kQueryBytes<HD> + size_t(2) * 2 * kKeys * sizeof(float) + kConvertBytes<HD, F>;
+    kTilesBytes<HD, F> + kQueryBytes<HD, WARPS> + size_t(2) * 2 * kKeys * sizeof(float) + kConvertBytes<HD, F>;
 
 // The eight magnitudes of an e2m1 code (0, 0.5, 1, 1.5, 2, 3, 4, 6) times the e4m3 scale `byte` over kNvfp4Over, as
 // e4m3 bytes in the codes' order.
@@ -72,8 +77,8 @@ __device__ __forceinline__ uint2 e2m1x8_to_e4m3(uint32_t w, uint2 magnitudes) {
                         (__byte_perm(even, w, 0x7362u) & 0x80808080u));
 }
 
-template <int HD, KvFormat F>
-__global__ void __launch_bounds__(32 * kWarps)
+template <int HD, KvFormat F, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS)
     k_flash_gqa_fp8(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
                     int pos_add, const float* __restrict__ gate, int ld_gate, Out out, int ld_out, FlashWindow win,
                     FlashSplit split) {
@@ -93,13 +98,13 @@ __global__ void __launch_bounds__(32 * kWarps)
   unsigned char* const raw = smem;
   uint4* const qs = reinterpret_cast<uint4*>(smem + kTilesBytes<HD, F>) + (threadIdx.x >> 5) * KS * 32;  // [step][lane]
   auto row_scales =  // [buffer][K, V][key]
-      reinterpret_cast<float (*)[2][kKeys]>(smem + kTilesBytes<HD, F> + kQueryBytes<HD>);
+      reinterpret_cast<float (*)[2][kKeys]>(smem + kTilesBytes<HD, F> + kQueryBytes<HD, WARPS>);
   uint2* const magnitudes = reinterpret_cast<uint2*>(row_scales + 2);  // NVFP4: [block scale]
   unsigned char* const tile = reinterpret_cast<unsigned char*>(magnitudes + 256);  // NVFP4: [key][HD]
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int group = nh / nkv, kvh = blockIdx.x;
   // The last rows see the most keys: they start first, the short blocks fill the tail.
-  const int block0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * kWarps * kQueries;
+  const int block0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * WARPS * kQueries;
   const int query0 = block0 + (tid >> 5) * kQueries;
   const int row0 = query0 / group, row1 = (query0 + kQueries - 1) / group;  // the warp's rows: [row0, row1]
   const int row_at[2] = {(query0 + g) / group, (query0 + g + 8) / group};
@@ -110,14 +115,14 @@ __global__ void __launch_bounds__(32 * kWarps)
     win.k_lo = part <= tail ? part * split.chunk : tail * split.chunk + half;
     if (part + 1 < split.count) win.k_hi = win.k_lo + (part == tail ? half : split.chunk);
   }
-  const int last_row = min(rows - 1, (block0 + kWarps * kQueries - 1) / group);
+  const int last_row = min(rows - 1, (block0 + WARPS * kQueries - 1) / group);
   const int kwin = min(base + last_row + 1, win.k_hi);  // the block's keys: [win.k_lo, kwin)
   const int key0 = win.k_lo / kKeys * kKeys;            // the first tile's
 
-  // A thread copies the same places of every tile: chunk cc of the keys cr, cr + CR, ... of K and of V, and for NVFP4
-  // one key's block scales.
-  constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = 32 * kWarps / CC, CN = kKeys / CR;
-  static_assert(CC * CR == 32 * kWarps && CN * CR == kKeys, "the block's threads take whole rows of chunks");
+  // A loading thread copies the same places of every tile: chunk cc of the keys cr, cr + CR, ... of K and of V, and for
+  // NVFP4 one key's block scales.
+  constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = kLoaders / CC, CN = kKeys / CR;
+  static_assert(CC * CR == kLoaders && CN * CR == kKeys, "the loading threads take whole rows of chunks");
   const int pitch = NV ? int(KvRef::nvfp4_row(nkv, HD)) : nkv * HD;
   const int cc = tid % CC, cr = tid / CC;
   const uint8_t* const codes[2] = {static_cast<const uint8_t*>(kv.k) + size_t(kvh) * CC * 16 + 16 * cc,
@@ -127,7 +132,7 @@ __global__ void __launch_bounds__(32 * kWarps)
     unsigned char* to = raw + size_t(buf) * 2 * kKeys * RS;
     const bool whole = k0 + kKeys <= kwin;
 #pragma unroll
-    for (int v = 0; v < 2; ++v) {
+    for (int v = 0; v < 2 && tid < kLoaders; ++v) {
       const uint8_t* src = codes[v] + size_t(k0) * pitch;
 #pragma unroll
       for (int u = 0; u < CN; ++u) {
@@ -149,7 +154,7 @@ __global__ void __launch_bounds__(32 * kWarps)
   };
   auto convert = [&](int buf, int v) {  // NVFP4: K or V of a buffer into the e4m3 tile
 #pragma unroll
-    for (int i = tid; i < kKeys * (HD / 16); i += 32 * kWarps) {
+    for (int i = tid; i < kKeys * (HD / 16); i += 32 * WARPS) {
       const int r = i / (HD / 16), c = i % (HD / 16);
       const unsigned char* src = raw + ((size_t(buf) * 2 + v) * kKeys + r) * RS;
       const uint2 w = *reinterpret_cast<const uint2*>(src + 8 * c);
@@ -159,8 +164,8 @@ __global__ void __launch_bounds__(32 * kWarps)
     }
   };
   if constexpr (NV) {
-    static_assert(32 * kWarps == 256, "a thread a block scale");
-    magnitudes[tid] = e2m1_magnitudes(tid);
+    static_assert(kLoaders == 256, "a thread a block scale");
+    if (tid < kLoaders) magnitudes[tid] = e2m1_magnitudes(tid);
   }
   if (win.k_lo < kwin) load(0, key0);
 
@@ -427,13 +432,23 @@ template <int HD, KvFormat F>
 bool launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
             const float* gate, int ld_gate, const Out& out, int ld_out, cudaStream_t st, const FlashWindow& win,
             const FlashSplit& split) {
-  auto kernel = k_flash_gqa_fp8<HD, F>;
-  constexpr size_t smem = kSmemFp8<HD, F>;
-  static const bool fits = set_dynamic_smem(kernel, smem);
-  if (!fits) return false;
-  kernel<<<dim3(nkv, ceil_div(rows * (nh / nkv), kWarps * kQueries), split.count), 32 * kWarps, smem, st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
-  return true;
+  auto go = [&](auto w) {
+    constexpr int warps = decltype(w)::value;
+    auto kernel = k_flash_gqa_fp8<HD, F, warps>;
+    constexpr size_t smem = kSmemFp8<HD, F, warps>;
+    static const bool fits = set_dynamic_smem(kernel, smem);
+    if (!fits) return false;
+    kernel<<<dim3(nkv, ceil_div(rows * (nh / nkv), warps * kQueries), split.count), 32 * warps, smem, st>>>(
+        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
+    return true;
+  };
+  if constexpr (HD == 128) {
+    static const bool wide =
+        resident_blocks(k_flash_gqa_fp8<HD, F, kWide>, 32 * kWide, kSmemFp8<HD, F, kWide>) >=
+        resident_blocks(k_flash_gqa_fp8<HD, F, kNarrow>, 32 * kNarrow, kSmemFp8<HD, F, kNarrow>);
+    if (wide && go(std::integral_constant<int, kWide>{})) return true;
+  }
+  return go(std::integral_constant<int, kNarrow>{});
 }
 }  // namespace
 

@@ -17,9 +17,10 @@ namespace {
 
 using kv_storage::KvFormat;
 
-// A block takes 64 queries of one KV head, 16 a warp: (row, head) pairs in order, the heads of a row together, so a
-// short pass fills its blocks at every number of heads a KV head.  Key tiles of 32 sit on absolute key positions and
-// a query is computed alone in its warp, so its bits depend neither on its pass's rows nor on where they start.
+// A block takes 64 to 192 queries of one KV head (WARPS), 16 a warp: (row, head) pairs in order, the heads of a row
+// together, so a short pass fills its blocks at every number of heads a KV head.  Key tiles of 32 sit on absolute key
+// positions and a query is computed alone in its warp, so its bits depend neither on its pass's rows, nor on where they
+// start, nor on the warps of its block.
 //
 // The tiles: a tile's bytes (K and V, codes and block scales) are read by cp.async a tile ahead.  The block converts
 // K and V once for its warps into binary16 tiles of its shared memory (exact): NVFP4's at head dim 128 into two, both
@@ -31,7 +32,8 @@ using kv_storage::KvFormat;
 // Sum16: Q K^T and P V are summed in binary16, which GeForce tensor cores do at twice the rate of float32 sums
 // (tensor_cores_halve_f32); the sums go into float32 every 64 dims of a score and every 32 keys of an output.  Each
 // query is scaled by a power of two, and P too, so that no sum leaves binary16 (kQueryTop, kProbTop).
-constexpr int kKeys = 32, kQueries = 16, kWarps = 4;
+constexpr int kKeys = 32, kQueries = 16;
+constexpr int kLoaders = 128;  // the block's threads that copy its tiles
 constexpr int kSumSteps = 4;  // MMAs of 16 dims a binary16 sum of a score takes
 
 // The binary16 tile holds a cache's values over 2^tile_shift, exactly: NVFP4's code times block scale (at most 6 x
@@ -71,6 +73,13 @@ constexpr int kRowBytes = F == KvFormat::nvfp4 ? HD / 2 + 16 : HD;  // a row's c
 // binary16 tiles: K's and V's apart (NVFP4 at head dim 128: three blocks an SM still fit), or one for both in turn
 template <int HD, KvFormat F>
 constexpr int kTiles = HD == 128 && F == KvFormat::nvfp4 ? 2 : 1;
+// The warps that share a tile's conversion: kNarrow, and in passes with blocks enough for it kWide.  At head dim 128
+// (`cuda_bench flash 32 2 65536 8192 128`) 12 take 9% off a prompt's passes on FP8 caches and 7% on NVFP4's on an RTX
+// 5080; on an RTX 3090 they add 1% to FP8's and take 3% off NVFP4's.  At 256 (`24 4 65536 8192 256`) 8 take 10% and 9%
+// off on the RTX 3090; on the RTX 5080 they add 3% to FP8's, whose passes keep kNarrow there, and take 2% off NVFP4's.
+constexpr int kNarrow = 4;
+template <int HD>
+constexpr int kWide = HD == 256 ? 8 : 12;
 template <int HD, KvFormat F>
 constexpr size_t kSmem = size_t(kTiles<HD, F>) * kKeys * HD * sizeof(kv16) +
                          size_t(2) * 2 * kKeys * (kRowBytes<HD, F> + sizeof(float));
@@ -118,8 +127,8 @@ __device__ __forceinline__ void convert16(const unsigned char* src, uint32_t sc,
   }
 }
 
-template <int HD, KvFormat F, bool Sum16>
-__global__ void __launch_bounds__(32 * kWarps)
+template <int HD, KvFormat F, bool Sum16, int WARPS>
+__global__ void __launch_bounds__(32 * WARPS)
     k_flash_gqa_scaled(const float* __restrict__ q, KvRef kv, int nh, int nkv, int rows, float scale,
                        const DevParams* P, int pos_add, const float* __restrict__ gate, int ld_gate, Out out,
                        int ld_out, FlashWindow win, FlashSplit split) {
@@ -137,7 +146,7 @@ __global__ void __launch_bounds__(32 * kWarps)
   const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
   const int group = nh / nkv, kvh = blockIdx.x;
   // The last rows see the most keys: they start first, the short blocks fill the tail.
-  const int block0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * kWarps * kQueries;
+  const int block0 = (int(gridDim.y) - 1 - int(blockIdx.y)) * WARPS * kQueries;
   const int query0 = block0 + (tid >> 5) * kQueries;
   const int row0 = query0 / group, row1 = (query0 + kQueries - 1) / group;  // the warp's rows: [row0, row1]
   const int row_at[2] = {(query0 + g) / group, (query0 + g + 8) / group};
@@ -148,14 +157,14 @@ __global__ void __launch_bounds__(32 * kWarps)
     win.k_lo = part <= tail ? part * split.chunk : tail * split.chunk + half;
     if (part + 1 < split.count) win.k_hi = win.k_lo + (part == tail ? half : split.chunk);
   }
-  const int last_row = min(rows - 1, (block0 + kWarps * kQueries - 1) / group);
+  const int last_row = min(rows - 1, (block0 + WARPS * kQueries - 1) / group);
   const int kwin = min(base + last_row + 1, win.k_hi);  // the block's keys: [win.k_lo, kwin)
   const int key0 = win.k_lo / kKeys * kKeys;                             // the first tile's
 
-  // A thread copies the same places of every tile: chunk cc of the rows cr, cr + CR, ... of K and of V, and for NVFP4
-  // one row's block scales (threads 0 to 2 kKeys - 1).
-  constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = 32 * kWarps / CC, CN = kKeys / CR;
-  static_assert(CC * CR == 32 * kWarps && CN * CR == kKeys, "the block's threads take whole rows of chunks");
+  // A loading thread copies the same places of every tile: chunk cc of the rows cr, cr + CR, ... of K and of V, and for
+  // NVFP4 one row's block scales (threads 0 to 2 kKeys - 1).
+  constexpr int CC = (NV ? HD / 2 : HD) / 16, CR = kLoaders / CC, CN = kKeys / CR;
+  static_assert(CC * CR == kLoaders && CN * CR == kKeys, "the loading threads take whole rows of chunks");
   const int pitch = NV ? int(KvRef::nvfp4_row(nkv, HD)) : nkv * HD;
   const int cc = tid % CC, cr = tid / CC;
   const uint8_t* const codes[2] = {static_cast<const uint8_t*>(kv.k) + size_t(kvh) * CC * 16 + 16 * cc,
@@ -165,7 +174,7 @@ __global__ void __launch_bounds__(32 * kWarps)
     unsigned char* to = raw + size_t(buf) * 2 * kKeys * RS;
     const bool whole = k0 + kKeys <= kwin;
 #pragma unroll
-    for (int v = 0; v < 2; ++v) {
+    for (int v = 0; v < 2 && tid < kLoaders; ++v) {
       const uint8_t* src = codes[v] + size_t(k0) * pitch;
       if (whole) {
 #pragma unroll
@@ -192,7 +201,7 @@ __global__ void __launch_bounds__(32 * kWarps)
   };
   auto convert = [&](int buf, int v) {
 #pragma unroll
-    for (int i = tid; i < kKeys * (HD / 16); i += 32 * kWarps) {
+    for (int i = tid; i < kKeys * (HD / 16); i += 32 * WARPS) {
       const int r = i / (HD / 16), b = i % (HD / 16);
       const unsigned char* src = raw + ((size_t(buf) * 2 + v) * kKeys + r) * RS;
       uint32_t w[8];
@@ -483,12 +492,25 @@ template <int HD, KvFormat F, bool Sum16>
 void launch(const float* q, const KvRef& kv, int nh, int nkv, int rows, float scale, const DevParams* P, int pos_add,
             const float* gate, int ld_gate, Out out, int ld_out, cudaStream_t st, const FlashWindow& win,
             const FlashSplit& split) {
-  auto kernel = k_flash_gqa_scaled<HD, F, Sum16>;
   constexpr size_t smem = kSmem<HD, F>;
-  static const bool attr = set_dynamic_smem(kernel, smem);
-  (void)attr;
-  kernel<<<dim3(nkv, ceil_div(rows * (nh / nkv), kWarps * kQueries), split.count), 32 * kWarps, smem, st>>>(
-      q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
+  const int queries = rows * (nh / nkv);
+  auto go = [&](auto w) {
+    constexpr int warps = decltype(w)::value;
+    auto kernel = k_flash_gqa_scaled<HD, F, Sum16, warps>;
+    static const bool attr = set_dynamic_smem(kernel, smem);
+    (void)attr;
+    kernel<<<dim3(nkv, ceil_div(queries, warps * kQueries), split.count), 32 * warps, smem, st>>>(
+        q, kv, nh, nkv, rows, scale, P, pos_add, gate, ld_gate, out, ld_out, win, split);
+  };
+  constexpr int wide = kWide<HD>;
+  if (HD == 128 || F == KvFormat::nvfp4 || compiled_arch() < 89) {
+    // Two waves of wide blocks or more: fewer would leave SMs idle that narrow ones fill.
+    static ResidentCache resident;
+    const int wave = resident.get(k_flash_gqa_scaled<HD, F, Sum16, wide>, 32 * wide, smem);
+    if (int64_t(nkv) * split.count * (queries / (wide * kQueries)) >= 2 * int64_t(wave))
+      return go(std::integral_constant<int, wide>{});
+  }
+  go(std::integral_constant<int, kNarrow>{});
 }
 }  // namespace
 
