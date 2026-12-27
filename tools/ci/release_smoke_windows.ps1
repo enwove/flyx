@@ -84,7 +84,7 @@ if (Test-Path $vswhere) {
 function Test-Cli([string] $Name, [string] $Flyx, [string[]] $SmokeArgs) {
   if ($dumpbin) {
     $deps = & $dumpbin /nologo /dependents $Flyx | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
-    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|nvcuda|cudart|nvml)' }
+    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)' }
     if ($bad) { Write-Result "$Name`: DLLs it imports" 'FAIL' "needs $($bad -join ', ') (all: $($deps -join ', '))" }
     else { Write-Result "$Name`: DLLs it imports" 'ok' ($deps -join ', ') }
   } else { Write-Result "$Name`: DLLs it imports" 'skipped' 'no dumpbin on this machine' }
@@ -149,11 +149,17 @@ function Test-Ui([string] $Name, [string] $FlyxUi) {
   Write-Result "$Name`: bin\flyx-ui.exe" 'ok' (Split-Path -Leaf $FlyxUi)
 
   if ($dumpbin) {
+    $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
+    $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
     $deps = & $dumpbin /nologo /dependents $FlyxUi | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
-    $bad = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|nvcuda|cudart|nvml)' }
-    if ($bad) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "needs $($bad -join ', ') (all: $($deps -join ', '))" }
-    elseif (-not $deps) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' 'could not inspect imports' }
-    else { Write-Result "$Name`: flyx-ui DLLs it imports" 'ok' ($deps -join ', ') }
+    if ($LASTEXITCODE -or -not $deps) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' 'could not inspect imports' }
+    else {
+      $bad = $deps | Where-Object { $_ -match $uiForbidden }
+      $other = $deps | Where-Object { $_ -notmatch $uiSystem }
+      if ($bad) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "forbidden imports $($bad -join ', ') (all: $($deps -join ', '))" }
+      elseif ($other) { Write-Result "$Name`: flyx-ui DLLs it imports" 'FAIL' "unexpected imports $($other -join ', ') (all: $($deps -join ', '))" }
+      else { Write-Result "$Name`: flyx-ui DLLs it imports" 'ok' ($deps -join ', ') }
+    }
   } else { Write-Result "$Name`: flyx-ui DLLs it imports" 'skipped' 'no dumpbin on this machine' }
 
   $r = Invoke-Program $FlyxUi @('--version')

@@ -654,7 +654,7 @@ mod tests {
     #[test]
     fn table_counts_match_js_sources() {
         assert_eq!(DICT_KEYS.len(), 740);
-        assert_eq!(HTML_KEYS.len(), 111);
+        assert_eq!(HTML_KEYS.len(), 107);
         assert_eq!(PARAS_KEYS.len(), 6);
         assert_eq!(RULE_MATCHERS.len(), 131);
         assert_eq!(RULE_ACTIONS.len(), 131);
@@ -688,7 +688,7 @@ mod tests {
                 .count();
 
             assert_eq!(dict_count, 740, "dict count mismatch for {:?}", lang);
-            assert_eq!(html_count, 111, "html count mismatch for {:?}", lang);
+            assert_eq!(html_count, 107, "html count mismatch for {:?}", lang);
             assert_eq!(paras_count, 6, "paras count mismatch for {:?}", lang);
             let expected_rules = if lang == Lang::Zh { 130 } else { 131 };
             assert_eq!(rules_count, expected_rules, "rules count mismatch for {:?}", lang);

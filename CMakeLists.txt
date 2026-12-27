@@ -562,7 +562,6 @@ if(NOT _flyx_ui_mode STREQUAL "OFF")
 endif()
 
 if(_flyx_ui_enabled)
-  include(GNUInstallDirs)
   set(FLYX_UI_TARGET_DIR "${CMAKE_BINARY_DIR}/flyx-ui-target")
   set(FLYX_UI_CARGO_PROFILE "$<IF:$<CONFIG:Debug>,dev,release>")
   set(FLYX_UI_CARGO_OUT
@@ -574,33 +573,24 @@ if(_flyx_ui_enabled)
     set(FLYX_UI_RUNTIME_DIR "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
   endif()
   set(FLYX_UI_OUT "${FLYX_UI_RUNTIME_DIR}/flyx-ui${CMAKE_EXECUTABLE_SUFFIX}")
-  set(_flyx_ui_extra_env "")
+  set(_flyx_ui_static_crt OFF)
   if(WIN32 AND FLYX_STATIC_RUNTIME)
-    string(ASCII 31 _flyx_us)
-    set(_flyx_crt_flag "-Ctarget-feature=+crt-static")
-    if(DEFINED ENV{CARGO_ENCODED_RUSTFLAGS} AND NOT "$ENV{CARGO_ENCODED_RUSTFLAGS}" STREQUAL "")
-      set(_flyx_encoded_rustflags "$ENV{CARGO_ENCODED_RUSTFLAGS}${_flyx_us}${_flyx_crt_flag}")
-    elseif(DEFINED ENV{RUSTFLAGS} AND NOT "$ENV{RUSTFLAGS}" STREQUAL "")
-      string(REGEX MATCHALL "[^ \t\r\n]+" _flyx_rustflags_list "$ENV{RUSTFLAGS}")
-      list(APPEND _flyx_rustflags_list "${_flyx_crt_flag}")
-      string(JOIN "${_flyx_us}" _flyx_encoded_rustflags ${_flyx_rustflags_list})
-    else()
-      set(_flyx_encoded_rustflags "${_flyx_crt_flag}")
-    endif()
-    set(_flyx_ui_extra_env "CARGO_ENCODED_RUSTFLAGS=${_flyx_encoded_rustflags}")
+    set(_flyx_ui_static_crt ON)
   endif()
   add_custom_target(flyx-ui ALL
-    COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${FLYX_UI_TARGET_DIR}" ${_flyx_ui_extra_env}
-            ${FLYX_CARGO} build --profile ${FLYX_UI_CARGO_PROFILE}
-            --manifest-path "${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${FLYX_UI_RUNTIME_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${FLYX_UI_CARGO_OUT}"
-            "${FLYX_UI_OUT}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DCARGO=${FLYX_CARGO}"
+            "-DMANIFEST=${CMAKE_SOURCE_DIR}/apps/flyx-ui/Cargo.toml"
+            "-DTARGET_DIR=${FLYX_UI_TARGET_DIR}"
+            "-DPROFILE=${FLYX_UI_CARGO_PROFILE}"
+            "-DCARGO_OUT=${FLYX_UI_CARGO_OUT}"
+            "-DRUNTIME_OUT=${FLYX_UI_OUT}"
+            "-DSTATIC_CRT=${_flyx_ui_static_crt}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/build_ui.cmake"
     COMMENT "Building native flyx-ui console"
     VERBATIM)
   install(PROGRAMS "${FLYX_UI_OUT}"
-          DESTINATION ${CMAKE_INSTALL_BINDIR})
+          DESTINATION bin)
 endif()
 
 # ---- install: the layout of the release package ------------------------------------------

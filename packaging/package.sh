@@ -6,8 +6,8 @@
 #   bash packaging/package.sh            # tarball + Python wheel into dist/
 #
 #   dist/flyx-<version>-linux-x86_64-cuda13.tar.gz
-#       bin/ (flyx; flyx-server, a link to it), lib/ (libflyx.so, flyx/ backends),
-#       include/, python/; needs only libc and the NVIDIA driver (>= 580)
+#       bin/ (flyx; flyx-server, a link to it; flyx-ui, native desktop console), lib/ (libflyx.so, flyx/ backends),
+#       include/, python/; engine binaries need only libc and the NVIDIA driver (>= 580)
 #   dist/flyx-<version>-py3-none-manylinux_<glibc>_x86_64.whl
 #       the ctypes binding with the same libraries inside (no torch)
 #

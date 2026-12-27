@@ -82,10 +82,10 @@ try {
   # CUDA and the C/C++ runtimes are linked in. The backend loads the driver and NVML when it starts; DXGI tells it
   # what the process holds of the GPU (backend ABI 37); USERENV supplies CreateEnvironmentBlock (os_windows.cpp);
   # VERSION is linked into flyx_core (CMakeLists.txt, since #70).
-  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-.*)\.dll$'
+  $system = '^(KERNEL32|USER32|ADVAPI32|USERENV|SHELL32|WS2_32|WINHTTP|ole32|OLEAUT32|bcrypt|CRYPT32|SHLWAPI|GDI32|IPHLPAPI|DXGI|VERSION|api-ms-win-(?!crt-).*)\.dll$'
   # bin\flyx-ui.exe links the CRT statically (+crt-static) and uses built-in Windows GUI/system DLLs only.
-  $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-.*)\.dll$'
-  $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase_clr|nvcuda|cudart|nvml)'
+  $uiSystem = '^(KERNEL32|KERNELBASE|ntdll|USER32|GDI32|MSIMG32|DWMAPI|IMM32|UXTHEME|UIAutomationCore|COMCTL32|COMDLG32|SHCORE|WINMM|DWRITE|d2d1|WINDOWSCODECS|ADVAPI32|USERENV|SHELL32|SHLWAPI|ole32|OLEAUT32|PROPSYS|RPCRT4|combase|WS2_32|WINHTTP|WININET|IPHLPAPI|DNSAPI|SECUR32|SSPICLI|CRYPT32|CRYPTBASE|bcrypt|bcryptprimitives|NCrypt|WINTRUST|VERSION|POWRPROF|WTSAPI32|PSAPI|NETAPI32|MPR|DBGHELP|api-ms-win-(?!crt-).*)\.dll$'
+  $uiForbidden = '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt-|nvcuda|cudart|nvml)'
   foreach ($f in Get-ChildItem -LiteralPath $P -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' }) {
     $deps = dumpbin /nologo /dependents $f.FullName | Where-Object { $_ -match '^\s+\S+\.dll\s*$' } | ForEach-Object { $_.Trim() }
     if ($LASTEXITCODE -or -not $deps) { throw "could not inspect imports of $($f.Name)" }
