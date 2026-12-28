@@ -4,7 +4,9 @@
 //   blocks.h the model as blocks and the state table
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
-//   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
+//   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
+//   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
+//                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
 //   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
@@ -2301,7 +2303,7 @@ struct flyx_seq {
   };
   Tiered tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats, bool pageable = false,
                       int ring_tail = 0, bool even_dev = false, int cache_dev_pos = -1);
-  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/state.cpp).
+  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/kv_tier_plan.h).
   uint64_t pinned_budget = UINT64_MAX;  // sampled once per seq_size / seq_new_in so dry-run & real build agree
   size_t page_spill_vram = 0;           // extra VRAM headroom reserved in seq_size() for WDDM spill
   size_t page_spill_host = 0;           // extra host memory headroom reserved in seq_size() for WDDM spill

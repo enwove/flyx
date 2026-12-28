@@ -128,7 +128,7 @@ else()
   target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/moe_mxfp4_mxfp8_none.cu)
 endif()
 
-set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
+set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/kv_tier_plan.cpp
                             PROPERTIES OBJECT_DEPENDS ${FLYX_GEMM_TABLES})
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
@@ -144,6 +144,8 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/cpu_execution.cpp
   runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/own_pages.cpp runtime/map_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/ple_prefetch.cpp
+  runtime/session_state.cpp runtime/kv_tier_plan.cpp runtime/kv_cache_rules.cpp runtime/kv_cache_alloc.cpp
+  runtime/kv_spill_buffers.cpp runtime/demand_slots.cpp
   regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
   regions/paged_row_banks.cpp regions/plan.cpp)
 set(FLYX_CUDA_BIND_SOURCES
