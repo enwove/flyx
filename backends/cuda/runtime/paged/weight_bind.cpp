@@ -9,10 +9,8 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/paged/host_tier_spill.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/paged/plan_translate.h"
-#include "backends/cuda/runtime/paged/weight_home.h"
 #include "backends/cuda/runtime/working_set.h"
 
 #include <algorithm>
