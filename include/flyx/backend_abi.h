@@ -95,12 +95,13 @@ typedef enum {
   FLYX_ACT_MXFP8 = 4,     /* MXFP4 weights, mxfp8/mxfp8: e4m3 values with a power-of-two scale per 32 (ops/dtype/ref.h:
                              round_mxfp8) on block-scaled tensor cores (SGLang's, FlashInfer's CUTLASS kernels) */
   FLYX_ACT_MXFP8_Q8 = 5,  /* MXFP4 weights, mxfp8/q8: FLYX_ACT_MXFP8's in prefill, FLYX_ACT_Q8's in rounds */
-  FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are (F32 or BF16 weights alone; the backends refuse
-                             it on any other dtype): routers and the small linears llama.cpp keeps in float32 (NemoChonk's
-                             router and indexer head weights).  Only on the weights read with float32 inputs: an MoE
-                             block's router, a DSA attention's index_w, a rel_attn block's sink_proj, k_conv_proj or
-                             v_conv_proj; the backends refuse it on any other weight.  models/ sets it; --activations
-                             never names it. */
+  FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are in rounds; a pass of more than FLYX_MAX_ROWS rows may
+                             take each as two bf16 parts, their sum within 2^-17 of it, never rounded to one (F32 or
+                             BF16 weights alone; the backends refuse it on any other dtype): routers and the small
+                             linears llama.cpp keeps in float32 (NemoChonk's router and indexer head weights).  Only on
+                             the weights read with float32 inputs: an MoE block's router, a DSA attention's index_w, a
+                             rel_attn block's sink_proj, k_conv_proj or v_conv_proj; the backends refuse it on any
+                             other weight.  models/ sets it; --activations never names it. */
 } flyx_activations;
 
 /* Host memory in pieces of one size: bytes go piece after piece, so

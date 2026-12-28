@@ -756,7 +756,8 @@ void bench_moe_pass(int argc, char** argv) {
 // E experts over K, the TOP best (gpt-oss-120b: 128 2880 4 softmax, with a logit bias; Inkling-2-Mini: 128 2304 8
 // sigmoid, with a selection bias), the router's values bf16 values (read 16 bits a value, as both models' are), a
 // pass of ROWS rows: moe_route_pass, linear_f32_pass then moe_route (its fusion=0, the same experts and weights,
-// checked), and the bf16 GEMM then moe_route (a router moe_route_pass does not take), us a call, 20 runs after 3.
+// checked), router_f32_pass then moe_route (more than 128 experts), and the bf16 GEMM then moe_route (a router
+// moe_route_pass does not take), us a call, 20 runs after 3.
 void bench_route(int argc, char** argv) {
   const int E = argc > 2 ? std::atoi(argv[2]) : 128, K = argc > 3 ? std::atoi(argv[3]) : 2880,
             top = argc > 4 ? std::atoi(argv[4]) : 4;
@@ -787,7 +788,8 @@ void bench_route(int argc, char** argv) {
   auto* w2 = mem.zeroed<float>(size_t(most) * top);
   CK(cudaDeviceSynchronize());
   std::printf("router of %d experts over %d, the %d best (%s), bf16 values: us a call\n"
-              "   rows  moe_route_pass  linear_f32_pass+moe_route  bf16 GEMM+moe_route  same\n",
+              "   rows  moe_route_pass  linear_f32_pass+moe_route  router_f32_pass+moe_route  bf16 GEMM+moe_route"
+              "  same\n",
               E, K, top, sigmoid ? "sigmoid" : "softmax");
   for (int R : rows_list) {
     auto route = [&](int* idx, float* w) {
@@ -811,11 +813,15 @@ void bench_route(int argc, char** argv) {
       CK(cudaMemcpy(d.data(), w2, d.size() * 4, cudaMemcpyDeviceToHost));
       same = a == b && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
     }
+    const double tensor_cores = router_f32_pass_takes(x, K, rw, E, K) ? 1e3 * time_ms([&] {
+      router_f32_pass(x, K, rw, E, K, logits, E, R, L);
+      route(i1, w1);
+    }, 20) : 0.0;
     const double bf16_path = 1e3 * time_ms([&] {
       gemm(x, K, w16, E, K, logits, E, R, false, L);
       route(i1, w1);
     }, 20);
-    std::printf("%7d  %14.1f  %25.1f  %19.1f  %s\n", R, fused, apart, bf16_path,
+    std::printf("%7d  %14.1f  %25.1f  %25.1f  %19.1f  %s\n", R, fused, apart, tensor_cores, bf16_path,
                 takes ? (same ? "yes" : "NO") : "-");
     std::fflush(stdout);
   }

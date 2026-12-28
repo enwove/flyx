@@ -75,7 +75,8 @@ void expect_device_bits(const std::string& what, const float* got, const float* 
 }
 
 // gemm() (regions/linear.cpp) on a FLYX_ACT_F32 weight (Lin::f32_inputs) of w's values: linear_f32 in rounds and in
-// passes of up to 16 rows, linear_f32_pass in longer passes, both on the float32 rows as they are.
+// passes of up to 16 rows, in longer passes router_f32_pass where it takes the weight, else linear_f32_pass, all held
+// to the float32 rows as they are.
 void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int rows) {
   Lin lin;
   lin.round = w;
@@ -86,11 +87,11 @@ void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int r
 }  // namespace
 
 // gemm()'s FLYX_ACT_F32 branch on NemoChonk's router (512 outputs over 3,072) against ops::linear in float64 on the
-// float32 rows as they are, in passes of 1, 16, 17, 128, 300, 4,096 and 4,100 rows (linear_f32_pass's blocks of 2, 4
-// and 8 rows, and float32 weights' 32 past 4,096): R, a row alone the bits it has among 16 (linear_f32); K, a row the
-// bits it has in the pass of 4,096 in every longer or shorter pass, from row 0 and from rows off a block's
-// (linear_f32_pass); an F32 weight whose values are off bf16 (RoundWeight::f32, as bind holds it) and a BF16 one (its
-// 16 bits, RoundWeight::b16: the bits of the same values in 32).
+// float32 rows as they are, in passes of 1, 16, 17, 128, 300, 4,096 and 4,100 rows: R, a row alone the bits it has
+// among 16 (linear_f32); K, a row the bits it has in the pass of 4,096 in every longer or shorter pass, from row 0 and
+// from rows off a block's; an F32 weight whose values are off bf16 (RoundWeight::f32, as bind holds it:
+// linear_f32_pass) and a BF16 one (its 16 bits, RoundWeight::b16: router_f32_pass; up to 16 rows the bits of the same
+// values in 32).
 void test_linear_f32_act() {
   std::printf("linear_f32_act\n");
   constexpr int N = 512, K = 3072, kRows = 4100, kPass = 4096;
@@ -155,15 +156,14 @@ void test_linear_f32_act() {
                              std::to_string(p.from + p.rows) + " as a pass of their own",
                          y, pass + size_t(p.from) * N, size_t(std::min(p.rows, kPass - p.from)) * N);
     }
-    if (b16) {  // the 16 bits against the same values in 32, linear_f32 and linear_f32_pass (blocks of 8 and 32)
-      for (const int rows : {FLYX_MAX_ROWS, kPass, kRows}) {
-        act_f32_linear(dx, RoundWeight{d32}, N, K, y, rows);
-        float* y16 = dev<float>(size_t(rows) * N);
-        act_f32_linear(dx, rw, N, K, y16, rows);
-        expect_device_bits("linear_f32_act BF16 rows " + std::to_string(rows) + ": 16 bits = 32", y16, y,
-                           size_t(rows) * N);
-        cudaFree(y16);
-      }
+    if (b16) {  // the 16 bits against the same values in 32 (linear_f32); a longer pass router_f32_pass's bits
+      act_f32_linear(dx, RoundWeight{d32}, N, K, y, FLYX_MAX_ROWS);
+      act_f32_linear(dx, rw, N, K, pass, FLYX_MAX_ROWS);
+      expect_device_bits("linear_f32_act BF16: 16 bits = 32", pass, y, size_t(FLYX_MAX_ROWS) * N);
+      act_f32_linear(dx, rw, N, K, y, FLYX_MAX_ROWS + 1);
+      router_f32_pass(dx, K, rw, N, K, pass, N, FLYX_MAX_ROWS + 1, TL);
+      expect_device_bits("linear_f32_act BF16: a pass's router on tensor cores", y, pass,
+                         size_t(FLYX_MAX_ROWS + 1) * N);
     }
     cudaFree(d32);
     if (d16) cudaFree(d16);
@@ -172,6 +172,89 @@ void test_linear_f32_act() {
   cudaFree(y);
   cudaFree(pass);
   cudaFree(row);
+}
+
+// router_f32_pass (a pass's router of more than 128 outputs, bf16-valued weights, on tensor cores) against ops::linear
+// in float64 on its inputs' two bf16 parts, and on the float32 rows as they are at the same tolerance: outputs and rows
+// that end inside a block and a warp, one stage of K, rows apart in memory, inputs of magnitudes 2^-20 to 2^20 in a
+// row; K, a row the same bits in passes of other lengths and starts, which take blocks of both shapes (257 outputs:
+// 2,100 rows fill 198 blocks of 32 x 128, more than a GPU's SMs); nothing written past a row's outputs or the pass's
+// rows; what it does not take.
+void test_router_f32_pass() {
+  std::printf("router_f32_pass\n");
+  struct Shape {
+    int N, K, R;
+  };
+  for (const Shape sh : {Shape{129, 32, 200}, Shape{257, 96, 2100}, Shape{384, 2880, 150}, Shape{512, 3072, 129}}) {
+    const int N = sh.N, K = sh.K, R = sh.R, ldx = K + 4, ldy = N + 3;
+    seed("router_f32_pass", N, K, R);
+    const std::string at = "router_f32_pass " + std::to_string(N) + "x" + std::to_string(K);
+    std::vector<float> x = randf(size_t(R) * ldx, 1.0);
+    for (size_t i = 0; i < x.size(); ++i)
+      if (i / size_t(ldx) % 2) x[i] = std::ldexp(x[i], int(i * 7 % 41) - 20);
+    Vec exact(size_t(R) * K);
+    for (int r = 0; r < R; ++r)
+      std::copy_n(x.begin() + ptrdiff_t(r) * ldx, K, exact.begin() + ptrdiff_t(r) * K);
+    Vec parts(exact.size());
+    for (size_t i = 0; i < exact.size(); ++i) {
+      const double high = from_bf16(to_bf16(exact[i]));
+      parts[i] = high + from_bf16(to_bf16(exact[i] - high));
+    }
+    Vec w = randv(size_t(N) * K, 0.02);
+    round_bf16(w);
+    const std::vector<float> w32 = as_f32(w);
+    const flyx_tensor_view view = view_f32(w32, N, K);
+    Vec want_parts(size_t(R) * N), want_exact(want_parts.size());
+    ops::linear(parts.data(), R, K, &view, N, want_parts.data());
+    ops::linear(exact.data(), R, K, &view, N, want_exact.data());
+    float* dx = up_f(x);
+    const RoundWeight rw{nullptr, up_bf16(w)};
+    const size_t held = size_t(R + 32) * ldy;  // a block's rows past the longest pass
+    float* y = dev<float>(held);
+    expect_true(at + " taken", router_f32_pass_takes(dx, ldx, rw, N, K));
+    auto rows_of = [&](int from, int rows) {
+      CK(cudaMemset(y, 0xFF, held * sizeof(float)));  // NaNs
+      router_f32_pass(dx + size_t(from) * ldx, ldx, rw, N, K, y, ldy, rows, TL);
+      const Vec padded = down(y, held);
+      Vec out;
+      bool kept = true;
+      for (size_t i = 0; i < held; ++i) {
+        if (i / size_t(ldy) < size_t(rows) && i % size_t(ldy) < size_t(N)) out.push_back(padded[i]);
+        else kept = kept && std::isnan(padded[i]);
+      }
+      expect_true(at + ": " + std::to_string(rows) + " rows from " + std::to_string(from) +
+                      " write nothing past their outputs",
+                  kept);
+      return out;
+    };
+    const Vec all = rows_of(0, R);
+    for (const int parity : {0, 1}) {  // rows of one magnitude, and of many: each held to its own scale
+      auto alternate = [&](const Vec& v) {
+        Vec out;
+        for (int r = parity; r < R; r += 2)
+          out.insert(out.end(), v.begin() + ptrdiff_t(r) * N, v.begin() + ptrdiff_t(r + 1) * N);
+        return out;
+      };
+      const std::string inputs = at + (parity ? ", inputs of many magnitudes" : "");
+      expect(inputs, alternate(all), alternate(want_parts), 2e-5);
+      expect(inputs + ", on the float32 rows", alternate(all), alternate(want_exact), 2e-5);
+    }
+    struct Part {
+      int from, rows;
+    };
+    for (const Part p : {Part{0, 1}, Part{0, 17}, Part{5, 64}, Part{1, 128}, Part{R - 23, 23}, Part{3, R - 3}})
+      expect_bits(at + ": rows " + std::to_string(p.from) + ".." + std::to_string(p.from + p.rows) +
+                      " as a pass of their own",
+                  rows_of(p.from, p.rows),
+                  Vec(all.begin() + ptrdiff_t(p.from) * N, all.begin() + ptrdiff_t(p.from + p.rows) * N));
+    expect_true(at + ": 128 outputs, K off 32, rows off 16 bytes and float32 weights refused",
+                !router_f32_pass_takes(dx, ldx, rw, 128, K) && !router_f32_pass_takes(dx, ldx, rw, N, K - 8) &&
+                    !router_f32_pass_takes(dx + 1, ldx, rw, N, K) &&
+                    !router_f32_pass_takes(dx, ldx, RoundWeight{dx}, N, K));
+    cudaFree(dx);
+    cudaFree(const_cast<bf16*>(rw.b16));
+    cudaFree(y);
+  }
 }
 
 // moe_route with bias_on_logits (router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus

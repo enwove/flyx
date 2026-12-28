@@ -694,6 +694,7 @@ void test_dsa_attention();
 void test_dsa_context();
 // ---- RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
 void test_linear_f32_act();
+void test_router_f32_pass();
 void test_moe_route_logit_bias();
 void test_relu2();
 void test_mlp_relu2();

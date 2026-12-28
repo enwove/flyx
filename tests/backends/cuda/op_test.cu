@@ -449,6 +449,7 @@ void run_shard_nemochonk() {
   test_dsa_attention();
   test_dsa_context();
   test_linear_f32_act();
+  test_router_f32_pass();
   test_moe_route_logit_bias();
   test_relu2();
   test_mlp_relu2();

@@ -5547,7 +5547,8 @@ void MoeRun::route_experts(const float* r_rows) {
   // and weights); bf16 weights of 129 to 512 experts in passes of 256 rows or more, fused (moe_route_pass256);
   // else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route.  The fused routers
   // select by the gated scores: a router with the bias on the logits takes linear_f32_pass's logits (or its GEMM's,
-  // FLYX_ACT_F32's linear_f32_pass past 128 experts), then moe_route with bias_on_logits, fused or not.
+  // FLYX_ACT_F32's router_f32_pass or linear_f32_pass past 128 experts), then moe_route with bias_on_logits, fused or
+  // not.
   route_pass256 = !ps.round && fused && !f.expert_scale && !f.router_bias_on_logits && !f.router.f32_inputs &&
                   moe_route_pass256_takes(router_x, H, f.router.round, R, E, H, K, L);
   const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
