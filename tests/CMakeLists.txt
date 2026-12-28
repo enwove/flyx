@@ -488,6 +488,9 @@ flyx_register_test(kv_plane_fit kv_plane_fit_test)
 # ABI 113 paged_kv: which builds and which dry sizings take the slots, and each cache's home (pure CPU).
 flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp)
 flyx_register_test(kv_slot_policy kv_slot_policy_test)
+# Which rows of a prompt pass a request embeds, captures or keeps a state at, against counts row by row (pure CPU).
+flyx_add_unit_test(prompt_rows_test backends/cuda/runtime/prompt_rows_test.cpp)
+flyx_register_test(prompt_rows prompt_rows_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)

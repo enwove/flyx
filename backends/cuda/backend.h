@@ -5,7 +5,8 @@
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
 //   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
-//   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/prompt_pass.cpp  prefill passes
+//   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
@@ -2754,7 +2755,7 @@ struct Pass {
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
   int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes
-  // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
+  // A layer-major pass's multimodal rows (prompt_pass.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
   // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
   const int* embed_lo = nullptr;
   // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved

@@ -56,9 +56,10 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
                       launchers/ declares the public launchers, a header a family, which its kernels include
                       (kernels.cuh: all of them, for the runtime and the tests); common/ holds device.cuh, launch.h
   regions/            Generic and fused region implementations (layers.cpp, linear.cpp, plan.cpp)
-  runtime/            Sequence buffers & VMM KV mapping (state.cpp), CUDA-graph rounds & rollback (runner.cpp),
-                      round-graph memory and each session's room for it (graphs.cpp), disk-offloaded vision
-                      weight streaming (vision_disk.cpp), adaptive host wait (sleep.cpp), NVML telemetry (device_stats.cpp)
+  runtime/            Sequence buffers & VMM KV mapping (state.cpp), prompt passes (prompt_pass.cpp), CUDA-graph
+                      rounds & rollback (runner.cpp), round-graph memory and each session's room for it
+                      (graphs.cpp), disk-offloaded vision weight streaming (vision_disk.cpp), adaptive host wait
+                      (sleep.cpp), NVML telemetry (device_stats.cpp)
   runtime/paged/      Object residency, paged weight binding, transfers and execution of published plans
   runtime/offload/    Expert layouts, host dot products and cold work dispatched through CpuExecution
   loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
