@@ -71,6 +71,10 @@ bool gemm_fp4_tma_glu(const bf16*, const uint8_t*, const uint8_t*, const float*,
 bool i8_row_repack_w_q8_0(const uint8_t*, const uint16_t*, int, int, int8_t*, float*, cudaStream_t) { return false; }
 bool i8_row_repack_a_q8_0(const int8_t*, const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }
 bool i8_row_quant_f32(const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }
+bool rmsnorm_row_i8(const float*, int, const float*, float, float, int, int, int8_t*, float*, const Launch&) {
+  return false;
+}
+bool swiglu_row_i8(const float*, int, int, int, int, int8_t*, float*, const Launch&) { return false; }
 bool gemm_i8_row_tma(const int8_t*, const float*, const int8_t*, const float*, int, int, float*, int, int, bool,
                      cudaStream_t, int) {
   return false;

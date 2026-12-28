@@ -281,7 +281,9 @@ row of W alone), with K's runs on CTAs of their own where its tiles leave SMs id
 the last (`test_i8_row_q8w`: the repack and the GEMM's bits on both tiles at every split, onto y or not, and in bf16;
 `test_moe_prompt_fast`: W whole, in slices and converted). Inputs come directly from float32 rows via
 `i8_row_quant_f32` (`gemm_blocks` non-staged passes; 32 to 256 threads a row by K, the host's float32 steps:
-`test_i8_row_q8w`), from direct per-row INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`,
+`test_i8_row_q8w`), from direct per-row INT8 producers (`rmsnorm_row_i8` and `swiglu_row_i8`, a fused block's norm
+before its in-projection or its MLP and its gated activation before the down projection: `i8_row_quant_f32`'s bytes on
+`rmsnorm`'s and `swiglu`'s rows, `test_i8_row_q8w`; `hc_scatter_rmsnorm_bf16_row_i8`,
 `gdn_gated_norm_split_o16_row_i8`, `gemm_i8_row_tma_hc_down`'s `act_i8` (the fused tile's epilogue, or where the q8w
 GEMM's tiles fit one wave of the SMs, or the room does not hold W's per-row form, that GEMM and `k_hc_down_split_rows`
 on its rows: the same bits, `test_i8_row_q8w`), and

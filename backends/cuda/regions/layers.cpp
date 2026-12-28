@@ -137,8 +137,8 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
 
 // Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks
 // (gemm_blocks_i8_row_f32_takes).  A fused producer stages no 8-bit rows for such a GEMM, where they would reach it
-// quantized twice (gemm_presplit's per-row repack): it writes the float32 rows fusion=0's producer writes and runs gemm
-// (Gate 2).
+// quantized twice (gemm_presplit's per-row repack): it writes per-row INT8 itself (rmsnorm_row_i8, swiglu_row_i8), or
+// the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
 bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
   return w.packed() && w.blk.size() == 1 && gemm_blocks_i8_row_f32_takes(w.blk[0], K, R, L);
 }
@@ -146,7 +146,11 @@ bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
-  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
+  if (fused && lin_i8_row_f32_takes(w, H, R, L)) {
+    if (w.blk[0].rows == N && rmsnorm_row_i8(x, H, n.w, n.offset, n.eps, R, H, L.scratch->q8, L.scratch->row_scale, L))
+      return gemm_blocks_i8_row_staged(w.blk[0], H, out, ld_out, R, false, L);
+    fused = false;  // the GEMM reads the norm's float32 rows
+  }
   if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
     gemm_presplit(w, N, H, out, ld_out, R, false, norm_a4_rows(x, H, n, R, H, L));
   } else if (fused) {
@@ -283,8 +287,7 @@ void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int l
     if (!norm_staged) rmsnorm_split(x, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, f.w_gu.q8_inputs());
     gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
   } else {
-    rmsnorm(x, H, f.norm.w, f.norm.offset, f.norm.eps, h, H, R, H, L.st);
-    gemm(h, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
+    norm_project(x, h, proj, ld_proj, R, f.norm, f.w_gu, I, H, L, fused);
   }
   // swiglu_split's 8-bit rows hold a warp's 64 values (I % 64 == 0); else swiglu and the down GEMM's own staging,
   // which give the same bits
@@ -354,8 +357,11 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   // Where gemm takes either GEMM's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the generic body below runs
-  // instead (the norm after down still the one the caller asked for: finish).
-  if (fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L) && !lin_i8_row_f32_takes(f.w_down, I, R, L)) {
+  // instead, that GEMM's producer writing its per-row rows (the norm after down still the one the caller asked for:
+  // finish).
+  const bool gu_i8 = fused && lin_i8_row_f32_takes(f.w_gu, H, R, L);
+  const bool down_i8 = fused && lin_i8_row_f32_takes(f.w_down, I, R, L);
+  if (fused && !gu_i8 && !down_i8) {
     // A pass on block weights whose gate|up GEMM the tiles take: the activation in its epilogue (mlp_pass_glu), the
     // norm's 8-bit rows in proj.
     if (!norm_staged && mlp_pass_glu_takes(f.w_gu, f.w_down, H, I, proj, ld_proj, R, exact_glu, L)) {
@@ -402,8 +408,13 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     finish();
     return;
   }
-  rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
-  gemm(h, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
+  norm_project(x, h, proj, ld_proj, R, n, f.w_gu, 2 * I, H, L, gu_i8);
+  // (rows ld_act != I apart reach gemm's per-row INT8 through its 32-value groups, other bits than the direct ones)
+  if (down_i8 && ld_act == I && f.w_down.blk[0].rows == H && !exact_glu &&
+      swiglu_row_i8(proj, ld_proj, I, R, f.act, L.scratch->q8, L.scratch->row_scale, L)) {
+    gemm_blocks_i8_row_staged(f.w_down.blk[0], I, down_y, H, R, down_add, L);
+    return finish();
+  }
   swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act, exact_glu);
   // The fused gate|up GEMM keeps the activated rows (act(g) u) in bf16 (gemm_glu_staged); a down projection of NVFP4
   // inputs rounds them from those rows (gemm_on_glu), whatever the gate|up weights are.
