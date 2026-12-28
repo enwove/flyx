@@ -463,8 +463,9 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, uint64_t(int64_t(sh.sub_rows)));
     h = fnv1a_mix(h, uint64_t(int64_t(sh.pass_rows)));
   }
-  // The supplied depths, walk cap and permission to deepen all affect the result.
+  // The supplied depths, caps and permission to deepen all affect the result.
   h = fnv1a_mix(h, req.prefill_policy.max_walks);
+  h = fnv1a_mix(h, req.prefill_policy.max_stay_passes);
   h = fnv1a_mix(h, req.prefill_policy.allow_depth_proposal);
   h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_pull_ahead.size()));
   for (const int pull : req.prefill_policy.candidate_pull_ahead) {
@@ -4203,6 +4204,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // Its shape's budgets first: a stay pass without one is no candidate (never the global budgets).
     const std::optional<PrefillBudgets> stay_b = budgets_of(req, {rows, ManifestOrder::pass_by_pass, 0, stay_pass});
     if (!stay_b) return false;
+    if (const size_t most = req.prefill_policy.max_stay_passes; most && size_t((rows - 1) / stay_pass) >= most)
+      return false;
     const ManifestRequest smr = make_manifest_request(req, stay_pass, /*is_decode=*/false,
                                                       ManifestOrder::pass_by_pass, 0, stay_pass,
                                                       std::max<int64_t>(req.work.max_ctx, post_ctx));

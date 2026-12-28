@@ -374,10 +374,13 @@ struct DecodeLayoutAmortization {
 // measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
 // The optional depth verification gets at most the number of initial walks. It must improve
 // the complete quote without increasing predicted pass time.
+// A width quoted on the decode layout is no search: max_walks does not count its passes, max_stay_passes bounds them
+// (each costs a walk, and a manifest kept until the quote ends).
 struct PrefillSearchPolicy {
   std::vector<int> candidate_pull_ahead;   // empty = production {1}
   std::vector<int> candidate_stage_ahead;  // empty = production {2}
   size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
+  size_t max_stay_passes = 0;              // the most passes of a width quoted on the decode layout (0: any)
   bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
   bool operator==(const PrefillSearchPolicy&) const = default;
 };

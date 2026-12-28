@@ -402,9 +402,10 @@ width chosen so is then priced at the end of the served context, where the K/V h
 unused at the start, that outside the manifest too (the MTP layer's, `flyx_seq_size::demand_device`;
 `plan::settle_bound_pass_rows`): the decoded token costs the more of the two positions, and a room that narrows the
 passes of a prompt that fills the context (`plan::narrower_prompt_passes`) is not kept; the next width that pays is
-priced the same way. The room never takes what the load promises its sessions
-(`plan::BoundPassSessionPromise`): where the decode layout holds every weight, the load holds as many sessions at full
-context as fit past the weights, up to its session limit (`kDefaultSessions` without one), and a width is quoted only
+priced the same way. That prompt's last 262,144 tokens are solved, in a bounded number of walks
+(`plan::PrefillSearchPolicy`), so that a load with a 1M context and little host RAM does not search for minutes. The
+room never takes what the load promises its sessions (`plan::BoundPassSessionPromise`): where the decode layout holds
+every weight, the load holds as many sessions at full context as fit past the weights, up to its session limit (`kDefaultSessions` without one), and a width is quoted only
 while those sessions keep their K/V, their arenas and the room past every weight, whatever the round time; where the
 layout keeps weights off the device, the committed sessions are the promise and the room displaces weights, which the
 round time prices. The sessions' bills grow by the room and the decode layout is solved again with them.

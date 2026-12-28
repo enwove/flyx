@@ -1659,10 +1659,16 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
   const int tokens = plan::DecodeLayoutAmortization{}.bound_pass_tokens;
   // The end of the served context, with a width's room and without any: a decoded token on the decode layout there, and
   // the passes of a prompt that fills it.  That prompt is solved as the loop solves one, on a planner of its own (the
-  // engine's caches keep only what its rounds solve), the room of the sessions its budgets bill taken off them.
+  // engine's caches keep only what its rounds solve), the room of the sessions its budgets bill taken off them.  Its
+  // last kFullRows rows are solved, where the K/V is largest, and each solve is bounded: a longer prompt has a manifest
+  // and a walk more for every pass, and where the host's RAM holds it at no width, the search goes on to ever narrower
+  // passes.  A prompt unsolved within the bound counts as one that fits at no width.
   // The K/V a session maps outside the manifest as it grows (the MTP layer's) comes off them too: at the start of a
   // session it is empty, and no session is open here to report it.
   const int full_ctx = std::max(opt_.max_ctx, 1);
+  constexpr int kFullRows = 262144;
+  constexpr size_t kFullWalks = 1024, kFullStayPasses = 256;
+  const int full_rows = std::min(full_ctx, kFullRows);
   const auto less = [](plan::PrefillBudgets b, uint64_t bytes) {
     if (b.device_bytes > 0) b.device_bytes = b.device_bytes > bytes ? b.device_bytes - bytes : 1;  // 0: unbounded
     return b;
@@ -1676,11 +1682,13 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
   };
   plan::UnifiedPlanner full_planner;
   const auto full_prompt = [&](int rows, uint64_t room, const plan::PrefillBudgets& decode_budgets) {
-    plan::WorkBatch work = make_unified_work_batch(full_ctx, 0, false);
+    plan::WorkBatch work = make_unified_work_batch(full_rows, full_ctx - full_rows, false);
     work.bound_pass_rows = rows;
     plan::PlanRequest req = exec::make_plan_request(loop, bound_model, work);
     req.state = exec::snapshot_runtime_state(loop, work);
     req.state.active_phase = 0;
+    req.prefill_policy.max_walks = kFullWalks;
+    req.prefill_policy.max_stay_passes = kFullStayPasses;
     // No sub-batch is wider than an explicit prefill_chunk.
     if (opt_.prefill_chunk > 0) req.state.max_prefill_rows = std::min(req.state.max_prefill_rows, prefill_chunk_);
     const uint64_t taken = room + full_demand;
@@ -1695,7 +1703,7 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
     std::optional<plan::HandPlanShape> shape;
     if (prompt.ok) shape = prompt.shape;
     if (shape && opt_.prefill_chunk > 0)
-      shape->pass_rows = std::min(shape->pass_rows > 0 ? shape->pass_rows : full_ctx, prefill_chunk_);
+      shape->pass_rows = std::min(shape->pass_rows > 0 ? shape->pass_rows : full_rows, prefill_chunk_);
     return shape;
   };
   std::optional<double> bare_token_ms;
@@ -1715,7 +1723,7 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
     const uint64_t each = quotes[i].device_bytes / sessions;
     const auto prompt = full_prompt(quotes[i].rows, each * uint64_t(promise.committed_sessions),
                                     kept_rounds[i].state.budgets);
-    return !prompt || plan::narrower_prompt_passes(*prompt, *bare_prompt, full_ctx);
+    return !prompt || plan::narrower_prompt_passes(*prompt, *bare_prompt, full_rows);
   };
   const int rows = plan::settle_bound_pass_rows(quotes, base.ms, tokens, full_token_extra_ms, narrows_full_prompt);
   if (opt_.verbose) {

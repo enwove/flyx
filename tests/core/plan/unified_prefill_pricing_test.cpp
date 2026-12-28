@@ -1909,6 +1909,25 @@ void test_prefill_policy_shared_budget_across_batches() {
         "one shared walk across every automatic width");
   check(p.prefill_solver_budget_exhausted && !p.prefill_solver_exact,
         "attempted batches past the spent budget: truncated, and no proof is claimed");
+
+  // The stay fallback's passes have a bound of their own: one fewer allowed than the plan above runs, and nothing is
+  // left to return, with no pass built at any width past that bound.
+  const int width = p.shape.pass_rows > 0 && p.shape.pass_rows < 13000 ? p.shape.pass_rows : 13000;
+  const int passes = (13000 + width - 1) / width;
+  check(passes > 1, "the stay fallback runs several passes");
+  Rig bounded(0, 13000);
+  bounded.req.prefill_policy.max_walks = 1;
+  bounded.req.prefill_policy.max_stay_passes = size_t(passes - 1);
+  UnifiedPlanner bounded_planner;
+  const UnifiedPlan none = bounded_planner.plan(bounded.req);
+  check(!none.ok && none.prefill_solver_budget_exhausted && !none.prefill_solver_exact,
+        "one walk and a stay width of too many passes: no plan, and no proof claimed");
+  check(bounded.prefill_builds(256, 256, 256) == 0, "the narrowest stay width, of too many passes, builds none");
+  bounded.req.prefill_policy.max_stay_passes = size_t(passes);
+  const UnifiedPlan all = bounded_planner.plan(bounded.req);
+  check(all.ok && same_shape(all.shape, p.shape) && all.walk_plan.keep == p.walk_plan.keep &&
+            near(all.total_cost_ms, p.total_cost_ms),
+        "as many passes as it takes: the unbounded fallback's plan (a changed bound is not served from the cache)");
 }
 
 // A truncated search with no solver winner and no stay candidate fails as a failure -- the walk budget named,
