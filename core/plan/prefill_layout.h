@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A prompt's plan: the shape its rows run in and where each object lives meanwhile, from the layout that is bound to
-// the decode layout the rounds after it run on (`home`).  It is the cheapest of the ways there are, all quoted alike
-// over the passes the work really runs (prefill_pricer.h):
+// the decode layout the rounds after it run on (`home`).  A plan file's shape and rules are taken as they are
+// (plan_by_hand, prefill_by_hand.cpp); else it is the cheaper of two ways, quoted alike over the passes the work really
+// runs (prefill_pricer.h):
 //
-//   a plan file's shape and rules                        plan_by_hand          prefill_by_hand.cpp
 //   the decode layout as it is, trimmed where it must    StayHome              prefill_stay_home.cpp
 //   the prompt's own layout, in the shapes worth it      rank_prefill_shapes   prefill_shapes.cpp
 //                                                        PrefillSearch         prefill_search.cpp
