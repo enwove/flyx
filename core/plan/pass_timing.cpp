@@ -138,7 +138,7 @@ class PassPricer {
         pull_ahead_(size_t(std::max(plan.pull_ahead, 1))),
         out_(*out),
         lanes_(host_ddr_cap(speeds.host_ddr_bytes_per_ms), rates_.link_cap, stage_pieces(walk),
-               // The first pull, then at most a pull and a write-back or fence a step.
+               // The first pull, then at most a pull and a write-back a step.
                2 * walk.steps.size() + 1,
                // At most two in-place reads a step.
                (walk.host_read_total > 0 ? walk.steps.size() : 0) + (rates_.any_hosted ? walk.steps.size() : 0)),

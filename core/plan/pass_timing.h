@@ -166,8 +166,8 @@ struct DecodeTransitionContext {
 // not replayed, so any executor lookahead stays outside the model):
 //   - CPU staging thread executes stage_before_first and step[s].stage sequentially at stage_bytes_per_ms;
 //   - PCIe copy stream executes pull_before_first, step[s].pull_for_next (H2D) and step[s].write_back (D2H) in FIFO
-//     order, with end_step(s) fencing copy_stream after compute_done[s] whenever step s writes back or releases arena
-//     ranges;
+//     order, step s's write-back once its compute has ended (the fence of a step that only releases arena ranges has
+//     no bytes and moves nothing: it is not modeled);
 //   - GPU compute stream starts step s at max(prev_comp_end + step_vmm_ms, pull_end[issuer(s)]) where
 //     issuer(s) = (s < pull_ahead) ? -1 : (s - pull_ahead), reads step s's Keep::host_read bytes in place first
 //     (pcie_mapped_bytes_per_ms alone), then its hosted caches' fetch (speeds.hosted_read_bytes, at
