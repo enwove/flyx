@@ -232,6 +232,11 @@ add_library(flyx_core STATIC
   core/plan/residency_solver.cpp
   core/plan/walk_index.cpp
   core/plan/resource_walk.cpp
+  core/plan/byte_spans.cpp
+  core/plan/piece_runs.cpp
+  core/plan/stage_ring.cpp
+  core/plan/walk_host.cpp
+  core/plan/walk_device.cpp
   core/plan/pool_layout.cpp
   core/plan/walk_projection.cpp
   core/plan/stream_arena.cpp
@@ -287,6 +292,8 @@ target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
 flyx_for_size(flyx_core FAST
   core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
+  core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
+  core/plan/walk_device.cpp
   core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
   core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/stream_arena.cpp core/plan/unified_planner.cpp
   core/exec/plan_allocator.cpp)
