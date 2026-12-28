@@ -85,7 +85,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
   const uint64_t id = reuse ? reuse->plan_session_id() : 0;
   auto work = make_unified_work_batch(1, 0, true);
   // A context has to fit the layout its decode homes solve.
-  unified_planner_.next_home_round().stamp(&work);
+  unified_planner_.decode_round().stamp(&work);
   work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
   const int64_t demand_end = work.decode_demand_end(end);
   flyx_kv_pool_usage all{}, current{};

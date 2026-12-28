@@ -351,9 +351,10 @@ class Engine {
   std::string workload_text() const;
   // The planner's weighing of the decode layouts (UnifiedPlanner::weigh_decode_layouts) at a session's decode home with
   // no other generation running (Generation::ensure_decode_home), carried out: the arguments are its DecodeHome's, its
-  // lines logged, a move's round prices installed.  What it asks of the reply (plan::HomeAsk).
-  plan::HomeAsk weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
-                                     const plan::ReplyObjective& objective, bool first_output_shown, int given);
+  // lines logged, a move's round prices installed.  now: a layout changed; once_shown: the reply asks again once its
+  // first output is shown.
+  plan::MoveTiming weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
+                                        const plan::ReplyObjective& objective, bool first_output_shown, int given);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move to another decode
   // layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.
   uint64_t round_prices_epoch() const { return round_prices_epoch_.load(); }
@@ -671,12 +672,9 @@ class Engine {
   plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
   // The planner's start of a load (UnifiedPlanner::start_workload): the workload it starts from, no layout prepared.
   void reset_workload();
-  // The lines of a weighing's choice (weigh_decode_layouts), which took `took_ms` with the layouts it prepared again,
-  // and of decode layouts taken: with two or more, one that rates them.
-  void log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) const;
-  // The workload a weighing's closed blocks settled, and the layouts prepared again for it.
-  void log_workload_settled(const plan::DecodeHomeChoice::WorkloadSettled& s) const;
-  void log_layouts_prepared(const plan::DecodeHomeChoice::LayoutsPrepared& p, double took_ms) const;
+  // The lines of a weighing's choice (weigh_decode_layouts) and of decode layouts taken: with two or more, one that
+  // rates them.
+  void log_decode_home(const plan::DecodeHomeChoice& c) const;
   void log_layouts_taken(const plan::LayoutsTaken& taken) const;
   void sync_steady_decode_budgets();
   bool read_load_room(LoadRoom* out, std::string* err) const;

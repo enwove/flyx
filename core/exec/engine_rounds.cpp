@@ -172,9 +172,9 @@ std::string Engine::workload_text() const {
   return text;
 }
 
-plan::HomeAsk Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
-                                           const plan::ReplyObjective& objective, bool first_output_shown, int given) {
-  const double weighed_at = os::now_ms();
+plan::MoveTiming Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
+                                              const plan::ReplyObjective& objective, bool first_output_shown,
+                                              int given) {
   const plan::DecodeHomeChoice c =
       unified_planner_.weigh_decode_layouts({.budget = budget,
                                              .request = request,
@@ -184,10 +184,10 @@ plan::HomeAsk Engine::weigh_decode_layouts(const std::function<plan::PlanRequest
                                              .objective = objective,
                                              .first_output_shown = first_output_shown,
                                              .given = given});
-  if (opt_.verbose) log_decode_home(c, os::now_ms() - weighed_at);
+  if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();  // the layouts are solved for another count of sessions
   if (c.install) install_round_prices(*c.install);
-  return c.ask();
+  return c.timing();
 }
 
 namespace {
@@ -202,7 +202,7 @@ const char* rounds_name(plan::ReplyClass cls) {
 }
 }  // namespace
 
-void Engine::log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) const {
+void Engine::log_decode_home(const plan::DecodeHomeChoice& c) const {
   const auto when = [](plan::MoveTiming timing) {
     switch (timing) {
       case plan::MoveTiming::now: return ": moving";
@@ -217,56 +217,11 @@ void Engine::log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) co
               s->to, s->to == 1 ? "" : "s", s->from, 1000.0 * s->rate, s->to, 1000.0 * s->other, s->lost_ms,
               s->move_ms, s->ahead, when(s->timing));
   if (c.taken) log_layouts_taken(*c.taken);
-  if (const auto& d = c.drafters) {
-    // Two layouts of one class: the entered one, and the one prepared again for the workload measured since.
-    const bool one_class = d->from_class == d->to_class;
-    const auto place = [&](plan::ReplyClass cls, const char* solved_for) {
-      return std::string(rounds_name(cls)) + " rounds" + (one_class ? solved_for : "");
-    };
-    log::info("flyx: decode layout for %s (%.1f tokens/s, %.2fx its prices), else for %s (%.1f tokens/s, %.2fx): "
-              "lost %.1f of a %.1f ms move, %.0f tokens ahead%s",
-              place(d->from_class, " as entered").c_str(), 1000.0 * d->rate, d->factor,
-              place(d->to_class, " as measured since").c_str(), 1000.0 * d->other, d->other_factor,
-              d->lost_ms, d->move_ms, d->ahead, when(d->timing));
-  }
-  if (c.settled) log_workload_settled(*c.settled);
-  if (c.prepared) log_layouts_prepared(*c.prepared, took_ms);
-}
-
-void Engine::log_workload_settled(const plan::DecodeHomeChoice::WorkloadSettled& s) const {
-  std::string text;
-  for (size_t k = 0; k < plan::kReplyClasses; ++k) {
-    if (!(s.rounds[k] > 0.0)) continue;
-    char part[96];
-    std::snprintf(part, sizeof part, "%s%s rounds of %d rows (%.0f rounds)", text.empty() ? "" : "; ",
-                  rounds_name(plan::ReplyClass(k)), s.now.round_width[k] + 1, s.rounds[k]);
-    text += part;
-  }
-  using Preparation = plan::DecodeHomeChoice::WorkloadSettled::Preparation;
-  switch (s.prepare) {
-    case Preparation::now: text += ": decode layouts to be prepared again"; break;
-    case Preparation::once_shown:
-      text += ": decode layouts to be prepared again once the reply's first output is shown";
-      break;
-    case Preparation::with_sessions: text += ": decode layouts prepared again for the sessions' move"; break;
-  }
-  log::info("flyx: workload measured: %s", text.c_str());
-}
-
-void Engine::log_layouts_prepared(const plan::DecodeHomeChoice::LayoutsPrepared& p, double took_ms) const {
-  if (!p.error.empty()) {
-    log::info("flyx: decode layouts not prepared again: %s", p.error.c_str());
-    return;
-  }
-  std::string text;
-  for (size_t i = 0; i < p.classes.size(); ++i) {
-    text += (i == 0 ? "for " : ", for ") + std::string(rounds_name(p.classes[i])) + " rounds" +
-            (p.kept[i] ? " kept" : " solved anew");
-  }
-  if (p.stale >= 0)
-    text += "; decoding stays in the one for " + std::string(rounds_name(p.classes[size_t(p.stale)])) +
-            " rounds it is in until another pays its move";
-  log::info("flyx: decode layouts prepared again in %.1f ms: %s", took_ms, text.c_str());
+  if (const auto& d = c.drafters)
+    log::info("flyx: decode layout for %s rounds (%.1f tokens/s, %.2fx its prices), else for %s rounds (%.1f tokens/s, "
+              "%.2fx): lost %.1f of a %.1f ms move, %.0f tokens ahead%s",
+              rounds_name(d->from_class), 1000.0 * d->rate, d->factor, rounds_name(d->to_class), 1000.0 * d->other,
+              d->other_factor, d->lost_ms, d->move_ms, d->ahead, when(d->timing));
 }
 
 void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {
