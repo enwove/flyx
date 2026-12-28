@@ -1641,11 +1641,15 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
                         can_stage_lin(g.w_in, H, R, L);
     // more than 16 rows: staged by the HC MIX before (x_staged_pass_q8), else here
     const bool staged_pass = g.w_in.q8_inputs() && x_staged_pass_q8(ps, fused, L);
+    const bool staged_i8_row = ps.res && ps.res->x_staged_i8_row;
     if (ps.res) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
+      ps.res->x_staged_i8_row = false;
     }
-    if (q8_in16) {
+    if (staged_i8_row) {
+      gemm_blocks_i8_row_staged(g.w_in.blk[0], H, rv.b.proj, rv.ld_proj, R, false, L);
+    } else if (q8_in16) {
       if (!staged_pass) blocks_stage(rv.b.x, H, H, R, L, true);
       if (capturing) {
         gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
@@ -4146,10 +4150,10 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
   return false;
 }
 
-// Whether the next block (already confirmed by next_reads_pass_q8) consumes x solely through L.scratch->q8 and then
-// overwrites b.x (accumulate = false): a body_only GDN or attention layer with no adapters and (if QSA) 8-bit
-// index_in (a DSA indexer reads x in float32: dsa_inputs).  Then gemm_q8_0_tma_hc_mix_wide16 may skip writing the
-// float32 b.x rows entirely (zero readers).
+// Whether the next block, where x is staged for its first GEMM on x (next_reads_pass_q8, or an HC READ's per-row INT8
+// rows: hc_read_stages_i8_row), reads x through L.scratch alone and then overwrites b.x (accumulate = false): a
+// body_only GDN or attention layer with no adapters and (if QSA) 8-bit index_in (a DSA indexer reads x in float32:
+// dsa_inputs).  Then the producer (gemm_q8_0_tma_hc_mix_wide16, hc_read) may leave the float32 b.x rows unwritten.
 bool next_skips_pass_x(const Pass& ps) {
   if (ps.capture) return false;
   if (!ps.next_block || residual16(ps)) return false;
@@ -4178,6 +4182,15 @@ bool hc_read_stages(const Pass& ps, int H, int R, const Launch& L, bool* q8) {
   }
   *q8 = true;
   return !std::holds_alternative<MlpBlock>(*ps.next_block) && next_reads_pass_q8(ps, H, R, L);
+}
+
+// Whether an HC READ of a fused prefill pass writes its rows in per-row INT8 for the in-projection right after it: a
+// GDN body's in the same step (nothing of L.scratch between them), whose gemm would quantize the float32 rows so
+// (lin_i8_row_f32_takes): the same bits.
+bool hc_read_stages_i8_row(const Pass& ps, int H, int R, const Launch& L) {
+  if (ps.capture || ps.round || !ps.res || !ps.res->next_in_step || !ps.next_block || !ps.next_fused) return false;
+  const auto* g = std::get_if<GdnBlock>(ps.next_block);
+  return g && g->body_only && !g->lora && g->hidden == H && lin_i8_row_f32_takes(g->w_in, H, R, L);
 }
 
 // Whether a mixer's HC WRITE is left for its layer's FFN READ right after it (ResState::pending_hc_write), which
@@ -4349,11 +4362,18 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   }
   bool q8 = false;
   const bool stage = fused && hc_read_stages(ps, H, R, L, &q8);
-  const HcRead x_read{hc.w_read, hc.norm.w, hc.norm.offset, hc.norm.eps, b.x, H, stage, q8};
+  HcRead x_read{hc.w_read, hc.norm.w, hc.norm.offset, hc.norm.eps, b.x, H, stage, q8};
   const HcRead side_read{hc.w_side, hc.side_norm.w, hc.side_norm.offset, hc.side_norm.eps, b.side, H};
   const HcRead* side = hc.has_side ? &side_read : nullptr;
   const ResState::PendingHcWrite pw = ps.res ? ps.res->pending_hc_write : ResState::PendingHcWrite{};
-  if (fused && pw && pw.streams == C && pw.hidden == H) {
+  const bool write_read = fused && pw && pw.streams == C && pw.hidden == H;
+  if (fused && !stage && hc_read_stages_i8_row(ps, H, R, L)) {
+    HcRead row = x_read;
+    row.i8_row = true;
+    if (next_skips_pass_x(ps)) row.out = nullptr;
+    if (hc_read_i8_row_takes(b.hc_wide, write_read ? b.x : nullptr, H, H, row, side, L)) x_read = row;
+  }
+  if (write_read) {
     ps.res->pending_hc_write = {};
     if (!hc_write_read(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, x_read, side, L)) {
       hc_write(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, L.st, &L);
@@ -4368,6 +4388,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     ps.res->x_staged_q8 = stage && q8;
     ps.res->x_staged_moe_q8 = false;
     ps.res->x_staged_moe_mins = false;
+    ps.res->x_staged_i8_row = x_read.i8_row;
   }
 }
 }  // namespace
