@@ -205,8 +205,8 @@ replies another serves as well or better (`plan::holds_all_of`) is left out. The
 snapshot with its sessions.
 
 A decode layout has the whole decode budget. A prompt pass on a layout of its own runs beside the decode layout's
-weights in the shared pool: those whose room its low zone (`plan::low_zone_bytes`) needs leave the device before its
-first step and are copied back after the reply's first output.
+weights in the shared pool: those whose room its low zone (what it streams, computes and carries) needs leave the device
+before its first step and are copied back after the reply's first output.
 
 What the run-time choices assume of the replies is one prior for every load (`plan::kPriorDecodeRounds`, the decode
 rounds one takes; `plan::kPriorTokensUntilShown`, the tokens it has given when its first output is shown;
@@ -634,7 +634,8 @@ The planner chooses the rows at load, once the decode layout is solved (`Unified
 reads the sessions' sizes, builds the requests and times the solves it hands back). For each width from two rounds' rows
 (32), doubling, up to one pass of the load (the backend's widest, the context, a hosted ring's bound), it quotes what
 the room costs and what it saves: its bytes on the device for the full-context sessions the load holds without it or the
-sessions the decode layouts are solved for, whichever are more (`seq_size` with and without it); the decode layout
+sessions that may decode together (`--sessions`, two where that is automatic: `plan::kAutomaticDecodeSessions`),
+whichever are more (`seq_size` with and without it); the decode layout
 solved again with that much less device memory and with its pageable stage sized for passes of those rows
 (`WorkBatch::bound_pass_rows`), whose decoded token is what the room costs decoding; and what one pass of those rows
 saves on that layout (`plan::bound_pass_saving_ms`): the prompt's own layout streams every pageable group and publishes

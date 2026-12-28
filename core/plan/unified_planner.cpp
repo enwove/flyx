@@ -1633,7 +1633,7 @@ BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t
   if (!none) return room;
   room.priced = true;
   // Every session keeps the room, and it never takes what the full-context sessions the load holds without it need:
-  // priced for those sessions or the ones the decode layouts are solved for, the more.
+  // priced for those sessions or the ones that may decode together, the more.
   BoundPassSessionPromise promise;
   promise.decode_budget = facts.decode_budgets.device_bytes;
   promise.held_bytes = decode.held_peak_bytes;
@@ -1819,69 +1819,6 @@ Workload workload_prior(bool drafts, int expected_width, const std::vector<int>&
 
 DecodeLayoutRound class_round(const Workload& workload, ReplyClass cls) {
   return {.sessions = workload.sessions, .round_width = int8_t(workload.round_width[size_t(cls)]), .cls = cls};
-}
-
-int pass_geometry_rows(const PlanRequest& req, int rows) {
-  const int min_shape = std::min({rows, widest_sub_pass(req), std::max(req.state.min_shape_rows, 1)});
-  return std::min(rows, std::max({min_shape, 4096, 2}));
-}
-
-PassFootprint pass_footprint(const ResourceManifest& lo, const ResourceManifest& hi, int hi_rows,
-                             const KeySet& home_resident, uint64_t granule) {
-  const auto workspace_peak = [](const ResourceManifest& m) {
-    uint64_t peak = 0;
-    for (const auto& s : m.steps) peak = std::max(peak, s.workspace_bytes());
-    return double(peak);
-  };
-  const auto row_result_peak = [](const ResourceManifest& m) {
-    uint64_t peak = 0;
-    for (const auto& s : m.steps) {
-      uint64_t step_sum = 0;
-      for (const auto& u : s.uses) {
-        if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-        const auto& o = m.objects[size_t(u.object)];
-        if (o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap) step_sum += o.bytes;
-      }
-      peak = std::max(peak, step_sum);
-    }
-    return double(peak);
-  };
-  PassFootprint f;
-  const double ws_lo = workspace_peak(lo), act_lo = row_result_peak(lo);
-  const double more_rows = double(hi_rows - 1);
-  f.ws_per_row = std::max(0.0, (workspace_peak(hi) - ws_lo) / more_rows);
-  f.ws_base = std::max(0.0, ws_lo - f.ws_per_row);
-  f.act_per_row = std::max(0.0, (row_result_peak(hi) - act_lo) / more_rows);
-  f.act_base = std::max(0.0, act_lo - f.act_per_row);
-
-  const WalkIndex index(hi);
-  for (const auto& o : hi.objects) {
-    if (o.kind != ObjectKind::kv_exact && o.kind != ObjectKind::recurrent_state) continue;
-    const uint64_t committed = index.committed_bytes(size_t(o.id), granule);
-    f.kv_bytes += committed;
-    if (home_resident.count(object_key_of(o)) == 0) f.kv_off_home_bytes += committed;
-  }
-  uint64_t step_before = 0;
-  for (const auto& s : hi.steps) {
-    uint64_t weights = 0, kv = 0;
-    for (const auto& u : s.uses) {
-      if (u.object < 0 || size_t(u.object) >= hi.objects.size()) continue;
-      const ObjectKind kind = hi.objects[size_t(u.object)].kind;
-      if (is_weight_kind(kind)) weights += u.bytes;
-      else if (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft) kv += u.bytes;
-    }
-    f.weight_pair_bytes = std::max(f.weight_pair_bytes, step_before + weights);
-    step_before = weights;
-    f.kv_step_bytes = std::max(f.kv_step_bytes, kv);
-  }
-  return f;
-}
-
-double low_zone_bytes(const PassFootprint& f, uint64_t carried_prefill_bytes, int pass_rows, int kernel_rows) {
-  const double workspace = f.ws_base + f.ws_per_row * double(kernel_rows);
-  const double row_results = f.act_base + f.act_per_row * double(pass_rows);
-  return double(carried_prefill_bytes) + double(f.weight_pair_bytes) + workspace + row_results +
-         double(std::max(f.kv_step_bytes, f.kv_bytes - f.kv_off_home_bytes));
 }
 
 void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,

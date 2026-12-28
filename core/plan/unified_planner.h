@@ -585,22 +585,6 @@ struct PlanRequest {
   uint64_t manifest_revision = 0;
 };
 
-// The rows of the width ranking's widest geometry manifest for a prompt of `rows` rows.
-int pass_geometry_rows(const PlanRequest& req, int rows);
-// A prompt pass's low-zone terms from its pass-major manifests at one row (`lo`) and at `hi_rows` rows (`hi`, more than
-// one): workspace and row results as a base and a slope a row, the widest consecutive steps' weight reads, the most K/V
-// a step reads, the K/V and recurrent objects' committed bytes at `granule`, and of those the bytes whose keys
-// `home_resident` lacks.
-struct PassFootprint {
-  double ws_base = 0.0, ws_per_row = 0.0, act_base = 0.0, act_per_row = 0.0;  // bytes, bytes a row
-  uint64_t weight_pair_bytes = 0, kv_step_bytes = 0, kv_bytes = 0, kv_off_home_bytes = 0;
-};
-PassFootprint pass_footprint(const interfaces::ResourceManifest& lo, const interfaces::ResourceManifest& hi,
-                             int hi_rows, const KeySet& home_resident, uint64_t granule);
-// Eq 1 [bytes], what a prompt pass takes of its budget before it keeps a weight: carried + weight pair + workspace at
-// `kernel_rows` + row results at `pass_rows` + the K/V on the device.
-double low_zone_bytes(const PassFootprint& f, uint64_t carried_prefill_bytes, int pass_rows, int kernel_rows);
-
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
 uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, const WalkPlan& wp,
                                   const HandPlanShape& shape, int phase, uint32_t active_classes_mask,
@@ -1969,7 +1953,7 @@ struct BoundPassSessionPromise {
   uint64_t session_bytes = 0;  // a session's device bytes at full context, its K/V included, without the room
   uint64_t bill_bytes = 0;     // of those, what the decode budget already lacks for each committed session
   int committed_sessions = 1;  // the sessions the load commits
-  int decode_sessions = 1;     // the sessions the decode layouts are solved for, each keeping its room
+  int decode_sessions = 1;     // the sessions that may decode together, each keeping its room
   int ceiling = 1;             // the most sessions the load serves
 
   // The device bytes past the weights that sessions may take: the budget the layout leaves unused and the committed

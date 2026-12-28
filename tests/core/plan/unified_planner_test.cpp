@@ -36,8 +36,7 @@
 //     prices; a load's layouts (UnifiedPlanner::prepare_load_layouts), the one entered handed over, and all priced once
 //     it is published (price_published_layouts); the sessions decoding together weighed on such a load
 //     (weigh_decode_layouts), the prepared layouts weighed beside them while they stay, and prepared again by the move,
-//     and the next load from the prior; a bound layout serving while the decode budget holds it (bound_decode_pass);
-//   - a prompt pass's low zone (pass_geometry_rows, pass_footprint, low_zone_bytes) against numbers written out.
+//     and the next load from the prior; a bound layout serving while the decode budget holds it (bound_decode_pass).
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -3440,7 +3439,7 @@ void test_bound_pass_room_keeps_full_context_sessions() {
             std::to_string(kept) + " kept, " + std::to_string(quoted) + " quoted)");
   check(8 * (promise.session_bytes + uint64_t(kept) * kRowBytes) <= beside,
         "full-context room: the eight sessions' K/V and rooms fit beside every weight");
-  // Priced for the two sessions the decode layouts are solved for alone, the room would grow to 4,096 rows.
+  // Priced for the two sessions that may decode together alone, the room would grow to 4,096 rows.
   BoundPassSessionPromise two = promise;
   two.ceiling = 1;
   two.session_bytes = 0;
@@ -4562,69 +4561,6 @@ void test_bound_layout_fits_the_budget() {
   check(!served(r), "bound layout's budget: refused a byte below, whatever a prompt pass may take");
 }
 
-// plan::pass_geometry_rows, plan::pass_footprint and plan::low_zone_bytes on hand-made manifests of two steps.
-void test_pass_low_zone() {
-  PlanRequest req;
-  req.state.min_shape_rows = 512;
-  req.state.max_prefill_rows = 16384;
-  check(pass_geometry_rows(req, 16384) == 4096 && pass_geometry_rows(req, 1236) == 1236 &&
-            pass_geometry_rows(req, 512) == 512 && pass_geometry_rows(req, 2) == 2,
-        "pass geometry: a prompt's rows, at most 4,096");
-  req.state.min_shape_rows = 8192;
-  check(pass_geometry_rows(req, 16384) == 8192, "pass geometry: the first wide kernel width where that is more");
-  req.work.prefill_passes.emplace();
-  req.work.prefill_passes->explicit_chunk = 6000;
-  check(pass_geometry_rows(req, 16384) == 6000, "pass geometry: within the chunk the caller asked for");
-
-  // Rows of 2 KiB of workspace past 1 MiB and 4 KiB of row results; weight reads of 100, 200 and 50 MiB a step.
-  const auto manifest_of = [](int rows) {
-    ResourceManifest m;
-    const auto add = [&](ObjectKind kind, int layer, uint64_t bytes) {
-      interfaces::ResourceObject o;
-      o.kind = kind;
-      o.owner = {interfaces::OwnerKind::layer, layer};
-      o.bytes = bytes;
-      o.persistent = kind != ObjectKind::row_result;
-      return m.add_object(std::move(o));
-    };
-    const uint64_t weights[] = {100 * kMiB, 200 * kMiB, 50 * kMiB}, kv[] = {48 * kMiB, 16 * kMiB, 0};
-    const int result = add(ObjectKind::row_result, 0, uint64_t(rows) * 4096);
-    for (int s = 0; s < 3; ++s) {
-      interfaces::ResourceStep step;
-      step.rows = rows;
-      step.workspace_ops = {{"layer workspace", kMiB + uint64_t(rows) * 2048, {}}};
-      const auto use = [&](int object, uint64_t bytes) {
-        interfaces::StepUse u;
-        u.object = object;
-        u.bytes = bytes;
-        step.uses.push_back(u);
-      };
-      use(add(ObjectKind::dense_weights, s, weights[s]), weights[s]);
-      if (kv[s]) use(add(ObjectKind::kv_exact, s, kv[s]), kv[s]);
-      use(result, uint64_t(rows) * 4096);
-      m.steps.push_back(std::move(step));
-    }
-    return m;
-  };
-  const ResourceManifest lo = manifest_of(1), hi = manifest_of(1024);
-  flyx::plan::KeySet home;
-  for (const auto& o : hi.objects)
-    if (o.kind == ObjectKind::kv_exact && o.owner.index == 0) home.insert(object_key_of(o));
-  const PassFootprint f = pass_footprint(lo, hi, 1024, home, 2 * kMiB);
-  check(near_to(f.ws_base, double(kMiB)) && near_to(f.ws_per_row, 2048.0) && std::fabs(f.act_base) < 1e-6 &&
-            near_to(f.act_per_row, 4096.0) && f.weight_pair_bytes == 300 * kMiB && f.kv_step_bytes == 48 * kMiB &&
-            f.kv_bytes == 64 * kMiB && f.kv_off_home_bytes == 16 * kMiB,
-        "pass footprint: bases and slopes a row, the widest two steps' weights, the K/V and what the home lacks of it");
-  // 10 carried + 300 + (1 + 2) + 4 + 48 MiB; with kernels of 512 rows a MiB less of workspace.
-  check(near_to(low_zone_bytes(f, 10 * kMiB, 1024, 1024), 365.0 * double(kMiB)) &&
-            near_to(low_zone_bytes(f, 10 * kMiB, 1024, 512), 364.0 * double(kMiB)),
-        "low zone: carried rows, the weight pair, workspace, row results and the K/V on the device");
-  PassFootprint one_step = f;
-  one_step.kv_step_bytes = 60 * kMiB;
-  check(near_to(low_zone_bytes(one_step, 0, 1024, 1024), 367.0 * double(kMiB)),
-        "low zone: the K/V a step reads where that is more than the home holds");
-}
-
 // The objective: a request's own weight, else its own kind's, else the load's weight, else the load's kind's, and
 // where neither names a kind each request as it is read (a stream as chat, a whole reply as agent).
 void test_reply_objective() {
@@ -4787,7 +4723,6 @@ int main(int argc, char** argv) {
   test_load_layouts();
   test_sessions_weighing_with_drafter();
   test_bound_layout_fits_the_budget();
-  test_pass_low_zone();
   test_moe_scale(dump, have_expect ? &expect : nullptr);
   test_pass_manifests_on_threads();
   test_long_prompt_layer_major();
