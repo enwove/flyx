@@ -1612,9 +1612,9 @@ mod tests {
         assert_eq!(body("", "abc", true)["first_output_weight"], "auto");
         assert_eq!(body("", "inf", true)["first_output_weight"], "auto");
 
-        // GET /v1/load's "loaded": a workload not given is null and no weight "auto", both blank here.
+        // GET /v1/load's "loaded": a workload or a weight not given is "auto", both blank here.
         let read = |json: &str| form_of(&serde_json::from_str::<LoadWant>(json).unwrap());
-        let none = read(r#"{"model": "m", "workload": null, "first_output_weight": "auto"}"#);
+        let none = read(r#"{"model": "m", "workload": "auto", "first_output_weight": "auto"}"#);
         assert_eq!((none.workload.as_str(), none.first_output_weight.as_str()), ("", ""));
         let auto = read(r#"{"model": "m", "workload": "auto", "first_output_weight": 10}"#);
         assert_eq!((auto.workload.as_str(), auto.first_output_weight.as_str()), ("", "10"));
@@ -1623,7 +1623,7 @@ mod tests {
 
         // Each is one change of the General settings, set or cleared; a blank beside a load that gave none is none.
         let plain: LoadWant =
-            serde_json::from_str(r#"{"model": "m", "workload": null, "first_output_weight": "auto"}"#)
+            serde_json::from_str(r#"{"model": "m", "workload": "auto", "first_output_weight": "auto"}"#)
                 .unwrap();
         assert_eq!(count_form_changes(Some(&plain), &none).total(), 0);
         let edited = with("chat", "0.0001");

@@ -663,10 +663,10 @@ none, the workload is `auto`: a request with `stream: true` is read as `chat`, a
 activation capture shows no output, so its first output weighs 0 whatever either field or the load says. The wait in
 the queue is left out, for them too, only where the workload in force, the request's or else the load's, is `batch`. A
 field that is `null` is one left out. Any other value is refused with HTTP 400 naming the field, by
-`/v1/messages/count_tokens` and `POST /v1/load` too. `GET /v1/load` reports the load's two in `loaded` (a workload not
-given as `null`, no weight as `"auto"`), and `GET /v1/telemetry` in `model` as `flyx bench --json` records them: the
-workload in force for a request that names none, and what that request's first output weighs when it is streamed. The C
-API and the Python binding take both ([8](#8-python-and-c-apis)).
+`/v1/messages/count_tokens` and `POST /v1/load` too. `GET /v1/load` reports the load's two in `loaded` (one not given
+as `"auto"`), and `GET /v1/telemetry` in `model` as `flyx bench --json` records them: the workload in force for a
+request that names none, and what that request's first output weighs when it is streamed. The C API and the Python
+binding take both ([8](#8-python-and-c-apis)).
 
 ### Sampling defaults
 

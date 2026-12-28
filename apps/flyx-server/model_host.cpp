@@ -312,8 +312,8 @@ ojson want_json(const ModelHost::Want& w) {
           {"speculative", w.eo.speculative},
           {"prefer", w.eo.prefer_quality ? "quality" : "context"},
           {"auto", plan::auto_level_name(w.eo.auto_level)},
-          {"workload", w.eo.workload.kind ? ojson(plan::workload_kind_name(*w.eo.workload.kind)) : ojson(nullptr)},
-          // "auto": none, the workload's own weight, whatever the server's --first-output-weight
+          // "auto": none given, whatever the server's --workload and --first-output-weight
+          {"workload", plan::workload_kind_name(w.eo.workload.kind.value_or(plan::WorkloadKind::automatic))},
           {"first_output_weight", w.eo.workload.first_output_weight ? ojson(*w.eo.workload.first_output_weight)
                                                                      : ojson("auto")},
           {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")

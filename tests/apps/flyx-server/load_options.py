@@ -2,8 +2,8 @@
 """A server started with no model takes its first model from one POST /v1/load, with the settings that request carries:
 the model loads once for it, with those, and says so in its log, the load's workload with it; a setting the server
 refuses starts no load and says why, a workload and a first_output_weight in a request's words; "loaded" gives a load
-with no weight of its own "auto".  A reload that names the load's workload and weight holds them: in GET /v1/load's
-"loaded", in what the next start loads (serve.json), in the telemetry's model and in the log."""
+with no workload or no weight of its own "auto".  A reload that names the load's workload and weight holds them: in GET
+/v1/load's "loaded", in what the next start loads (serve.json), in the telemetry's model and in the log."""
 import json
 from pathlib import Path
 import re
@@ -39,9 +39,9 @@ def check(origin, model):
     s = wait_load(cl, 60)
     assert s.get("state") == "ready", s
     loaded = s["loaded"]
-    # no workload given, and no weight: "auto", the workload's own (posted back, it drops a server's flag)
+    # no workload given, and no weight: "auto" (posted back or remembered, it drops a server's flag)
     wanted = {"ctx": 64, "kv": "16", "name": "tiny-chat", "speculative": False, "lookup": False, "kv_gpu": "auto",
-              "vram_reserve": "auto", "ram_reserve": "auto", "drafters": [], "workload": None,
+              "vram_reserve": "auto", "ram_reserve": "auto", "drafters": [], "workload": "auto",
               "first_output_weight": "auto"}
     assert {k: loaded[k] for k in wanted} == wanted, loaded
     assert Path(loaded["model"]) == model, loaded
