@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/exec/fused_batch_launch.h"
@@ -1961,6 +1962,69 @@ void check_requests_told(const char* model, EngineOptions eo, SchedulerOptions s
   flyx_test_delegate(nullptr);
 }
 
+// Rounds of two sessions go out together behind the ones in flight, by the turn the scheduler timed between their
+// launches (weigh_in_step): both replies begin beside each other, so no lone reply has timed one for the planner.
+std::promise<void> second_queued;
+std::atomic<bool> hold_prompt{false};
+std::unordered_map<flyx_seq*, int> unread;    // the rounds launched and not read (the scheduler thread's)
+std::unordered_map<flyx_seq*, bool> running;  // the reference's are over as launched: seen running at the first look
+int batches_behind = 0, batches_of_two = 0;
+
+void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto mock = *cpu;
+  static std::shared_future<void> gate = second_queued.get_future().share();
+  mock.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+    if (hold_prompt.exchange(false)) gate.wait_for(std::chrono::seconds(20));
+    return cpu->prefill(p, s, t, n, g);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    if (hold_prompt.exchange(false)) gate.wait_for(std::chrono::seconds(20));
+    return cpu->prefill_ex(p, s, in, g);
+  };
+  mock.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    ++unread[s];
+    return cpu->launch(p, s, g);
+  };
+  mock.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+    bool behind = n > 1;
+    for (int32_t i = 0; i < n; ++i) {
+      behind = unread[s[i]]++ > 0 && behind;
+      running[s[i]] = true;
+    }
+    batches_of_two += n > 1;
+    batches_behind += behind;
+    return cpu->launch_batch(p, s, g, n);
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (int& n = unread[s]; n > 0) --n;  // a prompt pass's token is no round's
+    return cpu->read(s, r);
+  };
+  mock.ready = [](flyx_seq* s) { return std::exchange(running[s], false) ? 0 : 1; };
+  flyx_test_delegate(&mock);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  so.max_sessions = 2;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "in step: " + err);
+    hold_prompt = true;
+    auto first = send(sched, raw(sched, "first", words("one two three", 20), 200));
+    auto second = send(sched, raw(sched, "second", words("four five six", 20), 200));
+    second_queued.set_value();
+    first->wait();
+    second->wait();
+    check(first->done && second->done && batches_behind > 0,
+          "in step: rounds of two sessions behind others in flight, by the turn the scheduler timed: " +
+              std::to_string(batches_behind) + " of " + std::to_string(batches_of_two));
+  }
+  flyx_test_delegate(nullptr);
+}
+
 void check_fused_batch_publisher() {
   using Calls = std::vector<std::string>;
   FusedLaunchLog normal, refused, empty, split, single;
@@ -2047,6 +2111,7 @@ int main(int argc, char** argv) {
   }
   if (mode.empty()) check_reply_objective(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_requests_told(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_rounds_in_step(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
   std::string err;
   if (!sched.ok(&err)) {

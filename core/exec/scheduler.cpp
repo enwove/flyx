@@ -1155,8 +1155,13 @@ static_assert(plan::ScheduledRound{}.room == RoundChooser::kAnyRoom, "a round al
 // Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
 // rows (UnifiedPlanner::plan_batches). In step: they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
+// than each launching at its own times. A generation that holds its next round back until the one in flight is read
+// holds every other's back too: it weighs their time with its own (weigh_in_step).
 bool Scheduler::launch_rounds() {
+  in_step_.clear();
+  for (const auto& r : running_)
+    if (!r->gen->done() && r->gen->in_rounds()) in_step_.push_back(r->gen.get());
+  weigh_in_step(in_step_, turn_);
   for (auto& r : running_) {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
@@ -1335,11 +1340,12 @@ void Scheduler::finish(Running& r) {
                                                   : "";
   if (opt_.verbose || u.finish_reason == FLYX_FINISH_CANCEL)
     log::info("flyx: %s | %s | prompt %d, reused %d (%s%s%s) | prefill %.0f ms | %d tokens, %.1f tok/s, %.2f "
-              "tokens/round%s | %s%s%s%s",
+              "tokens/round, %d behind another%s | %s%s%s%s",
               in.label.c_str(), r.why.c_str(), u.prompt_tokens, u.reused_tokens, res.reuse.c_str(),
               r.prepared.tokenized.empty() ? "" : "; ", r.prepared.tokenized.c_str(), u.prefill_ms, res.output_tokens(),
               u.decode_ms > 0 && res.output_tokens() > 1 ? (res.output_tokens() - 1) * 1000.0 / u.decode_ms : 0.0,
-              u.rounds ? double(res.output_tokens() - 1) / u.rounds : 0.0, looked_up.c_str(), finish_name(u.finish_reason),
+              u.rounds ? double(res.output_tokens() - 1) / u.rounds : 0.0, res.rounds_behind, looked_up.c_str(),
+              finish_name(u.finish_reason),
               tool_calls ? (", " + std::to_string(tool_calls) + " tool calls").c_str() : "",
               r.prepared.grammar ? (" | grammar " + std::to_string(int(r.prepared.grammar_ms + 0.5)) + " ms" +
                                     (r.prepared.grammar_cached ? " (cached)" : " (cold)") + ", " +

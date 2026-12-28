@@ -2,8 +2,10 @@
 // RoundChooser (core/speculation/chooser.h): which round a session launches
 // next.  The drafter's widths by acceptance and cost; with two drafters the
 // better one, the other tried now and then; rounds of drafts looked up in the
-// sequence when its last tokens occurred before; one round in flight while
-// such a round is due; the rest after a poor one.  And a decode simulation
+// sequence when its last tokens occurred before; what a round launched behind
+// one in flight meets (quote_behind: the chance a lookup round is due in its
+// place, its price); the round while the first output waits; the rest after a
+// lookup round passed over.  And a decode simulation
 // (decode_sim): auto against the best fixed choice on a block drafter's chains
 // and calibrated trees.  No model.
 #include <algorithm>
@@ -50,6 +52,16 @@ const std::vector<int> kWidths = {0, 1, 3, 7};
 const std::vector<int> kDrafters = {-1, 0, 0, 0};          // plain decoding, then the drafter's rounds
 const std::vector<double> kCost = {5.0, 5.6, 6.3, 8.4};  // ms a round, as measured at load
 const std::vector<int> kLookupWidths = {15};
+
+// What a round launched behind `ahead` meets, the first output shown and the reply far from its end.
+plan::LaunchState behind(const RoundChooser& c, const RoundChoice& ahead) {
+  plan::LaunchState at;
+  c.quote_behind(ahead, {.left = 1000}, &at);
+  return at;
+}
+bool near(double a, double b) { return std::abs(a - b) < 1e-9; }
+// Whether the lookup round that may be due gives more tokens a millisecond than the round behind.
+bool lookup_faster(const plan::LaunchState& at) { return plan::lookup_pays(at.lookup, at.behind); }
 
 // A decode simulation: one engine's sessions replying to a prompt set in turn, a block drafter of DFlash2's shape (a
 // trained chain of 7 drafts, stretched to 15) beside the target.  Each reply's RoundChooser chooses among plain
@@ -623,7 +635,9 @@ int main() {
     const std::vector<int32_t> text = range(1, 10);
     RoundChoice r = c.next(text, 0);
     check(!r.lookup && r.width > 0 && kWidths[r.index] == r.width && r.drafter == 0, "a new session drafts first");
-    check(c.in_flight_limit() == 2, "the drafter's rounds run two in flight");
+    const plan::LaunchState at = behind(c, r);
+    check(at.lookup_chance == 0.0 && at.ahead_ends == 0.0 && at.ahead_shows == 0.0 && at.drafter_runs,
+          "a drafter's round behind another, no lookup round to take its place");
     for (int i = 0; i < 40; ++i) {
       r = c.next(text, 0);
       c.result(r, true, 0, text, 0, true);
@@ -1403,7 +1417,8 @@ int main() {
     std::vector<int32_t> want(passage.begin() + 8, passage.end());  // the rest of the passage, then what followed it
     append(&want, filler, 0, 3);
     check(r.lookup && r.width == 15 && r.index == 0 && c.drafts() == want, "text seen before: its continuation is the draft");
-    check(c.in_flight_limit() == 1, "a lookup round runs alone");
+    check(near(behind(c, r).lookup_chance, 1.0),
+          "a reply's first round looked up: another is taken to be due after it");
 
     // All 15 accepted (and the token after them): the copy goes on.
     std::vector<int32_t> more = text;
@@ -1422,9 +1437,8 @@ int main() {
     append(&after, passage, 0, 8);
     check(c.next(after, 0).lookup, "a lookup round that kept one draft: the next repeat is looked up again");
   }
-  // The text starts to repeat while another round is in flight: nothing more
-  // is launched until that round is read, then the lookup round starts where
-  // it ended.
+  // The text starts to repeat while another round is in flight: the round behind
+  // it would take the place of the lookup round that starts where it ends.
   {
     RoundChooser c;
     c.configure(&kWidths, &kDrafters, &kCost, &kLookupWidths);
@@ -1432,10 +1446,13 @@ int main() {
     std::vector<int32_t> t = passage;
     append(&t, filler);
     const RoundChoice r1 = c.next(t, 0), r2 = c.next(t, 1);
-    check(!r1.lookup && !r2.lookup && c.in_flight_limit() == 2, "new text: the drafter's rounds, two in flight");
+    check(!r1.lookup && !r2.lookup && behind(c, r1).lookup_chance == 1.0,
+          "new text: the drafter's rounds; a fresh engine's reply is taken to start by copying");
     append(&t, passage, 0, 8);
     c.result(r1, true, r1.width, t, 1, true);
-    check(c.in_flight_limit() == 1, "the text repeats with a round in flight: the next launch waits for it");
+    const plan::LaunchState at = behind(c, r2);
+    check(at.lookup_chance == 1.0 && lookup_faster(at),
+          "the text repeats with a round in flight: a lookup round is due once it is read, and faster");
     append(&t, passage, 8, 2);
     c.result(r2, true, 1, t, 0, true);
     const RoundChoice r3 = c.next(t, 0);
@@ -1446,7 +1463,9 @@ int main() {
     RoundChooser c;
     c.configure(&kWidths, &kDrafters, &kCost, &kLookupWidths);
     c.begin(false);
-    check(!c.next(text, 0).lookup && c.in_flight_limit() == 2, "lookup off for a reply: the drafter's rounds only");
+    const RoundChoice drafted = c.next(text, 0);
+    check(!drafted.lookup && behind(c, drafted).lookup_chance == 0.0,
+          "lookup off for a reply: the drafter's rounds only");
     c.begin(true);
     check(c.next(text, 0).lookup, "lookup on again for the next reply");
     std::vector<int32_t> again(text.begin(), text.begin() + 30);  // cut back to before the repeat
@@ -1465,9 +1484,9 @@ int main() {
   }
   // A lookup round only where it pays against the drafter's round, each draft rated by the copy's length at it, once
   // a lookup draft has been put to the test (`seen`: an engine whose drafts showed the prior's hazard).  Dearer than
-  // any copy repays: never taken, nor does a repeat hold the next launch back.  Dearer than the drafter's round (a
+  // any copy repays: never taken, nor does a round behind lose anything against it.  Dearer than the drafter's round (a
   // 16-row round of an MoE whose rows read experts of their own): a repeat of 8 tokens, most such a chance match, goes
-  // to the drafter, two in flight; a copy of 40 tokens takes the lookup round.  Before any draft was put to the test,
+  // to the drafter; a copy of 40 tokens takes the lookup round.  Before any draft was put to the test,
   // the reply's first proposal is its probe, whatever it costs, at the widest narrow width.
   {
     const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
@@ -1482,11 +1501,13 @@ int main() {
     never.begin(true);
     std::vector<int32_t> t = text;
     const RoundChoice n1 = never.next(t, 0);
-    check(!n1.lookup && never.in_flight_limit() == 2, "a lookup round dearer than any copy repays: never taken");
-    never.next(t, 1);
+    const plan::LaunchState start = behind(never, n1);
+    check(!n1.lookup && start.lookup_chance == 1.0 && !lookup_faster(start),
+          "a lookup round dearer than any copy repays: never taken, a round behind loses nothing against it");
+    const RoundChoice n2 = never.next(t, 1);
     append(&t, passage, 8, size_t(n1.width + 1));  // the copy goes on
     never.result(n1, true, n1.width, t, 1, true);
-    check(never.in_flight_limit() == 2, "  nor does a repeat hold the next launch back");
+    check(behind(never, n2).lookup_chance == 0.0, "  nor is one taken to be due where the text repeats");
 
     RoundChooser fresh;
     fresh.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &dear);
@@ -1498,7 +1519,8 @@ int main() {
     fresh.result(probe, true, 0, f, 0, true);
     append(&f, passage, 0, 8);
     const RoundChoice after = fresh.next(f, 0);
-    check(!after.lookup && fresh.in_flight_limit() == 2, "  after it, a lookup round dearer than any copy repays: none");
+    check(!after.lookup && behind(fresh, after).lookup_chance == 0.0,
+          "  after it, a lookup round dearer than any copy repays: none");
 
     const std::vector<int32_t> source = range(1000, 100);
     for (const int copy : {8, 40}) {
@@ -1509,9 +1531,14 @@ int main() {
       append(&u, range(5000, 10));
       append(&u, source, 0, size_t(copy));
       const RoundChoice r = c.next(u, 0);
-      check(copy == 8 ? !r.lookup && c.in_flight_limit() == 2 : r.lookup && r.width == 15,
+      check(copy == 8 ? !r.lookup : r.lookup && r.width == 15,
             "a lookup round dearer than the drafter's, at a copy of " + std::to_string(copy) + " tokens: " +
-                (copy == 8 ? "the drafter's round, two in flight" : "the lookup round"));
+                (copy == 8 ? "the drafter's round" : "the lookup round"));
+      // The one reply of this engine that read a round (`never`) found none due at its first read: 0.9 of 1.9.
+      const plan::LaunchState at = behind(c, r);
+      const double start_share = 0.9 / 1.9, on = copy == 8 ? 0.0 : c.reaches({true, 0, 16, -1}, 17, copy);
+      check(near(at.lookup_chance, on + (1.0 - on) * start_share) && lookup_faster(at),
+            "  another due at its read: " + std::to_string(at.lookup_chance));
     }
   }
   // Every round read teaches the hazard, a lookup round or not: the proposal where it started held against the tokens
@@ -1663,10 +1690,15 @@ int main() {
     // Repeated candidates() calls without commit() do not mutate state.
     std::vector<RoundCandidate> again;
     c.candidates(copy40, 0, &again);
-    check(again.size() == cands.size() && c.in_flight_limit() == 2, "candidates() is side-effect-free before commit()");
+    bool same = again.size() == cands.size();
+    for (size_t k = 0; same && k < cands.size(); ++k)
+      same = again[k].choice.index == cands[k].choice.index && again[k].choice.lookup == cands[k].choice.lookup &&
+             again[k].expected_tokens == cands[k].expected_tokens && again[k].solo_ms == cands[k].solo_ms &&
+             again[k].preferred == cands[k].preferred;
+    check(same, "candidates() is side-effect-free before commit()");
     // Width 3 committed, its 3 drafts accepted: lookup rounds to choose from again.
     c.commit(cands[0].choice, 0);
-    check(c.in_flight_limit() == 1, "committing a lookup candidate enters lookup mode");
+    check(near(behind(c, cands[0].choice).lookup_chance, 1.0), "a lookup candidate committed: another is due after it");
     std::vector<int32_t> next_text = copy40;
     append(&next_text, source, 40, 4);
     c.result(cands[0].choice, true, 3, next_text, 0, true);
@@ -1700,7 +1732,7 @@ int main() {
               std::to_string(p2.width) + ")");
 
     // The scheduler takes one of the controller's rounds where a lookup round was there to take (no rows for it
-    // among several sessions' rounds): lookup rests for kLookupRest tokens, the drafter's rounds two in flight.
+    // among several sessions' rounds): lookup rests for kLookupRest tokens, no lookup round due meanwhile.
     RoundChooser p;
     p.configure(&kWidths, &kDrafters, &kCost, &multi_lookup, nullptr, &lookup_ms);
     p.begin(true);
@@ -1708,20 +1740,22 @@ int main() {
     check(cands.front().choice.lookup && !cands.back().choice.lookup && !cands.back().preferred,
           "a lookup round and the controller's to choose from");
     p.commit(cands.back().choice, 0);
-    check(p.in_flight_limit() == 2, "the controller's round taken: no lookup mode");
+    check(behind(p, cands.back().choice).lookup_chance == 0.0, "the controller's round taken: no lookup round due");
     std::vector<int32_t> on = text;
     const size_t rests_until = on.size() + RoundChooser::kLookupRest;
     p.result(cands.back().choice, true, 0, on, 0, true);
-    bool rested = true, two = true;
+    bool rested = true, none_due = true;
     for (int32_t t = 7000; on.size() < rests_until; ++t) {
       p.candidates(on, 0, &cands);
       rested = rested && !cands.front().choice.lookup && cands.front().preferred;
       p.commit(cands.front().choice, 0);
-      two = two && p.in_flight_limit() == 2;
+      // Until the round in flight may end past the rest.
+      if (on.size() + 1 + kWidths.back() < rests_until)
+        none_due = none_due && behind(p, cands.front().choice).lookup_chance == 0.0;
       p.result(cands.front().choice, true, 0, on, 0, true);
       on.push_back(t);
     }
-    check(rested && two, "  lookup rests for the next 32 tokens, the controller's rounds preferred, two in flight");
+    check(rested && none_due, "  lookup rests for the next 32 tokens, the controller's rounds preferred, none due");
     append(&on, passage, 0, 8);
     p.candidates(on, 0, &cands);
     check(cands.front().choice.lookup, "  after the rest, lookup rounds to choose from again");
@@ -1756,9 +1790,8 @@ int main() {
           "  after a lookup round taken, one passed over rests kLookupRest tokens again");
   }
   // A session whose rounds go out among other sessions': the text starts to repeat with a round in flight.  Where
-  // the others' rounds leave a lookup round its rows (4 for the narrowest, of 3 drafts), the next launch waits for
-  // that round, as alone; where they leave fewer, the session keeps its drafter's rounds, two in flight; alone again
-  // (batched(false)), it waits.
+  // the others' rounds leave a lookup round its rows (4 for the narrowest, of 3 drafts), one is due at that round's
+  // read, as alone; where they leave fewer, none is; alone again (batched(false)), one is.
   {
     const std::vector<int> multi_lookup = {3, 7, 15};
     for (const int room : {4, 3}) {
@@ -1777,16 +1810,332 @@ int main() {
       c.commit(r2, 1, room);
       append(&t, passage, 0, 8);
       c.result(r1, true, r1.width, t, 1, true);
-      check(!r1.lookup && !r2.lookup && c.in_flight_limit() == (room >= 4 ? 1 : 2),
+      check(!r1.lookup && !r2.lookup && behind(c, r2).lookup_chance == (room >= 4 ? 1.0 : 0.0),
             std::string("the text repeats, the session's rounds among others' that leave a lookup round ") +
-                std::to_string(room) + " rows: " + (room >= 4 ? "the next launch waits" : "two in flight"));
+                std::to_string(room) + " rows: " + (room >= 4 ? "one is due" : "none is due"));
       if (room < 4) {
         c.batched(false);
         append(&t, passage, 8, 2);
         c.result(r2, true, 1, t, 1, true);
-        check(c.in_flight_limit() == 1, "  alone again: the next launch waits for the round in flight");
+        check(behind(c, r2).lookup_chance == 1.0, "  alone again: one is due");
       }
     }
+  }
+  // The chance a round gives so many tokens: the products its expected tokens sum.
+  {
+    const std::vector<int> widths = {0, 3, 7}, drafters = {-1, 0, 0}, lookup_w = {15};
+    const std::vector<double> cost = {8.0, 10.0, 12.0}, lookup_ms = {20.0};
+    SpecController spec;
+    spec.reset(&widths, &drafters, &cost);
+    for (const int kept : {3, 0, 7, 5, 1}) spec.observe(2, kept);
+    bool sums = spec.chain_accepted(-1, 1) == 0.0 && spec.chain_accepted(0, 0) == 1.0 &&
+                spec.chain_accepted(-1, 0) == 1.0 && spec.chain_accepted(0, FLYX_MAX_WIDE_ROWS) == 0.0;
+    for (int w = 1; w <= 15; ++w)
+      sums = sums && near(spec.expected_tokens(0, w) - spec.expected_tokens(0, w - 1), spec.chain_accepted(0, w));
+    check(sums, "a chain's first w drafts kept: what its w-th draft adds to its expected tokens");
+
+    SharedTokens seen;
+    seen.resize(widths.size());
+    seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
+    c.begin(true);
+    const RoundChoice looked{true, 0, 15, -1}, plain{false, 0, 0, -1}, seven{false, 2, 7, 0};
+    check(near(c.reaches(looked, 5, 0), 0.1296) && near(c.reaches(looked, 5, 40), std::pow(0.93, 4)) &&
+              near(c.reaches(looked, 16, 40), std::pow(0.93, 15)) &&
+              near(c.reaches(looked, 16, 64), std::pow(0.95, 15)) &&
+              c.reaches(looked, 17, 40) == 0.0,
+          "a lookup round's tokens by its copy's length, none past its drafts");
+    std::vector<int32_t> u = range(1000, 100);
+    append(&u, range(5000, 10));
+    append(&u, range(1000, 40));
+    std::vector<RoundCandidate> cands;
+    c.candidates(u, 0, &cands);
+    double sum = 0;
+    for (int t = 1; t <= 16; ++t) sum += c.reaches(looked, t, 40);
+    check(cands.front().choice.lookup && near(cands.front().expected_tokens, sum), "  they sum to its expected tokens");
+    check(c.reaches(plain, 1, 0) == 1.0 && c.reaches(plain, 2, 0) == 0.0 && c.reaches(seven, 9, 0) == 0.0 &&
+              near(c.reaches(seven, 4, 0), 0.8 * 0.78 * 0.76),
+          "a plain round gives one token, a drafter's up to its width and one more");
+  }
+  // How often a lookup round is due at a read: a reply's first and its others, over the engine's sessions.
+  {
+    const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup_w = {15};
+    const std::vector<double> cost = {8.0, 10.0}, lookup_ms = {20.0};
+    const std::vector<int32_t> source = range(1000, 100);
+    std::vector<int32_t> fresh = source;
+    append(&fresh, range(5000, 10));
+    const auto engine = [&] {
+      auto seen = std::make_unique<SharedTokens>();
+      seen->resize(widths.size());
+      seen->lookup_add(0, 0, 1.0, 16, 16 * 0.4);
+      return seen;
+    };
+    const auto session = [&](SharedTokens* seen) {
+      auto c = std::make_unique<RoundChooser>();
+      c->configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, seen);
+      c->begin(true);
+      return c;
+    };
+    const auto seen = engine();
+    auto c = session(seen.get());
+    std::vector<int32_t> u = fresh;
+    RoundChoice r = c->next(u, 0);
+    plan::LaunchState at;
+    c->quote_behind(r, {.left = 1000}, &at);
+    check(near(c->price(r, 0), 10.0) && near(at.behind.ms, 10.0) && at.lookup_chance == 1.0 &&
+              near(at.lookup.ms, 20.0) && std::abs(at.lookup.tokens - 11.197466627) < 1e-8,
+          "a fresh engine's reply: a lookup round is due at its first read, priced as a copy that has gone on");
+    append(&u, range(6000, 4));  // no part of the source
+    c->result(r, true, 3, u, 0, true);
+    r = c->next(u, 0);
+    check(behind(*c, r).lookup_chance == 0.0, "  after a read that found none, none");
+    c->result(r, true, 3, u, 0, true);
+    append(&u, source, 0, 40);  // the text copies as the next round is read
+    r = c->next(u, 1);
+    c->result(r, true, 0, u, 0, true);
+    {
+      auto next = session(seen.get());
+      const RoundChoice first = next->next(fresh, 0);
+      check(near(behind(*next, first).lookup_chance, 0.9 / 1.9), "  the next reply's start: once in 1.9");
+      std::vector<int32_t> v = fresh;
+      append(&v, range(7000, 4));
+      next->result(first, true, 3, v, 0, true);
+      const RoundChoice second = next->next(v, 0);
+      check(near(behind(*next, second).lookup_chance, 1.0 / (0.9 * (0.9 * 10 + 1) + 1)),
+            "  and past it: one of the engine's last reads, " + std::to_string(behind(*next, second).lookup_chance));
+    }
+
+    // Behind a lookup round: the copy goes on through its drafts and the token after them, or one is due as anywhere.
+    const auto other = engine();
+    c = session(other.get());
+    u = fresh;
+    r = c->next(u, 0);
+    append(&u, source, 0, 40);
+    c->result(r, true, r.width, u, 0, true);
+    const RoundChoice looked = c->next(u, 0);
+    c->quote_behind(looked, {.left = 1000}, &at);
+    check(looked.lookup && looked.width == 15 && near(c->price(looked, 0), 20.0) &&
+              near(at.lookup_chance, std::pow(0.93, 16)) &&
+              at.ahead_ends == 0.0,
+          "a lookup round ahead at a copy of 40 tokens: another due as the copy goes on, " +
+              std::to_string(at.lookup_chance));
+    c->quote_behind(looked, {.tokens = 3.0, .left = 5}, &at);
+    double shows = std::pow(0.93, 4);  // 5 tokens or more: the reply's last
+    for (int gives = 1; gives < 5; ++gives) shows += std::pow(0.93, gives - 1) * 0.07 * gives / (3.0 + gives);
+    check(near(at.ahead_ends, std::pow(0.93, 4)) && near(at.ahead_shows, shows),
+          "  the chances it ends a reply of 5 more tokens, and shows an output about 3 off");
+
+    // A round goes out behind it, and its read finds the copy broken off: none due, as anywhere.  That round's own
+    // read is one outside lookup's rounds, and is counted.
+    const RoundChoice after = c->next(u, 1);
+    double reads = 0, due = 0;
+    append(&u, range(6000, 1));
+    c->result(looked, true, 0, u, 1, true);
+    const bool counted = other->lookup_entries(false, &reads, &due);
+    check(!after.lookup && !counted && behind(*c, after).lookup_chance == 0.0,
+          "  its copy broken off as it is read, a round behind it: none due at that one's read");
+    append(&u, range(6100, 1));
+    c->result(after, true, 0, u, 0, true);
+    check(other->lookup_entries(false, &reads, &due) && due == 0.0 && near(reads, 10.0),
+          "  which is counted as one outside lookup's rounds");
+  }
+  // The lookup round taken to be due is the one the read would launch: a wide one once wide rounds are ready, a
+  // narrower one where only that pays; a round behind that the widest narrow one does not beat is held for it.
+  {
+    const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
+    const std::vector<double> cost = {8.0, 10.0};
+    const std::vector<int32_t> source = range(1000, 400);
+    struct Case {
+      std::vector<int> lookup_widths;
+      std::vector<double> ms;  // from the reply's second full lookup round on
+      int width;
+    };
+    for (const Case& k : {Case{{3, 7, 15, 63}, {90.0, 90.0, 90.0, 30.0}, 63}, Case{{3, 7, 15}, {3.0, 90.0, 90.0}, 3}}) {
+      std::vector<double> lookup_ms(k.lookup_widths.size(), 1.0);
+      RoundChooser c;
+      c.configure(&widths, &drafters, &cost, &k.lookup_widths, nullptr, &lookup_ms);
+      c.begin(true);
+      std::vector<int32_t> t = source;
+      append(&t, range(5000, 10));
+      append(&t, source, 0, 40);
+      size_t at_source = 40;
+      bool full = true;
+      for (int n = 0; n < 2; ++n) {
+        const RoundChoice r = c.next(t, 0);
+        full = full && r.lookup && r.width == 15;
+        append(&t, source, at_source, 16);
+        at_source += 16;
+        c.result(r, true, 15, t, 0, true);
+      }
+      lookup_ms = k.ms;
+      append(&t, range(6000, 8));  // text of its own
+      const RoundChoice ahead = c.next(t, 0);
+      plan::LaunchState at = behind(c, ahead);
+      at.lookup_chance = 1.0;
+      append(&t, source, 200, 60);  // it copies again as that round is read
+      c.result(ahead, true, 3, t, 0, true);
+      const RoundChoice next = c.next(t, 0);
+      const double ms = k.ms.back() < 90.0 ? k.ms.back() : k.ms.front();
+      check(full && !ahead.lookup && next.lookup && next.width == k.width && at.lookup.ms == ms &&
+                plan::in_flight_choice(at, {.turn_ms = 4.0}).limit == 1,
+            "a lookup round of " + std::to_string(k.width) + " drafts the one to launch: quoted, and held for (" +
+                std::to_string(next.width) + ", " + std::to_string(at.lookup.ms) + " ms)");
+    }
+  }
+  // The round behind is quoted where the round ahead begins: past the tokens read since that one was launched.
+  {
+    const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
+    const std::vector<double> cost = {8.0, 10.0};
+    RoundCosts engine;
+    engine.reset(cost, 0);
+    for (size_t i = 0; i < cost.size(); ++i) engine.observe(i, 1024, 1.5 * cost[i]);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, &engine);
+    c.begin(false);
+    std::vector<int32_t> t = range(100, 20);
+    const RoundChoice r1 = c.next(t, 0), r2 = c.next(t, 1);
+    append(&t, range(200, 4));
+    c.result(r1, true, 3, t, 1, true);
+    const plan::LaunchState at = behind(c, r2);
+    std::vector<RoundCandidate> cands;
+    c.candidates(t, 1, &cands);
+    check(at.behind.ms == cands.front().solo_ms && c.price(r2, 24) == engine.cost(r2.index, 24) &&
+              c.price(r2, 24) > c.price(r2, 20),
+          "the round behind priced at the sequence as read: " + std::to_string(at.behind.ms) + " ms");
+  }
+  // An adaptive round the controller's plan is wider than: priced, and quoted, as the plan of the most it verifies.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7, 15}, drafters = {-1, 0, 0, 0, 0};
+    const std::vector<double> cost = {40.0, 40.1, 40.2, 40.4, 40.5};
+    const std::vector<std::vector<int>> checkpoints = {{1, 3, 7}};
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, &checkpoints);
+    c.begin(false);
+    std::vector<int32_t> t = range(100, 20);
+    std::vector<RoundCandidate> cands;
+    for (int n = 0; n < 12; ++n) {
+      const RoundChoice r = c.next(t, 0);
+      append(&t, range(1000 + 100 * n, r.width + 1));
+      c.result(r, true, r.width, t, 0, true, 0, r.adaptive ? r.width : -1);
+    }
+    c.candidates(t, 0, &cands);
+    const RoundCandidate first = cands.front();
+    c.commit(first.choice, 0);
+    const plan::LaunchState at = behind(c, first.choice);
+    c.candidates(t, 1, &cands);
+    check(first.choice.adaptive && widths[first.choice.index] == 15 && first.choice.width == 7 &&
+              first.solo_ms == cost[3] && c.price(first.choice, 0) == first.solo_ms &&
+              at.behind.ms == cands.front().solo_ms && at.behind.tokens == cands.front().expected_tokens,
+          "an adaptive round of at most " + std::to_string(first.choice.width) + " drafts for the controller's " +
+              std::to_string(widths[first.choice.index]) + ": priced as that (" +
+              std::to_string(c.price(first.choice, 0)) + " ms)");
+  }
+  // The round behind is quoted as next() then launches it: preview's, in a widened run, and after a losing one.
+  {
+    const std::vector<int> widths = {0, 3, 7, 15}, drafters = {-1, 0, 0, 0}, trained = {7};
+    const std::vector<double> cost = {12.7, 14.4, 15.2, 19.1};
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                &trained);
+    c.begin(false);
+    const std::vector<int32_t> text = range(100, 20);
+    RoundChoice ahead = c.next(text, 0);
+    SpecController read;  // what the rounds read tell of the drafter
+    read.reset(&widths, &drafters, &cost);
+    int widened = 0, other = 0, wrong = 0;
+    for (int i = 0; i < 120; ++i) {
+      const plan::LaunchState at = behind(c, ahead);
+      std::vector<RoundCandidate> cands;
+      c.candidates(text, 1, &cands);
+      const RoundChoice r = cands.front().choice;
+      c.commit(r, 1);
+      // (The scheduler may rate a round's unread drafts higher: shared_tokens.)
+      wrong += at.behind.ms != cost[r.index] || !near(at.behind.tokens, read.round_tokens(r.index)) ||
+               at.behind.tokens > cands.front().expected_tokens || at.drafter_runs != (r.drafter >= 0);
+      ++(r.width == 15 ? widened : other);
+      const int kept = i < 60 ? ahead.width : std::min(ahead.width, i % 4);
+      c.result(ahead, true, kept, text, 1, true);
+      read.observe(ahead.index, kept);
+      ahead = r;
+    }
+    check(wrong == 0 && widened > 5 && other > 5,
+          "the round behind quoted as it is launched: " + std::to_string(widened) + " widened, " +
+              std::to_string(other) + " others, " + std::to_string(wrong) + " wrong");
+  }
+  // While the first output waits, the round that brings it soonest for what it costs; none moved at weight 0 or behind
+  // another round.
+  {
+    const std::vector<int> lookup_w = {15};
+    const std::vector<double> lookup_ms = {9.0};
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, &lookup_w, nullptr, &lookup_ms);
+    c.begin(true);
+    std::vector<RoundCandidate> cands;
+    const auto preferred = [&](const std::vector<int32_t>& tokens, int in_flight, double weight) {
+      c.candidates(tokens, in_flight, &cands, {.weight = weight, .tokens = 1.0, .left = 1});
+      RoundChoice pick;
+      int n = 0;
+      for (const RoundCandidate& k : cands)
+        if (k.preferred) pick = k.choice, ++n;
+      check(n == 1, "one round preferred");
+      return pick;
+    };
+    const RoundChoice drafts = preferred(filler, 0, 0.0);
+    check(drafts.width > 1 && preferred(filler, 0, 1e6).width == 1 &&
+              preferred(filler, 1, 1e6).width == drafts.width,
+          "the next token shows the first output: the untried drafter's cheapest round, none in flight");
+    c.result(c.next(filler, 0), true, 0, filler, 0, true);
+    check(preferred(filler, 0, 1e6).width == 0, "  once the drafter has drafted, plain decoding");
+    check(preferred(filler, 0, 0.0).index == preferred(filler, 1, 1e6).index,
+          "  the controller's round at weight 0 or behind another");
+    c.cut(0);
+    const RoundChoice looked = preferred(text, 0, 0.0);
+    check(looked.lookup, "a repeat: its lookup round");
+    const RoundChoice first = c.next(text, 0, {.weight = 1e6, .tokens = 1.0, .left = 1});
+    c.result(first, true, 0, text, 0, true);
+    check(!first.lookup && preferred(text, 0, 0.0).lookup,
+          "  a plain round first while the output waits: lookup does not rest for it");
+  }
+  // ... and where the output is a run of tokens off, the round that gives them: a drafter's whose drafts are
+  // accepted, a lookup round at a long copy (by its copy's length: at a short one plain rounds would bring them
+  // sooner).
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.begin(false);
+    for (int n = 0; n < 12; ++n) {
+      const RoundChoice r = c.next(filler, 0);
+      c.result(r, true, r.width, filler, 0, true);
+    }
+    std::vector<RoundCandidate> cands;
+    const auto preferred = [&](RoundChooser& of, const std::vector<int32_t>& tokens, plan::FirstOutputWait wait) {
+      wait.weight = 10.0;
+      of.candidates(tokens, 0, &cands, wait);
+      for (const RoundCandidate& k : cands)
+        if (k.preferred) return k.choice;
+      return RoundChoice{};
+    };
+    const plan::FirstOutputWait off{.tokens = 50.0}, next_token{.tokens = 1.0, .left = 1};
+    const int far = preferred(c, filler, off).width, one = preferred(c, filler, next_token).width;
+    check(far > 0 && one == 0, "the first output about 50 tokens off: the drafter's round; the next: plain decoding (" +
+                                   std::to_string(far) + ", " + std::to_string(one) + " drafts)");
+    check(preferred(c, filler, {.tokens = 1.0, .left = 1, .turn_ms = 1e4}).width == far,
+          "  and after it a host's turn that outweighs the wait: the drafter's round again");
+
+    const std::vector<int> plain_w = {0}, plain_d = {-1}, lookup_w = {15};
+    const std::vector<double> plain_ms = {5.0}, lookup_ms = {15.0};
+    SharedTokens seen;
+    seen.resize(plain_w.size());
+    seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);
+    RoundChooser copies;
+    copies.configure(&plain_w, &plain_d, &plain_ms, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
+    copies.begin(true);
+    std::vector<int32_t> u = range(1000, 100);
+    append(&u, range(5000, 10));
+    append(&u, range(1000, 40));
+    check(preferred(copies, u, off).lookup && !preferred(copies, u, next_token).lookup,
+          "  a copy of 40 tokens: its lookup round, for the next token plain decoding");
   }
   // Among several sessions' rounds as alone: a lookup round dearer than any copy repays is never among a session's
   // candidates, a long copy's or a short one's (once a lookup draft has been put to the test: no probe).

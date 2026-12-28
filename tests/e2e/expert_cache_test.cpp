@@ -345,11 +345,14 @@ long batched(const Model& m, Engine& whole, const std::string& extra, const std:
         got_b.insert(got_b.end(), ids, ids + n);
         return true;
       });
-      const int paired = test::run_batched_pair(*e, ga, gb);
+      int behind = 0;
+      const int paired = test::run_batched_pair(*e, ga, gb, &behind);
       const auto got_c = reply(*open(*e), rc);
-      check(paired > 0 && same_tokens(got_a, want_a) && same_tokens(got_b, want_b) && same_tokens(got_c, want_c),
+      check(paired > 0 && behind > 0 && same_tokens(got_a, want_a) && same_tokens(got_b, want_b) &&
+                same_tokens(got_c, want_c),
             what + (sampled ? ", sampled" : ", greedy") + ": two sessions' replies by " + std::to_string(paired) +
-                " rounds of both at once, then a new prompt's reply: those of every expert on the device");
+                " rounds of both at once (" + std::to_string(behind) +
+                " behind others), then a new prompt's reply: those of every expert on the device");
     }
     constexpr int kTurns = 24;
     std::vector<Rounds> a, b;

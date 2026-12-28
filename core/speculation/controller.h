@@ -21,7 +21,8 @@ struct RoundQuote;  // core/plan/unified_planner.h
 // past its trunk, and by the trunk's accepted drafts k how far its trunk reached and what its branches added there,
 // the means every reply's estimate of the tree starts from (a session's first reply too); how many of its drafter's
 // rounds the sessions launched since the tree last drafted (its probe's clock: a reply of a few dozen rounds is too
-// short for one of its own); each drafter's acceptance by position; and the lookup rounds' acceptance.  Any thread.
+// short for one of its own); each drafter's acceptance by position; the lookup rounds' acceptance; and how often a
+// lookup round was due where a round that was none was read.  Any thread.
 class SharedTokens {
  public:
   static constexpr double kKeep = 0.998;
@@ -39,6 +40,7 @@ class SharedTokens {
     tested_.clear();
     accepted_.clear();
     look_ = miss_ = -1;
+    entries_ = {};
   }
   // A session launched a round of tree round `round`'s drafter: the tree itself (`drafted`), or another of its rounds.
   void tree_launched(size_t round, bool drafted) {
@@ -124,6 +126,24 @@ class SharedTokens {
     look_ = keep * look_ + tested;
     miss_ = keep * miss_ + missed;
   }
+  // The reads outside lookup's rounds over the engine's sessions (`start`: replies' first reads, else their others),
+  // and those a lookup round was due at: false before any.
+  bool lookup_entries(bool start, double* reads, double* due) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const Entries& e = entries_[start];
+    if (!(e.reads > 0)) return false;
+    *reads = e.reads;
+    *due = e.due;
+    return true;
+  }
+  // One such read (due 1: a lookup round was due, else 0): the counts kept `keep`, from `reads0`, `due0` before any.
+  void lookup_entry_add(bool start, double due, double keep, double reads0, double due0) {
+    std::lock_guard<std::mutex> lock(mu_);
+    Entries& e = entries_[start];
+    if (!(e.reads > 0)) e = {reads0, due0};
+    e.reads = keep * e.reads + 1.0;
+    e.due = keep * e.due + due;
+  }
 
  private:
   mutable std::mutex mu_;
@@ -132,6 +152,10 @@ class SharedTokens {
   std::vector<int> idle_;                                                          // per round: tree_idle()
   std::vector<std::array<double, kDepths>> tested_, accepted_;                     // per drafter, by position
   double look_ = -1, miss_ = -1;
+  struct Entries {
+    double reads = 0, due = 0;
+  };
+  std::array<Entries, 2> entries_{};  // lookup_entries(), by `start`
 };
 
 // What a round costs at a context (RoundCosts: the load's timings, then the rounds the engine's sessions read).
@@ -260,6 +284,9 @@ class SpecController {
   // Tokens a round of `width` drafts of `drafter` is expected to give (1 with no drafter): by the moving average,
   // or by the drafter estimate; its drafts from position `hopeful_from` on by whichever of the two says more.
   double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
+  // The chance a round of `drafter` keeps its first `drafts` drafts, by the moving average: the products
+  // expected_tokens() sums.  1 for none; 0 past a round's drafts or with no drafter.
+  double chain_accepted(int drafter, int drafts) const;
   // Tokens round i is expected to give (a tree: its trunk's and its branches').
   double round_tokens(size_t round, bool drafter_estimate = false) const;
   // Tokens a chain of `width` drafts of `drafter` gives by the engine's sessions' acceptance (SharedTokens), each

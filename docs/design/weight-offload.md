@@ -105,10 +105,10 @@ millisecond that holds up a queued request costs `1 + first_output_weight` of th
 (`plan::queued_weight`).
 
 The planner's run-time choices trade by it: when decoding [moves to another layout](#drafter-weights), the room kept for
-[a prompt pass on the decode layout](#prompt-passes-on-the-decode-layout), and the
-[conversations at rest](#what-happens-at-load) that leave the device. At weight 0 with nothing queued each trades whole
-milliseconds. A request that shows no output (a prompt only prepared, scored or captured from) weighs 0 whatever was
-chosen.
+[a prompt pass on the decode layout](#prompt-passes-on-the-decode-layout), the
+[conversations at rest](#what-happens-at-load) that leave the device, and the [rounds in flight](#rounds-in-flight). At
+weight 0 with nothing queued each trades whole milliseconds. A request that shows no output (a prompt only prepared,
+scored or captured from) weighs 0 whatever was chosen.
 
 Two arguments choose the objective, each given for the load and for one request:
 
@@ -161,13 +161,14 @@ moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass
 Those of a load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement
 departs from what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it
 what they measured (`reply_begun`, `generation_decoded`, `note_first_shown`, `request_admitted`, `sessions_decoding`,
-`requests_queued`). The engine carries a choice out: it publishes the layout, installs the round prices the choice names
-and writes the log lines from the numbers it returns. What every round asks, the round a work batch is stamped with
-(`decode_round`), the rounds in flight, the batches, the host's steps and whether a heat check is due
-(`heat_check_due`), solves nothing and takes no lock.
+`requests_queued`, `note_host_turn`, `note_read_late`). The engine carries a choice out: it publishes the layout,
+installs the round prices the choice names and writes the log lines from the numbers it returns. What every round asks,
+the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the host's steps and whether
+a heat check is due (`heat_check_due`), solves nothing and takes no lock.
 
 The speculation's choices by tokens a millisecond are pure functions beside the planner (`plan::FastestRound`,
-`fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes.
+`fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes, and so
+is the round a reply runs before its first output (`plan::first_output_round`, [rounds in flight](#rounds-in-flight)).
 
 ## The workload
 
@@ -218,6 +219,47 @@ there is not left. The room is part of what a decode layout is solved for (`Deco
 `plan::decode_home_budgets`): a prompt pass still has the whole budget, and a context is admitted against the whole of
 it. The drafted layout serves both classes alone only where the other class's pass costs no more against it than against
 that class's own (`plan::serves_alone`). `-v` prints a line for each layout a pass was quoted against.
+
+## Rounds in flight
+
+A reply launches its next round while one is in flight only where the objective prices that below launching it once the
+one ahead is read (`plan::in_flight_choice`, asked through `UnifiedPlanner::in_flight_limit` once a launch and once a
+read). The rounds are priced by what `core/speculation` expects of them (`RoundChooser::quote_behind`), and four things
+are weighed:
+
+* The host's turn, the time from a read to the next launch, which the round behind hides: up to the round's own time.
+* The read of the round ahead, which a launch may hold back: on a dense ring the launch keeps pace with the device's
+  progress through the round ahead ([what a dense object holds](#what-a-dense-object-holds)). It counts by the chance
+  that the round ahead shows the reply's first output, at the first output's weight.
+* A lookup round, which drafts from the tokens read and so goes out with none in flight. Where the read ahead would
+  find one due and it gives its tokens faster, the round behind puts it off and hides no turn.
+* The reply's end: a round launched behind the reply's last one is read for nothing.
+
+With several sessions in step, a round one of them holds back holds back the others' too, by the host's turn: what a
+millisecond of theirs costs is weighed with it (`Generation::set_in_step`). A tie launches nothing. A reply whose every
+round's first token is masked keeps one round in flight, whatever the prices.
+
+The turn and the share of a round by which its launch holds the read ahead back are measured as the rounds run, for each
+class of the layout decoding is in, the share also with and without a dense ring and a drafter's round
+(`UnifiedPlanner::note_host_turn`, `note_read_late`), and forgotten when the load's layouts are chosen again. Until they
+are, a launch behind on a dense ring is taken to hold the read a whole round (`plan::kRingLateShare`), any other not at
+all, and with no turn timed nothing is hidden, so a load's first two rounds go out one at a time. How often a read finds
+a lookup round due is counted over the engine's replies, the read of a reply's first round apart from the later ones.
+
+Before the first output the round launched with none in flight is chosen by the objective too
+(`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
+gives up in tokens a millisecond, the host's turn after each round counted in both. At weight 0 it is the fastest round
+a token. None of this changes a token: a round
+behind another verifies the same sequence, whichever round it is.
+
+How far off the first output is, both choices, and the layout move that waits for it, take from one estimate
+(`plan::tokens_to_show`): what is left of the tokens the load's replies had given when theirs was shown
+(`plan::reply_estimates`), but always more than the reply has given itself. It is no more than a scale: a round that
+gives `g` tokens where `n` are taken to be left shows the output with chance `g / (n + g)`, and surely with the reply's
+last token (`plan::FirstOutputWait::shown_by`). So a reply that shows nothing for long, a tool call shown whole at its
+end, soon runs the fastest rounds, whatever the load's other replies do. It gets a second one in flight once the chance
+that the round ahead shows the output, times what the launch holds its read back, is worth less than the host's turn: at
+once where a launch holds no read back, and on a dense ring the later the shorter the turn is beside a round.
 
 ## Output-head memory
 
@@ -933,14 +975,14 @@ layers that are not streamed), plus the ring's room, what the least valuable res
 (the streamed layers' slots when anything streams, else those of the CPU layers' rests). A pinned budget too small for
 every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
 pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
-layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run
-one sequence at a time, their graph cut into segments where the ring turns: ahead of each part, and after one whose slot
-a later layer takes. A launch issues each part the ring carries once its copy
-lands, so it keeps pace with the device's progress through the round ahead, and a round launched behind another holds
-the read of the one ahead until it is issued, a round late. So the planner lets a reply's rounds go out one at a time
-(`UnifiedPlanner::in_flight_limit`, on `PlanAllocator::decode_ring` and `GenerateRequest::shown`) until the client has
-been shown its first output; past it two in flight keep the device busy through the host's turn between rounds. The ring
-copies the object's own packed bytes, so the tokens are those of any other placement.
+layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run one
+sequence at a time, from their own captured graphs unless a copy stages pageable memory or the plan lent the graphs'
+room to weights (`plan::round_graph_bits`). The graph is cut into segments where the ring turns: ahead of each part,
+and after one whose slot a later layer takes. A launch issues each part the ring carries once its copy lands, so it
+keeps pace with the device's progress through the round ahead, and a round launched behind another holds the read of the
+one ahead until it is issued, up to a round late: a cost the planner measures and weighs where that read may bring the
+reply's first output ([rounds in flight](#rounds-in-flight)). The ring copies the object's own packed bytes, so the
+tokens are those of any other placement.
 
 Several sessions' rounds in a layout that reads its overflow weights in place share a launch
 (`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of

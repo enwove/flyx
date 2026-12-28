@@ -8,6 +8,11 @@
 // 6. A decode layout move that waits for a reply's first output is made once it is shown, between two rounds, and
 //    changes no token.
 // 7. A conversation at rest is priced out of the device and back at each way's rate.
+// 8. A round goes out behind the one in flight where the reply's objective prices it so: counted, held back while the
+//    round ahead may well bring the first output and not where that is long in coming, behind a lookup round, never
+//    where every round is masked; how late a launch makes the read ahead measured over a whole reply; the round before
+//    the first output; each of two sessions weighing the other's time; no token changed.
+// 9. What each reply's first output weighs is measured as it begins, whoever runs it.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -21,6 +26,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <cstdio>
@@ -37,6 +43,7 @@
 #include "core/os/env.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
+#include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 #include "tests/core/modelfile/write_flyx.h"
 
@@ -589,6 +596,7 @@ void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
     Engine engine;
     std::string err;
     if (!engine.load(model, eo, &err)) return check(false, "load engine for the thinking budget: " + err), false;
+    engine.unified_planner().note_host_turn(1.0);  // a turn to hide: rounds in flight from the reply's second on
     Session s(&engine);
     if (!s.init(&err)) return check(false, "session init: " + err), false;
     std::vector<int32_t> drafts;
@@ -738,6 +746,7 @@ void test_thinking_budget(const char* model, const flyx_backend_api* cpu) {
     const size_t marked = size_t(tokens) + words.size();
     const bool at_budget = plain.size() > marked && std::equal(own.begin(), own.begin() + tokens, plain.begin()) &&
                            std::equal(words.begin(), words.end(), plain.begin() + tokens);
+    check(res.rounds_behind > 0, what + ": rounds in flight behind another: " + std::to_string(res.rounds_behind));
     check(at_budget && res.thinking_fixes >= 1 && res.grammar_fixes == 0,
           what + ": the closing marker written right after the reply's first " + std::to_string(tokens) +
               " tokens (" + fixes(res) + ")");
@@ -1790,6 +1799,10 @@ void test_move_once_shown(const char* model, const flyx_backend_api* cpu) {
                               out.tokens.insert(out.tokens.end(), t, t + n);
                               out.layout.insert(out.layout.end(), size_t(n), planner.entered_layout());
                               const int given = int(out.tokens.size());
+                              // The host's turn long, no read held back by a launch, whatever the CPU's load: two
+                              // rounds in flight as the first output is shown.
+                              planner.note_host_turn(100.0);
+                              for (int k = 0; k < 50; ++k) planner.note_read_late(false, false, 0.0);
                               if (n > 0 && given == asked.shown_at)
                                 out.behind_shown = g_rounds_launched - (g_rounds_read - 1);
                               if (n > 0 && given == asked.paused_at)
@@ -1861,6 +1874,464 @@ void test_move_once_shown(const char* model, const flyx_backend_api* cpu) {
   check(!stays.tokens.empty() && whole.tokens == stays.tokens && first.tokens == stays.tokens &&
             fourth.tokens == stays.tokens && last.tokens == stays.tokens && beside.tokens == stays.tokens,
         "move once shown: the same tokens wherever it moves");
+  flyx_test_delegate(nullptr);
+}
+
+// The rounds launched, in order, as the backend sees them.
+struct RoundLaunched {
+  bool behind = false;  // another in flight
+  bool lookup = false;  // its drafts given
+  const flyx_plan* plan = nullptr;
+};
+std::vector<RoundLaunched> g_launches;
+int g_unread = 0;     // the rounds launched and not read
+int g_launch_ms = 0;  // what a launch takes beyond the round it runs
+
+flyx_backend_api launches_recorded(const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  auto recorded = *cpu;
+  recorded.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    g_launches.push_back({.behind = g_unread > 0, .lookup = g && g->n_drafts > 0, .plan = p});
+    ++g_unread;
+    if (g_launch_ms > 0) os::sleep_ms(g_launch_ms);
+    return g_cpu->launch(p, s, g);
+  };
+  recorded.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (g_unread > 0) --g_unread;  // the prompt pass's token is no round's
+    return g_cpu->read(s, r);
+  };
+  return recorded;
+}
+
+int count_behind() {
+  return int(std::count_if(g_launches.begin(), g_launches.end(), [](const RoundLaunched& r) { return r.behind; }));
+}
+
+std::string launches_text() {
+  std::string s;
+  for (const RoundLaunched& r : g_launches) s += r.behind ? (r.lookup ? 'L' : 'B') : (r.lookup ? 'l' : 'a');
+  return s;  // a: alone, B: behind another; l, L: the same of a lookup round
+}
+
+// The reply of `max_new` tokens to `prompt` on a session of its own, its launches in g_launches.
+struct RecordedReply {
+  double weight = 0.0;
+  int shown_at = 1;                   // the tokens given once the client is shown the first output
+  GrammarMatcher* masked = nullptr;   // every round masked by it
+  const std::vector<double>* round_ms = nullptr;   // the rounds' costs, whatever they take (null: the engine's)
+  const std::vector<double>* lookup_ms = nullptr;  // the lookup rounds' (null: the engine's)
+  SharedTokens* seen = nullptr;                    // what earlier replies' drafts showed (null: the engine's)
+};
+// The session's rounds chosen by the costs and the acceptance asked for.
+void configure_rounds(Session& s, Engine& engine, const RecordedReply& asked) {
+  if (!asked.round_ms && !asked.lookup_ms && !asked.seen) return;
+  std::vector<int> chains(size_t(std::max(engine.model().drafters(), 0)));
+  for (size_t d = 0; d < chains.size(); ++d) chains[d] = engine.model().block_drafts(int(d));
+  s.rounds().configure(&engine.widths(), &engine.round_drafters(), asked.round_ms ? asked.round_ms : &engine.round_ms(),
+                       &engine.lookup_widths(), &engine.round_trunks(),
+                       asked.lookup_ms ? asked.lookup_ms : &engine.lookup_ms(), &engine.adaptive_checkpoints(),
+                       asked.seen ? asked.seen : engine.round_tokens(), asked.round_ms ? nullptr : engine.round_costs(),
+                       asked.lookup_ms ? nullptr : engine.lookup_costs(), &chains);
+}
+std::vector<int32_t> recorded_reply(Engine& engine, const std::vector<int32_t>& prompt, int max_new,
+                                    const RecordedReply& asked, GenerateResult* res) {
+  std::vector<int32_t> out;
+  std::string err;
+  Session s(&engine);
+  if (!s.init(&err)) return check(false, "rounds in flight: session: " + err), out;
+  configure_rounds(s, engine, asked);
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = max_new;
+  rq.ignore_eos = true;
+  rq.workload.first_output_weight = asked.weight;
+  rq.shown = [&] { return int(out.size()) >= asked.shown_at; };
+  rq.grammar = asked.masked;
+  rq.grammar_reference = asked.masked != nullptr;
+  g_launches.clear();
+  g_unread = 0;
+  const int rc = generate(s, rq,
+                          [&](std::string_view, const int32_t* t, int n) {
+                            out.insert(out.end(), t, t + n);
+                            return true;
+                          },
+                          res, &err);
+  if (rc != 0 || int(out.size()) != max_new) check(false, "rounds in flight: generate: " + err);
+  if (res->rounds_behind != count_behind())
+    check(false, "rounds in flight: the rounds launched behind another counted: " + std::to_string(res->rounds_behind) +
+                     " of " + launches_text());
+  return out;
+}
+
+EngineOptions recorded_options(bool speculative, bool lookup) {
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.speculative = speculative;
+  eo.lookup = lookup;
+  if (speculative) eo.drafter = "mtp";
+  return eo;
+}
+
+// Plain rounds: a fresh engine has timed no turn of the host's, so its first two go one at a time; from there each
+// goes out behind another at weight 0.  At a weight above it, with a launch known to hold the read ahead back a round,
+// none does while the round in flight may well bring the first output; where a reply has long shown nothing, that
+// chance is small and rounds go out behind others again.
+void test_rounds_behind(const char* model, const flyx_backend_api* cpu) {
+  const flyx_backend_api recorded = launches_recorded(cpu);
+  flyx_test_delegate(&recorded);
+  constexpr int kTokens = 12;
+  const std::vector<int32_t> prompt(20, 7);
+  std::string err;
+  std::vector<std::vector<int32_t>> replies;
+  GenerateResult res;
+  {
+    Engine engine;
+    if (!engine.load(model, recorded_options(false, false), &err))
+      return check(false, "rounds in flight: load: " + err);
+    replies.push_back(recorded_reply(engine, prompt, kTokens, {}, &res));
+    check(launches_text() == "aa" + std::string(kTokens - 3, 'B'),
+          "rounds in flight: a fresh engine's first two one at a time, then each behind another: " + launches_text());
+  }
+  const std::vector<double> round_ms = {1000.0};
+  struct Asked {
+    double weight, turn_ms;
+    int shown_at;
+    std::string launches, what;
+  };
+  for (const Asked& a : {Asked{10.0, 4.0, 4, "aaaa" + std::string(kTokens - 5, 'B'), "none before the first output"},
+                         Asked{0.0, 4.0, 4, "a" + std::string(kTokens - 2, 'B'), "each behind another"},
+                         // Behind a round that shows it once in g + 2 (g tokens given): from the third token on.
+                         Asked{10.0, 400.0, kTokens + 1, "aa" + std::string(kTokens - 3, 'B'),
+                               "a first output long in coming, behind others again"}}) {
+    Engine engine;
+    if (!engine.load(model, recorded_options(false, false), &err))
+      return check(false, "rounds in flight: load: " + err);
+    const plan::UnifiedPlanner& planner = engine.unified_planner();
+    if (a.shown_at < kTokens) planner.note_first_shown(a.shown_at);
+    planner.note_host_turn(a.turn_ms);
+    planner.note_read_late(/*decode_ring=*/false, /*drafter_runs=*/false, 1.0);
+    replies.push_back(recorded_reply(engine, prompt, kTokens,
+                                     {.weight = a.weight, .shown_at = a.shown_at, .round_ms = &round_ms}, &res));
+    check(launches_text() == a.launches,
+          "rounds in flight: weight " + std::to_string(a.weight) + ", " + a.what + ": " + launches_text());
+  }
+  for (const auto& reply : replies) check(reply == replies[0], "rounds in flight: the same tokens however many");
+  flyx_test_delegate(nullptr);
+}
+
+// Text the model goes on copying, on an engine whose copies have broken off at once so far: lookup rounds cost next to
+// nothing, so each is taken, and none is expected at the read after it, so another round goes out behind it: of a price
+// beside which what its launch holds a read back is nothing.  The tokens are plain decoding's with and without a
+// drafter, whatever the first output weighs.
+void test_rounds_behind_lookup(const char* model, const flyx_backend_api* cpu) {
+  const flyx_backend_api recorded = launches_recorded(cpu);
+  flyx_test_delegate(&recorded);
+  constexpr int kCopied = 24, kLongest = 24;
+  std::string err;
+  Engine plain;
+  if (!plain.load(model, recorded_options(false, false), &err))
+    return check(false, "behind a lookup round: load: " + err);
+  std::vector<int32_t> prompt;
+  for (int k = 0; k < 6; ++k) {
+    const auto ids = plain.tokenizer().encode("one two three four five six seven eight ");
+    prompt.insert(prompt.end(), ids.begin(), ids.end());
+  }
+  GenerateResult res;
+  // The model's own reply to the prompt repeats itself: with its first part in the prompt, the rest is copied.
+  const std::vector<int32_t> reply = recorded_reply(plain, prompt, kCopied + kLongest, {}, &res);
+  if (int(reply.size()) != kCopied + kLongest) return;
+  prompt.insert(prompt.end(), reply.begin(), reply.begin() + kCopied);
+  const std::vector<int32_t> own = recorded_reply(plain, prompt, kLongest, {}, &res);
+  for (const bool drafter : {false, true}) {
+    EngineOptions eo = recorded_options(true, true);
+    if (!drafter) eo.drafter = "none";
+    Engine engine;
+    if (!engine.load(model, eo, &err)) return check(false, "behind a lookup round: load: " + err);
+    const std::vector<double> round_ms(engine.widths().size(), 100.0);
+    const std::vector<double> lookup_ms(engine.lookup_widths().size(), SpecController::kLeastMs);
+    for (const double weight : {0.0, 10.0}) {
+      int behind_lookup = 0, lookups = 0;
+      bool same = true;
+      for (int max_new = 8; max_new <= kLongest; ++max_new) {
+        engine.unified_planner().note_host_turn(1e3);
+        SharedTokens seen;
+        seen.resize(engine.widths().size());
+        seen.lookup_add(0.0, 0.0, 1.0, 16.0, 8 * 16.0);  // 16 drafts put to the test, missed at any copy's length
+        for (const bool start : {false, true}) seen.lookup_entry_add(start, 0.0, 1.0, 100.0, 0.0);  // none due
+        const RecordedReply asked{
+            .weight = weight, .shown_at = 4, .round_ms = &round_ms, .lookup_ms = &lookup_ms, .seen = &seen};
+        const std::vector<int32_t> got = recorded_reply(engine, prompt, max_new, asked, &res);
+        same = same && std::equal(got.begin(), got.end(), own.begin());
+        for (size_t k = 0; k < g_launches.size(); ++k) {
+          lookups += g_launches[k].lookup;
+          behind_lookup += k > 0 && g_launches[k].behind && g_launches[k - 1].lookup;
+        }
+      }
+      const std::string what = std::string(drafter ? "MTP" : "no drafter") + ", weight " + std::to_string(weight);
+      check(behind_lookup > 0, "behind a lookup round: " + what + ": " + std::to_string(behind_lookup) +
+                                   " rounds behind one of " + std::to_string(lookups) + " lookup rounds");
+      check(same, "behind a lookup round: " + what + ": plain decoding's tokens");
+    }
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// A launch that returns as its own round ends (the reference's) holds the read of the round ahead back a round, each
+// time: measured so over a whole reply, in the cell of the layout and the drafter that ran and no other, though every
+// read comes that late.  The next reply at a weight then launches nothing behind another before its first output.
+// Beside another generation nothing is measured.
+void test_read_held_back_measured(const char* model, const flyx_backend_api* cpu) {
+  const flyx_backend_api recorded = launches_recorded(cpu);
+  flyx_test_delegate(&recorded);
+  g_launch_ms = 5;
+  const std::vector<int32_t> prompt(20, 7);
+  std::string err;
+  GenerateResult res;
+  for (const bool drafter : {false, true}) {
+    EngineOptions eo = recorded_options(drafter, false);
+    eo.adaptive = false;
+    eo.adaptive_given = true;
+    Engine engine;
+    if (!engine.load(model, eo, &err)) {
+      check(false, "a read held back: load: " + err);
+      break;
+    }
+    const plan::UnifiedPlanner& planner = engine.unified_planner();
+    std::vector<double> round_ms;  // the drafter's rounds alone, or plain decoding
+    for (const int d : engine.round_drafters()) round_ms.push_back(d < 0 && drafter ? 1e3 : 6.0);
+    {
+      Session beside(&engine);
+      if (!beside.init(&err)) check(false, "a read held back: session: " + err);
+      GenerateRequest rq;
+      rq.prompt = prompt;
+      const Generation other(&beside, rq, nullptr);
+      recorded_reply(engine, prompt, 12, {.shown_at = 4, .round_ms = &round_ms}, &res);
+      const plan::InFlightTimes untimed = planner.in_flight_times(false, drafter);
+      check(untimed.turn_ms == 0.0 && untimed.late_share == plan::kQueuedLateShare,
+            "a read held back: neither it nor the host's turn measured beside another generation");
+    }
+    recorded_reply(engine, prompt, 80, {.shown_at = 4, .round_ms = &round_ms}, &res);
+    std::string shares;
+    bool others = true;
+    for (const bool ring : {false, true})
+      for (const bool drafts : {false, true}) {
+        const double share = planner.in_flight_times(ring, drafts).late_share;
+        shares += " " + std::to_string(share);
+        if (!ring && drafts == drafter) continue;
+        others = others && share == (ring ? plan::kRingLateShare : plan::kQueuedLateShare);
+      }
+    const double late = planner.in_flight_times(false, drafter).late_share;
+    check(res.rounds_behind > 10 && late > 0.5 && others,
+          std::string("a read held back, ") + (drafter ? "MTP" : "plain") + ": a round's time after " +
+              std::to_string(res.rounds_behind) + " rounds behind another (" + shares + ")");
+    if (drafter) continue;
+    recorded_reply(engine, prompt, 12, {.weight = 10.0, .shown_at = 4, .round_ms = &round_ms}, &res);
+    check(launches_text() == "aaaa" + std::string(7, 'B'),
+          "a read held back: none behind another before the next reply's first output: " + launches_text());
+  }
+  g_launch_ms = 0;
+  flyx_test_delegate(nullptr);
+}
+
+// The round launched while the first output waits (plan::first_output_round), as the reply asks for it: at a weight,
+// the narrowest where the reply's last token shows it, and a wider one where it is tokens off, whatever the load's
+// replies had given by then; at weight 0, once the output is shown, or where each round costs a host's turn beside which
+// the wait is nothing, the fastest a token.  A new drafter's rounds, a millisecond apart in all.
+void test_round_before_first_output(const char* model, const flyx_backend_api* cpu) {
+  const flyx_backend_api recorded = launches_recorded(cpu);
+  flyx_test_delegate(&recorded);
+  const std::vector<int32_t> prompt(20, 7);
+  std::string err;
+  GenerateResult res;
+  for (const int awaited : {1, 8}) {  // after the prompt's own token
+    EngineOptions eo = recorded_options(true, false);
+    eo.adaptive = false;
+    eo.adaptive_given = true;
+    Engine engine;
+    if (!engine.load(model, eo, &err)) {
+      check(false, "before the first output: load: " + err);
+      break;
+    }
+    const int shown_at = 1 + awaited;
+    // (The load's mean, whatever the replies below add to it.)
+    for (int k = 0; k < 1000; ++k) engine.unified_planner().note_first_shown(awaited > 1 ? shown_at : 1);
+    std::vector<double> round_ms;
+    int narrowest = FLYX_MAX_ROWS;
+    for (size_t i = 0; i < engine.widths().size(); ++i) {
+      const int w = engine.widths()[i];
+      round_ms.push_back(w > 0 ? 11.0 + 0.1 * w : 10.0);
+      if (w > 0) narrowest = std::min(narrowest, w);
+    }
+    // The drafts of the reply's first round, and of the round its session would give the scheduler.  shown_at: the
+    // tokens given by then; turn_ms: the host's, a lone reply's timed by the planner, then the scheduler's alone.
+    const auto first = [&](double weight, int shown_at, int max_new, double turn_ms = 0.0) {
+      const auto lone_turn = [&](double ms) {
+        for (int k = 0; k < 400; ++k) engine.unified_planner().note_host_turn(ms);
+      };
+      if (turn_ms > 0.0) lone_turn(turn_ms);
+      SharedTokens seen;
+      seen.resize(engine.widths().size());
+      const RecordedReply asked{.weight = weight, .shown_at = shown_at, .round_ms = &round_ms, .seen = &seen};
+      recorded_reply(engine, prompt, max_new, asked, &res);
+      int width = -1;
+      for (size_t i = 0; i < engine.widths().size(); ++i)
+        if (!g_launches.empty() && engine.round_plan(i) == g_launches[0].plan) width = engine.widths()[i];
+
+      Session s(&engine);
+      if (!s.init(&err)) check(false, "before the first output: session: " + err);
+      configure_rounds(s, engine, asked);
+      GenerateRequest rq;
+      rq.prompt = prompt;
+      rq.max_new_tokens = max_new;
+      rq.ignore_eos = true;
+      rq.workload.first_output_weight = weight;
+      int given = 0;
+      rq.shown = [&] { return given >= shown_at; };
+      Generation g(&s, rq, [&](std::string_view, const int32_t*, int n) { return given += n, true; });
+      g.set_batched(true);
+      if (turn_ms > 0.0) lone_turn(0.0), g.set_in_step(turn_ms, 0.0);
+      while (!g.done() && !g.in_rounds()) g.advance(true);
+      std::vector<RoundCandidate> options;
+      int offered = -1;
+      if (g.round_candidates(&options))
+        for (const RoundCandidate& c : options)
+          if (c.preferred) offered = c.choice.width;
+      check(offered == width, "before the first output: the scheduler is offered the round a lone reply launches (" +
+                                  std::to_string(offered) + ", " + std::to_string(width) + ")");
+      return width;
+    };
+    const int fastest = first(0.0, shown_at, 24), waiting = first(100.0, shown_at, 24), shown = first(100.0, 1, 24);
+    const std::string widths = std::to_string(fastest) + ", " + std::to_string(waiting) + ", " + std::to_string(shown);
+    check(fastest > narrowest && shown == fastest && waiting > narrowest,
+          "before the first output, " + std::to_string(awaited) + " awaited: drafts at weight 0, 100 and once shown: " +
+              widths);
+    const int last = first(100.0, shown_at, 2);
+    check(last == narrowest, "before the first output: the reply's last token shows it, whatever is awaited (" +
+                                 std::to_string(last) + ")");
+    const int turned = first(100.0, shown_at, 2, 1e5);
+    check(turned == fastest, "before the first output: a host's turn that outweighs the wait: the fastest round (" +
+                                 std::to_string(turned) + ")");
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// Two sessions whose rounds go out in step (weigh_in_step), no first output ever shown and every launch known to hold
+// the read ahead back a round of 1000 ms: with g tokens given, the round ahead of a reply of weight 10 shows its output
+// once in g + 2, at ten times that round, and a round behind it gains it the host's turn of 50 ms otherwise, and what
+// the other's time weighs of it always.  Its own time is not among the others', and a scheduler that has timed no turn
+// yet, but only slept, hides none.
+void test_sessions_in_step(const char* model, const flyx_backend_api* cpu) {
+  // The reference's rounds are over as they are launched: here one is seen running at the first look after its launch.
+  static std::map<flyx_seq*, bool> running;
+  g_cpu = cpu;
+  auto looked = *cpu;
+  looked.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+    for (int32_t i = 0; i < n; ++i) running[s[i]] = true;
+    return g_cpu->launch_batch(p, s, g, n);
+  };
+  looked.ready = [](flyx_seq* s) { return std::exchange(running[s], false) ? 0 : 1; };
+  flyx_test_delegate(&looked);
+  std::string err;
+  Engine engine;
+  if (!engine.load(model, recorded_options(false, false), &err)) return check(false, "in step: load: " + err);
+  engine.unified_planner().note_read_late(false, false, 1.0);
+  std::vector<int32_t> replies[2];
+  const std::vector<double> round_ms = {1000.0};
+  const auto behind = [&](double weight_a, double weight_b, const plan::HostTurn& turn) {
+    Session sa(&engine), sb(&engine);
+    if (!sa.init(&err) || !sb.init(&err)) check(false, "in step: session: " + err);
+    for (Session* s : {&sa, &sb}) configure_rounds(*s, engine, {.round_ms = &round_ms});
+    GenerateRequest a;
+    a.prompt = std::vector<int32_t>(20, 7);
+    a.max_new_tokens = 12;
+    a.ignore_eos = true;
+    a.shown = [] { return false; };
+    GenerateRequest b = a;
+    a.workload.first_output_weight = weight_a;
+    b.workload.first_output_weight = weight_b;
+    std::vector<int32_t> given[2];
+    const auto into = [&given](int k) {
+      return [&given, k](std::string_view, const int32_t* t, int n) {
+        given[k].insert(given[k].end(), t, t + n);
+        return true;
+      };
+    };
+    Generation ga(&sa, a, into(0)), gb(&sb, b, into(1));
+    test::run_batched_pair(engine, ga, gb, nullptr, turn);
+    for (int k = 0; k < 2; ++k) {
+      if (replies[k].empty()) replies[k] = given[k];
+      check(given[k] == replies[k] && given[k].size() == 12, "in step: the same tokens however many in flight");
+    }
+    return std::pair(ga.result().rounds_behind, gb.result().rounds_behind);
+  };
+  const auto text = [](const std::pair<int, int>& n) {
+    return std::to_string(n.first) + " and " + std::to_string(n.second) + " rounds behind another";
+  };
+  const auto both = behind(10.0, 10.0, test::host_turn(50.0)), one = behind(10.0, 0.0, test::host_turn(50.0));
+  check(both.first > 0 && both.second > 0, "in step: two replies that wait, each for the other: " + text(both));
+  check(one.first == 0 && one.second > 0, "in step: one that waits beside one of weight 0: " + text(one));
+  plan::HostTurn slept;
+  slept.slept(0.1);
+  const auto none = behind(0.0, 0.0, slept);
+  check(none.first == 0 && none.second == 0, "in step: no turn timed yet, only a sleep: " + text(none));
+  flyx_test_delegate(nullptr);
+}
+
+// Every reply that begins tells the planner once what its first output weighs, whoever runs it (no scheduler here); a
+// prompt only prepared or scored has none to weigh.
+void test_weight_measured(const char* model, const flyx_backend_api* cpu) {
+  flyx_test_delegate(cpu);
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, recorded_options(false, false), &err)) return check(false, "weight measured: load: " + err);
+  const auto run = [&](double weight, bool prefill_only, bool scored) {
+    Session s(&engine);
+    if (!s.init(&err)) check(false, "weight measured: session: " + err);
+    GenerateRequest rq;
+    rq.prompt.assign(20, 7);
+    rq.max_new_tokens = 6;
+    rq.ignore_eos = true;
+    rq.workload.first_output_weight = weight;
+    rq.prefill_only = prefill_only;
+    if (scored) {
+      rq.score = std::make_shared<ScoreSpec>();
+      rq.score->continuations = {{3, 5}};
+    }
+    GenerateResult res;
+    if (generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) != 0)
+      check(false, "weight measured: generate: " + err);
+    return engine.unified_planner().reply_estimates().first_output_weight;
+  };
+  check(run(4.0, false, false) == 4.0 && run(1.0, false, false) == 2.5, "weight measured: each reply's, once");
+  check(run(4.0, true, false) == 2.5 && run(4.0, false, true) == 2.5,
+        "weight measured: not a prompt's only prepared or scored");
+  flyx_test_delegate(nullptr);
+}
+
+// A reply whose every round is masked (GenerateRequest::grammar_reference) keeps one round in flight, however long the
+// host's turn: the mask of the next round is of the tokens this one gives.
+void test_masked_rounds_one_at_a_time(const char* model, const flyx_backend_api* cpu) {
+  const flyx_backend_api recorded = launches_recorded(cpu);
+  flyx_test_delegate(&recorded);
+  std::string err;
+  const std::string tag = nlohmann::json{
+      {"type", "structural_tag"},
+      {"format", {{"type", "const_string"}, {"value", "one two three four five six seven eight nine ten"}}},
+  }.dump();
+  std::vector<std::vector<int32_t>> replies;
+  for (const bool drafter : {false, true}) {
+    Engine engine;
+    if (!engine.load(model, recorded_options(drafter, false), &err)) return check(false, "masked rounds: load: " + err);
+    engine.unified_planner().note_host_turn(1e3);
+    const auto matcher = engine.grammar().matcher(tag, &err);
+    if (!matcher) return check(false, "masked rounds: compile the grammar: " + err);
+    GenerateResult res;
+    replies.push_back(recorded_reply(engine, std::vector<int32_t>(20, 7), 8, {.masked = matcher.get()}, &res));
+    check(res.usage.rounds > 0 && res.rounds_behind == 0, std::string("masked rounds: one in flight, ") +
+                                                              (drafter ? "MTP: " : "plain: ") + launches_text());
+  }
+  check(replies[0] == replies[1], "masked rounds: MTP's give plain decoding's tokens");
   flyx_test_delegate(nullptr);
 }
 
@@ -3558,6 +4029,13 @@ int main(int argc, char** argv) {
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_move_once_shown(argv[1], cpu);
   test_round_trip(argv[1], cpu);
+  test_rounds_behind(argv[1], cpu);
+  test_rounds_behind_lookup(argv[1], cpu);
+  test_read_held_back_measured(argv[1], cpu);
+  test_round_before_first_output(argv[1], cpu);
+  test_sessions_in_step(argv[1], cpu);
+  test_weight_measured(argv[1], cpu);
+  test_masked_rounds_one_at_a_time(argv[1], cpu);
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
   test_unified_pass_completion(argv[1], cpu);

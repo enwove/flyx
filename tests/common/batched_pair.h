@@ -12,9 +12,19 @@
 
 namespace flyx::test {
 
+// A host's turn of `ms` between launches, as a scheduler that timed one holds it.
+inline plan::HostTurn host_turn(double ms) {
+  plan::HostTurn turn;
+  turn.read(1.0);
+  turn.launched(1.0 + ms, /*alone=*/true, /*longest_ms=*/2.0 * ms);
+  return turn;
+}
+
 // Drive two real generations without a scheduler thread, each round of each its chooser's own pick whether or not the
-// scheduler would run the two together. Count only rounds in which both were submitted.
-inline int run_batched_pair(Engine& engine, Generation& a, Generation& b) {
+// scheduler would run the two together, `turn` the host's between their launches. Count only rounds in which both were
+// submitted; *behind: those of them that went out behind another round of each.
+inline int run_batched_pair(Engine& engine, Generation& a, Generation& b, int* behind = nullptr,
+                            const plan::HostTurn& turn = host_turn(4.0)) {
   a.set_batched(true);
   b.set_batched(true);
   int paired = 0;
@@ -28,6 +38,10 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b) {
     flyx_seq* seqs[2];
     const flyx_gen_params* gens[2];
     int32_t n = 0;
+    std::vector<Generation*> in_step;
+    for (Generation* g : {&a, &b})
+      if (!g->done() && g->in_rounds()) in_step.push_back(g);
+    weigh_in_step(in_step, turn);
     for (Generation* g : {&a, &b}) {
       if (g->done() || !g->round_candidates(&cands)) continue;
       RoundChoice pick = cands.front().choice;
@@ -62,8 +76,11 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b) {
       if (engine.api()->launch_batch(plans, seqs, gens, n) != 0)
         throw std::runtime_error(std::string("launch_batch: ") + engine.api()->last_error());
     }
+    if (n == 2) {
+      ++paired;
+      if (behind) *behind += ready[0]->in_flight() > 0 && ready[1]->in_flight() > 0;
+    }
     for (int32_t i = 0; i < n; ++i) ready[i]->launched(rounds[i]);
-    if (n == 2) ++paired;
   }
   if (a.failed() || b.failed()) throw std::runtime_error("batched generation: " + (a.failed() ? a.error() : b.error()));
   return paired;

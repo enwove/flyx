@@ -950,8 +950,9 @@ add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
-# The planner's run-time choices: layouts weighed at a lone home and when a move is made, rounds in flight,
-# conversations at rest parked, what the load's replies are taken to be (pure CPU).
+# The planner's run-time choices: layouts weighed at a lone home and when a move is made, rounds in flight and
+# the round before a reply's first output, conversations at rest parked, what the load's replies are taken to be (pure
+# CPU).
 add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
 # The batches of several sessions' rounds, the host's turn and the host's steps beside the rounds in flight, against the
 # rules written out (no model).

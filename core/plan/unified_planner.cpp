@@ -2022,7 +2022,7 @@ ReplyEstimates reply_estimates(const DecodeMeasurements& m) {
 MoveWaiters move_waiters(const ReplyEstimates& e, const ReplyObjective& o, bool shown, int given, double ahead) {
   if (shown) return {.queued = e.queued};
   return {.first_output_weight = o.first_output_weight,
-          .unshown_tokens = std::min(std::max(ahead, 0.0), std::max(0.0, e.tokens_until_shown - double(given))),
+          .unshown_tokens = std::min(std::max(ahead, 0.0), tokens_to_show(e.tokens_until_shown, given)),
           .queued = e.queued};
 }
 
@@ -2077,6 +2077,7 @@ void UnifiedPlanner::clear_choices() {
   choices_ = {};
   decode_solve_ms_ = 0.0;
   decode_round_ = DecodeLayoutRound{};
+  forget_in_flight();
   std::lock_guard<std::mutex> lock(measured_mu_);
   measured_ = {};
 }
@@ -2091,6 +2092,7 @@ LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> lay
   choices_.prepared = std::move(layouts);
   // Solved anew: what replies took in the last ones tells none.
   choices_.times.assign(choices_.prepared.size(), {});
+  forget_in_flight();
   decode_solve_ms_ = solve_ms;
   enter_layout(start_layout(choices_.prepared, rounds));
   LayoutsTaken taken;
@@ -2771,10 +2773,10 @@ OneBatch plan_others_first(const Joint& joint, const std::vector<int>& least_row
 
 // Plan B's second stage, lookup rounds in the rows the others leave: a session in `later` runs a lookup round in place
 // of its round of the first stage's batch where the batch's rows hold it beside the others' rounds as planned (no
-// session gives a row up for it), and where the batch is the better one at its price with the host's turn: the session
-// keeps one round in flight while it looks up, so the batch after a lookup round goes out when that round is read.
-// Several such sessions share the rows left: the picks with the most summed log tokens for every count of rows, each
-// scored.
+// session gives a row up for it), and where the batch is the better one at its price with the host's turn: a lookup
+// round goes out only with none of its session's in flight, so the batch that holds it waits for the round ahead to be
+// read.  Several such sessions share the rows left: the picks with the most summed log tokens for every count of rows,
+// each scored.
 void take_lookup_rounds(const Joint& joint, const std::vector<char>& later, OneBatch* one) {
   const BatchCostModel& cost = joint.cost;
   const size_t m = joint.size();
@@ -2973,6 +2975,76 @@ void HostTurn::launched(double now_ms, bool alone, double longest_ms) {
   const double waited = now_ms - first_read_ms_;
   if (alone && first_read_ms_ > 0 && waited < longest_ms) host_ms_ = average(host_ms_, waited);
   first_read_ms_ = 0;
+}
+
+size_t first_output_round(const std::vector<FirstOutputQuote>& quotes, size_t preferred, double first_output_weight,
+                          double turn_ms) {
+  if (!(first_output_weight > 0.0) || quotes.size() < 2) return preferred;
+  const FirstOutputQuote& p = quotes[preferred];
+  const auto ms = [&](const FirstOutputQuote& q) { return q.round.ms + turn_ms; };
+  const double token_ms = ms(p) / std::max(1.0, p.round.tokens);
+  const auto beyond_worth = [&](const FirstOutputQuote& q) { return ms(q) - token_ms * (q.round.tokens - 1.0); };
+  size_t best = preferred;
+  double least = 0.0;
+  for (size_t i = 0; i < quotes.size(); ++i) {
+    if (i == preferred) continue;
+    const FirstOutputQuote& q = quotes[i];
+    // By preferred rounds alone ms(p) / p.shows; after q, those in the share of cases it does not show it.
+    const double sooner = (q.shows * ms(p) - ms(q) * p.shows) / p.shows;
+    const double cost = std::max(0.0, beyond_worth(q) - beyond_worth(p)) - first_output_weight * sooner;
+    if (cost < least) best = i, least = cost;
+  }
+  return best;
+}
+
+static_assert(FLYX_MAX_IN_FLIGHT == 2, "in_flight_choice prices one round behind one");
+
+InFlightChoice in_flight_choice(const LaunchState& at, const InFlightTimes& times) {
+  InFlightChoice c;
+  if (at.masks_every_round) return c;
+  const double turn = times.turn_among(at.host_turn_ms);
+  const double round = at.behind.ms;
+  c.gain_ms = std::min(turn, round);
+  c.late_ms = times.late_share * round;
+  const double due = lookup_pays(at.lookup, at.behind) ? at.lookup_chance : 0.0;
+  if (due > 0.0) c.loss_ms = std::max(round, turn) - at.behind.tokens * (at.lookup.ms + turn) / at.lookup.tokens;
+  c.waste_ms = at.ahead_ends * std::max(0.0, round - turn);
+  const double goes_on = due * c.loss_ms - (1.0 - due) * c.gain_ms;  // where the round ahead neither shows nor ends
+  if (!at.first_output_shown) c.first_ms = at.ahead_shows * c.late_ms + (1.0 - at.ahead_shows) * goes_on;
+  c.whole_ms = c.waste_ms + (1.0 - at.ahead_ends) * goes_on;
+  c.cost_ms = at.objective.cost_ms(c.first_ms, c.whole_ms - c.first_ms) - at.in_step_weight * c.gain_ms;
+  c.limit = c.cost_ms < 0.0 ? FLYX_MAX_IN_FLIGHT : 1;
+  return c;
+}
+
+void UnifiedPlanner::LiveMean::note(double x) {
+  const double held = mean_.load(std::memory_order_relaxed);
+  mean_.store(std::isnan(held) ? x : kInFlightKeep * held + (1.0 - kInFlightKeep) * x, std::memory_order_relaxed);
+}
+
+double UnifiedPlanner::LiveMean::value_or(double prior) const {
+  const double held = mean_.load(std::memory_order_relaxed);
+  return std::isnan(held) ? prior : held;
+}
+
+InFlightTimes UnifiedPlanner::in_flight_times(bool decode_ring, bool drafter_runs) const {
+  const InFlightCells& cells = in_flight_[size_t(decode_round().cls)];
+  const double untimed = decode_ring ? kRingLateShare : kQueuedLateShare;
+  return {.turn_ms = cells.turn.value_or(0.0), .late_share = cells.late[decode_ring][drafter_runs].value_or(untimed)};
+}
+
+void UnifiedPlanner::note_host_turn(double ms) const { in_flight_[size_t(decode_round().cls)].turn.note(ms); }
+
+void UnifiedPlanner::note_read_late(bool decode_ring, bool drafter_runs, double share) const {
+  in_flight_[size_t(decode_round().cls)].late[decode_ring][drafter_runs].note(share);
+}
+
+void UnifiedPlanner::forget_in_flight() {
+  for (InFlightCells& cells : in_flight_) {
+    cells.turn.forget();
+    for (auto& ring : cells.late)
+      for (LiveMean& late : ring) late.forget();
+  }
 }
 
 std::vector<ScheduledBatch> UnifiedPlanner::plan_batches(

@@ -111,6 +111,14 @@ double SpecController::expected_tokens(int drafter, int width, bool drafter_esti
   return e;
 }
 
+double SpecController::chain_accepted(int drafter, int drafts) const {
+  if (drafts <= 0) return 1.0;
+  if (drafter < 0 || drafts > kPositions) return 0.0;
+  double p = 1.0;
+  for (int i = 0; i < drafts; ++i) p *= accept_[size_t(drafter)][size_t(i)];
+  return p;
+}
+
 double SpecController::layout_tokens(const SharedTokens& shared, int drafter, int width) {
   if (drafter < 0 || width <= 0) return 1.0;
   double e = 1.0, p = 1.0;

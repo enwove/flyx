@@ -15,11 +15,11 @@
 //                pass also chooses the first token
 //   first token  read, checked against the grammar, shown; the prompt's
 //                checkpoint taken
-//   rounds       launched as the session's RoundChooser names them, two in
-//                flight; each result recorded, checked, shown.  A token the
-//                grammar or the thinking budget rejects: the rounds behind it
-//                are read, the state is rolled back and the token is chosen
-//                again under the mask
+//   rounds       launched as the session's RoundChooser names them, one or
+//                two in flight (in_flight_limit); each result recorded,
+//                checked, shown.  A token the grammar or the thinking budget
+//                rejects: the rounds behind it are read, the state is rolled
+//                back and the token is chosen again under the mask
 //   done         held-back text shown, the session's history set
 //
 // The tokens a generation produces depend on its request and its session
@@ -126,8 +126,8 @@ struct GenerateRequest {
   };
   std::function<void(const RoundDetail&)> on_round_detail;
   // Whether the client has been shown the reply's first output (the scheduler's: its first reasoning, content or tool
-  // event; null: the first text the reply published).  Until then a layout with a dense ring launches the reply's
-  // rounds one at a time (plan::in_flight_limit).
+  // event; null: the first text the reply published).  Until then a round launched, behind another or with none in
+  // flight, is weighed by when it brings that output (UnifiedPlanner::in_flight_limit, plan::first_output_round).
   std::function<bool()> shown;
   // What the request says of its reply's worth to whoever reads it: its own choice of objective (the server's, from
   // "workload" and "first_output_weight"; the C API's, from flyx_request's; none: the load's holds), and whether the
@@ -191,6 +191,7 @@ struct GenerateResult {
   int thinking_fixes = 0;
   int lookup_rounds = 0;                  // rounds whose drafts were looked up in the sequence
   int lookup_accepted = 0;                // their drafts accepted
+  int rounds_behind = 0;                  // rounds launched with another of the reply's in flight
   std::vector<int> drafter_rounds;        // rounds each drafter drafted (Model::drafter_name), by number
   int adaptive_rounds = 0;                // rounds launched on a drafter's adaptive plan (its stop rule's rounds)
   // Rounds of each of the engine's rounds to choose from (Engine::widths(), round_name()), and the drafts they
@@ -259,23 +260,37 @@ class Generation {
     int rows = 0;
   };
   void set_batched(bool on) {
+    if (on != batched_) decide_anew();
     batched_ = on;
     s_->rounds().batched(on);
   }
+  // Batched: the host's turn between the scheduler's launches (plan::HostTurn::ms; 0: none timed), and what a
+  // millisecond of the other sessions whose rounds go out in step costs (their ms_weight): a round this generation
+  // holds back holds back theirs.
+  void set_in_step(double turn_ms, double others_weight) {
+    host_turn_ms_ = turn_ms;
+    in_step_weight_ = others_weight;
+  }
+  double ms_weight() const { return objective_.ms_weight(shown()); }
   // Whether this generation has the device to itself (the scheduler's only one running): only then does the clock
   // between its reads tell what its rounds cost (Engine::round_costs).  A generation run alone is (generate()).  Either
   // way past a change, the next round read is not timed: the other's work may still be on the device when it runs.
   void set_alone(bool on) {
-    if (on != alone_) read_ms_ = 0;
+    if (on != alone_) untime_round();
     alone_ = on;
   }
   // The scheduler worked beside the rounds in flight (the next conversation's session made ahead), sharing the host and
   // the driver with them: the round read next tells no cost.
-  void untime_round() { read_ms_ = 0; }
+  void untime_round() {
+    read_ms_ = 0;
+    for (auto& pending : launched_) pending.began_ms = 0;
+    decide_anew();
+  }
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
-  // Rounds that may be in flight together now.
+  // Rounds that may be in flight together now: with none, one; with one, two where the reply's objective prices the
+  // second below nothing (UnifiedPlanner::in_flight_limit), decided once a launch and a read.
   int in_flight_limit() const;
   // The client has been shown the reply's first output (GenerateRequest::shown).
   bool shown() const;
@@ -297,7 +312,9 @@ class Generation {
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
-    launched_[in_flight_++] = {r.round, kUntimed, 0, false, 0};  // the time between reads is the batch's
+    result_.rounds_behind += in_flight_ > 0;
+    launched_[in_flight_++] = {r.round, kUntimed, 0, false, 0};
+    decide_anew();  // the time between reads is the batch's
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
   void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
@@ -356,6 +373,7 @@ class Generation {
     int at = 0;
     bool idle = false;
     uint64_t epoch = 0;
+    double began_ms = 0;
   };
   // A round read, and what the clock says of it.
   struct ReadRound {
@@ -506,6 +524,20 @@ class Generation {
   double read_ms_ = 0;
   double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
   bool alone_ = true;
+  // A round behind the one in flight (in_flight_limit).
+  double tokens_until_shown_ = 1;   // the tokens a reply has given when its first output is shown, the load's mean
+                                    // (UnifiedPlanner::reply_estimates) as this one's rounds began
+  double host_turn_ms_ = 0, in_step_weight_ = 0;  // set_in_step
+  double turn_from_ms_ = 0;         // the last read, where the host's time since is its turn (0: other work since)
+  mutable int behind_limit_ = 0;    // the planner's choice, kept until the next launch or read (0: not asked since)
+  int decide_behind() const;
+  // The next launch follows other work than a read, or other sessions: no turn to time, the choice made again.
+  void decide_anew() {
+    turn_from_ms_ = 0;
+    behind_limit_ = 0;
+  }
+  // How far off the first output is and what it weighs, for the rounds launched meanwhile.
+  plan::FirstOutputWait first_output_wait() const;
 
   // Unified execution loop state (core/exec/execution_loop.h):
   // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
@@ -584,6 +616,10 @@ class Generation {
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
 };
+
+// Tells the generations whose rounds go out in step the host's turn between their launches and the others' time each
+// holds back with its own (Generation::set_in_step).
+void weigh_in_step(const std::vector<Generation*>& in_step, const plan::HostTurn& turn);
 
 // Runs a request to its end on the calling thread (the C API, the command
 // line, tests).  0, or -1 with *err.

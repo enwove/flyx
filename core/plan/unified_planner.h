@@ -56,6 +56,8 @@ struct ReplyObjective {
   double cost_ms(double until_first_ms, double after_ms) const {
     return (1.0 + first_output_weight) * until_first_ms + after_ms;
   }
+  // What a millisecond of the reply's time costs now.
+  double ms_weight(bool first_output_shown) const { return first_output_shown ? 1.0 : 1.0 + first_output_weight; }
   bool operator==(const ReplyObjective&) const = default;
 };
 
@@ -179,6 +181,40 @@ inline bool wide_lookups_lose(const RoundQuote& wide, double narrow_ms) {
   faster.offer(1, {.ms = narrow_ms, .tokens = double(FLYX_MAX_ROWS)});
   return faster.index() == 1;
 }
+
+// The tokens a reply whose first output is not shown is taken to give until it is, having given `given`: what is left
+// of `until_shown`, the tokens the load's replies had given by then (ReplyEstimates::tokens_until_shown), but always
+// more than it has given.  The longer a reply shows nothing (a tool call shown whole at its end, on a load of plain
+// chats), the less the load's mean says of it.
+inline double tokens_to_show(double until_shown, int given) {
+  return std::max(until_shown - double(given), double(given) + 1.0);
+}
+// How far off a reply's first output is.
+struct FirstOutputWait {
+  double weight = 0.0;  // its ReplyObjective::first_output_weight (0 too where the output is shown)
+  double tokens = 0.0;  // tokens_to_show (0: it is shown)
+  int left = std::numeric_limits<int>::max();  // the tokens the reply has left: its end shows the output at the latest
+  double turn_ms = 0.0;  // the host's turn after each round until then (InFlightTimes::turn_among; 0: none timed)
+  // The chance `gives` more tokens show it.  `tokens` tells how far off it is, not where: it is as likely as not to
+  // take more, and each further token is the likelier to be passed the farther off it is.
+  double shown_by(int gives) const { return gives >= left ? 1.0 : double(gives) / (tokens + double(gives)); }
+};
+// A round that may run while the reply's first output waits, and the chance it shows it (above 0).
+struct FirstOutputQuote {
+  RoundQuote round;
+  double shows = 1.0;
+};
+// Which of the rounds quoted runs before the reply's first output: the one that costs least by first_output_weight
+// times the time it brings the output forward or back, and once the time it takes beyond its tokens' worth, each
+// against the round `preferred`.
+//   * The time to the output: the round, then `preferred` rounds until one shows it, each taken to be launched once
+//     the one before is read, so after the host's turn, `turn_ms`.
+//   * Its tokens' worth: what they take at the preferred round's own ms a token with its turn, the pace the reply goes
+//     on at.  A round never counts as saving whole time against the preferred one: the choice by tokens a millisecond is the
+//     caller's, made before.
+// `preferred` at weight 0, and of equal costs; else of equal costs the first.
+size_t first_output_round(const std::vector<FirstOutputQuote>& quotes, size_t preferred, double first_output_weight,
+                          double turn_ms);
 
 // One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis),
 // including exact logical expert IDs when per-expert residency/hotness ranking is active.
@@ -1160,22 +1196,55 @@ struct DecodeMeasurements {
 };
 ReplyEstimates reply_estimates(const DecodeMeasurements& m);
 
-// A reply's facts where a round of it may launch.
+// A reply's facts where it may launch a round behind the one it has in flight.
 struct LaunchState {
-  bool masks_every_round = false;  // GenerateRequest::grammar_reference: every round's first token is masked
+  bool masks_every_round = false;   // GenerateRequest::grammar_reference: every round's first token is masked
   bool first_output_shown = false;  // the client has been shown the reply's first output
   bool decode_ring = false;         // the decode layout carries a dense ring (exec::PlanAllocator::decode_ring)
-  int chooser_limit = FLYX_MAX_IN_FLIGHT;  // RoundChooser::in_flight_limit
+  ReplyObjective objective;
+  double host_turn_ms = 0.0;    // among other sessions' rounds: the scheduler's turn (HostTurn::ms; 0: none timed)
+  double in_step_weight = 0.0;  // ... the ms weights of the other sessions whose rounds go out in step with it
+  RoundQuote behind;            // the round it would launch behind
+  bool drafter_runs = false;    // ... a drafter drafts it
+  RoundQuote lookup;            // the lookup round that may be due once the round ahead is read
+  double lookup_chance = 0.0;   // the chance it is
+  double ahead_shows = 0.0;     // the chance the round ahead shows the first output (FirstOutputWait::shown_by)
+  double ahead_ends = 0.0;      // the chance it gives the reply's last token (its length)
 };
-// How many of a reply's rounds may be in flight before the first is read: the chooser's limit; one where every round's
-// first token is masked; and one before the client has been shown the reply's first output where the decode layout
-// carries a dense ring.  A round's launch there keeps pace with the device's progress through the round ahead, so the
-// round ahead is read only once the one behind it has been issued, a round late: until the reply's first output, that
-// read is what the client waits for.  Past it the second round in flight keeps the device busy through the host's turn
-// between two rounds.
-inline int in_flight_limit(const LaunchState& at) {
-  return at.masks_every_round || (!at.first_output_shown && at.decode_ring) ? 1 : at.chooser_limit;
-}
+// What launching behind a round was measured to do (UnifiedPlanner::in_flight_times).
+struct InFlightTimes {
+  double turn_ms = 0.0;     // the host's time from a read to the next launch (0: none timed)
+  double late_share = 0.0;  // how long the launch held back the read of the round ahead, past that round's end, as a
+                            // share of the launched round's price
+  // The turn of a reply whose rounds go out among other sessions': the scheduler's (HostTurn::ms), where it timed one.
+  double turn_among(double scheduler_ms) const { return scheduler_ms > 0.0 ? scheduler_ms : turn_ms; }
+};
+// The late share before a launch is timed.  A round's launch on a layout with a dense ring keeps pace with the
+// device's progress through the round ahead, so that one is read only once the round behind has been issued, a round
+// late; elsewhere a launch queues its round and returns.
+inline constexpr double kRingLateShare = 1.0;
+inline constexpr double kQueuedLateShare = 0.0;
+// The weight a measurement of InFlightTimes keeps of what it held: about its last ten samples.
+inline constexpr double kInFlightKeep = 0.9;
+// How many of a reply's rounds may be in flight, and what the second does to the reply (ms; its cost by the
+// objective): it goes out only below 0, so a tie holds it back.
+struct InFlightChoice {
+  int limit = 1;
+  double gain_ms = 0.0;   // the host's turn between the two rounds, the device busy through it
+  double late_ms = 0.0;   // the round ahead read later
+  double loss_ms = 0.0;   // where a lookup round is due and faster: how long the round behind puts it off, less what
+                          // its tokens would take in lookup rounds
+  double waste_ms = 0.0;  // the round behind read past the reply's end, by the chance the round ahead ends it
+  double first_ms = 0.0, whole_ms = 0.0;  // the first output's time and the reply's
+  double cost_ms = 0.0;                   // less what the sessions in step gain
+};
+// One round where every round's first token is masked: the mask is of the tokens before it.  Else the round behind is
+// priced: the host's turn hidden, against the read of the round ahead held back, a lookup round put off and a round
+// past the reply's end.  A lookup round goes out with none in flight, after a turn of its own: where one is due no turn
+// is hidden, and the round behind holds it back for its own time, or the turn's where that is longer.  Before the first
+// output the late read counts where the round ahead shows it, the rest where it does not.  Among other sessions a
+// round held back holds back theirs, which go out in step, by the turn.
+InFlightChoice in_flight_choice(const LaunchState& at, const InFlightTimes& times);
 
 // A request admitted beside conversations at rest.
 struct IdleStates {
@@ -1315,11 +1384,11 @@ inline bool snapshot_worth(size_t tokens, double recompute_flops, uint64_t bytes
 // chooser's word (it offers lookup rounds only where one is due); a session whose candidates hold lookup rounds and
 // others is planned by the others first, the one batch without lookup rounds, then its lookup round stands in for its
 // planned round where the batch's rows hold it beside the others' rounds as planned (no session gives a row up for it)
-// and the batch is the better one at its price with the host's turn (plan_batches' turn_ms: a session that looks its
-// drafts up keeps one round in flight, so the next batch waits for this one to be read).  A lookup round goes out in
-// the sessions' one batch or not at all: never in a batch of its own beside the batch.  (Where one batch holds the
-// sessions' narrowest rounds, so for up to FLYX_MAX_ROWS sessions: else there is no one batch, and each session runs
-// its preferred round, a lookup round among them.)
+// and the batch is the better one at its price with the host's turn (plan_batches' turn_ms: a lookup round goes out
+// only with none of its session's in flight, so the batch that holds it waits for the round ahead to be read).  A
+// lookup round goes out in the sessions' one batch or not at all: never in a batch of its own beside the batch.
+// (Where one batch holds the sessions' narrowest rounds, so for up to FLYX_MAX_ROWS sessions: else there is no one
+// batch, and each session runs its preferred round, a lookup round among them.)
 
 // A round a session may run next, as the batches weigh it: the fields of its chooser's candidate they read.
 struct BatchOption {
@@ -1391,12 +1460,14 @@ class HostTurn {
   void read(double now_ms) {
     if (first_read_ms_ == 0) first_read_ms_ = now_ms;
   }
-  // A session runs alone: its rounds keep two in flight, no turn to time.
+  // A session runs alone: it times its own turn (UnifiedPlanner::note_host_turn).
   void forget_read() { first_read_ms_ = 0; }
   // Rounds launched at now_ms; alone: none in flight behind them.  A wait of `longest_ms` or more is no turn (the
   // sessions paused).
   void launched(double now_ms, bool alone, double longest_ms);
   double ms() const { return host_ms_ + kSeenInSleep * sleep_ms_; }
+  // Whether a turn's host part has been timed: until then ms() is the sleep's part alone.
+  bool timed() const { return host_ms_ > 0; }
 
  private:
   static double average(double held, double x) { return held > 0 ? kKeep * held + kTake * x : x; }
@@ -1876,10 +1947,11 @@ struct ContextQuote {
 // rounds go out in (plan_batches); the host's steps beside the rounds in flight (host_steps_beside_rounds,
 // host_step_ended); the conversations at rest that leave the device for a request (idle_states_to_park).
 //
-// Three of them are priced by the objective (ReplyObjective): when decoding moves to another layout, which
-// conversations at rest leave the device, and the room for a prompt pass.  What comes before a first output weighs
-// there what that output's wait does.  What they assume of the load's replies is a prior (ReplyEstimates' defaults)
-// until the replies are measured (reply_estimates).
+// Four of them are priced by the objective (ReplyObjective): when decoding moves to another layout, which
+// conversations at rest leave the device, the room for a prompt pass, and the rounds in flight; so is the round before
+// a first output, which the speculation asks of the pure function (first_output_round).  What comes before a first
+// output weighs there what that output's wait does.  What they assume of the load's replies is a prior
+// (ReplyEstimates' defaults) until the replies are measured (reply_estimates).
 //
 // Threads.  Every member function runs at load or close with no generation running, or under the engine's resource plan
 // lock, one call at a time, except:
@@ -1890,7 +1962,9 @@ struct ContextQuote {
 //    leaf: nothing is taken and no caller's function runs while it is held;
 //  * idle_states_to_park(): the thread that admits requests; it reads the measurements and writes the loss of the
 //    conversations at rest, under measured_mu_;
-//  * in_flight_limit(), plan_batches(), host_steps_beside_rounds(): any thread; they read none of the planner's state;
+//  * in_flight_limit(), in_flight_times(), note_host_turn(), note_read_late(): any thread; decode_round() and the times
+//    of rounds in flight, each one lock-free atomic;
+//  * plan_batches(), host_steps_beside_rounds(): any thread; they read none of the planner's state;
 //  * heat_check_due(), host_step_ended(): any thread; they read none of the planner's state and write only the
 //    caller's ledger and steps.
 // No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, HeatCheckSource's,
@@ -1978,7 +2052,8 @@ class UnifiedPlanner {
   LayoutsTaken prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode, double solve_ms,
                                     const LayoutRounds& rounds, UnifiedPlan* entered);
   // Decoding moves between `layouts` (one or more, the drafted one first) from now on, no reply timed in them yet, and
-  // enters the one start_layout names; a move's solve is taken to cost `solve_ms`.  The rentals' losses stay.
+  // enters the one start_layout names; a move's solve is taken to cost `solve_ms`.  The rentals' losses stay, the times
+  // of rounds in flight do not.
   LayoutsTaken take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
   // The entered layout's round prices as published (`published`, `manifest`) at a context of `context` tokens on
   // `cache_layers`, the layers the published expert cache serves: what the chooser's costs start from.  With two
@@ -2059,8 +2134,18 @@ class UnifiedPlanner {
   std::optional<int> exact_kv_positions(
       int ctx, const std::function<std::optional<ContextQuote>(int positions)>& quote) const;
 
-  // The rounds a reply may keep in flight (plan::in_flight_limit), asked at every launch.
-  int in_flight_limit(const LaunchState& at) const { return plan::in_flight_limit(at); }
+  // The rounds a reply with one in flight may keep in flight: in_flight_choice at the times measured in the layout
+  // decoding is in.  Asked once a launch and a read.
+  InFlightChoice in_flight_limit(const LaunchState& at) const {
+    return in_flight_choice(at, in_flight_times(at.decode_ring, at.drafter_runs));
+  }
+  // What launching behind a round was measured to do in the layout decoding is in, `decode_ring` in the layout,
+  // `drafter_runs` in the round launched; before any, a turn of 0 (nothing to gain) and the prior late share.
+  InFlightTimes in_flight_times(bool decode_ring, bool drafter_runs) const;
+  // A reply alone on the device launched its next round `ms` after it read the last.
+  void note_host_turn(double ms) const;
+  // A launch behind a round held back that one's read, past its end, by `share` of the launched round's price.
+  void note_read_late(bool decode_ring, bool drafter_runs, double share) const;
   // How many conversations at rest leave the device for a request admitted beside them: none where its decode layout
   // holds every layer (the weights lack no room); else conversations_to_park over `at_rest()`, the StateRoundTrip of
   // those that may leave, the least recently used first (asked once, only here; nullopt: some are at rest and the
@@ -2164,6 +2249,25 @@ class UnifiedPlanner {
   static_assert(std::atomic<DecodeLayoutRound>::is_always_lock_free);
   mutable std::mutex measured_mu_;
   mutable DecodeMeasurements measured_;
+  // A moving mean any thread feeds and reads without a lock: kInFlightKeep of what it held and the rest of each
+  // sample, the first sample whole.  One atomic (NaN: no sample yet), so a reader sees no sample or a mean, never a
+  // mix; two feeds at once may drop one's sample.
+  class LiveMean {
+   public:
+    void note(double x);
+    double value_or(double prior) const;
+    void forget() { mean_.store(std::numeric_limits<double>::quiet_NaN(), std::memory_order_relaxed); }
+
+   private:
+    std::atomic<double> mean_{std::numeric_limits<double>::quiet_NaN()};
+    static_assert(std::atomic<double>::is_always_lock_free);
+  };
+  struct InFlightCells {
+    LiveMean turn;
+    LiveMean late[2][2];  // [decode_ring][drafter_runs]
+  };
+  mutable std::array<InFlightCells, kReplyClasses> in_flight_;  // by the class of decode_round()
+  void forget_in_flight();
   void enter_layout(int i);  // decoding enters choices_.prepared[i]
   // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on `rental`; now: moved, the
   // rental kept as the load's.  A refused solve weighs nothing and leaves the rental's loss as it is.

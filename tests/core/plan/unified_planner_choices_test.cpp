@@ -1,10 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The planner's run-time choices (core/plan/unified_planner.h).  Pure CPU:
 //   * what a load's replies are taken to be (plan::reply_estimates): the prior, then the means measured; the tokens a
-//     generation still decodes (plan::tokens_ahead), and what a reply decoded since a move (plan::decoded_since);
+//     generation still decodes (plan::tokens_ahead), those until it shows its first output (plan::tokens_to_show), and
+//     what a reply decoded since a move (plan::decoded_since);
 //   * when a layout move is made (plan::move_timing), against the objective written out: now, or once the reply's first
 //     output is shown, and at weight 0 by the loss alone, whoever is queued;
-//   * the rounds a reply keeps in flight (plan::in_flight_limit), every combination of its facts;
+//   * a round launched behind the one in flight (plan::in_flight_choice), priced on numbers written out and at random
+//     against the rule written out, and the times it is priced at (UnifiedPlanner::in_flight_times), fed by any thread;
 //   * the conversations at rest that leave the device for a request (plan::conversations_to_park,
 //     plan::idle_state_saving_ms, UnifiedPlanner::idle_states_to_park), nothing asked where the weights lack no room,
 //     each side at its weight, with what keeping them lost the requests admitted before;
@@ -23,7 +25,11 @@
 //   * the K/V positions --auto keeps exact (UnifiedPlanner::exact_kv_positions), the splits asked and the one kept,
 //     against the search written out;
 //   * the speculation's choices by tokens a millisecond (plan::FastestRound, fastest_lookup, lookup_pays, wider_paid,
-//     wide_lookups_lose), their ties, NaN and 0 ms, against the rules written out, to the bit.
+//     wide_lookups_lose), their ties, NaN and 0 ms, against the rules written out, to the bit;
+//   * the round before a reply's first output (plan::first_output_round), on numbers written out and against the
+//     expected time to the output summed round by round;
+//   * replies whose first output is long in coming, played out by the planner's choices before it: no more than about a
+//     round later than by the fastest rounds a token.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -181,24 +187,235 @@ void test_move_timing() {
   check(same(move_waiters(e, chat, /*shown=*/true, 1, 64.0), waiting(0.0, 0.0, 22.0)) &&
             same(move_waiters(e, chat, false, 1, 64.0), waiting(10.0, 8.0, 22.0)) &&
             same(move_waiters(e, chat, false, 1, 5.0), waiting(10.0, 5.0, 22.0)) &&
-            same(move_waiters(e, chat, false, 20, 64.0), waiting(10.0, 0.0, 22.0)) &&
+            same(move_waiters(e, chat, false, 20, 64.0), waiting(10.0, 21.0, 22.0)) &&
             same(move_waiters(e, chat, false, 1, -2.0), waiting(10.0, 0.0, 22.0)),
         "timing: who waits: the queue, and a first output not shown over the tokens until it, within those ahead");
 }
 
-void test_in_flight_limit() {
-  const UnifiedPlanner planner;
-  for (int bits = 0; bits < 16; ++bits) {
-    const LaunchState at{.masks_every_round = (bits & 1) != 0,
-                         .first_output_shown = (bits & 2) != 0,
-                         .decode_ring = (bits & 4) != 0,
-                         .chooser_limit = (bits & 8) ? 2 : 1};
-    int want = at.chooser_limit;
-    if (at.masks_every_round) want = 1;
-    if (at.decode_ring && !at.first_output_shown) want = 1;
-    check(in_flight_limit(at) == want && planner.in_flight_limit(at) == want,
-          "rounds in flight: facts " + std::to_string(bits) + " allow " + std::to_string(want));
+// How far off a first output is taken to be: what is left of the load's mean, more than was given once that says less.
+void test_tokens_to_show() {
+  check(tokens_to_show(9.0, 1) == 8.0 && tokens_to_show(9.0, 4) == 5.0 && tokens_to_show(9.0, 5) == 6.0 &&
+            tokens_to_show(1.0, 1) == 2.0 && tokens_to_show(1.0, 300) == 301.0,
+        "tokens to show: the mean's, then as many again as were given and one");
+  const FirstOutputWait wait{.weight = 10.0, .tokens = 4.0, .left = 3};
+  check(wait.shown_by(1) == 0.2 && wait.shown_by(2) == 2.0 / 6.0 && wait.shown_by(3) == 1.0 &&
+            FirstOutputWait{}.shown_by(1) == 1.0,
+        "tokens to show: the chance more tokens show it, the reply's last for sure");
+}
+
+bool close(double a, double b) { return std::abs(a - b) < 1e-9; }
+
+// A reply whose first output waits (or, `shown`, is shown), a round of `ms` and `tokens` behind the one in flight.
+LaunchState launching(bool shown, double weight, double ms, double tokens) {
+  LaunchState at;
+  at.first_output_shown = shown;
+  at.objective.first_output_weight = weight;
+  at.behind = {.ms = ms, .tokens = tokens};
+  return at;
+}
+
+// A round behind the one in flight: the host's turn it hides against the late read, the lookup round it displaces and
+// the round past the end, at the reply's weights.
+void test_in_flight_choice() {
+  const auto priced = [](const LaunchState& at, const InFlightTimes& times, int limit, double cost,
+                         const std::string& what) {
+    const InFlightChoice c = in_flight_choice(at, times);
+    check(c.limit == limit && close(c.cost_ms, cost), "rounds in flight: " + what + ": " + std::to_string(c.limit) +
+                                                          " at a cost of " + std::to_string(c.cost_ms) + " ms");
+    return c;
+  };
+  const InFlightTimes ring{.turn_ms = 4.0, .late_share = 1.0}, queued{.turn_ms = 4.0};
+
+  LaunchState at = launching(true, 0.0, 89.1, 4.11);
+  at.in_step_weight = 100.0;
+  at.masks_every_round = true;
+  priced(at, queued, 1, 0.0, "every round's first token masked: one, nothing priced");
+
+  // Before the first output, on a layout that reads the round ahead a round late.
+  at = launching(false, 10.0, 89.1, 4.11);
+  at.ahead_shows = 0.8;
+  InFlightChoice c = priced(at, ring, 1, 700.8, "the round ahead shows the output, a round late");
+  check(close(c.late_ms, 89.1) && close(c.first_ms, 70.48) && close(c.whole_ms, -4.0) && c.loss_ms == 0.0,
+        "  the late read against the turn, a lookup round not due");
+  at.in_step_weight = 10.0;
+  priced(at, ring, 1, 660.8, "  among sessions whose ms weigh 10 together");
+  at.in_step_weight = 0.0;
+  at.objective.first_output_weight = 0.0;
+  priced(at, ring, 2, -4.0, "  by whole time alone the turn is won");
+  at.objective.first_output_weight = 10.0;
+  c = priced(at, {.turn_ms = 4.0, .late_share = 0.01}, 2, -4.872, "  read a hundredth of a round late");
+  check(close(c.first_ms, -0.0872), "  its first output");
+  at.ahead_shows = 0.02;
+  c = priced(at, ring, 2, -25.38, "  the round ahead hardly ever shows it");
+  check(close(c.first_ms, -2.138), "  its first output");
+
+  // Text that copies: a lookup round is due at the read, in host memory dearer drafters' rounds.
+  at = launching(true, 10.0, 173.4, 15.88);
+  at.lookup = {.ms = 50.1, .tokens = 14.256};
+  at.lookup_chance = 0.938950;
+  double loses = 173.4 - 15.88 * (50.1 + 4.0) / 14.256;  // 113.1: held back by the round, whose tokens it gives faster
+  c = priced(at, queued, 1, 0.938950 * loses - 0.061050 * 4.0, "a lookup round almost surely due, and faster");
+  check(close(c.loss_ms, loses), "  what the round behind loses against it");
+  at.lookup_chance = 0.03;
+  priced(at, queued, 2, 0.03 * loses - 0.97 * 4.0, "  hardly ever due");
+  at = launching(true, 10.0, 89.1, 15.88);
+  at.lookup = {.ms = 87.1, .tokens = 14.256};
+  at.lookup_chance = 1.0;
+  c = priced(at, queued, 2, -4.0, "a lookup round due that is no faster a token: nothing lost");
+  check(c.loss_ms == 0.0, "  no loss");
+  at = launching(false, 10.0, 173.4, 4.11);
+  at.lookup = {.ms = 50.1, .tokens = 14.256};
+  at.lookup_chance = 1.0;
+  at.ahead_shows = 0.1;
+  loses = 173.4 - 4.11 * (50.1 + 4.0) / 14.256;  // 157.8
+  c = priced(at, ring, 1, 10.0 * (0.1 * 173.4 + 0.9 * loses) + loses, "a lookup round due and the output waiting");
+  check(close(c.first_ms, 0.1 * 173.4 + 0.9 * loses) && close(c.whole_ms, loses), "  its first output and its whole");
+  at.objective.first_output_weight = 0.0;
+  check(in_flight_choice(at, ring).limit == 1, "  by whole time too");
+
+  // A host slower than the device: the turn hides whole rounds, but a lookup round put off waits for another turn.
+  at = launching(true, 0.0, 1.0, 1.0);
+  at.lookup = {.ms = 1.2, .tokens = 11.0};
+  at.lookup_chance = 1.0;
+  for (const double turn : {0.9, 1.0, 1.1, 5.0})
+    check(in_flight_choice(at, {.turn_ms = turn}).limit == 1,
+          "rounds in flight: a lookup round due is not put off, a turn of " + std::to_string(turn) + " rounds");
+  at.lookup_chance = 0.0;
+  priced(at, {.turn_ms = 5.0}, 2, -1.0, "  none due: the round costs the host's time nothing");
+
+  // The reply's end.
+  at = launching(true, 0.0, 89.1, 4.11);
+  at.ahead_ends = 0.3;
+  c = priced(at, queued, 1, 22.73, "the round ahead ends the reply three times in ten");
+  check(close(c.waste_ms, 25.53), "  the round behind read for nothing");
+  at.in_step_weight = 10.0;
+  priced(at, queued, 2, -17.27, "  holding back sessions whose ms weigh 10 together");
+  at.in_step_weight = 2.0;
+  priced(at, queued, 1, 14.73, "  or 2");
+  at.in_step_weight = 0.0;
+  at.ahead_ends = 0.04;
+  priced(at, queued, 2, -0.436, "  one time in 25");
+
+  // The turn: the scheduler's where it timed one, never more than the round; none timed gains nothing.
+  at.ahead_ends = 0.0;
+  at.host_turn_ms = 6.0;
+  c = priced(at, queued, 2, -6.0, "the scheduler's turn in place of a lone reply's");
+  at.host_turn_ms = 500.0;
+  c = priced(at, queued, 2, -89.1, "a turn longer than the round hides the round's time");
+  at.host_turn_ms = 0.0;
+  c = priced(at, {}, 1, 0.0, "no turn timed: nothing gained, one at a time");
+
+  // At random: the reply's cost with the round behind less its cost without, by what the round ahead gives.
+  std::mt19937 rng(7);
+  const auto unit = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
+  int wrong = 0, two = 0, holds = 0;
+  for (int k = 0; k < 20000; ++k) {
+    at = launching(unit() < 0.5, unit() < 0.3 ? 0.0 : 12.0 * unit(), 1.0 + 200.0 * unit(), 1.0 + 15.0 * unit());
+    at.lookup = {.ms = 1.0 + 100.0 * unit(), .tokens = 1.0 + 15.0 * unit()};
+    at.lookup_chance = unit() < 0.3 ? 0.0 : unit();
+    at.ahead_shows = at.first_output_shown ? 0.0 : unit();
+    at.ahead_ends = unit() < 0.5 ? 0.0 : unit();
+    at.in_step_weight = unit() < 0.5 ? 0.0 : 30.0 * unit();
+    const InFlightTimes times{.turn_ms = 10.0 * unit(), .late_share = 1.2 * unit()};
+    const double w = at.objective.first_output_weight, d = at.behind.ms, h = std::min(times.turn_ms, d);
+    const double turn = times.turn_ms;
+    // The reply goes on: behind, the next launch is a turn after the later of the round's end and the host's; held
+    // back, a turn after the read, the round's tokens then given by lookup rounds where one is due and faster, else by
+    // the round itself.
+    const bool faster = at.lookup.tokens / at.lookup.ms > at.behind.tokens / d;
+    const double behind_until = std::max(d, turn) + turn;
+    const double by_round = turn + d + turn;
+    const double by_lookup = turn + at.behind.tokens * (at.lookup.ms + turn) / at.lookup.tokens;
+    const double chance = faster ? at.lookup_chance : 0.0;
+    const double goes_on = behind_until - chance * by_lookup - (1 - chance) * by_round;
+    // It ends: the round behind is read for nothing, the host's turn ended first.
+    double want = (1 - at.ahead_ends) * goes_on + at.ahead_ends * std::max(0.0, d - turn);
+    // The first output once more at its weight: the round ahead shows it, read late, or a later round does.
+    if (!at.first_output_shown) want += w * (at.ahead_shows * times.late_share * d + (1 - at.ahead_shows) * goes_on);
+    want -= at.in_step_weight * h;
+    const InFlightChoice got = in_flight_choice(at, times);
+    if (std::abs(want) < 1e-6) continue;
+    wrong += std::abs(got.cost_ms - want) > 1e-6 || got.limit != (want < 0 ? 2 : 1);
+    ++(got.limit == 2 ? two : holds);
   }
+  check(wrong == 0 && two > 1000 && holds > 1000,
+        "rounds in flight: against the rule written out, " + std::to_string(two) + " behind, " +
+            std::to_string(holds) + " held, " + std::to_string(wrong) + " wrong");
+}
+
+// The times a launch behind was measured to take: by the layout's class, the ring and the drafter, the prior before
+// any, forgotten with the layouts.
+void test_in_flight_times() {
+  UnifiedPlanner planner;
+  planner.start_workload(/*drafts=*/true, 7, {}, 0.0);
+  const auto is = [&](bool drafter, bool ring, double turn, double late) {
+    const InFlightTimes t = planner.in_flight_times(ring, drafter);
+    return close(t.turn_ms, turn) && close(t.late_share, late);
+  };
+  check(is(true, false, 0.0, kQueuedLateShare) && is(true, true, 0.0, kRingLateShare),
+        "in flight times: before any, no turn and the priors");
+  planner.note_host_turn(4.0);
+  check(is(true, false, 4.0, 0.0), "in flight times: the first turn whole");
+  planner.note_host_turn(6.0);
+  planner.note_read_late(/*decode_ring=*/false, /*drafter_runs=*/true, 0.5);
+  check(is(true, false, 4.2, 0.5) && is(false, false, 4.2, 0.0) && is(true, true, 4.2, 1.0) &&
+            is(false, true, 4.2, 1.0),
+        "in flight times: a mean of about ten; a late read teaches its own layout and drafter");
+  planner.note_read_late(true, false, 0.0);
+  check(is(false, true, 4.2, 0.0), "in flight times: the first late share takes the prior's place");
+  check(planner.in_flight_limit(launching(true, 0.0, 89.1, 4.11)).limit == 2 &&
+            close(planner.in_flight_limit(launching(true, 0.0, 89.1, 4.11)).cost_ms, -4.2),
+        "in flight times: the planner prices a round behind at them");
+  // Before the first output, at the late share of the launch's own layout and drafter: 0.5 with the drafter off the
+  // ring, 0 without it on the ring, the turn 4.2 and the round ahead showing the output.
+  LaunchState waits = launching(false, 10.0, 100.0, 4.0);
+  waits.ahead_shows = 1.0;
+  waits.drafter_runs = true;
+  const InFlightChoice drafted = planner.in_flight_limit(waits);
+  waits.drafter_runs = false;
+  waits.decode_ring = true;
+  const InFlightChoice on_ring = planner.in_flight_limit(waits);
+  check(drafted.limit == 1 && close(drafted.late_ms, 50.0) && on_ring.limit == 2 && on_ring.late_ms == 0.0,
+        "in flight times: the late share of the layout and the drafter launched");
+
+  // A layout of the other class has its own.
+  planner.start_workload(/*drafts=*/false, 0, {}, 0.0);
+  const bool none = is(false, false, 0.0, 0.0);
+  planner.start_workload(true, 7, {}, 0.0);
+  check(none && is(true, false, 4.2, 0.5), "in flight times: by the class of the layout decoding is in");
+
+  PreparedLayout layout;
+  layout.round = planner.decode_round();
+  layout.move_ms = {0.0};
+  planner.take_decode_layouts({layout}, LayoutRounds{}, 0.0);
+  check(is(true, false, 0.0, 0.0) && is(false, true, 0.0, 1.0), "in flight times: layouts taken anew forget them");
+  planner.note_host_turn(3.0);
+  planner.clear_choices();
+  check(is(true, false, 0.0, 0.0), "in flight times: a load closed forgets them");
+  planner.start_workload(true, 7, {}, 0.0);
+  check(is(true, false, 0.0, 0.0), "  in every class");
+
+  // Any thread feeds and reads: a mean of samples in [3, 5] or none, never between.
+  std::atomic<bool> go{false}, torn{false};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 4; ++t)
+    threads.emplace_back([&, t] {
+      while (!go) std::this_thread::yield();
+      for (int k = 0; k < 20000; ++k) {
+        if (t < 2) planner.note_host_turn(3.0 + 2.0 * ((k + t) % 2));
+        const double turn = planner.in_flight_times(false, true).turn_ms;
+        if (turn != 0.0 && !(turn >= 3.0 - 1e-9 && turn <= 5.0 + 1e-9)) torn = true;
+      }
+    });
+  go = true;
+  for (std::thread& t : threads) t.join();
+  check(!torn, "in flight times: fed from several threads, a reader sees none or a mean");
+}
+
+void test_ms_weight() {
+  const ReplyObjective chat{.first_output_weight = 10.0};
+  check(chat.ms_weight(false) == 11.0 && chat.ms_weight(true) == 1.0,
+        "a millisecond weighs its first output's too until that is shown");
 }
 
 // Conversations at rest leave where the request beside them gains more than their way out and back costs.
@@ -1339,6 +1556,193 @@ class QuoteDraw {
   std::vector<double> drawn_;
 };
 
+// Before the first output: the round that brings it soonest for what it takes beyond its tokens' worth.
+void test_first_output_round() {
+  const auto pick = [](const std::vector<FirstOutputQuote>& quotes, size_t preferred, double weight,
+                       double turn_ms = 0.0) { return first_output_round(quotes, preferred, weight, turn_ms); };
+  const FirstOutputQuote drafted{{89.1, 4.11}, 1.0}, plain{{73.2, 1.0}, 1.0}, three{{80.0, 3.0}, 1.0};
+  check(pick({drafted, plain, three}, 0, 10.0) == 1, "first output: at 10 plain decoding, the soonest");
+  check(pick({drafted, plain, three}, 0, 1.0) == 0, "  at 1 what plain decoding loses is worth more");
+  check(pick({drafted, plain, three}, 0, 2.0) == 2, "  at 2 the round between them");
+  check(pick({drafted, plain, three}, 0, 0.0) == 0 && pick({plain}, 0, 10.0) == 0,
+        "  at 0, or with one round, the preferred");
+  check(pick({drafted, plain, plain}, 0, 10.0) == 1 && pick({plain, drafted}, 1, 10.0) == 0,
+        "  of equal costs the first, whatever the preferred's place");
+  check(pick({{{50.0, 2.0}, 1.0}, {{60.0, 4.0}, 1.0}}, 0, 0.1) == 0,
+        "first output: a round rated faster than the preferred one saves no whole time by that");
+  const FirstOutputQuote host{{173.4, 15.88}, 1.0}, lone{{41.3, 1.0}, 1.0};
+  check(pick({host, lone}, 0, 0.2) == 0 && pick({host, lone}, 0, 0.25) == 1,
+        "first output: a drafter in host memory gives way from a weight between 0.2 and 0.25");
+  const FirstOutputQuote four{{89.1, 4.11}, 0.6}, one{{73.2, 1.0}, 0.25};
+  check(pick({four, one}, 0, 10.0) == 0, "first output: tokens away, the drafter's round");
+  check(pick({{{40.0, 1.0}, 0.3}, {{40.0, 1.0}, 0.3}}, 1, 10.0) == 1,
+        "first output: a round equal to the preferred one, the preferred");
+  const FirstOutputQuote many{{173.4, 4.86}, 0.11}, single{{41.3, 1.0}, 0.027};
+  check(pick({many, single}, 0, 10.0) == 1 && pick({many, single}, 0, 10.0, 4.0) == 0,
+        "first output: rounds of one token pay the host's turn for each");
+
+  // At random: the expected time to the output, summed round by round.
+  std::mt19937 rng(11);
+  const auto unit = [&] { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); };
+  int wrong = 0, moved = 0;
+  for (int k = 0; k < 4000; ++k) {
+    std::vector<FirstOutputQuote> quotes(2 + rng() % 4);
+    for (FirstOutputQuote& q : quotes) q = {{5.0 + 50.0 * unit(), 1.0 + 7.0 * unit()}, 0.05 + 0.95 * unit()};
+    const size_t preferred = rng() % quotes.size();
+    const double w = 12.0 * unit(), turn = rng() % 2 ? 20.0 * unit() : 0.0;
+    const FirstOutputQuote& p = quotes[preferred];
+    const auto output_ms = [&](const FirstOutputQuote& q) {
+      double ms = q.round.ms;
+      for (double waits = 1.0 - q.shows; waits > 1e-14; waits *= 1.0 - p.shows) ms += waits * (turn + p.round.ms);
+      return ms;
+    };
+    const auto extra = [&](const FirstOutputQuote& q) {
+      return q.round.ms + turn - (p.round.ms + turn) / p.round.tokens * (q.round.tokens - 1.0);
+    };
+    std::vector<double> cost;
+    for (const FirstOutputQuote& q : quotes)
+      cost.push_back(w * (output_ms(q) - output_ms(p)) + std::max(0.0, extra(q) - extra(p)));
+    const size_t got = pick(quotes, preferred, w, turn);
+    moved += got != preferred;
+    wrong += cost[got] > *std::min_element(cost.begin(), cost.end()) + 1e-6;
+  }
+  check(wrong == 0 && moved > 500, "first output: against the rounds played out: " + std::to_string(moved) +
+                                       " of 4000 moved, " + std::to_string(wrong) + " wrong");
+}
+
+// Replies played out by the planner's choices before the first output, on one layout.
+struct Played {
+  double first_ms = 0.0, whole_ms = 0.0;
+};
+enum class FirstOutputRule {
+  planner,  // first_output_round and in_flight_choice, how far off by tokens_to_show
+  fastest,  // the fastest round a token; one round in flight on a ring until the output is shown, two elsewhere
+};
+struct PlayedLayout {
+  std::string name;
+  std::vector<int> widths;  // of the rounds, 0 plain decoding
+  std::vector<double> ms;
+  bool ring = false;
+  double turn_ms = 0.0;
+};
+// A reply of `total` tokens that shows its first output with its token `shown`, after the prompt's own token; draft k
+// of the reply is accepted where accepts[k], whichever round drafts it.
+Played play(const PlayedLayout& on, double acceptance, const std::vector<char>& accepts, int shown, int total,
+            double mean, double weight, FirstOutputRule rule) {
+  const size_t n = on.ms.size();
+  std::vector<RoundQuote> quotes(n);
+  FastestRound fastest;
+  for (size_t i = 0; i < n; ++i) {
+    quotes[i] = {.ms = on.ms[i], .tokens = 1.0};
+    for (int k = 1; k <= on.widths[i]; ++k) quotes[i].tokens += std::pow(acceptance, k);
+    fastest.offer(int(i), quotes[i]);
+  }
+  const size_t preferred = size_t(fastest.index());
+  const auto shows = [&](size_t i, const FirstOutputWait& wait) {
+    double chance = wait.shown_by(1);
+    for (int t = 2; t <= on.widths[i] + 1; ++t)
+      chance += std::pow(acceptance, t - 1) * (wait.shown_by(t) - wait.shown_by(t - 1));
+    return chance;
+  };
+  const InFlightTimes times{.turn_ms = on.turn_ms, .late_share = on.ring ? 1.0 : 0.0};
+  struct Round {
+    size_t at;
+    double read_ms;  // when it can be read
+  };
+  std::vector<Round> in_flight;
+  Played reply;
+  double now = 0.0, device = 0.0;  // when the device is done with what was launched
+  for (int given = 1; given < total;) {
+    const bool waits = given < shown;
+    const FirstOutputWait wait{.weight = waits ? weight : 0.0,
+                               .tokens = waits ? tokens_to_show(mean, given) : 0.0,
+                               .left = total - given,
+                               .turn_ms = on.turn_ms};
+    while (in_flight.size() < 2 && given + int(in_flight.size()) < total) {
+      size_t next = preferred;
+      if (in_flight.empty()) {
+        std::vector<FirstOutputQuote> before(n);
+        for (size_t i = 0; i < n; ++i) before[i] = {quotes[i], shows(i, wait)};
+        if (rule == FirstOutputRule::planner) next = first_output_round(before, preferred, wait.weight, wait.turn_ms);
+      } else if (rule == FirstOutputRule::fastest) {
+        if (on.ring && waits) break;
+      } else {
+        LaunchState at;
+        at.first_output_shown = !waits;
+        at.objective.first_output_weight = weight;
+        at.behind = quotes[preferred];
+        const size_t ahead = in_flight[0].at;
+        at.ahead_shows = waits ? shows(ahead, wait) : 0.0;
+        at.ahead_ends = wait.left <= on.widths[ahead] + 1 ? std::pow(acceptance, wait.left - 1) : 0.0;
+        if (in_flight_choice(at, times).limit < 2) break;
+      }
+      device = std::max(now, device) + on.ms[next];
+      if (!in_flight.empty() && on.ring) in_flight[0].read_ms += on.ms[next];
+      in_flight.push_back({next, device});
+    }
+    const Round read = in_flight.front();
+    in_flight.erase(in_flight.begin());
+    int gives = 1;
+    while (gives <= on.widths[read.at] && given + gives < total && accepts[size_t(given + gives)]) ++gives;
+    given += gives;
+    now = std::max(now, read.read_ms);
+    if (waits && given >= shown) reply.first_ms = now;
+    reply.whole_ms = in_flight.empty() ? now : std::max(now, in_flight[0].read_ms);
+    now += on.turn_ms;
+  }
+  return reply;
+}
+
+// Replies whose first output is long in coming (a tool call shown whole at its end), whatever the load's other replies
+// have shown so far, at chat's weight.  Against the fastest rounds a token, the reply's end comes at most about a round
+// later, what the rounds of few tokens cost while the output could still be near, and the output itself at most about
+// one more, held back by a round launched behind the one that shows it.  Against weight 0, whose rounds hide the host's
+// turn from the first on, neither comes more than about two later.
+void test_long_first_output() {
+  const std::vector<PlayedLayout> layouts = {
+      {"a ring", {0, 3, 7}, {41.3, 44.5, 48.6}, true, 4.0},
+      {"no ring", {0, 3, 7}, {41.3, 44.5, 48.6}, false, 4.0},
+      {"a ring, dear rounds", {0, 7}, {73.2, 89.1}, true, 0.5},
+      {"a drafter in host memory", {0, 15}, {41.3, 173.4}, true, 4.0},
+      {"all on the device", {0, 3, 7}, {10.0, 11.0, 13.0}, false, 0.5},
+      {"plain decoding, a ring", {0}, {41.3}, true, 4.0},
+  };
+  constexpr int kReplies = 400;
+  for (const PlayedLayout& on : layouts) {
+    const double round_ms = *std::max_element(on.ms.begin(), on.ms.end());
+    double first_later = -1e9, end_later = -1e9, beside_0 = -1e9, soonest = 1e9;  // in the layout's dearest rounds
+    for (const double acceptance : {0.6, 0.7, 0.8, 0.9})
+      for (const double mean : {1.0, 20.0, 200.0})
+        for (const int shown : {1, 50, 100, 200, 300})
+          for (const int tail : {0, 100}) {
+            const int total = shown + tail;
+            Played by[3];  // the planner's at weight 10, the fastest rounds', the planner's at weight 0
+            std::mt19937_64 rng(7);
+            for (int reply = 0; reply < kReplies; ++reply) {
+              std::vector<char> accepts(size_t(total) + 1);
+              for (char& a : accepts) a = double(rng() >> 11) * 0x1.0p-53 < acceptance;
+              const auto add = [&](Played* to, double weight, FirstOutputRule rule) {
+                const Played p = play(on, acceptance, accepts, shown, total, mean, weight, rule);
+                to->first_ms += p.first_ms / kReplies, to->whole_ms += p.whole_ms / kReplies;
+              };
+              add(&by[0], 10.0, FirstOutputRule::planner);
+              add(&by[1], 10.0, FirstOutputRule::fastest);
+              add(&by[2], 0.0, FirstOutputRule::planner);
+            }
+            const auto first = [&](const Played& than) { return (by[0].first_ms - than.first_ms) / round_ms; };
+            const auto end = [&](const Played& than) { return (by[0].whole_ms - than.whole_ms) / round_ms; };
+            first_later = std::max(first_later, first(by[1]));
+            end_later = std::max(end_later, end(by[1]));
+            beside_0 = std::max({beside_0, first(by[2]), end(by[2])});
+            soonest = std::min(soonest, first(by[1]));
+          }
+    check(end_later <= 1.1 && first_later <= 2.2 && beside_0 <= 2.0,
+          "a long first output, " + on.name + ": at most " + std::to_string(first_later) + " rounds later, the end " +
+              std::to_string(end_later) + ", either " + std::to_string(beside_0) +
+              " than at weight 0, and the output up to " + std::to_string(-soonest) + " sooner");
+  }
+}
+
 // Each choice by tokens a millisecond against its rule written out, on the same seeded quotes.
 void test_fastest_round_loops() {
   constexpr int kCases = 100000;
@@ -1450,7 +1854,10 @@ int main() {
   test_reply_estimates();
   test_decoded_since();
   test_move_timing();
-  test_in_flight_limit();
+  test_tokens_to_show();
+  test_ms_weight();
+  test_in_flight_choice();
+  test_in_flight_times();
   test_conversations_at_rest_priced();
   test_idle_state_saving();
   test_idle_states_to_park();
@@ -1473,5 +1880,7 @@ int main() {
   test_lookup_pays();
   test_run_and_wide_pay();
   test_fastest_round_loops();
+  test_first_output_round();
+  test_long_first_output();
   return flyx::test::finish("unified_planner_choices_test");
 }

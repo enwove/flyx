@@ -301,6 +301,7 @@ class Scheduler {
   // launch_rounds()' launches of rounds of several sessions, and those of them with none in flight behind them
   long launches_ = 0, alone_launches_ = 0;
   // Reusable scratch buffers for launch_rounds() (scheduler thread only), avoiding per-round heap allocations.
+  std::vector<Generation*> in_step_;
   std::vector<Generation*> batch_ready_;
   std::vector<std::vector<RoundCandidate>> batch_cands_;
   std::vector<std::vector<plan::BatchOption>> batch_options_;  // batch_cands_ as the planner weighs them
