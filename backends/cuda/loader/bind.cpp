@@ -1706,7 +1706,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
 
 // A DSpark layer; its linears stream-quantized to `dq` as DFlash2's are (a file in GGML blocks keeps them unless
 // nvfp4 is asked for and smaller).  Its block's Markov head and joint projection stay as stored: the head's 1-bit
-// copy is made of them (weight_pack.cpp, build_sign_head_into).
+// copy is made of them (pack_sign_heads.cpp, build_sign_head_into).
 DSparkLayer dspark_layer(WeightLoader& L, const flyx_dspark_layer_block& b, const StateMap& sm, DraftQuant dq) {
   DSparkLayer l;
   l.window = b.window;
@@ -3940,7 +3940,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   // Initialize GGML block lookup tables before any graph capture if needed.
   if (m->opt.packed_blocks || nvfp4_rounds_of(m->opt.kernels) == kNvfp4RoundsQ8) blocks_init();
 
-  // Assign disjoint per-row tap offsets (weight_pack.cpp assigns them again after it binds the paged drafters).
+  // Assign disjoint per-row tap offsets (pack_dense.cpp assigns them again after it binds the paged drafters).
   assign_feature_taps(m->blocks, m->hidden);
 
   // Record active_draft_weights from shaped drafter linears: the first drafter the model holds of KV-shared MTP,

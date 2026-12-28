@@ -508,6 +508,9 @@ flyx_register_test(evict_schedule evict_schedule_test)
 # The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
 flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
 flyx_register_test(span_overlap span_overlap_test)
+# The page-locked memory a load opens on a thread of its own while it packs: its pieces, order, failures (pure CPU).
+flyx_add_unit_test(pinned_opener_test backends/cuda/runtime/paged/pinned_opener_test.cpp Threads::Threads)
+flyx_register_test(pinned_opener pinned_opener_test)
 # The tail preload's chunks against critical pulls: link-rate chunk sizes, deadline order (pure CPU).
 flyx_add_unit_test(restore_pacing_test backends/cuda/runtime/paged/restore_pacing_test.cpp)
 flyx_register_test(restore_pacing restore_pacing_test)
