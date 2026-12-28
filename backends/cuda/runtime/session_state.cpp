@@ -20,7 +20,7 @@ namespace flyx::cuda {
 
 namespace {
 
-// A DSA indexer's keys, a group's each, and the raw rows of the groups not yet complete.
+// An indexer's keys (QSA's or DSA's), a group's each, and the raw rows of the groups not yet complete.
 void alloc_index(const flyx_bmodel* m, flyx_seq* s, const IndexSpec& spec) {
   IndexBuf b;
   b.dim = spec.dim;

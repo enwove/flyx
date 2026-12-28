@@ -410,7 +410,7 @@ struct BackendOptions {
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
-  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
+  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / kv_tier_plan.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
   //         ordinary pageable RAM (0 bytes WDDM non-local); no-op on Linux unless pinned_host_mb is set.
   //   on:   place all tiered Strata K/V layers in pageable RAM (testing).
