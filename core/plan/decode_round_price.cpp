@@ -25,17 +25,18 @@ class RoundPrice {
   RoundPrice(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked)
       : t_(t), d_(d), walked_(walked), speeds_(*t.problem.req.speeds), rates_(DenseRates::of(speeds_)) {}
 
-  double total_ms() {
-    double sum = 0.0;
+  LayoutRoundPrice price() const {
+    LayoutRoundPrice result;
+    double& sum = result.total_ms;
     std::vector<DenseRingPiece> pieces(t_.manifest().steps.size());
     for (size_t s = 0; s < pieces.size(); ++s) {
       const double before = sum;
-      pieces[s].holds_link = add_step(s, &sum);
+      pieces[s].holds_link = add_step(s, &sum, &result.cached_miss_ms);
       pieces[s].serial_ms = sum - before;
     }
     add_dense_ring(std::move(pieces), &sum);
     add_kv_fetch(&sum);
-    return sum;
+    return result;
   }
 
  private:
@@ -83,7 +84,7 @@ class RoundPrice {
   }
 
   // Adds step `s`'s time to *sum; whether it holds the link.
-  bool add_step(size_t s, double* sum) const {
+  bool add_step(size_t s, double* sum, double* cached_miss_ms) const {
     const interfaces::ResourceStep& step = t_.manifest().steps[s];
     const int rows = t_.problem.rows;
     StepWorkEstimate w = t_.facts.step_work[s];
@@ -142,7 +143,9 @@ class RoundPrice {
       const ColdMoeCost cold = speeds_.price_cold_moe_ms(rows, /*hot_gpu_ms=*/0.0, double(reads.weights),
                                                          /*cold_flops=*/0.0, experts, /*row_handoff_bytes=*/0,
                                                          /*allow_cpu_compute=*/false);
-      *sum += std::min(cold.gpu_mapped_ms, cold.gpu_gather_ms);
+      const double miss_ms = std::min(cold.gpu_mapped_ms, cold.gpu_gather_ms);
+      *sum += miss_ms;
+      if (d_.caches.count(step.physical_layer)) *cached_miss_ms += miss_ms;
     }
     // The rate choose_dense_paths prices host_read with, so the solves with and without it compare alike.
     *sum += double(reads.dense) / rates_.mapped_bytes_per_ms;
@@ -246,8 +249,8 @@ class RoundPrice {
 
 }  // namespace
 
-double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked) {
-  return RoundPrice(t, d, walked).total_ms();
+LayoutRoundPrice price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked) {
+  return RoundPrice(t, d, walked).price();
 }
 
 }  // namespace flyx::plan

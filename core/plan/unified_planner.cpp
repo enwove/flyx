@@ -38,6 +38,11 @@ uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
   return h;
 }
 
+// The part of a cached layer's priced misses that a layout's choice of the K/V's place counts.  The price draws every
+// round's experts anew from the heat; the expert cache keeps those of the last rounds, so rounds copy fewer: 0.3 of the
+// price on Qwen4-35B-A3B and 0.8 to 0.9 on Mistral 5 Nano (RTX 5080, 260,000 tokens).  Half lies between the two.
+constexpr double kExpertCacheMissShare = 0.5;
+
 // object_key_of and the weight kinds: core/plan/manifest_objects.h.
 constexpr auto is_weight_kind = is_weight_object_kind;
 

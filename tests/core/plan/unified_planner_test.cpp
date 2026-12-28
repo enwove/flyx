@@ -2180,6 +2180,21 @@ void test_settled_decode_layout() {
         "settled decode layout: a cleared planner solves");
 }
 
+// `m` with a native grouped indexer on every layer with K/V, whose rounds read 1 / read_share of it in place.
+ResourceManifest native_indexed(ResourceManifest m, uint64_t read_share) {
+  const int id = int(m.kv_indexers.size());
+  m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
+  for (interfaces::ResourceStep& s : m.steps) {
+    if (s.kind != interfaces::StepKind::layer) continue;
+    for (interfaces::StepUse& u : s.uses)
+      if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
+        s.kv_indexer = id;
+        u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / read_share);
+      }
+  }
+  return m;
+}
+
 // A settled layout's request on a small MoE (8 layers x 32 experts) with every weight in 8 GiB, and its variants.
 struct SettledCase {
   enum class Kv {
@@ -2212,18 +2227,7 @@ struct SettledCase {
     }
     if (kv == Kv::native_indexer) {
       rig.req.build_manifest = [this, native_read_share](const ManifestRequest& mr) {
-        ResourceManifest m = models::common::generate_tree_manifest(rig.tree, mr, {}).manifest;
-        const int id = int(m.kv_indexers.size());
-        m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
-        for (interfaces::ResourceStep& s : m.steps) {
-          if (s.kind != interfaces::StepKind::layer) continue;
-          for (interfaces::StepUse& u : s.uses)
-            if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
-              s.kv_indexer = id;
-              u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / native_read_share);
-            }
-        }
-        return m;
+        return native_indexed(rig.manifest(mr), native_read_share);
       };
       rig.req.amortization.kv_switch_rounds = 1;  // moving the K/V pays off in no round: the previous home stays
     }
@@ -2454,6 +2458,44 @@ void test_heat_gap_skips_expert_cache_layers() {
   const RebalanceEval free = heat_layout_gap(cached, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
   check(free.saving_per_round_ms == 0.0, "heat gap and the expert cache: every such layer the cache's, nothing more (" +
                                              std::to_string(free.saving_per_round_ms) + " ms)");
+}
+
+// Where a native indexer's K/V lives beside an expert cache.  Hosting it leaves the device more experts, whose misses the
+// price draws anew each round while the cache keeps the last rounds' experts: the K/V goes to host memory where its
+// reads there are cheap, and stays on the device where hosting would win by those priced misses alone.
+void test_native_kv_place_beside_expert_cache() {
+  struct Solved {
+    int share;
+    bool hosted;
+    double ms, device_ms;  // the chosen layout's round, and the round with the K/V on the device
+  };
+  std::vector<Solved> all;
+  for (int share = 1; share <= 4096; share *= 2) {
+    MoeRig rig(expert_cache_moe());
+    expert_cache_round(rig);
+    rig.req.build_manifest = [&](const ManifestRequest& mr) { return native_indexed(rig.manifest(mr), share); };
+    rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+    rig.req.state.expert_cache = true;
+    const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+    const UnifiedPlan p = solve();
+    rig.req.work.force_kv_indexed = false;
+    const UnifiedPlan device = solve();
+    check(p.ok && device.ok && kv_on_device(device) && !p.expert_cache_layers.empty(),
+          "native K/V beside an expert cache: both layouts are solved, with a cache");
+    if (!p.ok || !device.ok) return;
+    all.push_back({share, !kv_on_device(p), p.exec_ms, device.exec_ms});
+  }
+  const Solved &last = all.back(), &before = all[all.size() - 2];
+  check(!all.front().hosted && before.hosted && last.hosted,
+        "native K/V beside an expert cache: on the device where a round reads all of it, hosted where it reads little");
+  if (!before.hosted || !last.hosted) return;
+  // A hosted round is a constant and its K/V's read, the part 1 / share of one time.
+  const double read_ms = (before.ms - last.ms) / (1.0 / before.share - 1.0 / last.share);
+  const double rest_ms = last.ms - read_ms / last.share;
+  const int kept = int(std::count_if(all.begin(), all.end(), [&](const Solved& s) {
+    return !s.hosted && rest_ms + read_ms / s.share < s.device_ms;
+  }));
+  check(kept > 0, "native K/V beside an expert cache: a hosted layout priced lower by its misses alone is not taken");
 }
 
 void test_settled_decode_layout_guards() {
@@ -3308,6 +3350,7 @@ int main(int argc, char** argv) {
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
+  test_native_kv_place_beside_expert_cache();
   test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();

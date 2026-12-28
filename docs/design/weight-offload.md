@@ -555,21 +555,23 @@ for its first prompt: it takes that layout with each expert that changed places 
 (`decode_layout_for_session`), so its publish moves no expert. A layout solved from older names is still correct, and
 copies the experts it names back in.
 
-**The plan.** With the cache on, the planner gives these layers together the bytes the fixed split would have used. The
-experts the device holds stay, whichever layers' they are, so a new reply waits for no copies but of those the prompt
-passes overwrote; what room is left goes to every layer alike. Once the experts are packed, these are the layers the
-backend names (`flyx_backend_api::expert_cache_layers`); before, every layer whose experts qualify. A layer whose cold
-experts the pinned budget does not hold keeps the fixed split. An expert on the device alone does not count against its
-layer whatever host tier the load gave it: it has no host copy, and takes a pinned place when it leaves. The first
-layout takes the same part of every layer, the hottest experts of the prompt's routes, of the learned decode expert
-profile (the `expert_profile` backend option, [server options](../server.md#execution-fusion-and-profiling)) or of the
-model's own priors. The order in which a reply's first rounds give slots up starts from the prompt's routes. None of
-these layers' misses go to the CPU. Every other layer is planned as it is without the cache. A mid-decode rebalance
-leaves out the layers the bound layout gives a cache: their rounds bring in what they route to. The round prices the
-load seeds once its decode layout is published (`plan::price_decode_round`) read a cache layer's routed experts from the
-device where neither expert heat nor the model's priors say which experts its slots will hold: priced on the layout's
-residents alone, a drafter's wider rounds would cost more than plain ones and never run, and the clock corrects only
-rounds that run.
+**The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
+bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
+(`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` leaves each; before, every layer whose
+experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the fixed split, and the others
+share the rest. It keeps the experts the device holds, so a new reply waits for no copies but of those the prompt
+passes overwrote. The first layout takes the hottest experts of the prompt's routes,
+of the learned decode expert profile (the `expert_profile` backend option,
+[server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
+reply's first rounds give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every
+other layer is planned as it is without the cache. A mid-decode rebalance leaves out the layers the bound layout gives
+a cache: their rounds bring in what they route to. The round prices the load seeds once its decode layout is published
+(`plan::price_decode_round`) read a cache layer's routed experts from the device where neither expert heat nor the
+model's priors say which experts its slots will hold: priced on the layout's residents alone, a drafter's wider rounds
+would cost more than plain ones and never run, and the clock corrects only rounds that run. Where the
+planner weighs the K/V of a native indexer, or a 2-bit copy's exact K/V, in host memory against the same K/V on the
+device, it counts half of these layers' priced misses (`kExpertCacheMissShare`): the price draws each round's experts
+anew from the heat, while the slots hold those of the last rounds.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the
