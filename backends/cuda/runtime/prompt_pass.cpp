@@ -172,8 +172,10 @@ class PromptPass {
   const flyx_gen_params* const sample_;
   PleRows& ple_;
 
-  // The row buffers the pass runs in: its sequence's or its plan's own, else the model's, under prefill_mu.
+  // prefill_mu, held by every pass from borrow_buffers to its end: it guards the model's row buffers and its token
+  // stage (prefill_tok_host), which a wide pass in buffers of its own uses too.
   std::unique_lock<std::mutex> lock_;
+  // The row buffers the pass runs in: its sequence's or its plan's own, else the model's.
   bool own_buffers_ = false;
   RowBufs* bufs_ = nullptr;
   int sub_rows_ = 0;         // a layer-major plan's sub-pass (LayerMajor); 0: the pass runs whole

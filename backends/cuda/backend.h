@@ -3127,6 +3127,10 @@ bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share)
 // runtime/sleep.cpp: sleeps about `us` microseconds (on Windows a high-resolution timer: at least ~0.5 ms)
 void sleep_us(int64_t us);
 
+// runtime/prompt_pass.cpp
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
+int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
+
 // runtime/runner.cpp
 // A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
@@ -3149,8 +3153,6 @@ bool same_target(const flyx_plan* a, const flyx_plan* b);
 void sync_stream(flyx_seq* s);
 void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
-int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
-int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
 int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
