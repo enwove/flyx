@@ -234,7 +234,11 @@ add_library(flyx_core STATIC
   core/plan/resource_walk.cpp
   core/plan/pool_layout.cpp
   core/plan/walk_projection.cpp
+  core/plan/arena_blocks.cpp
+  core/plan/arena_packer.cpp
+  core/plan/arena_promotion.cpp
   core/plan/stream_arena.cpp
+  core/plan/stream_arena_check.cpp
   core/plan/expert_heat.cpp
   core/plan/prompt_touch.cpp
   core/plan/unified_planner.cpp
@@ -288,7 +292,8 @@ flyx_for_size(flyx_core FAST
   core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/stream_arena.cpp core/plan/unified_planner.cpp
+  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
+  core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
   core/exec/plan_allocator.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
