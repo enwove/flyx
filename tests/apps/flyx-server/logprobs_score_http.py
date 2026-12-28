@@ -377,7 +377,7 @@ def main():
                 "--json",
                 *extra_args,
             ]
-            res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(cmd, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60)
             check(res.returncode == 0, f"flyx score CLI ({tag}) exits 0", f"rc={res.returncode} stderr={res.stderr}")
             if res.returncode == 0:
                 cli_json = json.loads(res.stdout)
