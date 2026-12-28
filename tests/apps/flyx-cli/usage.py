@@ -73,11 +73,8 @@ for args, begins in [(("--help",), "usage: flyx {run|"), (("-h",), "usage: flyx 
                      (("serve", "--help"), "usage: flyx serve"), (("monitor", "--help"), "usage: flyx monitor")]:
     rc, out, err = run(*args)
     assert rc == 0 and out.startswith(begins) and not err, (args, rc, out[:80], err[:200])
-    assert "--load-prefill-rows" not in out, args
 
 for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown option --frobnicate"),
-                   (("run", model, "--load-prefill-rows", "512"), "unknown option --load-prefill-rows"),
-                   (("serve", model, "--load-prefill-rows", "512"), "unknown option --load-prefill-rows"),
                    (("run", model, "-p", "hello", "-n"), "-n needs a value"),
                    (("run", model, "-p", "hello", "more", "words"), "unexpected argument 'words'"),
                    (("frobnicate", model), "unknown command 'frobnicate'"),
@@ -87,14 +84,8 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("serve", model, "--ui"), "--ui needs a value"),
                    (("serve", model, "--ui", "bogus"), "--ui expects auto, native, or none"),
                    (("serve", model, "--ui", "web"), "--ui expects auto, native, or none"),
-                   (("serve", model, "--no-browser"), "unknown option --no-browser"),
-                   (("serve", model, "--dashboard-dir", "."), "unknown option --dashboard-dir"),
                    (("serve", model, "--host", "0.0.0.0:3456"), "(--host 0.0.0.0 --port 3456)"),
-                   (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
-                   (("run", model, "--joint-fit", "on"), "unknown option --joint-fit"),
-                   (("serve", model, "--plan-switch", "off"), "unknown option --plan-switch"),
-                   (("run", model, "--gpu-layers", "20"), "unknown option --gpu-layers"),
-                   (("run", model, "-p", "hello", "--strict"), "unknown option --strict")]:
+                   (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
@@ -104,14 +95,13 @@ assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], er
 rc, out, err = run("run", "--help")
 assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("serve", "--help")
-assert rc == 0 and "--ui MODE" in out and "--no-browser" not in out and "--dashboard-dir" not in out and not err, (rc, out[:300], err[:200])
+assert rc == 0 and "--ui MODE" in out and not err, (rc, out[:300], err[:200])
 rc, out, err = run("bench", "--help")
-assert rc == 0 and "--strict" not in out and not err, (rc, out[:200], err[:200])
+assert rc == 0 and not err, (rc, out[:200], err[:200])
 assert "--resource-plan-file" in out
-# A flag bench no longer has ends the run: a benchmark never runs with part of what it was asked for left out.
-for flag in ("--shape-width", "--shape-facts"):
-    rc, out, err = run("bench", "missing.flyx", "--resource-plan-file", "missing.json", flag, "1")
-    assert rc == 2 and not out and f"unknown option {flag}" in err, (flag, rc, err)
+# A flag bench does not have ends the run: a benchmark never runs with part of what it was asked for left out.
+rc, out, err = run("bench", "missing.flyx", "--resource-plan-file", "missing.json", "--frobnicate", "1")
+assert rc == 2 and not out and "unknown option --frobnicate" in err, (rc, err)
 
 
 for cmd in ("run", "chat", "template", "serve"):

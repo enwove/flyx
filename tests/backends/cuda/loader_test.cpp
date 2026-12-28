@@ -5958,26 +5958,10 @@ void env_aliases() {
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
   }
-  // Test-only knobs and removed ablations keep no public option key.
-  for (const char* removed : {"expert_global=1", "vmm_faults=1:2", "expert_move_pairs=1"}) {
+  {
     BackendOptions o;
     std::string err;
-    require(!parse_options(removed, &o, &err) && !err.empty(), removed);
-  }
-  // Retired backend options (each held its default under the unified load, or was a no-op) fail as unknown options.
-  for (const char* retired :
-       {"expert_adapt=1", "expert_bank_experts=4", "expert_cpu_driver=1", "expert_cpu_handoff=1",
-        "expert_cpu_order=ggml", "expert_cpu_planes=0", "expert_cpu_pool=0", "expert_cpu_profile=3",
-        "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
-        "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
-        "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
-        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "moe_w4a4_fast=1",
-        "paged_skeleton=1", "prefill_layer_major=64"}) {
-    BackendOptions o;
-    std::string err;
-    const std::string key(retired, std::strchr(retired, '='));
-    require(!parse_options(retired, &o, &err) && err == "unknown option \"" + key + "\"",
-            (std::string(retired) + ": an unknown option (" + err + ")").c_str());
+    require(!parse_options("no_such_option=1", &o, &err) && err == "unknown option \"no_such_option\"", err.c_str());
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.

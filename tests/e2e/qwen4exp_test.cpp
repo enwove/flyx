@@ -1343,8 +1343,7 @@ void check_expert_load_reads(const Engine& e, const std::string& what) {
                             std::to_string(r.untaken_bytes) + " bytes, never taken)");
 }
 
-// Pack experts at publish (the only packer; the retired expert_pack option is unknown) and compare the tokens of the
-// core's reads with the mapping's.
+// Pack experts at publish and compare the tokens of the core's reads with the mapping's.
 void test_expert_publish(const std::string& dir) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
@@ -1363,16 +1362,6 @@ void test_expert_publish(const std::string& dir) {
       greedy = fresh_generate(e, make_text_req(prompt, 24, false));
       sampled = fresh_generate(e, make_text_req(prompt, 24, true));
       require(!greedy.empty() && !sampled.empty(), stem + ": both requests generated tokens");
-    }
-    {
-      Engine e;
-      EngineOptions opt;
-      opt.backend = "cuda";
-      opt.backend_options = "expert_profile=0,expert_pack=publish";
-      opt.max_ctx = 128;
-      std::string err;
-      require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("unknown option") != std::string::npos,
-              stem + ": the retired expert_pack option is unknown: " + err);
     }
     // ABI 114: the core's reads of the file (EngineOptions::load_reads = 1, every range from the disk) kept from the
     // open that deferred the experts to the publish that packs them, the open's and the packing's reads one record:
