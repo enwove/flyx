@@ -49,7 +49,7 @@ class RoundReads {
     save_per_byte = std::max(0.0, 1.0 / mapped - 1.0 / hbm);
     search_save_per_byte = 1.0 / std::max(sp_.mapped_read_bytes_per_ms(), 1.0) - 1.0 / hbm;
     // The output head has no path off the device but its read in place, which a round's GEMV reads at the backend's
-    // measured dense rate where it gave one (the rate price_decode_round charges it at).
+    // measured dense rate where it gave one (the rate price_layout_round charges it at).
     head_save_per_byte = save_per_byte;
     if (sp_.dense_host_read_bytes_per_ms > 0.0) {
       head_save_per_byte = std::max(0.0, 1.0 / sp_.dense_host_read_bytes_per_ms - 1.0 / hbm);

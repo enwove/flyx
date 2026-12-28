@@ -246,7 +246,7 @@ class RoundPrice {
 
 }  // namespace
 
-double price_decode_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked) {
+double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked) {
   return RoundPrice(t, d, walked).total_ms();
 }
 

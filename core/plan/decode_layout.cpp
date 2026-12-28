@@ -96,7 +96,7 @@ DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache&
   state_plan(t, d, &walked, &c.plan);
   if (!c.plan.ok) return c;
   if (t.problem.req.speeds && t.problem.req.speeds->valid())
-    c.plan.exec_ms = c.plan.total_cost_ms = price_decode_round(t, d, walked);
+    c.plan.exec_ms = c.plan.total_cost_ms = price_layout_round(t, d, walked);
   c.plan.object_locations.reserve(t.objects());
   for (size_t id = 0; id < t.objects(); ++id) c.plan.object_locations.push_back(d.location(int(id)));
   c.plan.walk_plan = std::move(d.walk);

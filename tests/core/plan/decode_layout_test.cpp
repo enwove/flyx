@@ -249,7 +249,7 @@ void price_follows_the_placement() {
   Solve s(0);
   DecodeDraft d = s.with_weights();
   place_host_copies(s.task(), &d);
-  const auto price = [&](const DecodeDraft& at) { return price_decode_round(s.task(), at, s.task().walk(at.walk)); };
+  const auto price = [&](const DecodeDraft& at) { return price_layout_round(s.task(), at, s.task().walk(at.walk)); };
   const double held = price(d);
   DecodeDraft read = d;
   read.place(s.x.dense[0], ObjectLocation::host_read, false);

@@ -13,7 +13,7 @@
 //   which layers' expert caches the answers so far left confirm_expert_caches     decode_host_copies.cpp
 //   which cold experts the CPU computes                 place_cold_experts        decode_cold_experts.cpp
 //   which residents keep a host copy too                keep_host_mirrors         decode_host_copies.cpp
-//   what a round then costs                             price_decode_round        decode_round_price.cpp
+//   what a round then costs                             price_layout_round        decode_round_price.cpp
 //
 // solve_decode_candidate runs them for one variant (K/V mode, dense paths) under one set of budgets.
 // DecodeLayoutSolver (decode_search.cpp) compares the variants.  Nothing here reads a cache or live state, so a solve
@@ -191,7 +191,7 @@ void place_dense_paths(const DecodeTask& t, DecodeDraft* d);
 void confirm_expert_caches(const DecodeTask& t, DecodeDraft* d);
 void place_cold_experts(const DecodeTask& t, DecodeDraft* d);
 WalkResult keep_host_mirrors(const DecodeTask& t, DecodeDraft* d);  // the finished layout's walk
-double price_decode_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked);
+double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked);
 
 // Object `o` as dense_offload.h prices its paths.
 DenseOffloadObject dense_offload_object(const DecodeTask& t, const DecodeDraft& d,
