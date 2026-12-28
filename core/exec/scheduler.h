@@ -267,7 +267,7 @@ class Scheduler {
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;  // kept across idle unload for count_tokens()
   std::atomic<bool> has_vision_{false};
   // The engine's round prices the batches are planned by (UnifiedPlanner::plan_batches), as of the engine's
-  // round_prices_epoch() (a move of the drafters' layout installs others).
+  // round_prices_epoch() (a move to another decode layout installs others).
   plan::BatchCostModel batch_cost_;
   uint64_t batch_cost_epoch_ = 0;
   void build_batch_cost();

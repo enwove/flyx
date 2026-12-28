@@ -439,6 +439,9 @@ class Generation {
   bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
   // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
   bool require_decode_home(const char* fallback_err = nullptr);
+  // The decode home after a prompt's passes.  The rows they added are told the planner first
+  // (UnifiedPlanner::prompt_passed): the weighings count them beside the layout they displaced.
+  bool home_after_prompt();
   bool prepare_score_chunk(int begin, int end, const char* unified_err,
                            std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                            int* chunk_rows);
@@ -565,11 +568,11 @@ class Generation {
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
   // After each round's tokens: the reply's first output, once shown, is told the planner
-  // (UnifiedPlanner::note_first_shown); a layout move that waited for it (MoveTiming::once_shown) is weighed again at a
-  // decode home of its own, asked for here once the reply decodes alone.
+  // (UnifiedPlanner::note_first_shown); a layout move or a preparation that waited for it (plan::HomeAsk::once_shown)
+  // is weighed again at a decode home of its own, asked for here once the reply decodes alone.
   void note_shown();
   bool shown_noted_ = false;
-  bool move_waits_ = false;        // for the first output to be shown
+  bool move_waits_ = false;        // a move, or the layouts' preparation, for the first output to be shown
   bool rehome_for_move_ = false;   // the replan due is for that weighing alone
   // This prompt's pass ran on the bound decode layout (unified_bound_prefill_pass): nothing was solved or published for
   // it, and the decode home after it keeps that layout where it still serves the rounds (ensure_decode_home).

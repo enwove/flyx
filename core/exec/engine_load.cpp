@@ -935,7 +935,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   forget_decode_budgets();
   *work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
   // On the whole decode budget, whatever room a layout entered before leaves a prompt pass.
-  unified_planner_.whole_budget_round(plan::reply_class(*work)).stamp(work);
+  unified_planner_.whole_budget_round().stamp(work);
   const exec::LoopContext loop = make_unified_loop_context();
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);

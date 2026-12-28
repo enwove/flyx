@@ -11,6 +11,11 @@
 
 namespace flyx {
 
+bool Generation::home_after_prompt() {
+  if (unified_active_) e_->unified_planner().prompt_passed(n_ - result_.usage.reused_tokens);
+  return require_decode_home();
+}
+
 bool Generation::prepare_score_chunk(int begin, int end, const char* unified_err,
                                      std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                                      int* chunk_rows) {

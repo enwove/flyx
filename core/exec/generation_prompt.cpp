@@ -206,7 +206,7 @@ bool Generation::settle_after_prompt() {
   const int new_rows = n_ - result_.usage.reused_tokens;
   if (unified_active_ && new_rows > 0)
     e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-  return require_decode_home();
+  return home_after_prompt();
 }
 
 bool Generation::finish_prefill() {
@@ -220,7 +220,7 @@ bool Generation::finish_prefill() {
     // The checkpoint copies the prompt's K/V and ShortConv state, which the paged prefill released
     // per visit: publish the decode plan (resident pins filled from the write-backs) first. A fully
     // reused prompt ran no prefill (its pins are already resident with the live state).
-    if (result_.usage.reused_tokens < n_ && !require_decode_home()) return false;
+    if (result_.usage.reused_tokens < n_ && !home_after_prompt()) return false;
     bool ckpt_oom = false;
     if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
