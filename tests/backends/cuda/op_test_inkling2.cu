@@ -9747,9 +9747,11 @@ void test_moe_prompt_fast() {
 
   // The fused tensor-core router of 129 to 512 experts (the 32-row k_moe_route_pass<256> at R=257 and the
   // 64-row k_moe_route_pass256_x64 at R=520; k_moe_route_pass<512> at 384 and 512 experts) against the bf16 GEMM then
-  // moe_route (k_moe_route_512), and against float64: the GEMM's logits against float64 sums of the same bf16 values,
-  // and the routing of those float32 logits against ops::moe_route on them.
-  for (const auto [RR, ER] : {std::pair{257, 256}, std::pair{520, 256}, std::pair{257, 384}, std::pair{520, 512}}) {
+  // moe_route (k_moe_route_512), their bits, a pass of 520 rows also against two of 260 (on the 32-row block), and
+  // against float64: the GEMM's logits against float64 sums of the same bf16 values, and the routing of those float32
+  // logits against ops::moe_route on them.
+  for (const auto [RR, ER] : {std::pair{257, 256}, std::pair{520, 256}, std::pair{520, 200}, std::pair{257, 384},
+                              std::pair{520, 512}}) {
     const int KR = 2048, topkR = 8;
     seed("moe_route_pass256", RR, ER, KR, topkR);
     Vec xr = randv(size_t(RR) * KR, 0.4), wr = randv(size_t(ER) * KR, 0.2);
@@ -9800,8 +9802,20 @@ void test_moe_prompt_fast() {
                     sig ? "sigmoid" : "softmax");
         ++g_fail;
       }
-      expect("moe_route_pass256 " + rtag + (sig ? " sigmoid" : " softmax") + " weights vs gemm+route", wf, wr_ref,
-             1e-5);
+      expect_bits("moe_route_pass256 " + rtag + (sig ? " sigmoid" : " softmax") + " weights vs gemm+route", wf,
+                  wr_ref);
+      if (RR == 520) {
+        constexpr int kCut = 260;
+        bool cut_ran = true;
+        for (int r0 = 0; r0 < RR; r0 += kCut)
+          cut_ran &= moe_route_pass256(dxr + size_t(r0) * KR, KR, rw, kCut, ER, KR, topkR, nullptr, sig, true, 1e-20f,
+                                       1.f, d_idx_r + size_t(r0) * topkR, d_w_r + size_t(r0) * topkR, LR);
+        const bool same = cut_ran && down_i(d_idx_r, size_t(RR) * topkR) == idx_f &&
+                          bits_equal(down(d_w_r, size_t(RR) * topkR), wf);
+        std::printf("  %-4s moe_route_pass256 %s %s: one pass = two of %d rows\n", same ? "ok" : "FAIL", rtag.c_str(),
+                    sig ? "sigmoid" : "softmax", kCut);
+        g_fail += !same;
+      }
       // float64 routing of the same float32 logits (ops::moe_route's probabilities): the experts chosen best first, up
       // to ties within float32's rounding of the probabilities (a sigmoid's near 1 hold few bits), and their weights:
       // the chosen experts' float64 probabilities normalized
