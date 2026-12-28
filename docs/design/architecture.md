@@ -15,8 +15,9 @@ core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
-  plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets,
-                      the settings a load leaves open (auto_config.h)
+  plan/               Unified placement and pass selection (unified_planner.cpp), the steady decode layout's stages
+                      (decode_layout.h), residency solver, memory budgets, the settings a load leaves open
+                      (auto_config.h)
   session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
   exec/               Engine load/unload and its parts (committed_sessions, round_prices, host_keep_monitor,
                       placement_options), unified Request pipeline (request.h), Generation state machine,
