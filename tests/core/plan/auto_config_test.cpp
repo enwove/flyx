@@ -274,10 +274,14 @@ void test_prompt_mxfp8() {
         "e4m3 attention's records say nothing of MXFP8 experts");
   const KvSetup own{KvFormat::binary16, false};
   const PrecisionVerdict nano = prompt_mxfp8_precision(kA, kNano, own, own, 262144);
-  check(nano.allowed && nano.why.find("KL 0.0022 on code") != std::string::npos &&
-            !prompt_mxfp8_precision(kD, kNano, own, own, 262144).allowed &&
-            !prompt_mxfp8_precision(kA, kNano, kFp8, own, 262144).allowed,
+  check(nano.allowed && nano.why.find("KL 0.0023 on code") != std::string::npos &&
+            !prompt_mxfp8_precision(kD, kNano, own, own, 262144).allowed,
         "Mistral 5 Nano's records: MXFP8 experts over its own binary16 K/V, aggressive only");
+  const PrecisionVerdict nano_fp8 = prompt_mxfp8_precision(kA, kNano, kFp8, own, 262144);
+  check(nano_fp8.allowed && nano_fp8.why.find("KL 0.0030 on code") != std::string::npos &&
+            prompt_e4m3_precision(kA, kNano, kFp8, own, 262144).allowed &&
+            !prompt_mxfp8_precision(kD, kNano, kFp8, own, 262144).allowed,
+        "and over FP8 K/V");
 }
 
 void test_setups() {
@@ -312,6 +316,14 @@ void test_setups() {
   f.kv = KvFormat::nvfp4;
   check(names(load_setups(f, kBoth)) == "NVFP4 K/V | FP8 K/V? | binary16 K/V?",
         "a model that starts from 4-bit K/V: the finer formats where it does not open");
+  f = facts(AutoLevel::kAggressive);
+  f.kv = KvFormat::binary16;
+  f.model = kNano;
+  f.copy_allowed = false;
+  check(names(load_setups(f)) == "binary16 K/V | FP8 K/V",
+        "Mistral 5 Nano, whose own K/V are binary16, aggressive: FP8, by its records");
+  f.level = AutoLevel::kDefault;
+  check(names(load_setups(f)) == "binary16 K/V", "and default: FP8 not verified");
   f = facts();
   f.draft_trees = true;
   f.kv_given = true;
@@ -360,6 +372,34 @@ LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, Setup
     else if (search.undecided()) search.refuse(SetupSearch::Refusal::kLoad, "another setup is tried");
   }
   return {};
+}
+
+// FP8 K/V in place of a model's own binary16: cheaper prompts, taken where its rounds are no slower.
+void test_cheaper_prompts() {
+  const LoadSetup own{{KvFormat::binary16, false}}, fp8{kFp8};
+  const auto search = [](AutoLevel level, double loss) {
+    SetupFacts f = facts(level);
+    f.kv = KvFormat::binary16;
+    f.copy_allowed = false;
+    return SetupSearch(load_setups(f, std::vector<PrecisionRecord>{{kModel, kFp8, loss, 0, kFull, kFull, "code"}}), f.ctx);
+  };
+  const auto kA = AutoLevel::kAggressive;
+  const SetupQuote base = quote(kFull, 10, 12, false);
+  SetupSearch same = search(kA, 0.003);
+  check(walk(same, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == fp8, "rounds as fast: FP8");
+  SetupSearch slower = search(kA, 0.003);
+  check(walk(slower, {{own, base}, {fp8, quote(kFull, 10, 12.1, false)}}) == own, "rounds slower: the model's own");
+  SetupSearch shorter = search(kA, 0.003);
+  check(walk(shorter, {{own, base}, {fp8, quote(kFull / 2, 9, 11, false)}}) == own, "a shorter context: the model's own");
+  SetupSearch lossy = search(kA, 0.02);
+  check(walk(lossy, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == own, "a loss past 0.01: faster rounds alone");
+  SetupSearch by_default = search(AutoLevel::kDefault, 0.003);
+  check(walk(by_default, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == own, "default: faster rounds alone");
+  SetupFacts qwen = facts(kA);
+  qwen.model = kQwen38;
+  const auto options = load_setups(qwen);
+  check(std::none_of(options.begin(), options.end(), [](const SetupOption& o) { return o.cheaper_prompts; }),
+        "a model whose own K/V are FP8: no setup is taken for its prompts");
 }
 
 void test_search() {
@@ -1226,6 +1266,7 @@ int main() {
   test_prompt_e4m3();
   test_prompt_mxfp8();
   test_setups();
+  test_cheaper_prompts();
   test_search();
   test_block_drafters();
   test_unmeasured_beside_mtp_layer();

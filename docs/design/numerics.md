@@ -444,14 +444,16 @@ experts with 8-bit inputs, so the KL is what e4m3 adds (reference ppl: code 2.37
 
 Its prompt passes' experts may also take MXFP8 inputs (`moe_pass_mxfp8`, sm_120), against the same reference on an RTX
 5090 (driver 595.112.13; `kld --start 236000 --tokens 8192 --ctx 262144` with `--kv 16` or `fp8` and the options
-below; reference ppl: code 2.3789, prose 6.1764):
+below; reference ppl: code 2.3789, prose 6.1764, under FP8 and the control 6.1749):
 
 | Setting | Code: KL mean, p99, same top-1, ppl | Prose: the same |
 |---|---|---|
 | binary16, `flash_fp8` | 0.00193, 0.01931, 98.84%, 2.3802 | 0.00170, 0.01421, 97.89%, 6.1704 |
-| binary16, `flash_fp8`, `moe_pass_mxfp8` | 0.00223, 0.02188, 98.63%, 2.3792 | 0.00179, 0.01406, 97.73%, 6.1735 |
-| FP8, `flash_fp8` | 0.00262, 0.02869, 98.55%, 2.3811 | — |
-| FP8, `flash_fp8`, `moe_pass_mxfp8` | 0.00300, 0.03168, 98.36%, 2.3793 | — |
+| binary16, `flash_fp8`, `moe_pass_mxfp8` | 0.00232, 0.02604, 98.60%, 2.3790 | 0.00179, 0.01406, 97.73%, 6.1735 |
+| FP8 | 0.00280, 0.03055, 98.51%, 2.3776 | 0.00188, 0.01456, 97.75%, 6.1740 |
+| FP8, `flash_fp8` | 0.00262, 0.02869, 98.55%, 2.3811 | 0.00186, 0.01442, 97.78%, 6.1705 |
+| FP8, `flash_fp8`, `moe_pass_mxfp8` | 0.00299, 0.03183, 98.43%, 2.3814 | 0.00199, 0.01558, 97.78%, 6.1780 |
+| control: the reference with its experts' sums in another order (`moe_mmq=0`) | 0.00192, 0.02069, 98.79%, 2.3779 | 0.00160, 0.01314, 97.99%, 6.1767 |
 
 MXFP8 inputs add 0.0004 at most. On the same RTX 5090 and driver, the expert GEMMs of the code prompt (260,000 tokens,
 896 launches) take 2.31 s on them and 3.57 s on 8-bit inputs, one kernel trace (`libflyx-trace`, `docs/testing.md`) of

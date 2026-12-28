@@ -53,8 +53,15 @@ constexpr PrecisionRecord kRecords[] = {
     {kMistral5Nano, {KvFormat::binary16, false}, 0.00224, 0, 244192, 0, "code", true},
     {kMistral5Nano, {KvFormat::binary16, false}, 0.00172, 0, 244192, 0, "prose", true},
     // ... and its prompt passes' experts on MXFP8 inputs beside them.
-    {kMistral5Nano, {KvFormat::binary16, false}, 0.00223, 0, 244192, 0, "code", true, true},
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00232, 0, 244192, 0, "code", true, true},
     {kMistral5Nano, {KvFormat::binary16, false}, 0.00179, 0, 244192, 0, "prose", true, true},
+    // ... and over FP8 K/V, against the same reference.
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00280, 0, 244192, 0, "code"},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00188, 0, 244192, 0, "prose"},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00262, 0, 244192, 0, "code", true},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00186, 0, 244192, 0, "prose", true},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00299, 0, 244192, 0, "code", true, true},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00199, 0, 244192, 0, "prose", true, true},
 };
 
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
@@ -245,12 +252,19 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
   if (!facts.kv_given && facts.kv != KvFormat::binary16) add({KvFormat::binary16, false}, true, "");
   if (facts.copy_allowed) add_measured({facts.kv, true});
   if (!facts.kv_given && facts.kv != KvFormat::nvfp4 && !facts.copy_named) {
+    if (facts.kv == KvFormat::binary16) add_measured({KvFormat::fp8, false});
     add_measured({KvFormat::nvfp4, false});
     if (facts.copy_allowed) add_measured({KvFormat::nvfp4, true});
   }
   std::stable_sort(lossy.begin(), lossy.end(),
                    [](const auto& a, const auto& b) { return a.first.loss < b.first.loss; });
-  for (const auto& [verdict, kv] : lossy) add(kv, false, verdict.why);
+  for (const auto& [verdict, kv] : lossy) {
+    const size_t first = out.size();
+    add(kv, false, verdict.why);
+    const bool fp8_for_binary16 = facts.kv == KvFormat::binary16 && kv == KvSetup{KvFormat::fp8, false};
+    if (facts.level == AutoLevel::kAggressive && fp8_for_binary16 && verdict.loss <= kDefaultMostKl)
+      for (size_t i = first; i < out.size(); ++i) out[i].cheaper_prompts = true;
+  }
   return out;
 }
 
@@ -314,7 +328,7 @@ bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   // one that leaves them out too is not taken for its rounds.
   if (!l.block_drafters && holds_all(best.quote)) return false;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
-  return ms > 0 && ms < least * (1 - kFasterRound);
+  return ms > 0 && (ms < least * (1 - kFasterRound) || (options_[later.option].cheaper_prompts && ms <= least));
 }
 
 bool SetupSearch::twin_next() const {
