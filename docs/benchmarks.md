@@ -312,24 +312,24 @@ It was not measured on an RTX 3090.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 26 s, 167 tok/s | 18 s, 161 tok/s | 157 s, 77 tok/s | - | **13 s, 225 tok/s** |
-| RTX 4090 (24 GB) | 37 s, 99 tok/s | **28 s, 101 tok/s** | 191 s, 54 tok/s | - | - |
-| RTX 5080 (16 GB) | 46 s, 63 tok/s | 33 s, 62 tok/s | 287 s, 40 tok/s | - | **24 s, 195 tok/s** |
+| RTX 5090 (32 GB) | 23 s, 163 tok/s | 13 s, 171 tok/s | 158 s, 86 tok/s | - | **13 s, 249 tok/s** |
+| RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
+| RTX 5080 (16 GB) | 42 s, 61 tok/s | 24 s, 64 tok/s | 338 s, 36 tok/s | - | **25 s, 98 tok/s** |
 
 <details>
 <summary>The llama.cpp and Basalt commands</summary>
 
 ```sh
 # llama.cpp, RTX 5090
-llama-server -c 262144 -np 1 -fa on --jinja -t 15 -tb 15 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 13 -tb 13 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --moe-cache-fit
 
 # llama.cpp, RTX 4090
-llama-server -c 262144 -np 1 -fa on --jinja -t 11 -tb 11 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 14 -tb 14 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 5080
-llama-server -c 262144 -np 1 -fa on --jinja -t 24 -tb 24 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server -c 262144 -np 1 -fa on --jinja -t 14 -tb 14 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # Basalt, RTX 5090 and RTX 5080
@@ -342,8 +342,8 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 
 Rented Linux machines with one GPU each, one request at a time, 27 December 2026. For each GPU, flyx, llama.cpp, Basalt
 and SGLang's Gemma 4 on the RTX 4090 and RTX 3090 ran on the one machine below; SGLang's other cells ran on other
-machines of the same GPU, from 21 to 25 December. Every answer was checked for the code hidden in the middle of the
-prompt.
+machines of the same GPU, from 21 to 25 December. Mistral 5 Nano's cells, all three engines', are from 28 December, on
+machines of their own. Every answer was checked for the code hidden in the middle of the prompt.
 
 | GPU | Driver | Power limit | CPU (its container's CPU quota, rounded up) |
 |---|---|---:|---|
@@ -351,10 +351,15 @@ prompt.
 | RTX 4090 | 595.112.13 | 450 W | AMD EPYC 7542 (11) |
 | RTX 3090 | 595.112.13 | 350 W | AMD EPYC 7763 (32) |
 | RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) |
+| RTX 5090, Mistral 5 Nano | 595.112.13 | 575 W | AMD EPYC 7543 (13) |
+| RTX 4090, Mistral 5 Nano | 595.112.13 | 450 W | AMD EPYC 75F3 (14) |
+| RTX 5080, Mistral 5 Nano | 580.65.06 | 325 W | AMD Ryzen Threadripper PRO 5955WX (14) |
 
 - **flyx**: built as its release package is, with CUDA 13.5.79, from the branch that main took as `0b1d1c253`, before
-  its last rebase. The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090 and
-  RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
+  its last rebase; Mistral 5 Nano's cells from `a272afc09`, each the median of three runs, as Basalt's there are
+  (llama.cpp's: the mean of two). The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090,
+  RTX 3090 and RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their
+  MTP layers).
 - **llama.cpp**: commit `a7309679f`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
   above.
 - **SGLang**: Gemma 4 on the RTX 4090 and RTX 3090 with main at `ee997eeec2`; the other cells with v1.0.1, its Docker
@@ -431,10 +436,7 @@ What flyx's `--auto` took (`--auto aggressive` the same, but where a row names i
 | Muse Glimmer 1.5 30B | all | NVFP4 | DFlash2, with draft trees |
 | | RTX 5090, RTX 4090, RTX 5080, `--auto aggressive` | NVFP4, prompt attention in e4m3 | DFlash2, with draft trees |
 | Mistral 5 Nano | all | binary16 | MTP |
-| | all, `--auto aggressive` | binary16, the prompt's index scores in e4m3 | MTP |
-
-These are the choices of the build above. On the RTX 5090 this repository's `--auto aggressive` takes FP8 K/V for
-Mistral 5 Nano, and the prompt's expert inputs in MXFP8 too; the cells here were not measured with them.
+| | all, `--auto aggressive` | FP8, the prompt's index scores in e4m3; on the RTX 5090 and RTX 5080 also the prompt's expert inputs in MXFP8 | MTP |
 
 The fastest settings found for the others, and the next one behind them. The settings were compared, and the "Next"
 times measured, from 21 to 25 December on other machines of the same GPUs, with llama.cpp `ca717f3`, SGLang v1.0.1 and
