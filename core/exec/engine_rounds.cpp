@@ -78,6 +78,7 @@ void Engine::begin_round_prices(int context) {
 void Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan,
                                       const interfaces::ResourceManifest& manifest) {
   begin_round_prices(plan::kLayoutPriceContext);
+  prices_.timed.assign(prices_.ms.size(), true);
   install_round_prices(unified_planner_.price_published_layouts(layout_rounds(), decode_plan, manifest, prices_.at,
                                                                 plan_allocator_.expert_cache_live_layers()));
   if (opt_.verbose) {
@@ -133,9 +134,8 @@ plan::LayoutRounds Engine::layout_rounds() const {
 
 void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
   prices_.ms = p.ms;
-  prices_.timed.assign(p.ms.size(), true);
   prices_.lookup_ms = p.lookup_ms;
-  prices_.finish(plans_, /*strict=*/true);
+  prices_.finish(plans_, /*strict=*/true, opt_.learn_costs);
   round_prices_epoch_.fetch_add(1);
 }
 
@@ -172,18 +172,11 @@ std::string Engine::workload_text() const {
   return text;
 }
 
-plan::MoveTiming Engine::weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
-                                              const plan::ReplyObjective& objective, bool first_output_shown,
-                                              int given) {
-  const plan::DecodeHomeChoice c =
-      unified_planner_.weigh_decode_layouts({.budget = budget,
-                                             .request = request,
-                                             .rounds = [this] { return layout_rounds(); },
-                                             .prices_at = prices_.at,
-                                             .cache_layers = plan_allocator_.expert_cache_live_layers(),
-                                             .objective = objective,
-                                             .first_output_shown = first_output_shown,
-                                             .given = given});
+plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
+  home.rounds = [this] { return layout_rounds(); };
+  home.prices_at = prices_.at;
+  home.cache_layers = plan_allocator_.expert_cache_live_layers();
+  const plan::DecodeHomeChoice c = unified_planner_.weigh_decode_layouts(home);
   if (opt_.verbose) log_decode_home(c);
   if (c.taken) bump_decode_state_epoch();  // the layouts are solved for another count of sessions
   if (c.install) install_round_prices(*c.install);
@@ -218,11 +211,11 @@ void Engine::log_decode_home(const plan::DecodeHomeChoice& c) const {
               s->move_ms, s->ahead, when(s->timing));
   if (c.taken) log_layouts_taken(*c.taken);
   if (const auto& d = c.drafters)
-    log::info("flyx: decode layout for %s rounds (%.1f tokens/s, %.2fx its prices), else for %s rounds (%.1f tokens/s, "
-              "%.2fx): lost %.1f of a %.1f ms %s, %.0f tokens ahead%s",
-              rounds_name(d->from_class), 1000.0 * d->rate, d->factor, rounds_name(d->to_class), 1000.0 * d->other,
-              d->other_factor, d->lost_ms, d->move_ms, d->trial ? "trial there" : "move", d->ahead,
-              when(d->timing));
+    log::info("flyx: decode layout for %s rounds (%.1f tokens/s, %.1f by its prices), else for %s rounds (%.1f "
+              "tokens/s, %.1f by its prices): lost %.1f of a %.1f ms %s, %.0f tokens ahead%s",
+              rounds_name(d->from_class), 1000.0 * d->rate, 1000.0 * d->priced, rounds_name(d->to_class),
+              1000.0 * d->other, 1000.0 * d->other_priced, d->lost_ms, d->move_ms, d->trial ? "trial there" : "move",
+              d->ahead, when(d->timing));
 }
 
 void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {
@@ -286,7 +279,7 @@ bool Engine::time_load_rounds(std::string* err) {
   // stand-in passes on its own status.  Nothing more runs on such a device.
   if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts).
-  prices_.finish(plans_, /*strict=*/false);
+  prices_.finish(plans_, /*strict=*/false, opt_.learn_costs);
   return true;
 }
 

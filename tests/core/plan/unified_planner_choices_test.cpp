@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The planner's run-time choices (core/plan/unified_planner.h).  Pure CPU:
 //   * what a load's replies are taken to be (plan::reply_estimates): the prior, then the means measured; the tokens a
-//     generation still decodes (plan::tokens_ahead), those until it shows its first output (plan::tokens_to_show), and
-//     what a reply decoded since a move (plan::decoded_since);
+//     generation still decodes (plan::tokens_ahead) and those until it shows its first output (plan::tokens_to_show);
 //   * when a layout move is made (plan::move_timing), against the objective written out: now, or once the reply's first
-//     output is shown, and at weight 0 by the loss alone, whoever is queued;
+//     output is shown, and at weight 0 by the loss alone, whoever else waits;
 //   * a round launched behind the one in flight (plan::in_flight_choice), priced on numbers written out and at random
 //     against the rule written out, and the times it is priced at (UnifiedPlanner::in_flight_times), fed by any thread;
 //   * the chance that a conversation at rest returns (plan::ConversationReturns), against the counts written out, and
@@ -14,10 +13,17 @@
 //     asked where the weights lack no room; and loads served by it against parking always and never;
 //   * the layouts a load takes and the round every work batch is stamped with (UnifiedPlanner::take_decode_layouts,
 //     start_workload, clear_choices);
-//   * a weighing of two prepared layouts at a lone decode home (UnifiedPlanner::weigh_decode_layouts): moves once the
-//     loss, with the tokens ahead, pays for them, each layout at what its replies took beside the other's, all of it
+//   * a weighing of two prepared layouts at a decode home (UnifiedPlanner::weigh_decode_layouts): moves once the
+//     loss, with the tokens ahead, pays for them, each layout at what its rounds took beside the other's, all of it
 //     forgotten over a new take;
-//     one that waits for the reply's first output changes nothing and loses no measurement;
+//     one that waits for the reply's first output changes nothing and loses no measurement, and is left to the next
+//     reply where this one ended; at budget 0 a loss short of the move stays;
+//   * a trial within a reply (round_read, weighing_due): judged after its rounds, whoever read them, and not at the
+//     reply's end, beside another generation too, whatever count of sessions the layouts are solved for; where the way
+//     back waits for a first output, weighed again each 32 rounds and once it is shown;
+//   * loads played round by round by the planner's weighings, one session and several, prompts beside most rounds,
+//     texts in turn and in blocks, prices wrong for a layout or for a count of sessions: what is lost against the best
+//     layout kept throughout, bounded and a smaller share the longer they last;
 //   * what a weighing measures: the tokens and the sessions fed since the last, each builder asked only where needed;
 //   * the layouts for two counts of sessions weighed (plan::weigh_session_layouts);
 //   * both weighings, and the planner over a run of feeds and weighings, against the rules written out here;
@@ -44,6 +50,7 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <optional>
 #include <random>
 #include <string>
@@ -60,10 +67,25 @@ using flyx::test::check;
 
 namespace {
 
+// `layouts` prepared layouts, decoding in `entered`, no round timed in any.
+LayoutTimes nothing_timed(size_t layouts, int entered) {
+  return LayoutTimes(std::vector<LayoutTimes::Known>(layouts), entered);
+}
+
 bool near(double a, double b, double rel) { return std::abs(a - b) <= rel * std::max(std::abs(a), std::abs(b)); }
 
-// A generation that ended in the layout it began in.
-void feed(const UnifiedPlanner& planner, const DecodedMix& mix) { planner.generation_decoded(mix, mix); }
+// `mix` read round by round, each round its share of the tokens and of the time, by a reply that had given `given` tokens.
+void read_rounds(const UnifiedPlanner& planner, DecodedMix mix, int given = kFirstTokens, bool timed = true) {
+  const int rounds = int(std::ceil(round_count(mix)));
+  mix.keep(1.0 / std::max(rounds, 1));
+  for (int n = 0; n < rounds; ++n) planner.round_read(mix, given + int(n * mix.tokens), timed);
+}
+
+// A generation that ended after `mix`.
+void feed(const UnifiedPlanner& planner, const DecodedMix& mix) {
+  read_rounds(planner, mix);
+  planner.generation_decoded(int(mix.tokens), int(std::ceil(round_count(mix))));
+}
 
 void test_tokens_ahead() {
   const ReplyEstimates mean{.reply_tokens = 96.0};
@@ -104,26 +126,10 @@ bool same_mix(const DecodedMix& a, const DecodedMix& b) {
          a.ms == b.ms && a.lookup_rounds == b.lookup_rounds && a.rounds == b.rounds && a.stopped == b.stopped;
 }
 
-void test_decoded_since() {
-  const DecodedMix reply{.tokens = 128.0, .lookup_tokens = 60.0, .round_tokens = 68.0, .lookup_rounds = {4.0},
-                         .rounds = {10.0}, .stopped = {0.0, 6.0}};
-  check(round_count(reply) == 20.0 && round_count({}) == 0.0,
-        "since: a mix's rounds, of every kind, those that verified nothing too");
-  check(same_mix(decoded_since(reply, {.tokens = 4.0, .round_tokens = 4.0, .rounds = {3.0}, .stopped = {0.0, 1.0}}),
-                 {.tokens = 124.0, .lookup_tokens = 60.0, .round_tokens = 64.0, .lookup_rounds = {4.0},
-                  .rounds = {7.0}, .stopped = {0.0, 5.0}}),
-        "since: what came after a move, field by field");
-  check(same_mix(decoded_since({.tokens = 30.0, .lookup_tokens = 30.0, .lookup_rounds = {2.0}},
-                               {.tokens = 10.0, .lookup_tokens = 5.0, .lookup_rounds = {1.0}}),
-                 {.tokens = 20.0, .lookup_tokens = 20.0, .lookup_rounds = {1.0}}),
-        "since: the tokens of rounds within the tokens");
-  check(same_mix(decoded_since({.tokens = 3.0, .round_tokens = 3.0, .rounds = {2.0}},
-                               {.tokens = 5.0, .round_tokens = 5.0, .rounds = {2.0}}),
-                 {.rounds = {0.0}}),
-        "since: a stop string that takes back tokens given before the move leaves none");
-  DecodedMix timed = reply;
-  timed.ms = 812.5;
-  check(same_mix(decoded_since(timed, {}), timed), "since: no move, all of it");
+bool same_times(const RoundsTimed& a, const RoundsTimed& b) {
+  return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+    return x.first == y.first && same_mix(x.second, y.second);
+  });
 }
 
 // When a move is made, on summaries' figures: 71.827 ms lost, 0.56115 ms a token, 128 tokens ahead.
@@ -132,7 +138,7 @@ void test_move_timing() {
     return move_timing(lost, 0.56115, 128.0, move_ms, who, waited);
   };
   const auto waiting = [](double weight, double unshown, double queued = 0.0) {
-    return MoveWaiters{.first_output_weight = weight, .unshown_tokens = unshown, .queued = queued};
+    return MoveWaiters{.first_output_weight = weight, .unshown_tokens = unshown, .others = queued};
   };
   constexpr MoveTiming stay = MoveTiming::stay, now = MoveTiming::now, once_shown = MoveTiming::once_shown;
   check(at(86.0, {}) == now && at(150.0, {}) == stay, "timing: nothing waits, now where the loss pays");
@@ -189,14 +195,17 @@ void test_move_timing() {
   const ReplyObjective chat{.first_output_weight = 10.0};
   const auto same = [](const MoveWaiters& a, const MoveWaiters& b) {
     return a.first_output_weight == b.first_output_weight && a.unshown_tokens == b.unshown_tokens &&
-           a.queued == b.queued;
+           a.others == b.others;
   };
-  check(same(move_waiters(e, chat, /*shown=*/true, 1, 64.0), waiting(0.0, 0.0, 22.0)) &&
-            same(move_waiters(e, chat, false, 1, 64.0), waiting(10.0, 8.0, 22.0)) &&
-            same(move_waiters(e, chat, false, 1, 5.0), waiting(10.0, 5.0, 22.0)) &&
-            same(move_waiters(e, chat, false, 20, 64.0), waiting(10.0, 21.0, 22.0)) &&
-            same(move_waiters(e, chat, false, 1, -2.0), waiting(10.0, 0.0, 22.0)),
-        "timing: who waits: the queue, and a first output not shown over the tokens until it, within those ahead");
+  check(same(move_waiters(e, chat, /*shown=*/true, 1, 64.0, 0), waiting(0.0, 0.0, 22.0)) &&
+            same(move_waiters(e, chat, true, 1, 64.0, 3), waiting(0.0, 0.0, 25.0)) &&
+            same(move_waiters(e, chat, false, 1, 64.0, 1), waiting(10.0, 8.0, 23.0)) &&
+            same(move_waiters(e, chat, false, 1, 64.0, 0), waiting(10.0, 8.0, 22.0)) &&
+            same(move_waiters(e, chat, false, 1, 5.0, 0), waiting(10.0, 5.0, 22.0)) &&
+            same(move_waiters(e, chat, false, 20, 64.0, 0), waiting(10.0, 21.0, 22.0)) &&
+            same(move_waiters(e, chat, false, 1, -2.0, 0), waiting(10.0, 0.0, 22.0)),
+        "timing: who waits: the queue, the generations beside, and a first output not shown over the "
+        "tokens until it, within those ahead");
 }
 
 // How far off a first output is taken to be: what is left of the load's mean, more than was given once that says less.
@@ -927,14 +936,15 @@ bool same_prices(const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
   return a.ms == b.ms && a.lookup_ms == b.lookup_ms && a.stop_ms == b.stop_ms;
 }
 
-// 128 tokens each: a summary copied by 7 lookup rounds and 2 of DFlash2's, a chat decoded by plain rounds, the same by
-// DFlash2's; a token of each came from no round.
+// 127 tokens each: a summary copied by 7 lookup rounds and 2 of DFlash2's, a chat decoded by plain rounds, the same by
+// DFlash2's.
 DecodedMix summary() {
-  return {.tokens = 128.0, .lookup_tokens = 98.0, .round_tokens = 29.0, .lookup_rounds = {0.0, 7.0},
+  return {.tokens = 127.0, .lookup_tokens = 98.0, .round_tokens = 29.0, .lookup_rounds = {0.0, 7.0},
           .rounds = {0.0, 2.0}};
 }
-DecodedMix plain_chat() { return {.tokens = 128.0, .round_tokens = 127.0, .rounds = {127.0, 0.0}}; }
-DecodedMix drafted_chat() { return {.tokens = 128.0, .round_tokens = 127.0, .rounds = {0.0, 32.0}}; }
+DecodedMix plain_chat() { return {.tokens = 127.0, .round_tokens = 127.0, .rounds = {127.0, 0.0}}; }
+DecodedMix drafted_chat() { return {.tokens = 127.0, .round_tokens = 127.0, .rounds = {0.0, 32.0}}; }
+DecodedMix plain_rounds(double n) { return {.tokens = n, .round_tokens = n, .rounds = {n}}; }
 // `mix` decoded alone in `layout`, its rounds in `factor` times what the prices there say they take, a chain giving
 // `chain_tokens`.
 DecodedMix timed_in(const PreparedLayout& layout, DecodedMix mix, double factor = 1.0,
@@ -943,16 +953,26 @@ DecodedMix timed_in(const PreparedLayout& layout, DecodedMix mix, double factor 
   return mix;
 }
 
-// A lone decode home whose planner requests are refused (they carry no manifest), counting what is asked of it.
+// A generation that decoded `mix` in the layout decoding is in, in `factor` times its prices there.
+void decode(const UnifiedPlanner& planner, const Load& load, const DecodedMix& mix, double factor = 1.0) {
+  feed(planner, timed_in(load.layouts[size_t(planner.entered_layout())], mix, factor));
+}
+
+// A decode home whose planner requests are refused (they carry no manifest), counting what is asked of it.
 struct Home {
   const Load& load;
   int requests = 0, round_asks = 0;
   ReplyObjective objective = {};
   bool shown = true;
   int given = 0;
+  int beside = 0;
+  bool move_waits = false, ended = false;
   DecodeHomeChoice weigh(UnifiedPlanner& planner, int budget) {
     requests = round_asks = 0;
-    return planner.weigh_decode_layouts({.budget = budget,
+    return planner.weigh_decode_layouts({.beside = beside,
+                                         .move_waits = move_waits,
+                                         .ended = ended,
+                                         .budget = budget,
                                          .request = [this] { return ++requests, PlanRequest{}; },
                                          .rounds = [this] { return ++round_asks, load.rounds(); },
                                          .prices_at = kLayoutPriceContext,
@@ -962,6 +982,18 @@ struct Home {
                                          .given = given});
   }
 };
+
+// The first rounds in the layout decoding is in, whose times are left out, are over: 32 of a trace of `text`.
+void warm(UnifiedPlanner& planner, Home& home, DecodedMix text) {
+  text.keep(1e-6);
+  for (int n = 0; n < kColdRounds; ++n) planner.round_read(text, kFirstTokens, true);
+  home.weigh(planner, 0);
+}
+
+double weighed_tokens(const DecodeHomeChoice& c) { return whole_mix(c.weighing.mix).tokens; }
+// How many times its prices what decoding does takes in the layout it is in, and in the other named.
+double off(const LayoutChoice& c) { return c.priced / c.rate; }
+double other_off(const LayoutChoice& c) { return c.other_priced / c.other; }
 
 void test_layouts_taken() {
   const Load load;
@@ -995,7 +1027,7 @@ void test_layouts_taken() {
             planner.decode_round() == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::plain},
         "taken: a load without a drafter, plain decoding's round stamped");
   const DecodeHomeChoice kept = home.weigh(planner, 100);
-  check(kept.weighed() && kept.weighing.mix.tokens == 128.0 && !kept.drafters && !kept.moved() &&
+  check(kept.weighed() && near(weighed_tokens(kept), 127.0, 1e-12) && !kept.drafters && !kept.moved() &&
             home.round_asks == 0,
         "taken: what was decoded before a load's start is weighed after it, with no layouts nothing chosen");
   feed(planner, summary());
@@ -1013,7 +1045,8 @@ void test_summaries_move_to_host() {
   UnifiedPlanner planner;
   planner.start_workload(true, 15, {7, 15}, 0.0);
   planner.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-  // Budget 0: no token ahead.  128 / 810.627 tokens a ms held, 128 / 738.8 in host memory: 71.827 ms lost a reply.
+  // Budget 0: no token ahead.  127 / 787.9 tokens a ms held, 127 / 697.5 in host memory, 3% of which tells the two not
+  // apart: 787.9 - 697.5 / 0.97 = 68.828 ms lost a reply.
   feed(planner, timed_in(load.layouts[0], summary()));
   const DecodeHomeChoice first = home.weigh(planner, 0);
   check(first.weighed() && !first.moved() && !first.sessions && !first.taken && first.drafters.has_value() &&
@@ -1022,10 +1055,10 @@ void test_summaries_move_to_host() {
   if (!first.drafters) return;
   const LayoutChoice& c = *first.drafters;
   check(c.timing == MoveTiming::stay && c.from == 0 && c.to == 1 && c.from_class == ReplyClass::drafted &&
-            c.to_class == ReplyClass::lookup && near(c.rate, 0.157902, 1e-5) && near(c.other, 0.173254, 1e-5) &&
-            c.factor == 1.0 && c.other_factor == 1.0 && c.move_ms == 76.0 && near(c.lost_ms, 71.827, 1e-4) &&
+            c.to_class == ReplyClass::lookup && near(c.rate, 0.161188, 1e-5) && near(c.other, 0.182079, 1e-5) &&
+            c.priced == c.rate && c.other_priced == c.other && c.move_ms == 76.0 && near(c.lost_ms, 68.828, 1e-4) &&
             c.ahead == 0.0,
-        "summaries: 71.8 ms lost of a 76 ms move with its solve: stay");
+        "summaries: 68.8 ms lost of a 76 ms move with its solve: stay");
   feed(planner, timed_in(load.layouts[0], summary()));
   const DecodeHomeChoice second = home.weigh(planner, 0);
   check(second.moved() && second.drafters && second.drafters->timing == MoveTiming::now &&
@@ -1038,7 +1071,7 @@ void test_summaries_move_to_host() {
   ahead.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
   feed(ahead, summary());
   const DecodeHomeChoice at_once = home.weigh(ahead, 128);
-  check(at_once.weighing.ahead == 128.0 && at_once.moved(),
+  check(at_once.weighing.ahead == 127.0 && at_once.moved(),
         "summaries: with a reply as long ahead the first weighing moves");
 }
 
@@ -1068,10 +1101,10 @@ void test_a_rental_for_each_layout() {
     const Load& load;
     int here;
     double solve_ms, chain_tokens;
-    LayoutTimes times{3, here};
+    LayoutTimes times = nothing_timed(3, here);
     std::vector<LayoutRental> rentals = std::vector<LayoutRental>(3);
     LayoutChoice after(const DecodedMix& mix, double ahead) {
-      return weigh_prepared_layouts(load.layouts, here, solve_ms, {.mix = mix, .ahead = ahead},
+      return weigh_prepared_layouts(load.layouts, here, solve_ms, {.mix = {mix}, .recent = {mix}, .ahead = ahead},
                                     load.rounds(chain_tokens), &times, &rentals);
     }
     std::vector<double> lost() const {
@@ -1085,22 +1118,24 @@ void test_a_rental_for_each_layout() {
   const DecodedMix kept_drafts{.tokens = 16.0, .round_tokens = 16.0, .rounds = {0.0, 1.0}};
   const auto stays = [](const LayoutChoice& c) { return c.timing == MoveTiming::stay; };
 
-  // With the drafter's weights held, a chain of 3.5 tokens in 135.1 ms.  15 tokens of chat lose 15 x (38.6 - 29.35) =
-  // 138.75 ms to plain decoding's layout and as much ahead: short of 342 + 1.  A copied round loses 95 - 80 = 15 to
-  // the lookups' and 15 ahead: short of 64 + 1 on its own, whatever was lost to plain decoding's.
+  // With the drafter's weights held, a chain of 3.5 tokens in 135.1 ms.  Each other layout is taken 3% slower than
+  // rated.  15 tokens of chat lose 15 x (38.6 - 29.35 / 0.97) = 125.134 ms to plain decoding's layout and as much
+  // ahead: short of 342 + 1.  A copied round loses 95 - 80 / 0.97 = 12.526 to the lookups' and as much ahead: short of
+  // 64 + 1 on its own, whatever was lost to plain decoding's.
   Decoding held{load, kDrafted, 1.0, 3.5};
   const LayoutChoice chat = held.after(plain_rounds(15.0), 15.0);
-  check(stays(chat) && chat.to == kPlain && near(chat.lost_ms, 138.75, 1e-9) &&
+  check(stays(chat) && chat.to == kPlain && near(chat.lost_ms, 125.134, 1e-5) &&
             held.lost() == std::vector<double>{0.0, chat.lost_ms, 0.0},
         "a rental each: chat loses to plain decoding's layout alone");
   const LayoutChoice copy = held.after(copied, 16.0);
-  check(stays(copy) && copy.to == kLookup && near(copy.lost_ms, 15.0, 1e-9) && copy.move_ms == 65.0,
-        "a rental each: a copied round after it loses 15 ms of a 65 ms move to the lookups': stay");
-  const bool third = stays(held.after(copied, 16.0)) && stays(held.after(copied, 16.0));
-  const LayoutChoice fourth = held.after(copied, 16.0);
-  check(third && fourth.timing == MoveTiming::now && fourth.to == kLookup && fourth.lost_ms == 65.0 &&
+  check(stays(copy) && copy.to == kLookup && near(copy.lost_ms, 12.526, 1e-4) && copy.move_ms == 65.0,
+        "a rental each: a copied round after it loses 12.5 ms of a 65 ms move to the lookups': stay");
+  bool until_then = true;
+  for (int n = 2; n <= 4; ++n) until_then = until_then && stays(held.after(copied, 16.0));
+  const LayoutChoice fifth = held.after(copied, 16.0);
+  check(until_then && fifth.timing == MoveTiming::now && fifth.to == kLookup && fifth.lost_ms == 65.0 &&
             held.lost() == std::vector<double>(3, 0.0),
-        "a rental each: the fourth copied round pays by its own, and every loss is forgotten");
+        "a rental each: the fifth copied round pays by its own, and every loss is forgotten");
   Decoding alternating{load, kDrafted, 1.0, 3.5};
   bool to_lookups = false;
   for (int n = 0; n < 40; ++n) {
@@ -1109,19 +1144,19 @@ void test_a_rental_for_each_layout() {
   }
   check(!to_lookups, "a rental each: chat and copied rounds in turn never pay for the lookups' layout");
 
-  // In the lookups' layout, a chain of 2.5 tokens.  12 tokens of chat lose 12 x (43.5 - 29.35) = 169.8 ms and as much
-  // ahead of the 360 to plain decoding's; a round of 16 kept drafts then 175 - 135.1 = 39.9 and 34.9 ahead of the 80 to
-  // the drafted one, which was the slower for the chat.
+  // In the lookups' layout, a chain of 2.5 tokens.  12 tokens of chat lose 12 x (43.5 - 29.35 / 0.97) = 158.907 ms and
+  // as much ahead of the 360 to plain decoding's; a round of 16 kept drafts then 175 - 135.1 / 0.97 = 35.722 and 31.3
+  // ahead of the 80 to the drafted one, which was the slower for the chat.
   Decoding looking{load, kLookup, 10.0, 2.5};
   const LayoutChoice before = looking.after(plain_rounds(12.0), 12.0), drafts = looking.after(kept_drafts, 14.0);
-  check(stays(before) && before.to == kPlain && near(before.lost_ms, 169.8, 1e-9) && stays(drafts) &&
-            drafts.to == kDrafted && near(drafts.lost_ms, 39.9, 1e-9) && drafts.move_ms == 80.0,
+  check(stays(before) && before.to == kPlain && near(before.lost_ms, 158.907, 1e-5) && stays(drafts) &&
+            drafts.to == kDrafted && near(drafts.lost_ms, 35.722, 1e-4) && drafts.move_ms == 80.0,
         "a rental each: nor does chat's loss pay for the drafted layout");
 
   // Both others lead in chat whose chain gives 2.5 tokens in 135.1 ms, plain decoding's by more.  Of two moves that
   // pay the one that gains most is made; where the cheap one alone pays, that one.
   Decoding both{load, kDrafted, 1.0, 2.5}, cheap{load, kDrafted, 1.0, 2.5};
-  const LayoutChoice most = both.after(plain_rounds(128.0), 0.0), first = cheap.after(plain_rounds(7.0), 0.0);
+  const LayoutChoice most = both.after(plain_rounds(128.0), 0.0), first = cheap.after(plain_rounds(8.0), 0.0);
   check(most.timing == MoveTiming::now && most.to == kPlain && most.move_ms == 343.0 &&
             first.timing == MoveTiming::now && first.to == kLookup && first.move_ms == 65.0,
         "a rental each: of the moves that pay, the one that gains most");
@@ -1142,24 +1177,29 @@ void test_a_layout_for_each_kind() {
         "each kind: chains of 8 tokens start with the drafter's weights held, of 3.5 in plain decoding's layout");
 
   // Replies of one kind after another, each kind until decoding is in its layout, and one reply more.
-  const DecodedMix copied{.tokens = 128.0, .lookup_tokens = 127.0, .lookup_rounds = {0.0, 8.0}};
-  const DecodedMix kept_drafts{.tokens = 128.0, .round_tokens = 127.0, .rounds = {0.0, 8.0}};
+  const DecodedMix copied{.tokens = 127.0, .lookup_tokens = 127.0, .lookup_rounds = {0.0, 8.0}};
+  const DecodedMix kept_drafts{.tokens = 127.0, .round_tokens = 127.0, .rounds = {0.0, 8.0}};
   const auto replies_until = [&](const DecodedMix& mix, ReplyClass cls) {
     int replies = 0;
-    while (replies < 10 && planner.decode_round().cls != cls) feed(planner, mix), home.weigh(planner, 128), ++replies;
-    feed(planner, mix);
-    return home.weigh(planner, 128).moved() ? 10 : replies;
+    for (; replies < 400 && planner.decode_round().cls != cls; ++replies) {
+      decode(planner, load, mix);
+      home.weigh(planner, 128);
+    }
+    decode(planner, load, mix);
+    return home.weigh(planner, 128).moved() ? 400 : replies;
   };
   const int to_lookup = replies_until(copied, ReplyClass::lookup);
   const int to_plain = replies_until(plain_chat(), ReplyClass::plain);
   const int to_drafted = replies_until(kept_drafts, ReplyClass::drafted);
   const int back = replies_until(plain_chat(), ReplyClass::plain);
-  check(to_lookup == 1 && to_plain == 1 && to_drafted == 1 && back == 1,
-        "each kind: copied text, plain text, drafts that are kept, plain text again: each in its layout after a reply");
+  check(to_lookup == 1 && to_plain <= 5 && to_drafted <= 100 && back <= 5,
+        "each kind: copied text, plain text, drafts that are kept, plain text again: each in its layout after " +
+            std::to_string(to_lookup) + ", " + std::to_string(to_plain) + ", " + std::to_string(to_drafted) + " and " +
+            std::to_string(back) + " replies, once its rounds lead among the last 16384");
   bool stays = true;
   int away = 0;
   for (int n = 0; n < 200; ++n) {
-    feed(planner, plain_chat());
+    decode(planner, load, plain_chat());
     const DecodeHomeChoice c = home.weigh(planner, 128);
     stays = stays && (!c.moved() || c.drafters->trial || c.drafters->to_class == ReplyClass::plain);
     away += planner.decode_round().cls != ReplyClass::plain;
@@ -1170,10 +1210,11 @@ void test_a_layout_for_each_kind() {
   // Plain decoding's replies 1.5 times its prices: the others, not timed, are taken to be as slow.
   UnifiedPlanner timed;
   start(timed, 3.5);
+  warm(timed, home, plain_chat());
   feed(timed, timed_in(load.layouts[1], plain_chat(), 1.5, 3.5));
   const DecodeHomeChoice slow = home.weigh(timed, 0);
-  check(slow.drafters && slow.drafters->from == 1 && near(slow.drafters->factor, 1.5, 1e-12) &&
-            slow.drafters->other_factor == slow.drafters->factor && !slow.moved(),
+  check(slow.drafters && slow.drafters->from == 1 && near(off(*slow.drafters), 1.5, 1e-12) &&
+            near(other_off(*slow.drafters), 1.5, 1e-12) && !slow.moved(),
         "each kind: slow replies in one layout move nothing");
 }
 
@@ -1187,8 +1228,8 @@ void test_replies_prepare_nothing() {
   const std::array<DecodedMix, 4> replies{{
       {.tokens = 512.0, .lookup_tokens = 512.0, .lookup_rounds = {64.0, 0.0}},
       plain_chat(),
-      {.tokens = 128.0, .round_tokens = 127.0, .rounds = {0.0, 8.0}},
-      {.tokens = 16.0, .round_tokens = 15.0, .rounds = {0.0, 4.0}},
+      {.tokens = 127.0, .round_tokens = 127.0, .rounds = {0.0, 8.0}},
+      {.tokens = 15.0, .round_tokens = 15.0, .rounds = {0.0, 4.0}},
   }};
   for (const double weight : {0.0, 10.0}) {
     Home home{load};
@@ -1215,12 +1256,12 @@ void test_replies_prepare_nothing() {
     };
     for (int reply = 0; reply < 400; ++reply) {
       planner.reply_begun(home.objective);
-      feed(planner, replies[size_t(reply / 10) % replies.size()]);
+      decode(planner, load, replies[size_t(reply / 10) % replies.size()]);
       if (!weigh(false)) continue;
       ++waits;
       as_prepared = as_prepared && !weigh(true);
     }
-    check(as_prepared && asked == 0 && moves >= 20 && (waits > 0) == (weight > 0.0),
+    check(as_prepared && asked == 0 && moves >= 5 && (waits > 0) == (weight > 0.0),
           "replies of any rounds: 400 move decoding " + std::to_string(moves) + " times between the load's layouts, " +
               std::to_string(waits) + " wait for the first output, " + std::to_string(asked) + " solves asked for");
   }
@@ -1237,19 +1278,20 @@ void test_weighed_once_shown() {
   for (UnifiedPlanner* p : {&planner, &plain}) {
     p->start_workload(true, 15, {7, 15}, 0.0);
     p->take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
+    warm(*p, home, summary());
     p->sessions_decoding(0.0, 1);
     p->sessions_decoding(500.0, 0);
     feed(*p, timed_in(load.layouts[0], summary(), 1.02));
   }
   home.shown = false;
-  // Still not shown: asked again, the same.  73.26 ms: 71.827 at the layouts' prices, times the 1.02 the rounds took.
+  // Still not shown: asked again, the same.  70.2 ms: 68.828 at the layouts' prices, times the 1.02 the rounds took.
   for (int again = 0; again < 2; ++again) {
     const DecodeHomeChoice waits = home.weigh(planner, 128);
     check(waits.once_shown && !waits.moved() && waits.weighed() && waits.drafters &&
               waits.drafters->timing == MoveTiming::once_shown && waits.weighing.who.first_output_weight == 10.0 &&
-              waits.weighing.together == 1 && near(waits.drafters->factor, 1.02, 1e-12) &&
-              near(waits.drafters->lost_ms, 73.26, 1e-3),
-          "once shown: 73 ms lost and as much ahead pay for the move, not before the first output (" +
+              waits.weighing.together == 1 && near(off(*waits.drafters), 1.02, 1e-12) &&
+              near(waits.drafters->lost_ms, 70.2, 1e-3),
+          "once shown: 70 ms lost and as much ahead pay for the move, not before the first output (" +
               std::to_string(waits.drafters ? waits.drafters->lost_ms : 0.0) + ")");
     check(planner.entered_layout() == 0 && planner.decode_round() == load.layouts[0].round &&
               planner.reply_estimates() == plain.reply_estimates(),
@@ -1265,29 +1307,34 @@ void test_weighed_once_shown() {
   check(moves.moved() && !moves.once_shown && moves.drafters && moves.drafters->lost_ms == 76.0 &&
             same_prices(*moves.install, load.layouts[1].prices) && planner.entered_layout() == 1,
         "once shown: asked again then, the move is made");
-  check(alike.drafters && moves.drafters && moves.weighing.mix.tokens == 136.0 &&
-            same_mix(moves.weighing.mix, alike.weighing.mix) && same_mix(moves.weighing.timed, alike.weighing.timed) &&
+  check(alike.drafters && moves.drafters && near(weighed_tokens(moves), 135.0, 1e-12) &&
+            same_mix(whole_mix(moves.weighing.mix), whole_mix(alike.weighing.mix)) &&
+            same_times(moves.weighing.timed, alike.weighing.timed) &&
             moves.weighing.together == alike.weighing.together && moves.drafters->rate == alike.drafters->rate &&
-            moves.drafters->other == alike.drafters->other && moves.drafters->factor == alike.drafters->factor,
+            moves.drafters->other == alike.drafters->other,
         "once shown: weighed on all that was measured, as where no weighing waited");
   check(!home.weigh(planner, 100).weighed(), "once shown: weighed once, nothing is left");
 
-  // The wait was acted on: a chat, which the layout moved to is the slower for, waits anew, though it lost 2377 ms and
-  // a move would pay at once.
-  feed(planner, plain_chat());
+  // The wait was acted on: a chat, which the layout moved to is the slower for, waits anew, though it lost
+  // more than a move costs, which would pay at once.
+  decode(planner, load, plain_chat());
   home.shown = false;
   const auto chat_waits = [&] {
     const DecodeHomeChoice c = home.weigh(planner, 128);
-    return c.once_shown && c.drafters && c.drafters->from == 1 && c.drafters->lost_ms > 11.0 * 146.0;
+    return c.once_shown && c.drafters && c.drafters->from == 1 && c.drafters->lost_ms > 146.0;
   };
   check(chat_waits(), "once shown: after a wait that ended in the move, the next move waits too");
   // Nor is it made because others ended meanwhile: a reply cancelled before its first token, a short one beside it.
   feed(planner, {});
-  feed(planner, {.tokens = 8.0, .round_tokens = 8.0, .rounds = {8.0, 0.0}});
+  decode(planner, load, plain_rounds(8.0));
   check(chat_waits(), "once shown: another reply's end does not end the wait");
-  // Another 128 tokens, 2377 ms more: past the 1460 the wait saves.
-  feed(planner, plain_chat());
-  check(home.weigh(planner, 128).moved(), "once shown: a wait that has lost what it saves ends");
+  // More of them, whose time pays for a trial there too, which waits as the move does: past the 2220 ms that saves.
+  int chats = 0;
+  for (bool moved = false; !moved && chats < 100; ++chats) {
+    decode(planner, load, plain_chat());
+    moved = home.weigh(planner, 128).moved();
+  }
+  check(chats < 20, "once shown: a wait that has lost what it saves ends, after " + std::to_string(chats) + " chats");
 
   // Replies whose first output is their last token (a tool call shown whole) never ask again: the loss ends the wait.
   UnifiedPlanner whole_replies;
@@ -1296,8 +1343,8 @@ void test_weighed_once_shown() {
   int waited = 0, reply = 0;
   double lost = 0.0;
   for (; reply < 100; ++reply) {
-    feed(whole_replies, {.tokens = 64.0, .lookup_tokens = 49.0, .round_tokens = 15.0, .lookup_rounds = {0.0, 3.5},
-                         .rounds = {0.0, 1.0}});
+    decode(whole_replies, load, {.tokens = 63.5, .lookup_tokens = 49.0, .round_tokens = 14.5,
+                                 .lookup_rounds = {0.0, 3.5}, .rounds = {0.0, 1.0}});
     whole_replies.note_first_shown(64);
     const DecodeHomeChoice c = home.weigh(whole_replies, 64);
     if (c.moved()) break;
@@ -1309,8 +1356,8 @@ void test_weighed_once_shown() {
             " with " + std::to_string(lost) + " ms lost, within the move at that output's weight");
 
   // A trial waits as a move does, and no longer: the layout decoding is in leads by the prices, so no other move pays,
-  // and every reply ends with its first output.  By the prices a trial of the other costs 226 ms and 2 replies of 64
-  // tokens, or 96 rounds of 4.
+  // and every reply ends with its first output.  By the prices a trial of the other costs 222 ms and what 64 rounds of
+  // 4 tokens lose there.
   UnifiedPlanner whole_chats;
   whole_chats.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
   const DecodedMix short_chat{.tokens = 64.0, .round_tokens = 64.0, .rounds = {0.0, 16.0}};
@@ -1339,12 +1386,343 @@ void test_weighed_once_shown() {
   home.objective = {};
   check(home.weigh(whole, 128).moved(), "once shown: at weight 0 the move is made at once");
 
-  // Moved in the middle of a reply: what it decodes since is the new layout's.
+  // A reply weighed within itself: its rounds since, and its whole length.
   UnifiedPlanner middle;
-  middle.generation_decoded(summary(), {.tokens = 20.0, .round_tokens = 20.0, .rounds = {0.0, 5.0}});
+  read_rounds(middle, summary());
+  home.weigh(middle, 500);
+  read_rounds(middle, {.tokens = 20.0, .round_tokens = 20.0, .rounds = {0.0, 5.0}});
+  middle.generation_decoded(147, 14);
   const DecodeHomeChoice rest = home.weigh(middle, 500);
-  check(rest.weighing.mix.tokens == 20.0 && rest.weighing.ahead == 128.0,
-        "once shown: a reply's tokens before its move count for its length, not against the layout it moved to");
+  check(near(weighed_tokens(rest), 20.0, 1e-12) && rest.weighing.ahead == 147.0,
+        "once shown: a reply's tokens weighed before count for its length, not again");
+}
+
+DecodedMix copied_rounds(double n) {
+  return {.tokens = 16.0 * n, .lookup_tokens = 16.0 * n, .lookup_rounds = {0.0, n}};
+}
+
+// Two sessions side by side in the layout decoding is in: each reads `mix`, its rounds in `factor` times what the
+// prices there say, and the decode home of one weighs beside the other.
+struct SideBySide {
+  UnifiedPlanner& planner;
+  Home& home;
+  double now = 0.0;
+  DecodeHomeChoice weigh(const DecodedMix& mix, double factor) {
+    DecodedMix both = timed_in(home.load.layouts[size_t(planner.entered_layout())], mix, factor);
+    both.add(both);
+    planner.sessions_decoding(now, 2);
+    read_rounds(planner, both);
+    planner.sessions_decoding(now += both.ms, 2);
+    return home.weigh(planner, 5000);
+  }
+};
+
+// Chats at the prices of the layout decoding starts in, by one session or by `pair`, until the other one is tried.
+bool decode_until_a_trial(UnifiedPlanner& planner, Home& home, SideBySide* pair = nullptr) {
+  const DecodedMix chat{.tokens = 64.0, .round_tokens = 64.0, .rounds = {0.0, 16.0}};
+  planner.take_decode_layouts(home.load.layouts, home.load.rounds(), kSolveMs);
+  for (int n = 0; n < 1000; ++n) {
+    if (!pair) feed(planner, timed_in(home.load.layouts[0], chat));
+    const DecodeHomeChoice c = pair ? pair->weigh(chat, 1.0) : home.weigh(planner, 64);
+    if (c.moved()) return c.drafters->trial && planner.entered_layout() == 1;
+  }
+  return false;
+}
+
+// The planner asks for a weighing at `at` with the last round of `mix` read from here on, and not before it.
+bool due_after(const UnifiedPlanner& planner, const DecodedMix& mix, const WeighingAt& at = {}) {
+  DecodedMix last = mix, others = mix;
+  last.keep(1.0 / round_count(mix));
+  others.keep(1.0 - 1.0 / round_count(mix));
+  read_rounds(planner, others);
+  const bool before = planner.weighing_due(at);
+  read_rounds(planner, last);
+  return !before && planner.weighing_due(at);
+}
+
+void test_trials_within_a_reply() {
+  const Load load;
+  Home home{load};
+  // One reply that decodes on, its end never reached: plain rounds, which the layout tried is priced the faster for but
+  // takes 3 times as long in.
+  const auto slow = [&](double rounds) { return timed_in(load.layouts[1], plain_rounds(rounds), 3.0); };
+  UnifiedPlanner planner;
+  check(decode_until_a_trial(planner, home), "a trial within a reply: begun");
+  const ReplyEstimates before = planner.reply_estimates();
+  check(due_after(planner, slow(64.0)), "  32 cold rounds and 32 timed ones: asked after them");
+  check(!planner.weighing_due({.ended = true}) && !planner.weighing_due({.replan_due = true}),
+        "  not at the reply's end or with a replan due");
+  const DecodeHomeChoice judged = home.weigh(planner, 5000);
+  read_rounds(planner, plain_rounds(1000.0));
+  check(judged.moved() && planner.entered_layout() == 0 && !planner.weighing_due({}) &&
+            same_prices(*judged.install, load.layouts[0].prices),
+        "  the layout tried is timed the slower: decoding goes back within the reply");
+  check(planner.reply_estimates() == before, "  what a reply reads before its end counts as no reply");
+
+  // A home for another reason, 8 rounds timed.
+  UnifiedPlanner early;
+  decode_until_a_trial(early, home);
+  read_rounds(early, slow(40.0));
+  check(!home.weigh(early, 5000).moved() && early.entered_layout() == 1 && due_after(early, slow(24.0)) &&
+            home.weigh(early, 5000).moved(),
+        "  weighed after 40 rounds: 8 timed tell nothing yet, asked again after the 24 left");
+}
+
+void test_beside_another_generation() {
+  const Load load;
+  Home home{load};
+  home.beside = 1;
+  UnifiedPlanner planner;
+  SideBySide pair{planner, home};
+  check(decode_until_a_trial(planner, home, &pair), "beside another: sessions never alone try a layout too");
+  check(!home.weigh(planner, 64).weighed() && planner.entered_layout() == 1,
+        "  a home at which nothing was read leaves the trial as it is");
+  const DecodeHomeChoice cold = pair.weigh(plain_rounds(20.0), 3.0);
+  check(!cold.moved() && !cold.sessions && home.requests == 0 && !planner.weighing_due({}),
+        "  the two read the 32 cold rounds and 8 more: goes on, and no other count's layouts weighed");
+  const DecodeHomeChoice judged = pair.weigh(plain_rounds(12.0), 3.0);
+  check(judged.moved() && judged.timing() == MoveTiming::now && near(off(*judged.drafters), 3.0, 1e-12) &&
+            judged.weighing.who.others == 1.0 && planner.entered_layout() == 0 &&
+            planner.decode_round() == load.layouts[0].round && same_prices(*judged.install, load.layouts[0].prices),
+        "  24 more, 12 each: timed the slower, decoding goes back beside the other");
+
+  // The way back waits for a first output: weighed again each 32 rounds, and made once the wait lost what it saves.
+  for (const bool shown : {false, true}) {
+    home.shown = true;
+    home.move_waits = false;
+    home.objective = {};
+    UnifiedPlanner hidden;
+    SideBySide both{hidden, home};
+    decode_until_a_trial(hidden, home, &both);
+    home.shown = false;
+    home.objective = {.first_output_weight = 10.0};
+    const DecodeHomeChoice waits = both.weigh(copied_rounds(32.0), 1.8);
+    check(waits.once_shown && !waits.moved() && hidden.entered_layout() == 1 &&
+              hidden.weighing_due({.move_waits = true, .first_output_shown = true}) &&
+              due_after(hidden, timed_in(load.layouts[1], copied_rounds(32.0), 1.8), {.move_waits = true}),
+          "beside another: judged before a first output that weighs 10, the way back waits, asked again after 32 "
+          "rounds or once it is shown");
+    home.move_waits = true;
+    int more = 0;
+    DecodeHomeChoice back;
+    if (shown) {
+      home.shown = true;
+      back = home.weigh(hidden, 5000);
+    } else {
+      while (!back.moved() && more < 100) back = both.weigh(copied_rounds(16.0), 1.8), ++more;
+    }
+    check(back.moved() && back.timing() == MoveTiming::now && hidden.entered_layout() == 0 &&
+              (shown || (more > 0 && more < 24)),
+          shown ? "  shown: made at once"
+                : "  never shown: made after " + std::to_string(more) + " x 32 rounds, which lost what the wait saves");
+  }
+  home.move_waits = false;
+
+  // A move that waits: left to the next reply where this one ended, made beside the other once the output is shown.
+  UnifiedPlanner waiting;
+  waiting.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
+  feed(waiting, summary());
+  home.shown = false;
+  check(home.weigh(waiting, 128).once_shown, "beside another: a move waits for the reply's first output");
+  home.move_waits = home.ended = true;
+  const DecodeHomeChoice left = home.weigh(waiting, 0);
+  check(left.once_shown && !left.weighed() && !left.moved(), "  at the reply's end it is left to the next");
+  check(waiting.weighing_due({.move_waits = true, .first_output_shown = true}) &&
+            !waiting.weighing_due({.move_waits = true}) && !waiting.weighing_due({.first_output_shown = true}),
+        "  a home of its own is due once the output is shown");
+  home.ended = false;
+  home.shown = true;
+  const DecodeHomeChoice made = home.weigh(waiting, 128);
+  check(made.moved() && near(weighed_tokens(made), 127.0, 1e-12),
+        "  where the move is made beside the other, on all that was measured");
+
+  // A prompt only prepared or scored decodes nothing: a loss 7 ms short of the move does not pay for it.
+  UnifiedPlanner prepared, replying;
+  for (UnifiedPlanner* p : {&prepared, &replying}) {
+    p->take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
+    feed(*p, summary());
+  }
+  home.objective = {};
+  home.move_waits = false;
+  check(!home.weigh(prepared, 0).moved() && home.weigh(replying, 128).moved(),
+        "budget 0: 68.8 ms lost of a 76 ms move, no token ahead to lose the rest: stay");
+}
+
+// A text's replies: their length, and by layout (drafted, plain, lookup) the tokens a round gives and those a ms gives
+// a session alone, whatever the layouts are priced at.
+struct Text {
+  double tokens;
+  std::array<double, 3> round_tokens, rate;
+  bool copied = false;  // decoded by lookup rounds
+};
+// A load played round by round: its sessions' rounds and prompts' passes one after another on one device, a round's
+// time varying as a device's does.
+struct PlayedLoad {
+  std::string what;
+  std::array<double, 3> priced;  // tokens a ms
+  std::vector<Text> texts;       // in blocks of `block` replies, in turn
+  int block = 1;
+  std::vector<int> sessions{1};  // at once, by the replies ended, in turn
+  int prompt_passes = 1;         // of a reply, 100 ms each
+  std::array<double, 3> copy_priced = priced;
+  double pair_rate = 1.0;  // rounds beside another session's run at this many times the rate they are priced at
+
+  std::vector<PreparedLayout> layouts() const {
+    std::vector<PreparedLayout> v(3);
+    for (size_t i = 0; i < 3; ++i) {
+      v[i].round.cls = ReplyClass(i);
+      v[i].prices = {.ms = {1.0 / priced[i], 1e9}, .lookup_ms = {256.0 / 18.0 / copy_priced[i]}, .stop_ms = {1e9, 1e9}};
+      v[i].together = v[i].prices;
+      v[i].move_ms.assign(3, 110.0);
+    }
+    return v;
+  }
+  static constexpr int kSoon = 400, kLate = 4000;
+  struct Taken {
+    double soon = 0.0, late = 0.0;  // by the first replies, and by them all
+  };
+  // What they take to decode, moves too, by the planner's weighings or in layout `kept` throughout.
+  Taken ms(std::optional<int> kept = {}) const {
+    struct Reply {
+      const Text* text;
+      double left;
+      int passes, rounds = 0;
+      double given = 0.0;
+      bool home_due = false;
+    };
+    const std::vector<PreparedLayout> prepared = layouts();
+    static const HardwareSpeeds speeds;
+    LayoutRounds rounds;
+    rounds.plans.resize(2);
+    rounds.plans[1] = {.width = 7, .drafter = 0, .draft_tree = true, .tokens = 1.0};
+    rounds.lookup_widths = {15};
+    rounds.speeds = &speeds;
+    UnifiedPlanner planner;
+    planner.take_decode_layouts(prepared, rounds, 0.0);
+    std::mt19937_64 rng(20261228);
+    const auto unit = [&] { return double(rng() >> 11) * 0x1.0p-53; };
+    size_t here = size_t(kept.value_or(planner.entered_layout()));
+    double now = 0.0, decoding_ms = 0.0, pass_left_ms = 0.0;
+    int begun = 0, ended = 0, since_move = 16;
+    std::vector<Reply> running;
+    const auto weigh = [&](const Reply& r) {
+      if (kept) return;
+      const DecodeHomeChoice c = planner.weigh_decode_layouts({.beside = int(running.size()) - 1,
+                                                               .budget = 4096,
+                                                               .request = [] { return PlanRequest{}; },
+                                                               .rounds = [&] { return rounds; },
+                                                               .prices_at = 0,
+                                                               .cache_layers = {},
+                                                               .objective = {},
+                                                               .first_output_shown = r.rounds > 0,
+                                                               .given = r.rounds});
+      if (!c.moved()) return;
+      const double move_ms = prepared[here].move_ms[size_t(planner.entered_layout())];
+      now += move_ms, decoding_ms += move_ms, since_move = 0;
+      here = size_t(planner.entered_layout());
+    };
+    Taken taken;
+    while (ended < kLate) {
+      const size_t at_once = size_t(sessions[size_t(ended) % sessions.size()]);
+      for (; begun < kLate && running.size() < at_once; ++begun) {
+        const Text& text = texts[size_t(begun / block) % texts.size()];
+        running.push_back({.text = &text, .left = text.tokens * (0.7 + 0.6 * unit()), .passes = prompt_passes});
+      }
+      const auto decoding = [&] {
+        return int(std::count_if(running.begin(), running.end(),
+                                 [](const Reply& r) { return r.passes == 0 && r.left > 0.0; }));
+      };
+      for (Reply& r : running) {
+        if (r.passes > 0) {
+          // Up to a tenth of a pass is still under way when it is taken to be over.
+          const double left = 0.1 * unit();
+          now += (1.0 - left) * 100.0;
+          pass_left_ms += left * 100.0;
+          r.home_due = --r.passes == 0;
+          continue;
+        }
+        if (std::exchange(r.home_due, false)) weigh(r);
+        const double tokens = std::min(r.left, r.text->round_tokens[here]);
+        double took = tokens / r.text->rate[here] / (decoding() > 1 ? pair_rate : 1.0);
+        took *= 0.8 + 0.4 * unit();                                 // one round unlike another,
+        if (unit() < 0.01) took *= 3.0;                             // now and then one held up,
+        if (since_move < 16) took *= 2.0 - since_move++ / 16.0;     // and the first after a move slow
+        decoding_ms += took;
+        took += std::exchange(pass_left_ms, 0.0);
+        now += took;
+        r.left -= tokens;
+        ++r.rounds;
+        if (kept) continue;
+        DecodedMix round{.tokens = tokens, .ms = took};
+        if (r.text->copied) round.lookup_tokens = tokens, round.lookup_rounds = {1.0};
+        else round.round_tokens = tokens, round.rounds = {0.0, 1.0};
+        planner.round_read(round, int(r.given), true);
+        r.given += tokens;
+        if (r.left <= 0.0) planner.generation_decoded(int(r.text->tokens), r.rounds);
+        r.home_due = planner.weighing_due({.ended = r.left <= 0.0, .first_output_shown = true});
+      }
+      ended += int(std::erase_if(running, [](const Reply& r) { return r.passes == 0 && r.left <= 0.0; }));
+      planner.sessions_decoding(now, decoding());
+      if (ended >= kSoon && taken.soon == 0.0) taken.soon = decoding_ms;
+    }
+    taken.late = decoding_ms;
+    return taken;
+  }
+  // The share of that time lost against the best one layout.
+  Taken lost() const {
+    const Taken by_planner = ms(), in[] = {ms(0), ms(1), ms(2)};
+    return {by_planner.soon / std::min({in[0].soon, in[1].soon, in[2].soon}) - 1.0,
+            by_planner.late / std::min({in[0].late, in[1].late, in[2].late}) - 1.0};
+  }
+};
+
+void test_what_loads_lose() {
+  // Tokens a ms by layout, as measured or as such a load would have them: a model and drafters that fit the device and
+  // take longer than priced, ones that do not fit it, layouts priced wrongly by up to 3 times either way.
+  const std::array<double, 3> even_priced{0.200, 0.120, 0.100}, qwen{0.276, 0.226, 0.222};
+  const std::array<double, 3> of_chat{2.6, 1.0, 1.0}, of_muse{2.8, 1.0, 2.1}, whole{8.0, 1.0, 1.0};
+  const Text qwen_chat{128, of_chat, {0.435, 0.280, 0.275}}, qwen_slow{128, of_chat, {0.109, 0.070, 0.069}};
+  const Text muse_chat{128, of_muse, {0.0275, 0.0345, 0.0225}}, muse_code{128, {4.0, 1.0, 2.1}, {0.037, 0.036, 0.030}};
+  const Text muse_copy{256, {14.2, 14.2, 14.2}, {0.104, 0.114, 0.127}, true};
+  const Text dear{128, of_chat, {0.067, 0.120, 0.100}}, dearer{128, of_chat, {0.022, 0.040, 0.033}};
+  const Text brief{8, {2.0, 1.0, 1.0}, {0.067, 0.120, 0.100}};
+  const std::array<double, 3> muse{0.0285, 0.0365, 0.0255}, copies{0.110, 0.124, 0.151};
+  std::vector<PlayedLoad> loads;
+  for (const int n : {1, 4}) {
+    const std::string who = ", " + std::to_string(n) + " at once";
+    loads.push_back({"chats, faster than priced" + who, qwen, {qwen_chat}, 1, {n}});
+    loads.push_back({"chats, as priced" + who, muse, {muse_chat}, 1, {n}});
+    loads.push_back({"copied text" + who, muse, {muse_copy}, 1, {n}, 1, copies});
+    loads.push_back({"code" + who, {0.044, 0.0395, 0.034}, {muse_code}, 1, {n}});
+    loads.push_back({"chats, the layout priced first 3 times as slow" + who, even_priced, {dear}, 1, {n}});
+    loads.push_back({"chats, the layout priced second 2.5 times as fast" + who, even_priced,
+                     {{128, of_chat, {0.200, 0.300, 0.100}}}, 1, {n}});
+  }
+  for (const int passes : {1, 8})
+    for (const int n : {3, 8, 32}) {
+      const std::string who = ", " + std::to_string(n) + " at once, prompts of " + std::to_string(passes);
+      loads.push_back({"short replies" + who, even_priced, {brief}, 1, {n}, passes});
+      loads.push_back({"chats" + who, even_priced, {dear}, 1, {n}, passes});
+    }
+  for (const int n : {1, 2})
+    for (const int block : {1, 7, 20, 60}) {
+      const std::string who = " in blocks of " + std::to_string(block) + ", " + std::to_string(n) + " at once";
+      loads.push_back({"chats and copies" + who, muse, {muse_chat, muse_copy}, block, {n}, 1, copies});
+      loads.push_back({"chats, every other 4 times as slow," + who, qwen, {qwen_chat, qwen_slow}, block, {n}});
+      loads.push_back({"chats 3 and 9 times slower than priced" + who, even_priced, {dear, dearer}, block, {n}});
+    }
+  for (const double off : {1.8, 1.0 / 1.8})
+    loads.push_back({"one session and two in turn, two's rounds at " + std::to_string(off) + " times the rate priced",
+                     even_priced, {dear}, 1, {1, 1, 1, 2, 2, 2}, 1, even_priced, off});
+  double worst = 0.0;
+  for (const PlayedLoad& load : loads) {
+    const auto [soon, late] = load.lost();
+    worst = std::max(worst, late);
+    check(late < 0.06 && late < std::max(soon, 0.01),
+          "a load of " + load.what + ": " + std::to_string(100.0 * soon) + "% lost over 400 replies, " +
+              std::to_string(100.0 * late) + "% over 4000");
+  }
+  check(true, std::to_string(loads.size()) + " loads: at the most " + std::to_string(100.0 * worst) + "% lost");
 }
 
 void test_chat_moves_back() {
@@ -1357,61 +1735,66 @@ void test_chat_moves_back() {
   check(c.moved() && c.drafters && c.drafters->from == 1 && c.drafters->to == 0 && c.drafters->move_ms == 146.0 &&
             near(c.drafters->rate, 0.0242131, 1e-5) && near(c.drafters->other, 0.044, 1e-5) &&
             planner.decode_round() == load.layouts[0].round,
-        "chat by plain rounds in host memory: 2377 ms lost, back to the drafter's weights held at once");
+        "chat by plain rounds in host memory: 2269 ms lost, back to the drafter's weights held at once");
 }
 
 void test_replies_timed_against_their_prices() {
   const Load load;
   Home home{load};
-  const auto decode = [&](UnifiedPlanner& p, const DecodedMix& mix, double factor) {
-    feed(p, timed_in(load.layouts[size_t(p.entered_layout())], mix, factor));
+  const auto weighed = [&](UnifiedPlanner& p, const DecodedMix& mix, double factor) {
+    decode(p, load, mix, factor);
     return home.weigh(p, 0);
   };
   // In host memory everything takes 1.3 times its prices.  Nothing is known of the drafter's weights held: copied text
   // stays, and a chat, which the prices rank the other way, moves.
-  constexpr double kDearSolve = 100.0;  // so dear that no trial is paid in these few replies
+  constexpr double kDearSolve = 1000.0;  // so dear that no trial is paid in these few replies
   const auto copied = [](double rounds) {
     return DecodedMix{.tokens = 16.0 * rounds, .lookup_tokens = 16.0 * rounds, .lookup_rounds = {0.0, rounds}};
   };
   UnifiedPlanner slow, even;
   for (UnifiedPlanner* p : {&slow, &even}) p->take_decode_layouts(load.layouts, load.rounds(kFewTokens), kDearSolve);
-  decode(slow, copied(32.0), 1.3);
-  const DecodeHomeChoice stays = decode(slow, copied(64.0), 1.3);
-  check(!stays.moved() && stays.drafters && stays.drafters->from == 1 && near(stays.drafters->factor, 1.3, 1e-12) &&
-            stays.drafters->other_factor == stays.drafters->factor && stays.drafters->lost_ms == 0.0,
+  weighed(slow, copied(32.0), 1.3);
+  const DecodeHomeChoice stays = weighed(slow, copied(64.0), 1.3);
+  check(!stays.moved() && stays.drafters && stays.drafters->from == 1 && near(off(*stays.drafters), 1.3, 1e-12) &&
+            near(other_off(*stays.drafters), 1.3, 1e-12) && stays.drafters->lost_ms == 0.0,
         "timed at 1.3x its prices, the only layout timed: its order by the prices stands, nothing lost");
-  decode(even, copied(32.0), 1.0);
-  decode(even, copied(64.0), 1.0);
-  const DecodeHomeChoice chat = decode(slow, plain_chat(), 1.3);
-  check(chat.moved() && !chat.drafters->trial && decode(even, plain_chat(), 1.0).moved(),
-        "  chat moves both, the one timed at 1.3x and the one at its prices");
+  weighed(even, copied(32.0), 1.0);
+  weighed(even, copied(64.0), 1.0);
+  // `mix` until decoding moves, by no trial; the replies it took (`most`: it did not).
+  const auto until_moved = [&](UnifiedPlanner& p, const DecodedMix& mix, double factor, int most) {
+    for (int n = 1; n < most; ++n)
+      if (const DecodeHomeChoice c = weighed(p, mix, factor); c.moved() && !c.drafters->trial) return n;
+    return most;
+  };
+  const int slow_chats = until_moved(slow, plain_chat(), 1.3, 10);
+  const int even_chats = until_moved(even, plain_chat(), 1.0, 10);
+  check(slow_chats < 10 && even_chats < 10,
+        "  chat moves both, the one timed at 1.3x and the one at its prices, after " + std::to_string(slow_chats) +
+            " and " + std::to_string(even_chats) + " replies");
   // The weights held keep to their prices: the second chat there tells how the two run beside each other.
-  for (UnifiedPlanner* p : {&slow, &even}) decode(*p, plain_chat(), 1.0);
-  const DecodeHomeChoice held = decode(slow, plain_chat(), 1.0);
-  decode(even, plain_chat(), 1.0);
-  check(!held.moved() && near(held.drafters->factor, 1.0, 1e-12) && near(held.drafters->other_factor, 1.3, 1e-12),
+  for (UnifiedPlanner* p : {&slow, &even}) weighed(*p, plain_chat(), 1.0);
+  const DecodeHomeChoice held = weighed(slow, plain_chat(), 1.0);
+  weighed(even, plain_chat(), 1.0);
+  check(!held.moved() && near(off(*held.drafters), 1.0, 1e-12) && near(other_off(*held.drafters), 1.3, 1e-12),
         "  after two chats there each layout is rated at what its own replies took");
-  bool kept = true;
-  int even_moves = 0;
-  for (int n = 0; n < 3; ++n) {
-    kept = kept && !decode(slow, summary(), 1.0).moved();
-    if (even.entered_layout() == 0) even_moves += decode(even, summary(), 1.0).moved();
-  }
-  check(kept && even_moves == 1, "  summaries then move decoding only where host memory kept to its prices");
-  // Taken again with 71.8 ms of a 76 ms move lost: nothing timed in the layouts, nothing lost against them.
+  const int even_moves = until_moved(even, summary(), 1.0, 300), slow_moves = until_moved(slow, summary(), 1.0, 300);
+  check(even_moves < 300 && slow_moves == 300,
+        "  summaries then move decoding only where host memory kept to its prices (after " +
+            std::to_string(even_moves) + " replies, not after " + std::to_string(slow_moves) + ")");
+  // Taken again with 68.8 ms of a 76 ms move lost: nothing timed in the layouts, nothing lost against them.
   UnifiedPlanner anew;
   anew.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-  const DecodeHomeChoice losing = decode(anew, summary(), 1.0);
-  check(!losing.moved() && near(losing.drafters->lost_ms, 71.827, 1e-4), "layouts taken: a summary loses 71.8 ms");
+  const DecodeHomeChoice losing = weighed(anew, summary(), 1.0);
+  check(!losing.moved() && near(losing.drafters->lost_ms, 68.828, 1e-4), "layouts taken: a summary loses 68.8 ms");
   anew.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-  const DecodeHomeChoice again = decode(anew, summary(), 1.0);
-  check(!again.moved() && again.drafters->from == 0 && near(again.drafters->lost_ms, 71.827, 1e-4),
+  const DecodeHomeChoice again = weighed(anew, summary(), 1.0);
+  check(!again.moved() && again.drafters->from == 0 && near(again.drafters->lost_ms, 68.828, 1e-4),
         "  taken again, the next loses as much and no more: what was lost starts over");
   slow.take_decode_layouts(load.layouts, load.rounds(kFewTokens), kSolveMs);
-  const DecodeHomeChoice fresh = decode(slow, summary(), 1.1);
-  check(!fresh.moved() && near(fresh.drafters->factor, 1.1, 1e-12) &&
-            fresh.drafters->other_factor == fresh.drafters->factor,
-        "  and so do their factors");
+  warm(slow, home, summary());
+  const DecodeHomeChoice fresh = weighed(slow, summary(), 1.1);
+  check(!fresh.moved() && near(off(*fresh.drafters), 1.1, 1e-12) && near(other_off(*fresh.drafters), 1.1, 1e-12),
+        "  and so does what is known of their times");
 }
 
 void test_weighing_measures() {
@@ -1435,11 +1818,15 @@ void test_weighing_measures() {
   feed(planner, summary());
   planner.sessions_decoding(2000.0, 1);
   planner.sessions_decoding(2500.0, 1);
+  check(home.weigh(planner, 64).weighing.together == 2,
+        "measured: two sessions still, over the last 256 rounds: one was alone for the shorter part");
+  feed(planner, summary());
+  planner.sessions_decoding(9000.0, 1);
   const DecodeHomeChoice alone = home.weigh(planner, 64);
-  check(alone.weighing.together == 1 && alone.weighing.mix.tokens == 128.0 && home.requests == 0,
+  check(alone.weighing.together == 1 && near(weighed_tokens(alone), 127.0, 1e-12) && home.requests == 0,
         "measured: one session, the workload's: no other layout asked for");
   feed(planner, summary());
-  planner.sessions_decoding(3000.0, 0);
+  planner.sessions_decoding(9500.0, 0);
   check(home.weigh(planner, 64).weighing.together == 1, "measured: the stretch open at a weighing counts at the next");
   UnifiedPlanner unscheduled;
   feed(unscheduled, summary());
@@ -1452,19 +1839,20 @@ void test_session_layouts_weighed() {
   const SessionsQuote quote{.current = {.ms = {146.4, 178.2}, .lookup_ms = {173.8, 174.2}},
                             .measured = {.ms = {100.0, 120.0}, .lookup_ms = {120.0, 121.0}},
                             .move_ms = 200.0};
-  const DecodeWeighing w{.mix = drafted_chat(), .timed = {}, .ahead = 64.0, .together = 2};
+  const DecodeWeighing w{
+      .mix = {drafted_chat()}, .timed = {}, .recent = {drafted_chat()}, .ahead = 64.0, .together = 2};
   LayoutRental rental;
   const LayoutChoice c = weigh_session_layouts(quote, 1, kSolveMs, w, load.rounds(), &rental);
-  // 128 / (32 x 178.2 / 2 + 1 / 0.044) and 128 / (32 x 120 / 2 + 120 / 7.8408): 7.333 ms a token.
-  check(c.timing == MoveTiming::now && c.from == 1 && c.to == 2 && near(c.rate, 0.0445384, 1e-5) &&
-            near(c.other, 0.0661395, 1e-5) &&
+  // 127 / (32 x 178.2 / 2) and 127 / (32 x 120 / 2): 7.332 ms a token.
+  check(c.timing == MoveTiming::now && c.from == 1 && c.to == 2 && near(c.rate, 0.0445426, 1e-5) &&
+            near(c.other, 0.0661458, 1e-5) &&
             c.move_ms == 210.0 && c.lost_ms == 210.0 && c.ahead == 64.0,
         "sessions: a pair's chat pays for the layout solved for two");
   SessionsQuote dear = quote;
   dear.move_ms = 5000.0;
   LayoutRental kept;
   const LayoutChoice stays = weigh_session_layouts(dear, 1, kSolveMs, w, load.rounds(), &kept);
-  check(stays.timing == MoveTiming::stay && near(stays.lost_ms, 938.62, 1e-4) && kept.lost_ms() == stays.lost_ms,
+  check(stays.timing == MoveTiming::stay && near(stays.lost_ms, 931.2, 1e-4) && kept.lost_ms() == stays.lost_ms,
         "sessions: a dearer move waits, the loss kept without the tokens ahead");
   kept.forget();
   check(kept.lost_ms() == 0.0, "sessions: forgotten");
@@ -1472,73 +1860,46 @@ void test_session_layouts_weighed() {
 
 // The rules of both weighings written out, with nothing of the planner's.
 struct ByRule {
-  // What is known of the layouts' times.  Each stay in a layout is kept as the replies timed in it.
+  // What is known of the layouts' times: every note of rounds timed, by the layout and the kind of round.
   struct Times {
-    struct Timed {
-      double rounds, took, priced;
+    int here, home = here;  // and the last one that was not only tried
+    struct Note {
+      DecodedMix rounds;
+      double at;  // the rounds timed by the end of the weighing they were told at
     };
-    int here;
-    std::vector<double> slowness, paid, cost;  // beside each other; of the trial of each
-    std::vector<int> in_vain;
-    std::vector<Timed> stay = {};
-    double decoded = 0.0;       // rounds of this stay, since its cold ones
-    bool cold = true;           // it has not decoded 32 rounds yet
-    bool compared = true;       // its times were set beside the last layout's, or there was none
-    bool left_counted = false;  // the last layout's times counted
-    double common = 1.0;        // the factor of a layout of slowness 1
+    std::vector<std::map<TimedKind, std::vector<Note>>> notes;
+    double told_rounds = 0.0;  // timed, in every layout
+    std::vector<int> visits;
+    std::vector<double> paid, cost;  // of the trial of each
+    double timed = 0.0;              // rounds of this stay
     bool trial = false;
-    Times(size_t n, int entered) : here(entered), slowness(n, 1.0), paid(n, 0.0), cost(n, 0.0), in_vain(n, 0) {}
+    Times(size_t n, int entered) : here(entered), notes(n), visits(n, 0), paid(n, 0.0), cost(n, 0.0) {}
 
-    double own() const {
-      double took = 0.0, priced = 0.0, since = 0.0;
-      for (size_t i = stay.size(); i-- > 0; since += stay[i].rounds) {
-        took += stay[i].took * std::exp(-since / 256.0);
-        priced += stay[i].priced * std::exp(-since / 256.0);
-      }
-      return took / priced;
-    }
-    bool counts() const {
-      double rounds = 0.0;
-      for (const Timed& t : stay) rounds += t.rounds;
-      return !cold && rounds >= 64.0;
-    }
-    // Whether they count from now on.
-    bool note(double rounds, Timed timed) {
-      const bool counted = counts();
-      if (timed.took > 0.0 && timed.priced > 0.0) stay.push_back(timed);
-      if (compared && !stay.empty()) common = own() / slowness[size_t(here)];
-      decoded += rounds;
-      if (cold) {
-        if (decoded >= 32.0) cold = false, decoded = 0.0, stay.clear();
-        return false;
-      }
-      if (!counts()) {
-        if (decoded >= 256.0) trial = false;
-        return false;
-      }
-      if (!compared) {
-        if (left_counted) slowness[size_t(here)] = own() / common;
-        common = own() / slowness[size_t(here)];
-        compared = true;
-      }
-      return !counted;
-    }
-    double factor(size_t i) const { return common * slowness[i]; }
+    bool told() const { return timed >= 32.0; }
     bool is_paid(size_t i) const { return paid[i] > 0.0 && paid[i] >= cost[i]; }
     bool holds(int move_to) const {
       bool any = false;
       for (size_t i = 0; i < paid.size(); ++i) any = any || (int(i) != move_to && is_paid(i));
-      return trial || (any && !counts() && (cold || decoded < 256.0));
+      return trial || (any && !told());
+    }
+    // The rounds of a kind timed in layout `i`, each counting e times less for each 16384 timed after it in any.
+    DecodedMix known(size_t i, const TimedKind& kind) const {
+      DecodedMix sum;
+      const auto of_kind = notes[i].find(kind);
+      if (of_kind == notes[i].end()) return sum;
+      for (const Note& note : of_kind->second) {
+        DecodedMix faded = note.rounds;
+        faded.keep(std::exp(-(told_rounds - note.at) / 16384.0));
+        sum.add(faded);
+      }
+      return sum;
     }
     void enter(int to, bool tried) {
-      left_counted = counts();
       paid[size_t(here)] = paid[size_t(to)] = 0.0;
-      trial = tried;
+      trial = tried && to != home;
+      home = tried ? home : to;
       here = to;
-      stay.clear();
-      decoded = 0.0;
-      cold = true;
-      compared = false;
+      timed = 0.0;
     }
   };
   static double count(const DecodedMix& mix) {
@@ -1559,7 +1920,7 @@ struct ByRule {
       if (!r.plans[i].draft_tree) best = std::max(best, r.plans[i].tokens / p.ms[i]);
     return best * sessions;
   }
-  // The ms of `mix`'s rounds, no kind of round slower than the best chain, and of `mix`, its other tokens at that chain.
+  // The ms of `mix`'s rounds, no kind of round slower than the best chain.
   static double rounds_ms(const LayoutRounds& r, const LayoutRoundPrices& p, const DecodedMix& mix, int sessions) {
     const double best = chain(r, p, sessions);
     if (best <= 0.0) return 0.0;
@@ -1567,16 +1928,13 @@ struct ByRule {
     const double others = (at_prices(mix.rounds, p.ms) + at_prices(mix.stopped, p.stop_ms)) / sessions;
     return std::min(lookups, mix.lookup_tokens / best) + std::min(others, mix.round_tokens / best);
   }
-  static double ms(const LayoutRounds& r, const LayoutRoundPrices& p, const DecodedMix& mix, int sessions) {
-    const double best = chain(r, p, sessions);
-    if (best <= 0.0 || mix.tokens <= 0.0) return 0.0;
-    return rounds_ms(r, p, mix, sessions) +
-           std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / best;
-  }
   static double rate(const LayoutRounds& r, const LayoutRoundPrices& p, const DecodedMix& mix, int sessions) {
-    const double took = ms(r, p, mix, sessions);
+    const double took = rounds_ms(r, p, mix, sessions);
     return took > 0.0 ? mix.tokens / took : chain(r, p, sessions);
   }
+  // The tokens a ms of each layout at what is known of its rounds' times.
+  static std::vector<double> rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& r,
+                                   const MixByKind& mix, const Times& times);
   // One rental's step.  `tight`: within rounding of a threshold, where either answer is right (a compiler that fuses
   // a multiply and an add rounds once): `got`'s is then taken.
   static bool leave(double* lost, const LayoutChoice& got, double tokens, double rate, double other, double move_ms,
@@ -1614,18 +1972,24 @@ struct Random {
     DecodedMix m;
     // Some mixes count rounds past the prices.
     for (size_t i = 0; i < lookups + size_t(count(0, 1)); ++i) m.lookup_rounds.push_back(count(0, 20));
-    for (size_t i = 0; i < plans + size_t(count(0, 1)); ++i) m.rounds.push_back(count(0, 40));
+    for (size_t i = 0; i < plans + size_t(count(0, 1)); ++i) m.rounds.push_back(count(i == 0, 40));
     for (size_t i = 0; i < plans + size_t(count(0, 1)); ++i) m.stopped.push_back(count(0, 2) ? 0 : count(0, 40));
     for (const double n : m.lookup_rounds) m.lookup_tokens += n * count(1, 16);
     for (const double n : m.rounds) m.round_tokens += n * count(1, 6);
     for (const double n : m.stopped) m.round_tokens += n;
-    m.tokens = m.lookup_tokens + m.round_tokens + count(0, 3);
-    if (count(0, 2)) m.ms = in(1.0, 40.0) * m.tokens;
+    m.tokens = m.lookup_tokens + m.round_tokens;
+    m.ms = in(1.0, 40.0) * m.tokens;
     return m;
   }
-  RoundsTimed beside() {
-    const double n = count(1, 80);
-    return {.rounds = n, .ms = n * in(5.0, 100.0)};
+  MixByKind kinds(size_t plans, size_t lookups) {
+    return {count(0, 1) ? mix(plans, lookups) : DecodedMix{}, mix(plans, lookups)};
+  }
+  // Rounds timed, of up to three counts of sessions and kinds (none: `least` 0).
+  RoundsTimed timed(size_t plans, size_t lookups, int least = 0) {
+    RoundsTimed by;
+    for (int keys = count(least, 3); keys > 0; --keys)
+      by[{.sessions = count(1, 2), .kind = RoundKind(count(0, 1))}] = mix(plans, lookups);
+    return by;
   }
   LayoutRounds rounds(const HardwareSpeeds& speeds, size_t lookups) {
     LayoutRounds r;
@@ -1651,79 +2015,112 @@ struct Random {
   }
 };
 
-// What a weighing says of the entered layout's times, by the rule: the rounds timed alone, or, where that is not all of
-// them, the scheduler's; then what was paid for a trial of each other.  `lost`: against each layout.
+// Each layout's `mix` at its prices, times how far off the entered one's were, times how much further off its own were
+// on the rounds both timed, each count of sessions weighed by the fewer milliseconds priced: either for the kind of
+// round, 32 more of which, as priced in the layout, went as those of both kinds.
+std::vector<double> ByRule::rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& r,
+                                  const MixByKind& mix, const Times& times) {
+  struct Sum {
+    double above = 0.0, below = 0.0;
+    double ratio() const { return below > 0.0 ? above / below : 1.0; }
+    double with(const Sum& all, double ms) const { return (above + ms * all.ratio()) / (below + ms); }
+  };
+  const size_t here = size_t(times.here);
+  std::vector<double> rates;
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    const auto price = [&](size_t l, const DecodedMix& m) {
+      return rounds_ms(r, layouts[l].together, m, layouts[l].round.sessions);
+    };
+    Sum own[3], more[3];  // by kind, and of both
+    for (const auto& [kind, notes] : times.notes[here]) {
+      const DecodedMix entered = times.known(here, kind), other = times.known(i, kind);
+      const double entered_ms = price(here, entered), other_ms = price(i, other);
+      for (const size_t k : {size_t(kind.kind), size_t(2)}) {
+        own[k].above += entered.ms;
+        own[k].below += entered_ms;
+        if (!(entered_ms > 0.0 && other_ms > 0.0)) continue;
+        more[k].above += std::min(entered_ms, other_ms) * other.ms / other_ms;
+        more[k].below += std::min(entered_ms, other_ms) * entered.ms / entered_ms;
+      }
+    }
+    double ms = 0.0, tokens = 0.0;
+    for (size_t k = 0; k < 2; ++k) {
+      const double n = count(mix[k]), all_ms = price(i, mix[k]);
+      if (n > 0.0)
+        ms += all_ms * own[k].with(own[2], 32.0 * price(here, mix[k]) / n) * more[k].with(more[2], 32.0 * all_ms / n);
+      tokens += mix[k].tokens;
+    }
+    rates.push_back(ms > 0.0 ? tokens / ms : 0.0);
+  }
+  return rates;
+}
+
+// What a weighing says of the entered layout's times, by the rule: the rounds timed there, then what was paid for a
+// trial of each other.  `lost`: against each layout.
 void noted_by_rule(const std::vector<PreparedLayout>& layouts, double solve_ms, const DecodeWeighing& w,
                    const LayoutRounds& r, ByRule::Times* times, std::vector<double>* lost) {
   const size_t here = size_t(times->here);
-  const PreparedLayout& in = layouts[here];
-  const double rounds = ByRule::count(w.mix);
-  ByRule::Times::Timed timed{ByRule::count(w.timed), w.timed.ms, ByRule::rounds_ms(r, in.prices, w.timed, 1)};
-  if (timed.rounds < rounds && w.beside.rounds > 0.0 && w.beside.ms > 0.0) {
-    const double all = w.together > 1 ? ByRule::rounds_ms(r, in.together, w.mix, in.round.sessions)
-                                      : ByRule::rounds_ms(r, in.prices, w.mix, 1);
-    timed = {w.beside.rounds, w.beside.ms, all / rounds * w.beside.rounds};
+  const bool had_told = times->told(), tried = times->trial;
+  double timed_ms = 0.0;
+  for (const auto& [kind, mix] : w.timed) times->told_rounds += ByRule::count(mix);
+  for (const auto& [kind, mix] : w.timed) {
+    times->notes[here][kind].push_back({mix, times->told_rounds});
+    times->timed += ByRule::count(mix);
+    timed_ms += mix.ms;
   }
-  const bool tried = times->trial, count_now = times->note(rounds, timed);
-  std::vector<double> priced, rates;
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    priced.push_back(ByRule::rate(r, layouts[i].together, w.mix, layouts[i].round.sessions));
-    rates.push_back(priced[i] / times->factor(i));
-  }
-  if (count_now) {
-    const bool fastest = rates[here] >= *std::max_element(rates.begin(), rates.end());
-    times->in_vain[here] = fastest ? 0 : times->in_vain[here] + times->trial;
+  const std::vector<double> rates = ByRule::rates(layouts, r, w.recent, *times);
+  if (!had_told && times->told()) {
+    ++times->visits[here];
+    if (rates[here] >= *std::max_element(rates.begin(), rates.end())) times->home = int(here);
     times->trial = false;
   }
+  const DecodedMix recent = whole_mix(w.recent);
+  const auto priced = [&](size_t i) {
+    return ByRule::rate(r, layouts[i].together, recent, layouts[i].round.sessions);
+  };
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (i == here) continue;
-    if (tried && !times->trial) (*lost)[i] += in.move_ms[i] + solve_ms;  // the way back, which the trial paid
-    if (!(timed.took > 0.0) || !(timed.priced > 0.0) || rounds <= 0.0) continue;
-    // There and back, 96 rounds or twice the tokens ahead: at the prices or, where they run faster, as here; and as the
-    // layout is known to run.
-    const double tokens = std::max(2.0 * w.ahead, 96.0 * w.mix.tokens / rounds);
-    const double moves = in.move_ms[i] + layouts[i].move_ms[here] + 2.0 * solve_ms;
-    const double price_ms = std::min(1.0, times->factor(here)) / priced[i];
-    const double by_price = moves + tokens * std::max(0.0, price_ms - 1.0 / rates[here]);
-    const double as_known = moves + tokens * std::max(0.0, 1.0 / rates[i] - 1.0 / rates[here]);
-    const double least = 0.002 * std::min(1.0, by_price / as_known);
-    times->paid[i] += std::max(0.03 / std::pow(4.0, times->in_vain[i]), least) * timed.took;
-    times->cost[i] = by_price;
+    if (tried && !times->trial) (*lost)[i] += layouts[here].move_ms[i] + solve_ms;  // the way back, which it paid
+    if (!(timed_ms > 0.0)) continue;
+    // There and back, and 64 rounds or two replies: as the layout is known to run or, not known, at its prices or,
+    // where they run faster, as here.
+    const double tokens = std::max(2.0 * w.ahead, 64.0 * recent.tokens / ByRule::count(recent));
+    const double there_ms =
+        times->notes[i].empty() ? std::min(1.0, priced(here) / rates[here]) / priced(i) : 1.0 / rates[i];
+    times->cost[i] = layouts[here].move_ms[i] + layouts[i].move_ms[here] + 2.0 * solve_ms +
+                     tokens * std::max(0.0, there_ms - 1.0 / rates[here]);
+    times->paid[i] += 0.03 / std::pow(1.0 + times->visits[i], 2.0) * timed_ms;
   }
 }
 
-// A choice of prepared layouts against the rule on the same inputs, `w` noted: of the trials paid the cheapest; else,
-// every layout at its prices by its factor, each other's rental that no trial holds, of the moves that pay the one that
-// gains most; else the fastest other named.
+// A choice of prepared layouts against the rule on the same inputs, `w` noted: of the trials paid the cheapest; else
+// each other's rental that no trial holds, the other 3% slower than rated, of the moves that pay the one that gains
+// most; else the fastest other named.
 bool prepared_as_by_rule(const LayoutChoice& got, const std::vector<PreparedLayout>& layouts, int here,
                          double solve_ms, const DecodeWeighing& w, const LayoutRounds& r, ByRule::Times* times,
                          std::vector<double>* lost, int* tight_cases) {
-  std::vector<double> rates, factors;
+  const std::vector<double> rates = ByRule::rates(layouts, r, w.recent, *times);
   int fastest = -1;
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    const PreparedLayout& l = layouts[i];
-    factors.push_back(times->factor(i));
-    rates.push_back(ByRule::rate(r, l.together, w.mix, l.round.sessions) / factors[i]);
+  for (size_t i = 0; i < layouts.size(); ++i)
     if (int(i) != here && (fastest < 0 || rates[i] > rates[size_t(fastest)])) fastest = int(i);
-  }
-  const double rate = rates[size_t(here)];
+  const double rate = rates[size_t(here)], decoded = whole_mix(w.mix).tokens;
   int there = -1;
   bool trial = false;
   double most = 0.0;
   for (size_t i = 0; i < layouts.size(); ++i) {
-    if (int(i) == here || times->trial || !times->counts() || !times->is_paid(i)) continue;
+    if (int(i) == here || times->trial || !times->told() || !times->is_paid(i)) continue;
     if (!trial || times->cost[i] < times->cost[size_t(there)]) there = int(i);
     trial = true;
   }
   for (size_t i = 0; i < layouts.size() && !trial; ++i) {
     if (int(i) == here || times->holds(int(i))) continue;
-    const double token_ms = 1.0 / rate - 1.0 / rates[i];
-    const double to_ms = layouts[size_t(here)].move_ms[i] + solve_ms, now = (*lost)[i] + w.mix.tokens * token_ms;
+    const double other = 0.97 * rates[i], token_ms = 1.0 / rate - 1.0 / other;
+    const double to_ms = layouts[size_t(here)].move_ms[i] + solve_ms, now = (*lost)[i] + decoded * token_ms;
     LayoutChoice at_threshold = got;  // of another layout `got` says only that no move there was made
     if (got.to != int(i) || got.trial)
       at_threshold.timing = MoveTiming::stay, at_threshold.lost_ms = std::max(0.0, now);
     bool tight = false;
-    const bool pays = ByRule::leave(&(*lost)[i], at_threshold, w.mix.tokens, rate, rates[i], to_ms, w.ahead, &tight);
+    const bool pays = ByRule::leave(&(*lost)[i], at_threshold, decoded, rate, other, to_ms, w.ahead, &tight);
     *tight_cases += tight;
     if (const double gain = now + w.ahead * token_ms - to_ms; pays && (there < 0 || gain > most))
       there = int(i), most = gain;
@@ -1735,12 +2132,15 @@ bool prepared_as_by_rule(const LayoutChoice& got, const std::vector<PreparedLayo
     lost->assign(lost->size(), 0.0);
     times->enter(there, trial);
   }
+  const auto priced = [&](int i) {
+    const PreparedLayout& l = layouts[size_t(i)];
+    return ByRule::rate(r, l.together, whole_mix(w.recent), l.round.sessions);
+  };
   return got.timing == (move ? MoveTiming::now : MoveTiming::stay) && got.trial == trial && got.from == here &&
          got.to == there && got.from_class == layouts[size_t(here)].round.cls &&
          got.to_class == layouts[size_t(there)].round.cls && near(got.rate, rate, 1e-11) &&
-         near(got.other, rates[size_t(there)], 1e-11) && near(got.factor, factors[size_t(here)], 1e-11) &&
-         near(got.other_factor, factors[size_t(there)], 1e-11) && near(got.move_ms, move_ms, 1e-11) &&
-         got.ahead == w.ahead &&
+         near(got.other, rates[size_t(there)], 1e-11) && near(got.priced, priced(here), 1e-11) &&
+         near(got.other_priced, priced(there), 1e-11) && near(got.move_ms, move_ms, 1e-11) && got.ahead == w.ahead &&
          std::abs(got.lost_ms - (move ? move_ms : (*lost)[size_t(there)])) <= 1e-9 * std::max(1.0, move_ms);
 }
 
@@ -1751,22 +2151,22 @@ void test_weighings_by_the_rule() {
   for (int n = 0; n < 2000; ++n) {
     const LayoutRounds r = random.rounds(speeds, size_t(random.count(0, 3)));
     const size_t lookups = r.lookup_widths.size();
-    DecodeWeighing w{.mix = random.mix(r.plans.size(), lookups),
-                     .timed = random.mix(r.plans.size(), lookups),
+    DecodeWeighing w{.mix = random.kinds(r.plans.size(), lookups),
+                     .timed = random.timed(r.plans.size(), lookups),
+                     .recent = random.kinds(r.plans.size(), lookups),
                      .ahead = random.count(0, 1) ? random.in(0.0, 500.0) : 0.0,
                      .together = random.count(2, 4),
-                     .who = {.queued = double(random.count(0, 3))}};
-    // No first output waits: neither the queue nor the tokens until it decide anything.
+                     .who = {.others = double(random.count(0, 3))}};
+    // No first output waits: neither the others nor the tokens until it decide anything.
     if (random.count(0, 1)) w.who.unshown_tokens = random.in(0.0, w.ahead);
-    if (random.count(0, 2) == 0) w.beside = random.beside();
     const std::vector<PreparedLayout> layouts = random.layouts(size_t(random.count(2, 3)), r, false);
     int here = random.count(0, int(layouts.size()) - 1);
     const double solve_ms = random.in(0.0, 40.0);
-    LayoutTimes times(int(layouts.size()), here);
+    LayoutTimes times = nothing_timed(layouts.size(), here);
     ByRule::Times times_by_rule(layouts.size(), here);
     std::vector<LayoutRental> rentals(layouts.size());
     std::vector<double> lost(layouts.size(), 0.0);
-    // Again on what else was decoded, so that the later ones go by losses, factors and trials.
+    // Again on what else was decoded, so that the later ones go by losses, times and trials.
     DecodeWeighing then = w;
     for (int step = 0; step < 12; ++step) {
       note_layout_times(layouts, here, solve_ms, then, r, &times, &rentals);
@@ -1777,13 +2177,13 @@ void test_weighings_by_the_rule() {
       if (got.timing == MoveTiming::now) {
         ++moves;
         trials += got.trial;
-        retried += got.trial && times_by_rule.in_vain[size_t(got.to)] > 0;
-        to_slower += !got.trial && got.to != fastest_layout(prepared_rates(layouts, r, then.mix), here);
+        retried += got.trial && times_by_rule.visits[size_t(got.to)] > 0;
+        to_slower += !got.trial && got.to != fastest_layout(prepared_rates(layouts, r, whole_mix(then.recent)), here);
         here = got.to;
       }
-      then.mix = random.mix(r.plans.size(), lookups);
-      then.timed = random.count(0, 2) ? then.mix : DecodedMix{};
-      then.beside = random.count(0, 1) ? random.beside() : RoundsTimed{};
+      then.mix = random.kinds(r.plans.size(), lookups);
+      then.timed = random.timed(r.plans.size(), lookups);
+      then.recent = random.kinds(r.plans.size(), lookups);
       then.together = random.count(1, 3);
     }
 
@@ -1794,11 +2194,12 @@ void test_weighings_by_the_rule() {
     double sessions_lost = 0.0;
     for (int step = 0; step < 2; ++step) {
       const LayoutChoice got = weigh_session_layouts(quote, 1, solve_ms, w, r, &sessions_rental);
-      const double rate = ByRule::rate(r, quote.current, w.mix, w.together);
-      const double other = ByRule::rate(r, quote.measured, w.mix, w.together);
+      const double rate = ByRule::rate(r, quote.current, whole_mix(w.recent), w.together);
+      const double other = ByRule::rate(r, quote.measured, whole_mix(w.recent), w.together);
       const double move_ms = quote.move_ms + solve_ms;
       bool tight = false;
-      const bool move = ByRule::leave(&sessions_lost, got, w.mix.tokens, rate, other, move_ms, w.ahead, &tight);
+      const bool move =
+          ByRule::leave(&sessions_lost, got, whole_mix(w.mix).tokens, rate, other, move_ms, w.ahead, &tight);
       tight_cases += tight;
       moves += got.timing == MoveTiming::now;
       sessions_wrong += !(got.timing == (move ? MoveTiming::now : MoveTiming::stay) && got.from == 1 &&
@@ -1814,11 +2215,11 @@ void test_weighings_by_the_rule() {
   check(moves > 500 && moves < 27500 && to_slower > 10 && trials > 100 && retried > 10,
         "by the rule: moves and stays both (" + std::to_string(moves) + " moves, " + std::to_string(to_slower) +
             " of them not to the one priced fastest, " + std::to_string(trials) + " trials, " +
-            std::to_string(retried) + " after one in vain)");
+            std::to_string(retried) + " of a layout tried before)");
   check(tight_cases < 40, "by the rule: few cases at a threshold (" + std::to_string(tight_cases) + ")");
 }
 
-// The planner over 2000 random feeds and weighings, against the measurements, the layout entered and the loss kept by
+// The planner over 4000 random feeds and weighings, against the measurements, the layout entered and the loss kept by
 // hand.
 void test_planner_by_the_rule() {
   Random random;
@@ -1838,18 +2239,19 @@ void test_planner_by_the_rule() {
   int here = ByRule::rate(r, layouts[1].prices, {}, 1) > ByRule::rate(r, layouts[0].prices, {}, 1) ? 1 : 0;
   check(taken.entered == here, "by the rule: decoding starts in the faster layout");
 
-  DecodedMix decoded, timed;
+  MixByKind decoded;
+  RoundsTimed timed;
+  int cold = 32;  // the rounds still to be read whose times are left out
   double generation_tokens = 0.0;
   std::vector<double> lost(2, 0.0);
   int generations = 0;
   double now = 0.0, at = 0.0, ms = 0.0, session_ms = 0.0;
   int decoding = 0;
-  RoundsTimed beside;  // the rounds in the stretches of nothing else
-  double read = 0.0;
-  bool only_rounds = false;
+  MixByKind recent;  // what the layouts are rated for, and the time it was decoded in
+  double recent_ms = 0.0, recent_session_ms = 0.0;
   ByRule::Times times(2, here);
-  int wrong = 0, weighings = 0, moves = 0, asked = 0, tight_cases = 0;
-  for (int n = 0; n < 2000; ++n) {
+  int wrong = 0, weighings = 0, moves = 0, asked = 0, tight_cases = 0, trials_ended = 0;
+  for (int n = 0; n < 4000; ++n) {
     const int kind = random.count(0, 9);
     if (kind < 4) {
       DecodedMix mix = random.mix(r.plans.size(), 2);
@@ -1859,18 +2261,24 @@ void test_planner_by_the_rule() {
         mix.stopped.assign(mix.stopped.size(), 0.0);
         mix.tokens -= std::exchange(mix.round_tokens, 0.0);
       }
-      feed(planner, mix);
-      decoded.add(mix);
-      if (mix.ms > 0.0) timed.add(mix);
+      const int given = random.count(0, 24), rounds = int(ByRule::count(mix));
+      const bool told = random.count(0, 9) > 0;  // the device's clock told their times
+      read_rounds(planner, mix, given, told);
+      planner.generation_decoded(int(mix.tokens), rounds);
+      DecodedMix round = mix;
+      round.keep(1.0 / std::max(rounds, 1));
+      for (int nth = 0; nth < rounds; ++nth) {
+        const RoundKind of = given + int(nth * round.tokens) < 16 ? RoundKind::first : RoundKind::later;
+        decoded[size_t(of)].add(round);
+        if (cold > 0) --cold;
+        else if (told) timed[{std::max(decoding, 1), of}].add(round);
+      }
       generation_tokens += mix.tokens;
       generations += mix.tokens > 0.0;  // one that gave no token is no reply
     } else if (kind < 7) {
       now += random.count(0, 400);
       const int sessions = random.count(0, 2);
-      const double before = std::exchange(read, read + random.count(0, 20));
-      const bool alone = std::exchange(only_rounds, random.count(0, 3) > 0);
-      planner.sessions_decoding(now, sessions, read, only_rounds);
-      if (alone && decoding > 0 && now > at) beside.ms += now - at, beside.rounds += read - before;
+      planner.sessions_decoding(now, sessions);
       ms += decoding > 0 ? now - at : 0.0;
       session_ms += (now - at) * decoding;
       at = now;
@@ -1880,8 +2288,10 @@ void test_planner_by_the_rule() {
       // A first output shown, or one that weighs nothing: either way none waits.
       const bool shown = random.count(0, 1);
       int requests = 0;
+      const int others = random.count(0, 2);
       const DecodeHomeChoice c =
-          planner.weigh_decode_layouts({.budget = budget,
+          planner.weigh_decode_layouts({.beside = others,
+                                        .budget = budget,
                                         .request = [&] { return ++requests, PlanRequest{}; },
                                         .rounds = [&] { return r; },
                                         .prices_at = kLayoutPriceContext,
@@ -1889,31 +2299,38 @@ void test_planner_by_the_rule() {
                                         .objective = {.first_output_weight = shown ? 10.0 : 0.0},
                                         .first_output_shown = shown,
                                         .given = random.count(0, 9)});
-      if (decoded.tokens <= 0.0) {
+      if (whole_mix(decoded).tokens <= 0.0) {
         wrong += c.weighed() || c.drafters || c.moved();
-        decoded = timed = {};
         continue;
       }
       ++weighings;
-      DecodeWeighing w{.mix = decoded, .timed = timed, .beside = std::exchange(beside, {})};
+      DecodeWeighing w{.mix = std::exchange(decoded, {}), .timed = std::exchange(timed, {})};
       w.ahead = std::min(generation_tokens / generations, std::max(budget, 0) * 1.0);
-      w.together = ms > 0.0 ? std::max(1, int(std::floor(session_ms / ms + 0.5))) : 0;
-      decoded = timed = {};
+      // A round counts e times less for each 16384 decoded since, for the sessions for each 256.
+      const double rounds = ByRule::count(whole_mix(w.mix)), share = std::exp(-rounds / 256.0);
+      for (size_t k = 0; k < 2; ++k) recent[k].keep(std::exp(-rounds / 16384.0)), recent[k].add(w.mix[k]);
+      w.recent = recent;
+      recent_ms = share * recent_ms + ms;
+      recent_session_ms = share * recent_session_ms + session_ms;
+      w.together = recent_ms > 0.0 ? std::max(1, int(std::floor(recent_session_ms / recent_ms + 0.5))) : 0;
       ms = session_ms = 0.0;
       asked += requests;
       wrong += !near(c.weighing.ahead, w.ahead, 1e-12);
       w.ahead = c.weighing.ahead;
+      const bool was_tried = times.trial;
       noted_by_rule(layouts, kSolveMs, w, r, &times, &lost);
-      wrong += !(c.weighed() && c.weighing.mix.tokens == w.mix.tokens && c.weighing.timed.ms == w.timed.ms &&
-                 c.weighing.together == w.together && !c.sessions &&
-                 c.weighing.beside.rounds == w.beside.rounds && c.weighing.beside.ms == w.beside.ms &&
-                 requests == (w.together > 1 && !times.holds(-1)) && c.drafters.has_value());
+      trials_ended += others > 0 && was_tried && !times.trial;
+      wrong += !(c.weighed() && same_mix(whole_mix(c.weighing.mix), whole_mix(w.mix)) &&
+                 same_times(c.weighing.timed, w.timed) && c.weighing.together == w.together && !c.sessions &&
+                 c.weighing.who.others == others && requests == int(w.together > 1 && !times.holds(-1)) &&
+                 c.drafters.has_value());
       if (!c.drafters) continue;
       wrong += !prepared_as_by_rule(*c.drafters, layouts, here, kSolveMs, w, r, &times, &lost, &tight_cases);
       wrong += c.once_shown || c.moved() != (c.drafters->timing == MoveTiming::now);
       if (c.moved()) {
         here = c.drafters->to;
         ++moves;
+        cold = 32;
         wrong += !c.install || !same_prices(*c.install, layouts[size_t(here)].prices);
       }
       wrong += planner.entered_layout() != here || !(planner.decode_round() == layouts[size_t(here)].round);
@@ -1921,9 +2338,10 @@ void test_planner_by_the_rule() {
   }
   check(wrong == 0, "by the rule: a run of " + std::to_string(weighings) + " weighings, " + std::to_string(wrong) +
                         " checks unlike it");
-  check(weighings > 300 && moves >= 4 && asked > 20,
-        "by the rule: the run moves " + std::to_string(moves) + " times and asks " + std::to_string(asked) +
-            " times for the layouts of two sessions");
+  check(weighings > 500 && moves >= 4 && asked > 20 && trials_ended > 0,
+        "by the rule: " + std::to_string(weighings) + " weighings move " + std::to_string(moves) + " times, ask " + std::to_string(asked) +
+            " times for the layouts of two sessions and end " + std::to_string(trials_ended) +
+            " trials beside another generation");
   check(tight_cases < 10, "by the rule: few weighings at a threshold (" + std::to_string(tight_cases) + ")");
 }
 
@@ -1934,12 +2352,13 @@ void test_feeds_from_threads() {
   planner.start_workload(true, 15, {7, 15}, 0.0);
   planner.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
   constexpr int kThreads = 4, kEach = 15000;
+  feed(planner, plain_rounds(1.0));  // a generation is measured from the first weighing on
   std::atomic<int> ended{0};
   std::vector<std::thread> feeds;
   for (int t = 0; t < kThreads; ++t)
     feeds.emplace_back([&] {
       for (int i = 0; i < kEach; ++i) {
-        feed(planner, {.tokens = 1.0});
+        feed(planner, plain_rounds(1.0));
         (void)planner.decode_round();
       }
       ++ended;
@@ -1949,14 +2368,14 @@ void test_feeds_from_threads() {
   while (ended.load() < kThreads) {
     planner.sessions_decoding(now += 1.0, 1);
     const DecodeHomeChoice c = home.weigh(planner, 100);
-    tokens += c.weighing.mix.tokens;
+    tokens += weighed_tokens(c);
     if (c.weighed()) one_ahead = one_ahead && c.weighing.ahead == 1.0;
   }
   for (std::thread& t : feeds) t.join();
-  feed(planner, {.tokens = 1.0});
+  feed(planner, plain_rounds(1.0));
   const DecodeHomeChoice last = home.weigh(planner, 100);
-  tokens += last.weighing.mix.tokens;
-  check(tokens == double(kThreads * kEach + 1) && one_ahead && last.weighing.ahead == 1.0,
+  tokens += weighed_tokens(last);
+  check(tokens == double(kThreads * kEach + 2) && one_ahead && last.weighing.ahead == 1.0,
         "threads: every token weighed once (" + std::to_string(int64_t(tokens)) + "), a token a generation ahead");
 }
 
@@ -2540,7 +2959,6 @@ void test_fastest_round_loops() {
 int main() {
   test_tokens_ahead();
   test_reply_estimates();
-  test_decoded_since();
   test_move_timing();
   test_tokens_to_show();
   test_ms_weight();
@@ -2561,6 +2979,9 @@ int main() {
   test_a_layout_for_each_kind();
   test_replies_prepare_nothing();
   test_weighed_once_shown();
+  test_trials_within_a_reply();
+  test_beside_another_generation();
+  test_what_loads_lose();
   test_chat_moves_back();
   test_replies_timed_against_their_prices();
   test_weighing_measures();

@@ -55,10 +55,10 @@ void RoundPrices::begin(const plan::Plans& plans, const std::vector<int>& block_
   }
   tokens.resize(n);
   trees.resize(int(block_drafts.size()));
+  chosen = n > 1 || !plans.given.empty();
 }
 
-void RoundPrices::finish(const plan::Plans& plans, bool strict) {
-  chosen = plans.widths.size() > 1 || !plans.given.empty();
+void RoundPrices::finish(const plan::Plans& plans, bool strict, bool learns) {
   const std::vector<int> narrower = narrower_rounds(plans, trunks);
   std::vector<int> lookup_narrower(lookup_ms.size(), -1);
   for (size_t k = 1; k < lookup_narrower.size(); ++k) lookup_narrower[k] = int(k - 1);
@@ -66,8 +66,8 @@ void RoundPrices::finish(const plan::Plans& plans, bool strict) {
     make_strict(&ms, narrower);
     make_strict(&lookup_ms, lookup_narrower);
   }
-  round_costs.reset(ms, at, &narrower);
-  lookup_costs.reset(lookup_ms, at, &lookup_narrower);
+  round_costs.reset(ms, at, &narrower, learns && chosen);
+  lookup_costs.reset(lookup_ms, at, &lookup_narrower, learns && chosen);
 }
 
 void RoundPrices::clear() {

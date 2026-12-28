@@ -3760,15 +3760,14 @@ void test_layout_round_prices() {
   const LayoutRoundPrices given{{2.0, 4.0, 5.0, 0.5}, {3.0, 6.0}};
   check(layout_rate(rated, given, {}) == 1.0 && layout_rate(rated, given, {}, 2) == 2.0,
         "layout rate: nothing decoded, the best chain's tokens a millisecond for each session");
-  // 100 tokens: 30 from two lookups of 3 (6 ms), 60 from ten plain rounds and five of the block's (40 ms), and 10 no
-  // round gave, at the best chain's rate (10 ms).
+  // 90 tokens: 30 from two lookups of 3 (6 ms), 60 from ten plain rounds and five of the block's (40 ms).
   DecodedMix decoded;
-  decoded.tokens = 100.0, decoded.lookup_tokens = 30.0, decoded.round_tokens = 60.0;
+  decoded.tokens = 90.0, decoded.lookup_tokens = 30.0, decoded.round_tokens = 60.0;
   decoded.lookup_rounds = {2.0, 0.0};
   decoded.rounds = {10.0, 5.0, 0.0, 0.0};
-  check(close_to(layout_rate(rated, given, decoded), 100.0 / 56.0) &&
-            close_to(layout_rate(rated, given, decoded, 2), 100.0 / 28.0),
-        "layout rate: the rounds decoded at the layout's prices of them, the other tokens at its best chain's rate");
+  check(close_to(layout_rate(rated, given, decoded), 90.0 / 46.0) &&
+            close_to(layout_rate(rated, given, decoded, 2), 90.0 / 23.0),
+        "layout rate: the rounds decoded at the layout's prices of them");
   // 30 tokens from twenty of the sequential drafter's rounds (100 ms): the best chain gives them in 30 ms.
   DecodedMix dear;
   dear.tokens = dear.round_tokens = 30.0;
@@ -4410,12 +4409,16 @@ void test_sessions_weighing_with_drafter() {
   bool refused = false;  // every solve not made before
   const auto nothing = [](const ManifestRequest&) { return ResourceManifest{}; };
   double now = 0.0;
-  // `mix` decoded by `sessions` sessions together on `by`, then a weighing with no token ahead.
+  // `mix` read by `sessions` sessions together on `by`, then a weighing with no token ahead.
   const auto weigh_on = [&](UnifiedPlanner& by, const DecodedMix& mix, int sessions = 2) {
     requests = round_asks = 0;
     by.sessions_decoding(now, sessions);
+    const int read = int(std::ceil(round_count(mix)));
+    DecodedMix round = mix;
+    round.keep(1.0 / read);
+    for (int n = 0; n < read; ++n) by.round_read(round, int(n * round.tokens), true);
+    by.generation_decoded(int(mix.tokens), read);
     by.sessions_decoding(now += 500.0, 0);
-    by.generation_decoded(mix, mix);
     return by.weigh_decode_layouts({.budget = 0,
                                     .request =
                                         [&] {
@@ -4430,17 +4433,23 @@ void test_sessions_weighing_with_drafter() {
                                     .cache_layers = cache_layers});
   };
   const auto weigh = [&](const DecodedMix& mix) { return weigh_on(planner, mix); };
+  // The first rounds in the layout decoding is in, whose times are left out, are over.
+  const auto cold_over = [&] {
+    for (int n = 1; n <= kColdRounds; ++n) planner.round_read(drafted(1e-12), 0, true);
+    weigh(drafted(1e-12));
+  };
   constexpr double kSlow = 1.2, kSlower = 2.0;
+  cold_over();
   const DecodeHomeChoice stay = weigh(timed(first[in], few, kSlow));
   check(stay.sessions && stay.sessions->timing == MoveTiming::stay && near_to(stay.sessions->rate, rate) &&
             near_to(stay.sessions->other, other) && stay.sessions->move_ms == move_ms &&
             near_to(stay.sessions->lost_ms, few * token_ms),
         "sessions beside a drafter: both counts' layouts on the cache's layers, the loss short");
-  check(stay.drafters && !stay.moved() && near_to(stay.drafters->factor, kSlow) &&
-            stay.drafters->other_factor == stay.drafters->factor && requests == 1 && round_asks == 1,
+  check(stay.drafters && !stay.moved() && near_to(stay.drafters->priced / stay.drafters->rate, kSlow) &&
+            near_to(stay.drafters->other_priced / stay.drafters->other, kSlow) && requests == 1 && round_asks == 1,
         "sessions beside a drafter: the sessions stay, the prepared layouts weighed too, the rounds asked once");
 
-  const DecodeHomeChoice move = weigh(drafted(enough));
+  const DecodeHomeChoice move = weigh(timed(first[in], enough, kSlow));
   check(move.moved() && move.sessions && move.sessions->timing == MoveTiming::now &&
             move.taken && !move.drafters && requests == 1 && round_asks == 1,
         "sessions beside a drafter: the loss pays, no other weighing");
@@ -4460,10 +4469,16 @@ void test_sessions_weighing_with_drafter() {
         "  decoding in the one start_layout names, its prices to install");
 
   const size_t here = size_t(start);
-  const DecodeHomeChoice next = weigh(timed(want[here], 8.0, kSlower));
+  cold_over();
+  const DecodedMix since = timed(want[here], 8.0, kSlower);
+  const LayoutRoundPrices& together = want[here].together;
+  const double by_itself = since.ms / rounds_ms(since, 2.0 * layout_chain(rounds, together), together, 2);
+  const DecodeHomeChoice next = weigh(since);
+  const double slower = next.drafters ? next.drafters->priced / next.drafters->rate : 0.0;
   check(next.drafters && !next.sessions && !next.moved() && requests == 0 && next.drafters->from == start &&
-            near_to(next.drafters->factor, kSlower),
-        "  the layouts' times are those of what was decoded since the move alone");
+            slower > kSlow && slower < 0.99 * by_itself,
+        "  what is decoded since the move adds to the times known (" + std::to_string(slower) + " times its prices, " +
+            std::to_string(by_itself) + " by it alone)");
 
   const auto loaded = [&](UnifiedPlanner& by) {
     by.start_workload(true, 7, lookups, 0.0);

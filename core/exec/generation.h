@@ -42,6 +42,7 @@
 #include "core/exec/score.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
+#include "core/os/os.h"
 #include "core/session/session.h"
 #include "core/speculation/chooser.h"
 #include "flyx/backend_abi.h"
@@ -216,6 +217,15 @@ std::string prompt_too_long(size_t tokens, int max_ctx);
 // What a request whose thinking budget is 0 is told (GenerateRequest::thinking_budget).
 inline constexpr const char* kZeroThinkingBudget = "a thinking budget is at least 1 token";
 
+// The backend's launch of a round of `seqs`, by `launch`.
+struct RoundLaunch {
+  int rc = 0;
+  bool captured = false;  // a graph of the round: the host was held while the device may have run out of work
+  double paced_ms = 0.0;  // what it took keeping pace with the device: none of a capture
+};
+RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, size_t n,
+                            const std::function<int()>& launch);
+
 class Generation {
  public:
   // `req` (and the grammar and cancel flag it points to) must outlive the
@@ -297,7 +307,7 @@ class Generation {
   // Rounds launched and not yet read.
   int in_flight() const { return in_flight_; }
   // The next call that waits for the device would not wait.
-  bool device_ready() const;
+  bool device_ready();
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
@@ -311,10 +321,11 @@ class Generation {
   // Follow with commit_round() for the selected candidate before launching (room: its plan::ScheduledRound's).
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
-  void launched(const NextRound& r) {
+  void launched(const NextRound& r, const exec::DeviceClock::Job& job, double paced_ms) {
+    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, paced_ms);
     result_.rounds_behind += in_flight_ > 0;
-    launched_[in_flight_++] = {r.round, kUntimed, 0, false, 0};
-    decide_anew();  // the time between reads is the batch's
+    launched_[in_flight_++] = {r.round, job};  // the time between reads is the batch's
+    decide_anew();
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
   void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
@@ -354,6 +365,8 @@ class Generation {
   // Asks the backend to read ahead the token tables of the prompt's rows from `pos` (input_prep.h: beat 2), once for a
   // position: as the request is admitted, then as each later pass starts, before its planning.
   void read_ahead(int pos);
+  // prefill_ex, told the device's clock.
+  int launch_pass(flyx_plan* plan, const flyx_prefill_input& in, const flyx_gen_params* sample);
   // What prefill_ex takes for `pass`: its tokens, the image rows inside it (their indices in *embed_rows, which must
   // outlive the call) and its positions.  kept_at: where the backend keeps a state inside it (-1: nowhere).
   flyx_prefill_input prefill_input(const plan::PrefillPass& pass, int kept_at, std::vector<int32_t>* embed_rows) const;
@@ -364,15 +377,18 @@ class Generation {
   // The rounds' phase starts, the prompt's token delivered; more: the reply goes on past it.
   void begin_rounds(bool more);
   bool round(bool wait, bool* busy);
-  // A round in flight: when it was launched (os::now_ms; kUntimed: never timed, the device not this generation's
-  // alone), the context it was launched at, whether none was in flight then, and Engine::generation_epoch() there.
-  static constexpr double kUntimed = 1e300;
+  // The round plan of drafter `drafter`'s chain of `drafts` drafts (-1: none).
+  long chain_plan(int drafter, int drafts) const;
+  // A round in flight, as the device's clock knows it: the context at launch, whether none was in flight then,
+  // and Engine::generation_epoch() there.
   struct LaunchedRound {
     RoundChoice round;
-    double ms = kUntimed;
+    exec::DeviceClock::Job job;
     int at = 0;
     bool idle = false;
     uint64_t epoch = 0;
+    // When it began on the device (0: unknown): at launch, or, launched behind another, as that one ended,
+    // by its price until read and then by the time between reads. A launch may have held back the read itself.
     double began_ms = 0;
   };
   // A round read, and what the clock says of it.
@@ -380,6 +396,7 @@ class Generation {
     flyx_round_result r{};
     flyx_token_logprob logprobs[FLYX_MAX_WIDE_ROWS]{};
     LaunchedRound was;
+    std::optional<double> device_ms;
     long ran = -1;           // the round plan whose work it did (ran_as), a lookup round's its width's index
     double took_ms = 0.0;    // 0: the clock tells none.  The fixed rounds' costs learn it, and the chooser holds a
                              // drafter's adaptive rounds to plain decoding by it (RoundChooser::result)
@@ -396,7 +413,6 @@ class Generation {
   void count_round(const ReadRound& read);
   void tell_chooser(const ReadRound& read, bool costs_learned);
   void check_home();
-  long chain_plan(int drafter, int drafts) const;
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
   // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
@@ -407,7 +423,6 @@ class Generation {
   bool ended(int finish_reason);
   // The prompt and what the client saw of the reply become the session's conversation (Session::publish).
   void keep_conversation(const std::vector<int32_t>& reply, size_t published, int32_t stop_token);
-  // Whether rounds follow the prompt.
   bool cancelled() const;
   // The penalties, where the request has any, count these `n` tokens as the reply's.
   bool penalize(const int32_t* reply, int n);
@@ -483,6 +498,7 @@ class Generation {
   std::optional<flyx_seq_limits> prefill_limits_;
   PrefillCheckpoints ckpts_;       // which checkpoints the prompt's passes take, and where
   std::optional<plan::PrefillPass> ran_;  // the last pass submitted (none: the state is the reused one)
+  exec::DeviceClock::Job pass_;          // ... as the device's clock knows it
   int pos_ = 0;                    // prompt tokens given to the device
   int read_ahead_pos_ = -1;        // where read_ahead was last asked from (-1: nowhere)
   plan::PrefillPassSchedule prefill_schedule_;  // the prompt's passes (prefill_passes.h) and the next one
@@ -493,20 +509,8 @@ class Generation {
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
-  // The rounds by round plan, those that verified none of their block apart, and the lookup rounds by width, with their
-  // tokens and the rounds' wall time; emitted_ at the end (UnifiedPlanner::generation_decoded).
-  plan::DecodedMix decoded_;
-  // What of it was decoded before the last layout move between the rounds (none: no move).
-  plan::DecodedMix timed_from_;
-  // As the rounds in the layout the reply is in begin, at its first or after that move: the clock and the rounds read;
-  // whether this is the engine's only generation, its generation epoch and round prices (the rounds' time is the
-  // layout's where both stay: DecodedMix::ms).
-  void begin_timed_rounds();
-  double timed_from_ms_ = 0.0;
-  int timed_from_round_ = 0;
-  bool decode_alone_ = false;
-  bool memory_moved_ = false;  // other programs took device memory, or gave it back, as this decoded (or before it)
-  uint64_t decode_generation_epoch_ = 0, decode_prices_epoch_ = 0;
+  plan::DecodedMix read_;          // the round read last, as the planner is told it (UnifiedPlanner::round_read)
+  bool memory_moved_ = false;      // other programs took device memory or gave it back before or during decoding
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};
   bool score_first_ready_ = false;
@@ -566,11 +570,12 @@ class Generation {
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
   // After each round's tokens: the reply's first output, once shown, is told the planner
-  // (UnifiedPlanner::note_first_shown); a layout move that waited for it (plan::MoveTiming::once_shown) is weighed
-  // again at a decode home of its own, asked for here once the reply decodes alone.
+  // (UnifiedPlanner::note_first_shown), and a decode home of its own is asked for where the planner has the layouts
+  // weighed within the reply (UnifiedPlanner::weighing_due).
   void note_shown();
+  bool ended() const;  // the reply decodes no more
   bool shown_noted_ = false;
-  bool move_waits_ = false;        // for the first output to be shown
+  bool move_waits_ = false;        // the last weighing's move, for the first output to be shown
   bool rehome_for_move_ = false;   // the replan due is for that weighing alone
   // This prompt's pass ran on the bound decode layout (unified_bound_prefill_pass): nothing was solved or published for
   // it, and the decode home after it keeps that layout where it still serves the rounds (ensure_decode_home).

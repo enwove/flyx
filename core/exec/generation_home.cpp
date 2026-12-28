@@ -85,8 +85,8 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
 void Generation::forget_round_times() {
   read_ms_ = 0;
   if (e_->generations() > 1 || result_.usage.rounds == 0) return;
-  if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
-  if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
+  e_->round_costs()->layout_changed();
+  e_->lookup_costs()->layout_changed();
   s_->rounds().layout_changed();
 }
 
@@ -96,19 +96,20 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  // Alone on the engine, the session may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one
-  // for the sessions decoding together, the one another kind of round is fastest in); the work below is then solved for
-  // it, never taken from the bound layout's, which the bound launch knows by its rounds' width alone.  A move that
-  // waited for the reply's first output is left to the next reply where this one has ended.
-  const bool ended = finish_ || emitted_ >= max_new_ || (phase_ == Phase::kRounds && !launching_);
-  bool moved = false;
-  if (e_->generations() <= 1 && !(move_waits_ && ended)) {
-    const plan::MoveTiming timing = e_->weigh_decode_layouts(
-        [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
-        std::max(0, max_new_ - emitted_), objective_, shown(), emitted_);
-    move_waits_ = timing == plan::MoveTiming::once_shown;
-    moved = timing == plan::MoveTiming::now;
-  }
+  // Decoding may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one for the sessions decoding
+  // together, the one another kind of round is fastest in); the work below is then solved for it, never taken from the
+  // bound layout's, which the bound launch knows by its rounds' width alone.
+  const plan::MoveTiming timing = e_->weigh_decode_layouts(
+      {.beside = std::max(0, e_->generations() - 1),
+       .move_waits = move_waits_,
+       .ended = ended(),
+       .budget = req_.shows_output() ? std::max(0, max_new_ - emitted_) : 0,
+       .request = [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+       .objective = objective_,
+       .first_output_shown = shown(),
+       .given = emitted_});
+  move_waits_ = timing == plan::MoveTiming::once_shown;
+  const bool moved = timing == plan::MoveTiming::now;
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   if (std::exchange(unified_prefill_on_bound_, false) && !moved && !e_->device_budget_moved()) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
@@ -142,12 +143,6 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     // each keeping the context growth its rounds measured (RoundCosts::layout_changed): a tree read slow at a long
     // context is not priced at its short-context load again.
     forget_round_times();
-  }
-  if (moved && result_.usage.rounds > 0) {
-    // What it decoded before is the layout's it left.
-    timed_from_ = decoded_;
-    timed_from_.tokens = double(emitted_);
-    begin_timed_rounds();
   }
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;

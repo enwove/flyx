@@ -66,7 +66,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   const size_t n_adaptive = adaptive_checkpoints ? adaptive_checkpoints->size() : 0;
   device_stops_.assign(std::max(size_t(n_drafters), n_adaptive), 1);
   if (n_adaptive > 0) {
-    const double plain_ms = plain_ != SIZE_MAX ? (*cost_ms)[plain_] : 1.0;
+    const double plain_ms = plain_ != SIZE_MAX ? priced_.unscaled(plain_, 0) : 1.0;
     stoppers_.resize(n_adaptive);
     stop_rounds_.resize(n_adaptive);
     for (size_t d = 0; d < n_adaptive; ++d) {
@@ -80,7 +80,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
           // round, to which the stopper adds the block drafted before the stop (ConfidenceStopper::set_costs)
           if (plain_ != SIZE_MAX) {
             ws.push_back(0);
-            cs.push_back((*cost_ms)[plain_]);
+            cs.push_back(plain_ms);
             rs.push_back(plain_);
           }
           continue;
@@ -88,7 +88,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
         for (size_t i = 0; i < widths->size(); ++i) {
           if ((*drafters)[i] == int(d) && (*widths)[i] == cp && !spec_.is_tree(i)) {
             ws.push_back(cp);
-            cs.push_back((*cost_ms)[i]);
+            cs.push_back(priced_.unscaled(i, 0));
             rs.push_back(i);
             break;
           }
@@ -227,7 +227,7 @@ double RoundChooser::copy_reach(int copied, int drafts) const {
 }
 
 double RoundChooser::lookup_cost(size_t k, int context) const {
-  if (lookup_costs_ && lookup_cost_ && k < lookup_cost_->size()) {
+  if (lookup_costs_) {
     const double cost = std::max(SpecController::kLeastMs, lookup_costs_->cost(k, context));
     // A cold copy can dominate the engine's price for several replies. Use the measurement we just earned
     // for one more round of that width here, with the same bound on a surprising reading as RoundCosts.

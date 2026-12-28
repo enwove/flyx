@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -645,7 +646,7 @@ inline double tokens_ahead(const ReplyEstimates& e, int budget) {
 // Among several others each has a rental of its own: what was lost against one pays for no move to another.
 //
 // Weighed after every token, that spends at most twice what the better of never moving and moving at once would have,
-// however long the other layout leads.  The planner weighs only where decoding can move (a lone session's decode home,
+// however long the other layout leads.  The planner weighs only where decoding can move (a decode home,
 // UnifiedPlanner::weigh_decode_layouts), and the tokens until the next weighing are decoded in the layout it then
 // keeps, so each weighing counts with what was lost what those tokens would lose: within that bound as far as their
 // count holds.
@@ -658,24 +659,27 @@ inline double tokens_ahead(const ReplyEstimates& e, int budget) {
 struct MoveWaiters {
   double first_output_weight = 0.0;  // the reply's, where its first output is not shown yet
   double unshown_tokens = 0.0;       // the tokens it decodes until then
-  double queued = 0.0;               // ReplyEstimates::queued
+  double others = 0.0;               // what a millisecond of the others' time costs: the queue's and that of the
+                                     // generations beside it, which wait for the move and gain by it as the reply does
 };
-// Of a reply with objective `o` that has given `given` tokens and decodes `ahead` more; `shown`: its first output is.
-MoveWaiters move_waiters(const ReplyEstimates& e, const ReplyObjective& o, bool shown, int given, double ahead);
+// Of a reply with objective `o` that has given `given` tokens and decodes `ahead` more, `beside` other generations
+// running; `shown`: its first output is.
+MoveWaiters move_waiters(const ReplyEstimates& e, const ReplyObjective& o, bool shown, int given, double ahead,
+                         int beside);
 
 // When a layout move is made: not at this weighing, now, or once the reply's first output is shown.
 enum class MoveTiming : uint8_t { stay, now, once_shown };
 // The better of the three by the objective, for a move of `move_ms` out of a layout that loses `per_token` ms a token
 // against the other, has lost `lost_ms` and would lose the `ahead` tokens' more.  The move holds up the reply and the
-// queue whenever it is made, and the reply's first output (at its weight) where it is made before that; once that
+// others whenever it is made, and the reply's first output (at its weight) where it is made before that; once that
 // output is shown, the tokens until then have been decoded where the reply is.  Where no first output waits, it moves
-// now once the loss reaches the move's cost, whoever is queued.  A wait is a rental too: `waited_ms` of the loss came
+// now once the loss reaches the move's cost, whoever else waits.  A wait is a rental too: `waited_ms` of the loss came
 // since the move first waited, and once that reaches what waiting saves, a move that pays now waits no more.  Replies
 // that end before the move they waited for is made (a tool call shown whole ends with its first output) would else keep
 // it waiting without end.
 inline MoveTiming move_timing(double lost_ms, double per_token, double ahead, double move_ms, const MoveWaiters& who,
                               double waited_ms = 0.0) {
-  const double tokens = std::max(0.0, ahead), everyone = 1.0 + who.queued;
+  const double tokens = std::max(0.0, ahead), everyone = 1.0 + who.others;
   double now = everyone * (lost_ms + tokens * per_token - move_ms);
   if (!(who.first_output_weight > 0.0)) return now < 0.0 ? MoveTiming::stay : MoveTiming::now;
   now += who.first_output_weight * (who.unshown_tokens * per_token - move_ms);
@@ -722,68 +726,13 @@ class LayoutRental {
   std::optional<double> waits_from_ms_;  // the loss as the move first waited (none: no move waits)
 };
 
-// Rounds the scheduler timed (DecodeConcurrency).
-struct RoundsTimed {
-  double rounds = 0.0, ms = 0.0;  // every session's rounds; the wall time they took together
-};
-
-// The sessions decoding together: the wall time while any decodes, each stretch weighed by the sessions then in their
-// rounds (the scheduler's, before each step it gives them).  Their rounds share a launch where the layout batches them,
-// and run one after another where it does not, so this is what a layout's rounds are priced for.  Of that time, the
-// stretches in which nothing but rounds ran are also counted with the rounds read in them: they time the rounds of
-// generations beside each other, whose own clocks cannot (DecodedMix::ms).
-class DecodeConcurrency {
- public:
-  // From `now_ms` on, `decoding` sessions are in their rounds (0: none), of which `rounds_read` were read so far;
-  // `only_rounds`: no other generation runs (one in its prompt shares the device with them).
-  void note(double now_ms, int decoding, double rounds_read = 0.0, bool only_rounds = false) {
-    if (decoding_ > 0 && now_ms > at_ms_) {
-      ms_ += now_ms - at_ms_;
-      session_ms_ += (now_ms - at_ms_) * double(decoding_);
-      if (only_rounds_) {
-        rounds_.ms += now_ms - at_ms_;
-        rounds_.rounds += rounds_read - rounds_read_;
-      }
-    }
-    at_ms_ = now_ms;
-    decoding_ = decoding;
-    rounds_read_ = rounds_read;
-    only_rounds_ = only_rounds;
-  }
-  // The rounds timed since the last take.
-  const RoundsTimed& rounds_timed() const { return rounds_; }
-  // The sessions that decoded together since the last call, the nearest whole number to their time-weighted mean, and
-  // the count starts over; 0 where none decoded.
-  int take() {
-    const int sessions = ms_ > 0.0 ? std::max(1, int(std::lround(session_ms_ / ms_))) : 0;
-    ms_ = session_ms_ = 0.0;
-    rounds_ = {};
-    return sessions;
-  }
-  // What a take counted counts again: `taken` is this count as it was before that take.
-  void give_back(const DecodeConcurrency& taken) {
-    ms_ += taken.ms_;
-    session_ms_ += taken.session_ms_;
-    rounds_.rounds += taken.rounds_.rounds;
-    rounds_.ms += taken.rounds_.ms;
-  }
-
- private:
-  double at_ms_ = 0.0;
-  int decoding_ = 0;
-  double ms_ = 0.0, session_ms_ = 0.0;
-  double rounds_read_ = 0.0;
-  bool only_rounds_ = false;
-  RoundsTimed rounds_;
-};
-
 // The tokens decoded since the layouts were last weighed, and the rounds that made them: the lookup rounds by lookup
 // width, the others by round plan (plain decoding's, a drafter's), with the tokens each kind gave.  A layout's rate is
 // for what decoding does: a summary copied from its document is mostly lookup rounds of many tokens and drafted rounds
 // that keep nearly all their drafts, which a layout that keeps more of the target on the device runs faster than one
 // that holds the drafter's weights; a chat's drafted rounds keep a few drafts each, which the held drafter's layout
 // runs faster.
-// `ms`: the wall time the rounds took, where a generation decoded them alone in one layout (0: not timed).
+// `ms`: the rounds' own time (UnifiedPlanner::round_read).
 // `stopped`, by round plan: the rounds that drafted that plan's block and verified none of it (FLYX_STOP_BLOCK's
 // checkpoint of 0 drafts).  `rounds` leaves them out; round_tokens has their tokens.
 struct DecodedMix {
@@ -803,12 +752,65 @@ struct DecodedMix {
     add_counts(rounds, o.rounds);
     add_counts(stopped, o.stopped);
   }
+  // It counts `share` of what it did.
+  void keep(double share) {
+    for (double* const x : {&tokens, &lookup_tokens, &round_tokens, &ms}) *x *= share;
+    for (std::vector<double>* const counts : {&lookup_rounds, &rounds, &stopped})
+      for (double& n : *counts) n *= share;
+  }
+};
+
+// Wall time while any session decodes, and the same time once for each session then decoding.
+struct SessionsTime {
+  double ms = 0.0, session_ms = 0.0;
+  void add(const SessionsTime& o) { ms += o.ms, session_ms += o.session_ms; }
+  void keep(double share) { ms *= share, session_ms *= share; }
+  // The sessions that decoded together: the nearest whole number to their time-weighted mean; 0 where none decoded.
+  int sessions() const { return ms > 0.0 ? std::max(1, int(std::lround(session_ms / ms))) : 0; }
+};
+
+// What a round's time goes by, beside its layout: a text decides how many tokens a round gives and which rounds are
+// chosen, not what a round of a kind costs.  The rounds of a reply's first kFirstTokens tokens are a kind of their own:
+// they read back what the prompt's passes displaced (experts), as many tokens in every layout, however many a round of
+// it gives.
+enum class RoundKind : uint8_t { first, later };
+inline constexpr size_t kRoundKinds = 2;
+using MixByKind = std::array<DecodedMix, kRoundKinds>;
+DecodedMix whole_mix(const MixByKind& kinds);
+struct TimedKind {
+  int sessions = 1;  // decoding together
+  RoundKind kind = RoundKind::later;
+  auto operator<=>(const TimedKind&) const = default;
+};
+using RoundsTimed = std::map<TimedKind, DecodedMix>;
+
+// The sessions decoding together: the wall time while any decodes, each stretch weighed by the sessions then in their
+// rounds (the scheduler's, after each step it gives them).  Their rounds share a launch where the layout batches them,
+// and run one after another where it does not, so this is what a layout's rounds are priced for.
+class DecodeConcurrency {
+ public:
+  // From `now_ms` on, `decoding` sessions are in their rounds (0: none).
+  void note(double now_ms, int decoding) {
+    if (decoding_ > 0 && now_ms > at_ms_)
+      time_.add({.ms = now_ms - at_ms_, .session_ms = (now_ms - at_ms_) * double(decoding_)});
+    at_ms_ = now_ms;
+    decoding_ = decoding;
+  }
+  int decoding() const { return std::max(decoding_, 1); }
+  // Since the last take.
+  const SessionsTime& time() const { return time_; }
+  void take() { time_ = {}; }
+  // What a take counted counts again: `taken` is this count as it was before that take.
+  void give_back(const DecodeConcurrency& taken) { time_.add(taken.time_); }
+
+ private:
+  double at_ms_ = 0.0;
+  int decoding_ = 0;
+  SessionsTime time_;
 };
 
 // The rounds `mix` took.
 double round_count(const DecodedMix& mix);
-// What `now` holds past `then`, an earlier state of it: field by field, the tokens of rounds within the tokens.
-DecodedMix decoded_since(const DecodedMix& now, const DecodedMix& then);
 
 // A decode layout's round prices (price_layout_rounds).  One for each of LayoutRounds::plans, in order: `ms` a round of
 // the plan, `stop_ms` one that drafted its block and verified none of it (DecodedMix::stopped).  `lookup_ms`: one for
@@ -833,131 +835,107 @@ inline double plan_rounds_ms(const DecodedMix& mix, const LayoutRoundPrices& pri
   return ms / double(std::max(sessions, 1));
 }
 
-// The milliseconds a layout takes for `mix`'s rounds: what the rounds' time is held against (LayoutTimes), and the
-// rounds' part of mixed_ms, so that a layout is rated at what its rounds took.  Its lookup rounds and its other rounds
-// each at the layout's prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a
-// drafter's chain or plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds
-// the other layout's chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory)
-// cost this one no more than its best round would.  0 where the rounds gave no tokens, or `chain` is not above 0.
+// The milliseconds a layout takes for `mix`'s rounds: what a layout is rated by, and what the rounds' time is held
+// against (LayoutTimes), so that it is rated at what its rounds took.  Its lookup rounds and its other rounds each at
+// the layout's prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a drafter's
+// chain or plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds the other
+// layout's chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory) cost this
+// one no more than its best round would.  0 where the rounds gave no tokens, or `chain` is not above 0.
 inline double rounds_ms(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
   if (!(chain > 0.0)) return 0.0;
   return std::min(lookup_rounds_ms(mix, prices, sessions), mix.lookup_tokens / chain) +
          std::min(plan_rounds_ms(mix, prices, sessions), mix.round_tokens / chain);
 }
-// The milliseconds it takes to decode `mix`: its rounds', and the tokens no round gave (a reply's first, its prompt's)
-// at `chain`.  0 where there are no tokens, or `chain` is not above 0.
-inline double mixed_ms(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
-  if (!(chain > 0.0) || mix.tokens <= 0.0) return 0.0;
-  return rounds_ms(mix, chain, prices, sessions) +
-         std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
-}
 // The tokens a millisecond it decodes `mix` at.  No tokens: `chain` alone.
 inline double mixed_rate(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
   if (!(chain > 0.0)) return 0.0;
-  const double ms = mixed_ms(mix, chain, prices, sessions);
+  const double ms = rounds_ms(mix, chain, prices, sessions);
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
 
-// The rounds whose times say how a layout runs: a layout's times are those of about the last this many rounds timed in
-// it, a round counting e times less for each this many since.  Several replies of a chat (a drafted one of 128 tokens
-// takes about 50 rounds), so that one cold reply or one of a few tokens is a small part of them.
-inline constexpr double kTimesRounds = 256.0;
+// The rounds that say what decoding does, and what it costs in each layout: about the last this many, a round counting
+// e times less for each this many since, in whichever layout.  Hundreds of replies, so that texts in turn are rated for
+// what they are together, and no turn of the text is taken for the layout's.  A prior.
+inline constexpr double kTimesRounds = 16384.0;
+// The same for the sessions that decode together: a few replies.
+inline constexpr double kSessionsRounds = 256.0;
+// The tokens of a reply whose rounds are RoundKind::first.  A prior.
+inline constexpr int kFirstTokens = 16;
 // The rounds after decoding entered a layout whose times are left out: each kind of round has its graphs captured there
 // at its first ones.  A prior.
-inline constexpr double kColdRounds = 32.0;
-// The timed rounds after those from which on a layout's times say how it runs beside another: about a reply's.
-inline constexpr double kFirstTimesRounds = 64.0;
-// What decoding is taken to lose, as a share of its time, by not knowing what replies would take in another layout
-// (LayoutTimes::pay).  A prior: only the trial it pays for can measure it.  It is also the most of the time decoded
-// that trials of one layout cost by their prices, so a greater one finds a layout priced wrongly sooner and costs the
-// loads more whose prices rank their layouts right.
+inline constexpr int kColdRounds = 32;
+// The timed rounds after those from which on a visit to a layout has told what it can, and from which on the times of
+// one kind of round outweigh those of all kinds in what it costs: about a reply's.  A prior.
+inline constexpr double kFirstTimesRounds = 32.0;
+// What decoding is taken to lose, as a share of its time, by not knowing what rounds cost in another layout
+// (LayoutTimes::pay), and the lead below which times do not tell two layouts apart: a move for its rate pays for more.
+// A prior: only the trial it pays for can measure it.
 inline constexpr double kUntriedLead = 0.03;
-// How many times less that is after each trial of a layout in vain: what it found out is taken to hold for that many
-// times longer.
-inline constexpr double kUntriedDecay = 4.0;
-// The least share of the time decoded that pays for trials of a layout, by what they cost at the factor it is known at:
-// the text can turn, and a layout that has become the faster one is found within the time this takes to pay for one,
-// however many were in vain before.  A prior.
-inline constexpr double kLeastUntriedLead = 0.002;
+// The replies whose tokens a trial is priced at the least for: the rounds it decodes there can give many times the
+// tokens the rounds decoded so far give (a drafted round's or a lookup's, beside plain decoding's one).  A prior.
+inline constexpr double kTrialReplies = 2.0;
 
-// What replies take in a load's prepared layouts against what the layouts' prices say (rounds_ms; the token a reply's
-// prompt gave came before that time began): the factor each layout's prices are off by, which its rate is divided by.
-// Prices are the planner's model of a round; they miss what it does not see: the rounds the chooser's clock leaves
-// untimed (a reply's first ones, those beside the scheduler's work), the host's other work beside rounds that run their
-// MLPs on its CPU, the context a reply decodes at.  Much of that is the text's and the machine's and slows every layout
-// alike, so only the layout decoding is in has a factor of its own, by its last replies (kTimesRounds).  Of another is
-// known how much slower than its prices it ran beside the one decoding moved to or from (`slowness`), and its factor
-// follows the entered one's; of one never timed nothing is, and the prices alone compare it.
+// What the rounds of each kind took in a load's prepared layouts, which their prices (rounds_ms) are corrected by.
+// Prices are the planner's model of a round; what they miss is partly the machine's, the kind's of round and the
+// count's of sessions, for every layout alike, and partly the layout's own.  Two layouts are therefore compared by the
+// rounds both have timed (TimedKind): how much further off its prices the one was for them than the other.  Of two that
+// share none, the prices alone say which is faster.  A round tells less the more were timed since, in any layout: what
+// a trial times then outweighs what an earlier one did under other text.
 //
-// Prices can rank two layouts wrongly, and so can times taken as the text changed.  No layout is therefore ruled out
-// for good: what is not known of a layout counts as a small loss against it (kUntriedLead), and once that loss has paid
-// for the trial decoding enters it, whatever it is rated at, before any other move.  A trial lasts until the layout's
-// own times count, and the way back is part of what was paid.  What the trials of one layout cost by the prices is at
-// most that share of the time decoded, and a layout that is the faster one is found in the time its trial takes to pay.
-// After each trial in vain (its own times did not rate the layout the fastest) a layout's next one takes kUntriedDecay
-// times as long to pay, until kLeastUntriedLead pays for it sooner, so a long load tries the slower ones ever more
-// rarely; a layout its own times rate the fastest starts over.
-//
-// Only timed rounds pay, and only they tell.  Where none are (generations beside each other that no scheduler counts),
-// no layout is tried and the prices decide.  Nor is one where decoding is never weighed: no generation is ever alone at
-// its decode home.
+// Prices can rank two layouts wrongly, so none is ruled out for good: what is not known of a layout counts as a small
+// loss against it (kUntriedLead), and once that has paid for a trial (the move there, kColdRounds and kFirstTimesRounds
+// rounds, the move back) decoding enters it, whatever it is rated at and before any other move.  Each visit that timed
+// as many leaves less to know, so the n-th trial takes n * n times as long to pay: the trials of a load cost an ever
+// smaller share of it, and the wait for the next one grows slower than the load.
 class LayoutTimes {
  public:
   // What is known of a layout, which layouts prepared anew for the same class take over.
   struct Known {
-    double slowness = 1.0;  // its factor over that of a layout at 1, both timed on the same load
-    int tried_in_vain = 0;  // since its own times last rated it the fastest
+    RoundsTimed times;      // its rounds among about the last kTimesRounds timed, and what they took
+    int visits = 0;         // that timed kFirstTimesRounds rounds
     LayoutRental trial;     // what of its next trial has been paid
-    double trial_ms = 0.0;  // what that costs by the prices
+    double trial_ms = 0.0;  // what that costs
     double share = 0.0;     // of the time decoded, what pays for it
   };
   LayoutTimes() = default;
-  // `layouts` prepared layouts, decoding in `entered`, no reply timed in any.
-  LayoutTimes(int layouts, int entered) : LayoutTimes(std::vector<Known>(size_t(layouts)), entered, 1.0) {}
-  // Prepared layouts of which `known` is known, decoding in `entered`, a layout of slowness 1 at the factor `common`.
-  LayoutTimes(std::vector<Known> known, int entered, double common);
-  // `decoded` rounds were decoded in the entered layout since the last call; `timed` of them took `took_ms` and take
-  // `priced_ms` at its prices (either not above 0: none timed).  True where its own times count from now on: the
-  // caller then says how they rate it (rated).
-  bool note(double decoded, double timed, double took_ms, double priced_ms);
-  // The entered layout's own times, which now count, rate it the fastest or not: a trial of it is over.
+  // Prepared layouts of which `known` is known, decoding in `entered`.
+  LayoutTimes(std::vector<Known> known, int entered);
+  // `timed` rounds were timed in the entered layout since the last call.  True where this visit has told what it can
+  // from now on: the caller then says how the layout is rated (rated).
+  bool note(const RoundsTimed& timed);
+  // The entered layout is rated the fastest or not: a trial of it is over.
   void rated(bool fastest);
-  // The factor layout `i`'s prices are off by.  The entered one's is what was known of it until its own times count.
-  double factor(int i) const { return common_ * layouts_[size_t(i)].slowness; }
-  // Decoding enters layout `to`, for its rate or to try it.  What was paid for a trial of it or of the one left is
-  // forgotten; what was paid for another's stays.
+  // Decoding enters layout `to`, for its rate or, where it is not the home, to try it.  What was paid for a trial of it
+  // or of the one left is forgotten; what was paid for another's stays.
   void enter(int to, bool trial);
   // `timed_ms` more were decoded and timed in the entered layout: its share is paid for a trial of layout `i`, which
-  // costs `trial_ms` by its prices and `known_ms` by the factor it is known at.
-  void pay(int i, double timed_ms, double trial_ms, double known_ms);
+  // costs `trial_ms`.
+  void pay(int i, double timed_ms, double trial_ms);
   // Whether to try layout `i` while decoding gives `rate` tokens a millisecond, by who that holds up (move_timing).
-  // Only once the entered layout's own times count: the trial is held against them.
+  // Only once this visit has told what it can.
   MoveTiming try_out(int i, double rate, const MoveWaiters& who);
   // What of layout `i`'s trial has been paid, and what it costs.
   double paid_ms(int i) const { return layouts_[size_t(i)].trial.lost_ms(); }
   double trial_ms(int i) const { return layouts_[size_t(i)].trial_ms; }
   bool in_trial() const { return trial_; }
+  // In a trial, the rounds until this visit has told what it can.  0: in none.
+  int rounds_to_tell() const;
   // No move to layout `to` (-1: to layouts prepared anew) is made now: a trial is under way, or one of another layout
-  // is paid and waits for the entered one's own times.  Moves that keep coming would else keep a trial from being made,
-  // or from telling anything.  Neither lasts longer than kColdRounds and kTimesRounds rounds and a reply.
+  // is paid and waits for this visit to tell.  Moves that keep coming would else keep a trial from being made.
   bool holds_move(int to) const;
   // `weighed`, a copy of this one, was weighed and nothing of it is entered (LayoutRental::keep_wait).
   void keep_wait(const LayoutTimes& weighed);
   const Known& known(int i) const { return layouts_[size_t(i)]; }
-  double common() const { return common_; }
 
  private:
-  bool counts() const { return !cold_ && timed_rounds_ >= kFirstTimesRounds; }
+  bool told() const { return visit_rounds_ >= kFirstTimesRounds; }
   std::vector<Known> layouts_;
   int here_ = 0;
-  double common_ = 1.0;                     // the factor of a layout of slowness 1
-  bool trial_ = false;                      // the entered one was entered to try it
-  bool compares_ = false;                   // its own times, once they count, say how it runs beside the one left
-  bool left_counted_ = false;               // the one left had times that counted, which common_ is by
-  bool cold_ = true;                        // in the first kColdRounds rounds there
-  double decoded_rounds_ = 0.0;             // there, since the cold ones
-  double timed_rounds_ = 0.0;               // of them, timed
-  double took_ms_ = 0.0, priced_ms_ = 0.0;  // of those (kTimesRounds)
+  // The layout decoding is in but to try another: the one it last moved to for its rate, or whose trial rated it the
+  // fastest.  Going back there is no trial.
+  int home_ = 0;
+  bool trial_ = false;         // the entered one was entered to try it
+  double visit_rounds_ = 0.0;  // timed since it was entered
 };
 
 // One of the rounds a load chooses from (Plans' widths and drafters).
@@ -1035,7 +1013,7 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
 // plain decoding's one token, a chain's LayoutRoundPlan::tokens; a tree is rated as none.  0 where none is rated.
 double layout_chain(const LayoutRounds& rounds, const LayoutRoundPrices& prices);
 // The tokens a millisecond that layout decodes `mix` at (mixed_rate): its rounds at their prices, or at the best of its
-// rounds (layout_chain) where that is less, as are the tokens no round gave.  `prices` priced for `sessions` decoding
+// rounds (layout_chain) where that is less.  `prices` priced for `sessions` decoding
 // together: the tokens of all of them.
 double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix,
                    int sessions = 1);
@@ -1120,22 +1098,21 @@ std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, c
 int fastest_layout(const std::vector<double>& rates, int but = -1);
 // The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
 // millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals.
-// `known` (one a layout, or none): each rated at how much slower than its prices it is known to run.
-int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
-                 const std::vector<LayoutTimes::Known>& known = {});
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds);
 // The context, in tokens, at which decode layouts' round prices are stated where layouts are compared or a load's round
 // prices seeded: a short one, where the weights a round reads (what layouts differ by) outweigh its K/V.  A prior: the
-// rounds read measure a round's growth with the context (exec::RoundPrices::ms_per_token) and what replies took
-// (LayoutTimes).
+// rounds read measure a round's growth with the context (RoundCosts) and what else the prices
+// miss (LayoutTimes).
 inline constexpr int kLayoutPriceContext = 64;
 
 // What a weighing of the decode layouts goes by, measured since the last one.
 struct DecodeWeighing {
-  DecodedMix mix, timed;  // what was decoded; of it, what generations decoded alone in one layout (DecodedMix::ms)
-  double ahead = 0.0;     // tokens_ahead
-  int together = 0;       // the sessions that decoded together (DecodeConcurrency::take; 0: none measured)
-  MoveWaiters who = {};   // who a move made now holds up
-  RoundsTimed beside = {};  // the rounds the scheduler timed, alone or beside each other (DecodeConcurrency)
+  MixByKind mix;         // what was decoded
+  RoundsTimed timed;     // of it, the rounds timed
+  MixByKind recent;      // what the layouts are rated for: about the last kTimesRounds rounds, `mix` among them
+  double ahead = 0.0;    // tokens_ahead
+  int together = 0;      // the sessions that decoded together over about the last kSessionsRounds (0: none measured)
+  MoveWaiters who = {};  // who a move made now holds up
 };
 
 // A rental's weighing of the layout decoding is in against another (LayoutRental::leave), with what its log line
@@ -1145,26 +1122,25 @@ struct LayoutChoice {
   int from = 0, to = 0;
   ReplyClass from_class = ReplyClass::drafted, to_class = ReplyClass::drafted;  // of prepared layouts
   double rate = 0.0, other = 0.0;           // tokens a millisecond in `from` and in `to`
-  double factor = 1.0, other_factor = 1.0;  // the LayoutTimes::factor each rate is scaled by
-  bool trial = false;                       // a move to learn what replies take in `to`, not for its rate
+  double priced = 0.0, other_priced = 0.0;  // what each would be by the prices alone
+  bool trial = false;                       // a move to learn what rounds take in `to`, not for its rate
   double move_ms = 0.0;                     // the move, its solve in it; a trial's whole cost
   double lost_ms = 0.0;                     // LayoutRental::lost_ms; the move's cost where it moves now
   double ahead = 0.0;                       // DecodeWeighing::ahead
 };
-// What `w` says of the times of prepared layout `here`, noted into `times` against what its prices say: `w.timed`'s
-// rounds at a session's (rounds_ms), or, where not all of `w.mix` was decoded alone, the scheduler's (`w.beside`), each
-// taken for a round of the mix, at the prices of the sessions that decoded together.  The time noted pays for a trial
-// of each other layout: the move there, the move back, a solve each, and what two replies ahead, or the rounds until a
-// layout's times count, would lose there by the prices.  Where `here` runs slower than priced the other is taken at its
-// prices: that it does too is not known.  A trial that ended here has paid each rental, (*rentals)[i], the move back.
-// Two layouts or more.
+// The rounds `w` timed in prepared layout `here`, noted into `times`.  Their time pays for a trial of each other layout:
+// the move there, the move back, a solve each, and what the rounds until it has told, or kTrialReplies, would lose
+// there: at the rate it is known to give, or, where nothing was timed there, at its prices (as far off as `here`'s
+// where that runs faster than priced; where it runs slower, that the other does too is not known).  A trial that ended
+// here has paid each rental, (*rentals)[i], the move back.  Two layouts or more.
 void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms, const DecodeWeighing& w,
                        const LayoutRounds& rounds, LayoutTimes* times, std::vector<LayoutRental>* rentals);
-// Prepared layout `here` against the others, the layouts rated at their prices (prepared_rates) over their factors,
-// once `w` is noted (note_layout_times).  First the trials: of those paid that are to be made, now or once the first
-// output is shown, the cheapest is the choice (LayoutTimes::try_out).  Then each other's rental, (*rentals)[i], where
-// no trial holds the move (LayoutTimes::holds_move), at here's move there plus `solve_ms`: of those whose move pays,
-// the choice is the one that gains most: what was lost against it and what the tokens ahead would lose, less its move.
+// Prepared layout `here` against the others, the layouts rated at their prices for the sessions they are solved for,
+// corrected by what rounds took (LayoutTimes), once `w` is noted (note_layout_times).  First the trials: of those paid
+// that are to be made, now or once the first output is shown, the cheapest is the choice (LayoutTimes::try_out).  Then
+// each other's rental, (*rentals)[i], where no trial holds the move (LayoutTimes::holds_move), at here's move there plus
+// `solve_ms` and at the other's rate less kUntriedLead of it: of those whose move pays, the choice is the one that gains
+// most: what was lost against it and what the tokens ahead would lose, less its move.
 // Else decoding stays and the choice names the fastest other.  A move made now forgets every rental's loss, which was
 // the layout's it leaves; what was paid for trials of a layout neither left nor entered stays (LayoutTimes::enter).
 LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
@@ -1182,8 +1158,11 @@ struct SessionsQuote {
 LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, double solve_ms, const DecodeWeighing& w,
                                    const LayoutRounds& rounds, LayoutRental* rental);
 
-// What a lone decode home gives the weighing (UnifiedPlanner::weigh_decode_layouts).
+// What a decode home gives the weighing (UnifiedPlanner::weigh_decode_layouts).
 struct DecodeHome {
+  int beside = 0;                        // the other generations running
+  bool move_waits = false;               // its last weighing's move waits (DecodeHomeChoice::once_shown)
+  bool ended = false;                    // the reply decodes no more
   int budget = 0;                        // the tokens its generation may still decode
   std::function<PlanRequest()> request;  // its decode request: binding, position, runtime state; asked where needed
   std::function<LayoutRounds()> rounds;  // the load's rounds as the acceptance now is; asked once at most
@@ -1219,11 +1198,18 @@ struct DecodeHomeChoice {
   // A move pays more once the reply's first output is shown: nothing is entered, and what was measured waits to be
   // weighed again then.
   bool once_shown = false;
-  bool weighed() const { return weighing.mix.tokens > 0.0; }
+  bool weighed() const { return whole_mix(weighing.mix).tokens > 0.0; }
   bool moved() const { return install.has_value(); }
   MoveTiming timing() const {
     return once_shown ? MoveTiming::once_shown : moved() ? MoveTiming::now : MoveTiming::stay;
   }
+};
+// A reply after a round, for whether it asks for a decode home of its own to weigh the layouts (weighing_due).
+struct WeighingAt {
+  bool ended = false;               // it decodes no more
+  bool replan_due = false;
+  bool move_waits = false;          // its last weighing's move waits (DecodeHomeChoice::once_shown)
+  bool first_output_shown = false;
 };
 // Which conversations requests come for.  A load's conversations are ranked by how recently a request came for each, 1
 // the last one's, whether its state is on the device or has left it, and as many are followed as the load has sessions
@@ -1265,12 +1251,14 @@ struct QueueBehind {
   double mean() const { return requests > 0.0 ? weights / requests : 0.0; }
 };
 
-// What generations and the scheduler measured: the sessions decoding together and what was decoded since the last
-// weighing (`timed`: of it, what generations decoded alone in one layout); and what the load's replies were, from which
-// reply_estimates makes them out.
+// What generations and the scheduler measured: the sessions decoding together, what was decoded since the last weighing
+// and, of it, the rounds timed in the entered layout; and what the load's replies were, from which reply_estimates makes
+// them out.
 struct DecodeMeasurements {
   DecodeConcurrency concurrency;
-  DecodedMix decoded, timed;
+  MixByKind decoded;
+  RoundsTimed timed;
+  int cold = kColdRounds;                                   // the rounds still to be read whose times are left out
   double generation_tokens = 0.0, generation_rounds = 0.0;  // of the generations that gave a token
   int generations = 0;                                      // how many
   double shown_tokens = 0.0;                                // the tokens given when first outputs were shown
@@ -2062,11 +2050,11 @@ struct ContextQuote {
 // on this machine for this workload and what each costs; a launch reads and keeps what they solved (active_decode,
 // count_kept_round, bound_decode, bound_decode_pass, join_bound_decode, keep_decode_layout).  Its choices pick among
 // what the solves prepared and what the callers quote, by those prices.  Those of every launch or round end
-// (in_flight_limit, heat_check_due, plan_batches, the host's steps) solve nothing and take no lock; plan_batches
-// enumerates a bounded set, the rounds the sessions offer.  Those of a load, a heat check or a lone decode home solve
-// again where an option is not solved yet or a measurement departs from what the solves assumed.  The choices: the
-// layouts a load decodes in and when decoding moves between them (start_workload, prepare_load_layouts,
-// price_published_layouts, weigh_decode_layouts); the experts moved within a reply (heat_check_due,
+// (in_flight_limit, weighing_due, heat_check_due, plan_batches, the host's steps) solve nothing and take no lock;
+// plan_batches enumerates a bounded set, the rounds the sessions offer.  Those of a load, a heat check or a decode home
+// solve again where an option is not solved yet or a measurement departs from what the solves assumed.  The choices:
+// the layouts a load decodes in and when decoding moves between them (start_workload, prepare_load_layouts,
+// price_published_layouts, weighing_due, weigh_decode_layouts); the experts moved within a reply (heat_check_due,
 // check_heat_rebalance); the prompt pass every session keeps room for (bound_pass_room); the K/V positions --auto keeps
 // exact (exact_kv_positions); the rounds a reply keeps in flight (in_flight_limit); the batches several sessions'
 // rounds go out in (plan_batches); the host's steps beside the rounds in flight (host_steps_beside_rounds,
@@ -2083,9 +2071,11 @@ struct ContextQuote {
 // lock, one call at a time, except:
 //  * decode_round(): any thread; one lock-free atomic, written at a load's start, at close and where decoding enters a
 //    layout;
-//  * reply_begun(), generation_decoded(), note_first_shown(), request_admitted(), sessions_decoding(),
-//    requests_queued(), reply_estimates(): any thread; they read and write only the measurements, under measured_mu_, a
-//    leaf: nothing is taken and no caller's function runs while it is held;
+//  * weighing_due(): any thread; two lock-free atomics, the rounds read and the count of them a trial's next weighing
+//    is due at;
+//  * round_read(), reply_begun(), generation_decoded(), note_first_shown(), request_admitted(), sessions_decoding(),
+//    requests_queued(), reply_estimates(): any thread; they read and write only the measurements (round_read() the count
+//    of rounds read too), under measured_mu_, a leaf: nothing is taken and no caller's function runs while it is held;
 //  * idle_states_to_park(): any thread; it reads the measurements, under measured_mu_;
 //  * in_flight_limit(), in_flight_times(), note_host_turn(), note_read_late(): any thread; decode_round() and the times
 //    of rounds in flight, each one lock-free atomic;
@@ -2177,7 +2167,7 @@ class UnifiedPlanner {
   // its plan until price_published_layouts.
   LayoutsTaken prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode, double solve_ms,
                                     const LayoutRounds& rounds, UnifiedPlan* entered);
-  // Decoding moves between `layouts` (one or more) from now on, no reply timed in them yet, and enters the one
+  // Decoding moves between `layouts` (one or more) from now on, no round timed in them yet, and enters the one
   // start_layout names; a move's solve is taken to cost `solve_ms`.  What was lost against the sessions' layout stays,
   // against the layouts before and the times of rounds in flight do not.
   LayoutsTaken take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
@@ -2189,26 +2179,37 @@ class UnifiedPlanner {
                                             const interfaces::ResourceManifest& manifest, int context,
                                             const std::vector<int>& cache_layers);
   // The decode layouts weighed on what was decoded since the last weighing (none: nothing weighed) and the tokens ahead
-  // (tokens_ahead within home.budget), asked only at a lone session's decode home, where a move can be made: it
-  // republishes the layout every generation decodes in.  Each choice is a rental (LayoutRental): decoding moves once
-  // what it lost against the other layout, with what the tokens ahead would lose, reaches what the move costs, weighed
-  // by who the move holds up (move_timing).  Where a move pays more once the reply's first output is shown
-  // (DecodeHomeChoice::once_shown), nothing changes and what was measured is kept: the caller asks again then.
-  //  - The sessions every layout is solved and priced for: where those that decoded together (DecodeConcurrency)
+  // (tokens_ahead within home.budget), at any session's decode home, whatever decodes beside it: a move republishes the
+  // layout every generation decodes in, and each follows at its next launch or home.  A move that waited for a reply
+  // that has ended is left to the next reply.  Each choice is a rental (LayoutRental): decoding moves once what it lost
+  // against the other layout, with what the tokens ahead would lose, reaches what the move costs, weighed by who the
+  // move holds up (move_timing).  Where a move pays more once the reply's first output is shown
+  // (DecodeHomeChoice::once_shown), nothing changes and what was measured is kept: the caller asks again then
+  // (weighing_due).
+  //  - The sessions every layout is solved and priced for: where those that decoded together (SessionsTime::sessions)
   //    differ from the workload's, the layout decoding is in against the one solved for the count measured, both priced
   //    for the sessions measured (weigh_session_layouts).  A move makes them the workload's and prepares the layouts
   //    again for them, priced in the terms of the prices installed (in_terms_of), each knowing what was known of its
-  //    class's (LayoutTimes::Known), decoding in the one start_layout names by that.  Where they do not differ, that
-  //    rental forgets its loss; while a trial holds moves they are not weighed.
+  //    class's (LayoutTimes::Known), decoding in the one start_layout names.  Where they do not differ, that rental
+  //    forgets its loss; while a trial holds moves they are not weighed.
   //  - Then, with two layouts or more, the entered one against each other (weigh_prepared_layouts): the
   //    drafters' weights held on the device, or in host memory, read by the rounds that draft; the layers the CPU runs,
   //    cheap for a row and dear for many.  A layout whose trial is paid is entered before any other move, whatever it
-  //    is rated at, to time replies there (LayoutTimes).
+  //    is rated at, to time rounds there (LayoutTimes).
   // The caller executes the choice: it installs the prices named and publishes the layout decode_round() then stamps.
   DecodeHomeChoice weigh_decode_layouts(const DecodeHome& home);
-  // A generation ended having decoded `reply`, `since` of it since decoding last moved in it (all of it where it did
-  // not; DecodedMix::ms: alone in the layout it ended in).  One that gave no token was no reply.
-  void generation_decoded(const DecodedMix& reply, const DecodedMix& since) const;
+  // A reply that had given `given` tokens read `round`.  `timed`: round.ms is the device's own time for it
+  // (exec::DeviceClock).  Every round counts for what decoding does; the timed ones tell what it costs, at the sessions
+  // now decoding, but for the kColdRounds first read after decoding entered a layout.
+  void round_read(const DecodedMix& round, int given, bool timed) const;
+  // Whether a reply that decodes on asks after a round for a decode home of its own to weigh the layouts at: its move
+  // waited for the first output, which is shown, or the rounds read, whoever decoded them, are those a trial's weighing
+  // needs (LayoutTimes::rounds_to_tell), so that neither a long reply nor a long prompt beside it holds a trial open.
+  // Where a trial is told and the move out of it waits, that is each kFirstTimesRounds rounds: the wait is a rental,
+  // which what they lose ends.
+  bool weighing_due(const WeighingAt& at) const;
+  // A generation ended having decoded `tokens` in `rounds`.  One that gave no token was no reply.
+  void generation_decoded(int tokens, int rounds) const;
   // A reply's first output is shown, `given` tokens into it.
   void note_first_shown(int given) const;
   // A reply begins, its objective this.  One that shows no output is no reply.
@@ -2218,9 +2219,8 @@ class UnifiedPlanner {
   // it goes on with the prompt that the one before it only prepared.  The two are one arrival, which the first of them
   // was: a later arrival is priced as a reply (parking_gain), and the two give one.
   void request_admitted(int came_for, int ranked, double queued, bool goes_on) const;
-  // From `now_ms` on, `decoding` sessions are in their rounds, `rounds_read` read so far, nothing else running where
-  // `only_rounds` (DecodeConcurrency::note).
-  void sessions_decoding(double now_ms, int decoding, double rounds_read = 0.0, bool only_rounds = false) const;
+  // From `now_ms` on, `decoding` sessions are in their rounds (DecodeConcurrency::note).
+  void sessions_decoding(double now_ms, int decoding) const;
   // The requests queued now, those admitted no longer among them, weigh `weight` (queued_weight each).
   void requests_queued(double weight) const;
   // What the run-time choices read of the load's replies now.
@@ -2360,7 +2360,9 @@ class UnifiedPlanner {
     Workload workload;                     // what the layouts are prepared for
     std::vector<PreparedLayout> prepared;  // what decoding moves between
     int entered = 0;                       // the one decoding is in
-    LayoutTimes times;                     // what replies took against their layout's prices
+    LayoutTimes times;                     // what rounds took in each
+    MixByKind recent;                      // DecodeWeighing::recent, as last weighed
+    SessionsTime recent_time;              // and the sessions' time (kSessionsRounds)
     // What was known of each class's layout when the layouts were last prepared again: a class can have none for one
     // count of sessions and one for the next.
     std::array<LayoutTimes::Known, kReplyClasses> known;
@@ -2372,6 +2374,9 @@ class UnifiedPlanner {
   // choices_.prepared[choices_.entered].round; before a load prepares its layouts, its expected class's.
   std::atomic<DecodeLayoutRound> decode_round_{};
   static_assert(std::atomic<DecodeLayoutRound>::is_always_lock_free);
+  mutable std::atomic<int64_t> rounds_read_{0};  // the load's
+  // The rounds_read_ from which on a reply has the layouts weighed during a trial (weighing_due); 0: none is under way.
+  std::atomic<int64_t> trial_weighing_at_{0};
   mutable std::mutex measured_mu_;
   mutable DecodeMeasurements measured_;
   // A moving mean any thread feeds and reads without a lock: kInFlightKeep of what it held and the rest of each
@@ -2394,10 +2399,10 @@ class UnifiedPlanner {
   mutable std::array<InFlightCells, kReplyClasses> in_flight_;  // by the class of decode_round()
   void forget_in_flight();
   void enter_layout(int i);  // decoding enters choices_.prepared[i]
-  // take_decode_layouts, each layout at what `choices_.known` has of its class, a layout of slowness 1 at the factor
-  // `common`.
-  LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms,
-                                  double common);
+  void set_times(LayoutTimes times);
+  void weigh_trial_after(int rounds);  // rounds from now on; 0: no trial is under way
+  // take_decode_layouts, each layout at what `choices_.known` has of its class.
+  LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
   // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on `rental`; now: moved, the
   // rental kept as the load's and what `times` has of each class's layout known of the new one.  A refused solve weighs
   // nothing and leaves the rental's loss as it is.

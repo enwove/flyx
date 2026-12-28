@@ -2700,6 +2700,39 @@ int main() {
           "  an adaptive round's real time (25 ms) pulls lambda toward 4/25 tok/ms");
   }
 
+  // Given costs, the measured vectors are not read, which a layout move may be writing as another reply configures its
+  // chooser: the same choices and the same stopper whatever they hold.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7}, drafters = {-1, 0, 0, 0}, lk = {3, 7};
+    const std::vector<double> load = {10.0, 10.5, 11.0, 12.0}, lookup_ms = {10.8, 11.9};
+    const std::vector<double> other = {1.0, 900.0, 0.5, 70.0}, other_lookup = {500.0, 0.1};
+    const std::vector<std::vector<int>> cps = {{1, 3, 7}};
+    RoundCosts engine, engine_lookup;
+    engine.reset(load, 64, nullptr, /*learns=*/false);
+    engine_lookup.reset(lookup_ms, 64, nullptr, /*learns=*/false);
+    RoundChooser a, b;
+    a.configure(&widths, &drafters, &load, &lk, nullptr, &lookup_ms, &cps, nullptr, &engine, &engine_lookup);
+    b.configure(&widths, &drafters, &other, &lk, nullptr, &other_lookup, &cps, nullptr, &engine, &engine_lookup);
+    a.begin(true, true, true);
+    b.begin(true, true, true);
+    check(std::memcmp(a.stop_policy(0), b.stop_policy(0), sizeof(flyx_stop_policy)) == 0,
+          "costs given: the stopper's are theirs, not the measured vectors'");
+    std::vector<int32_t> text;
+    for (int i = 0; i < 64; ++i) text.push_back(1 + i % 10);
+    int unlike = 0, lookups = 0;
+    for (int k = 0; k < 200; ++k) {
+      const RoundChoice x = a.next(text, 0), y = b.next(text, 0);
+      unlike += x.lookup != y.lookup || x.index != y.index || x.adaptive != y.adaptive;
+      lookups += x.lookup;
+      const int kept = k / 40 % 2 ? 0 : std::min(x.width, k % 9);
+      for (int i = 0; i <= kept; ++i) text.push_back(k / 40 % 2 ? 100 + k : 1 + int(text.size()) % 10);
+      a.result(x, true, kept, text, 0, true);
+      b.result(y, true, kept, text, 0, true);
+    }
+    check(unlike == 0 && lookups > 10 && lookups < 190,
+          "  and so is each of 200 choices, " + std::to_string(lookups) + " of them lookup rounds");
+  }
+
   // An adaptive round whose time taught the engine's costs (costs_learned: a sequential drafter's, or a full-width
   // parallel round) does not also scale the chooser's prices (Priced): counted once.  The costs of the Priced case
   // above, rounds at 29 ms by the clock where the load priced them at 16.4: with the time already the engine's, the

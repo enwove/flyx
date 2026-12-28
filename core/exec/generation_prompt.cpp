@@ -89,6 +89,13 @@ flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int 
   return in;
 }
 
+int Generation::launch_pass(flyx_plan* plan, const flyx_prefill_input& in, const flyx_gen_params* sample) {
+  const double launching = os::now_ms();
+  const int rc = api_->prefill_ex(plan, s_->seq(), &in, sample);
+  if (rc == 0) pass_ = e_->device_clock().launched(launching, os::now_ms());
+  return rc;
+}
+
 bool Generation::prefill() {
   const auto& prompt = req_.prompt;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
@@ -154,7 +161,7 @@ bool Generation::prefill() {
     // before the lock is let go.
     const exec::PlanAllocator::CompilingAhead compiling =
         unified_active_ && !pass.last ? compile_next_pass_ahead() : exec::PlanAllocator::CompilingAhead{};
-    rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+    rc = launch_pass(pass_plan, in, sample ? &g_ : nullptr);
   }
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return refused("prefill_ex", rc);
@@ -227,7 +234,9 @@ bool Generation::finish_prefill() {
     return ended(finish);
   }
   flyx_round_result r{};
+  const double asked_at = os::now_ms();
   if (const int rc = api_->read(s_->seq(), &r); rc != 0) return refused("read", rc);
+  e_->device_clock().found_done(pass_, asked_at, os::now_ms());
   flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
   if (!read_round_logprobs(r, lps)) return false;
   end_prefill_timing();

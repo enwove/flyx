@@ -1420,12 +1420,14 @@ void test_sessions_weighing() {
   bool refused = false;
   double now = 0.0;
   bool shown = true;  // the reply's first output, which weighs 10
-  // `tokens` decoded by plain rounds, `sessions` sessions together for half a second, then a weighing with none ahead.
+  double stretch_ms = 100.0;
+  // `tokens` decoded by plain rounds, `sessions` sessions together for four times as long as the last ones, so that
+  // they are the count measured, then a weighing with none ahead.
   const auto weigh = [&](int sessions, double tokens) {
     requests = 0;
     planner.sessions_decoding(now, sessions);
-    planner.sessions_decoding(now += 500.0, 0);
-    if (tokens > 0.0) planner.generation_decoded(plain(tokens), plain(tokens));
+    planner.sessions_decoding(now += (stretch_ms *= 4.0), 0);
+    if (tokens > 0.0) planner.round_read(plain(tokens), 0, true);
     return planner.weigh_decode_layouts({.budget = 0,
                                          .request =
                                              [&] {
@@ -1474,7 +1476,7 @@ void test_sessions_weighing() {
   shown = true;
   // Nothing decoded since: what the waiting weighing measured, the loss before it and the sessions counted.
   const DecodeHomeChoice move = weigh(2, 0.0);
-  check(move.weighing.mix.tokens == enough && move.moved() && move.sessions &&
+  check(whole_mix(move.weighing.mix).tokens == enough && move.moved() && move.sessions &&
             move.sessions->timing == MoveTiming::now && move.sessions->lost_ms == move_ms && move.taken &&
             move.taken->layouts.size() == 1 && move.taken->layouts[0].round.sessions == 2 && !move.drafters,
         "sessions weighing: the loss pays, the layouts prepared again for two");

@@ -9,6 +9,24 @@
 
 namespace flyx {
 
+RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, size_t n,
+                            const std::function<int()>& launch) {
+  const auto captures = [&] {
+    uint64_t made = 0;
+    for (size_t i = 0; api.graph_stats && i < n; ++i)
+      if (flyx_graph_stats gs{}; api.graph_stats(seqs[i], &gs) == 0) made += gs.captured;
+    return made;
+  };
+  RoundLaunch out;
+  const uint64_t before = captures();
+  const double called_at = os::now_ms();
+  out.rc = launch();
+  const double took_ms = os::now_ms() - called_at;
+  out.captured = captures() != before;
+  out.paced_ms = out.captured ? 0.0 : took_ms;
+  return out;
+}
+
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
     : Generation(s, req, s->engine()->reply_objective(req), std::move(sink)) {}
 
@@ -22,16 +40,15 @@ Generation::Generation(Session* s, const GenerateRequest& req, const plan::Reply
 Generation::~Generation() {
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  decoded_.tokens = double(emitted_);
-  decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
-  decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
-  e_->unified_planner().generation_decoded(decoded_, plan::decoded_since(decoded_, timed_from_));
+  e_->unified_planner().generation_decoded(emitted_, result_.usage.rounds);
   e_->generation_ended();
   s_->set_in_use(false);
 }
 
-bool Generation::device_ready() const {
-  return api_->ready(s_->seq()) != 0;  // an error counts: the call that follows reports it
+bool Generation::device_ready() {
+  const bool ready = api_->ready(s_->seq()) != 0;  // an error counts: the call that follows reports it
+  if (!ready) (in_flight_ > 0 ? launched_[0].job : pass_).watched_ms = os::now_ms();
+  return ready;
 }
 
 Generation::Progress Generation::advance(bool wait) {
@@ -45,7 +62,11 @@ Generation::Progress Generation::advance(bool wait) {
       break;
     case Phase::kPrefill:  // the pass before must have run: prefill() and checkpoint() wait for it
     case Phase::kFinishPrefill:
-      if (!wait && !device_ready()) return Progress::kBusy;
+      if (!wait) {
+        const double asked_at = os::now_ms();
+        if (!device_ready()) return Progress::kBusy;
+        if (ran_) e_->device_clock().found_done(pass_, asked_at, os::now_ms());
+      }
       if (phase_ == Phase::kPrefill) prefill();
       else finish_prefill();
       break;

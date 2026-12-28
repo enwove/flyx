@@ -640,12 +640,6 @@ double Scheduler::queued_weight(const Job* but) const {
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
-    if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
-      int decoding = 0;
-      for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
-      engine_->unified_planner().sessions_decoding(os::now_ms(), decoding, double(rounds_read_),
-                                                   decoding == int(running_.size()));
-    }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
       lock.unlock();
@@ -690,14 +684,11 @@ void Scheduler::loop() {
     engine_->unified_planner().requests_queued(queued_weight());
 
     lock.unlock();
-    const auto rounds = [&] {
-      int64_t read = 0;
-      for (const auto& r : running_) read += r->gen->result().usage.rounds;
-      return read;
-    };
-    const int64_t before = rounds();
     advance_all();
-    rounds_read_ += rounds() - before;
+    // The sessions decoding together until the next step ends: a request admitted meanwhile is in its prompt.
+    int decoding = 0;
+    for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
+    engine_->unified_planner().sessions_decoding(os::now_ms(), decoding);
     lock.lock();
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
@@ -1234,12 +1225,22 @@ bool Scheduler::launch_rounds() {
     std::string dec_err;
     bool dec_ok = true;
     bool dec_oom = false;
-    int last_launch_rc = 0;
+    RoundLaunch last_launch;
     // Map all members before submitting any work. Earlier bindings stay live across publications.
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
       const uint64_t epoch_before = engine_->plan_allocator().epoch();
+      exec::DeviceClock::Job job;  // the last launch's
+      const auto launch = [&](size_t first, size_t count) {
+        last_launch = launch_round_of(*api, batch_seqs_.data() + first, count, [&] {
+          return api->launch_batch(batch_plans_.data() + first, batch_seqs_.data() + first, batch_gens_.data() + first,
+                                   static_cast<int32_t>(count));
+        });
+        const double now = os::now_ms();
+        if (last_launch.rc == 0) job = engine_->device_clock().launched(now, now);
+        return last_launch.rc == 0;
+      };
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
           [&](size_t i, std::string* err) {
@@ -1258,18 +1259,10 @@ bool Scheduler::launch_rounds() {
             }
             return true;
           },
-          [&] {
-            last_launch_rc = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
-                                               static_cast<int32_t>(n));
-            return last_launch_rc == 0;
-          },
+          [&] { return launch(0, n); }, [&](size_t i) { return launch(i, 1); },
+          [&](size_t i) { gen_at(i)->launched(batch_nr_[i], job, last_launch.paced_ms); },
           [&](size_t i) {
-            last_launch_rc = api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1);
-            return last_launch_rc == 0;
-          },
-          [&](size_t i) { gen_at(i)->launched(batch_nr_[i]); },
-          [&](size_t i) {
-            gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch_rc));
+            gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch.rc));
           });
       dec_ok = fl.published;
       dec_err = fl.publish_error;

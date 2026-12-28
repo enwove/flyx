@@ -143,7 +143,7 @@ class RoundChooser {
   // rounds).  trunks: as SpecController::reset (null: no trees).  lookup_cost_ms: measured
   // costs of lookup_widths (optional).  costs, lookup_costs: what the rounds and
   // the lookup rounds cost at a context (RoundCosts) in place of the measured
-  // costs (null: those).  trained_chains[d]: the drafts one pass of drafter d
+  // costs, which are then not read (null: those).  trained_chains[d]: the drafts one pass of drafter d
   // drafts as it was trained (Model::block_drafts), the width a round of it
   // must reach to start a run (copied; null or past its end: no runs for that
   // drafter).  The other vectors and the models must outlive the chooser.

@@ -80,7 +80,9 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b, int* b
       ++paired;
       if (behind) *behind += ready[0]->in_flight() > 0 && ready[1]->in_flight() > 0;
     }
-    for (int32_t i = 0; i < n; ++i) ready[i]->launched(rounds[i]);
+    const double now = os::now_ms();
+    const exec::DeviceClock::Job job = engine.device_clock().launched(now, now);
+    for (int32_t i = 0; i < n; ++i) ready[i]->launched(rounds[i], job, 0.0);
   }
   if (a.failed() || b.failed()) throw std::runtime_error("batched generation: " + (a.failed() ? a.error() : b.error()));
   return paired;

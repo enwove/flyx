@@ -20,6 +20,7 @@
 
 #include "core/exec/backend_message.h"
 #include "core/exec/committed_sessions.h"
+#include "core/exec/device_clock.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/host_keep_monitor.h"
 #include "core/exec/kv_read_config.h"
@@ -330,11 +331,12 @@ class Engine {
   // What this engine's sessions' verified rounds taught each drafter's trees to rate their edges by (TreeCalibration:
   // a tree round launches with it, flyx_gen_params::tree_calibration).
   TreeCalibration* tree_calibration() const { return &prices_.trees; }
-  // What the rounds and the lookup rounds cost at a context, learned from the rounds this engine's sessions read
-  // (RoundCosts: round_ms() and lookup_ms() their start); null where EngineOptions::learn_costs is off, or with one
-  // plan and no lookup rounds (no costs choose among them: round_ms() is no timing).
-  RoundCosts* round_costs() const { return opt_.learn_costs && prices_.chosen ? &prices_.round_costs : nullptr; }
-  RoundCosts* lookup_costs() const { return opt_.learn_costs && prices_.chosen ? &prices_.lookup_costs : nullptr; }
+  // What the rounds and the lookup rounds cost at a context (RoundCosts: round_ms() and lookup_ms() their start),
+  // which the sessions' choosers read on any thread, a move to another decode layout installing others meanwhile.
+  // Learned from the rounds this engine's sessions read, but where EngineOptions::learn_costs is off, or with one plan
+  // and no lookup rounds (no costs choose among them: round_ms() is no timing).
+  RoundCosts* round_costs() const { return &prices_.round_costs; }
+  RoundCosts* lookup_costs() const { return &prices_.lookup_costs; }
   // Whether the chooser has a cost for every round it may pick: one round (nothing to choose), or every round plan
   // timed at load (time_load_rounds) with costs chosen.  A chooser over untimed rounds would compare stand-ins.
   bool round_costs_timed() const { return prices_.complete(plans_); }
@@ -349,14 +351,14 @@ class Engine {
   // resolves its jobs' as they are submitted.  And the load's choice as its log tells it.
   plan::ReplyObjective reply_objective(const GenerateRequest& req) const;
   std::string workload_text() const;
-  // The planner's weighing of the decode layouts (UnifiedPlanner::weigh_decode_layouts) at a session's decode home with
-  // no other generation running (Generation::ensure_decode_home), carried out: the arguments are its DecodeHome's, its
-  // lines logged, a move's round prices installed.  now: a layout changed; once_shown: the reply asks again once its
-  // first output is shown.
-  plan::MoveTiming weigh_decode_layouts(const std::function<plan::PlanRequest()>& request, int budget,
-                                        const plan::ReplyObjective& objective, bool first_output_shown, int given);
+  // The planner's weighing of the decode layouts (UnifiedPlanner::weigh_decode_layouts) at a session's decode home
+  // (Generation::ensure_decode_home), carried out: `home` is the generation's facts and its request, the load's rounds,
+  // prices and cache layers are filled in here, its lines logged, a move's round prices installed.  now: a layout
+  // changed; once_shown: the reply asks again once its first output is shown.
+  plan::MoveTiming weigh_decode_layouts(plan::DecodeHome home);
   // Raised each time the rounds' prices are installed (install_round_prices: at load, on a move to another decode
-  // layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.
+  // layout): a copy of round_ms() and lookup_ms() taken at another epoch is stale.  The scheduler, whose thread runs
+  // every generation, copies them; a generation on a thread of its own reads round_costs() and lookup_costs().
   uint64_t round_prices_epoch() const { return round_prices_epoch_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
@@ -521,6 +523,8 @@ class Engine {
   // The decider.  Generations and the scheduler hand it their facts and measurements through its const members; tests
   // read its state.
   const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
+  // Told of every round and prompt pass launched, and of those the generations find done.
+  exec::DeviceClock& device_clock() const { return device_clock_; }
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate
@@ -873,6 +877,7 @@ class Engine {
   } decode_shape_;
   mutable std::atomic<uint64_t> decode_state_epoch_{1};
   exec::RoundPrices prices_;                 // each round plan's cost, as priced at load and as learned
+  mutable exec::DeviceClock device_clock_;
   mutable std::atomic<int> generations_{0};  // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   std::vector<int32_t> eos_;

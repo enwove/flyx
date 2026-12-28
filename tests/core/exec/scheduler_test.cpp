@@ -18,6 +18,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -1968,12 +1969,130 @@ void check_requests_told(const char* model, EngineOptions eo, SchedulerOptions s
   flyx_test_delegate(nullptr);
 }
 
+// A weighing of what the planner was told since the last.
+plan::DecodeWeighing weighed(const Engine& engine) {
+  return const_cast<plan::UnifiedPlanner&>(engine.unified_planner())
+      .weigh_decode_layouts({.budget = 0, .request = [] { return plan::PlanRequest{}; },
+                             .rounds = [] { return plan::LayoutRounds{}; }, .prices_at = 0, .cache_layers = {}})
+      .weighing;
+}
+
+// The reference as a device of its own: a pass or a round has run a while after its launch, or after the last one's end
+// where that is later, and a read waits for it.  The host's clock (os::now_ms) is this one: it moves only as the
+// scheduler thread works, looks at the device, waits for it or is held up, each by its stated time, so what the planner
+// is told is the same however late the machine wakes a thread.  What the scheduler thread alone drives.
+struct TimedDevice {
+  static constexpr double kRoundMs = 4.0, kPassMs = 40.0, kCaptureMs = 200.0;
+  static constexpr double kLookMs = 0.2;   // the host's time over a look that finds the device at work
+  static constexpr double kStepMs = 0.05;  // and its work from one reading of the clock to the next
+  static constexpr double kTurnMs = 1.0;   // no turn of the scheduler thread over two replies is longer, unless held up
+  static inline std::atomic<double> now_ms{0.0};
+  static inline thread_local bool schedules = false;  // this thread is the scheduler's, known by its first prompt pass
+  const flyx_backend_api* cpu = nullptr;
+  double launch_ms = 0.0;  // the host's part of a launch of rounds, beside the device
+  int capture_every = 0;   // of these launches one captures a graph (0: none), kCaptureMs before the round begins
+  int launches = 0;
+  uint64_t captured = 0;
+  double free_at = 0.0;
+  std::unordered_map<flyx_seq*, std::deque<double>> over;  // when each entry not yet read is there
+  std::unordered_map<flyx_seq*, double> idle_at;           // when all the sequence launched is over
+  std::shared_future<void> pass_waits;  // the next prompt pass, for the test to have sent its requests
+  static void passes(double ms) { now_ms = now_ms + ms; }
+  static double read_clock() {
+    if (schedules) passes(kStepMs);
+    return now_ms;
+  }
+  void launched(flyx_seq* s, double began, double ms, bool entry) {
+    idle_at[s] = free_at = std::max(free_at, began) + ms;
+    if (entry) over[s].push_back(free_at);
+  }
+  double launch_began() {
+    if (capture_every > 0 && ++launches % capture_every == 0) ++captured, passes(kCaptureMs);
+    return now_ms;
+  }
+} timed_device;
+
+flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
+  timed_device = {};
+  timed_device.cpu = reference;
+  TimedDevice::now_ms = 1000.0;
+  auto mock = *reference;
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    TimedDevice::schedules = true;
+    if (timed_device.pass_waits.valid()) std::exchange(timed_device.pass_waits, {}).wait();
+    const int rc = timed_device.cpu->prefill_ex(p, s, in, g);
+    if (rc == 0) timed_device.launched(s, TimedDevice::now_ms, TimedDevice::kPassMs, g != nullptr);
+    return rc;
+  };
+  mock.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    const double began = timed_device.launch_began();
+    const int rc = timed_device.cpu->launch(p, s, g);
+    if (rc == 0) timed_device.launched(s, began, TimedDevice::kRoundMs, true);
+    TimedDevice::passes(timed_device.launch_ms);
+    return rc;
+  };
+  mock.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+    const double began = timed_device.launch_began();
+    const int rc = timed_device.cpu->launch_batch(p, s, g, n);
+    for (int32_t i = 0; rc == 0 && i < n; ++i) timed_device.launched(s[i], began, i ? 0.0 : TimedDevice::kRoundMs, true);
+    TimedDevice::passes(timed_device.launch_ms);
+    return rc;
+  };
+  mock.graph_stats = [](flyx_seq*, flyx_graph_stats* out) {
+    *out = {};
+    out->captured = timed_device.captured;
+    return 0;
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (std::deque<double>& over = timed_device.over[s]; !over.empty()) {
+      TimedDevice::now_ms = std::max(TimedDevice::now_ms.load(), over.front());
+      over.pop_front();
+    }
+    return timed_device.cpu->read(s, r);
+  };
+  mock.ready = [](flyx_seq* s) {
+    const std::deque<double>& over = timed_device.over[s];
+    if (TimedDevice::now_ms >= (over.empty() ? timed_device.idle_at[s] : over.front())) return 1;
+    TimedDevice::passes(TimedDevice::kLookMs);
+    return 0;
+  };
+  return mock;
+}
+
+// The rounds the planner was told of, and those of them it was told a time of.
+struct RoundsTold {
+  double read = 0.0, timed = 0.0;
+  double on_device = 0.0, ms = 0.0;  // the timed as the device ran them, a pair's launched together, and their time
+  int together = 0;
+
+  double round_ms() const { return ms / std::max(on_device, 1.0); }
+  void add(const RoundsTold& o) {
+    read += o.read, timed += o.timed, on_device += o.on_device, ms += o.ms;
+  }
+  std::string text() const {
+    return std::to_string(int(timed)) + " of " + std::to_string(int(read)) + " rounds timed, " +
+           std::to_string(round_ms()) + " ms each on a device that takes " + std::to_string(TimedDevice::kRoundMs);
+  }
+};
+
+// Since the last weighing, which this is too.
+RoundsTold rounds_told(const Engine& engine) {
+  const plan::DecodeWeighing told = weighed(engine);
+  RoundsTold out{.read = plan::round_count(whole_mix(told.mix)), .together = told.together};
+  for (const auto& [kind, mix] : told.timed) {
+    out.timed += plan::round_count(mix);
+    out.on_device += plan::round_count(mix) / kind.sessions;
+    out.ms += mix.ms;
+  }
+  return out;
+}
+
+// Over many rounds what each one's end was found late by evens out.
+bool as_the_device_ran(const RoundsTold& told) { return std::abs(told.round_ms() - TimedDevice::kRoundMs) < 0.05; }
+
 // Rounds of two sessions go out together behind the ones in flight, by the turn the scheduler timed between their
 // launches (weigh_in_step): both replies begin beside each other, so no lone reply has timed one for the planner.
-std::promise<void> second_queued;
-std::atomic<bool> hold_prompt{false};
-std::unordered_map<flyx_seq*, int> unread;    // the rounds launched and not read (the scheduler thread's)
-std::unordered_map<flyx_seq*, bool> running;  // the reference's are over as launched: seen running at the first look
+std::unordered_map<flyx_seq*, int> unread;  // the rounds launched and not read (the scheduler thread's)
 int batches_behind = 0, batches_of_two = 0;
 
 void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions so) {
@@ -1981,36 +2100,26 @@ void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions 
   flyx_device_info device{};
   std::string err;
   if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
-  auto mock = *cpu;
-  static std::shared_future<void> gate = second_queued.get_future().share();
-  mock.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
-    if (hold_prompt.exchange(false)) gate.wait_for(std::chrono::seconds(20));
-    return cpu->prefill(p, s, t, n, g);
-  };
-  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
-    if (hold_prompt.exchange(false)) gate.wait_for(std::chrono::seconds(20));
-    return cpu->prefill_ex(p, s, in, g);
-  };
+  static flyx_backend_api device_api;
+  device_api = on_timed_device(cpu);
+  auto mock = device_api;
   mock.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     ++unread[s];
-    return cpu->launch(p, s, g);
+    return device_api.launch(p, s, g);
   };
   mock.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
     bool behind = n > 1;
-    for (int32_t i = 0; i < n; ++i) {
-      behind = unread[s[i]]++ > 0 && behind;
-      running[s[i]] = true;
-    }
+    for (int32_t i = 0; i < n; ++i) behind = unread[s[i]]++ > 0 && behind;
     batches_of_two += n > 1;
     batches_behind += behind;
-    return cpu->launch_batch(p, s, g, n);
+    return device_api.launch_batch(p, s, g, n);
   };
   mock.read = [](flyx_seq* s, flyx_round_result* r) {
     if (int& n = unread[s]; n > 0) --n;  // a prompt pass's token is no round's
-    return cpu->read(s, r);
+    return device_api.read(s, r);
   };
-  mock.ready = [](flyx_seq* s) { return std::exchange(running[s], false) ? 0 : 1; };
   flyx_test_delegate(&mock);
+  const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
   eo.backend = "test-host-kv";
   eo.speculative = false;
   eo.lookup = false;
@@ -2018,25 +2127,155 @@ void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions 
   {
     Scheduler sched(model, eo, so);
     if (!sched.ok(&err)) return check(false, "in step: " + err);
-    hold_prompt = true;
+    std::promise<void> sent;
+    timed_device.pass_waits = sent.get_future().share();
     auto first = send(sched, raw(sched, "first", words("one two three", 20), 200));
     auto second = send(sched, raw(sched, "second", words("four five six", 20), 200));
-    second_queued.set_value();
+    sent.set_value();
     first->wait();
     second->wait();
     check(first->done && second->done && batches_behind > 0,
           "in step: rounds of two sessions behind others in flight, by the turn the scheduler timed: " +
               std::to_string(batches_behind) + " of " + std::to_string(batches_of_two));
-    // What the decode layouts are weighed by: neither reply decoded alone, so only the scheduler timed their rounds.
-    const plan::DecodeWeighing told =
-        const_cast<plan::UnifiedPlanner&>(sched.engine()->unified_planner())
-            .weigh_decode_layouts({.budget = 0, .request = [] { return plan::PlanRequest{}; },
-                                   .rounds = [] { return plan::LayoutRounds{}; }, .prices_at = 0, .cache_layers = {}})
-            .weighing;
-    check(told.together == 2 && told.beside.rounds > 300.0 && told.beside.rounds <= 400.0 && told.beside.ms > 0.0,
+    // What the decode layouts are weighed by: every round of both, and the time of all but the first ones.
+    const RoundsTold told = rounds_told(*sched.engine());
+    check(told.together == 2 && told.read == 398.0 && told.timed >= told.read - plan::kColdRounds - 2 &&
+              told.timed <= told.read - plan::kColdRounds && as_the_device_ran(told),
           "in step: the planner is told the rounds of both replies, 200 tokens each, and the time they took: " +
-              std::to_string(told.beside.rounds) + " in " + std::to_string(told.beside.ms) + " ms, " +
-              std::to_string(told.together) + " together");
+              told.text() + ", " + std::to_string(told.together) + " together");
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// A launch keeps pace with the device: rounds are timed however much of a round it takes, and not where it captured a
+// graph, whether one session launches alone or two together.
+void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  so.max_sessions = 2;
+  struct Launches { int sessions; double ms; int capture_every; };
+  for (const Launches& l : {Launches{1, 2.0, 0}, Launches{2, 2.0, 0}, Launches{1, 0.0, 32}, Launches{2, 0.0, 32}}) {
+    const auto mock = on_timed_device(cpu);
+    timed_device.launch_ms = l.ms;
+    timed_device.capture_every = l.capture_every;
+    flyx_test_delegate(&mock);
+    const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
+    {
+      Scheduler sched(model, eo, so);
+      if (!sched.ok(&err)) return check(false, "beside launches: " + err);
+      std::promise<void> sent;
+      timed_device.pass_waits = sent.get_future().share();
+      std::vector<std::unique_ptr<Reply>> replies;
+      for (int i = 0; i < l.sessions; ++i)
+        replies.push_back(send(sched, raw(sched, "reply " + std::to_string(i), words("one two three", 20 + i), 300)));
+      sent.set_value();
+      for (const auto& r : replies) r->wait();
+      const RoundsTold told = rounds_told(*sched.engine());
+      // The prompt gives a reply's first token, rounds the others.  A capture leaves the round in flight and the one
+      // behind it without a time, for each session; the first capture falls in the cold rounds.
+      const double decoded = 299.0 * l.sessions, warm = decoded - plan::kColdRounds;
+      const double captures = double(timed_device.captured);
+      check(captures == (l.capture_every ? 9.0 : 0.0) && told.read >= decoded - 2 && told.read <= decoded &&
+                told.timed >= warm - 2 - 2 * captures * l.sessions &&
+                told.timed <= warm - std::max(0.0, captures - 1) * l.sessions && as_the_device_ran(told),
+            "beside launches of " + std::to_string(l.ms) + " ms, " + std::to_string(timed_device.captured) +
+                " capturing, " + std::to_string(l.sessions) + " decoding: " + told.text());
+    }
+    flyx_test_delegate(nullptr);
+  }
+}
+
+// Whatever holds the scheduler thread beside a reply in its rounds, or runs on the device before one of them, is not
+// their time: the planner is told a round's own, and no time of one the thread found done late.
+struct HeldUp {
+  static constexpr double kHeldMs = 250.0;
+  static constexpr int kFromRound = 100;  // the first reply's, whose read waits for the second request
+  std::promise<void> there, sent;
+  const Engine* engine = nullptr;  // until the second request's last pass
+  int rounds_read = 0;
+  bool admission = false;  // for kHeldMs as the second request's session is made, ...
+  int passes = 0;          // ... and in every other of its prompt passes, from the first on
+  int held = 0;
+  RoundsTold beside_admission, beside_held, beside_passes;  // the first reply's rounds until then, and by the pass
+  void hold() { ++held, TimedDevice::passes(kHeldMs); }
+  // At every look at the device: the reply's way back to its decode home after a pass is a weighing too, and what was
+  // told until then no longer in the next.
+  void take_told() {
+    if (engine)
+      (passes == 0 ? beside_admission : passes % 2 != 0 ? beside_held : beside_passes).add(rounds_told(*engine));
+  }
+} held_up;
+
+void check_held_up_rounds_are_not_timed(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  static flyx_backend_api device_api;
+  device_api = on_timed_device(cpu);
+  auto mock = device_api;
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+    if (std::exchange(held_up.admission, false)) held_up.hold();
+    return cpu->seq_new_in(m, layout, out);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    held_up.take_told();
+    if (held_up.engine && ++held_up.passes % 2) held_up.hold();
+    if (g) held_up.engine = nullptr;
+    return device_api.prefill_ex(p, s, in, g);
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (++held_up.rounds_read == HeldUp::kFromRound) {
+      held_up.there.set_value();
+      held_up.sent.get_future().wait();
+      held_up.admission = true;
+    }
+    held_up.take_told();
+    return device_api.read(s, r);
+  };
+  mock.ready = [](flyx_seq* s) {
+    held_up.take_told();
+    return device_api.ready(s);
+  };
+  flyx_test_delegate(&mock);
+  const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  eo.prefill_chunk = 64;
+  so.max_sessions = 2;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "held up: " + err);
+    // Longer than the session made ahead: its own is made as the request is admitted.
+    auto first = send(sched, raw(sched, "first", words("one two three", 20), 900));
+    std::future<void> there = held_up.there.get_future();
+    while (there.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready && !first->job->finished()) {}
+    held_up.engine = sched.engine();
+    auto second = send(sched, raw(sched, "second", words("four five six", 100), 20));
+    held_up.sent.set_value();
+    second->wait();
+    first->wait();
+    const RoundsTold after = rounds_told(*sched.engine());
+    const RoundsTold &admission = held_up.beside_admission, &held = held_up.beside_held,
+                     &passes = held_up.beside_passes;
+    check(first->done && second->done && held_up.held == 1 + (held_up.passes + 1) / 2,
+          "held up: " + std::to_string(held_up.held) + " times, as the second request was admitted and in its " +
+              std::to_string(held_up.passes) + " passes");
+    check(admission.timed >= 60.0 && admission.timed < admission.read - plan::kColdRounds &&
+              as_the_device_ran(admission),
+          "held up as a request is admitted: " + admission.text());
+    check(held.read >= 5.0 && held.timed == 0.0, "held up in a prompt's passes: " + held.text());
+    check(passes.read >= 5.0 && passes.timed == passes.read &&
+              std::abs(passes.round_ms() - TimedDevice::kRoundMs) < TimedDevice::kTurnMs,
+          "behind a prompt's passes of " + std::to_string(TimedDevice::kPassMs) + " ms: " + passes.text());
+    check(after.read > 700.0 && after.timed >= after.read - 2 && as_the_device_ran(after),
+          "held up no more: " + after.text());
   }
   flyx_test_delegate(nullptr);
 }
@@ -2389,6 +2628,8 @@ int main(int argc, char** argv) {
   if (mode.empty()) check_reply_objective(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_requests_told(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_rounds_in_step(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_rounds_timed_beside_launches(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_held_up_rounds_are_not_timed(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
   std::string err;
   if (!sched.ok(&err)) {

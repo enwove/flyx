@@ -176,13 +176,14 @@ moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass
 (`bound_pass_room`), the K/V positions `--auto` keeps exact (`exact_kv_positions`), the rounds a reply keeps in flight
 (`in_flight_limit`), the batches several sessions' rounds go out in and the host's steps beside them (`plan_batches`,
 `host_steps_beside_rounds`), the conversations at rest that leave the device for a request (`idle_states_to_park`).
-Those of a load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement
+Those of a load, a heat check or a decode home solve again where an option is not solved yet or a measurement
 departs from what the solves assumed (the sessions decoding together, the heat). Generations and the scheduler hand it
-what they measured (`reply_begun`, `generation_decoded`, `note_first_shown`, `request_admitted`, `sessions_decoding`,
-`requests_queued`, `note_host_turn`, `note_read_late`). The engine carries a choice out: it publishes the layout,
-installs the round prices the choice names and writes the log lines from the numbers it returns. What every round asks,
-the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the host's steps and whether
-a heat check is due (`heat_check_due`), solves nothing and takes no lock.
+what they measured (`reply_begun`, `round_read`, `generation_decoded`, `note_first_shown`, `request_admitted`,
+`sessions_decoding`, `requests_queued`, `note_host_turn`, `note_read_late`). The engine carries a choice out: it
+publishes the layout, installs the round prices the choice names and writes the log lines from the numbers it returns.
+What every round asks, the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the
+host's steps and whether the layouts are to be weighed (`weighing_due`) or a heat check is due (`heat_check_due`),
+solves nothing and takes no lock.
 
 The speculation's choices by tokens a millisecond are pure functions beside the planner (`plan::FastestRound`,
 `fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes, and so
@@ -316,21 +317,20 @@ accepts many. Each layout is rated by the tokens a millisecond it would decode w
 `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
 `plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
 round plan: what a round's drafts kept is in the tokens it gave; one that stopped with none of its drafter's block
-verified at the target's one row and the block, not at the plan's rows), and the tokens no round gave (a reply's first)
-at its best round's rate, a chain's tokens by the acceptance the engine's sessions saw
-(`SpecController::layout_tokens`), as the load rates them before anything is decoded. The rounds the sessions ran cost a
-layout no more than its best round would take for their tokens: its chooser takes that round, so a chat decoded by plain
-rounds where the drafter reads host memory rates the held layout at its drafted rounds, not at those plain ones, and a
-chat drafted in the held layout rates the plain one at its plain rounds. Before the load publishes one, each is priced
-on the layers its solve gave the [expert cache](#decode-expert-cache) (`UnifiedPlan::expert_cache_layers`); once it
-publishes one, all are priced again on the layers whose caches went live, so what they differ by is where the weights
-are and what runs them. A summary copied from its document is mostly lookup rounds of many drafts and drafted rounds
-that keep nearly all of theirs, which a layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5
-30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts 32 ms with the drafter's weights in
-host memory, 43 ms with them held). A chat reply is fastest by the drafter where the device holds its weights and enough
-of the model, and by plain rounds in their own layout where it does not, so that decoding whose drafts give little has
-the layout it would have without a drafter. A reply whose text differs from the last one's decodes in that one's layout
-until a move pays.
+verified at the target's one row and the block, not at the plan's rows); before anything is decoded, its best round's
+rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`). The rounds the
+sessions ran cost a layout no more than its best round would take for their tokens: its chooser takes that round, so a
+chat decoded by plain rounds where the drafter reads host memory rates the held layout at its drafted rounds, not at
+those plain ones, and a chat drafted in the held layout rates the plain one at its plain rounds. Before the load
+publishes one, each is priced on the layers its solve gave the [expert cache](#decode-expert-cache)
+(`UnifiedPlan::expert_cache_layers`); once it publishes one, all are priced again on the layers whose caches went live,
+so what they differ by is where the weights are and what runs them. A summary copied from its document is mostly lookup
+rounds of many drafts and drafted rounds that keep nearly all of theirs, which a layout that keeps more of the target on
+the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup
+drafts 32 ms with the drafter's weights in host memory, 43 ms with them held). A chat reply is fastest by the drafter
+where the device holds its weights and enough of the model, and by plain rounds in their own layout where it does not,
+so that decoding whose drafts give little has the layout it would have without a drafter. A reply whose text differs
+from the last one's decodes in that one's layout until a move pays.
 
 The planner prepares them (`UnifiedPlanner::prepare_decode_layouts`: the others solved at the same context, all priced,
 each with its moves to the others) where the load decides where the weights go and again once they lie there (the
@@ -343,54 +343,69 @@ drafter's weights in host memory the sessions still try their drafters (`SpecCon
 acceptance keeps being measured.
 
 A move to another layout solves it, copies weights, maps device memory for them and captures every round's graph again
-(`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home with no other
-generation running (`Generation::ensure_decode_home`: a request's start, or later in it once the others have ended), the
-planner (`UnifiedPlanner::weigh_decode_layouts`) adds the time what was decoded since it last looked
-(`plan::DecodedMix`) lost in the current layout against each other (`plan::LayoutRental`, one for each), moves once the
-loss against one, with what the generation about to decode would lose (`plan::tokens_ahead`: the mean of the load's
-replies, within the request's budget), reaches the cost of the move there, to the one that gains most of several, and
-forgets the loss against one when the current layout leads it again. Time lost against one layout pays for no move to
-another: text that turns from plain to copied and back moves decoding only where one kind has paid. A move holds up
-whoever waits, so when it is made is weighed too (`plan::move_timing`). Before the reply's first output is shown it
-delays that output, at the reply's `first_output_weight`; made once the output is shown, it costs the reply its whole
-time alone, and the tokens until then are decoded where the reply is. The planner takes the cheaper: with a first output
-that weighs nothing the move is made at the decode home, and with a person reading the stream it waits for the first
-output unless the tokens until that output would lose more than the wait is worth (a long reasoning no one is shown). A
-move that waits enters nothing and loses no measurement; the generation asks again at a decode home of its own once its
-first output is shown and it decodes alone (`Generation::note_shown`), and leaves the move to the next reply where it
-ends before that. The wait is a rental too: once decoding has lost, since the move first waited, what waiting saves, a
-move that pays at that output's weight waits no more (`LayoutRental::leave`), so replies that end with their first
-output, a tool call shown whole, do not keep it waiting without end. Like renting skis before buying:
+(`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home
+(`Generation::ensure_decode_home`), whatever decodes beside it, the planner (`UnifiedPlanner::weigh_decode_layouts`)
+adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout against each other
+(`plan::LayoutRental`, one for each), the layouts rated for the rounds of about the last 16384, so that texts that turn
+with every reply do not keep decoding in the layout of the text before; it moves once the loss against one, with what
+the generation about to decode would lose (`plan::tokens_ahead`: the mean of the load's replies, within the request's
+budget; none for a prompt only prepared or scored), reaches the cost of the move there, to the one that gains most of
+several, and forgets the loss against one when the current layout leads it again. Time lost against one layout pays for
+no move to another: text that turns from plain to copied and back moves decoding only where one kind has paid. A move
+holds up whoever waits, so when it is made is weighed too (`plan::move_timing`). The requests queued and the generations
+beside the reply lose the move's time as it does, and gain by the faster layout as it does. Before the reply's first
+output is shown it delays that output, at the reply's `first_output_weight`; made once the output is shown, it costs the
+reply its whole time alone, and the tokens until then are decoded where the reply is. The planner takes the cheaper:
+with a first output that weighs nothing the move is made at the decode home, and with a person reading the stream it
+waits for the first output unless the tokens until that output would lose more than the wait is worth (a long reasoning
+no one is shown). A move that waits enters nothing and loses no measurement; the planner has it weighed again at a
+decode home of its own once the first output is shown (`UnifiedPlanner::weighing_due`), and leaves the move to the next
+reply where it ends before that. The wait is a rental too: once decoding has lost, since the move first waited, what
+waiting saves, a move that pays at that output's weight waits no more (`LayoutRental::leave`), so replies that end with
+their first output, a tool call shown whole, do not keep it waiting without end. Like renting skis before buying:
 weighed after every token, this would spend at most twice what the better of never moving and moving at once would have
 spent, however long the other layout leads; weighed only where a move can happen, the tokens until the next weighing are
 lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds.
 
-The layouts are rated at their prices, corrected by what the replies took against them (`plan::LayoutTimes`,
-`plan::rounds_ms`: a reply's rounds' wall time where no other generation began or ended and the layout stayed, all its
-rounds, those the chooser's clock leaves untimed too; of a reply that moved, the rounds since). Where generations ran
-beside each other the scheduler's clock times them: the stretches in which nothing but rounds ran, by the rounds read in
-them (`plan::DecodeConcurrency`). The prices miss what the planner does not model. Much of that is the text's and the
-machine's and slows every layout alike, so the factor of the layout decoding is in, taken over about its last 256
-rounds, is every layout's until decoding has moved: a slow or cold reply moves nothing. A move shows two layouts beside
-each other. The first 32 rounds in the one entered capture graphs and are left out; after 64 timed ones more, its factor
-against that of the one left says how much slower than priced the one runs than the other, and that ratio is kept.
+The layouts are rated at their prices, corrected by what rounds took (`plan::LayoutTimes`). Every round read is told the
+planner (`UnifiedPlanner::round_read`), with its own time on the device where the host knows it: from its launch, or from
+the end of the job launched before it where that is later, to its own end (`exec::DeviceClock`, one for the engine, told
+of the prompts' passes too, so that a round beside one is not given its time). The host finds a job done late where
+something held it since it last watched the device: a prompt planned or launched, a layout published, a request admitted,
+a graph captured. The launch of a round keeps pace with the device and holds nothing (`DeviceClock::kept_pace`).
+A round for which that doubt, about its start and its end, is more than half of its time, or behind a job not found done,
+is not timed; it counts for what decoding does, and neither pays for a trial nor ends one. The planner keeps for each
+prepared layout the rounds timed in it, by the sessions then decoding and by the kind of round (`plan::TimedKind`: one of
+a reply's first 16 tokens, whose rounds read back what its prompt's passes displaced, or a later one), those among about
+the last 16384 timed in any layout. The prices miss what the planner does not model, and much of that is the machine's,
+the count of sessions' or the kind of round's, alike in every layout. Two layouts are therefore compared
+by the rounds both have timed: each is rated at its prices, times how far off the entered layout's prices are, times how
+much further off its own are than those on the rounds the two share. Each kind of round has its own two factors, by the
+rounds behind them: 32 more of the kind count as if they had been as far off as the rounds of both kinds together, so
+that one slow round does not say what its kind costs. Where the layouts share none the prices alone compare them, so a
+slow or cold reply moves nothing. A lead of less than 3% (`plan::kUntriedLead`) is not told from none, and
+moves nothing either. The rounds are kept as they were read and priced when a layout is rated, so where decoding moves
+to the layouts of another count of sessions, at other prices, what is known of a class of layout goes over to the one
+prepared for the new count, with what was paid for its next trial. Those layouts are priced when decoding moves, in the
+terms of the prices installed (`plan::in_terms_of`): each round by what the entered layout's own was priced over what it
+would be now, so that the costs learned beside the installed prices still hold.
 
 Prices can rank two layouts wrongly, and so can times taken while the text changed, so no layout is ruled out for good.
-What is not known of a layout counts as a loss of 3% of the time timed against it (`plan::kUntriedLead`), and once that
-has paid for a trial (the move there, the move back, and what the tokens decoded there would lose by the prices),
-decoding enters it, whatever it is rated at and before any other move. No move interrupts a trial. Once 64 timed rounds
-say how the layout runs, decoding stays or moves back at once, the way back being paid. After each trial in vain that
-layout's next one takes four times as long to pay, until 0.2% of the time pays for one at what the layout is known to
-take (`plan::kLeastUntriedLead`); a layout its own times rate the fastest starts over at 3%. So trials of one layout
-cost at most about 3% of the time by the prices, ever less of a longer load, and a layout that is or becomes the faster
-one is found however wrong the prices are: in the time its trial takes to pay, which a load of a few replies does not
-reach. Two cases are not covered. Generations beside each other that no scheduler counts (the C API's) time nothing:
-there no layout is tried and the prices decide. And decoding moves only where a generation is alone at its decode home,
-so a server whose generations always overlap stays in the layout it is in. `-v` logs a trial as one. Where decoding
-moves to the layouts of another count of sessions, those are priced when it moves, and in the terms of the prices
-installed (`plan::in_terms_of`): each round by what the entered layout's own was priced over what it would be now, so
-that the costs learned beside the installed prices still hold. What is known of a class of layout (how much slower than
-priced it runs, its trials, what was paid for the next) goes over to the one prepared for the new count.
+What is not known of a layout counts as a loss of 3% of the time timed against it, and once that has paid for a trial
+(the move there, the move back, and what its 64 rounds, or two replies where those give more tokens, would lose there:
+at the rate the layout is known to give, or by the prices where nothing was timed there), decoding enters it, whatever
+it is rated at and before any other move. The first 32 rounds in a layout entered capture graphs and are left out; once
+32 more are timed decoding stays or moves back by the rates, the way back being paid. No move interrupts a trial, and no
+long reply holds one open: a home of its own is due within a reply once those 32 can have been read, whoever read them
+(`UnifiedPlanner::weighing_due`); while what holds the host leaves none of its rounds timed they take less than about
+twice that, and the trial goes on. A way back that waits for a reply's first output is weighed again every 32 rounds, so
+that the wait ends once it has lost what it saves, however long the reply shows nothing. Each visit to a layout that
+timed 32 rounds leaves less to know of it, so the n-th trial takes n² times as long to pay: trials cost at most about 3%
+of the time by the prices, ever less of a longer load, and a layout that is or becomes the faster one is found however
+wrong the prices are, in the time its trial takes to pay, which a load of a few replies does not reach. Where texts
+differ in which layout is the faster and each lasts for thousands of rounds, decoding stays in the last one's layout
+until a trial shows the turn, and such a load can lose several per cent of its time against the best one layout. `-v`
+logs a trial as one, and each layout's rate beside the one its prices alone give.
 
 A move names the new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start
 from that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
@@ -1023,18 +1038,18 @@ reply's first output ([rounds in flight](#rounds-in-flight)). The ring copies th
 tokens are those of any other placement.
 
 Several sessions' rounds in a layout that reads its overflow weights in place share a launch
-(`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of
-them; a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own.
-So the chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place,
-each round's share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A
-block drafter's verify of `FLYX_MAX_ROWS` rows shares its launch with none. The workload's sessions are one from the
-load, a lone user's ([the workload](#the-workload)), and the planner measures the sessions decoding together as the
-scheduler reports them (`UnifiedPlanner::sessions_decoding`, `plan::DecodeConcurrency`: the wall time while any decodes,
-each stretch weighed by how many do). Where they differ, at a lone session's decode home it prices the current layout
-and the one solved for the measured count, both for that many sessions (`plan::price_layout_rounds`), and moves once
-decoding in the current one has lost what the move costs (`plan::LayoutRental`, timed by who it holds up as for the
-drafters' layouts); the
-planner then prepares the layouts again for that count, decoding in the one a load starts in (`plan::start_layout`).
+(`plan::rounds_share_launch`), as many as a launch of `FLYX_MAX_ROWS` rows holds, the weights read once for all of them;
+a layout that streams, runs an MLP on the CPU or stages pageable experts runs each session's round on its own. So the
+chooser prices for the sessions decoding together (`RuntimeStateSnapshot::decode_sessions`): read in place, each round's
+share of one sweep with the others a launch holds beside it; streamed or on the CPU, a round each. A block drafter's
+verify of `FLYX_MAX_ROWS` rows shares its launch with none. The workload's sessions are one from the load, a lone user's
+([the workload](#the-workload)), and the planner measures the sessions decoding together as the scheduler reports them
+(`UnifiedPlanner::sessions_decoding`, `plan::DecodeConcurrency`: the wall time while any decodes, each stretch weighed
+by how many do). Where they differ, at a lone session's decode home it prices the current layout and the one solved for
+the measured count, both for that many sessions (`plan::price_layout_rounds`), and moves once decoding in the current
+one has lost what the move costs (`plan::LayoutRental`, timed by who it holds up as for the layouts of the kinds of
+rounds); the planner then prepares the layouts again for that count, decoding in the one a load starts in
+(`plan::start_layout`).
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged
