@@ -307,6 +307,7 @@ class StepExecutor {
   void commit_pending_pull_clears(size_t slot);
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
+  class Pull;  // step_pull.cpp
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
