@@ -36,13 +36,10 @@
 
 ## ニュース
 
-- **`v0.4.3`** — Mistral 5（NemoChonk Nano・Flash：テキスト、MTP、ビジョン）、ブラウザー版に代わるネイティブデスクトップコンソール、空きメモリと実測値から K/V 形式とドラフターを選ぶ `--auto`、モデルとドラフターが GPU に収まらない場合の投機デコードが 1.8–2.5 倍高速化、Gemma 4 の高速化、線形層ごとの rank と 4-bit の LoRA、`logprobs` と `/v1/score`、より小さな Windows `.exe`（81.8 MB）。
+- **`v0.4.3`** — Mistral 5（NemoChonk Nano・Flash：テキスト、MTP、ビジョン）、ブラウザー版に代わるネイティブデスクトップコンソール、空きメモリと実測値から K/V 形式とドラフターを選ぶ `--auto`、モデルとドラフターが GPU に収まらない場合の投機デコードが 1.8–2.5 倍高速化、Gemma 4 の高速化、線形層ごとの rank と 4-bit の LoRA、`logprobs` と `/v1/score`、より小さな Windows `.exe`（82.7 MB）。
 - **`v0.4.2`** — Nemotron-H MoE（`Nemotron-3-Nano-30B-A3B`・Cascade-3）、CUDA 上での Gemma 4 E2B/E4B、4-bit `--kv nvfp4` K/V キャッシュ（Muse Glimmer 1.5 で既定、標準および QSA アテンションで任意有効化）、キャリブレーション済み最良優先 DFlash2 ドラフトツリー、共有プリアンブルセッション、8–16 GB GPU での Muse Q4_K 実行、Blackwell TMA / NVFP4 / フラッシュプリフィル / 正規化カーネルの大幅高速化、RTX 5070 Ti / 5090 チューニング表を更新。
 - **`v0.4.1`** — Muse Glimmer 1.5 30B（ビジョン・DFlash2・2-bit StrataFlux）、CUDA 上での Gemma 4 アシスタント＆Gemma 4 / gpt-oss / MoE バッチデコード、デフォルト FP8 K/V、密モデル＆MoE オフロード向け CPU Q4_K パネルハイブリッド、Qwen4 / Muse / Strata カーネル大幅高速化、RTX 5070 Ti / 5090 / 4090 / H100 / A100 向け検証済みチューニング表を追加。
 - **`v0.4.0`** — Gemma 4、gpt-oss-20b/120b、Inkling-2 LoRA、統合ページドオフロード＆プランナー、Qwen4/Blackwell カーネル大幅高速化、システム監視バー、RTX 5060 / 5060 Ti / 5090 チューニング表を更新。
-- **`v0.3.1`** — 16 GB 環境での Qwen4-35B-A3B 高速化：プロンプト処理・ロード・MTP の高速化に加え、因果 DFlash2 が 205–210 tok/s を達成。
-- **`v0.3.0`** — VRAM を超えるモデル向けの CPU/ホストオフロード、Qwen4 の公開初日対応、352K コンテキストの Flash-Next。
-- **`v0.2.3`** — より速い長文コンテキスト、`.flyx` パック、Qwen4Exp、Inkling-2-Mini の画像入力、ドキュメント入力。
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="FLYX ネイティブ CPUI デスクトップコンソール（flyx-ui）：リアルタイムスループット、長文コンテキストセッション、VRAM / RAM 使用量、最近のエージェントリクエストを表示">

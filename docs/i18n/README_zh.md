@@ -36,13 +36,10 @@
 
 ## 最新消息
 
-- **`v0.4.3`** — 新增 Mistral 5（NemoChonk Nano 与 Flash：文本、MTP 与视觉）、以原生桌面控制台取代浏览器面板、`--auto` 按可用显存与实测数据自动选择 KV 格式与草稿器、显存装不下模型与草稿器时投机解码提速 1.8–2.5 倍、Gemma 4 提速、逐层 rank 与 4-bit LoRA、`logprobs` 与 `/v1/score`，以及更小的 Windows 单文件 `.exe`（81.8 MB）。
+- **`v0.4.3`** — 新增 Mistral 5（NemoChonk Nano 与 Flash：文本、MTP 与视觉）、以原生桌面控制台取代浏览器面板、`--auto` 按可用显存与实测数据自动选择 KV 格式与草稿器、显存装不下模型与草稿器时投机解码提速 1.8–2.5 倍、Gemma 4 提速、逐层 rank 与 4-bit LoRA、`logprobs` 与 `/v1/score`，以及更小的 Windows 单文件 `.exe`（82.7 MB）。
 - **`v0.4.2`** — 新增 Nemotron-H MoE（`Nemotron-3-Nano-30B-A3B`、Cascade-3）、CUDA 上支持 Gemma 4 E2B/E4B、4-bit `--kv nvfp4` KV 缓存（Muse Glimmer 1.5 默认开启，标准与 QSA 注意力可选）、校准最佳优先 DFlash2 草稿树、共享前缀预热会话、8–16 GB 显卡运行 Muse Q4_K、Blackwell TMA / NVFP4 / 预填充 / 归一化算子大幅提速，以及更新的 RTX 5070 Ti / 5090 调优表。
 - **`v0.4.1`** — 新增 Muse Glimmer 1.5 30B（视觉、DFlash2 与 2-bit StrataFlux）、CUDA 上支持 Gemma 4 助手草稿器及 Gemma 4 / gpt-oss / MoE 批处理解码、默认开启 FP8 KV、稠密与 MoE 卸载的 CPU Q4_K 面板混合加速、Qwen4 / Muse / Strata 算子大幅提速，以及 RTX 5070 Ti / 5090 / 4090 / H100 / A100 实测调优表。
 - **`v0.4.0`** — Gemma 4、gpt-oss-20b/120b、Inkling-2 LoRA、统一分页卸载与规划器、Qwen4/Blackwell 算子大幅提速、控制台系统监控条，以及更新的 RTX 5060 / 5060 Ti / 5090 调优表。
-- **`v0.3.1`** — Qwen4-35B-A3B 在 16 GB 显存上提速：更快的提示词处理、模型加载与 MTP，以及达 205–210 tok/s 的因果 DFlash2。
-- **`v0.3.0`** — 超显存模型的 CPU/内存卸载、首日支持 Qwen4，以及 352K 上下文的 Flash-Next。
-- **`v0.2.3`** — 更快的长上下文、`.flyx` 打包、Qwen4Exp、Inkling-2-Mini 图像输入与文档输入。
 
 <p align="center">
   <img src="../media/dashboard-zh-light.png" width="900" alt="FLYX 原生 CPUI 桌面控制台（flyx-ui）：实时吞吐曲线、长上下文会话、显存/内存占比与近期 Agent 请求记录">

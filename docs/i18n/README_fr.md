@@ -36,13 +36,10 @@
 
 ## À la une
 
-- **`v0.4.3`** — Mistral 5 (NemoChonk Nano et Flash : texte, MTP et vision), une console de bureau native à la place du tableau de bord web, `--auto`, qui choisit le format K/V et les drafters selon ce qui tient en mémoire et ce qui a été mesuré, décodage spéculatif 1,8 à 2,5× plus rapide quand le modèle et son drafter ne tiennent pas sur la carte, Gemma 4 plus rapide, LoRA à rang par couche linéaire et en 4 bits, `logprobs` et `/v1/score`, et un `.exe` Windows plus petit (81.8 Mo).
+- **`v0.4.3`** — Mistral 5 (NemoChonk Nano et Flash : texte, MTP et vision), une console de bureau native à la place du tableau de bord web, `--auto`, qui choisit le format K/V et les drafters selon ce qui tient en mémoire et ce qui a été mesuré, décodage spéculatif 1,8 à 2,5× plus rapide quand le modèle et son drafter ne tiennent pas sur la carte, Gemma 4 plus rapide, LoRA à rang par couche linéaire et en 4 bits, `logprobs` et `/v1/score`, et un `.exe` Windows plus petit (82.7 Mo).
 - **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B sur CUDA, cache K/V `--kv nvfp4` 4 bits (par défaut sur Muse Glimmer 1.5, en option pour l'attention standard et QSA), arbres de brouillon DFlash2 best-first calibrés, sessions à préambule partagé, Muse Q4_K sur GPUs 8–16 Go, importantes accélérations des kernels Blackwell TMA / NVFP4 / flash-prefill / norm et tables d'optimisation mises à jour pour RTX 5070 Ti / 5090.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (vision, DFlash2 et StrataFlux 2 bits), assistant Gemma 4 et décodage par lots Gemma 4 / gpt-oss / MoE sur CUDA, cache K/V FP8 par défaut, mode hybride par panneaux CPU Q4_K pour le déchargement dense et MoE, importantes accélérations des kernels Qwen4 / Muse / Strata et tables d'optimisation vérifiées pour RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, déchargement paginé et planificateur unifiés, importantes accélérations des kernels Qwen4/Blackwell, bandeau de télémétrie système et tables d'optimisation mises à jour pour RTX 5060 / 5060 Ti / 5090.
-- **`v0.3.1`** — Qwen4-35B-A3B sur 16 Go : prompts, chargements et MTP plus rapides, plus DFlash2 causal à 205–210 tok/s.
-- **`v0.3.0`** — Déchargement CPU/hôte pour les modèles dépassant la VRAM, prise en charge de Qwen4 dès le premier jour et Flash-Next à 352K de contexte.
-- **`v0.2.3`** — Contexte long plus rapide, paquets `.flyx`, Qwen4Exp, entrée d'images pour Inkling-2-Mini et entrée de documents.
 
 <p align="center">
   <img src="../media/dashboard-light.png" width="900" alt="Console de bureau native CPUI de FLYX (flyx-ui) affichant le débit en direct, les sessions à contexte long, l'utilisation VRAM et RAM ainsi que les requêtes récentes d'agents">

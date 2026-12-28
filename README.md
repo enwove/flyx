@@ -36,13 +36,10 @@
 
 ## News
 
-- **`v0.4.3`** — Mistral 5 (NemoChonk Nano and Flash: text, MTP & vision), a native desktop console in place of the browser dashboard, `--auto` picking the K/V format and drafters from what fits and what was measured, 1.8–2.5× faster drafted decode where a model and its drafter do not fit the card, faster Gemma 4, per-linear and 4-bit LoRA, `logprobs` & `/v1/score`, and a smaller Windows `.exe` (81.8 MB).
+- **`v0.4.3`** — Mistral 5 (NemoChonk Nano and Flash: text, MTP & vision), a native desktop console in place of the browser dashboard, `--auto` picking the K/V format and drafters from what fits and what was measured, 1.8–2.5× faster drafted decode where a model and its drafter do not fit the card, faster Gemma 4, per-linear and 4-bit LoRA, `logprobs` & `/v1/score`, and a smaller Windows `.exe` (82.7 MB).
 - **`v0.4.2`** — Nemotron-H MoE (`Nemotron-3-Nano-30B-A3B`, Cascade-3), Gemma 4 E2B/E4B on CUDA, 4-bit `--kv nvfp4` K/V cache (default on Muse Glimmer 1.5, opt-in on standard & QSA attention), calibrated best-first DFlash2 draft trees, shared-preamble sessions, Muse Q4_K on 8–16 GB GPUs, major Blackwell TMA / NVFP4 / flash-prefill / norm speedups, and updated RTX 5070 Ti / 5090 tuning tables.
 - **`v0.4.1`** — Muse Glimmer 1.5 30B (vision, DFlash2 & 2-bit StrataFlux), Gemma 4 assistant & batched Gemma 4 / gpt-oss / MoE decode on CUDA, default FP8 K/V, CPU Q4_K panel hybrid for dense & MoE offload, major Qwen4 / Muse / Strata kernel speedups, and verified tuning tables across RTX 5070 Ti / 5090 / 4090 / H100 / A100.
 - **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, unified paged offload & planner, major Qwen4/Blackwell kernel speedups, System telemetry strip, and updated RTX 5060 / 5060 Ti / 5090 tuning tables.
-- **`v0.3.1`** — Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, plus causal DFlash2 at 205–210 tok/s.
-- **`v0.3.0`** — CPU/host offload for models larger than the GPU, day-0 Qwen4 support, and Flash-Next at 352K context.
-- **`v0.2.3`** — Faster long context, `.flyx` packs, Qwen4Exp, image input for Inkling-2-Mini, and document input.
 
 <p align="center">
   <img src="docs/media/dashboard-light.png" width="900" alt="FLYX native CPUI desktop console (flyx-ui) showing live throughput, long-context sessions, VRAM and RAM usage, and recent agent requests">
