@@ -658,7 +658,8 @@ struct RowBufs {
   // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
   float *latent_in = nullptr, *latent_out = nullptr;
   // gdp_pseudo, gdp_out: a gated delta product's prefill on gdn_chunk's pseudo-rows (RowNeeds::gdp; prefill set only):
-  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv], in slot a after the pseudo set.
+  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv] (a fused pass's: [Rg][nv dv]), in slot a
+  // after the pseudo set.
   GdnBufs gdp_pseudo{};
   float* gdp_out = nullptr;
 };

@@ -437,8 +437,8 @@ static bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L) 
 
 namespace {
 // The gated norm and out projection of a GDN block's outputs o, rows ld_o apart.  The gated delta product's norm
-// where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated
-// delta product's pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one
+// where the block's norm is its (the gate first, a norm per head) or the rows are not [R][vd] (a gated delta
+// product's fusion=0 pass reads them from gdn_chunk's pseudo-rows: gdn_gated_norm's bits there, the gate after one
 // weight's norm).
 void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16, const float* o,
                           int ld_o) {
@@ -1771,19 +1771,24 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   } else if (gdp && gdn_chunk_takes(gd.one_update())) {
     // A gated delta product's pass on gdn_chunk's pseudo-rows (numerics.md: K): token t's u updates are rows u t ..
     // u t + u - 1 (its decay on the first, its q on the last), from position u pos0, a chunk boundary exactly where
-    // pos0 is one; its output is row u t + u - 1.  gdp_conv_prep writes them from the in-projection's rows; fusion=0
-    // spreads gdn_conv and gdn_prep's token set (RowBufs::pre, before the pseudo set) into them: the same bits.
+    // pos0 is one; its output is row u t + u - 1's.  gdp_conv_prep writes them from the in-projection's rows and
+    // gdp_chunk writes the tokens' outputs alone; fusion=0 spreads gdn_conv and gdn_prep's token set (RowBufs::pre,
+    // before the pseudo set) into them for gdn_chunk: the same bits.
     const int u = gd.updates;
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     GdnBufs pseudo = rv.b.gdp_pseudo;
     pseudo.d = gd.one_update();
     float* const out = rv.b.gdp_out;
-    if (!pseudo.base || !out || !gdn_chunk_fits(sb.S, sb.s_stride, pseudo, out, u * R))
+    if (!pseudo.base || !out || !gdn_chunk_fits(sb.S, sb.s_stride, pseudo, out, u * R) ||
+        !gdp_chunk_fits(sb.S, sb.s_stride, pseudo, out, R))
       throw std::logic_error("cuda: a gated delta product's pass without the pseudo-rows gdn_chunk takes");
+    bool took;
     if (s->m->opt.fusion) {
       gdp_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, gd,
                     pseudo, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row);
+      took = gdp_chunk(sb.S, sb.s_stride, kSlotCur, pseudo, s->P, s->position, out, R, st, snap_sel, snap_row);
+      o = out;
     } else {
       const GdnBufs tok{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
       if (!tok.base || tok.base + tok.floats() > pseudo.base)
@@ -1792,12 +1797,12 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
                s->P, R, st, snap_sel, snap_row);
       gdn_prep(tok, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
       gdp_spread(tok, pseudo, R, st);
+      took = gdn_chunk(sb.S, sb.s_stride, kSlotCur, pseudo, s->P, u * s->position, out, u * R, st, snap_sel,
+                       snap_row >= 0 ? u * snap_row : -1);
+      o = out + size_t(u - 1) * vd;
+      ld_o = u * vd;
     }
-    if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, pseudo, s->P, u * s->position, out, u * R, st, snap_sel,
-                   snap_row >= 0 ? u * snap_row : -1))
-      throw std::logic_error("cuda: the chunked recurrence refused a gated delta product's pseudo-rows");
-    o = out + size_t(u - 1) * vd;
-    ld_o = u * vd;
+    if (!took) throw std::logic_error("cuda: the chunked recurrence refused a gated delta product's pseudo-rows");
   } else {
     // the shared prefill scratch, this block's dims
     const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr, g.conv_b, g.D};

@@ -197,8 +197,10 @@ the prefill alignment and the checkpoints stay at 32 tokens.
 
 With Rg = max(R, 64), the pass's scratch is the set at one update for 3 Rg rows,
 then their outputs, 3 Rg nv dv floats (op_sizing::gdn_prefill_floats). The fused
-pass writes the rows from the in-projection (gdp_conv_prep). A fusion=0 pass
-spreads the token set of gdn_conv and gdn_prep into them (gdp_spread), which CUDA's
-prefill_workspace_minimum reports beyond the models' sizing. Where gdn_chunk does
+pass writes the rows from the in-projection (gdp_conv_prep) without their zeros, q
+and g a row a token, and runs them with an output a token (gdp_chunk). A fusion=0
+pass spreads the token set of gdn_conv and gdn_prep into them (gdp_spread) for
+gdn_chunk, the same bits; CUDA's prefill_workspace_minimum reports the token set
+beyond the models' sizing. Where gdn_chunk does
 not run (gdn_chunk_device, other dims) the three-update recurrence runs token by
 token on the token set.
