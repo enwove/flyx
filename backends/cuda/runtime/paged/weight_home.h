@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Where a paged weight's bytes are once a plan binds it: the rule alone, on an object's facts (pure CPU, no CUDA), so a
-// host test states it (tests/backends/cuda/runtime/paged/weight_home_test.cpp).  bind_weights (weight_bind.cpp) applies
-// it to every dense, embedding, head, drafter and expert-group object before it rebinds a pointer.
+// host test states it (tests/backends/cuda/runtime/paged/weight_home_test.cpp).  check_weight_homes (weight_retier.cpp)
+// applies it to every dense, embedding, head, drafter and expert-group object before it rebinds a pointer.
 #pragma once
 
 #include <cstdint>
