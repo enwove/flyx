@@ -467,14 +467,23 @@ class Candidate {
     }
   }
 
+  // The allocator's split of the streamed weights, whose room was measured with the K/V spilled before it in pageable
+  // memory: it stays there.  The split itself states every other object as pinned.
+  std::vector<uint8_t> beside_spilled_kv(std::vector<uint8_t> weights) const {
+    for (const ResourceObject& o : m_.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == ObjectKind::kv_exact) weights[id] = plan_.host_pageable[id];
+    }
+    return weights;
+  }
+
   // The plan under the allocator's split.  The walked ring can exceed the allocator's lower bound for it where steps
   // carry several pieces: the split is made once more with the ring as measured, and what is still over is closed by
-  // demoting from the lowest priority up, no weight twice.  The split states every object's tier, so a K/V spilled
-  // before it is pinned again.
+  // demoting from the lowest priority up, no weight twice.
   EvaluatedPlan with_tiers(const PrefillTierRequest& request, const PrefillTierResult& tiers) const {
     const auto over = [](const EvaluatedPlan& ev) { return ev.measure.walked && !ev.measure.pinned_fits; };
     WalkPlan split = plan_;
-    split.host_pageable = tiers.is_pageable;
+    split.host_pageable = beside_spilled_kv(tiers.is_pageable);
     EvaluatedPlan ev = price(split);
     if (over(ev)) {
       PrefillTierRequest again = request;
@@ -482,7 +491,7 @@ class Candidate {
       again.locked_max_pageable_piece = tiers.chosen_max_pageable_piece;
       PrefillTierResult repacked = HostTierAllocator::solve_prefill(again);
       if (repacked.feasible) {
-        split.host_pageable = std::move(repacked.is_pageable);
+        split.host_pageable = beside_spilled_kv(std::move(repacked.is_pageable));
         ev = price(split);
       }
     }
