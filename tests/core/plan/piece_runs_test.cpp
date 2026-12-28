@@ -83,6 +83,8 @@ struct Use {
 };
 
 // The uses as the walk's index hands them over: hulls, and the ranges themselves where there are several.
+// The index refers to the ranges of `uses`, which must outlive it: a temporary list does not compile.
+std::vector<PieceUse> index_of(std::vector<Use>&& uses) = delete;
 std::vector<PieceUse> index_of(const std::vector<Use>& uses) {
   std::vector<PieceUse> out;
   for (const Use& u : uses) {
@@ -292,8 +294,8 @@ interfaces::ResourceObject state(uint64_t bytes) {
 
 // K/V growing from nothing is made on the device: the first run copies nothing in, the next only what is there by then.
 void test_growing_state_pulls_only_what_the_host_holds() {
-  const std::vector<PieceUse> uses = index_of({{0, {{0, 8, true, 0, 8}}}, {5, {{0, 16, true, 8, 16}}}});
-  const PieceRuns r = plan::plan_piece_runs(state(kBytes), uses, false, 1);
+  const std::vector<Use> uses = {{0, {{0, 8, true, 0, 8}}}, {5, {{0, 16, true, 8, 16}}}};
+  const PieceRuns r = plan::plan_piece_runs(state(kBytes), index_of(uses), false, 1);
   check(r.runs.size() == 2, "two visits far apart are two runs");
   if (r.runs.size() != 2) return;
   check(r.runs[0].pulls.empty() && r.runs[0].allocates == ByteSpans{{0, 8}} && r.runs[0].writes_back,
@@ -305,7 +307,8 @@ void test_growing_state_pulls_only_what_the_host_holds() {
 
 // A pull is issued pull_ahead steps early: across the end of the run before, the piece stays on the device instead.
 void test_a_pull_that_would_cross_keeps_the_piece() {
-  const std::vector<PieceUse> uses = index_of({{0, {{0, 8, true, 0, 8}}}, {3, {{0, 8, false, 0, 0}}}});
+  const std::vector<Use> list = {{0, {{0, 8, true, 0, 8}}}, {3, {{0, 8, false, 0, 0}}}};
+  const std::vector<PieceUse> uses = index_of(list);
   check(plan::plan_piece_runs(state(kBytes), uses, false, 2).runs.size() == 2, "two steps ahead of step 3 is after 0");
   const PieceRuns held = plan::plan_piece_runs(state(kBytes), uses, false, 3);
   check(held.runs.size() == 1 && held.runs[0].first == 0 && held.runs[0].last == 3 && held.runs[0].pulls.empty(),
@@ -314,8 +317,8 @@ void test_a_pull_that_would_cross_keeps_the_piece() {
 
 // Two planes written far apart: the gap between them is reserved, never copied or allocated.
 void test_the_gap_between_planes_is_padding() {
-  const std::vector<PieceUse> uses = index_of({{0, {{0, 4, true, 0, 4}, {24, 28, true, 24, 28}}}});
-  const PieceRuns r = plan::plan_piece_runs(state(kBytes), uses, false, 1);
+  const std::vector<Use> uses = {{0, {{0, 4, true, 0, 4}, {24, 28, true, 24, 28}}}};
+  const PieceRuns r = plan::plan_piece_runs(state(kBytes), index_of(uses), false, 1);
   check(r.runs.size() == 1 && r.runs[0].bytes == 28 && r.runs[0].padding == 20 &&
             r.runs[0].allocates == ByteSpans{{0, 4}, {24, 28}} && r.runs[0].write_backs == r.runs[0].allocates,
         "28 bytes in one range, 20 of them padding");
