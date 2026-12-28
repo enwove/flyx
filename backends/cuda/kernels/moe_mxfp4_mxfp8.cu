@@ -633,20 +633,27 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
                              "blocks' scales gateless ones alone, of shapes moe_mxfp4_mxfp8_scales_fit takes");
   const ExpertGroupTable groups = gt ? *gt : ExpertGroupTable{};
   auto go = [&](auto tc) {
-    constexpr int T = decltype(tc)::value;
-    const auto run = [&]<PassAct ACT, bool DOWN, bool ACT8, PassExps EXPS>() {
-      launch_pass<ACT, DOWN, T, ACT8, EXPS>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L,
-                                            oq, os, groups);
+    const auto run = [&](auto act, auto down, auto act8, auto exps) {
+      launch_pass<decltype(act)::value, decltype(down)::value, decltype(tc)::value, decltype(act8)::value,
+                  decltype(exps)::value>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, oq,
+                                         os, groups);
     };
+    constexpr std::integral_constant<PassAct, PassAct::none> no_act{};
+    constexpr std::integral_constant<PassAct, PassAct::glu> glu{};
+    constexpr std::integral_constant<PassAct, PassAct::relu2> relu2{};
+    constexpr std::true_type yes{};
+    constexpr std::false_type no{};
     if (plane) {
-      if (is_down) run.template operator()<PassAct::none, true, false, PassExps::e8m0>();
-      else if (!fuse_act) run.template operator()<PassAct::none, false, false, PassExps::e8m0>();
-      else if (oq) run.template operator()<PassAct::glu, false, true, PassExps::e8m0>();  // the epilogue's own kernel
-      else run.template operator()<PassAct::glu, false, false, PassExps::e8m0>();
+      constexpr std::integral_constant<PassExps, PassExps::e8m0> e8m0{};
+      if (is_down) run(no_act, yes, no, e8m0);
+      else if (!fuse_act) run(no_act, no, no, e8m0);
+      else if (oq) run(glu, no, yes, e8m0);  // the epilogue's own kernel
+      else run(glu, no, no, e8m0);
     } else {
-      if (is_down) run.template operator()<PassAct::none, true, false, PassExps::scales>();
-      else if (gateless) run.template operator()<PassAct::relu2, false, true, PassExps::scales>();
-      else run.template operator()<PassAct::none, false, false, PassExps::scales>();
+      constexpr std::integral_constant<PassExps, PassExps::scales> scales{};
+      if (is_down) run(no_act, yes, no, scales);
+      else if (gateless) run(relu2, no, yes, scales);
+      else run(no_act, no, no, scales);
     }
   };
   if (tok == 128) go(std::integral_constant<int, 128>{});
