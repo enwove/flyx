@@ -171,6 +171,7 @@ struct PrefillWorkspaceSpec {
   int max_bank = 0, max_loop_rank = 0;
   int rel_q = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  ws_sizing::MoePairWidths moe_pair{};  // RowNeeds::moe_pair
   int moe_latent = 0;  // the widest latent MoE's latent (RowNeeds::latent; 0: none): its latent_in and latent_out rows
 
   // MoE stage & task room inputs.
@@ -377,11 +378,11 @@ struct MoeExecLayout {
 inline MoeExecLayout compute_moe_exec_layout(const PrefillWorkspaceSpec& spec, int mr) {
   MoeExecLayout e;
   const size_t pairs = size_t(mr) * size_t(spec.moe_topk);
-  const size_t gu_or_down = std::max(size_t(2) * size_t(spec.moe_inter), size_t(spec.hidden));
   const size_t task_room = spec.moe_task_room > 0
                                ? spec.moe_task_room
                                : size_t(ws_sizing::moe_task_room_bound(int(pairs), spec.moe_experts));
-  e.gu_bytes = WorkspaceCursor::align256(pairs * gu_or_down * sizeof(float));
+  e.gu_bytes = WorkspaceCursor::align256(
+      size_t(ws_sizing::moe_pair_floats(mr, spec.moe_topk, spec.moe_pair, /*prefill=*/true)) * sizeof(float));
   e.act_bytes = WorkspaceCursor::align256(pairs * size_t(spec.moe_inter) * sizeof(float));
   e.pairs_bytes = WorkspaceCursor::align256(pairs * sizeof(int));
   e.tasks_bytes = WorkspaceCursor::align256(task_room * size_t(ws_sizing::kMoeTaskBytes));
@@ -762,8 +763,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
     carve_latent();
 
-    const size_t gu_or_down = std::max(size_t(2) * size_t(spec.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(R) * size_t(spec.moe_topk) * gu_or_down;
+    const size_t gu_floats = size_t(ws_sizing::moe_pair_floats(R, spec.moe_topk, spec.moe_pair, /*prefill=*/true));
     const size_t ctrl_rows = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(H));
     const BufferSpan gu = cur.take_floats(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
     out.moe_gu = gu;
@@ -828,6 +828,9 @@ struct PrefillStepFloorPolicy {
   // A gated delta product's fusion=0 passes spread from a token set (PrefillWorkspaceSpec::gdp_token_floats) that
   // the models' generic sizing, which quotes the fused pass, does not hold.
   bool gdp_token_set = false;
+  // Gateless MXFP4 experts whose passes the options make write raw up rows (RowNeeds::moe_raw_up), where the models'
+  // sizing quotes passes that stage the activations in 8 bits.
+  bool moe_raw_up = false;
 };
 
 // Computes ABI 113 prefill_workspace_minimum bytes using caller-provided layout queries (each delegating to
@@ -839,7 +842,8 @@ inline uint64_t compute_prefill_workspace_minimum(int32_t rows, int32_t step_kin
                                                   DrafterCtxFn&& drafter_ctx_bytes) {
   const bool decode_once = rows > FLYX_MAX_ROWS && rows >= policy.decode_once_from;
   const bool staging = policy.load_q8 || decode_once || policy.nvfp4_pass_bf16;
-  if (!policy.split_attention && !staging && !policy.gdp_token_set) return 0;
+  const bool raw_up = rows > FLYX_MAX_ROWS && policy.moe_raw_up;
+  if (!policy.split_attention && !staging && !policy.gdp_token_set && !raw_up) return 0;
   uint64_t floor_bytes = 0;
   const bool any = step_kind == -1;
   if (any || step_kind == FLYX_RES_STEP_LAYER) floor_bytes = layer_max();

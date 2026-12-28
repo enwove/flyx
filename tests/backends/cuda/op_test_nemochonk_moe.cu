@@ -1311,6 +1311,16 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
                       res[size_t(rows)].a);
           expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y,
                       res[size_t(rows)].y);
+          if (q8_pass && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc) && moe_mxfp4_act8_staged(wd.w, rows, TL, &msc)) {
+            // up staging relu2 for down in act's place, no raw row written (gu null)
+            poison_all();
+            PassGatherSlice staged = r;
+            staged.act8 = reinterpret_cast<uint8_t*>(av);
+            staged.gu = nullptr;
+            run_paged_pass_gather(l, staged);
+            expect_bits("RELU2 experts in paged groups, a pass gathered, up staging relu2: output = resident" + rt,
+                        down(y, size_t(rows) * H), res[size_t(rows)].y);
+          }
           // the plan in the ring's header: the copies, their experts in expert order, each pair's id (a copy's from
           // E on)
           int count = -1;
@@ -1440,14 +1450,6 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     CK(cudaEventCreateWithFlags(&r.side.fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&r.side.join, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&r.copied, cudaEventDisableTiming));
-    // gate_up_of's rows: 2 I apart (an unfused round's raw up rows, the first I of each)
-    auto up_rows = [&](int M) {
-      const Vec wide = down(raw, size_t(M) * 2 * I);
-      Vec u(size_t(M) * I);
-      for (size_t p = 0; p < size_t(M); ++p)
-        for (size_t i = 0; i < size_t(I); ++i) u[p * I + i] = wide[p * 2 * I + i];
-      return u;
-    };
     int copied = 0, in_vram = 0, in_host = 0, q8_out = 0;
     for (const int rows : {1, 4, 8}) {
       const int M = rows * top_k;
@@ -1467,7 +1469,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         const std::string how = rt + (fuse ? (gu.q8_out ? ", fused, up's activations in 8 bits" : ", fused") : "");
         auto expect_run = [&](const std::string& what) {
           if (!gu.fuse_act) {
-            expect_bits(what + ": up = resident" + how, up_rows(M), want.u);
+            expect_bits(what + ": up = resident" + how, down(raw, size_t(M) * I), want.u);
             expect_bits(what + ": relu2 = resident" + how, down(av, size_t(M) * I), want.a);
           }
           expect_bits(what + ": output = resident" + how, down(y, size_t(rows) * H), want.y);

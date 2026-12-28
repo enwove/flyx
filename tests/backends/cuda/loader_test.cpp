@@ -4415,7 +4415,8 @@ void latent_mxfp4_stage_bounded() {
       for (int64_t n : shape) t.shape[t.ndim++] = n;
       t.nbytes = bytes;
       tensors.push_back(t);
-      weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      weights.push_back({&tensors.back(), nullptr, nullptr,
+                         dtype == FLYX_DT_GGML_MXFP4 ? FLYX_ACT_Q8 : FLYX_ACT_FORMAT, 0});
       return int(weights.size()) - 1;
     };
     const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
@@ -4456,6 +4457,82 @@ void latent_mxfp4_stage_bounded() {
                                   " rows: the manifest's workspace bounds the carve")
                                      .c_str());
     }
+
+    // The pairs' buffer: the 8-bit pass kernel stages the activations, so a pass past a round's rows writes no raw up
+    // row; under options, formats and neighbours whose passes write them the carve holds them.  The manifest quotes
+    // them for the formats and the neighbours, and prefill_workspace_minimum names the carve for the options alone.
+    require(m.need.moe_pair.pass_up == 0 && !m.need.moe_raw_up && m.need.moe_pair.up == s.inter &&
+                m.need.moe_pair.out == s.latent,
+            "gateless MXFP4 experts: staged passes, up alone, latent output rows");
+    const auto pair_floats = [&](const flyx_bmodel& bm, int rows) {
+      RowBufs b{};
+      carve_prefill_workspace(&bm, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
+      return b.moe_gu_floats;
+    };
+    const auto floor_of = [](flyx_bmodel& bm, int rows) {
+      uint64_t bytes = 12345;
+      require(prefill_workspace_minimum(&bm, rows, 0, FLYX_RES_STEP_LAYER, &bytes) == 0, "the floor is quoted");
+      return bytes;
+    };
+    require(floor_of(m, 372) == 0, "staged passes: the manifest stands");
+    BackendOptions unfused, no_mmq, no_tables, decoded;
+    unfused.fusion = false;
+    no_mmq.kernels.moe_mmq = 0;
+    no_tables.kernels.moe_tables = 0;
+    decoded.packed_blocks = false;
+    MoeBlock paged = f, bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
+    paged.paged_groups.resize(1);
+    bf16_in.gate_up.blk.bf16 = bf16_in.down.blk.bf16 = true;
+    q8_down.down.blk.dtype = FLYX_DT_GGML_Q8_0;
+    gated.act.kind = FLYX_MOE_SITU;
+    gated.gate_up.N = 2 * s.inter;
+    bf16_rows.gate_up.blk = bf16_rows.down.blk = {};
+    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols,
+                              const flyx_model_desc* quoted) {
+      const interfaces::op_sizing::GenericWorkspaceDims raw_dims =
+          quoted ? models::common::target_workspace(*quoted) : dims;
+      flyx_bmodel r(o);
+      r.hidden = s.hidden;
+      r.blocks = std::move(blocks);
+      r.need = row_needs(&r);
+      for (const int rows : {16, 40, 372}) {
+        const size_t carve = prefill_max_workspace_bytes(&r, rows, 0);
+        const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, raw_dims, /*prefill=*/true);
+        require(pair_floats(r, rows) >= size_t(rows) * kTopK * size_t(cols),
+                (std::string(s.name) + ", " + what + ": the carve holds the raw up rows").c_str());
+        const bool floored = !quoted && rows > FLYX_MAX_ROWS;
+        require(floor_of(r, rows) == (floored ? carve : 0),
+                (std::string(s.name) + ", " + what + ": a floor past a round's rows for an option alone").c_str());
+        require(floored || manifest >= carve,
+                (std::string(s.name) + ", " + what + ": the manifest holds the raw rows").c_str());
+      }
+    };
+    raw_case("fusion=0", unfused, {f}, s.inter, nullptr);
+    raw_case("moe_mmq=0", no_mmq, {f}, s.inter, nullptr);
+    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter, nullptr);
+    const flyx_block two[] = {b, [&] {
+                                flyx_block g = b;
+                                g.moe.act = FLYX_MOE_SITU;
+                                g.moe.gate_up =
+                                    weight(FLYX_DT_GGML_MXFP4, {kExperts, 2 * s.inter, s.latent}, 2 * bank);
+                                return g;
+                              }()};
+    d.n_weights = int(weights.size());
+    d.weights = weights.data();
+    d.n_blocks = 2;
+    d.blocks = two;
+    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter, &d);
+    d.n_blocks = 1;
+    weights[size_t(e.gate_up)].activations = weights[size_t(e.down)].activations = FLYX_ACT_BF16;
+    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter, &d);
+    weights[size_t(e.gate_up)].activations = FLYX_ACT_Q8;
+    weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
+    tensors[size_t(e.down)].dtype = FLYX_DT_GGML_Q8_0;
+    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter, &d);
+    flyx_bmodel banks(no_tables);
+    banks.hidden = s.hidden;
+    banks.blocks = {paged};
+    require(row_needs(&banks).moe_pair.pass_up == 0, "paged groups without their tables stage their passes");
   }
 }
 

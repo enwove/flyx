@@ -2464,6 +2464,21 @@ int main() {
     make(&mtp, 0, false);
     latent_moe(mtp.d, relu2_mlp(mtp.d, I));  // an MTP layer's FFN: in the description, in no layer of the target
     const op_sizing::MoeStageFormats t = stage(mtp.d);
+    // The pairs' rows: gateless experts' up alone, none in a wide pass where both projections are MXFP4 with 8-bit
+    // inputs and no gated block has MXFP4 experts; output rows as wide as the latent.
+    const auto widths = [](const Desc& desc) { return models::common::target_workspace(desc.view()).moe_pair; };
+    const auto is = [](const op_sizing::MoePairWidths& w, int out, int up, int pass_up) {
+      return w.out == out && w.up == up && w.pass_up == pass_up;
+    };
+    check(is(widths(oss.d), H, 2 * oss.d.blocks[size_t(oss.ffns[0])].moe.inter,
+             2 * oss.d.blocks[size_t(oss.ffns[0])].moe.inter),
+          "gated experts: gate and up at every width");
+    check(is(widths(chonk.d), kLatent, kExpertInter, kExpertInter),
+          "gateless MXFP4 experts without 8-bit inputs: their raw up rows at every width");
+    Model q8 = mtp;
+    for (flyx_weight& w : q8.d.weights)
+      if (q8.d.tensors[size_t(&w - q8.d.weights.data())].dtype == FLYX_DT_GGML_MXFP4) w.activations = FLYX_ACT_Q8;
+    check(is(widths(q8.d), kLatent, kExpertInter, 0), "gateless MXFP4 experts with 8-bit inputs: staged past a round");
     check(!t.mxfp4_only && !t.pass_view && models::common::target_workspace(mtp.d.view()).moe_experts == kExperts,
           "an MTP layer's squared-ReLU MXFP4 experts alone: their stage keeps the bf16 view too");
   }

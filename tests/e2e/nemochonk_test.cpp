@@ -1369,6 +1369,8 @@ void test_offload(const FileSet& set) {
       {"paged", "", Json::array({streamed})},
       {"paged but for a group a layer", "", Json::array({streamed, one})},
       {"paged, fusion=0", "fusion=0", Json::array({streamed})},
+      {"paged, moe_tables=0", "moe_tables=0", Json::array({streamed})},
+      {"paged, a layer's last group smaller (no group table)", "", Json::array({streamed}), 5},
       {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
       {"mapped, an expert an object, a few in rounds (the decode expert cache)", "expert_path=mapped",
        Json::array({host}), 1, true},

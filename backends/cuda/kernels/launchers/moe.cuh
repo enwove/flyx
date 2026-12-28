@@ -117,8 +117,8 @@ struct MoeScratch {
   int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
   MoeTask* tasks = nullptr;    // [moe_task_room(the table, that many pairs, max_experts, those rows)] (compacted tasks)
   int* n_tasks = nullptr;      // [kMoeTaskClasses]
-  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * max(H, 2 I)]: the down GEMM's outputs, and
-                               // a bf16 experts' pass's gate | up ahead of their activation
+  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]: the down GEMM's outputs; 2 I a pair
+                               // where wider for a gated bf16 experts' pass, its gate | up ahead of their activation
   // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
   // pair element i at half i.  Every producer of the pass writes them so and its sum reads them so.
   __half* down16 = nullptr;

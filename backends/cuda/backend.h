@@ -639,7 +639,10 @@ struct RowBufs {
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
+  // moe_gu: the pairs' raw gate|up rows, then the experts' output rows (MoeScratch::down_buf); moe_gu_floats its size
+  // (op_sizing::moe_pair_floats), against which moe_layer checks what it is about to write
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
+  size_t moe_gu_floats = 0;
   // A round's shared expert's gate|up rows where it runs beside the router, whose logits are in proj
   // (BackendOptions::side_ahead; RowNeeds::shared_proj floats a row, FLYX_MAX_ROWS rows at most)
   float* shared_proj = nullptr;
@@ -696,6 +699,10 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  flyx::interfaces::op_sizing::MoePairWidths moe_pair{};  // what a routed pair writes to RowBufs::moe_gu
+  // The options make passes on gateless MXFP4 experts write raw up rows (gateless_passes_stage_up), wider than the
+  // models' sizing quotes, which counts those the formats alone make
+  bool moe_raw_up = false;
   int shared_proj = 0;  // a shared expert's gate|up rows beside the router (RowBufs::shared_proj; side_ahead)
   // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
   std::vector<PassRingCache> pass_rings;
@@ -2901,6 +2908,11 @@ bool batch_takes(const flyx_plan* p, bool check_residency = true);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
+// Whether every pass of more than FLYX_MAX_ROWS rows on a MoE block stages its experts' activations in 8 bits in the up
+// GEMM (moe_mxfp4_q8_pass), writing no raw up row: gateless experts, both projections MXFP4 blocks with 8-bit inputs,
+// under fusion and moe_mmq (q8_passes: RowNeeds::moe_mxfp4_q8_passes).  The rule row_needs sizes RowBufs::moe_gu by and
+// moe_layer runs by.
+bool gateless_passes_stage_up(const flyx_bmodel* m, const MoeBlock& f, bool q8_passes);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
 // The shared prefill buffers for a plan of `rows` rows about to be lowered: the widest plan alive's, `rows` or wider.
 // Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
@@ -2957,9 +2969,10 @@ int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows);
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
 // staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs
 // beside a target without any), decode-once weight staging from the width the tuning table first takes it
-// (RowNeeds::decode_once_from), and NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
-// take them (nvfp4_pass_stage_bf16). Each step kind then names the carve of the ops it runs (runtime/state.cpp);
-// otherwise 0, the manifest stands.
+// (RowNeeds::decode_once_from), NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
+// take them (nvfp4_pass_stage_bf16), a gated delta product's fusion=0 token set, and gateless MXFP4 experts' raw up rows
+// where the options keep a pass from staging their activations in 8 bits (RowNeeds::moe_raw_up). Each step kind then
+// names the carve of the ops it runs (runtime/state.cpp); otherwise 0, the manifest stands.
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);

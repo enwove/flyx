@@ -105,6 +105,16 @@ bool mxfp4_block(const MoeBlock& f) {
   const std::vector<ExpertMatFormat> mats = expert_formats(f);
   return std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4); });
 }
+// Whether a MoE block's experts are gateless, both projections MXFP4 blocks with 8-bit inputs: what the models' sizing
+// (GenericWorkspaceDims::moe_pair) sees of gateless_passes_stage_up.
+bool gateless_q8_mxfp4(const MoeBlock& f) {
+  const bool described = described_layer(f) != nullptr;
+  auto takes = [described](const ExpertMat& w) {
+    return (described || w.packed()) && w.blk.dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && !w.blk.bf16 && !w.blk.mxfp8 &&
+           !w.blk.mxfp8_q8;
+  };
+  return f.gateless() && takes(f.gate_up) && takes(f.down);
+}
 // A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
 // MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
 // the 8-bit views alone (MoeScratch::q8_capacity) and NVFP4 experts keep chunks of 256.  By the experts' format, on
@@ -235,6 +245,10 @@ std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
     if (read && !other) out.push_back(c);
   }
   return out;
+}
+
+bool gateless_passes_stage_up(const flyx_bmodel* m, const MoeBlock& f, bool q8_passes) {
+  return q8_passes && m->opt.fusion && m->opt.kernels.moe_mmq && gateless_q8_mxfp4(f);
 }
 
 RowNeeds row_needs(const flyx_bmodel* m) {
@@ -428,7 +442,27 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
   n.moe_mxfp4_q8_passes = n.moe_mxfp4 || (gateless_mxfp4 && !gated_mxfp4);
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
-  const auto planes = [](const Lin& l) { return l.q != nullptr; };
+  ws_sizing::MoePairWidths quoted{};  // the models' sizing, which sees no option
+  for (const Block& b : m->blocks)
+    if (const auto* e = std::get_if<MoeBlock>(&b)) {
+      n.moe_pair.take(e->hidden, e->latent, e->inter, e->gateless(),
+                      gateless_passes_stage_up(m, *e, n.moe_mxfp4_q8_passes));
+      // blocks=bf16 leaves no trace of the file's format in the bound matrices: such experts count as quoted staged,
+      // so that the floor names their carve.
+      quoted.take(e->hidden, e->latent, e->inter, e->gateless(),
+                  !m->opt.packed_blocks || (n.moe_mxfp4_q8_passes && gateless_q8_mxfp4(*e)));
+    }
+  n.moe_raw_up = n.moe_pair.pass_up > quoted.pass_up;
+  std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
+  for (const Block& b : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
+        if (j >= 0) mtp_parts[size_t(j)] = true;
+    }
+  auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
+  auto loop_fp4 = [&](const LoopWeights& lw) {
+    return lin_fp4(lw.down) || lin_fp4(lw.gain) || lin_fp4(lw.forget) || lin_fp4(lw.gain_forget);
+  };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     const Block& b = m->blocks[i];
@@ -663,9 +697,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     }
     // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
     b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
-    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
-    b->moe_gu = f(gu_floats);
+    b->moe_gu_floats = size_t(ws_sizing::moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false));
+    b->moe_gu = f(b->moe_gu_floats);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     b->moe_sc.tasks = static_cast<MoeTask*>(
@@ -964,6 +997,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.moe_experts = n.moe_experts;
   spec.moe_topk = n.moe_topk;
   spec.moe_inter = n.moe_inter;
+  spec.moe_pair = n.moe_pair;
   spec.moe_latent = n.latent;
   spec.rows = R;
   spec.kind = kind;
@@ -1106,6 +1140,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   if (lay.latent_out.valid()) b->latent_out = lay.latent_out.ptr<float>(base);
   if (lay.bind_moe_stage) {
     b->moe_gu = lay.moe_gu.ptr<float>(base);
+    b->moe_gu_floats = lay.moe_gu.bytes / sizeof(float);
     b->moe_act = lay.moe_act.ptr<float>(base);
     b->moe_sc.pairs = lay.moe_pairs.ptr<int>(base);
     b->moe_sc.tasks = lay.moe_tasks.ptr<MoeTask>(base);
@@ -1206,7 +1241,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Five of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // Six of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
   // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
   // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
   // (carve_prefill_workspace, the function the pass carves by), never an estimate.
@@ -1236,6 +1271,9 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   it is spread into, where the models' sizing quotes the fused pass's (the pseudo set and its outputs).  It lands
   //   in the generic carve, so a layer step names its widest carve, and the embedding's and the head's steps their HC
   //   generic carve.
+  // * Gateless MXFP4 experts' raw up rows (RowNeeds::moe_raw_up) in a pass past a round's rows: the models' sizing
+  //   quotes passes that stage the activations in 8 bits, which fusion=0, moe_mmq=0 and blocks=bf16
+  //   passes do not (gateless_passes_stage_up).  The rows land in the same carves as the token set, so the same kinds name theirs.
   // -1 (any step) names the largest of its kinds' floors.
   PrefillStepFloorPolicy policy;
   policy.split_attention = m->opt.kernels.attention == kAttnSplit;
@@ -1248,6 +1286,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   policy.has_generic_drafter_context =
       paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
   policy.gdp_token_set = gdp_spreads(m);
+  policy.moe_raw_up = m->need.moe_raw_up;
   *out_bytes = compute_prefill_workspace_minimum(
       rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
       [&] {

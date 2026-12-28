@@ -207,6 +207,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_experts = d.moe_experts;
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
+  s.moe_pair = d.moe_pair;
   s.moe_latent = d.moe_latent;
   s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
@@ -442,6 +443,7 @@ void test_gdn_and_qwen4exp_family() {
         d.moe_experts = 256;
         d.moe_topk = 8;
         d.moe_inter = 512;
+        d.moe_pair.take(d.hidden, /*latent=*/0, 512, /*gateless=*/false, /*stages_up=*/false);
         d.moe_lora = true;
       }
 
@@ -529,6 +531,7 @@ void test_inkling2_looped_family() {
     s.moe_experts = 128;
     s.moe_topk = 8;
     s.moe_inter = 1152;
+    s.moe_pair.take(s.hidden, /*latent=*/0, 1152, /*gateless=*/false, /*stages_up=*/false);
     s.q8 = true;
     if (adapters) {
       s.lora = 3 * 16;
@@ -663,6 +666,7 @@ void test_gemma4_and_gptoss_family() {
     d.moe_experts = 128;
     d.moe_topk = 8;
     d.moe_inter = 704;
+    d.moe_pair.take(d.hidden, /*latent=*/0, 704, /*gateless=*/false, /*stages_up=*/false);
     for (bool bf16_experts : {false, true}) {
       d.moe_stage.pass_view = bf16_experts;
       for (int R : {1, 16, 17, 256, 1024, 4096, 8192}) {
@@ -690,6 +694,7 @@ void test_gemma4_and_gptoss_family() {
     d.moe_experts = 32;
     d.moe_topk = 4;
     d.moe_inter = 2880;
+    d.moe_pair.take(d.hidden, /*latent=*/0, 2880, /*gateless=*/false, /*stages_up=*/false);
     d.moe_stage.mxfp4_only = true;
     d.moe_stage.pass_view = true;
     d.moe_stage.bf16_inputs = bf16_inputs;
@@ -727,6 +732,7 @@ void test_prefill_workspace_minimum_exactness() {
   d.moe_experts = 128;
   d.moe_topk = 8;
   d.moe_inter = 512;
+  d.moe_pair.take(d.hidden, /*latent=*/0, 512, /*gateless=*/false, /*stages_up=*/false);
   d.has_feats = true;
   d.cx = 2048;
   d.ckv = 2 * 2 * 256;
@@ -823,6 +829,24 @@ void test_prefill_workspace_minimum_exactness() {
       check(eval(R, FLYX_RES_STEP_DRAFTER_CONTEXT, doc) == want_ctx,
             "decode_once >= crossover: DRAFTER_CONTEXT == exact layout bytes");
       check(eval(R, FLYX_RES_STEP_HEAD, doc) == 0, "decode_once without HC: HEAD == 0");
+    }
+  }
+
+  // Gateless MXFP4 experts' raw up rows: past a round's rows, in the kinds that carve the layers' workspace.
+  {
+    PrefillStepFloorPolicy raw{};
+    raw.moe_raw_up = true;
+    raw.has_hc_expand_step = true;
+    raw.has_generic_drafter_context = true;
+    raw.has_paged_drafter_context = true;
+    for (int R : {1, 16}) check(eval(R, -1, raw) == 0, "raw up rows of a round's rows are quoted: no floor");
+    for (int R : {17, 256, 4096}) {
+      const uint64_t want =
+          cuda::layout_prefill_workspace(spec_from_generic_dims(d, R, WorkspaceOpKind::generic)).total_bytes;
+      for (int kind : {-1, int(FLYX_RES_STEP_LAYER), int(FLYX_RES_STEP_EMBED), int(FLYX_RES_STEP_DRAFTER_CONTEXT)})
+        check(eval(R, kind, raw) == want, "raw up rows: the exact layout bytes");
+      check(eval(R, FLYX_RES_STEP_HEAD, raw) == 0 && eval(R, FLYX_RES_STEP_DRAFTER_ROUND, raw) == 0,
+            "raw up rows: a head without HC and a round name 0 floor");
     }
   }
 
@@ -933,6 +957,7 @@ void test_latent_moe_family() {
       d.moe_topk = sh.top_k;
       d.moe_inter = sh.inter;
       d.moe_latent = latent ? sh.latent : 0;
+      d.moe_pair.take(d.hidden, d.moe_latent, sh.inter, /*gateless=*/true, /*stages_up=*/latent);
       if (sh.dsa_heads) d.dsa_heads = sh.dsa_heads, d.dsa_dim = 128;
       os::GenericWorkspaceDims plain = d;
       plain.moe_latent = 0;
@@ -982,6 +1007,69 @@ void test_latent_moe_family() {
   }
 }
 
+// The buffer of the routed pairs' raw gate|up rows and output rows (op_sizing::moe_pair_floats): for every way a block
+// may run, what its GEMMs write, a slice of any width at a time, fits what the manifest quotes and the layout carves
+// (both layouts), and a round's set.
+void test_moe_pair_widths() {
+  struct Case {
+    const char* name;
+    int hidden, latent, inter;
+    bool gateless, stages_up;
+  };
+  constexpr int K = 10;
+  const Case cases[] = {{"gated", 2048, 0, 512, false, false},
+                        {"gated, wide output", 3072, 0, 512, false, false},
+                        {"gateless, raw", 3072, 768, 4096, true, false},
+                        {"gateless, staged", 3072, 768, 4096, true, true},
+                        {"gateless, staged, no latent", 3072, 0, 4096, true, true},
+                        {"gateless, latent wider than inter", 3072, 768, 512, true, false}};
+  for (const Case& c : cases) {
+    os::MoePairWidths w;
+    w.take(c.hidden, c.latent, c.inter, c.gateless, c.stages_up);
+    const uint64_t raw = uint64_t(c.gateless ? c.inter : 2 * c.inter), out = uint64_t(c.latent ? c.latent : c.hidden);
+    PrefillWorkspaceSpec s;
+    s.hidden = c.hidden, s.k_max = 2 * c.hidden, s.proj = s.act = c.hidden;
+    s.moe_experts = 128, s.moe_topk = K, s.moe_inter = c.inter, s.moe_latent = c.latent, s.moe_pair = w;
+    s.moe_stage.hidden = c.hidden, s.moe_stage.moe_inter = c.inter, s.moe_stage.moe_topk = K;
+    s.moe_stage.moe_pass = true;
+    s.op_moe_experts = s.moe_experts;
+    for (int R : {1, 15, 16, 17, 40, 256, 257, 8192}) {
+      const std::string tag = std::string(c.name) + ", " + std::to_string(R) + " rows";
+      check(os::moe_pair_floats(R, K, w, false) == uint64_t(R) * K * std::max(raw, out),
+            tag + ": a round's set holds raw rows at any width");
+      const uint64_t pass = os::moe_pair_floats(R, K, w, true);
+      check(pass <= os::moe_pair_floats(R, K, w, false), tag + ": a pass's set within a round's");
+      uint64_t most = 0;
+      for (int rows = 1; rows <= R; ++rows)
+        most = std::max(most, uint64_t(rows) * K * (c.stages_up && rows > FLYX_MAX_ROWS ? out : std::max(raw, out)));
+      check(pass == most, tag + ": a pass's set is the most a slice of it writes");
+      for (const WorkspaceOpKind kind : {WorkspaceOpKind::generic, WorkspaceOpKind::moe}) {
+        s.rows = R, s.kind = kind;
+        const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(s);
+        check(lay.moe_gu.bytes >= os::moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
+              tag + ": the carve holds its slice's pairs");
+      }
+      s.kind = WorkspaceOpKind::generic, s.rel_q = 64;  // attention rows in moe_act: the sequential layout
+      const PrefillWorkspaceLayout seq = cuda::layout_prefill_workspace(s);
+      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float),
+            tag + ": the sequential layout holds the pass's pairs");
+      s.rel_q = 0;
+    }
+  }
+  // Blocks of a model together: the widest of each width, raw rows wherever one block writes them.
+  os::MoePairWidths both;
+  both.take(3072, 768, 4096, true, true);
+  both.take(3072, 0, 704, false, false);
+  check(both.out == 3072 && both.up == 4096 && both.pass_up == 1408, "a staged block beside a gated one");
+  bool refused = false;
+  try {
+    os::moe_pair_floats(17, K, os::MoePairWidths{}, true);
+  } catch (const std::logic_error&) {
+    refused = true;
+  }
+  check(refused, "widths no block was taken into are refused, not sized 0");
+}
+
 int main() {
   test_dense_qwen3_family();
   test_gdn_and_qwen4exp_family();
@@ -989,5 +1077,6 @@ int main() {
   test_gemma4_and_gptoss_family();
   test_prefill_workspace_minimum_exactness();
   test_latent_moe_family();
+  test_moe_pair_widths();
   return flyx::test::finish("prefill_workspace_layout_test");
 }
