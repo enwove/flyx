@@ -439,9 +439,6 @@ class Generation {
   bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
   // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
   bool require_decode_home(const char* fallback_err = nullptr);
-  // The decode home after a prompt's passes.  The rows they added are told the planner first
-  // (UnifiedPlanner::prompt_passed): the weighings count them beside the layout they displaced.
-  bool home_after_prompt();
   bool prepare_score_chunk(int begin, int end, const char* unified_err,
                            std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                            int* chunk_rows);

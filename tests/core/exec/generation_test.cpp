@@ -6,8 +6,7 @@
 // 4. A backend error taking a round tail's end checkpoint fails a prefill-only request.
 // 5. A state an aligned backend keeps inside a longer pass never restarts a round's rows or fewer of its prompt.
 // 6. A decode layout move that waits for a reply's first output is made once it is shown, between two rounds, and
-//    changes no token; so are the layouts prepared again for a workload measured, which the rows a prompt adds are fed
-//    to.
+//    changes no token; so are the layouts prepared again for a workload measured.
 // 7. A conversation at rest is priced out of the device and back at each way's rate.
 // 8. A round goes out behind the one in flight where the reply's objective prices it so: counted, held back while the
 //    round ahead may well bring the first output and not where that is long in coming, behind a lookup round, never
@@ -1664,56 +1663,6 @@ void test_kept_inside_pass_restart(const char* model, const flyx_backend_api* cp
   check(!g_kept.lost, "kept inside a pass: every state the emulation computed again was known");
 }
 
-// The rows a prompt's passes add are told the planner before the decode home after them: those of a conversation's
-// first prompt, none of a continuation's or a prompt too short for a layout's room to weigh.
-void test_prompt_rows_fed(const char* model, const flyx_backend_api* cpu) {
-  g_cpu = cpu;
-  flyx_test_delegate(cpu);
-  EngineOptions eo;
-  eo.backend = "test-host-kv";
-  eo.max_ctx = 1024;
-  eo.speculative = false;
-  eo.lookup = false;
-  Engine engine;
-  std::string err;
-  if (!engine.load(model, eo, &err)) return check(false, "prompt rows: load: " + err);
-  const plan::UnifiedPlanner& planner = engine.unified_planner();
-  const int least = planner.least_pass_rows(), rows = least + 8;
-  check(least >= 512 && rows + 60 < eo.max_ctx, "prompt rows: a pass of " + std::to_string(least) + " rows is weighed");
-  Session talk(&engine), other(&engine);
-  if (!talk.init(&err) || !other.init(&err)) return check(false, "prompt rows: session: " + err);
-  int reused = 0;
-  const auto reply = [&](Session& s, const std::vector<int32_t>& prompt) {
-    GenerateRequest rq;
-    rq.prompt = prompt;
-    rq.max_new_tokens = 4;
-    rq.ignore_eos = true;
-    GenerateResult res;
-    const int rc = generate(s, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err);
-    check(rc == 0, "prompt rows: a reply to " + std::to_string(prompt.size()) + " tokens: " + err);
-    reused = res.usage.reused_tokens;
-  };
-  const auto counted = [&] {
-    std::lock_guard<std::recursive_mutex> lock(engine.resource_plan_mu());
-    return planner.workload_block(planner.decode_round().cls);
-  };
-  std::vector<int32_t> prompt;
-  for (int i = 0; i < rows; ++i) prompt.push_back(5 + i % 90);
-  reply(talk, prompt);
-  prompt = talk.tokens();
-  for (int i = 0; i < 30; ++i) prompt.push_back(7 + i);
-  reply(talk, prompt);
-  check(reused >= rows, "prompt rows: the conversation goes on from its state");
-  const plan::WorkloadBlock first = counted();
-  reply(other, std::vector<int32_t>(100, 9));
-  const plan::WorkloadBlock both = counted();
-  check(first.passes == 1.0 && first.pass_rows == double(rows) && both.passes == 1.0 && both.pass_rows == double(rows),
-        "prompt rows: one pass of " + std::to_string(rows) + " rows counted (" + std::to_string(both.passes) + ", " +
-            std::to_string(both.pass_rows) + ")");
-  check(first.rounds > 0.0 && both.rounds > first.rounds, "prompt rows: beside the rounds decoded since");
-  flyx_test_delegate(nullptr);
-}
-
 // A workload measured before a reply whose first output weighs 10: the layouts are prepared again once that output is
 // shown, between two of its rounds, and its tokens are those of a reply nothing is prepared in.
 void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
@@ -1728,7 +1677,7 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
   struct Run {
     std::vector<int32_t> tokens;
     int prepared_at = 0;  // the tokens given as the layouts were first seen prepared again (0: never)
-    int rows = 0, entered = -1;
+    int width = 0, entered = -1;  // the lookups' measured width
     size_t layouts = 0;
     bool as_solved_for = false;  // the layout decoding is in is for the round every batch is stamped with
     double decode_ms = 0.0, timed_ms = 0.0;  // the reply's decode, and of it what its layout is timed by
@@ -1741,21 +1690,25 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
     std::string err;
     if (!engine.load(model, eo, &err)) return check(false, "prepared once shown: load: " + err), out;
     auto& planner = const_cast<plan::UnifiedPlanner&>(engine.unified_planner());
-    // The load's own layout, a resident of it said to save next to nothing.
-    constexpr double kNextToNothing = 1e-30;
+    // The load's own layout, and beside it one for lookups that it serves as well, which a preparation leaves out.
     const plan::HardwareSpeeds speeds;
     plan::LayoutRounds rounds;
     rounds.plans.resize(1);
+    rounds.lookup_widths = {3, 15};
     rounds.speeds = &speeds;
+    planner.start_workload(/*drafts=*/false, 0, rounds.lookup_widths, 0.0);
     plan::PreparedLayout own;
     own.round = planner.decode_round();
-    own.prices.ms = own.together.ms = {1.0};
-    own.move_ms = {0.0};
-    own.least_saves = kNextToNothing;
-    planner.take_decode_layouts({own}, rounds, /*solve_ms=*/0.0);
+    own.prices.ms = {1.0};
+    own.prices.lookup_ms = {2.0, 100.0};
+    own.together = own.prices;
+    own.move_ms = {0.0, 1e9};
+    plan::PreparedLayout lookups = own;
+    lookups.round = plan::class_round(planner.workload(), plan::ReplyClass::lookup);
+    lookups.move_ms = {1e9, 0.0};
+    planner.take_decode_layouts({own, lookups}, rounds, /*solve_ms=*/0.0);
     if (measured) {
-      planner.prompt_passed(planner.least_pass_rows());
-      const plan::DecodedMix mix{.tokens = 64.0, .round_tokens = 64.0, .rounds = {64.0}};
+      const plan::DecodedMix mix{.tokens = 256.0, .lookup_tokens = 256.0, .lookup_rounds = {64.0, 0.0}};
       planner.generation_decoded(mix, mix);
     }
     Session session(&engine);
@@ -1765,11 +1718,12 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
     rq.max_new_tokens = kTokens;
     rq.ignore_eos = true;
     rq.workload.first_output_weight = weight;
+    const auto prepared = [&] { return planner.prepared_layouts().size() == 1; };
     int asked = 0;  // whether the output is shown, once it is and until the layouts are prepared
     rq.shown = [&] {
       if (int(out.tokens.size()) < shown_at) return false;
       // Asked as the token that shows it is given, then by the decode home as it weighs the layouts.
-      if (nap_ms > 0 && planner.prepared_layouts().front().least_saves == kNextToNothing && ++asked == 2)
+      if (nap_ms > 0 && !prepared() && ++asked == 2)
         std::this_thread::sleep_for(std::chrono::milliseconds(nap_ms));
       return true;
     };
@@ -1777,13 +1731,12 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
     const int rc = generate(session, rq,
                             [&](std::string_view, const int32_t* t, int n) {
                               out.tokens.insert(out.tokens.end(), t, t + n);
-                              if (!out.prepared_at && planner.prepared_layouts().front().least_saves != kNextToNothing)
-                                out.prepared_at = int(out.tokens.size());
+                              if (!out.prepared_at && prepared()) out.prepared_at = int(out.tokens.size());
                               return true;
                             },
                             &res, &err);
     check(rc == 0 && int(out.tokens.size()) == kTokens, "prepared once shown: generate: " + err);
-    out.rows = planner.workload().prompt_rows[size_t(planner.decode_round().cls)];
+    out.width = planner.workload().round_width[size_t(plan::ReplyClass::lookup)];
     out.entered = planner.entered_layout();
     out.layouts = planner.prepared_layouts().size();
     out.as_solved_for = out.entered >= 0 && out.entered < int(out.layouts) &&
@@ -1799,8 +1752,8 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
   };
   constexpr int kNapMs = 400;
   const Run none = run(false, 10.0, 4), waits = run(true, 10.0, 4, kNapMs), at_once = run(true, 0.0, 4);
-  check(none.prepared_at == 0 && none.rows == 0, "prepared once shown: nothing measured, nothing prepared");
-  check(waits.prepared_at > 4 && waits.rows > 0 && waits.entered == 0 && waits.layouts == 1 && waits.as_solved_for,
+  check(none.prepared_at == 0 && none.width == 15, "prepared once shown: nothing measured, nothing prepared");
+  check(waits.prepared_at > 4 && waits.width == 3 && waits.entered == 0 && waits.layouts == 1 && waits.as_solved_for,
         "prepared once shown: after the token that shows it (seen at " + std::to_string(waits.prepared_at) + ")");
   // Each turn measured counts a tenth and leaves nine tenths of what was held: the nap counted as one would still show
   // after the turns that follow it, fewer than the tokens.
@@ -1808,7 +1761,7 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
             waits.turn_ms < (1.0 - plan::kInFlightKeep) * std::pow(plan::kInFlightKeep, kTokens) * kNapMs,
         "prepared once shown: the time it takes is no round's and no host turn's (" + std::to_string(waits.timed_ms) +
             " ms timed of " + std::to_string(waits.decode_ms) + ", a turn " + std::to_string(waits.turn_ms) + ")");
-  check(at_once.prepared_at == 2 && at_once.rows == waits.rows,
+  check(at_once.prepared_at == 2 && at_once.width == waits.width,
         "prepared once shown: at weight 0 at the decode home (seen at " + std::to_string(at_once.prepared_at) + ")");
   check(waits.tokens == none.tokens && at_once.tokens == none.tokens, "prepared once shown: the same tokens");
   flyx_test_delegate(nullptr);
@@ -4248,7 +4201,6 @@ int main(int argc, char** argv) {
   test_kept_inside_pass_restart(argv[1], cpu);
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_move_once_shown(argv[1], cpu);
-  test_prompt_rows_fed(argv[1], cpu);
   test_prepared_once_shown(argv[1], cpu);
   test_round_trip(argv[1], cpu);
   test_rounds_behind(argv[1], cpu);

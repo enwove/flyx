@@ -737,7 +737,6 @@ int main(int argc, char** argv) {
       const interfaces::SessionBinding sb_on = unified_session_binding(*e, s, 0);
       check(wb_on.speculation && wb_on.round_width == 3 && wb_on.draft_share == 1.0 && sb_on.speculation,
             "active drafter enables speculation and round_width, its rounds drafting");
-      check(wb_on.pass_room_bytes == 0, "a load's decode layout leaves a prompt pass no room, no pass being stated");
       check(wb_on.allow_host_compute && !wb_on.force_host_compute,
             "default backend_options sets allow_host_compute=true, force_host_compute=false");
 
@@ -769,7 +768,6 @@ int main(int argc, char** argv) {
       const plan::WorkBatch wb_auto = e_auto->make_unified_work_batch(1, 0, true, 0);
       check(wb_auto.speculation && wb_auto.round_width == exp_w && wb_auto.draft_share == 1.0,
             "auto decode round_width matches expected_round_rows - 1, its rounds drafting");
-      check(wb_auto.pass_room_bytes == 0, "auto width: no room left to a prompt pass");
 
       struct DFlash2StubModel final : interfaces::Model {
         flyx_model_desc d{};
@@ -838,7 +836,6 @@ int main(int argc, char** argv) {
     const plan::WorkBatch wb_mapped = e->make_unified_work_batch(1, 0, true, 0);
     check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0 && wb_mapped.draft_share == 0.0,
           "real load with opt.drafter=none yields speculation==false, round_width==0 and draft_share==0");
-    check(wb_mapped.pass_room_bytes == 0, "real load without a drafter: no room left to a prompt pass");
     check(!wb_mapped.allow_host_compute && !wb_mapped.force_host_compute,
           "cached expert_path=mapped sets allow_host_compute=false, force_host_compute=false");
 

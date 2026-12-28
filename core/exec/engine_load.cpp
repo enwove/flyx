@@ -909,13 +909,9 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
     if (min_exp == INT32_MAX) min_exp = 0;
     const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
     const auto& lays = decode.layers;
-    char room[64] = "";
-    if (work.pass_room_bytes > 0)
-      std::snprintf(room, sizeof room, ", %.1f MiB of the budget left to a prompt's pass",
-                    double(work.pass_room_bytes) / double(1ull << 20));
     log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
               "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB, sessions' graph room %.1f MiB "
-              "past it%s)",
+              "past it)",
               decode.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
               dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
               lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
@@ -923,7 +919,7 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
               double(solve_budget) / double(1ull << 20),
               double(solve_budget > decode.held_peak_bytes ? solve_budget - decode.held_peak_bytes : 0) /
                   double(1ull << 20),
-              double(decode.lent_graph_bytes) / double(1ull << 20), room);
+              double(decode.lent_graph_bytes) / double(1ull << 20));
   }
 }
 
@@ -934,8 +930,6 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
 plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work) {
   forget_decode_budgets();
   *work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
-  // On the whole decode budget, whatever room a layout entered before leaves a prompt pass.
-  unified_planner_.whole_budget_round().stamp(work);
   const exec::LoopContext loop = make_unified_loop_context();
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);

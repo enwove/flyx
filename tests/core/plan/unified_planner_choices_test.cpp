@@ -13,20 +13,19 @@
 //     UnifiedPlanner::idle_states_to_park), each side at its weight, against every number of them weighed, nothing
 //     asked where the weights lack no room; and loads served by it against parking always and never;
 //   * the layouts a load takes and the round every work batch is stamped with (UnifiedPlanner::take_decode_layouts,
-//     start_workload, whole_budget_round, clear_choices);
+//     start_workload, next_home_round, clear_choices);
 //   * a weighing of two prepared layouts at a lone decode home (UnifiedPlanner::weigh_decode_layouts): moves once the
 //     loss, with the tokens ahead, pays for them, each layout at what its replies took, the loss kept over a new take;
 //     one that waits for the reply's first output changes nothing and loses no measurement;
 //   * what a weighing measures: the tokens and the sessions fed since the last, each builder asked only where needed;
 //   * the layouts for two counts of sessions weighed (plan::weigh_session_layouts);
 //   * both weighings, and the planner over a run of feeds and weighings, against the rules written out here;
-//   * the workload measured: a quantity settled on a grid with hysteresis (plan::settle_on_grid, settle_round_rows),
-//     against every point enumerated, a round's rows as a layout's prices weigh them (price_equivalent_rows), the
-//     workload it makes and whether the layouts are to be prepared again (settle_workload, preparation_needed), never
-//     where nothing would be shed; layouts prepared again in place of the last (merge_prepared), rated with the prompt
-//     passes beside them (prepared_rates); the rounds between two passes counted over the blocks without one; a
-//     workload that holds still settled once, a preparation that waits for a first output that weighs, no longer than
-//     its reply, a weighing whose move waits keeping none of it;
+//   * the workload measured: a round's rows settled on a grid with hysteresis (plan::grid_rows, settle_round_rows),
+//     against every point enumerated and as a layout's prices weigh them (price_equivalent_rows), and whether the
+//     layouts are to be prepared again for them (settle_workload, preparation_needed); layouts prepared again in place
+//     of the last (merge_prepared); a workload that holds still settled once, short replies at the drafts in force,
+//     their first outputs weighing, that prepare nothing, a preparation that waits for a first output that weighs, no
+//     longer than its reply, a weighing whose move waits keeping none of it;
 //   * feeds from several threads beside weighings: no token lost or counted twice;
 //   * the mid-decode heat check's schedule and the rounds a reply has left (plan::next_heat_check_tokens,
 //     rebalance_may_pay, rebalance_rounds_left), and the round ends that run it (UnifiedPlanner::heat_check_due),
@@ -52,7 +51,6 @@
 #include <random>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -966,24 +964,20 @@ struct Home {
 };
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
-constexpr double kMiB = 1024.0 * 1024.0;
 
-// The grid and its band (plan::settle_on_grid), on numbers written out and against every point enumerated.
-void test_settle_on_grid() {
-  const auto rows = [](double settled, double x) { return settle_on_grid(settled, x, 1.0, 1.0, 16.0); };
+// The grid and its band (plan::grid_rows, settle_round_rows where the price moves with the rows), on numbers written
+// out and against every point enumerated.
+void test_grid_rows() {
+  check(grid_rows(5.7) == 8 && grid_rows(5.6) == 4 && grid_rows(1) == 1 && grid_rows(0.2) == 1 && grid_rows(16) == 16 &&
+            grid_rows(99) == 16 && grid_rows(11.4) == 16 && grid_rows(11.3) == 8,
+        "grid: the nearest point by ratio, within a round's rows");
+  RoundRowsPrices steep;  // each row adds a millisecond: twice the rows add more than twice the price
+  steep.rows = {1, 16};
+  steep.ms = {1, 16};
+  const auto rows = [&](double settled, double x) { return settle_round_rows(settled, x, steep); };
   check(rows(16, 9) == 16 && rows(16, 8.01) == 16 && rows(16, 8) == 8 && rows(16, 32) == 16 && rows(1, 2) == 2 &&
             rows(16, 5.7) == 8 && rows(16, 5.6) == 4,
         "settle: a round's rows move only for a statistic a factor of two away, to the nearest point by ratio");
-  const auto pass = [](double settled, double x, double least) {
-    return settle_on_grid(settled, x, 1.0, least, 16384.0);
-  };
-  check(pass(0, 1236, 512) == 1024 && pass(0, 300, 512) == 512 && pass(0, 1236, 1025) == 1025 &&
-            pass(0, 99999, 512) == 16384 && pass(1024, 2047, 512) == 1024 && pass(1024, 2048, 512) == 2048,
-        "settle: a pass's rows, none stated before, within the rows a layout weighs");
-  const auto weight = [](double settled, double x) { return settle_on_grid(settled, x, 11.0, 1.0, 1.0 + 1e6); };
-  check(weight(1, 11) == 11 && weight(1, 1.9) == 1 && weight(1, 2) == 2.75 && weight(11, 6) == 11 &&
-            weight(11, 5.5) == 5.5 && weight(11, 1.2) == 1.375 && weight(11, 1.1) == 1,
-        "settle: 1 + the first output's weight, the chat weight a point");
   check(rows(4, kNaN) == 4 && rows(4, 0) == 4 && rows(4, -3) == 4, "settle: nothing measured, nothing moves");
 
   std::mt19937_64 rng(8);
@@ -991,21 +985,15 @@ void test_settle_on_grid() {
   int wrong = 0, moved = 0;
   constexpr int kCases = 100000;
   for (int n = 0; n < kCases; ++n) {
-    const double anchor = n % 2 ? 1.0 : 11.0, least = 1.0 + std::floor(600.0 * unit());
-    const double most = least + std::floor(std::exp2(14.0 * unit()));
-    const double settled = n % 5 ? std::exp2(14.0 * unit()) : 0.0, x = std::exp2(16.0 * unit() - 1.0);
+    const double settled = std::exp2(4.0 * unit()), x = std::exp2(5.0 * unit() - 1.0);
     double want = settled;
     if (!(settled / 2.0 < x && x < 2.0 * settled)) {
-      std::vector<double> points = {least, most};
-      for (double p = anchor * 0x1.0p-12; p < most; p *= 2.0)
-        if (p > least) points.push_back(p);
-      std::sort(points.begin(), points.end());
-      const double at = std::clamp(x, least, most);
-      want = points.front();
-      for (const double p : points)
+      want = 1.0;
+      const double at = std::max(x, 1.0);
+      for (const double p : {2.0, 4.0, 8.0, 16.0})
         if (std::abs(std::log2(p / at)) <= std::abs(std::log2(want / at))) want = p;
     }
-    const double got = settle_on_grid(settled, x, anchor, least, most);
+    const double got = rows(settled, x);
     wrong += got != want;
     moved += got != settled;
   }
@@ -1125,105 +1113,28 @@ void test_settle_round_rows() {
         "round rows: " + std::to_string(swings) + " changes of random mixes, each a factor of root 2 from the last");
 }
 
-// The workload settled, and whether layouts prepared for it may differ (plan::settle_workload, preparation_needed).
+// The workload settled, and whether the layouts are prepared again for it (plan::settle_workload, preparation_needed).
 void test_settle_workload() {
   const Load load;
-  constexpr size_t kLookup = size_t(ReplyClass::lookup);
   std::array<RoundRowsPrices, kReplyClasses> scale;
   scale.fill(round_rows_prices(load.rounds(), load.layouts[1].prices));
   scale[size_t(ReplyClass::drafted)] = round_rows_prices(load.rounds(), load.layouts[0].prices);
+  const std::array<double, kReplyClasses> none = {kNaN, kNaN, kNaN}, narrow = {4.4, kNaN, kNaN};
   const Workload prior = workload_prior(true, 15, {7, 15}, 0.0);
-  check(settle_workload(prior, {}, scale, 512, 16384) == prior, "workload: no block closed, the prior");
+  check(settle_workload(prior, none, scale) == prior, "workload: no block closed, the prior");
   Workload odd = workload_prior(true, 6, {7, 15}, 0.1);
-  odd.prompt_rows = {700, 0};
-  odd.reply_rounds = {9, 0};
-  check(settle_workload(odd, {}, scale, 512, 16384) == odd, "workload: values off the grid stay as they are");
-  WorkloadEvidence e;
-  e.round_rows[0] = 4.4;
-  e.pass_rows[kLookup] = 1236;
-  e.pass_rounds[kLookup] = 7.4;
-  e.first_output_weight = 10.0;
-  Workload want = prior;
+  odd.sessions = 3;
+  check(settle_workload(odd, none, scale) == odd, "workload: values off the grid stay as they are");
+  Workload want = odd = workload_prior(true, 15, {7, 15}, 10.0);
+  want.sessions = odd.sessions = 3;
   want.round_width[0] = 3;
-  want.prompt_rows[kLookup] = 1024;
-  want.reply_rounds[kLookup] = 8;
-  want.first_output_weight = 10.0;
-  check(settle_workload(prior, e, scale, 512, 16384) == want && settle_workload(want, e, scale, 512, 16384) == want,
-        "workload: every field on its grid, and the same evidence again changes nothing");
-
-  std::vector<PreparedLayout> layouts = load.layouts;
-  layouts[1].least_saves = 0.00692 / kMiB;
-  const double back = 0.0275 / kMiB;
-  const auto needs = [&](const Workload& was, const Workload& now) {
-    return preparation_needed(was, now, layouts, back);
-  };
-  Workload passes = prior;
-  passes.prompt_rows[kLookup] = 1024;
-  passes.reply_rounds[kLookup] = 8;
-  check(needs(prior, want) && !needs(prior, prior), "preparation: a round's width changed: needed");
-  check(!needs(prior, passes), "preparation: a pass, every resident worth its copy back over 8 rounds: not needed");
-  layouts[1].least_saves = 0.003 / kMiB;
-  check(needs(prior, passes) && !needs(passes, passes), "preparation: a resident that saves less than its copy back");
-  Workload unknown = passes;
-  unknown.reply_rounds[kLookup] = 0;
-  check(!needs(prior, unknown), "preparation: rounds not known, nothing can be shed");
-  Workload weight = prior;
-  weight.first_output_weight = 10.0;
-  check(!needs(prior, weight), "preparation: the weight alone, no pass weighed: not needed");
-  layouts[1].least_saves = 0.00692 / kMiB;
-  Workload both = passes;
-  both.first_output_weight = 10.0;
-  check(!needs(passes, both), "preparation: the weight, no layout leaves a room: not needed");
-  layouts[1].round.pass_room_mib = 64;
-  check(needs(passes, both), "preparation: the weight, a layout leaves a room: needed");
-  layouts[1].round.pass_room_mib = 0;
-  layouts.push_back(layouts[1]);
-  Workload longer = passes;
-  longer.prompt_rows[kLookup] = 4096;
-  check(needs(passes, longer), "preparation: two layouts of the class, rated by their quotes: needed");
-  layouts[2].least_saves = 0.001 / kMiB;
-  check(least_resident_saving(layouts, ReplyClass::lookup) == layouts[2].least_saves &&
-            std::isinf(least_resident_saving(layouts, ReplyClass::drafted)) &&
-            least_resident_saving({layouts[2]}, ReplyClass::drafted) == layouts[2].least_saves,
-        "preparation: the least saving of the class's layouts, the lone one's for both");
-
-  // Where it answers no for a pass, nothing pays to shed.
-  std::mt19937_64 rng(10);
-  const auto unit = [&] { return double(rng() >> 11) * 0x1.0p-53; };
-  int no = 0, yes = 0, shed = 0, sheds = 0, unlike = 0;
-  for (int n = 0; n < 10000; ++n) {
-    std::vector<PassShedItem> items(size_t(1 + rng() % 12));
-    PreparedLayout l;
-    l.round.cls = ReplyClass::lookup;
-    for (PassShedItem& item : items) {
-      item.bytes = uint64_t(1 + rng() % 400) << 20;
-      item.saves = unit() < 0.1 ? 0.0 : unit() * 0.05 / kMiB;
-      item.read = unit() < 0.7;
-      if (item.saves > 0.0) l.least_saves = std::min(l.least_saves, item.saves);
-    }
-    PassCharge charge;
-    charge.back = unit() * 0.1 / kMiB;
-    charge.read = unit() * 0.4 / kMiB;
-    Workload now = prior;
-    now.prompt_rows[kLookup] = 2048;
-    now.reply_rounds[kLookup] = 1 << (rng() % 8);
-    const uint64_t displaced = uint64_t(rng() % 3000) << 20, past_room = uint64_t(rng() % 3000) << 20;
-    const int launches = 1 + int(rng() % 3);
-    const uint64_t bytes =
-        pass_room_shed(items, displaced, past_room, charge, now.reply_rounds[kLookup], launches).bytes;
-    const bool needed = preparation_needed(prior, now, {l}, charge.back);
-    ++(needed ? yes : no);
-    shed += !needed && bytes > 0;
-    sheds += bytes > 0;
-    // The least rows of a pass weighed: one shaped, of two rows, wider than the bound room.
-    const int min_shape = int(rng() % 600), bound = int(rng() % 1100), rows = int(rng() % 1200);
-    unlike += (rows >= least_weighed_pass_rows(min_shape, bound)) !=
-              !(rows < std::max(min_shape, 2) || rows <= bound);
-  }
-  check(shed == 0 && no > 1000 && yes > 1000 && sheds > 500,
-        "preparation: 10^4 random layouts, " + std::to_string(no) + " not prepared again, " + std::to_string(shed) +
-            " of them would have shed");
-  check(unlike == 0, "preparation: the least rows of a weighed pass, 10^4 triples");
+  check(settle_workload(odd, narrow, scale) == want && settle_workload(want, narrow, scale) == want,
+        "workload: a class's drafts on the grid, all else as it was, and the same rows again change nothing");
+  Workload others = odd;
+  others.sessions = 1;
+  others.first_output_weight = 0.0;
+  check(preparation_needed(odd, want) && !preparation_needed(odd, odd) && !preparation_needed(odd, others),
+        "preparation: needed where a round's width changed, for nothing else");
 }
 
 // Layouts prepared again in place of those decoding moves between (plan::merge_prepared), and a time factor to start
@@ -1248,18 +1159,15 @@ void test_merge_prepared() {
   std::vector<PreparedLayout> fresh = load.layouts;
   fresh[0].round.round_width = 7;
   fresh[0].prices.ms[0] = 1.0;
-  fresh[0].least_saves = 5.0;
-  fresh[0].pass.quoted = true;
-  fresh[0].pass.pass_ms = 3.0;
   fresh[0].move_ms = {0.0, 7.0};
   fresh[1].move_ms = {9.0, 0.0};
   const PreparedMerge twin = merge_prepared(load.layouts, times, losses(2), 0, fresh, 0);
   check(twin.layouts.size() == 2 && twin.entered == 0 && twin.stale == -1 &&
             twin.kept == std::vector<bool>{true, false} && twin.layouts[0].round == load.layouts[0].round &&
-            same_prices(twin.layouts[0].prices, load.layouts[0].prices) && twin.layouts[0].least_saves == 5.0 &&
-            twin.layouts[0].pass.pass_ms == 3.0 && twin.layouts[0].move_ms == std::vector<double>{0.0, 7.0} &&
+            same_prices(twin.layouts[0].prices, load.layouts[0].prices) &&
+            twin.layouts[0].move_ms == std::vector<double>{0.0, 7.0} &&
             twin.layouts[1].move_ms == std::vector<double>{9.0, 0.0},
-        "merge: the layout of the entered one's placement is that one, with what was weighed anew");
+        "merge: the layout of the entered one's placement is that one, with the moves priced anew");
   check(twin.times[0].factor() == 1.2 && twin.times[1].factor() == 3.2,
         "merge: its times stay, the other class's layout starts from its class's factor");
 
@@ -1297,13 +1205,12 @@ void test_merge_prepared() {
     return ms;
   };
   using Lost = std::vector<double>;
-  std::vector<PreparedLayout> wider = fresh, roomed = fresh;
+  std::vector<PreparedLayout> wider = fresh;
   wider[1].round.round_width = 3;
-  roomed[1].round.pass_room_mib = 64;
   check(lost(load.layouts, 0, fresh, 0) == Lost{0.0, 2.0} && lost(load.layouts, 0, wider, 0) == Lost{0.0, 0.0} &&
-            lost(load.layouts, 0, roomed, 0) == Lost{0.0, 0.0} && lost(load.layouts, 0, {fresh[0]}, 0) == Lost{0.0} &&
+            lost(load.layouts, 0, {fresh[0]}, 0) == Lost{0.0} &&
             lost({load.layouts[0]}, 0, fresh, 0) == Lost{0.0, 0.0},
-        "merge: what was lost against another counts on while it is for the same round and room");
+        "merge: what was lost against another counts on while it is for the same round");
   check(lost(load.layouts, 0, fresh, -1) == Lost{0.0, 2.0, 0.0} &&
             lost({fresh[0], fresh[1], load.layouts[0]}, 2, fresh, -1) == Lost{1.0, 2.0, 0.0},
         "merge: the entered one left stale beside one more, and beside the same again");
@@ -1315,195 +1222,117 @@ void test_merge_prepared() {
         "merge: one of two others changed or gone, what was lost against the other counts on");
 }
 
-// Rates with the prompt passes that ran beside the layout decoding is in (plan::prepared_rates).
-void test_rates_with_passes() {
-  HardwareSpeeds speeds;
-  LayoutRounds r;
-  r.plans.resize(1);
-  r.speeds = &speeds;
-  std::vector<PreparedLayout> l(3);  // the entered one, one of its class leaving a room, the other class's
-  const double ms[] = {10.0, 1.0 / 0.09, 20.0}, pass_ms[] = {30.0, 10.0, 5.0};
-  for (size_t i = 0; i < 3; ++i) {
-    l[i].round.cls = i < 2 ? ReplyClass::lookup : ReplyClass::drafted;
-    l[i].prices.ms = l[i].together.ms = {ms[i]};
-    l[i].pass.quoted = true;
-    l[i].pass.pass_ms = pass_ms[i];
-  }
-  const DecodedMix mix{.tokens = 100.0, .round_tokens = 100.0, .rounds = {100.0}};
-  const std::vector<double> none = prepared_rates(l, r, mix);
-  check(prepared_rates(l, r, mix, {}, 0, 0.0) == none &&
-            prepared_rates(l, r, {}, {}, 0, 5.0) == prepared_rates(l, r, {}) &&
-            near(none[0], 0.1, 1e-12) && near(none[1], 0.09, 1e-12) && near(none[2], 0.05, 1e-12),
-        "rates: no pass or no token, the rounds alone");
-  const std::vector<double> two = prepared_rates(l, r, mix, {}, 0, 2.0), ten = prepared_rates(l, r, mix, {}, 0, 10.0);
-  check(two[0] == none[0] && two[2] == none[2] && near(two[1], 100.0 / (100.0 / 0.09 - 40.0), 1e-12) &&
-            ten[2] == none[2] && near(ten[1], 100.0 / (100.0 / 0.09 - 200.0), 1e-12) && ten[1] > ten[0],
-        "rates: a layout of the class gains what its quote spares each pass, the other class's by its rounds");
-  l[0].round.sessions = 2;
-  l[0].together.ms = {20.0};
-  check(near(prepared_rates(l, r, mix, {}, 0, 2.0)[1], 100.0 / (100.0 / 0.09 - 20.0), 1e-12),
-        "rates: a quote counts both sessions, the clock one");
-  l[0].pass.pass_ms = 5000.0;
-  check(std::isinf(prepared_rates(l, r, mix, {}, 0, 2.0)[1]), "rates: passes that pay for the whole time");
-  l[0].pass.quoted = false;
-  check(prepared_rates(l, r, mix, {}, 0, 2.0)[1] == none[1], "rates: the entered one not quoted, the rounds alone");
-}
-
-// A load whose link copies 38e6 bytes a ms back; each layout's least resident saves `least_mib` ms a MiB a round.
-Load measured_load(double least_mib) {
+// A load whose lookups' layout prices a round of 8 rows well below one of 16: text copied by lookups of 7 drafts
+// settles their round.
+Load steep_lookups() {
   Load load;
-  load.speeds.pcie_h2d_bytes_per_ms = 38.0e6;
-  for (PreparedLayout& l : load.layouts) l.least_saves = least_mib / kMiB;
+  load.layouts[1].prices.lookup_ms = {48.6, 65.0};
+  load.layouts[1].together = load.layouts[1].prices;
   return load;
 }
+// Text copied by `rounds` lookups of 7 drafts, all kept.
+DecodedMix copied(double rounds) {
+  return {.tokens = 8.0 * rounds, .lookup_tokens = 8.0 * rounds, .lookup_rounds = {rounds, 0.0}};
+}
+void start(UnifiedPlanner& planner, const Load& load, double chain_tokens = kChainTokens) {
+  planner.start_workload(true, 15, {7, 15}, 0.0);
+  planner.take_decode_layouts(load.layouts, load.rounds(chain_tokens), kSolveMs);
+}
 
-// A workload that holds still settles once, and prepares the layouts once at the most, whatever becomes of it.
+// A workload that holds still settles once and prepares the layouts once.
 void test_workload_settles_once() {
-  for (const bool pays : {true, false}) {
-    const Load load = measured_load(pays ? 0.0005 : 0.00692);  // 32 rounds of it against 0.0276 ms a MiB
-    Home home{load};
-    UnifiedPlanner planner;
-    planner.start_workload(true, 15, {7, 15}, 0.0);
-    planner.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-    planner.prompt_passed(1);
-    int settles = 0, first = -1, requests = 0, prepared = 0;
-    for (int reply = 0; reply < 1000; ++reply) {
-      feed(planner, drafted_chat());
-      planner.prompt_passed(1236);
-      const DecodeHomeChoice c = home.weigh(planner, 128);
-      if (c.settled && settles++ == 0) {
-        first = reply;
-        using Preparation = DecodeHomeChoice::WorkloadSettled::Preparation;
-        check(c.settled->closed[0] && !c.settled->closed[1] && c.settled->rounds[0] == 64.0 &&
-                  c.settled->passes[0] == 2.0 && c.settled->was == workload_prior(true, 15, {7, 15}, 0.0) &&
-                  near(c.settled->shed_margin[0], pays ? 0.5798 : 8.025, 1e-3) &&
-                  c.settled->prepare == (pays ? Preparation::now : Preparation::none),
-              "measured: what settled and by what (" + std::to_string(c.settled->shed_margin[0]) + ")");
-      }
-      requests += home.requests;
-      prepared += c.prepared.has_value();
-      if (c.prepared) check(!c.prepared->error.empty() && !c.moved(), "measured: the solves refused, and said so");
-    }
-    const Workload& now = planner.workload();
-    check(settles == 1 && first == 1 && now.prompt_rows == std::array<int, kReplyClasses>{1024, 0, 0} &&
-              now.reply_rounds == std::array<int, kReplyClasses>{32, 0, 0} &&
-              now.round_width == std::array<int, kReplyClasses>{15, 0, 15},
-          "measured: 1000 replies alike settle once, at the 64th round");
-    check(requests == int(pays) && prepared == int(pays) && planner.prepared_layouts().size() == 2 &&
-              planner.entered_layout() == 0,
-          pays ? "measured: the layouts are prepared again once, and refused stay as they are, not asked again"
-               : "measured: every resident is worth its copy back: nothing is asked or solved");
-  }
-}
-
-// The rounds decoded for each prompt pass, over the blocks since the last pass: one without a pass bounds them below.
-void test_rounds_between_passes() {
-  const Load load = measured_load(0.00692);
-  Home home{load};
-  // `rounds` of the drafter's rounds after `passes` prompts; the rounds a pass in force after them, -1 where that
-  // weighing settled nothing.
-  const auto reply = [&](UnifiedPlanner& p, double rounds, int passes) {
-    for (int n = 0; n < passes; ++n) p.prompt_passed(1236);
-    feed(p, {.tokens = 4.0 * rounds, .round_tokens = 4.0 * rounds, .rounds = {0.0, rounds}});
-    return home.weigh(p, 0).settled ? p.workload().reply_rounds[0] : -1;
-  };
-  const auto start = [&](UnifiedPlanner& p) {
-    p.start_workload(true, 15, {7, 15}, 0.0);
-    p.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-  };
-  UnifiedPlanner rare;
-  start(rare);
-  check(reply(rare, 2048, 1) == 2048 && reply(rare, 100, 0) == -1 && rare.workload().reply_rounds[0] == 2048,
-        "between passes: a block of 100 rounds without one says nothing against 2048");
-  check(reply(rare, 412, 2) == 256, "between passes: the next pass counts the rounds since the last one");
-
-  UnifiedPlanner stops;
-  start(stops);
-  int after = 0;
-  check(reply(stops, 64, 8) == 8, "between passes: 8 rounds each");
-  while (after < 100 && stops.workload().reply_rounds[0] < 4096) reply(stops, 70, 0), ++after;
-  check(after == 59, "between passes: they stop, and the rounds for one rise with those decoded (" +
-                         std::to_string(after) + " replies of 70 to 4096)");
-
-  UnifiedPlanner tenth;
-  start(tenth);
-  std::vector<int> settled;
-  for (int n = 0; n < 200; ++n)
-    if (const int now = reply(tenth, 64, n % 10 == 0); now > 0) settled.push_back(now);
-  check(settled == std::vector<int>{64, 128, 256, 512},
-        "between passes: one in ten replies of 64 rounds, settled near 640 and there for good");
-}
-
-// Rounds and passes count for the class whose layout decoding is in, and the load's replies for the weight.
-void test_workload_blocks() {
-  const Load load = measured_load(0.00692);
+  const Load load = steep_lookups();
   Home home{load};
   UnifiedPlanner planner;
-  const auto start = [&] {
-    planner.start_workload(true, 15, {7, 15}, 0.0);
-    planner.take_decode_layouts(load.layouts, load.rounds(kFewTokens), kSolveMs);
-  };
-  planner.reply_begun({.first_output_weight = 1000.0});  // before the load began: not its reply
-  start();
-  check(planner.entered_layout() == 1, "blocks: decoding starts with the drafter's weights in host memory");
-  for (int reply = 0; reply < 7; ++reply) {
-    planner.reply_begun({.first_output_weight = 10.0});
-    planner.prompt_passed(1236);
-    if (reply > 0) feed(planner, summary());
-    const DecodeHomeChoice c = home.weigh(planner, 0);
-    if (reply == 0) check(!c.weighed() && planner.workload_block(ReplyClass::lookup).passes == 0.0,
-                          "blocks: nothing decoded, the pass waits for the next weighing");
-    if (reply == 6) {
-      const WorkloadBlock b = planner.workload_block(ReplyClass::lookup);
-      check(b.passes == 7.0 && b.pass_rows == 7.0 * 1236.0 && b.rounds == 54.0 &&
-                planner.workload_block(ReplyClass::drafted).rounds == 0.0 && !c.settled,
-            "blocks: 54 rounds and 7 passes beside the layout decoding is in, not settled yet");
+  start(planner, load, kFewTokens);
+  int settles = 0, first = -1, requests = 0, prepared = 0;
+  bool moved = false;
+  for (int reply = 0; reply < 1000; ++reply) {
+    feed(planner, copied(32));
+    const DecodeHomeChoice c = home.weigh(planner, 128);
+    if (c.settled && settles++ == 0) {
+      first = reply;
+      check(c.settled->rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} &&
+                c.settled->now == planner.workload() &&
+                c.settled->prepare == DecodeHomeChoice::WorkloadSettled::Preparation::now,
+            "measured: what settled and by what");
     }
+    requests += home.requests;
+    prepared += c.prepared.has_value();
+    moved = moved || c.moved();
+    if (c.prepared) check(!c.prepared->error.empty(), "measured: the solves refused, and said so");
   }
-  feed(planner, summary());
-  check(!home.weigh(planner, 0).settled, "blocks: 63 rounds");
-  feed(planner, {.tokens = 16.0, .lookup_tokens = 16.0, .lookup_rounds = {0.0, 1.0}});
-  const DecodeHomeChoice c = home.weigh(planner, 0);
-  const Workload& now = planner.workload();
-  check(c.settled && c.settled->replies == 7.0 && now.first_output_weight == 10.0 &&
-            now.prompt_rows == std::array<int, kReplyClasses>{0, 0, 1024} &&
-            now.reply_rounds == std::array<int, kReplyClasses>{0, 0, 8} &&
-            now.round_width == std::array<int, kReplyClasses>{15, 0, 15} &&
-            planner.workload_block(ReplyClass::lookup).passes == 0.0,
-        "blocks: the 64th round closes the class's and the weight's");
-  for (int n = 0; n < 5; ++n) planner.reply_begun({});
+  check(settles == 1 && first == 1 && planner.workload().round_width == std::array<int, kReplyClasses>{15, 0, 7},
+        "measured: 1000 replies alike settle once, at the 64th round");
+  check(requests == 1 && prepared == 1 && !moved && planner.prepared_layouts().size() == 2 &&
+            planner.entered_layout() == 1,
+        "measured: the layouts are prepared again once, and refused stay as they are, not asked again");
+}
+
+// Short replies whose first outputs weigh 10, their rounds at the drafts in force: neither that weight nor how few
+// rounds a reply takes is anything a layout is solved for.
+void test_short_replies_prepare_nothing() {
+  const Load load;
+  Home home{load};
+  UnifiedPlanner planner;
+  start(planner, load);
+  bool stays = true;
+  for (int reply = 0; reply < 24; ++reply) {
+    planner.reply_begun({.first_output_weight = 10.0});
+    feed(planner, {.tokens = 16.0, .round_tokens = 15.0, .rounds = {0.0, 4.0}});
+    const DecodeHomeChoice c = home.weigh(planner, 16);
+    stays = stays && c.weighed() && !c.settled && !c.prepared && !c.moved() && !c.ask().prepared && home.requests == 0;
+  }
+  check(stays && planner.workload() == workload_prior(true, 15, {7, 15}, 0.0) && planner.entered_layout() == 0,
+        "short replies: 24 of 4 rounds prepare no layout, move nowhere and ask for no solve");
+}
+
+// A class's block closes at its 64th round over any number of weighings, and starts over: at a block's end, whether it
+// settled anything or not, and with each load.
+void test_workload_blocks() {
+  const Load load = steep_lookups();
+  Home home{load};
+  UnifiedPlanner planner;
+  start(planner, load, kFewTokens);
+  check(planner.entered_layout() == 1, "blocks: decoding starts with the drafter's weights in host memory");
+  bool open = true;
+  for (int weighing = 0; weighing < 3; ++weighing) {
+    feed(planner, copied(21));
+    open = open && !home.weigh(planner, 0).settled;
+  }
+  start(planner, load, kFewTokens);
+  feed(planner, copied(1));
+  check(open && !home.weigh(planner, 0).settled, "blocks: 63 rounds settle nothing, and a load starts them over");
+  // 64 rounds of 16 rows with them: the block closes on what is in force.
   feed(planner, {.tokens = 1024.0, .lookup_tokens = 1024.0, .lookup_rounds = {0.0, 64.0}});
-  const DecodeHomeChoice then = home.weigh(planner, 0);
-  check(then.settled && then.settled->replies == 5.0 && planner.workload().first_output_weight == 0.0,
-        "blocks: the weight's next block is the replies begun since");
-  start();
-  check(planner.workload() == workload_prior(true, 15, {7, 15}, 0.0) &&
-            planner.workload_block(ReplyClass::lookup).rounds == 0.0,
+  check(!home.weigh(planner, 0).settled, "blocks: rounds of the rows in force settle nothing");
+  feed(planner, copied(63));
+  const bool short_of = !home.weigh(planner, 0).settled;
+  feed(planner, copied(1));
+  const DecodeHomeChoice c = home.weigh(planner, 0);
+  check(short_of && c.settled && c.settled->rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} &&
+            planner.workload().round_width == std::array<int, kReplyClasses>{15, 0, 7},
+        "blocks: the 64th round after them closes the next, which settles the lookups' round");
+  start(planner, load, kFewTokens);
+  check(planner.workload() == workload_prior(true, 15, {7, 15}, 0.0),
         "blocks: a load starts from the prior, whatever the last one measured");
 }
 
 // A preparation waits for a first output that weighs, and is made once it is shown though nothing was decoded since;
 // or the reply has ended without it; a weighing whose move waits keeps nothing of what it settled.
 void test_preparation_waits() {
-  const Load load = measured_load(0.0005);
+  const Load load = steep_lookups();
   Home home{load};
-  UnifiedPlanner planner;
-  const auto start = [&](UnifiedPlanner& p) {
-    p.start_workload(true, 15, {7, 15}, 0.0);
-    p.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
-  };
-  const auto two_chats = [](UnifiedPlanner& p) {
-    for (int n = 0; n < 2; ++n) feed(p, drafted_chat()), p.prompt_passed(1236);
-  };
   using Preparation = DecodeHomeChoice::WorkloadSettled::Preparation;
-  start(planner);
-  two_chats(planner);
+  UnifiedPlanner planner;
+  start(planner, load, kFewTokens);
+  feed(planner, copied(64));
   home.objective = {.first_output_weight = 10.0};
   home.shown = false;
   const DecodeHomeChoice waits = home.weigh(planner, 128);
   check(waits.settled && waits.settled->prepare == Preparation::once_shown && waits.prepare_once_shown &&
             !waits.prepared && home.requests == 0 && !waits.ask().moved && waits.ask().once_shown &&
-            !waits.ask().prepared && planner.workload().prompt_rows[0] == 1024,
+            !waits.ask().prepared && planner.workload().round_width[size_t(ReplyClass::lookup)] == 7,
         "preparation waits: settled, the solves put off to the first output");
   home.shown = true;
   const DecodeHomeChoice then = home.weigh(planner, 127);
@@ -1515,8 +1344,8 @@ void test_preparation_waits() {
   // It waits within the reply it was put off in, no longer: that one ended with nothing shown, and the next has shown
   // nothing yet.
   UnifiedPlanner unshown;
-  start(unshown);
-  two_chats(unshown);
+  start(unshown, load, kFewTokens);
+  feed(unshown, copied(64));
   home.shown = false;
   bool put_off = home.weigh(unshown, 128).prepare_once_shown;
   for (int again = 0; again < 3; ++again) {
@@ -1524,23 +1353,24 @@ void test_preparation_waits() {
     put_off = put_off && c.prepare_once_shown && !c.prepared && home.requests == 0;
   }
   check(put_off, "preparation waits: through the reply it was put off in");
-  feed(unshown, drafted_chat());
+  feed(unshown, copied(16));
   const DecodeHomeChoice bounded = home.weigh(unshown, 128);
   check(bounded.prepared && !bounded.prepare_once_shown && home.requests == 1,
         "preparation waits: not for the next reply's first output too");
 
   UnifiedPlanner unweighed;
-  start(unweighed);
-  two_chats(unweighed);
+  start(unweighed, load, kFewTokens);
+  feed(unweighed, copied(64));
   home.objective = {};
   home.shown = false;
   check(home.weigh(unweighed, 128).prepared && home.requests == 1,
         "preparation waits: not for a first output that weighs nothing");
 
-  // Eight summaries: the move to host memory pays at once with 50 requests queued, the preparation still waits.
+  // Copied text with the drafter's weights held: the move to host memory pays at once with 50 requests queued, the
+  // preparation still waits.
   UnifiedPlanner busy;
-  start(busy);
-  for (int n = 0; n < 8; ++n) feed(busy, summary()), busy.prompt_passed(1236);
+  start(busy, load);
+  for (int n = 0; n < 4; ++n) feed(busy, copied(16));
   busy.requests_queued(50.0);
   home.objective = {.first_output_weight = 10.0};
   busy.note_first_shown(64);
@@ -1551,27 +1381,34 @@ void test_preparation_waits() {
 
   // The same alone: the move waits too, and with it everything settled.
   UnifiedPlanner alone;
-  start(alone);
-  for (int n = 0; n < 8; ++n) {
-    alone.reply_begun({.first_output_weight = 10.0});
-    feed(alone, summary());
-    alone.prompt_passed(1236);
-  }
+  start(alone, load);
+  for (int n = 0; n < 4; ++n) feed(alone, copied(16));
   for (int again = 0; again < 2; ++again) {
     const DecodeHomeChoice c = home.weigh(alone, 128);
-    check(c.once_shown && !c.settled && !c.prepared && !c.prepare_once_shown && c.weighing.passes == 8.0 &&
-              alone.workload() == workload_prior(true, 15, {7, 15}, 0.0) &&
-              alone.workload_block(ReplyClass::drafted).rounds == 0.0,
-          "preparation waits: a weighing whose move waits leaves the workload, its blocks and the passes");
+    check(c.once_shown && !c.settled && !c.prepared && !c.prepare_once_shown &&
+              alone.workload() == workload_prior(true, 15, {7, 15}, 0.0),
+          "preparation waits: a weighing whose move waits leaves the workload");
   }
   home.shown = true;
   const DecodeHomeChoice settles = home.weigh(alone, 127);
-  check(settles.moved() && settles.settled && settles.settled->closed[0] && settles.settled->rounds[0] == 72.0 &&
-            settles.settled->passes[0] == 8.0 && settles.settled->replies == 8.0 && settles.prepared &&
-            alone.workload().first_output_weight == 10.0 && alone.workload().reply_rounds[0] == 8,
-        "preparation waits: then all of it settles once");
-  home.weigh(alone, 127);
-  check(alone.workload_block(ReplyClass::drafted).passes == 0.0, "preparation waits: and counts once");
+  check(settles.moved() && settles.settled &&
+            settles.settled->rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} && settles.prepared &&
+            alone.workload().round_width[size_t(ReplyClass::lookup)] == 7,
+        "preparation waits: then all of it settles once, no round counted twice");
+
+  // A block still open as the move waits: its rounds are given back, not kept in the block too.
+  UnifiedPlanner open;
+  start(open, load);
+  feed(open, copied(40));
+  home.shown = false;
+  const DecodeHomeChoice waiting = home.weigh(open, 128);
+  home.shown = true;
+  const DecodeHomeChoice at_40 = home.weigh(open, 127);
+  feed(open, copied(24));
+  const DecodeHomeChoice at_64 = home.weigh(open, 0);
+  check(waiting.once_shown && !waiting.settled && at_40.moved() && !at_40.settled && at_64.settled &&
+            at_64.settled->rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0},
+        "preparation waits: 40 rounds weighed twice are 40 of the block's 64");
 }
 
 void test_layouts_taken() {
@@ -1587,24 +1424,16 @@ void test_layouts_taken() {
             taken.rates.size() == 2 && near(taken.rates[0], 0.044, 1e-5) && near(taken.rates[1], 0.0242131, 1e-5) &&
             taken.layouts.size() == 2 && taken.layouts[0].move_ms == std::vector<double>{0.0, 66.0} &&
             taken.layouts[1].move_ms == std::vector<double>{136.0, 0.0} &&
-            taken.layouts[1].round == load.layouts[1].round && !taken.layouts[0].pass.quoted,
+            taken.layouts[1].round == load.layouts[1].round,
         "taken: decoding starts with the drafter's weights held, the rates and moves its line prints");
   const LayoutsTaken few = planner.take_decode_layouts(load.layouts, load.rounds(kFewTokens), kSolveMs);
   check(few.entered == 1 && planner.decode_round() == load.layouts[1].round,
         "taken: a chain of few tokens, decoding starts with them in host memory");
 
-  std::vector<PreparedLayout> cut = {load.layouts[1]};
-  cut[0].round.pass_room_mib = 512;
-  cut[0].pass.quoted = true;
-  cut[0].pass.pass_rows = 2048;
-  const LayoutsTaken lone = planner.take_decode_layouts(cut, load.rounds(), kSolveMs);
-  check(lone.entered == 0 && lone.rates.empty() && lone.layouts.size() == 1 && lone.layouts[0].pass.pass_rows == 2048 &&
-            planner.decode_round().pass_room_mib == 512,
-        "taken: one layout, nothing rated, its prompt pass's quote carried");
-  DecodeLayoutRound whole = cut[0].round;
-  whole.pass_room_mib = 0;
-  check(planner.whole_budget_round() == whole,
-        "taken: the entered layout's round on the whole budget, whatever room it leaves");
+  const LayoutsTaken lone = planner.take_decode_layouts({load.layouts[1]}, load.rounds(), kSolveMs);
+  check(lone.entered == 0 && lone.rates.empty() && lone.layouts.size() == 1 &&
+            planner.decode_round() == load.layouts[1].round && planner.next_home_round() == load.layouts[1].round,
+        "taken: one layout, nothing rated, the decode homes solve for its round");
 
   // A load's start leaves what was measured; the close does not.
   Home home{load};
@@ -1791,30 +1620,23 @@ void test_a_layout_for_each_kind() {
   // Whose rounds say what: plain rounds in plain decoding's layout, lookups there, plain rounds in the drafted one.
   UnifiedPlanner counts;
   start(counts, 3.5);
-  counts.prompt_passed(1236);
   feed(counts, plain_chat());
-  const DecodeHomeChoice plain = home.weigh(counts, 0);
-  check(plain.settled && plain.settled->closed == std::array<bool, kReplyClasses>{false, true, false} &&
-            plain.settled->kind_rounds == std::array<double, kReplyClasses>{} &&
-            counts.workload().round_width == std::array<int, kReplyClasses>{15, 0, 15} &&
-            counts.workload().prompt_rows == std::array<int, kReplyClasses>{0, 1024, 0},
-        "each kind: plain rounds in their layout state its passes and no round's rows");
+  check(!home.weigh(counts, 0).settled && counts.workload() == workload_prior(true, 15, {7, 15}, 0.0),
+        "each kind: plain rounds in their layout state no round's rows");
   feed(counts, {.tokens = 64.0, .lookup_tokens = 64.0, .lookup_rounds = {64.0}});
   const DecodeHomeChoice looked_up = home.weigh(counts, 0);
   check(looked_up.settled && looked_up.drafters && looked_up.drafters->from == 1 &&
-            looked_up.settled->kind_rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} &&
+            looked_up.settled->rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} &&
             counts.workload().round_width == std::array<int, kReplyClasses>{15, 0, 7},
         "each kind: lookups of 7 in plain decoding's layout settle the lookups' round");
   UnifiedPlanner held;
   start(held, 8.0);
   feed(held, {.tokens = 128.0, .round_tokens = 128.0, .rounds = {120.0, 2.0}});
-  const DecodeHomeChoice mostly_plain = home.weigh(held, 0);
-  check(mostly_plain.settled && mostly_plain.settled->closed[0] && mostly_plain.settled->kind_rounds[0] == 0.0 &&
-            held.workload().round_width[0] == 15,
+  check(!home.weigh(held, 0).settled && held.workload().round_width[0] == 15,
         "each kind: plain rounds with the drafter's weights held say nothing of a drafted round's rows");
 
-  // 64 rounds of a drafter's 3 drafts: in plain decoding's layout they close its block and say nothing of the drafted
-  // round, with the drafter's weights held they settle it.
+  // 64 rounds of a drafter's 3 drafts: in plain decoding's layout they say nothing of the drafted round, with the
+  // drafter's weights held they settle it.
   const auto narrow_drafts = [&](double chain_tokens) {
     UnifiedPlanner p;
     LayoutRounds rounds = load.rounds(chain_tokens);
@@ -1823,14 +1645,11 @@ void test_a_layout_for_each_kind() {
     for (PreparedLayout& l : layouts) l.prices.ms.push_back(l.prices.ms[0] + 1.0), l.together = l.prices;
     p.start_workload(true, 15, {7, 15}, 0.0);
     p.take_decode_layouts(layouts, rounds, kSolveMs);
-    p.prompt_passed(1236);
     feed(p, {.tokens = 128.0, .round_tokens = 128.0, .rounds = {0.0, 0.0, 64.0}});
     const DecodeHomeChoice c = home.weigh(p, 0);
-    return std::tuple(c.settled ? c.settled->closed : std::array<bool, kReplyClasses>{},
-                      c.settled ? c.settled->kind_rounds[0] : -1.0, p.workload().round_width[0]);
+    return std::pair(c.settled ? c.settled->rounds[0] : 0.0, p.workload().round_width[0]);
   };
-  check(narrow_drafts(3.5) == std::tuple(std::array<bool, kReplyClasses>{false, true, false}, 0.0, 15) &&
-            narrow_drafts(8.0) == std::tuple(std::array<bool, kReplyClasses>{true, false, false}, 64.0, 3),
+  check(narrow_drafts(3.5) == std::pair(0.0, 15) && narrow_drafts(8.0) == std::pair(64.0, 3),
         "each kind: a drafter's rounds settle the drafted round in the drafted layout alone");
 }
 
@@ -2978,14 +2797,13 @@ int main() {
   test_idle_parking_prices();
   test_prepared_arrivals();
   test_parking_loads();
-  test_settle_on_grid();
+  test_grid_rows();
   test_price_equivalent_rows();
   test_settle_round_rows();
   test_settle_workload();
   test_merge_prepared();
-  test_rates_with_passes();
   test_workload_settles_once();
-  test_rounds_between_passes();
+  test_short_replies_prepare_nothing();
   test_workload_blocks();
   test_preparation_waits();
   test_layouts_taken();

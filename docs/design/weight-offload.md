@@ -178,12 +178,11 @@ moved within a reply (`heat_check_due`, `check_heat_rebalance`), the prompt pass
 `host_steps_beside_rounds`), the conversations at rest that leave the device for a request (`idle_states_to_park`).
 Those of a load, a heat check or a lone decode home solve again where an option is not solved yet or a measurement
 departs from what the solves assumed (the sessions decoding together, the workload, the heat). Generations and the
-scheduler hand it what they measured (`reply_begun`, `generation_decoded`, `prompt_passed`, `note_first_shown`,
-`request_admitted`, `sessions_decoding`, `requests_queued`, `note_host_turn`, `note_read_late`). The engine carries a
-choice out: it publishes the layout, installs the round prices the choice names and writes the log lines from the
-numbers it returns. What every round asks, the round a work batch is stamped with (`decode_round`), the rounds in
-flight, the batches, the host's steps and whether a heat check is due (`heat_check_due`), solves nothing and takes no
-lock.
+scheduler hand it what they measured (`reply_begun`, `generation_decoded`, `note_first_shown`, `request_admitted`,
+`sessions_decoding`, `requests_queued`, `note_host_turn`, `note_read_late`). The engine carries a choice out: it
+publishes the layout, installs the round prices the choice names and writes the log lines from the numbers it returns.
+What every round asks, the round a work batch is stamped with (`decode_round`), the rounds in flight, the batches, the
+host's steps and whether a heat check is due (`heat_check_due`), solves nothing and takes no lock.
 
 The speculation's choices by tokens a millisecond are pure functions beside the planner (`plan::FastestRound`,
 `fastest_lookup`, `lookup_pays`, `wider_paid`, `wide_lookups_lose`), over the rounds `core/speculation` quotes, and so
@@ -201,9 +200,20 @@ scheduler runs them ([dense weights off the GPU](#dense-weights-off-the-gpu): se
 planner prepares the decode layouts for the workload (`UnifiedPlanner::prepare_decode_layouts`): for every class the
 load decodes the one solved for its round (`plan::class_round`), so that the layout each kind of round is fastest in is
 there to decode in. A load whose every round drafts (`--width N`) has no plain rounds, so no layout for them. One whose
-replies another serves as well or better (`plan::serves_alone`) is left out. The round of the layout decoding is in
-(`plan::DecodeLayoutRound`) stamps every work batch with its class's draft share, its drafts and the room below, and
-every runtime snapshot with its sessions.
+replies another serves as well or better (`plan::holds_all_of`) is left out. The round of the layout decoding is in
+(`plan::DecodeLayoutRound`) stamps every work batch with its class's draft share and its drafts, and every runtime
+snapshot with its sessions.
+
+A decode layout is solved for its rounds on the whole decode budget and leaves no room for a prompt pass. A pass on a
+layout of its own runs beside the decode layout's weights in the shared pool: those whose room its low zone
+(`plan::low_zone_bytes`) needs leave the device before its first step and are copied back after the reply's first
+output. Room left in the layout spares a reply such copies, `1/link` a byte, and has two costs. Every decode round goes
+without the weights given up. And of these, one the pass would have read on the device it reads over the link,
+`1/link - 1/device` a byte more before the first output, at that output's weight; one that would have left before the
+pass read it is read over the link either way. Which side is larger is a matter of measurement: on an RTX 5090,
+NemoChonk Nano and Qwen4 on short device memory both take longer over a prompt in a layout that leaves the room, and
+over the rounds after it. A drafter's draft parts, which no pass reads, are read by every drafted round, and the layouts
+of the other kinds of rounds are solved without them.
 
 What the run-time choices assume of the replies is one prior for every load (`plan::kPriorDecodeRounds`, the decode
 rounds one takes; `plan::kPriorTokensUntilShown`, the tokens it has given when its first output is shown;
@@ -211,22 +221,14 @@ rounds one takes; `plan::kPriorTokensUntilShown`, the tokens it has given when i
 measures of its replies (`plan::reply_estimates`: their mean tokens, rounds, tokens until the first output is shown and
 first-output weight). No solve reads them.
 
-The workload also states, for each class, the rows a prompt adds whose pass the class's layout weighs and the decode
-rounds it decodes for each such pass, and what the replies' first output weighs. A load starts from a workload that
-states no prompt pass, for every `--workload`; the weight is the load's for a reply that does not stream
-(`plan::reply_objective`: 0 where neither a workload nor a weight is named).
-
-The planner measures these while replies decode (`UnifiedPlanner::weigh_decode_layouts`). For each class's layout, from
-decoding in it: the rows of the prompts whose passes its room weighs, and the rounds it decodes for each such pass. Of a
-drafter's rounds in the drafted layout, and of the lookup rounds whichever layout runs them, the rows as their class's
-prices weigh them (`plan::price_equivalent_rows`: the rows of the round that costs what these cost on average): text
-that is copied is seen to be also where lookups have no layout of their own. Across the load, the first-output weight of
-the replies begun, a scheduler's or not. Each is a statistic of a block of at least `plan::kPriorDecodeRounds` rounds
-(the rounds for each pass count those of the blocks without one before it, and a block without one only raises them),
-and replaces the value in force only where it lies a factor of two or more from it (a round's rows: in rows and in the
-price they add above a plain round), by the nearest point of a grid of that ratio (`plan::settle_on_grid`,
-`plan::settle_round_rows`): a workload that holds still settles once. A plain round's one row is measured by nothing:
-its layout is there whatever the text has been. For a settled change a solve or a rate reads
+The planner measures the rounds' drafts while replies decode (`UnifiedPlanner::weigh_decode_layouts`): of a drafter's
+rounds in the drafted layout, and of the lookup rounds whichever layout runs them, the rows as their class's prices
+weigh them (`plan::price_equivalent_rows`: the rows of the round that costs what these cost on average): text that is
+copied is seen to be also where lookups have no layout of their own. Each is a statistic of a block of at least
+`plan::kPriorDecodeRounds` rounds, and replaces the rows in force only where it lies a factor of two or more from them,
+in rows and in the price they add above a plain round, by the nearest point of a grid of that ratio
+(`plan::settle_round_rows`, `plan::grid_rows`): a workload that holds still settles once. A plain round's one row is
+measured by nothing: its layout is there whatever the text has been. Where a round's drafts settle anew
 (`plan::preparation_needed`) the layouts are prepared again at that decode home, where the reply is the only one under
 way, once its first output is shown where that weighs; where that reply ended before, at the next one's home, shown or
 not. A fresh layout with the placement of the one decoding is in stands for that one, which is solved for the settled
@@ -234,38 +236,8 @@ round from the next decode home on that publishes a layout anyway or where the t
 weighed from the time factor of its class's, and decoding moves to it as it moves between the others. Every load starts
 from the prior, each setup `--auto` opens too: what a load measures ends with that load. The room every session keeps
 for a prompt pass on the bound layout (`UnifiedPlanner::bound_pass_room`) sizes the sessions, so it is chosen at load by
-the load's own weight and follows no measurement. `-v` prints a line where the workload settles and one where the
-layouts are prepared again.
-
-## The prompt pass's room
-
-A prompt pass the width ranking shapes runs beside the decode layout's weights in the shared pool. Its low zone (carried
-rows, the widest consecutive steps' weight reads, workspace, row results and the K/V it keeps on the device:
-`plan::low_zone_bytes`) takes part of the budget its walk is held to, and the pass keeps of the pool's weights what the
-rest holds, those it reads first. It reads over the link every weight it uses and does not keep, whether the layout
-lacks it or the pass displaced it (`plan::quote_pass_room`), but of an embedding table with a pinned host copy it only
-gathers its prompt's rows in place, so a layout that gives the table up costs the pass no read. The pass quoted is one
-pass of at most 4,096 rows (or the first wide kernel width, where that is more), no wider than the session's kernels
-take. After the reply's first output the move home copies back what the pass displaced. By the objective
-(`plan::pass_charge`) a byte copied back costs a reply `sessions / link`, and a byte the pass reads over the link
-`(sessions + first_output_weight) x (1/link - 1/device)`.
-
-Where the workload states a pass for a class, the planner weighs that class's layout against it
-(`UnifiedPlanner::prepare_decode_layouts`). It sheds, least valuable first, the weights whose copy back costs a reply
-more than they save its rounds (`plan::pass_room_shed`), solves the layout again with that room left out of the decode
-budget, and keeps the layout a reply costs less in, its rounds at the layout's own price. The room stays as the context
-fills, so a round of the layout that leaves it costs the more of two positions (`plan::dearer_position_ms`): where it is
-entered, and the end of the served context, where the K/V, that outside the manifest too
-(`PlanRequest::kv_outside_manifest`), has taken the bytes both leave unused at the start. A room no layout fits beside
-there is not left. The room is part of what a decode layout is solved for (`DecodeLayoutRound::pass_room_mib`,
-`plan::decode_home_budgets`): a prompt pass still has the whole budget, and a context is admitted against the whole of
-it. A layout serves another class's replies in that class's place only where that class's pass costs no more against it
-than against the class's own (`plan::serves_alone`). `-v` prints a line for each layout a pass was quoted against.
-
-Where the measured workload states a pass ([the workload](#the-workload)), decoding enters a layout leaving a room as it
-moves between the others: the passes that ran beside the layout decoding is in are priced at the quote of each layout of
-its class (`plan::prepared_rates`), so a room pays where the passes it spares cost more than the slower rounds. A layout
-whose context does not fit beside its room is solved with the whole budget (`UnifiedPlan::takes_pass_room`).
+the load's own first-output weight (0 where neither a workload nor a weight is named) and follows no measurement. `-v`
+prints a line where the workload settles and one where the layouts are prepared again.
 
 ## Rounds in flight
 
@@ -355,8 +327,7 @@ weights off the GPU](#dense-weights-off-the-gpu)); solved for the lookups' draft
 `plan::workload_prior`), whose rows the context part is read for once a round, they are read over the link. Where a
 layout keeps on the device all another keeps there and captures its rounds' graphs alike (`plan::holds_all_of`), as the
 held one does where the device has room for the drafters' parts, it serves every round as well or better and the other
-is left out, unless the other's replies' [prompt pass](#the-prompt-passs-room) costs more against it. Of two alike the
-first stays, in the order drafted, plain, lookup.
+is left out. Of two alike the first stays, in the order drafted, plain, lookup.
 
 Which is fastest depends on the text: a chat reply accepts a few drafts a round, code continued or a passage copied
 accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded (`plan::layout_rate`,

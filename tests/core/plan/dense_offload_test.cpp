@@ -942,35 +942,6 @@ void test_unread_drafter_weights_give_the_ring_room() {
                                           std::to_string(part_held) + " budgets)");
 }
 
-// UnifiedPlan::resident_values over the same sweep: only weights on the device, those the ring took the room of left
-// out.  The placement fills the device without the ring, so a drafter part off the device that would fit where the ring
-// lies was placed there and given up for it.
-void test_resident_values_leave_out_what_the_ring_displaced() {
-  const DenseModel muse = shape30b(260 * kMiB);
-  DenseRig rig(muse, muse_drafter_machine());
-  add_muse_drafter(rig, muse);
-  rig.req.work.draft_share = 0.0;
-  int given_up = 0;
-  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
-    rig.budgets(device, 14 * kGiB, 30 * kGiB);
-    const UnifiedPlan p = rig.solve();
-    const std::string what = "Muse-30B + drafter, resident values on " + std::to_string(device >> 20) + " MiB";
-    check(p.ok, what + ": the layout solves: " + p.error);
-    if (!p.ok || p.decode_ring_bytes == 0) continue;
-    const uint64_t beside_ring = p.held_peak_bytes - p.decode_ring_bytes;
-    for (const auto& o : p.manifest->objects)
-      if (o.kind == ObjectKind::drafter_weights && o.read_by_context &&
-          p.walk_plan.keep[size_t(o.id)] != Keep::resident && beside_ring + o.bytes <= device)
-        ++given_up;
-    check(!p.resident_values.empty() &&
-              std::all_of(p.resident_values.begin(), p.resident_values.end(),
-                          [&](const ResidentValue& v) { return p.walk_plan.keep[size_t(v.object)] == Keep::resident; }),
-          what + ": every one on the device");
-  }
-  check(given_up > 0, "Muse-30B + drafter: budgets where the ring takes the room of the drafter's context part (" +
-                          std::to_string(given_up) + ")");
-}
-
 // The rounds decoded on the same load: plain decoding, a chain of 7 drafts giving `chain` tokens, and lookups.
 LayoutRounds muse_drafter_rounds(const DenseRig& rig, const std::vector<int>& lookups, double chain) {
   LayoutRounds rounds;
@@ -2164,7 +2135,6 @@ int main() {
   test_cpu_rests_ride_the_ring();
   test_head_resident_beside_cpu_layers();
   test_unread_drafter_weights_give_the_ring_room();
-  test_resident_values_leave_out_what_the_ring_displaced();
   test_prepared_layouts_lay_out_cpu_mlps();
   test_plain_rounds_have_their_layout();
   test_short_prompt_streams_cpu_layers();

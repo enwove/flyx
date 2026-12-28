@@ -48,11 +48,10 @@ ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
   return decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), indexed);
 }
 
-// Whether decode layout `d`'s walk fits the budgets `req` holds a decode layout to (decode_home_budgets; one that takes
-// the room for a prompt pass, the whole decode budget), the device's with the graph room it was lent as far as the
-// sessions' room still lends it.
+// Whether decode layout `d`'s walk fits the budgets `req` holds a decode layout to (its decode budgets, else its
+// budgets), the device's with the graph room it was lent as far as the sessions' room still lends it.
 bool fits_decode_budgets(const UnifiedPlan& d, const PlanRequest& req) {
-  const auto b = d.takes_pass_room ? req.state.decode_budgets.value_or(req.state.budgets) : decode_home_budgets(req);
+  const auto b = req.state.decode_budgets.value_or(req.state.budgets);
   const auto& wr = d.walk_result;
   const uint64_t lent = std::min(d.lent_graph_bytes, req.state.graph_room.lent(round_graph_bits(d)));
   return !(b.device_bytes && walk_device_need(wr) > b.device_bytes + lent) && b.pinned_cap().holds(wr.host_peak_bytes) &&
@@ -421,13 +420,10 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   out.held_peak_bytes = walk_held_vram(wr);
   // Each object where the object of its key is (every target object has one: none missing).
   out.object_locations.assign(m.objects.size(), interfaces::ObjectLocation::streamed);
-  std::vector<int> to(from.manifest->objects.size(), -1);
   for (size_t t = 0; t < m.objects.size(); ++t) {
     const size_t s = map.same_keys ? t : size_t(map.from[t]);
     if (s < locations.size()) out.object_locations[t] = locations[s];
-    if (s < to.size()) to[s] = int(t);
   }
-  for (ResidentValue& v : out.resident_values) v.object = to[size_t(v.object)];
   out.walk_plan = std::move(wp);
   out.walk_result = std::move(wr);
   populate_key_sets(m, out.walk_plan, &out);
@@ -549,7 +545,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
   const int64_t active_ctx = std::clamp<int64_t>(post_ctx, 1, alloc_ctx);
   const int64_t bucket_end = req.work.decode_bucket_end(active_ctx, alloc_ctx);
-  const auto home_b = decode_home_budgets(req);
+  const auto home_b = req.state.decode_budgets.value_or(req.state.budgets);
   const auto& amort = req.amortization;
   const uint8_t force_mode = req.work.force_kv_indexed.has_value() ? (*req.work.force_kv_indexed ? 2u : 1u) : 0u;
   DecodeLayoutCacheKey ckey;
@@ -805,18 +801,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   auto [winner, settles] = DecodeLayoutSolver(problem, manifest_of, placement_index_).solve();
 
   auto& plan = winner.plan;
-  if (req.work.pass_room_bytes > 0 && (!plan.ok || !fits_decode_budgets(plan, req))) {
-    PlanRequest whole = req;
-    whole.work.pass_room_bytes = 0;
-    UnifiedPlan solved = solve_decode_layout(whole, post_ctx, use_cache);
-    if (!solved.ok) return solved;
-    solved.takes_pass_room = true;
-    if (use_cache) {
-      last_decode_ = std::make_shared<const UnifiedPlan>(solved);
-      store_decode_layout(ckey, last_decode_);
-    }
-    return solved;
-  }
   if (!plan.ok) return std::move(plan);
   const auto& manifest = *plan.manifest;
   plan.layers = summarize_layers(manifest, plan.walk_plan, plan.object_locations, req.expert_heat);
@@ -1685,24 +1669,20 @@ double price_equivalent_rows(const DecodedMix& block, const RoundRowsPrices& sca
   return std::clamp(rows, least, most);
 }
 
-double grid_point(double x, double anchor, double least, double most) {
-  x = std::clamp(x, least, most);
-  double below = anchor;  // the largest anchor x kSettleStep^j not above x
-  while (below > x) below /= kSettleStep;
-  while (below * kSettleStep <= x) below *= kSettleStep;
-  const double lower = std::max(below, least), upper = std::min(below * kSettleStep, most);
+double grid_rows(double x) {
+  constexpr double kMost = double(FLYX_MAX_ROWS);
+  x = std::clamp(x, 1.0, kMost);
+  double lower = 1.0;  // the largest power of kSettleStep not above x
+  while (lower * kSettleStep <= x) lower *= kSettleStep;
+  const double upper = std::min(lower * kSettleStep, kMost);
   return lower == x || upper * lower > x * x ? lower : upper;
 }
 
-double settle_on_grid(double settled, double x, double anchor, double least, double most) {
-  if (!(x > 0.0) || (settled / kSettleStep < x && x < settled * kSettleStep)) return settled;
-  return grid_point(x, anchor, least, most);
-}
-
 double settle_round_rows(double settled, double x, const RoundRowsPrices& scale) {
+  if (!(x > 0.0) || (settled / kSettleStep < x && x < settled * kSettleStep)) return settled;
   const double added = scale.added(settled), now = scale.added(x);
   if (added / kSettleStep < now && now < added * kSettleStep) return settled;
-  return settle_on_grid(settled, x, 1.0, 1.0, double(FLYX_MAX_ROWS));
+  return grid_rows(x);
 }
 
 std::vector<double> layout_round_tokens(const LayoutRounds& rounds) {
@@ -1914,40 +1894,16 @@ Workload workload_prior(bool drafts, int expected_width, const std::vector<int>&
   return w;
 }
 
-Workload settle_workload(const Workload& was, const WorkloadEvidence& evidence,
-                         const std::array<RoundRowsPrices, kReplyClasses>& scale, int least_pass_rows,
-                         int most_pass_rows) {
-  constexpr double kMostRounds = double(1 << 30);  // for each pass: no limit but the count's own
-  const double least = std::max(least_pass_rows, 1), most = std::max(least, double(most_pass_rows));
+Workload settle_workload(const Workload& was, const std::array<double, kReplyClasses>& round_rows,
+                         const std::array<RoundRowsPrices, kReplyClasses>& scale) {
   Workload now = was;
-  for (size_t k = 0; k < kReplyClasses; ++k) {
-    now.round_width[k] =
-        int(std::lround(settle_round_rows(1.0 + was.round_width[k], evidence.round_rows[k], scale[k]))) - 1;
-    now.prompt_rows[k] =
-        int(std::lround(settle_on_grid(was.prompt_rows[k], evidence.pass_rows[k], 1.0, least, most)));
-    now.reply_rounds[k] =
-        int(std::lround(settle_on_grid(was.reply_rounds[k], evidence.pass_rounds[k], 1.0, 1.0, kMostRounds)));
-  }
-  const double weight = 1.0 + was.first_output_weight;
-  const double settled = settle_on_grid(weight, 1.0 + evidence.first_output_weight, 1.0 + kChatFirstOutputWeight, 1.0,
-                                        1.0 + kMaxFirstOutputWeight);
-  if (settled != weight) now.first_output_weight = settled - 1.0;
+  for (size_t k = 0; k < kReplyClasses; ++k)
+    now.round_width[k] = int(std::lround(settle_round_rows(1.0 + was.round_width[k], round_rows[k], scale[k]))) - 1;
   return now;
 }
 
 DecodeLayoutRound class_round(const Workload& workload, ReplyClass cls) {
   return {.sessions = workload.sessions, .round_width = int8_t(workload.round_width[size_t(cls)]), .cls = cls};
-}
-
-PrefillBudgets decode_home_budgets(const PlanRequest& req) {
-  PrefillBudgets b = req.state.decode_budgets.value_or(req.state.budgets);
-  if (b.device_bytes > req.work.pass_room_bytes) b.device_bytes -= req.work.pass_room_bytes;
-  return b;
-}
-
-int round_launches(int sessions, int round_rows, bool shares_launch) {
-  const int per_launch = rounds_per_launch(round_rows, shares_launch);
-  return (sessions + per_launch - 1) / per_launch;
 }
 
 int pass_geometry_rows(const PlanRequest& req, int rows) {
@@ -2013,66 +1969,6 @@ double low_zone_bytes(const PassFootprint& f, uint64_t carried_prefill_bytes, in
          double(std::max(f.kv_step_bytes, f.kv_bytes - f.kv_off_home_bytes));
 }
 
-PassCharge pass_charge(int sessions, double first_output_weight, const HardwareSpeeds& speeds) {
-  const double all = double(sessions);
-  const double link = std::max(speeds.pcie_h2d_bytes_per_ms, 1.0);
-  const double device = std::max(speeds.gpu_hbm_bytes_per_ms, 1.0);
-  return {.back = all / link, .read = (all + first_output_weight) * std::max(0.0, 1.0 / link - 1.0 / device)};
-}
-
-PassRoomQuote quote_pass_room(const UnifiedPlan& layout, const KeySet& session_resident, const KeySet& read_weights,
-                              uint64_t pass_read_bytes, double low_zone, uint64_t pass_budget,
-                              const PassCharge& charge, int reply_rounds, int launches) {
-  PassRoomQuote q;
-  if (pass_budget == 0 || !layout.manifest) return q;
-  q.quoted = true;
-  for (const ResourceObject& o : layout.manifest->objects) {
-    if (!is_weight_kind(o.kind) || o.bytes == 0 || size_t(o.id) >= layout.walk_plan.keep.size() ||
-        layout.walk_plan.keep[size_t(o.id)] != Keep::resident)
-      continue;
-    const uint64_t key = object_key_of(o);
-    if (session_resident.count(key) != 0) continue;
-    q.weight_bytes += align_pool_slot(o.bytes);
-    if (read_weights.count(key) != 0) q.read_bytes += align_pool_slot(o.bytes);
-  }
-  q.weight_room_bytes = uint64_t(std::llround(std::max(0.0, double(pass_budget) - low_zone)));
-  q.displaced_bytes =
-      uint64_t(std::llround(prefill::displaced_bytes(double(q.weight_bytes), low_zone, double(pass_budget))));
-  q.link_read_bytes = pass_read_bytes - std::min({pass_read_bytes, q.weight_room_bytes, q.read_bytes});
-  q.pass_ms = charge.back * double(q.displaced_bytes) + charge.read * double(q.link_read_bytes);
-  if (reply_rounds > 0) q.reply_ms = q.pass_ms + double(reply_rounds) * double(launches) * layout.exec_ms;
-  return q;
-}
-
-PassShed pass_room_shed(std::vector<PassShedItem> items, uint64_t displaced, uint64_t past_room,
-                        const PassCharge& charge, int reply_rounds, int launches) {
-  std::stable_sort(items.begin(), items.end(),
-                   [](const PassShedItem& a, const PassShedItem& b) { return a.saves < b.saves; });
-  const double rounds = double(reply_rounds) * double(launches);
-  PassShed shed, best;
-  const auto take = [&](uint64_t bytes, double net_ms_a_byte) {
-    shed.bytes += bytes;
-    shed.saves_ms += net_ms_a_byte * double(bytes);
-    if (shed.saves_ms > best.saves_ms) best = shed;
-  };
-  for (const PassShedItem& item : items) {
-    if (displaced == 0) break;
-    if (item.saves <= 0.0) continue;
-    const uint64_t bytes = std::min(item.bytes, displaced);
-    const uint64_t spares_no_read = item.read ? std::min(bytes, past_room) : bytes;
-    const double net = charge.back - rounds * item.saves;
-    take(spares_no_read, net);
-    take(bytes - spares_no_read, net - charge.read);
-    if (item.read) past_room -= spares_no_read;
-    displaced -= bytes;
-  }
-  return best;
-}
-
-bool serves_alone(const PreparedLayout& one, const PassRoomQuote& one_for_other, const PreparedLayout& other) {
-  return holds_all_of(one.plan, other.plan) && (!other.pass.quoted || one_for_other.pass_ms <= other.pass.pass_ms);
-}
-
 void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,
                            const ResourceManifest& manifest, int context, const std::vector<int>& cache_layers,
                            const LayoutRoundPrices* one) {
@@ -2083,21 +1979,11 @@ void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, c
 }
 
 std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
-                                   const DecodedMix& mix, const std::vector<LayoutTimes>& times, int here,
-                                   double passes) {
+                                   const DecodedMix& mix, const std::vector<LayoutTimes>& times) {
   std::vector<double> rates(layouts.size());
   for (size_t i = 0; i < layouts.size(); ++i) {
     const double priced = layout_rate(rounds, layouts[i].together, mix, layouts[i].round.sessions);
     rates[i] = i < times.size() ? times[i].rate(priced) : priced;
-  }
-  if (here < 0 || !(passes > 0.0) || !(mix.tokens > 0.0) || !layouts[size_t(here)].pass.quoted) return rates;
-  const PreparedLayout& in = layouts[size_t(here)];
-  const double sessions = double(in.round.sessions);
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    const PreparedLayout& l = layouts[i];
-    if (int(i) == here || l.round.cls != in.round.cls || !l.pass.quoted) continue;
-    const double ms = mix.tokens / rates[i] + passes * (l.pass.pass_ms - in.pass.pass_ms) / sessions;
-    rates[i] = ms > 0.0 ? mix.tokens / ms : std::numeric_limits<double>::infinity();
   }
   return rates;
 }
@@ -2111,38 +1997,6 @@ int fastest_layout(const std::vector<double>& rates, int but) {
 
 int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds) {
   return layouts.size() < 2 ? 0 : fastest_layout(prepared_rates(layouts, rounds, DecodedMix{}));
-}
-
-double least_resident_saving(const std::vector<PreparedLayout>& layouts, ReplyClass cls) {
-  const bool own = std::any_of(layouts.begin(), layouts.end(),
-                               [&](const PreparedLayout& l) { return l.round.cls == cls; });
-  double least = std::numeric_limits<double>::infinity();
-  for (const PreparedLayout& l : layouts)
-    if (!own || l.round.cls == cls) least = std::min(least, l.least_saves);
-  return least;
-}
-
-bool preparation_needed(const Workload& was, const Workload& now, const std::vector<PreparedLayout>& layouts,
-                        double back) {
-  for (size_t k = 0; k < kReplyClasses; ++k) {
-    if (was.round_width[k] != now.round_width[k]) return true;
-    if (now.prompt_rows[k] <= 0 ||
-        (was.prompt_rows[k] == now.prompt_rows[k] && was.reply_rounds[k] == now.reply_rounds[k] &&
-         was.first_output_weight == now.first_output_weight))
-      continue;
-    const ReplyClass cls = ReplyClass(k);
-    int own = 0;
-    bool room = false;
-    for (const PreparedLayout& l : layouts) {
-      if (l.round.cls != cls) continue;
-      ++own;
-      room |= l.round.pass_room_mib > 0;
-    }
-    if (room || own > 1) return true;
-    if (now.reply_rounds[k] > 0 && double(now.reply_rounds[k]) * least_resident_saving(layouts, cls) < back)
-      return true;
-  }
-  return false;
 }
 
 PreparedMerge merge_prepared(std::vector<PreparedLayout> old, const std::vector<LayoutTimes>& times,
@@ -2166,9 +2020,6 @@ PreparedMerge merge_prepared(std::vector<PreparedLayout> old, const std::vector<
   if (twin >= 0) {
     PreparedLayout& l = m.layouts[size_t(twin)];
     if (l.round != in.round) m.next_round = l.round;
-    in.pass = l.pass;
-    in.passed_over = l.passed_over;
-    in.least_saves = l.least_saves;
     in.move_ms = std::move(l.move_ms);
     l = std::move(in);
     m.times[size_t(twin)] = times[size_t(entered)];
@@ -2301,7 +2152,7 @@ LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, 
   const PreparedLayout& in = layouts[size_t(here)];
   // A generation timed decoded alone: its rounds at a session's prices of them.
   (*times)[size_t(here)].note(w.timed.ms, rounds_ms(w.timed, in.prices.ms, in.prices.lookup_ms, 1));
-  const std::vector<double> rates = prepared_rates(layouts, rounds, w.mix, *times, here, w.passes);
+  const std::vector<double> rates = prepared_rates(layouts, rounds, w.mix, *times);
   LayoutChoice c;
   int there = -1;
   double most = 0.0;
@@ -2328,8 +2179,6 @@ LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, 
   c.factor = (*times)[size_t(here)].factor();
   c.other_factor = (*times)[size_t(there)].factor();
   c.move_ms = in.move_ms[size_t(there)] + solve_ms;
-  c.from_room_mib = in.round.pass_room_mib;
-  c.to_room_mib = layouts[size_t(there)].round.pass_room_mib;
   c.ahead = w.ahead;
   c.lost_ms = c.timing == MoveTiming::now ? c.move_ms : (*rentals)[size_t(there)].lost_ms();
   if (c.timing == MoveTiming::now) rentals->assign(rentals->size(), {});
@@ -2357,8 +2206,6 @@ void UnifiedPlanner::start_workload(bool drafts, int expected_width, const std::
   decode_round_ = class_round(choices_.workload, expected_class(drafts));
   std::lock_guard<std::mutex> lock(measured_mu_);
   measured_.prior_weight = first_output_weight;
-  choices_.counts.begun_at = measured_.begun;
-  choices_.counts.weight_at = measured_.begun_weight;
 }
 
 void UnifiedPlanner::clear_choices() {
@@ -2368,12 +2215,6 @@ void UnifiedPlanner::clear_choices() {
   forget_in_flight();
   std::lock_guard<std::mutex> lock(measured_mu_);
   measured_ = {};
-}
-
-DecodeLayoutRound UnifiedPlanner::whole_budget_round() const {
-  DecodeLayoutRound round = choices_.next_round.value_or(decode_round());
-  round.pass_room_mib = 0;
-  return round;
 }
 
 void UnifiedPlanner::enter_layout(int i) {
@@ -2414,7 +2255,7 @@ LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> lay
   taken.entered = choices_.entered;
   if (choices_.prepared.size() > 1) taken.rates = prepared_rates(choices_.prepared, rounds, {});
   for (const PreparedLayout& l : choices_.prepared)
-    taken.layouts.push_back({.round = l.round, .move_ms = l.move_ms, .pass = l.pass, .passed_over = l.passed_over});
+    taken.layouts.push_back({.round = l.round, .move_ms = l.move_ms});
   return taken;
 }
 
@@ -2428,12 +2269,6 @@ LayoutsTaken UnifiedPlanner::prepare_load_layouts(const PlanRequest& req, int64_
                           rounds, solve_ms);
   taken.solved = solved;
   *entered = std::exchange(choices_.prepared[size_t(choices_.entered)].plan, {});
-  std::lock_guard<std::mutex> lock(measured_mu_);
-  measured_.least_pass_rows = least_weighed_pass_rows(req.state.min_shape_rows, req.work.bound_pass_rows);
-  // A prompt adds no more rows than a pass takes at most, nor than its context holds.
-  if (req.state.max_prefill_rows > 0) measured_.most_pass_rows = req.state.max_prefill_rows;
-  if (req.work.max_ctx > 0)
-    measured_.most_pass_rows = int(std::min<int64_t>(measured_.most_pass_rows, req.work.max_ctx));
   return taken;
 }
 
@@ -2463,18 +2298,6 @@ void UnifiedPlanner::generation_decoded(const DecodedMix& reply, const DecodedMi
   measured_.generation_tokens += reply.tokens;
   measured_.generation_rounds += round_count(reply);
   ++measured_.generations;
-}
-
-void UnifiedPlanner::prompt_passed(int rows) const {
-  std::lock_guard<std::mutex> lock(measured_mu_);
-  if (rows < measured_.least_pass_rows) return;
-  measured_.passes += 1.0;
-  measured_.pass_rows += double(rows);
-}
-
-int UnifiedPlanner::least_pass_rows() const {
-  std::lock_guard<std::mutex> lock(measured_mu_);
-  return measured_.least_pass_rows;
 }
 
 void UnifiedPlanner::note_first_shown(int given) const {
@@ -2515,9 +2338,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   DecodeHomeChoice c;
   DecodeWeighing& w = c.weighing;
   DecodeConcurrency concurrency;  // as measured before it is taken
-  double begun = 0.0, begun_weight = 0.0;
-  int generations = 0;  // ended by now
-  int least_pass_rows = 0, most_pass_rows = 0;
+  int generations = 0;            // ended by now
   {
     std::lock_guard<std::mutex> lock(measured_mu_);
     generations = measured_.generations;
@@ -2529,12 +2350,6 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
       w.who = move_waiters(replies, home.objective, home.first_output_shown, home.given, w.ahead);
       concurrency = measured_.concurrency;
       w.together = measured_.concurrency.take();
-      w.passes = std::exchange(measured_.passes, 0.0);
-      w.pass_rows = std::exchange(measured_.pass_rows, 0.0);
-      begun = measured_.begun;
-      begun_weight = measured_.begun_weight;
-      least_pass_rows = measured_.least_pass_rows;
-      most_pass_rows = measured_.most_pass_rows;
     }
   }
   std::optional<LayoutRounds> asked;
@@ -2577,22 +2392,19 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     measured_.decoded = std::move(decoded);
     measured_.timed = std::move(timed);
     measured_.concurrency.give_back(concurrency);
-    measured_.passes += w.passes;
-    measured_.pass_rows += w.pass_rows;
     return c;
   };
   // What was decoded settles the workload, on a copy too.
-  WorkloadCounts counts = choices_.counts;
+  RoundBlocks blocks = choices_.blocks;
   std::optional<DecodeHomeChoice::WorkloadSettled> settled;
-  if (!choices_.prepared.empty())
-    settled = settle_blocks(w, begun, begun_weight, least_pass_rows, most_pass_rows, &counts);
+  if (!choices_.prepared.empty()) settled = settle_blocks(w.mix, &blocks);
   // The sessions first: a move there prepares the layouts again for them.  None measured (no scheduler counts them:
   // the C API's generations): the layouts stay solved for one.
   if (w.together > 0 && w.together != choices_.workload.sessions) {
     const MoveTiming timing =
         weigh_sessions(home, rounds, settled ? settled->now : choices_.workload, &sessions_rental, &c);
     if (timing == MoveTiming::now) {
-      choices_.counts = std::move(counts);
+      choices_.blocks = std::move(blocks);
       choices_.prepare_due = false;
       choices_.prepare_waits_from.reset();
       if (settled) settled->prepare = Preparation::with_sessions;
@@ -2611,7 +2423,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   choices_.sessions_rental = sessions_rental;
   choices_.rentals = std::move(rentals);
   choices_.times = std::move(times);
-  choices_.counts = std::move(counts);
+  choices_.blocks = std::move(blocks);
   if (c.drafters && c.drafters->timing == MoveTiming::now) {
     enter_layout(c.drafters->to);
     c.install = choices_.prepared[size_t(choices_.entered)].prices;
@@ -2625,14 +2437,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   }
   if (settled) {
     choices_.workload = settled->now;
-    const double back =
-        pass_charge(settled->now.sessions, settled->now.first_output_weight, *rounds().speeds).back;
-    for (size_t k = 0; k < kReplyClasses; ++k)
-      if (settled->closed[k] && settled->now.prompt_rows[k] > 0)
-        settled->shed_margin[k] = double(settled->now.reply_rounds[k]) *
-                                  least_resident_saving(choices_.prepared, ReplyClass(k)) / back;
-    choices_.prepare_due |= preparation_needed(settled->was, settled->now, choices_.prepared, back);
-    if (choices_.prepare_due) settled->prepare = Preparation::now;
+    choices_.prepare_due = true;
     c.settled = std::move(settled);
   }
   prepare_where_due();
@@ -2641,58 +2446,29 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   return c;
 }
 
-std::optional<DecodeHomeChoice::WorkloadSettled> UnifiedPlanner::settle_blocks(
-    const DecodeWeighing& w, double begun, double begun_weight, int least_pass_rows, int most_pass_rows,
-    WorkloadCounts* counts) const {
+std::optional<DecodeHomeChoice::WorkloadSettled> UnifiedPlanner::settle_blocks(const DecodedMix& mix,
+                                                                               RoundBlocks* blocks) const {
   const Workload& was = choices_.workload;
-  DecodeHomeChoice::WorkloadSettled settled{.was = was};
-  WorkloadBlock& block = counts->blocks[size_t(decode_round().cls)];
-  block.rounds += round_count(w.mix);
-  block.passes += w.passes;
-  block.pass_rows += w.pass_rows;
-  counts->kinds[size_t(ReplyClass::lookup)].add({.lookup_rounds = w.mix.lookup_rounds});
+  (*blocks)[size_t(ReplyClass::lookup)].add({.lookup_rounds = mix.lookup_rounds});
   if (constexpr size_t k = size_t(ReplyClass::drafted); decode_round().cls == ReplyClass::drafted) {
-    DecodedMix drafted{.rounds = w.mix.rounds};
+    DecodedMix drafted{.rounds = mix.rounds};
     for (size_t i = 0; i < std::min(drafted.rounds.size(), choices_.scale[k].plan_rows.size()); ++i)
       if (choices_.scale[k].plan_rows[i] <= 1) drafted.rounds[i] = 0.0;  // plain decoding's
-    counts->kinds[k].add(drafted);
+    (*blocks)[k].add(drafted);
   }
-  WorkloadEvidence evidence;
+  DecodeHomeChoice::WorkloadSettled settled;
+  std::array<double, kReplyClasses> round_rows;
+  round_rows.fill(std::numeric_limits<double>::quiet_NaN());
   for (size_t k = 0; k < kReplyClasses; ++k) {
-    WorkloadBlock& b = counts->blocks[k];
-    const double rounds = b.rounds;
+    DecodedMix& block = (*blocks)[k];
+    const double rounds = round_count(block);
     if (rounds < kPriorDecodeRounds) continue;
-    settled.closed[k] = true;
     settled.rounds[k] = rounds;
-    settled.passes[k] = b.passes;
-    if (b.passes > 0.0) evidence.pass_rows[k] = b.pass_rows / b.passes;
-    double& since_pass = counts->rounds_since_pass[k];
-    since_pass += rounds;
-    if (b.passes > 0.0)
-      evidence.pass_rounds[k] = std::exchange(since_pass, 0.0) / b.passes;
-    else  // no pass yet: the rounds for one are these or more
-      evidence.pass_rounds[k] = std::max(since_pass, double(was.reply_rounds[k]));
-    b = {};
+    round_rows[k] = price_equivalent_rows(block, choices_.scale[k], 1.0 + was.round_width[k]);
+    block = {};
   }
-  for (size_t k = 0; k < kReplyClasses; ++k) {
-    DecodedMix& kind = counts->kinds[k];
-    const double rounds = round_count(kind);
-    if (rounds < kPriorDecodeRounds) continue;
-    settled.kind_rounds[k] = rounds;
-    evidence.round_rows[k] = price_equivalent_rows(kind, choices_.scale[k], 1.0 + was.round_width[k]);
-    kind = {};
-  }
-  counts->weight_rounds += round_count(w.mix);
-  if (counts->weight_rounds >= kPriorDecodeRounds) {
-    settled.replies = begun - counts->begun_at;
-    if (settled.replies > 0.0)
-      evidence.first_output_weight = (begun_weight - counts->weight_at) / settled.replies;
-    counts->weight_rounds = 0.0;
-    counts->begun_at = begun;
-    counts->weight_at = begun_weight;
-  }
-  settled.now = settle_workload(was, evidence, choices_.scale, least_pass_rows, most_pass_rows);
-  if (settled.now == was) return std::nullopt;
+  settled.now = settle_workload(was, round_rows, choices_.scale);
+  if (!preparation_needed(was, settled.now)) return std::nullopt;
   return settled;
 }
 
@@ -2700,16 +2476,12 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::fun
                                           const Workload& workload, LayoutRental* rental,
                                           DecodeHomeChoice* choice) {
   const int current = choices_.workload.sessions, together = choice->weighing.together;
-  // Both leave a prompt pass the room the layout decoding is in leaves it: the sessions are weighed, not the room,
-  // which is weighed as the layouts are prepared.
   const DecodeLayoutRound in = decode_round();
   DecodeLayoutRound measured = class_round(workload, in.cls);
   measured.sessions = together;
   PlanRequest here = home.request(), there = here;
   in.stamp(&here);
-  DecodeLayoutRound beside = measured;
-  beside.pass_room_mib = in.pass_room_mib;
-  beside.stamp(&there);
+  measured.stamp(&there);
   const int64_t post_ctx = here.work.post_ctx();
   const UnifiedPlan from = solve_decode_layout(here, post_ctx);
   UnifiedPlan to = solve_decode_layout(there, post_ctx);
@@ -2724,14 +2496,7 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::fun
   const SessionsQuote quote{.current = priced(from),
                             .measured = priced(to),
                             .move_ms = layout_move_ms(from, to, *r.speeds, r.dense_cpu ? *r.dense_cpu : no_fits)};
-  LayoutRental weighed = *rental;
-  const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, &weighed);
-  if (weighing.timing == MoveTiming::now && in.pass_room_mib > 0) {
-    measured.stamp(&there);
-    to = solve_decode_layout(there, post_ctx);
-    if (!to.ok || !to.manifest) return MoveTiming::stay;
-  }
-  *rental = weighed;
+  const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rental);
   choice->sessions = weighing;
   if (weighing.timing != MoveTiming::now) return weighing.timing;
   choices_.sessions_rental = *rental;
@@ -2777,14 +2542,11 @@ DecodeHomeChoice::LayoutsPrepared UnifiedPlanner::prepare_settled(const DecodeHo
     int twin = -1;
     for (size_t i = 0; i < fresh.size(); ++i) {
       const PreparedLayout& l = fresh[i];
-      if (l.round.cls == in.cls && l.round.pass_room_mib == in.pass_room_mib && holds_all_of(l.plan, entered) &&
-          holds_all_of(entered, l.plan))
-        twin = int(i);
+      if (l.round.cls == in.cls && holds_all_of(l.plan, entered) && holds_all_of(entered, l.plan)) twin = int(i);
     }
     std::vector<PreparedLayout> old = std::move(choices_.prepared);
     if (twin < 0) {
       PreparedLayout& stays = old[size_t(choices_.entered)];
-      quote_class_pass(&stays, entered, at, choices_.workload);
       const std::vector<DenseCpuFit> no_fits;
       const std::vector<DenseCpuFit>& fits = rounds.dense_cpu ? *rounds.dense_cpu : no_fits;
       stays.move_ms.clear();
@@ -2806,7 +2568,6 @@ DecodeHomeChoice::LayoutsPrepared UnifiedPlanner::prepare_settled(const DecodeHo
     // Priced on the layers the published expert cache serves, no plan is read again.
     for (PreparedLayout& l : choices_.prepared) {
       l.plan = {};
-      done.room_mib.push_back(l.round.pass_room_mib);
       done.classes.push_back(l.round.cls);
     }
   }
@@ -2830,174 +2591,6 @@ void UnifiedPlanner::take_next_round(const DecodeHome& home) {
       holds_all_of(next, stays))
     return;
   enter_layout(choices_.entered);
-}
-
-std::optional<UnifiedPlanner::PromptPassShape> UnifiedPlanner::prompt_pass_shape(const PlanRequest& req, int rows) {
-  PlanRequest prompt = req;
-  prompt.work.rows = rows;
-  prompt.work.is_decode_round = false;
-  PromptPassShape shape;
-  shape.rows = pass_geometry_rows(prompt, rows);
-  shape.pass_rows = std::min(shape.rows, widest_sub_pass(prompt));
-  if (prompt.work.max_ctx > 0)
-    prompt.work.pos_begin =
-        std::min(prompt.work.pos_begin, std::max<int64_t>(0, int64_t(prompt.work.max_ctx) - shape.rows));
-  // The width ranking's two geometry manifests, by its requests and slots (plan_request).
-  const auto manifest_of = [&](int n) {
-    ManifestRequest mr = make_manifest_request(prompt, n, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0, n);
-    // Where the pass is, not where the session bound is.
-    mr.pos_begin = std::max<int64_t>(prompt.work.pos_begin, 0);
-    mr.context = std::max<int64_t>(prompt.work.max_ctx, prompt.work.post_ctx());
-    return manifest_for(prompt, mr, n == 1 ? 2 : 3);
-  };
-  shape.lo = manifest_of(1);
-  shape.hi = manifest_of(shape.rows);
-  if (shape.lo->objects.empty() || shape.hi->objects.empty()) return std::nullopt;
-  const auto budgets =
-      budgets_of(prompt, HandPlanShape{shape.pass_rows, ManifestOrder::pass_by_pass, 0, shape.pass_rows});
-  if (!budgets) return std::nullopt;
-  shape.budget_bytes = min_device_budget(budgets->device_bytes, prompt.state.decode_budgets);
-  if (shape.budget_bytes == 0) return std::nullopt;
-  shape.carried_prefill_bytes = budgets->carried_prefill_bytes;
-  for (const auto& step : shape.hi->steps) {
-    for (const auto& u : step.uses) {
-      if (u.object < 0 || size_t(u.object) >= shape.hi->objects.size()) continue;
-      const ResourceObject& o = shape.hi->objects[size_t(u.object)];
-      if (!is_weight_kind(o.kind)) continue;
-      const uint64_t key = object_key_of(o);
-      const bool gathered = o.kind == ObjectKind::embed_weights && u.read_in_place_bytes > 0 &&
-                            u.read_in_place_bytes < o.bytes && !prompt.state.pageable_weight(key);
-      if (gathered) continue;
-      if (shape.read_weights.insert(key).second && prompt.state.session_resident_keys.count(key) == 0)
-        shape.read_bytes += align_pool_slot(o.bytes);
-    }
-  }
-  return shape;
-}
-
-PassRoomQuote UnifiedPlanner::quote_layout_for_pass(const UnifiedPlan& layout, const PlanRequest& at,
-                                                    const PromptPassShape& shape, const PassCharge& charge,
-                                                    int reply_rounds, int sessions) const {
-  const PassFootprint footprint =
-      pass_footprint(*shape.lo, *shape.hi, shape.rows, layout.resident_keys, held_granule_of(at.state));
-  const double low_zone = low_zone_bytes(footprint, shape.carried_prefill_bytes, shape.pass_rows, shape.pass_rows);
-  PassRoomQuote quote = quote_pass_room(layout, at.state.session_resident_keys, shape.read_weights, shape.read_bytes,
-                                        low_zone, shape.budget_bytes, charge, reply_rounds,
-                                        round_launches(sessions, layout.shape.rows, rounds_share_launch(layout)));
-  quote.pass_rows = shape.pass_rows;
-  return quote;
-}
-
-std::optional<UnifiedPlanner::PromptPassShape> UnifiedPlanner::quote_class_pass(PreparedLayout* layout,
-                                                                                const UnifiedPlan& plan,
-                                                                                const PlanRequest& req,
-                                                                                const Workload& workload) {
-  layout->pass = layout->passed_over = {};
-  layout->least_saves = std::numeric_limits<double>::infinity();
-  if (!plan.ok || !plan.manifest) return std::nullopt;
-  for (const ResidentValue& v : plan.resident_values)
-    if (v.saves > 0.0 &&
-        req.state.session_resident_keys.count(object_key_of(plan.manifest->objects[size_t(v.object)])) == 0)
-      layout->least_saves = std::min(layout->least_saves, v.saves);
-  const size_t k = size_t(layout->round.cls);
-  const int rows = workload.prompt_rows[k];
-  // A prompt the width ranking does not shape runs on the decode layout, or in the room its session keeps on it.
-  if (!req.speeds || !req.speeds->valid() ||
-      rows < least_weighed_pass_rows(req.state.min_shape_rows, req.work.bound_pass_rows))
-    return std::nullopt;
-  PlanRequest at = req;
-  layout->round.stamp(&at);
-  std::optional<PromptPassShape> shape = prompt_pass_shape(at, rows);
-  if (shape)
-    layout->pass = quote_layout_for_pass(
-        plan, at, *shape, pass_charge(workload.sessions, workload.first_output_weight, *at.speeds),
-        workload.reply_rounds[k], workload.sessions);
-  return shape;
-}
-
-double UnifiedPlanner::pass_room_end_extra_ms(const PlanRequest& req, const DecodeLayoutRound& whole,
-                                              const DecodeLayoutRound& cut, int64_t post_ctx) {
-  const int64_t end = req.work.max_ctx;
-  if (end <= post_ctx) return 0.0;
-  PlanRequest at = req;
-  if (at.kv_outside_manifest) {
-    const uint64_t now = at.kv_outside_manifest(at.work.decode_demand_end(post_ctx));
-    const uint64_t then = at.kv_outside_manifest(at.work.decode_demand_end(end));
-    PrefillBudgets& budgets = at.state.decode_budgets ? *at.state.decode_budgets : at.state.budgets;
-    const uint64_t grown = then - std::min(then, now);
-    if (budgets.device_bytes > 0)  // 0: unbounded
-      budgets.device_bytes = budgets.device_bytes > grown ? budgets.device_bytes - grown : 1;
-  }
-  whole.stamp(&at);
-  const UnifiedPlan without = solve_decode_layout(at, end, /*use_cache=*/false);
-  if (!without.ok) return 0.0;
-  // A room the budget does not hold is not taken off it (decode_home_budgets): nothing to solve beside it.
-  constexpr double kNoPlace = std::numeric_limits<double>::infinity();
-  cut.stamp(&at);
-  if (at.work.pass_room_bytes >= at.state.decode_budgets.value_or(at.state.budgets).device_bytes) return kNoPlace;
-  const UnifiedPlan with = solve_decode_layout(at, end, /*use_cache=*/false);
-  if (!with.ok || with.takes_pass_room || !fits_decode_budgets(with, at)) return kNoPlace;
-  return with.exec_ms - without.exec_ms;
-}
-
-void UnifiedPlanner::weigh_pass_room(PreparedLayout* layout, const PlanRequest& req, int64_t post_ctx,
-                                     const Workload& workload, std::optional<PromptPassShape>* shape) {
-  const UnifiedPlan& whole = layout->plan;
-  *shape = quote_class_pass(layout, whole, req, workload);
-  const int reply_rounds = workload.reply_rounds[size_t(layout->round.cls)];
-  if (!*shape || reply_rounds <= 0 || layout->pass.displaced_bytes == 0) return;
-  PlanRequest at = req;
-  layout->round.stamp(&at);
-  const PassCharge charge = pass_charge(workload.sessions, workload.first_output_weight, *at.speeds);
-
-  std::vector<PassShedItem> items;
-  for (const ResidentValue& v : whole.resident_values) {
-    const ResourceObject& o = whole.manifest->objects[size_t(v.object)];
-    const uint64_t key = object_key_of(o);
-    if (at.state.session_resident_keys.count(key) != 0) continue;
-    items.push_back({align_pool_slot(o.bytes), v.saves, (*shape)->read_weights.count(key) != 0});
-  }
-  const uint64_t past_room =
-      layout->pass.read_bytes - std::min(layout->pass.read_bytes, layout->pass.weight_room_bytes);
-  const PassShed shed =
-      pass_room_shed(std::move(items), layout->pass.displaced_bytes, past_room, charge, reply_rounds,
-                     round_launches(workload.sessions, whole.shape.rows, rounds_share_launch(whole)));
-  if (shed.bytes == 0) return;
-
-  // The room is the budget the layout leaves free and the bytes shed: the shed alone would solve the same layout
-  // wherever it leaves some free.
-  const uint64_t budget = decode_home_budgets(at).device_bytes;
-  const uint64_t need = walk_device_need(whole.walk_result);
-  const uint64_t admitted = need - std::min(need, whole.lent_graph_bytes);
-  const uint64_t keep = admitted - std::min(admitted, shed.bytes);
-  const uint64_t granule = effective_pool_granule(at.state);
-  const uint64_t room = ceil_granules(budget - std::min(budget, keep), granule) * granule;
-  const uint64_t room_mib = ceil_granules(room, kPassRoomUnitBytes);
-  if (room_mib == 0 || room_mib > UINT16_MAX || room_mib * kPassRoomUnitBytes >= budget) return;
-  DecodeLayoutRound cut = layout->round;
-  cut.pass_room_mib = uint16_t(room_mib);
-  PlanRequest there = at;
-  cut.stamp(&there);
-  UnifiedPlan solved = solve_decode_layout(there, post_ctx);
-  if (!solved.ok || !solved.manifest || solved.takes_pass_room || solved.layout_hash == whole.layout_hash) return;
-  PassRoomQuote quote = quote_layout_for_pass(solved, there, **shape, charge, reply_rounds, workload.sessions);
-  // The room stays as the context fills: a round costs the dearer of its two ends, the far one priced only for a cut
-  // that pays at this one.
-  if (quote.reply_ms < layout->pass.reply_ms) {
-    const double round_ms = dearer_position_ms(
-        solved.exec_ms, whole.exec_ms, pass_room_end_extra_ms(at, layout->round, cut, post_ctx));
-    quote.reply_ms += double(reply_rounds) *
-                      double(round_launches(workload.sessions, solved.shape.rows, rounds_share_launch(solved))) *
-                      (round_ms - solved.exec_ms);
-  }
-  if (quote.reply_ms < layout->pass.reply_ms) {
-    layout->passed_over = layout->pass;
-    layout->round = cut;
-    layout->plan = std::move(solved);
-    layout->pass = quote;
-  } else {
-    layout->passed_over = quote;
-  }
 }
 
 std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanRequest& req, int64_t post_ctx,
@@ -3027,21 +2620,10 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
     if (UnifiedPlan solved = solve_decode_layout(there, post_ctx); solved.ok)
       layouts.push_back({.round = round, .plan = std::move(solved)});
   }
-  std::vector<std::optional<PromptPassShape>> shapes(layouts.size());
-  for (size_t i = 0; i < layouts.size(); ++i) weigh_pass_room(&layouts[i], req, post_ctx, workload, &shapes[i]);
-  const auto served_by = [&](size_t i, const PreparedLayout& one) {
-    PassRoomQuote for_other;
-    if (shapes[i])
-      for_other = quote_layout_for_pass(one.plan, req, *shapes[i],
-                                        pass_charge(workload.sessions, workload.first_output_weight, *req.speeds), 0,
-                                        workload.sessions);
-    return serves_alone(one, for_other, layouts[i]);
-  };
   for (size_t i = layouts.size() - 1; i > 0; --i)
     for (size_t j = 0; j < layouts.size(); ++j) {
-      if (j == i || !served_by(i, layouts[j])) continue;
+      if (j == i || !holds_all_of(layouts[j].plan, layouts[i].plan)) continue;
       layouts.erase(layouts.begin() + std::ptrdiff_t(i));
-      shapes.erase(shapes.begin() + std::ptrdiff_t(i));
       break;
     }
   // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
