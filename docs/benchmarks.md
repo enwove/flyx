@@ -71,7 +71,11 @@ The same request, its source text cut to 260,000 of this model's tokens.
 | RTX 5090 (32 GB) | **8 s, 731 tok/s** | **8 s, 731 tok/s** | 38 s, 153 tok/s | 13 s, 431 tok/s | 8 s, 860 tok/s |
 | RTX 4090 (24 GB) | **21 s, 402 tok/s** | **21 s, 402 tok/s** | 65 s, 99 tok/s | - | - |
 | RTX 3090 (24 GB) | **44 s, 260 tok/s** | **44 s, 260 tok/s** | 90 s, 82 tok/s | - | - |
-| RTX 5080 (16 GB) | **23 s, 241 tok/s** | **23 s, 241 tok/s** | 63 s, 92 tok/s | - | **22 s, 204 tok/s** |
+| RTX 5080 (16 GB) | **23 s, 320 tok/s** | **23 s, 320 tok/s** | 63 s, 92 tok/s | - | **22 s, 204 tok/s** |
+
+The RTX 5080's flyx and Basalt cells come from two machines: the whole request took flyx 24.6 s on one with 14 CPUs,
+and Basalt 24.8 s on one with 24. Basalt computes some of the experts on the CPU, so its decode speed depends on the
+CPU: on the machine with 14 it took 27.4 s (23 s, 110 tok/s).
 
 <details>
 <summary>The llama.cpp, SGLang and Basalt commands</summary>
@@ -343,7 +347,8 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 Rented Linux machines with one GPU each, one request at a time, 27 December 2026. For each GPU, flyx, llama.cpp, Basalt
 and SGLang's Gemma 4 on the RTX 4090 and RTX 3090 ran on the one machine below; SGLang's other cells ran on other
 machines of the same GPU, from 21 to 25 December. Mistral 5 Nano's cells, all three engines', are from 28 December, on
-machines of their own. Every answer was checked for the code hidden in the middle of the prompt.
+machines of their own, and so is flyx's Qwen4-35B-A3B cell on the RTX 5080, on the RTX 5080 machine of Mistral 5 Nano.
+Every answer was checked for the code hidden in the middle of the prompt.
 
 | GPU | Driver | Power limit | CPU (its container's CPU quota, rounded up) |
 |---|---|---:|---|
@@ -356,10 +361,10 @@ machines of their own. Every answer was checked for the code hidden in the middl
 | RTX 5080, Mistral 5 Nano | 580.65.06 | 325 W | AMD Ryzen Threadripper PRO 5955WX (14) |
 
 - **flyx**: built as its release package is, with CUDA 13.5.79, from the branch that main took as `0b1d1c253`, before
-  its last rebase; Mistral 5 Nano's cells from `a272afc09`, each the median of three runs, as Basalt's there are
-  (llama.cpp's: the mean of two). The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090,
-  RTX 3090 and RTX 5080 and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their
-  MTP layers).
+  its last rebase; Qwen4-35B-A3B on the RTX 5080 from `09f806b28`, the median of six runs, three at each level;
+  Mistral 5 Nano's cells from `a272afc09`, each the median of three runs, as Basalt's there are (llama.cpp's: the mean
+  of two). The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090 and RTX 5080
+  and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
 - **llama.cpp**: commit `a7309679f`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
   above.
 - **SGLang**: Gemma 4 on the RTX 4090 and RTX 3090 with main at `ee997eeec2`; the other cells with v1.0.1, its Docker
