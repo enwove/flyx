@@ -174,8 +174,17 @@ bool ResidentWeights::populate(int tid, const uint8_t* host_ptr, bool host_gpu_a
 }
 
 void ResidentWeights::copy_pageable() {
-  for (const Pageable& p : pageable_) {
+  for (; queued_ < pageable_.size(); ++queued_) {
+    const Pageable& p = pageable_[queued_];
     (void)pub_.lanes.h2d([&](cudaStream_t s) { copy_resident_object(pub_.rt, p.tid, p.host_ptr, p.bytes, false, s); });
+  }
+}
+
+ResidentWeights::~ResidentWeights() {
+  for (; queued_ < pageable_.size(); ++queued_) {
+    const int tid = pageable_[queued_].tid;
+    pub_.rt.forget_contents(tid);
+    pub_.st.resident_populated.erase(tid);
   }
 }
 

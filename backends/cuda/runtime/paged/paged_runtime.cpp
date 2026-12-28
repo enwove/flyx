@@ -687,6 +687,12 @@ void PagedRuntime::mark_runtime_populated(int tid, size_t bytes) {
   }
 }
 
+void PagedRuntime::forget_contents(int tid) noexcept {
+  unsettle();
+  erase_pool_valid_tid(tid);
+  runtime_populated_.erase(tid);
+}
+
 std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights() const {
   std::vector<PoolSlot> out;
   if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;

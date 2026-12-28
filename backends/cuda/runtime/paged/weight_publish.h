@@ -50,6 +50,11 @@ struct WeightPublish {
 class ResidentWeights {
  public:
   explicit ResidentWeights(WeightPublish& pub) : pub_(pub) {}
+  // A bind that throws leaves the weights whose copies were not queued out of what the device holds: the next publish
+  // copies them.
+  ~ResidentWeights();
+  ResidentWeights(const ResidentWeights&) = delete;
+  ResidentWeights& operator=(const ResidentWeights&) = delete;
 
   // Whether the plan keeps `tid` on the device; its bytes are there, or queued to go, on return.
   bool populate(int tid, const uint8_t* host_ptr, bool host_gpu_accessible);
@@ -71,7 +76,8 @@ class ResidentWeights {
   bool holds(int tid, const ObjectRecord& rec);
 
   WeightPublish& pub_;
-  std::vector<Pageable> pageable_;
+  std::vector<Pageable> pageable_;  // counted as on the device from populate() on
+  size_t queued_ = 0;               // the first of them, whose copies are queued
   std::vector<int> release_;
   size_t copied_bytes_ = 0, pageable_bytes_ = 0;
 };
