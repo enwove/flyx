@@ -26,11 +26,16 @@
 //   * rounds and lookup widths past the prices add no time; mixes add, their timed wall time too.
 //   plan::LayoutTimes, what a layout's replies took against its prices:
 //   * nothing timed: the factor 1, rates as priced; an untimed note changes nothing;
-//   * until both have run, the one observed factor scales both layouts without changing their order;
-//   * the factor is all the replies' time over all their rounds' prices (plan::rounds_ms);
+//   * the factor is all the replies' time over what the layout's prices say their rounds take (plan::rounds_ms), so a
+//     layout one reply was timed in is rated at the tokens of that reply's rounds over their time;
+//   * the token a reply's prompt gave is in neither: replies of two tokens that took what they are priced at leave the
+//     factor at 1, and decoding moves to a faster layout;
+//   * a round that verified none of the block it drafted counts at its own price, not its plan's;
 //   * a layout priced faster whose replies took longer than priced is rated below one whose replies kept to its
 //     prices, and decoding stays there.
 #include <cmath>
+#include <cstdint>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -39,11 +44,19 @@
 
 using flyx::plan::DecodeConcurrency;
 using flyx::plan::DecodedMix;
+using flyx::plan::layout_chain;
+using flyx::plan::LayoutChoice;
 using flyx::plan::LayoutRental;
+using flyx::plan::LayoutRoundPrices;
+using flyx::plan::LayoutRounds;
 using flyx::plan::LayoutTimes;
+using flyx::plan::mixed_ms;
 using flyx::plan::mixed_rate;
 using flyx::plan::MoveTiming;
+using flyx::plan::plan_rounds_ms;
 using flyx::plan::rounds_ms;
+using flyx::plan::PreparedLayout;
+using flyx::plan::weigh_prepared_layouts;
 using flyx::test::check;
 
 namespace {
@@ -169,9 +182,9 @@ void mix_prices_its_rounds_at_each_layout() {
   // drafts 86.9 or 87.1; with them read from host memory, 41.3 and 173.4, 48.6 and 50.1.  Chains: the held layout's
   // 44 tokens/s, the other's plain decoding's 24.
   const double held_chain = 0.044, read_chain = 1.0 / 41.3;
-  const std::vector<double> held_rounds = {73.2, 89.1}, read_rounds = {41.3, 173.4};
-  const std::vector<double> held_lookup = {86.9, 87.1}, read_lookup = {48.6, 50.1};
-  check(mixed_rate({}, held_chain, held_rounds, held_lookup, 1) == held_chain, "nothing decoded: the chain's rate");
+  const LayoutRoundPrices held_prices{.ms = {73.2, 89.1}, .lookup_ms = {86.9, 87.1}};
+  const LayoutRoundPrices read_prices{.ms = {41.3, 173.4}, .lookup_ms = {48.6, 50.1}};
+  check(mixed_rate({}, held_chain, held_prices, 1) == held_chain, "nothing decoded: the chain's rate");
   // Eight summaries copied from their documents: 1127 tokens, 849 of them from 56 lookup rounds of 15 drafts, 270
   // from 17 rounds of 15 drafts that kept nearly all of them, a reply's first from its prompt.
   DecodedMix summary;
@@ -180,8 +193,8 @@ void mix_prices_its_rounds_at_each_layout() {
   summary.lookup_rounds = {0.0, 56.0};
   summary.round_tokens = 270.0;
   summary.rounds = {0.0, 17.0};
-  const double held = mixed_rate(summary, held_chain, held_rounds, held_lookup, 1);
-  const double read = mixed_rate(summary, read_chain, read_rounds, read_lookup, 1);
+  const double held = mixed_rate(summary, held_chain, held_prices, 1);
+  const double read = mixed_rate(summary, read_chain, read_prices, 1);
   check(std::abs(held - 1127.0 / (56.0 * 87.1 + 17.0 * 89.1 + 8.0 / held_chain)) < 1e-12,
         "each round at the layout's price of it, the tokens no round gave at the chain's");
   check(read > held, "summaries decode faster with more of the target on the device");
@@ -190,13 +203,13 @@ void mix_prices_its_rounds_at_each_layout() {
   chat.tokens = 1036.0;
   chat.round_tokens = 1028.0;
   chat.rounds = {0.0, 250.0};
-  check(mixed_rate(chat, held_chain, held_rounds, held_lookup, 1) >
-            mixed_rate(chat, read_chain, read_rounds, read_lookup, 1),
+  check(mixed_rate(chat, held_chain, held_prices, 1) >
+            mixed_rate(chat, read_chain, read_prices, 1),
         "chat decodes faster with the drafter's weights held");
   DecodedMix rounds_only = chat;
   rounds_only.tokens = rounds_only.round_tokens;
-  check(mixed_rate(rounds_only, held_chain, held_rounds, held_lookup, 1) ==
-            mixed_rate(rounds_only, 0.5 * held_chain, held_rounds, held_lookup, 1),
+  check(mixed_rate(rounds_only, held_chain, held_prices, 1) ==
+            mixed_rate(rounds_only, 0.5 * held_chain, held_prices, 1),
         "every token from rounds that are the layout's best: the chain prices none");
   // The same chats where the drafter's weights are read from host memory, whose chooser drafts none there: 1028 plain
   // rounds.  At the held layout's price of a plain round (73.2 ms a token against 41.3) the held layout would trail
@@ -205,21 +218,21 @@ void mix_prices_its_rounds_at_each_layout() {
   plain_chat.tokens = 1036.0;
   plain_chat.round_tokens = 1028.0;
   plain_chat.rounds = {1028.0, 0.0};
-  const double held_plain = mixed_rate(plain_chat, held_chain, held_rounds, held_lookup, 1);
-  const double read_plain = mixed_rate(plain_chat, read_chain, read_rounds, read_lookup, 1);
+  const double held_plain = mixed_rate(plain_chat, held_chain, held_prices, 1);
+  const double read_plain = mixed_rate(plain_chat, read_chain, read_prices, 1);
   check(std::abs(held_plain - held_chain) < 1e-12, "rounds the layout's best round beats: their tokens at its chain");
   check(held_plain > read_plain, "a chat decoded by plain rounds with the drafter in host memory leads with it held");
   LayoutRental back;
   check(moves(back.leave(plain_chat.tokens, read_plain, held_plain, 151.4, 112.0)), "and decoding moves back there");
   // Two sessions whose rounds share a launch as cheaply as one session's: each one's round is half of the pair's and
   // the chain gives twice the tokens, so the pair decodes the mix twice as fast.
-  check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_rounds, held_lookup, 2) - 2.0 * held) < 1e-12,
+  check(std::abs(mixed_rate(summary, 2.0 * held_chain, held_prices, 2) - 2.0 * held) < 1e-12,
         "two sessions in one launch: twice one session's tokens a millisecond");
   // Rounds and lookup widths the prices do not cover add no time; their tokens are still the mix's.
   DecodedMix wider = summary;
   wider.lookup_rounds.push_back(5.0);
   wider.rounds.push_back(5.0);
-  check(mixed_rate(wider, held_chain, held_rounds, held_lookup, 1) == held, "rounds past the prices: no time added");
+  check(mixed_rate(wider, held_chain, held_prices, 1) == held, "rounds past the prices: no time added");
   DecodedMix more = chat;
   chat.ms = 18496.0;
   more.add(summary);
@@ -229,25 +242,12 @@ void mix_prices_its_rounds_at_each_layout() {
         "mixes add, their timed wall time too");
 }
 
-void one_timed_layout_keeps_the_prices_comparable() {
-  LayoutTimes held, read;
-  held.note(20.0, 10.0);
-  check(read.factor(held) == 2.0 && held.factor(read) == 2.0, "the untimed layout shares the observed slowdown");
-  LayoutRental r;
-  check(!r.leave(100.0, 0.10 / held.factor(read), 0.09 / read.factor(held), 1.0),
-        "a slower layout does not win just because it has not decoded yet");
-  check(r.leave(100.0, 0.10 / held.factor(read), 0.12 / read.factor(held), 300.0),
-        "a faster layout can still earn a move at the observed cost per token");
-  read.note(12.0, 10.0);
-  check(read.factor(held) == 1.2 && held.factor(read) == 2.0, "each factor counts only that layout's own samples");
-}
-
 void times_weigh_each_layout_at_what_its_replies_took() {
   // The same layouts' prices (mix_prices_its_rounds_at_each_layout), and a summary as each decoded it alone: 2 rounds
   // of 15 drafts and 7 lookup rounds of 15, 128 tokens, in 730 ms with the drafter's weights held and in 796 ms with
   // them in host memory, where its first rounds ran beside the host's other work while 5 MLPs ran on its CPU.
-  const std::vector<double> held_rounds = {73.2, 89.1}, read_rounds = {41.3, 173.4};
-  const std::vector<double> held_lookup = {86.9, 87.1}, read_lookup = {48.6, 50.1};
+  const LayoutRoundPrices held_prices{.ms = {73.2, 89.1}, .lookup_ms = {86.9, 87.1}};
+  const LayoutRoundPrices read_prices{.ms = {41.3, 173.4}, .lookup_ms = {48.6, 50.1}};
   const double held_chain = 0.044, read_chain = 1.0 / 41.3;
   DecodedMix reply;
   reply.tokens = 128.0;
@@ -255,28 +255,136 @@ void times_weigh_each_layout_at_what_its_replies_took() {
   reply.lookup_rounds = {0.0, 7.0};
   reply.round_tokens = 29.0;
   reply.rounds = {0.0, 2.0};
-  const double held_priced = rounds_ms(reply, held_rounds, held_lookup, 1);
-  const double read_priced = rounds_ms(reply, read_rounds, read_lookup, 1);
+  const double held_priced = rounds_ms(reply, held_chain, held_prices, 1);
+  const double read_priced = rounds_ms(reply, read_chain, read_prices, 1);
   check(std::abs(held_priced - (7.0 * 87.1 + 2.0 * 89.1)) < 1e-9 &&
             std::abs(read_priced - (7.0 * 50.1 + 2.0 * 173.4)) < 1e-9,
         "a mix's rounds at the layout's prices of them");
+  check(std::abs(mixed_ms(reply, held_chain, held_prices, 1) - (held_priced + 1.0 / 0.044)) < 1e-9 &&
+            std::abs(mixed_ms(reply, read_chain, read_prices, 1) - (read_priced + 41.3)) < 1e-9,
+        "and the token no round gave at its chain's");
+  check(mixed_ms({}, held_chain, held_prices, 1) == 0.0 && mixed_ms(reply, 0.0, held_prices, 1) == 0.0 &&
+            rounds_ms({}, held_chain, held_prices, 1) == 0.0 && rounds_ms(reply, 0.0, held_prices, 1) == 0.0,
+        "no tokens, or no chain rated: no time");
   LayoutTimes held, read;
-  check(held.factor(read) == 1.0 && read.factor(held) == 1.0, "nothing timed: the rate as priced");
+  check(held.factor() == 1.0 && held.rate(0.16) == 0.16, "nothing timed: the rate as priced");
   held.note(0.0, held_priced);
   held.note(730.0, 0.0);
-  check(held.factor(read) == 1.0, "an untimed note changes nothing");
+  check(held.factor() == 1.0, "an untimed note changes nothing");
   held.note(730.0, held_priced);
   read.note(796.0, read_priced);
   held.note(1460.0, 2.0 * held_priced);
-  check(std::abs(held.factor(read) - 2190.0 / (3.0 * held_priced)) < 1e-12, "the replies' time over their rounds' prices");
-  const double held_rate = mixed_rate(reply, held_chain, held_rounds, held_lookup, 1);
-  const double read_rate = mixed_rate(reply, read_chain, read_rounds, read_lookup, 1);
-  const double held_timed = held_rate / held.factor(read), read_timed = read_rate / read.factor(held);
-  check(read_rate > held_rate && read_timed < held_timed,
+  check(std::abs(held.factor() - 2190.0 / (3.0 * held_priced)) < 1e-12, "the replies' time over their rounds' prices");
+  const double held_rate = mixed_rate(reply, held_chain, held_prices, 1);
+  const double read_rate = mixed_rate(reply, read_chain, read_prices, 1);
+  check(read_rate > held_rate && read.rate(read_rate) < held.rate(held_rate),
         "priced faster, timed slower: the layout whose replies kept to its prices leads");
+  DecodedMix its_rounds = reply;
+  its_rounds.tokens = 127.0;
+  check(std::abs(read.rate(mixed_rate(its_rounds, read_chain, read_prices, 1)) - 127.0 / 796.0) < 1e-12,
+        "one reply timed: the layout's rate for its rounds is what they took");
   LayoutRental r;
   check(!moves(r.leave(128.0, held.rate(held_rate), read.rate(read_rate), 122.6, 112.0)) && r.lost_ms() == 0.0,
         "decoding stays where the replies were faster");
+}
+
+// A drafter whose chains cost 31 ms for 7 drafts and 40 for 15, drafting a block whose rounds then verify none of it:
+// each costs plain decoding's round and the block, and gives a token.
+const LayoutRoundPrices kBlockPrices{.ms = {4.40, 31.0, 40.0}, .lookup_ms = {}, .stop_ms = {4.40, 4.43, 4.46}};
+LayoutRounds block_rounds() {
+  LayoutRounds rounds;
+  rounds.plans = {{}, {.width = 7, .drafter = 0, .tokens = 4.0}, {.width = 15, .drafter = 0, .tokens = 4.0}};
+  return rounds;
+}
+
+void rounds_that_verified_nothing() {
+  PreparedLayout in, other;
+  in.prices = in.together = other.prices = other.together = kBlockPrices;
+  in.move_ms = other.move_ms = {0.0, 0.0};
+  const auto factor_of = [&](const DecodedMix& timed) {
+    std::vector<LayoutTimes> times(2);
+    std::vector<LayoutRental> rentals(2);
+    return weigh_prepared_layouts({in, other}, 0, 1.0, {.mix = timed, .timed = timed}, block_rounds(), &times, &rentals)
+        .factor;
+  };
+  // 10 rounds that kept all 7 drafts and 40 that stopped: 10 x 31 + 40 x 4.43 ms, less than the 528 their 120 tokens
+  // take by plain rounds.
+  const DecodedMix mixed{
+      .tokens = 120.0, .round_tokens = 120.0, .ms = 487.2, .rounds = {0.0, 10.0}, .stopped = {0.0, 40.0}};
+  check(std::abs(factor_of(mixed) - 1.0) < 1e-12, "rounds that verified nothing are priced as such, not at the plan's "
+                                                  "31 ms (" + std::to_string(factor_of(mixed)) + "x)");
+  check(std::abs(rounds_ms(mixed, 1.0 / 4.40, kBlockPrices, 1) - 487.2) < 1e-9 &&
+            std::abs(rounds_ms(mixed, 1.0 / 4.40, kBlockPrices, 2) - 243.6) < 1e-9,
+        "each kind at its own price, two sessions' rounds together a half each");
+  // 40 rounds of 4.5 ms that stopped, and nothing else: a token each, which plain rounds of 4.40 ms give for less.
+  const DecodedMix stopped{.tokens = 40.0, .round_tokens = 40.0, .ms = 180.0, .stopped = {0.0, 40.0}};
+  check(std::abs(factor_of(stopped) - 4.5 / 4.40) < 1e-12, "such rounds alone: no dearer than plain rounds");
+  DecodedMix twice = mixed;
+  twice.add(stopped);
+  check(twice.stopped == std::vector<double>{0.0, 80.0} && twice.rounds == mixed.rounds, "mixes add these rounds too");
+}
+
+// Replies of two tokens, the prompt's and a plain round's, in a layout whose rounds take the 5 ms they are priced at,
+// beside one of 4 ms: each loses 2 ms, and the second pays for a move of 3.
+void short_replies_leave_exact_prices_alone() {
+  PreparedLayout in, faster;
+  in.prices = in.together = {.ms = {5.0}, .lookup_ms = {}, .stop_ms = {5.0}};
+  faster.prices = faster.together = {.ms = {4.0}, .lookup_ms = {}, .stop_ms = {4.0}};
+  in.move_ms = faster.move_ms = {3.0, 3.0};
+  LayoutRounds rounds;
+  rounds.plans = {{}};
+  const DecodedMix reply{.tokens = 2.0, .round_tokens = 1.0, .ms = 5.0, .rounds = {1.0}};
+  std::vector<LayoutTimes> times(2);
+  std::vector<LayoutRental> rentals(2);
+  const auto weigh = [&] {
+    return weigh_prepared_layouts({in, faster}, 0, 0.0, {.mix = reply, .timed = reply}, rounds, &times, &rentals);
+  };
+  const LayoutChoice first = weigh(), second = weigh();
+  check(first.factor == 1.0 && second.factor == 1.0,
+        "the prompt's token is not held against the rounds' time (" + std::to_string(first.factor) + "x)");
+  check(first.timing == MoveTiming::stay && std::abs(first.lost_ms - 2.0) < 1e-9 && moves(second.timing) &&
+            second.to == 1,
+        "short replies: decoding moves to the faster layout");
+}
+
+// Random replies, each decoded alone in a layout whose prices are random: once one is timed, that layout is rated at
+// its rounds' tokens over the time they took, whichever of its rounds the chain's rate caps.
+void one_timed_reply_rates_its_layout() {
+  std::mt19937_64 rng(20261228);
+  const auto in = [&](double lo, double hi) { return lo + (hi - lo) * (double(rng() >> 11) * 0x1.0p-53); };
+  const auto count = [&](int most) { return double(rng() % uint64_t(most + 1)); };
+  int wrong = 0, capped = 0;
+  for (int n = 0; n < 4000; ++n) {
+    LayoutRounds rounds = block_rounds();
+    for (size_t i = 1; i < rounds.plans.size(); ++i) rounds.plans[i].tokens = in(1.0, 4.0);
+    std::vector<PreparedLayout> layouts(2);
+    for (PreparedLayout& l : layouts) {
+      l.prices = {.ms = {in(5.0, 80.0), in(5.0, 200.0), in(5.0, 200.0)}, .lookup_ms = {in(5.0, 200.0)}};
+      l.prices.stop_ms = {l.prices.ms[0], in(5.0, 90.0), in(5.0, 90.0)};
+      l.together = l.prices;
+      l.move_ms = {1e9, 1e9};
+    }
+    DecodedMix reply{.lookup_rounds = {count(8)},
+                     .rounds = {count(20), count(20), count(20)},
+                     .stopped = {0.0, count(20), count(20)}};
+    reply.lookup_tokens = reply.lookup_rounds[0] * in(1.0, 16.0);
+    reply.round_tokens = reply.rounds[0] + reply.stopped[1] + reply.stopped[2] +
+                         (reply.rounds[1] + reply.rounds[2]) * in(1.0, 16.0);
+    reply.tokens = reply.lookup_tokens + reply.round_tokens;
+    reply.ms = in(1.0, 60.0) * reply.tokens;
+    DecodedMix with_first = reply;  // the prompt's token beside them, which the time leaves out
+    with_first.tokens += 1.0;
+    const LayoutRoundPrices& entered = layouts[0].prices;
+    capped += reply.round_tokens / layout_chain(rounds, entered) < plan_rounds_ms(reply, entered, 1);
+    std::vector<LayoutTimes> times(2);
+    std::vector<LayoutRental> rentals(2);
+    const LayoutChoice c =
+        weigh_prepared_layouts(layouts, 0, 0.0, {.mix = reply, .timed = with_first}, rounds, &times, &rentals);
+    wrong += !(std::abs(c.rate * reply.ms / reply.tokens - 1.0) < 1e-12);
+  }
+  check(wrong == 0 && capped > 400 && capped < 3600,
+        "one reply timed: the layout's rate is what its rounds took, " + std::to_string(wrong) + " of 4000 unlike it, " +
+            std::to_string(capped) + " capped");
 }
 
 }  // namespace
@@ -293,7 +401,9 @@ int main() {
   concurrency_alone_and_none();
   concurrency_weighs_time_and_skips_idle();
   mix_prices_its_rounds_at_each_layout();
-  one_timed_layout_keeps_the_prices_comparable();
   times_weigh_each_layout_at_what_its_replies_took();
+  rounds_that_verified_nothing();
+  short_replies_leave_exact_prices_alone();
+  one_timed_reply_rates_its_layout();
   return flyx::test::finish("layout_rental_test");
 }

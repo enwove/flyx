@@ -396,6 +396,7 @@ class Generation {
   void count_round(const ReadRound& read);
   void tell_chooser(const ReadRound& read, bool costs_learned);
   void check_home();
+  long chain_plan(int drafter, int drafts) const;
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
   // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
@@ -492,8 +493,8 @@ class Generation {
                                    // restore point in place of its end (-1: none; Session::round_tail)
   // reply
   int emitted_ = 0;                // tokens counted against max_new
-  // The rounds by round plan and the lookup rounds by width, with their tokens and the rounds' wall time; emitted_ at
-  // the end (UnifiedPlanner::generation_decoded).
+  // The rounds by round plan, those that verified none of their block apart, and the lookup rounds by width, with their
+  // tokens and the rounds' wall time; emitted_ at the end (UnifiedPlanner::generation_decoded).
   plan::DecodedMix decoded_;
   // What of it was decoded before the last layout move between the rounds (none: no move).
   plan::DecodedMix timed_from_;

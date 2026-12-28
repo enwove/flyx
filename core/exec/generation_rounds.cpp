@@ -289,17 +289,21 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   return true;
 }
 
+long Generation::chain_plan(int drafter, int drafts) const {
+  const auto& ws = e_->widths();
+  const auto& ds = e_->round_drafters();
+  const auto& tr = e_->round_trees();
+  for (size_t i = 0; i < ws.size(); ++i)
+    if (ds[i] == drafter && ws[i] == drafts && !tr[i]) return long(i);
+  return -1;
+}
+
 // The plan whose work a round's result is: its own; an adaptive round's, its drafter's chain of the drafts it verified
 // (-1: none such, or none verified: a block drafter's stop at checkpoint 0 paid its block as well as plain decoding's
 // round, so it teaches neither plan's cost).
 long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) const {
   if (!was.adaptive) return long(was.index);
-  const auto& ws = e_->widths();
-  const auto& ds = e_->round_drafters();
-  const auto& tr = e_->round_trees();
-  for (size_t i = 0; r.n_drafts > 0 && i < ws.size(); ++i)
-    if (ds[i] == was.drafter && ws[i] == r.n_drafts && !tr[i]) return long(i);
-  return -1;
+  return r.n_drafts > 0 ? chain_plan(was.drafter, r.n_drafts) : -1;
 }
 
 void Generation::note_shown() {
@@ -499,7 +503,8 @@ void Generation::count_round(const ReadRound& read) {
   const size_t ran = read.ran >= 0 ? size_t(read.ran) : was.index;
   count(&result_.round_choices, ran, 1);
   count(&result_.round_accepted, ran, r.n_accepted);
-  count(&decoded_.rounds, ran, 1.0);
+  if (was.adaptive && r.n_drafts <= 0) count(&decoded_.stopped, size_t(chain_plan(was.drafter, was.width)), 1.0);
+  else count(&decoded_.rounds, ran, 1.0);
   decoded_.round_tokens += r.n_tokens;
 }
 

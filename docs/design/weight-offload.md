@@ -315,20 +315,22 @@ Which is fastest depends on the text: a chat reply accepts a few drafts a round,
 accepts many. Each layout is rated by the tokens a millisecond it would decode what was decoded (`plan::layout_rate`,
 `plan::mixed_rate`): its rounds priced on that placement (`plan::price_drafter_reads` beside
 `plan::price_decode_round`), the rounds the sessions ran at its prices of them (lookup rounds by width, the others by
-round plan: what a round's drafts kept is in the tokens it gave), and the tokens no round gave (a reply's first) at its
-best round's rate, a chain's tokens by the acceptance the engine's sessions saw (`SpecController::layout_tokens`), as
-the load rates them before anything is decoded. The rounds the sessions ran cost a layout no more than its best round
-would take for their tokens: its chooser takes that round, so a chat decoded by plain rounds where the drafter reads
-host memory rates the held layout at its drafted rounds, not at those plain ones, and a chat drafted in the held layout
-rates the plain one at its plain rounds. Before the load publishes one, each is priced on the layers its solve gave the
-[expert cache](#decode-expert-cache) (`UnifiedPlan::expert_cache_layers`); once it publishes one, all are priced again
-on the layers whose caches went live, so what they differ by is where the weights are and what runs them. A summary
-copied from its document is mostly lookup rounds of many drafts and drafted rounds that keep nearly all of theirs, which
-a layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090
-kept to 15.1 GB: a round of 15 lookup drafts 32 ms with the drafter's weights in host memory, 43 ms with them held). A
-chat reply is fastest by the drafter where the device holds its weights and enough of the model, and by plain rounds in
-their own layout where it does not, so that decoding whose drafts give little has the layout it would have without a
-drafter. A reply whose text differs from the last one's decodes in that one's layout until a move pays.
+round plan: what a round's drafts kept is in the tokens it gave; one that stopped with none of its drafter's block
+verified at the target's one row and the block, not at the plan's rows), and the tokens no round gave (a reply's first)
+at its best round's rate, a chain's tokens by the acceptance the engine's sessions saw
+(`SpecController::layout_tokens`), as the load rates them before anything is decoded. The rounds the sessions ran cost a
+layout no more than its best round would take for their tokens: its chooser takes that round, so a chat decoded by plain
+rounds where the drafter reads host memory rates the held layout at its drafted rounds, not at those plain ones, and a
+chat drafted in the held layout rates the plain one at its plain rounds. Before the load publishes one, each is priced
+on the layers its solve gave the [expert cache](#decode-expert-cache) (`UnifiedPlan::expert_cache_layers`); once it
+publishes one, all are priced again on the layers whose caches went live, so what they differ by is where the weights
+are and what runs them. A summary copied from its document is mostly lookup rounds of many drafts and drafted rounds
+that keep nearly all of theirs, which a layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5
+30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts 32 ms with the drafter's weights in
+host memory, 43 ms with them held). A chat reply is fastest by the drafter where the device holds its weights and enough
+of the model, and by plain rounds in their own layout where it does not, so that decoding whose drafts give little has
+the layout it would have without a drafter. A reply whose text differs from the last one's decodes in that one's layout
+until a move pays.
 
 The planner prepares them (`UnifiedPlanner::prepare_decode_layouts`: the others solved at the same context, all priced,
 each with its moves to the others) where the load decides where the weights go and again once they lie there (the
@@ -359,17 +361,18 @@ first output is shown and it decodes alone (`Generation::note_shown`), and leave
 ends before that. The wait is a rental too: once decoding has lost, since the move first waited, what waiting saves, a
 move that pays at that output's weight waits no more (`LayoutRental::leave`), so replies that end with their first
 output, a tool call shown whole, do not keep it waiting without end. Each layout is rated at its prices scaled by what
-the replies decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation
-began or ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too; of a reply that
-moved, the rounds since): the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU
-beside the host's other work), so a layout priced faster whose replies take longer is rated at what they took. Like
-renting skis before buying: weighed after every token, this would spend at most twice what the better of never moving
-and moving at once would have spent, however long the other layout leads; weighed only where a move can happen, the
-tokens until the next weighing are lost or saved whole, so each weighing counts them, and keeps that bound as far as
-their count holds. A move names the new layout's round prices, which the engine installs, so the chooser and the
-scheduler's batches start from that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU
-takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the
-longer of the two (the repacks after the CPU's bounce of the pageable copies).
+the rounds of the replies decoded in it took against them, the milliseconds its rate counts for those rounds
+(`plan::LayoutTimes`, `plan::rounds_ms`: a reply's rounds' wall time where no other generation began or ended and the
+layout stayed, all its rounds, those the chooser's clock leaves untimed too; of a reply that moved, the rounds since):
+the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other
+work), so a layout priced faster whose replies take longer is rated at what they took. Like renting skis before buying:
+weighed after every token, this would spend at most twice what the better of never moving and moving at once would have
+spent, however long the other layout leads; weighed only where a move can happen, the tokens until the next weighing are
+lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds. A move names the
+new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start from that
+layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
+(`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the longer of
+the two (the repacks after the CPU's bounce of the pageable copies).
 
 ## Per-request plans
 

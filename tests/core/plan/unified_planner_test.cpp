@@ -25,8 +25,9 @@
 //     round, a block drafter's and a sequential drafter's, lookup rounds, the waiting context weights by the rows a
 //     read serves, the draft part in host memory, a drafter's own experts, the target's share by the expert heat,
 //     the CPU's MLP fits and the cache layers, the least prices, sessions together with and without a shared launch
-//     and in rounds wider than a launch, no rounds, and a mix of decoded rounds at a layout's prices; a decoded
-//     token's price on the layout's round plans (layout_token_price);
+//     and in rounds wider than a launch, no rounds, a round that verified none of its block, and a mix of decoded
+//     rounds at a layout's prices and at its best round's rate (layout_chain); a decoded token's price on the layout's
+//     round plans (layout_token_price);
 //   - the rounds a load's decode layouts are solved for (workload_prior, class_round), each kind's (a drafter's, a
 //     plain one, a lookup) against its round written out, and their stamp; the decode layouts prepared for a workload
 //     (UnifiedPlanner::prepare_decode_layouts) against the rule written out, a layout for each kind of round and those
@@ -3737,6 +3738,22 @@ void test_layout_round_prices() {
   check(five.ms[0] < apart.ms[0] && five.ms[2] < apart.ms[2] && close_to(five.ms[1], apart.ms[1]),
         "round prices: a shared launch costs less than the rounds apart, a round that fills a launch the same");
 
+  // A round that verified none of its block: the target's one row, the context parts and the block's pass.  A plan that
+  // drafts no block, plain decoding, a sequential drafter's or a tree, has its own price there.  Three sessions' one
+  // rows share a launch, each reading the drafter's parts.
+  LayoutRounds with_tree = rounds;
+  with_tree.plans.push_back({.width = 15, .drafter = 0, .draft_tree = true, .tokens = 9.0});
+  const LayoutRoundPrices stops = price(with_tree, held), stops3 = price(with_tree, held, 3);
+  const auto own_but_the_block = [](const LayoutRoundPrices& p) {
+    return p.stop_ms.size() == 4 && p.ms.size() == 4 && p.stop_ms[0] == p.ms[0] && p.stop_ms[2] == p.ms[2] &&
+           p.stop_ms[3] == p.ms[3];
+  };
+  check(own_but_the_block(stops) && close_to(stops.stop_ms[1], T(1) + kContextMs + kPassMs * 1.32),
+        "round prices: a round that verified none of a block of 8, plain decoding's row and the block's pass");
+  check(own_but_the_block(stops3) && close_to(stops3.stop_ms[1], T(3) + 3.0 * (kContextMs + kPassMs * 1.32)),
+        "round prices: three sessions' rounds that verified nothing, their rows in one launch");
+  check(price(idle, target_only).stop_ms[0] == 0.05, "round prices: such a round at the least price at the least");
+
   // layout_rate.  Prices of 2, 4 and 5 ms for the three rounds: the block's 4 tokens in 4 ms is the best chain, a
   // token a millisecond; a tree's 9 tokens in 0.5 ms are not rated.
   LayoutRounds rated = rounds;
@@ -3759,6 +3776,16 @@ void test_layout_round_prices() {
   dear.rounds = {0.0, 0.0, 20.0};
   check(close_to(layout_rate(rated, given, dear), 1.0),
         "layout rate: rounds dearer than the best chain would take for their tokens, rated at the best chain's");
+  // 50 tokens, from five of the block's rounds that kept all 8 drafts and five that verified none: 20 and 15 ms.
+  LayoutRoundPrices with_stops = given;
+  with_stops.stop_ms = {2.0, 3.0, 5.0, 0.5};
+  const DecodedMix some_stopped{
+      .tokens = 50.0, .round_tokens = 50.0, .rounds = {0.0, 5.0}, .stopped = {0.0, 5.0}};
+  check(close_to(layout_rate(rated, with_stops, some_stopped), 50.0 / 35.0) &&
+            close_to(layout_rate(rated, with_stops, some_stopped, 2), 50.0 / 17.5),
+        "layout rate: the rounds that verified nothing at their own price");
+  check(layout_chain(rated, given) == 1.0 && layout_chain(LayoutRounds{}, {}) == 0.0,
+        "layout chain: the best round's tokens a millisecond, a tree not rated; no rounds, none");
   check(close_to(layout_rate(rounds, one, {}), std::max({1.0 / one.ms[0], 4.0 / one.ms[1], 2.5 / one.ms[2]})),
         "layout rate: of a layout's priced rounds, each chain's expected tokens over its price");
   // No rounds: none priced, and no rate for what was decoded.
@@ -4003,7 +4030,7 @@ void test_prepared_decode_layouts() {
                                           cache_layers);
   };
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
-    return a.ms == b.ms && a.lookup_ms == b.lookup_ms;
+    return a.ms == b.ms && a.lookup_ms == b.lookup_ms && a.stop_ms == b.stop_ms;
   };
   const DecodeLayoutRound held_round = class_round(workload, ReplyClass::drafted);
   const DecodeLayoutRound lookup_round = class_round(workload, ReplyClass::lookup);
@@ -4201,7 +4228,7 @@ void test_load_layouts() {
   check(want.size() > 1, "load layouts: several at 3 GiB or below, down to 1.5 GiB");
   if (want.size() < 2) return;
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
-    return a.ms == b.ms && a.lookup_ms == b.lookup_ms;
+    return a.ms == b.ms && a.lookup_ms == b.lookup_ms && a.stop_ms == b.stop_ms;
   };
   const int start = start_layout(want, rounds);
   const size_t in = size_t(start);
@@ -4297,7 +4324,7 @@ void test_sessions_weighing_with_drafter() {
   const LayoutRounds rounds = rig.rounds(base);
   const int64_t post_ctx = base.work.post_ctx();
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
-    return a.ms == b.ms && a.lookup_ms == b.lookup_ms;
+    return a.ms == b.ms && a.lookup_ms == b.lookup_ms && a.stop_ms == b.stop_ms;
   };
 
   // The load: its layouts published on the cache's layers.
@@ -4323,7 +4350,7 @@ void test_sessions_weighing_with_drafter() {
   };
   const auto timed = [&](const PreparedLayout& layout, double tokens, double factor) {
     DecodedMix mix = drafted(tokens);
-    mix.ms = factor * rounds_ms(mix, layout.prices.ms, layout.prices.lookup_ms, 1);
+    mix.ms = factor * rounds_ms(mix, layout_chain(rounds, layout.prices), layout.prices, 1);
     return mix;
   };
   // The weighing written out on another planner's solves, in the entered layout's class.

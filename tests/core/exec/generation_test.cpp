@@ -13,6 +13,8 @@
 //    where every round is masked; how late a launch makes the read ahead measured over a whole reply; the round before
 //    the first output; each of two sessions weighing the other's time; no token changed.
 // 9. What each reply's first output weighs is measured as it begins, whoever runs it.
+// 10. A block drafter's adaptive round that verified no draft is told the planner as one, by the plan of the block it
+//     drafted, and never as a round of the plan the chooser prefers.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,6 +26,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2040,6 +2043,114 @@ EngineOptions recorded_options(bool speculative, bool lookup) {
   eo.lookup = lookup;
   if (speculative) eo.drafter = "mtp";
   return eo;
+}
+
+// The CPU backend as one that runs adaptive rounds: each as the fixed round of its whole block, every other one as the
+// round of a stop that verifies none of it, plain decoding's.
+struct StopsEveryOther {
+  std::set<const flyx_plan*> adaptive;
+  flyx_plan* plain = nullptr;
+  int launched = 0;
+} g_stops;
+
+flyx_backend_api stops_every_other(const flyx_backend_api* cpu) {
+  g_cpu = cpu;
+  g_stops = {};
+  auto stops = *cpu;
+  stops.lower = [](flyx_bmodel* m, const flyx_program* program, flyx_plan** out) {
+    flyx_program fixed = *program;
+    fixed.n_checkpoints = 0;
+    fixed.checkpoints = nullptr;
+    fixed.stop_mode = FLYX_STOP_NONE;
+    const int rc = g_cpu->lower(m, &fixed, out);
+    if (rc == 0 && program->n_checkpoints > 0) g_stops.adaptive.insert(*out);
+    return rc;
+  };
+  stops.seq_stops_on_device = [](const flyx_seq*, const flyx_plan* p) { return int(g_stops.adaptive.count(p)); };
+  stops.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    if (!g_stops.adaptive.count(p)) return g_cpu->launch(p, s, g);
+    flyx_gen_params fixed = *g;
+    fixed.stop_policy = nullptr;
+    return g_cpu->launch(++g_stops.launched % 2 ? g_stops.plain : p, s, &fixed);
+  };
+  return stops;
+}
+
+// `model`: a sparse MoE, beside whose block drafter `drafter` the engine lowers adaptive rounds.
+void test_stopped_rounds_told(const char* model, const char* drafter, const flyx_backend_api* cpu) {
+  const flyx_backend_api stops = stops_every_other(cpu);
+  flyx_test_delegate(&stops);
+  constexpr int kTokens = 40;
+  const auto reply = [&](bool drafts) {
+    std::vector<int32_t> out;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.max_ctx = 256;
+    eo.speculative = drafts;
+    if (drafts) eo.drafter = "dflash2", eo.drafter_files = {drafter};
+    eo.lookup = false;
+    eo.lookup_given = true;
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, eo, &err)) return check(false, "stopped rounds: load: " + err), out;
+    const std::vector<int>& widths = engine.widths();
+    const std::vector<int>& drafters = engine.round_drafters();
+    // Drafted rounds cost next to nothing, the narrowest chain the least: the chooser prefers it, not the block's plan.
+    std::vector<double> round_ms;
+    size_t block = 0, preferred = 0;
+    int widest = 0;
+    for (const std::vector<int>& checkpoints : engine.adaptive_checkpoints())
+      if (!checkpoints.empty()) widest = checkpoints.back();
+    for (size_t i = 0; i < widths.size(); ++i) {
+      round_ms.push_back(drafters[i] < 0 ? 1e4 : double(widths[i]));
+      if (drafters[i] < 0) g_stops.plain = engine.round_plan(i);
+      if (drafters[i] < 0 || engine.round_trees()[i]) continue;
+      if (widths[i] == widest) block = i;
+      if (preferred == 0 || widths[i] < widths[preferred]) preferred = i;
+    }
+    check(!drafts || (g_stops.adaptive.size() == 1 && block > 0 && preferred > 0 && block != preferred),
+          "stopped rounds: an adaptive plan whose block is not the narrowest chain");
+    Session session(&engine);
+    if (!session.init(&err)) return check(false, "stopped rounds: session: " + err), out;
+    configure_rounds(session, engine, {.round_ms = &round_ms});
+    GenerateRequest rq;
+    rq.prompt.assign(20, 7);
+    rq.max_new_tokens = kTokens;
+    rq.ignore_eos = true;
+    int stopped = 0, verified = 0, chosen = 0;
+    rq.on_round_detail = [&](const GenerateRequest::RoundDetail& d) {
+      ++(d.drafted == 0 ? stopped : verified);
+      chosen += d.round == int(preferred);
+    };
+    GenerateResult res;
+    const int rc = generate(session, rq,
+                            [&](std::string_view, const int32_t* t, int n) {
+                              out.insert(out.end(), t, t + n);
+                              return true;
+                            },
+                            &res, &err);
+    check(rc == 0 && int(out.size()) == kTokens, "stopped rounds: generate: " + err);
+    if (!drafts) return out;
+    const plan::DecodedMix told =
+        const_cast<plan::UnifiedPlanner&>(engine.unified_planner())
+            .weigh_decode_layouts({.budget = 0, .request = [] { return plan::PlanRequest{}; },
+                                   .rounds = [] { return plan::LayoutRounds{}; }, .prices_at = 0, .cache_layers = {}})
+            .weighing.mix;
+    std::vector<double> none_verified(block + 1, 0.0), all_verified(block + 1, 0.0);
+    none_verified[block] = stopped;
+    all_verified[block] = verified;
+    check(stopped >= 3 && verified >= 2 && chosen >= 3 && told.stopped == none_verified && told.rounds == all_verified,
+          "stopped rounds: " + std::to_string(stopped) + " that verified nothing told apart by their block's plan, " +
+              std::to_string(verified) + " that verified it by it, none at the plan preferred " +
+              std::to_string(chosen) + " times");
+    // The counts by plan the reply reports name the plan chosen.
+    check(res.round_choices.size() > preferred && res.round_choices[preferred] == stopped,
+          "stopped rounds: reported by the plan preferred");
+    return out;
+  };
+  const std::vector<int32_t> plain = reply(false), drafted = reply(true);
+  check(!plain.empty() && drafted == plain, "stopped rounds: plain decoding's tokens");
+  flyx_test_delegate(nullptr);
 }
 
 // Plain rounds: a fresh engine has timed no turn of the host's, so its first two go one at a time; from there each
@@ -4071,8 +4182,8 @@ void test_score_mid_cancel_session_clean(const char* model, const flyx_backend_a
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
-  if (argc != 2) {
-    std::fprintf(stderr, "usage: generation_test TINY.flyx\n");
+  if (argc != 4) {
+    std::fprintf(stderr, "usage: generation_test TINY.flyx MOE.gguf MOE_DFLASH2.gguf\n");
     return 2;
   }
   EngineOptions probe;
@@ -4098,6 +4209,7 @@ int main(int argc, char** argv) {
   test_round_tail_checkpoint_error(argv[1], cpu);
   test_move_once_shown(argv[1], cpu);
   test_round_trip(argv[1], cpu);
+  test_stopped_rounds_told(argv[2], argv[3], cpu);
   test_rounds_behind(argv[1], cpu);
   test_rounds_behind_lookup(argv[1], cpu);
   test_read_held_back_measured(argv[1], cpu);

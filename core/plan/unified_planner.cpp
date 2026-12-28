@@ -1585,21 +1585,27 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
   for (const LayoutRoundPlan& p : rounds.plans) {
     const bool drafts = p.drafter >= 0 && p.width > 0;
     const double context_ms = drafts ? drafter.context_ms : undrafted_context_ms(p.width + 1);
-    out.ms.push_back(
-        std::max(kLeastRoundMs, target_all(p.width + 1) + double(together) * (context_ms + draft_ms(p))));
+    const double drafters_ms = double(together) * (context_ms + draft_ms(p));
+    out.ms.push_back(std::max(kLeastRoundMs, target_all(p.width + 1) + drafters_ms));
+    const bool block = drafts && !p.sequential && !p.draft_tree;
+    out.stop_ms.push_back(block ? std::max(kLeastRoundMs, target_all(1) + drafters_ms) : out.ms.back());
   }
   for (const int k : rounds.lookup_widths)
     out.lookup_ms.push_back(target_all(k + 1) + double(together) * undrafted_context_ms(k + 1));
   return out;
 }
 
-double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix, int sessions) {
+double layout_chain(const LayoutRounds& rounds, const LayoutRoundPrices& prices) {
   double chain = 0.0;
   for (size_t i = 0; i < prices.ms.size(); ++i) {
     if (rounds.plans[i].draft_tree) continue;
     chain = std::max(chain, rounds.plans[i].tokens / prices.ms[i]);
   }
-  return mixed_rate(mix, double(sessions) * chain, prices.ms, prices.lookup_ms, sessions);
+  return chain;
+}
+
+double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix, int sessions) {
+  return mixed_rate(mix, double(sessions) * layout_chain(rounds, prices), prices, sessions);
 }
 
 std::vector<double> layout_round_tokens(const LayoutRounds& rounds) {
@@ -1912,6 +1918,7 @@ double round_count(const DecodedMix& mix) {
   double rounds = 0.0;
   for (const double n : mix.lookup_rounds) rounds += n;
   for (const double n : mix.rounds) rounds += n;
+  for (const double n : mix.stopped) rounds += n;
   return rounds;
 }
 
@@ -1927,6 +1934,7 @@ DecodedMix decoded_since(const DecodedMix& now, const DecodedMix& then) {
   };
   less(d.lookup_rounds, then.lookup_rounds);
   less(d.rounds, then.rounds);
+  less(d.stopped, then.stopped);
   return d;
 }
 
@@ -2023,8 +2031,8 @@ LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, 
                                     const DecodeWeighing& w, const LayoutRounds& rounds,
                                     std::vector<LayoutTimes>* times, std::vector<LayoutRental>* rentals) {
   const PreparedLayout& in = layouts[size_t(here)];
-  // A generation timed decoded alone: its rounds at a session's prices of them.
-  (*times)[size_t(here)].note(w.timed.ms, rounds_ms(w.timed, in.prices.ms, in.prices.lookup_ms, 1));
+  // A generation timed decoded alone: at a session's prices.
+  (*times)[size_t(here)].note(w.timed.ms, rounds_ms(w.timed, layout_chain(rounds, in.prices), in.prices, 1));
   const std::vector<double> rates = prepared_rates(layouts, rounds, w.mix, *times);
   LayoutChoice c;
   int there = -1;

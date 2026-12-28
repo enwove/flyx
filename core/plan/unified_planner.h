@@ -776,9 +776,11 @@ class DecodeConcurrency {
 // that holds the drafter's weights; a chat's drafted rounds keep a few drafts each, which the held drafter's layout
 // runs faster.
 // `ms`: the wall time the rounds took, where a generation decoded them alone in one layout (0: not timed).
+// `stopped`, by round plan: the rounds that drafted that plan's block and verified none of it (FLYX_STOP_BLOCK's
+// checkpoint of 0 drafts).  `rounds` leaves them out; round_tokens has their tokens.
 struct DecodedMix {
   double tokens = 0.0, lookup_tokens = 0.0, round_tokens = 0.0, ms = 0.0;
-  std::vector<double> lookup_rounds, rounds;
+  std::vector<double> lookup_rounds, rounds, stopped;
 
   void add(const DecodedMix& o) {
     tokens += o.tokens;
@@ -791,6 +793,7 @@ struct DecodedMix {
     };
     add_counts(lookup_rounds, o.lookup_rounds);
     add_counts(rounds, o.rounds);
+    add_counts(stopped, o.stopped);
   }
 };
 
@@ -799,50 +802,64 @@ double round_count(const DecodedMix& mix);
 // What `now` holds past `then`, an earlier state of it: field by field, the tokens of rounds within the tokens.
 DecodedMix decoded_since(const DecodedMix& now, const DecodedMix& then);
 
-// What `mix`'s lookup rounds (by lookup width, `lookup_ms`) and its other rounds (by round plan, `round_ms`) cost at a
-// layout's prices of them: prices of `sessions` sessions' rounds together (a round of each) price each session's at
-// their share.
-inline double lookup_rounds_ms(const DecodedMix& mix, const std::vector<double>& lookup_ms, int sessions) {
+// A decode layout's round prices (price_layout_rounds).  One for each of LayoutRounds::plans, in order: `ms` a round of
+// the plan, `stop_ms` one that drafted its block and verified none of it (DecodedMix::stopped).  `lookup_ms`: one for
+// each lookup width.
+struct LayoutRoundPrices {
+  std::vector<double> ms, lookup_ms, stop_ms;
+};
+
+// What `mix`'s lookup rounds and its other rounds, those that verified no draft among them, cost at a layout's prices
+// of them: prices of `sessions` sessions' rounds together (a round of each) price each session's at their share.
+inline double lookup_rounds_ms(const DecodedMix& mix, const LayoutRoundPrices& prices, int sessions) {
   double ms = 0.0;
-  for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), lookup_ms.size()); ++k)
-    ms += mix.lookup_rounds[k] * lookup_ms[k];
+  for (size_t k = 0; k < std::min(mix.lookup_rounds.size(), prices.lookup_ms.size()); ++k)
+    ms += mix.lookup_rounds[k] * prices.lookup_ms[k];
   return ms / double(std::max(sessions, 1));
 }
-inline double plan_rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms, int sessions) {
+inline double plan_rounds_ms(const DecodedMix& mix, const LayoutRoundPrices& prices, int sessions) {
   double ms = 0.0;
-  for (size_t i = 0; i < std::min(mix.rounds.size(), round_ms.size()); ++i) ms += mix.rounds[i] * round_ms[i];
+  for (size_t i = 0; i < std::min(mix.rounds.size(), prices.ms.size()); ++i) ms += mix.rounds[i] * prices.ms[i];
+  for (size_t i = 0; i < std::min(mix.stopped.size(), prices.stop_ms.size()); ++i)
+    ms += mix.stopped[i] * prices.stop_ms[i];
   return ms / double(std::max(sessions, 1));
-}
-inline double rounds_ms(const DecodedMix& mix, const std::vector<double>& round_ms,
-                        const std::vector<double>& lookup_ms, int sessions) {
-  return lookup_rounds_ms(mix, lookup_ms, sessions) + plan_rounds_ms(mix, round_ms, sessions);
 }
 
-// The tokens a millisecond a layout decodes `mix` at.  Its lookup rounds and its other rounds each at the layout's
-// prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a drafter's chain or
-// plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds the other layout's
-// chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory) cost this one no
-// more than its best round would.  The tokens no round gave (a reply's first, its prompt's) at `chain`.  No tokens:
-// `chain` alone.
-inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<double>& round_ms,
-                         const std::vector<double>& lookup_ms, int sessions) {
+// The milliseconds a layout takes for `mix`'s rounds: what the rounds' time is held against (LayoutTimes), and the
+// rounds' part of mixed_ms, so that a layout is rated at what its rounds took.  Its lookup rounds and its other rounds
+// each at the layout's prices of them, or their tokens at `chain` tokens a millisecond (the layout's best round of a
+// drafter's chain or plain decoding) where that is less: the layout's chooser takes its own best round, so the rounds
+// the other layout's chooser took (plain decoding, where a drafted round reads the drafter's weights from host memory)
+// cost this one no more than its best round would.  0 where the rounds gave no tokens, or `chain` is not above 0.
+inline double rounds_ms(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
   if (!(chain > 0.0)) return 0.0;
-  if (mix.tokens <= 0.0) return chain;
-  const double ms = std::min(lookup_rounds_ms(mix, lookup_ms, sessions), mix.lookup_tokens / chain) +
-                    std::min(plan_rounds_ms(mix, round_ms, sessions), mix.round_tokens / chain) +
-                    std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
+  return std::min(lookup_rounds_ms(mix, prices, sessions), mix.lookup_tokens / chain) +
+         std::min(plan_rounds_ms(mix, prices, sessions), mix.round_tokens / chain);
+}
+// The milliseconds it takes to decode `mix`: its rounds', and the tokens no round gave (a reply's first, its prompt's)
+// at `chain`.  0 where there are no tokens, or `chain` is not above 0.
+inline double mixed_ms(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
+  if (!(chain > 0.0) || mix.tokens <= 0.0) return 0.0;
+  return rounds_ms(mix, chain, prices, sessions) +
+         std::max(0.0, mix.tokens - mix.lookup_tokens - mix.round_tokens) / chain;
+}
+// The tokens a millisecond it decodes `mix` at.  No tokens: `chain` alone.
+inline double mixed_rate(const DecodedMix& mix, double chain, const LayoutRoundPrices& prices, int sessions) {
+  if (!(chain > 0.0)) return 0.0;
+  const double ms = mixed_ms(mix, chain, prices, sessions);
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
 
-// What the replies decoded in a layout took against what its prices say their rounds cost: the factor its prices are
-// off by, 1 until a reply decoded there alone.  Prices are the planner's model of a round; they miss what it does not
+// What the rounds of the replies decoded in a layout took against what its prices say they take (rounds_ms; the token a
+// reply's prompt gave came before that time began): the factor its prices are off by, 1 until a reply decoded there
+// alone.  Prices are the planner's model of a round; they miss what it does not
 // see, and what they miss differs by layout: the rounds the chooser's clock leaves untimed (a reply's first ones, those
 // beside the scheduler's work), the host's other work beside rounds that run their MLPs on its CPU, the context a
 // reply decodes at.  Each layout is weighed at its prices by its factor: one whose replies took longer than its prices
 // say is rated at what they took.
 class LayoutTimes {
  public:
-  // Rounds that took `took_ms` and cost `priced_ms` at the layout's prices (either not above 0: not timed).
+  // Rounds that took `took_ms` and take `priced_ms` at the layout's prices (either not above 0: not timed).
   void note(double took_ms, double priced_ms) {
     if (!(took_ms > 0.0) || !(priced_ms > 0.0)) return;
     took_ms_ += took_ms;
@@ -910,18 +927,15 @@ inline constexpr double kLeastRoundMs = 0.05;
 inline constexpr double kLeastDeviceReadBytesPerMs = 50.0e6;
 inline constexpr double kLeastLaunchMs = 0.002;
 
-// A decode layout's round prices: `ms` one for each of LayoutRounds::plans, in order, `lookup_ms` one for each lookup
-// width.
-struct LayoutRoundPrices {
-  std::vector<double> ms, lookup_ms;
-};
-
 // Decode layout `decode_plan`'s round prices at a context of `context` tokens.  A round costs the target's share
 // (price_decode_round over the layout's placement, for the rows it verifies: its drafts and one more) and the
 // drafters' reads where the layout keeps their weights (price_drafter_reads): the parts their context step reads in
 // every round, those whose step may wait once in `context_read_rows` rows of a round no drafter drafts; in a drafted
 // round each step of a sequential drafter with the experts of its own it touches, or one pass of a block drafter and a
-// share of it for each draft.  `manifest`: priced where `decode_plan` carries none, every object then on the device.
+// share of it for each draft.  A round that verified none of a block (stop_ms): the target's share of one row, and the
+// same reads of the drafters.  A plan that drafts no block (plain decoding, a sequential drafter's, a tree) has no such
+// round, and its stop_ms is its ms.  `manifest`: priced where `decode_plan` carries none, every object then on the
+// device.
 // `cache_layers`: the layers whose rounds bring the experts they miss to the device (DecodeRoundModel::cache_layers).
 // `sessions` decoding together: each price is then the wall time of a round of every one of them (each its own round
 // of the plan's rows, as many as a launch of FLYX_MAX_ROWS rows holds together where the layout's rounds share one:
@@ -930,10 +944,12 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
                                       const interfaces::ResourceManifest& manifest, int context,
                                       const std::vector<int>& cache_layers, int sessions = 1);
 
-// The tokens a millisecond a layout of round prices `prices` (price_layout_rounds of `rounds`) decodes `mix` at
-// (mixed_rate): its rounds at their prices, or at the best of its rounds where that is less (plain decoding's one
-// token, a chain's LayoutRoundPlan::tokens; a tree is rated as none), as are the tokens no round gave.  `prices` priced
-// for `sessions` decoding together: the tokens of all of them.
+// The tokens a millisecond of the best round of a layout of round prices `prices` (price_layout_rounds of `rounds`):
+// plain decoding's one token, a chain's LayoutRoundPlan::tokens; a tree is rated as none.  0 where none is rated.
+double layout_chain(const LayoutRounds& rounds, const LayoutRoundPrices& prices);
+// The tokens a millisecond that layout decodes `mix` at (mixed_rate): its rounds at their prices, or at the best of its
+// rounds (layout_chain) where that is less, as are the tokens no round gave.  `prices` priced for `sessions` decoding
+// together: the tokens of all of them.
 double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, const DecodedMix& mix,
                    int sessions = 1);
 
@@ -1039,11 +1055,12 @@ struct LayoutChoice {
   double lost_ms = 0.0;                     // LayoutRental::lost_ms; the move's cost where it moves now
   double ahead = 0.0;                       // DecodeWeighing::ahead
 };
-// Prepared layout `here` against the others (prepared_rates): `w.timed` noted into (*times)[here] at here's prices of
-// its rounds, then each other's rental, (*rentals)[i], at here's move there plus `solve_ms`.  Of those whose move pays,
-// now or once the first output is shown, the choice is the one that gains most: what was lost against it and what the
-// tokens ahead would lose, less its move.  Where none does, decoding stays and the choice names the fastest other.  A
-// move made now forgets every loss: they were the layout's it leaves.  Two layouts or more.
+// Prepared layout `here` against the others (prepared_rates): `w.timed` noted into (*times)[here] against what one
+// session takes for its rounds at here's prices (rounds_ms), then each other's rental, (*rentals)[i], at here's move
+// there plus `solve_ms`.  Of those whose move pays, now or once the first output is shown, the choice is the one that
+// gains most: what was lost against it and what the tokens ahead would lose, less its move.  Where none does, decoding
+// stays and the choice names the fastest other.  A move made now forgets every loss: they were the layout's it leaves.
+// Two layouts or more.
 LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
                                     const DecodeWeighing& w, const LayoutRounds& rounds,
                                     std::vector<LayoutTimes>* times, std::vector<LayoutRental>* rentals);

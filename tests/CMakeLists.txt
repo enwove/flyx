@@ -1191,7 +1191,8 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
-add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx ${qwen4exp_assets}/qwen4exp_coder.gguf
+                                       ${qwen4exp_assets}/qwen4exp_dflash2.gguf)
 # The calls the core makes of a backend in plain, MTP, DFlash2 and DSpark decoding, two sessions in turns, rollback
 # into checkpoints and edited prompts: the lifecycle each must go through, the same in two runs.  With --dump DIR /
 # --compare DIR, the evidence that a refactor of the core asks a backend for the same calls.
@@ -1275,6 +1276,8 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
 # Tekken fixture (tekken_tok.gguf).
 set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
+# Its rounds that verify no draft are a block drafter's beside a sparse MoE.
+set_property(TEST generation_edges APPEND PROPERTY FIXTURES_REQUIRED qwen4exp_models)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
