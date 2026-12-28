@@ -203,7 +203,7 @@ void hc_read_write_case(int D, int rows, int S) {
   // in per-row INT8 (i8_row): i8_row_quant_f32's bytes of the float32 rows, a row of zeros among them, with the float32
   // rows written or not, beside a side read, and hc_write_read's
   const Scratch& sc = *TL.scratch;
-  if (D % 4 == 0 && sc.row_scale) {
+  if (D % 4 == 0 && sc.row_scale && gemm_i8_row_tma_supported()) {
     auto i8_bytes = [&] {
       auto b = bytes_of(sc.q8, n_x);
       const auto s = bytes_of(sc.row_scale, size_t(rows));
