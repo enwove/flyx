@@ -4,7 +4,7 @@
 
 [The equations](../../core/plan/prefill_equations.h) use bytes, FLOPs and milliseconds.
 [The planner](../../core/plan/unified_planner.cpp) supplies the width and rates.
-[The placement code](../../core/plan/residency_solver.cpp) supplies the actual waits.
+[The placement code](../../core/plan/residency_allocation.cpp) supplies the actual waits.
 [The quote](../../core/plan/prefill_pricing.cpp) checks all passes including a short tail.
 
 | Input | Source |
