@@ -146,8 +146,6 @@ void StepExecutor::Pull::check_source(const ObjectRecord& rec, const StepPiece& 
       out_of_range("high-zone VRAM range exceeds arena for " + rec.name);
   } else if (!ex_.host_range_valid_or_pending_wb(p.object, p.offset, p.bytes)) {
     refuse("no valid host copy for " + rec.name + " " + range_text(p.offset, p.bytes));
-  } else if (!rec.host_ptr()) {
-    refuse("object " + rec.name + " has no host copy");
   }
 }
 
