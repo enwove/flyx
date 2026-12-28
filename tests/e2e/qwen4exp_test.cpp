@@ -2971,8 +2971,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
 
   // Hosted-QSA prefill in passes of more than 16 rows (R=17, 24) past (keep + 1) * group - 1 on a model with Q8-input
   // attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from kQsaCacheTile=8 tiling,
-  // must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with default hc_wide16 must match
-  // qsa_host=0 bit-for-bit.
+  // must match fusion=0 on float32 streams (hc_wide16=0), and on bf16 ones (the default) must match qsa_host=0
+  // bit-for-bit.
   if (fused) {
     const std::string q8_model = dir + "/qwen4_35b_q8.gguf";
     for (int stage_flag : {0, 1}) {
@@ -3772,18 +3772,18 @@ std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_pro
 
 // Gate 2 on a hyper-connection's Q8_0 GEMMs (numerics.md F): one prompt pass of 700 rows on the tiny Qwen4 of HC rank
 // 256 with every matrix as Q8_0 blocks (qwen4_hc256_q8: hc_layer's prefill kernels, pass_up) gives its last row's
-// logits bit for bit with fusion=0, on float32 streams (hc_wide16=0: the bf16 streams are a fused pass's alone).  Under
-// i8_row=2 the per-row INT8 GEMM takes every Q8_0 GEMM's float32 rows (the file's are narrower than the default's
-// rule), which fusion=0's GEMMs read.
+// logits bit for bit with fusion=0, on bf16 streams and on float32 ones (hc_wide16=0).  By default the per-row INT8
+// GEMM takes the hyper-connection's own projections on bf16 streams alone; under i8_row=2 every Q8_0 GEMM's float32
+// rows (the file's are narrower than the default's rule), which fusion=0's GEMMs read.
 void test_hc_q8_fusion(const std::string& dir) {
   const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
-  auto last_logits = [&](bool fused) {
+  auto last_logits = [&](bool fused, const std::string& how) {
     EngineOptions opt = base_opts("cuda", fused);
     opt.max_ctx = 1024;
     opt.prefill_chunk = 1024;
-    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "i8_row=2,hc_wide16=0";
+    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + how;
     Engine e;
-    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, std::string("qwen4_hc256_q8") + (fused ? "" : ", fusion=0"));
+    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, "qwen4_hc256_q8, " + how + (fused ? "" : ", fusion=0"));
     require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");
     Session s(&e);
     std::string err;
@@ -3797,16 +3797,19 @@ void test_hc_q8_fusion(const std::string& dir) {
     require(e.api()->logits(s.seq(), 0, z.data()) == 0, e.api()->last_error());
     return z;
   };
-  const auto want = last_logits(false), got = last_logits(true);
-  size_t differ = 0;
-  for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
-  check(differ == 0, "qwen4_hc256_q8: a pass of 700 rows, the last row's logits fusion=0's bits (" +
-                         std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+  for (const std::string how : {"i8_row=1,hc_wide16=1", "i8_row=2,hc_wide16=1", "i8_row=1,hc_wide16=0",
+                                "i8_row=2,hc_wide16=0"}) {
+    const auto want = last_logits(false, how), got = last_logits(true, how);
+    size_t differ = 0;
+    for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
+    check(differ == 0, "qwen4_hc256_q8, " + how + ": a pass of 700 rows, the last row's logits fusion=0's bits (" +
+                           std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+  }
 }
 
-// Class K on a hyper-connection's per-row INT8 GEMMs (numerics.md K): on the same file and bf16 streams (the fused
-// pass's, hc_layer's per-row INT8 down and up projections of rank 256 by default), a prompt's last row gets the same
-// logits bit for bit whichever passes of more than 16 rows prefill it: one pass of 700 rows, 32 then 668, 384 then
+// Class K on a hyper-connection's per-row INT8 GEMMs (numerics.md K): on the same file and bf16 streams
+// (hc_layer's per-row INT8 down and up projections of rank 256 by default), a prompt's last row gets the same logits
+// bit for bit whichever passes of more than 16 rows prefill it: one pass of 700 rows, 32 then 668, 384 then
 // 316, 672 then 28.  The last of these is the one whose own kernels make the last row's logits (a first pass's rows
 // reach them through the attention and the delta nets' states alone), on a scratch of 1,152 bytes a row with no room
 // for a projection's W in per-row form.  Under i8_row=2 too.

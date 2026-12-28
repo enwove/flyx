@@ -212,7 +212,7 @@ inline void destroy_side(SideStream& s) {
 //                         layers before it; stage_blocks=N: the blocks that copy beside them;
 //                         stage_window=N: with strata or auto, a staging's positions (16384)
 //   stage_dma=0           use staging kernels for host Strata prefixes and historical prefill KV windows
-//   hc_wide16=0           a fused prefill pass of more than 16 rows keeps its hyper-connection streams (hc_wide) in
+//   hc_wide16=0           a prefill pass of more than 16 rows keeps its hyper-connection streams (hc_wide) in
 //                         float32, not bf16 (regions/layers.cpp hc_wide16_pass): an off switch for measurement
 //   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
 //                         copy ring's buffers, twice as many (and more where the pool holds them anyway) when they
@@ -308,7 +308,7 @@ struct BackendOptions {
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool stage_dma = true;
-  // A fused prefill pass of more than FLYX_MAX_ROWS rows keeps its hyper-connection streams in bf16 (hc_wide16_pass):
+  // A prefill pass of more than FLYX_MAX_ROWS rows keeps its hyper-connection streams in bf16 (hc_wide16_pass):
   // option hc_wide16=0 clears it (float32 streams, the bits of every other pass).
   bool hc_wide16 = true;
   bool moe_act16 = true;
@@ -2627,9 +2627,9 @@ struct ResState {
     x_staged_moe_mins = false;
     normed = nullptr;
   }
-  // A fused prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the fused HC and
-  // PLE blocks and HC-mean taps (hc_wide16_pass, decided at its FLYX_HC_EXPAND): RowBufs::hc_wide holds them in bf16,
-  // [rows][streams][hidden] from its first byte (half its floats), until the pass ends.
+  // A prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the bf16 launchers of
+  // the HC and PLE blocks and HC-mean taps (hc_wide16_pass, decided at its FLYX_HC_EXPAND): RowBufs::hc_wide holds
+  // them in bf16, [rows][streams][hidden] from its first byte (half its floats), until the pass ends.
   bool hc_wide16 = false;
   // Set by forward_nodes ahead of each node: the node after it runs in the same step (step_spans.h), so what this
   // node leaves in the step's workspace (L.scratch, the MoE overlay) is still there when it runs.

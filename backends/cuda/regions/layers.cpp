@@ -4132,12 +4132,12 @@ namespace {
 bf16* wide16_of(const RowBufs& b) { return reinterpret_cast<bf16*>(b.hc_wide); }
 bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
 
-// Whether a pass keeps its hyper-connection streams in bf16 from its FLYX_HC_EXPAND on: a fused prefill pass of more
+// Whether a pass keeps its hyper-connection streams in bf16 from its FLYX_HC_EXPAND on: a prefill pass of more
 // than FLYX_MAX_ROWS rows of its own (no round, no layer-major sub-pass, no round_rows bits) whose model and plan
-// read the streams only through the bf16 launchers (plan_takes_hc_wide16: no MTP layer, every HC block fused), under
-// option hc_wide16.  Every row of such a pass rounds the streams the same way, whatever drafter the session has.
+// read the streams only through the bf16 launchers (plan_takes_hc_wide16), under option hc_wide16.  Every row of such a
+// pass rounds the streams the same way, whatever drafter the session has.
 // Never a model of static reads and writes (hc_static): hc_read and hc_write keep the streams in float32.
-bool hc_wide16_pass(const Pass& ps, bool /*fused*/, int streams, int hidden) {
+bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
   return ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows && ps.s->m->opt.hc_wide16 &&
          !ps.s->m->hc_static && ps.v.b.hc_wide && hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) &&
          plan_takes_hc_wide16(ps.s->m, ps.p);
@@ -4414,7 +4414,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     flush_pending_moe_sum(ps);
     // The pass's streams' format, decided here for the pass (ResState lives as long as the pass): every later reader
     // (HC blocks, PLE blocks, HC-mean taps after the COLLAPSE too) follows it.
-    if (ps.res) ps.res->hc_wide16 = hc_wide16_pass(ps, fused, C, H);
+    if (ps.res) ps.res->hc_wide16 = hc_wide16_pass(ps, C, H);
     if (wide16(ps)) hc_rows_bf16(hc.phase, b.x, wide16_of(b), nullptr, R, C, H, st);
     else hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
     return;
@@ -4530,6 +4530,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const bool stage_rows = pass_stage && (fast_hc_down_i8 || !lin_i8_row_f32_takes(down_w, W, R, L));
   const bool inject_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_row_f32_takes(hc.inject, W, R, L);
   const bool skip_norm = stage_rows && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
+  // The bf16-stream mix kernels' sigmoid, wherever pass_up's fused mix is theirs: every mix by hc_rows takes it too.
+  const bool fast_mix = w16 && skip_norm;
   const auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
   const size_t act_i8_off = up256(size_t(R) * 256);
   const size_t act_total = act_i8_off + size_t(R) * sizeof(float);
@@ -4723,14 +4725,16 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
           throw std::logic_error("cuda: per-row INT8 HC up refused a pass it takes");
       }
       // The unfused mix after the per-row INT8 up projection's q8w GEMM, on act's float32 rows for gemm, or where the
-      // Q8_0 mix kernel refused the shapes (no tensor map): hc_norm first where it was skipped (hc_rmsnorm:
-      // hc_scatter_rmsnorm's bits from the scattered wide).
+      // Q8_0 mix kernel refused the shapes (no tensor map): hc_norm first where it was skipped, from
+      // the scattered streams (hc_scatter_rmsnorm_bf16 with no scatter, as fusion=0; hc_rmsnorm: hc_scatter_rmsnorm's
+      // bits).
       if (skip_norm && w16)
-        hc_rmsnorm_bf16(wide16_of(b), W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
+        hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(b), hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, R, C,
+                                H, L);
       else if (skip_norm)
         hc_rmsnorm(b.hc_wide, W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
       if (!a_i8) gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, L);
-      hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
+      hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st, nullptr, fast_mix);
       return;
     }
     if (use_up_mix) {
@@ -4784,7 +4788,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       return;
     }
     gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, L);
-    hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
+    hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st, nullptr, fast_mix);
     return;
   }
   if (w16)
@@ -4824,7 +4828,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   } else {
     gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, L);
   }
-  hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
+  hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st, nullptr, fast_mix);
 }
 
 const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, bool round, int rows, const Launch& L,

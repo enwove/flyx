@@ -7607,8 +7607,9 @@ void test_hc_prefill_tma_mix() {
 
   // bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 vectorized k_hc_row16v + wide_copy,
   // hc_widen_bf16, gemm_q8_0_tma_hc_mix_wide16 with STAGE_Q8 both writing x and skipping dead x) vs float64.
-  for (const int H : {128, 2048}) {
-    const int streams = 4, rank = 256, W = streams * H, rows = 65;
+  for (const auto& [H, rank] : {std::pair{128, 256}, {128, 512}, {2048, 256}, {2048, 512}}) {
+    const int streams = 4, W = streams * H, rows = 65;
+    const std::string tag = "hc wide16 H=" + std::to_string(H) + " rank=" + std::to_string(rank);
     seed("hc wide16 prefill fast", streams, H, rank, rows);
     const size_t sc_bytes = scratch_bytes(rows, std::max(W, rank), true);
     auto* sc_mem = dev<uint8_t>(sc_bytes);
@@ -7641,7 +7642,7 @@ void test_hc_prefill_tma_mix() {
     const std::vector<float> wcopy_f = raw(d_wcopy, size_t(rows) * W);
     const std::vector<float> widen_f = raw(d_widen, size_t(rows) * W);
     check_flag(same(wcopy_f, widen_f, size_t(rows) * W),
-               "hc wide16 H=" + std::to_string(H) + " k_hc_row16v wide_copy == hc_widen_bf16 (bit-identical)");
+               tag + " k_hc_row16v wide_copy == hc_widen_bf16 (bit-identical)");
 
     blocks_stage(d_act, rank, rank, rows, L, true);
     const bool took1 = gemm_q8_0_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_pay, d_usc, d_w16, d_nw, float(offset), d_inv,
@@ -7661,9 +7662,36 @@ void test_hc_prefill_tma_mix() {
     CK(cuda_copy(qref.data(), sc.q8, qref.size(), cudaMemcpyDeviceToHost));
     CK(cuda_copy(sref.data(), sc.q8_scale, sref.size() * 4, cudaMemcpyDeviceToHost));
     check_flag(took1 && took2 && qa == qb && std::memcmp(sa.data(), sb.data(), sa.size() * 4) == 0,
-               "hc wide16 H=" + std::to_string(H) + " STAGE_Q8 dead-x skip == writing x (bit-identical)");
+               tag + " STAGE_Q8 dead-x skip == writing x (bit-identical)");
     check_flag(qa == qref && std::memcmp(sa.data(), sref.data(), sa.size() * 4) == 0,
-               "hc wide16 H=" + std::to_string(H) + " STAGE_Q8 == blocks_stage(x) (bit-identical)");
+               tag + " STAGE_Q8 == blocks_stage(x) (bit-identical)");
+
+    // Gate 2: the norm, the up projection's GEMM and hc_rows with the same sigmoid, each on its own, give x's bits at
+    // every runs, x's rows staged in 8 bits beside it (one run) or not.
+    {
+      auto* d_norm = dev<float>(size_t(rows) * W);
+      auto* d_proj = dev<float>(size_t(rows) * W);
+      hc_scatter_rmsnorm_bf16(nullptr, nullptr, d_w16, d_nw, float(offset), float(eps), d_norm, rows, streams, H, L);
+      blocks_stage(d_act, rank, rank, rows, L, true);
+      for (int runs = 1; runs <= rank / 256; ++runs) {
+        bool took = gemm_q8_0_tma(sc.q8, sc.q8_scale, d_pay, d_usc, W, rank, d_proj, W, rows, false, runs, 0);
+        hc_rows(FLYX_HC_MIX, d_x, nullptr, d_norm, nullptr, d_proj, rows, streams, H, 0, nullptr, true);
+        const std::vector<float> want = raw(d_x, size_t(rows) * H);
+        bool equal = true;
+        for (const bool stage : {false, true}) {
+          if (stage && runs > 1) continue;
+          CK(cudaMemset(d_x, 0xFF, size_t(rows) * H * sizeof(float)));
+          took = gemm_q8_0_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_pay, d_usc, d_w16, d_nw, float(offset), d_inv, d_x,
+                                             rows, streams, H, rank, runs, 0, stage ? d_q8_a : nullptr,
+                                             stage ? d_q8_sa : nullptr) &&
+                 took;
+          equal = equal && same(raw(d_x, size_t(rows) * H), want, size_t(rows) * H);
+        }
+        check_flag(took && equal,
+                   tag + " runs=" + std::to_string(runs) + " == gemm_q8_0_tma + hc_rows(fast_mix) (bit-identical)");
+      }
+      for (float* p : {d_norm, d_proj}) CK(cudaFree(p));
+    }
 
     // Gate 1 float64 check on the rounded wide16 streams and 8-bit act/weight inputs.
     blocks_stage(d_act, rank, rank, rows, L, true);
@@ -7688,7 +7716,7 @@ void test_hc_prefill_tma_mix() {
           mix[size_t(r) * H + i] += norm[i] * ops::sigmoid(g) / streams;
         }
       }
-    expect("hc wide16 H=" + std::to_string(H) + " mix vs float64", got_x, mix, 2e-4);
+    expect(tag + " mix vs float64", got_x, mix, 2e-4);
     for (void* p : {static_cast<void*>(sc_mem), static_cast<void*>(d_upb), static_cast<void*>(d_pay),
                     static_cast<void*>(d_usc), static_cast<void*>(d_x0), static_cast<void*>(d_xs),
                     static_cast<void*>(d_inj), static_cast<void*>(d_nw), static_cast<void*>(d_act),
@@ -7977,6 +8005,13 @@ void test_hc_prefill_tma_mix() {
                  "gemm_i8_row_tma_hc_mix_wide16: dead x, the same q8_out on either form of W");
       check_flag(m5 && same(xa, xc) && same(xa, xd),
                  "gemm_i8_row_tma_hc_mix_wide16: no q8_out, the same x on either form of W");
+      // Gate 2: the q8w GEMM and hc_rows with the same sigmoid, each on its own.
+      float *d_proj = dev<float>(size_t(rows) * W), *d_xu = dev<float>(size_t(rows) * H);
+      const bool m6 =
+          gemm_i8_row_tma_q8w(d_ta, d_tas, d_uppay, d_upsc, W, rank, d_proj, nullptr, W, rows, false, {}, 0);
+      hc_rows(FLYX_HC_MIX, d_xu, nullptr, d_norm, nullptr, d_proj, rows, streams, H, 0, nullptr, true);
+      check_flag(m6 && same(xa, raw(d_xu, size_t(rows) * H)),
+                 "gemm_i8_row_tma_hc_mix_wide16 == gemm_i8_row_tma_q8w + hc_rows(fast_mix) (bit-identical)");
       blocks_stage(d_xa, H, H, rows, L, true);
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> qx(size_t(rows) * H);
@@ -8013,7 +8048,8 @@ void test_hc_prefill_tma_mix() {
                       static_cast<void*>(d_tws), static_cast<void*>(d_qs1), static_cast<void*>(d_qs2),
                       static_cast<void*>(d_qs3), static_cast<void*>(d_qo4), static_cast<void*>(d_qs4),
                       static_cast<void*>(d_mw), static_cast<void*>(d_mws), static_cast<void*>(d_xa),
-                      static_cast<void*>(d_xb), static_cast<void*>(d_xc), static_cast<void*>(d_xd)})
+                      static_cast<void*>(d_xb), static_cast<void*>(d_xc), static_cast<void*>(d_xd),
+                      static_cast<void*>(d_proj), static_cast<void*>(d_xu)})
         CK(cudaFree(p));
     }
 

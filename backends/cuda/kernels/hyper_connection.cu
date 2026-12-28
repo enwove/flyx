@@ -17,6 +17,7 @@ namespace {
 
 constexpr int kMaxGridY = 65535;
 
+template <bool FAST_MIX>
 __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
                           int streams, int hidden, float* wide_copy) {
   pdl_trigger();
@@ -34,7 +35,7 @@ __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, c
       wide[j] = v;
       if (wide_copy) wide_copy[j] = v;
     } else {
-      sum += hc_mix_term(norm[j], gain[j]);
+      sum += FAST_MIX ? hc_mix_term_fast(norm[j], gain[j]) : hc_mix_term(norm[j], gain[j]);
     }
   }
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) x[x_at] = sum / streams;
@@ -2087,38 +2088,6 @@ __global__ void k_hc_rows16(int phase, const float* x, bf16* wide, const float* 
   }
 }
 
-// k_hc_rmsnorm on bf16 streams: the same values a thread (converted exactly), the same sums.
-__global__ void __launch_bounds__(512, 2)
-    k_hc_rmsnorm16(const bf16* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int hidden) {
-  pdl_trigger();
-  const int c = blockIdx.x, r = blockIdx.y;
-  const bf16* xr = x + size_t(r) * ldx + size_t(c) * hidden;
-  const float* wr = w + size_t(c) * hidden;
-  float* yr = y + size_t(r) * ldy + size_t(c) * hidden;
-  float xv[kNormCache], wv[kNormCache];
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    if (i < hidden) xv[u] = __bfloat162float(xr[i]), wv[u] = wr[i];
-  }
-  float ss = 0.f;
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u)
-    if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
-  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) {
-    const float v = __bfloat162float(xr[i]);
-    ss = __fmaf_rn(v, v, ss);
-  }
-  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    if (i < hidden) yr[i] = __fmul_rn(xv[u] * inv, offset + wv[u]);
-  }
-  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512)
-    yr[i] = __fmul_rn(__bfloat162float(xr[i]) * inv, offset + wr[i]);
-}
-
 // k_tap_hc_mean (draft.cu) on bf16 streams.
 __global__ void k_tap_hc_mean16(const bf16* x, int H, int streams, float* feats, int ld, int slot) {
   pdl_trigger();
@@ -2188,9 +2157,10 @@ void launch_hc_row_norm(const float* x_scat, const float* inject, WT* wide, floa
 }  // namespace
 
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain, int rows,
-             int streams, int hidden, cudaStream_t st, float* wide_copy) {
-  k_hc_rows<<<dim3((hidden + 255) / 256, rows), 256, 0, st>>>(phase, x, wide, norm, inject, gain, streams, hidden,
-                                                              wide_copy);
+             int streams, int hidden, cudaStream_t st, float* wide_copy, bool fast_mix) {
+  const auto kernel = fast_mix ? k_hc_rows<true> : k_hc_rows<false>;
+  kernel<<<dim3((hidden + 255) / 256, rows), 256, 0, st>>>(phase, x, wide, norm, inject, gain, streams, hidden,
+                                                           wide_copy);
 }
 
 void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st) {
@@ -2729,16 +2699,6 @@ void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, 
     k_hc_rows16<<<dim3((hidden + 255) / 256, count), 256, 0, st>>>(
         phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
         hidden, wide_copy ? wide_copy + wide_at : nullptr);
-    at += count;
-  }
-}
-
-void hc_rmsnorm_bf16(const bf16* wide16, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                     int streams, int hidden, cudaStream_t st) {
-  for (int at = 0; at < rows;) {
-    const int count = std::min(rows - at, kMaxGridY);
-    k_hc_rmsnorm16<<<dim3(streams, count), 512, 0, st>>>(wide16 + size_t(at) * ldx, ldx, w, offset, eps,
-                                                         y + size_t(at) * ldy, ldy, hidden);
     at += count;
   }
 }
