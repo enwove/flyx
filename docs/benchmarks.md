@@ -433,6 +433,9 @@ What flyx's `--auto` took (`--auto aggressive` the same, but where a row names i
 | Mistral 5 Nano | all | binary16 | MTP |
 | | all, `--auto aggressive` | binary16, the prompt's index scores in e4m3 | MTP |
 
+These are the choices of the build above. On the RTX 5090 this repository's `--auto aggressive` takes FP8 K/V for
+Mistral 5 Nano, and the prompt's expert inputs in MXFP8 too; the cells here were not measured with them.
+
 The fastest settings found for the others, and the next one behind them. The settings were compared, and the "Next"
 times measured, from 21 to 25 December on other machines of the same GPUs, with llama.cpp `ca717f3`, SGLang v1.0.1 and
 Basalt v0.10.0 and v0.11.0; Muse Glimmer's on the RTX 5080 with Basalt, on the machine and the build above:
