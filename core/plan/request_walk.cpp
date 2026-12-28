@@ -74,4 +74,13 @@ void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t car
   out->walk_carried_prefill_bytes = carried_prefill_bytes;
 }
 
+HostTierFacts host_tier_facts_of(const RuntimeStateSnapshot& st) {
+  HostTierFacts f;
+  f.session_pinned_keys = &st.session_pinned_keys;
+  f.other_phase_off_gpu_keys = &st.other_phase_off_gpu_keys;
+  f.fixed = st.host_tiers_fixed;
+  f.fixed_pageable_keys = &st.fixed_host_pageable_keys;
+  return f;
+}
+
 }  // namespace flyx::plan

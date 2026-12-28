@@ -283,6 +283,7 @@ flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
+flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
 flyx_add_unit_test(key_set_test core/plan/key_set_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
@@ -882,6 +883,8 @@ add_test(NAME unified_planner COMMAND unified_planner_test)
 add_test(NAME decode_placement COMMAND decode_placement_test)
 # The decode layout's stages (core/plan/decode_layout.h), each on a small synthetic model (pure CPU).
 add_test(NAME decode_layout COMMAND decode_layout_test)
+# A prompt plan's stages (core/plan/prefill_layout.h), likewise (pure CPU).
+add_test(NAME prefill_layout COMMAND prefill_layout_test)
 # The object key containers against the standard ones: changes, copies that share, order-free hashes (pure CPU).
 add_test(NAME key_set COMMAND key_set_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).

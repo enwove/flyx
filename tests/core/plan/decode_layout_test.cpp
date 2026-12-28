@@ -13,92 +13,27 @@
 #include "core/plan/decode_layout.h"
 #include "core/plan/manifest_objects.h"
 #include "tests/common/check.h"
+#include "tests/core/plan/small_model.h"
 
 using namespace flyx;
-using interfaces::ObjectKind;
 using interfaces::ObjectLocation;
-using interfaces::OwnerKind;
-using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
-using interfaces::ResourceStep;
-using interfaces::StepKind;
 using interfaces::StepUse;
 using plan::DecodeDraft;
 using plan::DecodeTask;
 using plan::DecodeVariant;
 using test::check;
+using test::kExperts;
+using test::kLayers;
+using test::kMiB;
+using test::small_model;
+using test::SmallModel;
 
 namespace {
 
-constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kLayers = 4, kExperts = 8;
-
-struct Model {
-  std::shared_ptr<ResourceManifest> m = std::make_shared<ResourceManifest>();
-  int embed = -1, head = -1, graph = -1;
-  int dense[kLayers], kv[kLayers], draft[kLayers], experts[kLayers][kExperts];
-};
-
-// embed, 4 x (32 MiB dense, 8 experts of 4 MiB with falling prior heat, 16 MiB of K/V and its 2 MiB low-bit copy),
-// head.
-Model model() {
-  Model x;
-  ResourceManifest& m = *x.m;
-  const auto add = [&](const std::string& name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes,
-                       int part = 0) {
-    ResourceObject o;
-    o.name = name;
-    o.kind = kind;
-    o.owner = {owner, index};
-    o.part = part;
-    o.bytes = bytes;
-    o.persistent = kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft;
-    return m.add_object(o);
-  };
-  const auto read = [&](ResourceStep& st, int id, uint64_t in_place = 0) {
-    StepUse u;
-    u.object = id;
-    u.bytes = m.objects[size_t(id)].bytes;
-    u.read_in_place_bytes = in_place;
-    st.uses.push_back(u);
-  };
-  const auto step = [&](StepKind kind, int layer) -> ResourceStep& {
-    ResourceStep st;
-    st.kind = kind;
-    st.physical_layer = st.visit = layer;
-    m.steps.push_back(st);
-    return m.steps.back();
-  };
-  x.embed = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, 8 * kMiB);
-  for (int l = 0; l < kLayers; ++l) {
-    const std::string at = "L" + std::to_string(l) + ".";
-    x.dense[l] = add(at + "dense", ObjectKind::dense_weights, OwnerKind::layer, l, 32 * kMiB);
-    for (int e = 0; e < kExperts; ++e) {
-      const int id = x.experts[l][e] =
-          add(at + "e" + std::to_string(e), ObjectKind::expert_group, OwnerKind::layer, l, 4 * kMiB, e);
-      m.objects[size_t(id)].expert_first = uint32_t(e);
-      m.objects[size_t(id)].expert_count = 1;
-      m.objects[size_t(id)].prior_heat = double(kExperts - e);
-    }
-    x.kv[l] = add(at + "kv", ObjectKind::kv_exact, OwnerKind::visit, l, 16 * kMiB);
-    x.draft[l] = add(at + "kv2", ObjectKind::kv_draft, OwnerKind::visit, l, 2 * kMiB);
-  }
-  x.head = add("head", ObjectKind::head_weights, OwnerKind::model, 0, 16 * kMiB);
-  x.graph = add("graphs", ObjectKind::graph, OwnerKind::model, 0, 2 * kMiB);
-  read(step(StepKind::embed, -1), x.embed, 4096);
-  for (int l = 0; l < kLayers; ++l) {
-    ResourceStep& st = step(StepKind::layer, l);
-    read(st, x.dense[l]);
-    for (int id : x.experts[l]) read(st, id, kMiB);
-    read(st, x.kv[l]);
-  }
-  read(step(StepKind::head, -1), x.head);
-  return x;
-}
-
 // One solve's inputs, by default a device that holds it all, streamed decode rounds, and no limit on host memory.
 struct Solve {
-  Model x = model();
+  SmallModel x = small_model();
   plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
   plan::PlanRequest req;
   DecodeVariant variant;

@@ -252,6 +252,15 @@ add_library(flyx_core STATIC
   core/plan/decode_round_price.cpp
   core/plan/decode_layout.cpp
   core/plan/decode_search.cpp
+  core/plan/move_in_source.cpp
+  core/plan/plan_contents.cpp
+  core/plan/prefill_pricer.cpp
+  core/plan/prefill_by_hand.cpp
+  core/plan/prefill_home_pool.cpp
+  core/plan/prefill_stay_home.cpp
+  core/plan/prefill_shapes.cpp
+  core/plan/prefill_search.cpp
+  core/plan/prefill_layout.cpp
   core/plan/auto_config.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
@@ -301,6 +310,9 @@ flyx_for_size(flyx_core FAST
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
   core/plan/decode_round_price.cpp core/plan/decode_layout.cpp core/plan/decode_search.cpp
+  core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
+  core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
+  core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp
   core/exec/plan_allocator.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/

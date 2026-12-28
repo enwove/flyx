@@ -33,6 +33,8 @@ inline uint64_t align_pool_slot(uint64_t v) { return (v + kPoolSlotAlignment - 1
 PassWalkContract walk_contract_of(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
 WalkOptions state_walk_options(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
 void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t carried_prefill_bytes);
+// Where the host copies of this state's weights are.  Refers to `st`.
+HostTierFacts host_tier_facts_of(const RuntimeStateSnapshot& st);
 
 // Gives the residents `should_keep` names a host copy (keep_host_for_streaming) where `accept_walk` takes the walk with
 // them: *wp and *wr_out are then that plan and its walk.  All or none.
