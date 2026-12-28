@@ -1710,8 +1710,7 @@ void test_prompt_rows_fed(const char* model, const flyx_backend_api* cpu) {
   check(first.passes == 1.0 && first.pass_rows == double(rows) && both.passes == 1.0 && both.pass_rows == double(rows),
         "prompt rows: one pass of " + std::to_string(rows) + " rows counted (" + std::to_string(both.passes) + ", " +
             std::to_string(both.pass_rows) + ")");
-  check(plan::round_count(first.decoded) > 0.0 && plan::round_count(both.decoded) > plan::round_count(first.decoded),
-        "prompt rows: beside the rounds decoded since");
+  check(first.rounds > 0.0 && both.rounds > first.rounds, "prompt rows: beside the rounds decoded since");
   flyx_test_delegate(nullptr);
 }
 
@@ -1990,7 +1989,7 @@ void test_move_once_shown(const char* model, const flyx_backend_api* cpu) {
     rounds.speeds = &speeds;
     plan::PreparedLayout held, in_host;
     held.round = {.sessions = 1, .cls = plan::ReplyClass::drafted};
-    in_host.round = {.sessions = 1, .cls = plan::ReplyClass::undrafted};
+    in_host.round = {.sessions = 1, .cls = plan::ReplyClass::plain};
     held.prices.ms = held.together.ms = {1.0};
     in_host.prices.ms = in_host.together.ms = {2.0};
     held.move_ms = {0.0, 50.0};

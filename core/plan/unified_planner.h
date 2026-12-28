@@ -676,14 +676,17 @@ inline double tokens_ahead(const ReplyEstimates& e, int budget) {
 // move_timing, DecodeConcurrency, DecodedMix, LayoutTimes).
 //
 // Two decode layouts can each be the better one by what decoding does, which changes while it runs: where the drafters'
-// weights the device cannot hold beside the model's are (held on the device or read from host memory by the rounds
-// that draft, WorkBatch::draft_share), by the text (chat accepts a few drafts a round, code continued or a document
-// copied many); the room left a prompt pass (DecodeLayoutRound::pass_room_mib), by the prompts that come (each pass
+// weights the device cannot hold beside the model's are (held on the device or read from host memory by the rounds that
+// draft, WorkBatch::draft_share), by the text (chat accepts a few drafts a round, code continued or a document copied
+// many); which layers' MLPs the CPU runs, by the rows of the rounds (cheap for plain decoding's one row, dear for a
+// lookup's many); the room left a prompt pass (DecodeLayoutRound::pass_room_mib), by the prompts that come (each pass
 // spares the weights it displaces their copy back, each round lacks those the room took); and the sessions the layout
 // is priced for decoding together (RuntimeStateSnapshot::decode_sessions), by the requests that come (a lone user's
 // rounds share nothing, several users' rounds of a layout that reads weights in place share one read of them).  A move
 // copies weights and recaptures every round's graph.  So it is a rental decision: decoding stays in the current layout
-// until what it lost against the other reaches what the move costs.
+// until what it lost against the other reaches what the move costs.  Among several others each has a rental of its own:
+// what was lost against one pays for no move to another.
+//
 // Weighed after every token, that spends at most twice what the better of never moving and moving at once would have,
 // however long the other layout leads.  The planner weighs only where decoding can move (a lone session's decode home,
 // UnifiedPlanner::weigh_decode_layouts), and the tokens until the next weighing are decoded in the layout it then
@@ -1001,21 +1004,26 @@ double settle_on_grid(double settled, double x, double anchor, double least, dou
 // FLYX_MAX_ROWS.  A clear change moves both the rows and the price they add.
 double settle_round_rows(double settled, double x, const RoundRowsPrices& scale);
 
-// The replies a decode layout is prepared for: those a drafter drafts (their rounds read the drafters' draft parts:
-// WorkBatch::draft_share 1), and the others, whose rounds verify drafts looked up in the text or none (draft_share 0).
-// A load without a drafter has the others alone.
-enum class ReplyClass : uint8_t { drafted, undrafted };
-inline constexpr size_t kReplyClasses = 2;
+// The replies a decode layout is prepared for, by the rounds that decode them: a drafter's (they read the drafters'
+// draft parts: WorkBatch::draft_share 1), plain decoding's of one row, and those that verify drafts looked up in the
+// text (both at draft_share 0).  A load without a drafter has no drafted ones, one that looks nothing up no lookups.
+enum class ReplyClass : uint8_t { drafted, plain, lookup };
+inline constexpr size_t kReplyClasses = 3;
 // The class of a load's replies where nothing says otherwise: drafted where it drafts.
-inline ReplyClass expected_class(bool drafts) { return drafts ? ReplyClass::drafted : ReplyClass::undrafted; }
+inline ReplyClass expected_class(bool drafts) { return drafts ? ReplyClass::drafted : ReplyClass::plain; }
 // The class a work batch is stamped for.
-inline ReplyClass reply_class(const WorkBatch& w) { return expected_class(w.speculation && w.draft_share > 0.0); }
+inline ReplyClass reply_class(const WorkBatch& w) {
+  if (w.speculation && w.draft_share > 0.0) return ReplyClass::drafted;
+  return w.round_width > 0 ? ReplyClass::lookup : ReplyClass::plain;
+}
 
 // What a load's replies are made of: what a decode layout is solved for, the load's prior (workload_prior) until
 // decoding has shown otherwise (settle_workload; the sessions once the layouts for them pay their move:
 // UnifiedPlanner::weigh_decode_layouts).
 struct Workload {
-  // The drafts a round of each class verifies (WorkBatch::round_width), as measured where decoding ran in its layout.
+  // The drafts a round of each class verifies (WorkBatch::round_width): the drafted ones' as measured of a drafter's
+  // rounds in their layout, the lookups' of the lookup rounds, whichever layout ran them (0: none are looked up), plain
+  // decoding's 0.
   std::array<int, kReplyClasses> round_width{};
   int sessions = 1;  // decoding together (RuntimeStateSnapshot::decode_sessions)
   // The rows a prompt adds whose pass the class's layout weighs (0: none).
@@ -1025,11 +1033,10 @@ struct Workload {
   double first_output_weight = 0.0;  // its replies' ReplyObjective::first_output_weight
   bool operator==(const Workload&) const = default;
 };
-// The workload a load starts from, whoever reads its replies (every WorkloadKind): one session; its expected class's
-// round the one the load expects (`expected_width`: Engine::compute_unified_decode_round_width, 0 without a drafter);
-// where it drafts, the others' a lookup of the most drafts a launch of FLYX_MAX_ROWS rows holds (`lookup_widths`:
-// Plans::given_widths; none below FLYX_MAX_ROWS: plain decoding's 0); `first_output_weight` its replies'.  It states no
-// prompt pass.
+// The workload a load starts from, whoever reads its replies (every WorkloadKind): one session; where it drafts, the
+// drafted round the one the load expects (`expected_width`: Engine::compute_unified_decode_round_width); a lookup of
+// the most drafts a launch of FLYX_MAX_ROWS rows holds (`lookup_widths`: Plans::given_widths; none below FLYX_MAX_ROWS:
+// 0); `first_output_weight` its replies'.  It states no prompt pass.
 Workload workload_prior(bool drafts, int expected_width, const std::vector<int>& lookup_widths,
                         double first_output_weight);
 
@@ -1040,14 +1047,14 @@ inline int least_weighed_pass_rows(int min_shape_rows, int bound_pass_rows) {
 }
 // What decoding in one class's layout showed since that class's block last closed.
 struct WorkloadBlock {
-  DecodedMix decoded;      // the rounds, by round plan and lookup width
+  double rounds = 0.0;     // decoded in that layout
   double passes = 0.0;     // the prompt passes that ran beside that layout and its room weighs
   double pass_rows = 0.0;  // the rows their prompts added, summed
 };
-// The statistics of closed blocks, NaN where none closed or none was measured: the rows of each class's rounds
-// (price_equivalent_rows), the mean rows of its passes and its rounds for each pass, those of the blocks without one
-// before it counted (none in this block either: at least the rounds since the last pass, so the value in force where
-// that is more); the requests' mean first-output weight.
+// The statistics of closed blocks, NaN where none closed or none was measured: the rows of a drafter's rounds and of
+// the lookups (price_equivalent_rows; plain decoding's are one), the mean rows of a class's passes and its rounds for
+// each pass, those of the blocks without one before it counted (none in this block either: at least the rounds since
+// the last pass, so the value in force where that is more); the requests' mean first-output weight.
 struct WorkloadEvidence {
   std::array<double, kReplyClasses> round_rows, pass_rows, pass_rounds;
   double first_output_weight = std::numeric_limits<double>::quiet_NaN();
@@ -1162,10 +1169,10 @@ struct PreparedLayout {
   // The least a pool weight it keeps saves a round [ms a byte] (none saves: infinite).
   double least_saves = std::numeric_limits<double>::infinity();
 };
-// Whether prepared layout `drafted` serves the other class's replies as well: it holds all `other` holds and runs its
-// rounds alike (holds_all_of), and the other class's prompt pass costs no more against it (`drafted_for_other`, its
-// quote for that pass) than against `other` (other.pass); with no pass quoted, holds_all_of alone.
-bool serves_alone(const PreparedLayout& drafted, const PassRoomQuote& drafted_for_other, const PreparedLayout& other);
+// Whether prepared layout `one` serves the replies of `other`'s class as well: it holds all `other` holds and runs its
+// rounds alike (holds_all_of), and that class's prompt pass costs no more against it (`one_for_other`, its quote for
+// that pass) than against `other` (other.pass); with no pass quoted, holds_all_of alone.
+bool serves_alone(const PreparedLayout& one, const PassRoomQuote& one_for_other, const PreparedLayout& other);
 // `layout`'s prices of decode layout `plan` at a context of `context` tokens on `cache_layers` (price_layout_rounds):
 // a session's (`one` where priced already), and those of layout->round.sessions decoding together.
 void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, const UnifiedPlan& plan,
@@ -1176,14 +1183,14 @@ void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, c
 // prompt passes weighed beside layouts[here] while it decoded the mix, another layout of here's class is rated as if
 // they had run beside it: the mix's time there and, for each pass, what its quote costs a reply more than here's
 // (PassRoomQuote::pass_ms), which counts every session a pass holds up, so over here's sessions; infinite where that
-// leaves no time.  A layout of the other class, and every one where nothing was decoded, is rated by its rounds alone.
+// leaves no time.  A layout of another class, and every one where nothing was decoded, is rated by its rounds alone.
 std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
                                    const DecodedMix& mix, const std::vector<LayoutTimes>& times = {}, int here = -1,
                                    double passes = 0.0);
 // The layout rated highest, the first of equals, `but` left out; -1 where none is left.
 int fastest_layout(const std::vector<double>& rates, int but = -1);
 // The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
-// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals (the drafted one).
+// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals.
 int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds);
 // Whether layouts prepared for `now` may differ from `layouts`, prepared for `was`, or be rated otherwise.  For a
 // class: its round's width changed; or what its pass is weighed by did (prompt_rows, reply_rounds, the first output's
@@ -1198,21 +1205,23 @@ double least_resident_saving(const std::vector<PreparedLayout>& layouts, ReplyCl
 struct PreparedMerge {
   std::vector<PreparedLayout> layouts;
   std::vector<LayoutTimes> times;
+  std::vector<LayoutRental> rentals;
   std::vector<bool> kept;  // one a layout: the entered one, as it was
   int entered = 0;
   int stale = -1;  // the entered one, where no layout of the workload has its placement (-1: one has)
   // The round the workload states for the entered one, where a layout for it has the entered one's placement and that
   // one is solved for another.
   std::optional<DecodeLayoutRound> next_round;
-  // The others are for the rounds the others were before: what was lost against them still counts.
-  bool same_others = false;
 };
-// `fresh` in place of `old`, decoding being in old[entered]; `times`, one for each of `old`.  `twin`: the fresh layout
-// of old[entered]'s class, room and placement (-1: none).  It becomes old[entered] whole, with what was weighed of
-// fresh[twin]: its quotes, least_saves and moves.  With no twin old[entered] comes last, stale: decoding stays in it
-// until a move away pays; its moves and the fresh layouts' then count it already.  Every other layout starts from the
-// time factor of the old layout of its class (old[entered] where of that class), 1 where there was none.
-PreparedMerge merge_prepared(std::vector<PreparedLayout> old, const std::vector<LayoutTimes>& times, int entered,
+// `fresh` in place of `old`, decoding being in old[entered]; `times` and `rentals` (what was lost against each), one
+// for each of `old`.  `twin`: the fresh layout of old[entered]'s class, room and placement (-1: none).  It becomes
+// old[entered] whole, with what was weighed of fresh[twin]: its quotes, least_saves and moves.  With no twin
+// old[entered] comes last, stale: decoding stays in it until a move away pays; its moves and the fresh layouts' then
+// count it already.  Every other layout starts from the time factor of the old layout of its class (old[entered] where
+// of that class), 1 where there was none, and keeps the rental of the old one solved for its round: what was lost
+// against a layout that is no more counts against none.
+PreparedMerge merge_prepared(std::vector<PreparedLayout> old, const std::vector<LayoutTimes>& times,
+                             const std::vector<LayoutRental>& rentals, int entered,
                              std::vector<PreparedLayout> fresh, int twin);
 
 // The context, in tokens, at which decode layouts' round prices are stated where layouts are compared or a load's round
@@ -1244,12 +1253,15 @@ struct LayoutChoice {
   double ahead = 0.0;                       // DecodeWeighing::ahead
   uint16_t from_room_mib = 0, to_room_mib = 0;  // DecodeLayoutRound::pass_room_mib, of prepared layouts
 };
-// Prepared layout `here` against the fastest other (prepared_rates, fastest_layout): `w.timed` noted into
-// (*times)[here] at here's prices of its rounds, `w.passes` weighed beside it, then the rental at here's move there
-// plus `solve_ms`.  Two layouts or more.
+// Prepared layout `here` against the others (prepared_rates): `w.timed` noted into (*times)[here] at here's prices of
+// its rounds, `w.passes` weighed beside it, then each other's rental, (*rentals)[i], at here's move there plus
+// `solve_ms`.  Of those whose move pays, now or once the first output is shown, the choice is the one that gains most:
+// what was lost against it and what the tokens ahead would lose, less its move.  Where none does, decoding stays and
+// the choice names the fastest other.  A move made now forgets every loss: they were the layout's it leaves.  Two
+// layouts or more.
 LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
                                     const DecodeWeighing& w, const LayoutRounds& rounds,
-                                    std::vector<LayoutTimes>* times, LayoutRental* rental);
+                                    std::vector<LayoutTimes>* times, std::vector<LayoutRental>* rentals);
 
 // The layout decoding is in and the one solved for the sessions measured, both priced for those sessions
 // (price_layout_rounds), and the move from the one to the other (layout_move_ms, its solve aside).
@@ -1275,6 +1287,11 @@ struct DecodeHome {
 };
 // Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
 struct LayoutsTaken {
+  // A round of the caller's solve (UnifiedPlanner::prepare_load_layouts), whichever layout is entered.
+  struct SolvedRound {
+    double ms = 0.0;       // UnifiedPlan::exec_ms
+    uint64_t off_gpu = 0;  // bytes_off_gpu
+  };
   struct Layout {
     DecodeLayoutRound round;
     std::vector<double> move_ms;      // PreparedLayout::move_ms
@@ -1283,6 +1300,7 @@ struct LayoutsTaken {
   int entered = 0;
   std::vector<double> rates;  // tokens a millisecond by the acceptance a session starts from (one layout: none)
   std::vector<Layout> layouts;
+  std::optional<SolvedRound> solved;  // of a load's layouts (none: that solve failed)
 };
 // What a weighing asks of its home.
 struct HomeAsk {
@@ -1300,6 +1318,8 @@ struct DecodeHomeChoice {
     Workload was, now;
     std::array<bool, kReplyClasses> closed{};  // the classes whose block closed; of each, its rounds and passes
     std::array<double, kReplyClasses> rounds{}, passes{};
+    // The rounds of a kind its drafts settled over (WorkloadCounts::kinds; 0: as many have not been decoded yet).
+    std::array<double, kReplyClasses> kind_rounds{};
     // Of a closed class that weighs a pass: what the resident that saves least saves over the rounds for each pass,
     // as a multiple of its copy back.
     std::array<double, kReplyClasses> shed_margin{};
@@ -2219,15 +2239,16 @@ class UnifiedPlanner {
   // Where no layout holds the context beside the room `req` leaves a prompt pass (WorkBatch::pass_room_bytes), it is
   // solved on the whole decode budget (UnifiedPlan::takes_pass_room).
   UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
-  // The decode layouts to prepare for `workload`.  `decode` is the caller's solve of `req` at `post_ctx`, `req` stamped
-  // with class_round(workload, reply_class(req.work)).  Where `req` drafts (WorkBatch::speculation) the other class's
-  // layout is solved too, `req` stamped with class_round of it.  Where `workload` states a class's prompt pass, its
-  // layout is weighed against the room that pass needs (weigh_pass_room).  The drafted one first; where it serves the
-  // other class's replies as well or better (serves_alone), it alone.  Each is priced (price_prepared_layout at
-  // `context` on `cache_layers`, the layers the published expert cache serves; null before a layout is published: each
-  // on the layers its own solve gives the cache) with its moves to the others (layout_move_ms at *rounds.speeds and
-  // rounds.dense_cpu's fits).  A failed `decode` is returned alone and unpriced; a failed other solve leaves `decode`
-  // alone.
+  // The decode layouts to prepare for `workload`: for each class of replies the load decodes (drafted where `req`
+  // drafts, WorkBatch::speculation; plain where it runs plain rounds, LayoutRounds::plans; lookups where the workload
+  // states their drafts) the one its rounds are fastest in, in ReplyClass's order.  `decode` is the caller's solve of
+  // `req` at `post_ctx`, `req` stamped with class_round(workload, reply_class(req.work)); each other class's is solved
+  // here, `req` stamped with class_round of it.  Where `workload` states a class's prompt pass, its layout is weighed against the room that pass needs
+  // (weigh_pass_room).  One whose replies another serves as well or better (serves_alone) is left out, the later of two
+  // that serve each other's, never the first.  Each is priced (price_prepared_layout at `context` on `cache_layers`,
+  // the layers the published expert cache serves; null before a layout is published: each on the layers its own solve
+  // gives the cache) with its moves to the others (layout_move_ms at *rounds.speeds and rounds.dense_cpu's fits).  A
+  // failed `decode` is returned alone and unpriced; a class whose solve fails has no layout.
   std::vector<PreparedLayout> prepare_decode_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode,
                                                      const Workload& workload, const LayoutRounds& rounds, int context,
                                                      const std::vector<int>* cache_layers);
@@ -2290,9 +2311,9 @@ class UnifiedPlanner {
   // The rows of the passes the load weighs are taken from `req` too (least_weighed_pass_rows, max_prefill_rows).
   LayoutsTaken prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode, double solve_ms,
                                     const LayoutRounds& rounds, UnifiedPlan* entered);
-  // Decoding moves between `layouts` (one or more, the drafted one first) from now on, no reply timed in them yet, and
-  // enters the one start_layout names; a move's solve is taken to cost `solve_ms`.  The rentals' losses stay, the times
-  // of rounds in flight do not.
+  // Decoding moves between `layouts` (one or more) from now on, no reply timed in them yet, and enters the one
+  // start_layout names; a move's solve is taken to cost `solve_ms`.  What was lost against the sessions' layout stays,
+  // against the layouts before and the times of rounds in flight do not.
   LayoutsTaken take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
   // The entered layout's round prices as published (`published`, `manifest`) at a context of `context` tokens on
   // `cache_layers`, the layers the published expert cache serves: what the chooser's costs start from.  Every prepared
@@ -2312,12 +2333,13 @@ class UnifiedPlanner {
   //    prompt pass the same room, both priced for the sessions measured (weigh_session_layouts).  A move makes them the
   //    workload's and prepares the layouts again for them, decoding in the one start_layout names.  Where they do not
   //    differ, that rental forgets its loss.
-  //  - Then, with two layouts or more, the entered one against the fastest other (weigh_prepared_layouts): the
-  //    drafters' weights held on the device, or in host memory, read by the rounds that draft; the room left a prompt
-  //    pass, by the passes that ran beside the entered one.
+  //  - Then, with two layouts or more, the entered one against each other (weigh_prepared_layouts): the
+  //    drafters' weights held on the device, or in host memory, read by the rounds that draft; the layers the CPU runs,
+  //    cheap for a row and dear for many; the room left a prompt pass, by the passes that ran beside the entered one.
   // The workload follows what was measured (settle_workload): the rounds decoded in a class's layout and the prompt
-  // passes beside it close that class's block once it holds kPriorDecodeRounds rounds, the replies' weights
-  // theirs once as many were decoded.  Where a settled change is one a solve or a rate reads (preparation_needed), the
+  // passes beside it close that class's block once it holds kPriorDecodeRounds rounds, a drafter's rounds in the
+  // drafted layout and the lookup rounds in any settle their drafts once there are as many, the replies' weights theirs
+  // once as many rounds were decoded.  Where a settled change is one a solve or a rate reads (preparation_needed), the
   // layouts are prepared again (prepare_settled) and decoding stays where it is: it enters one of them by the rental
   // above, from the next weighing on.  Where the one it is in is also the one for the round settled, decode_round()
   // becomes that round at the first home that publishes a layout whichever it is, or where the two rounds' differ
@@ -2488,6 +2510,10 @@ class UnifiedPlanner {
   // What decoding showed that no closed block holds yet.
   struct WorkloadCounts {
     std::array<WorkloadBlock, kReplyClasses> blocks;
+    // The rounds that verify a drafter's drafts, of those decoded in the drafted layout, and the lookup rounds of every
+    // layout (copied text is seen whichever decodes it, also where lookups have none of their own), each since its
+    // drafts last settled.
+    std::array<DecodedMix, kReplyClasses> kinds;
     double weight_rounds = 0.0;  // the rounds decoded since the weight's block last closed
     // DecodeMeasurements' as it did.
     double begun_at = 0.0, weight_at = 0.0;
@@ -2499,11 +2525,11 @@ class UnifiedPlanner {
     std::vector<PreparedLayout> prepared;  // what decoding moves between
     int entered = 0;                       // the one decoding is in
     std::vector<LayoutTimes> times;        // what replies decoded alone in each took against its prices
-    LayoutRental draft_rental;             // between the prepared layouts
+    std::vector<LayoutRental> rentals;     // the entered one against each of them (against itself: nothing lost)
     LayoutRental sessions_rental;          // between the entered one and the one solved for the sessions measured
     WorkloadCounts counts;
-    // The rounds' prices by rows in each class's layout as last taken (the lone one's where one serves both), never as
-    // prepared again: what is measured does not read prices its own answer made.
+    // The rounds' prices by rows in each class's layout as last taken (of a class with none, in the one its round costs
+    // least in), never as prepared again: what is measured does not read prices its own answer made.
     std::array<RoundRowsPrices, kReplyClasses> scale;
     bool prepare_due = false;  // the layouts are to be prepared again for the workload
     // DecodeMeasurements::generations as that first waited for a reply's first output (none: it has not).

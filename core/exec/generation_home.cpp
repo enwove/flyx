@@ -97,10 +97,10 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   // Alone on the engine, the session may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one
-  // for the sessions decoding together, the drafters' weights' other one, one leaving a prompt pass another room); the
-  // work below is then solved for it, never taken from the bound layout's, which the bound launch knows by its rounds'
-  // width alone.  A move or a preparation that waited for the reply's first output is left to the next reply where this
-  // one has ended.
+  // for the sessions decoding together, the one another kind of round is fastest in, one leaving a prompt pass another
+  // room); the work below is then solved for it, never taken from the bound layout's, which the bound launch knows by
+  // its rounds' width alone.  A move or a preparation that waited for the reply's first output is left to the next
+  // reply where this one has ended.
   const bool ended = finish_ || emitted_ >= max_new_ || (phase_ == Phase::kRounds && !launching_);
   bool moved = false;
   if (e_->generations() <= 1 && !(move_waits_ && ended)) {

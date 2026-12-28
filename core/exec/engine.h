@@ -672,7 +672,7 @@ class Engine {
   // The planner's start of a load (UnifiedPlanner::start_workload): the workload it starts from, no layout prepared.
   void reset_workload();
   // The lines of a weighing's choice (weigh_decode_layouts), which took `took_ms` with the layouts it prepared again,
-  // and of decode layouts taken: with two, one about the drafters' weights, and one for each layout a prompt pass was
+  // and of decode layouts taken: with two or more, one that rates them, and one for each layout a prompt pass was
   // quoted against.
   void log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) const;
   // The workload a weighing's closed blocks settled, and the layouts prepared again for it.

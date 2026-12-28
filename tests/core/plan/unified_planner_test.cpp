@@ -3827,17 +3827,17 @@ void test_layout_round_prices() {
 }
 
 // plan::workload_prior and plan::class_round: the rounds a load's decode layouts are solved for.  A drafted round
-// verifies the drafters' width, an undrafted one the widest lookup below FLYX_MAX_ROWS (plain decoding's none where the
-// load looks none up), each the round written out for its draft share, share * width + (1 - share) * lookup; one
-// session; no drafter, plain decoding's round.  A stamp writes the width and the share, on a request the sessions too.
+// verifies the drafters' width, a plain one no draft, a lookup the widest below FLYX_MAX_ROWS; the first reads the
+// drafters' draft parts, the others do not; one session.  A stamp writes the width and the share, on a request the
+// sessions too.
 void test_workload_prior() {
   const std::vector<int> given = {3, 7, 15, 31, 47, 63};
-  check(workload_prior(true, 15, given, 0.0) == Workload{.round_width = {15, 15}, .sessions = 1} &&
-            workload_prior(true, 7, {3, 7, 15}, 0.0) == Workload{.round_width = {7, 15}, .sessions = 1} &&
-            workload_prior(true, 7, {}, 0.0) == Workload{.round_width = {7, 0}, .sessions = 1} &&
-            workload_prior(false, 0, {3, 7, 15}, 0.0) == Workload{.round_width = {0, 0}, .sessions = 1},
-        "workload prior: the drafters' width and the widest lookup a launch holds, one session; no drafter, plain "
-        "decoding's");
+  check(workload_prior(true, 15, given, 0.0) == Workload{.round_width = {15, 0, 15}, .sessions = 1} &&
+            workload_prior(true, 7, {3, 7, 15}, 0.0) == Workload{.round_width = {7, 0, 15}, .sessions = 1} &&
+            workload_prior(true, 7, {}, 0.0) == Workload{.round_width = {7, 0, 0}, .sessions = 1} &&
+            workload_prior(false, 0, {3, 7, 15}, 0.0) == Workload{.round_width = {0, 0, 15}, .sessions = 1},
+        "workload prior: the drafters' width, plain decoding's none and the widest lookup a launch holds, one session; "
+        "no drafter, none drafted");
   const std::vector<std::vector<int>> lookups = {{}, {3}, {3, 7}, {3, 7, 15}, given};
   int cases = 0, written_out = 0;
   for (int width = 0; width <= 15; ++width) {
@@ -3845,24 +3845,25 @@ void test_workload_prior() {
       int widest = 0;
       for (const int k : list)
         if (k < FLYX_MAX_ROWS) widest = std::max(widest, k);
-      for (const double share : {0.0, 1.0}) {
-        const ReplyClass cls = share > 0.0 ? ReplyClass::drafted : ReplyClass::undrafted;
+      const std::array<int, kReplyClasses> widths = {width, 0, widest};
+      for (const ReplyClass cls : {ReplyClass::drafted, ReplyClass::plain, ReplyClass::lookup}) {
         const DecodeLayoutRound round = class_round(workload_prior(true, width, list, 0.0), cls);
         ++cases;
-        if (round.round_width == std::lround(share * double(width) + (1.0 - share) * double(widest)) &&
-            round.draft_share() == share && round.sessions == 1 && round.cls == cls)
+        if (round.round_width == widths[size_t(cls)] &&
+            round.draft_share() == (cls == ReplyClass::drafted ? 1.0 : 0.0) && round.sessions == 1 && round.cls == cls)
           ++written_out;
       }
     }
   }
-  check(cases == 160 && written_out == cases,
-        "class round: each share's round as written out, " + std::to_string(written_out) + " of " +
+  check(cases == 240 && written_out == cases,
+        "class round: each class's round as written out, " + std::to_string(written_out) + " of " +
             std::to_string(cases));
   const Workload weighed = workload_prior(true, 7, {3, 7, 15}, 10.0);
-  check(weighed.first_output_weight == 10.0 && weighed.prompt_rows == std::array<int, kReplyClasses>{0, 0} &&
-            weighed.reply_rounds == std::array<int, kReplyClasses>{0, 0} &&
+  check(weighed.first_output_weight == 10.0 && weighed.prompt_rows == std::array<int, kReplyClasses>{} &&
+            weighed.reply_rounds == std::array<int, kReplyClasses>{} &&
             class_round(weighed, ReplyClass::drafted).pass_room_mib == 0 &&
-            class_round(weighed, ReplyClass::undrafted).pass_room_mib == 0,
+            class_round(weighed, ReplyClass::plain).pass_room_mib == 0 &&
+            class_round(weighed, ReplyClass::lookup).pass_room_mib == 0,
         "workload prior: the weight given, no prompt pass stated and no room");
 
   WorkBatch work;
@@ -3871,15 +3872,15 @@ void test_workload_prior() {
   DecodeLayoutRound{}.stamp(&work);
   check(work.round_width == 0 && work.draft_share == 1.0, "stamp: a round not prepared, no drafts at share 1");
   const DecodeLayoutRound plain = class_round(workload_prior(false, 0, {3, 7, 15}, 0.0), expected_class(false));
-  check(plain == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::undrafted} &&
+  check(plain == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::plain} &&
             plain.draft_share() == 0.0,
         "class round: no drafter, plain decoding's round at share 0");
   PlanRequest req;
-  DecodeLayoutRound{.sessions = 2, .round_width = 7, .cls = ReplyClass::undrafted}.stamp(&req);
+  DecodeLayoutRound{.sessions = 2, .round_width = 7, .cls = ReplyClass::lookup}.stamp(&req);
   check(req.work.round_width == 7 && req.work.draft_share == 0.0 && req.state.decode_sessions == 2 &&
             req.work.pass_room_bytes == 0,
         "stamp: a request's width, share and sessions, no room");
-  DecodeLayoutRound{.sessions = 1, .round_width = 15, .cls = ReplyClass::undrafted, .pass_room_mib = 140}.stamp(&work);
+  DecodeLayoutRound{.sessions = 1, .round_width = 15, .cls = ReplyClass::lookup, .pass_room_mib = 140}.stamp(&work);
   check(work.round_width == 15 && work.draft_share == 0.0 && work.pass_room_bytes == 140 * kMiB,
         "stamp: a room of 140 MiB");
   DecodeLayoutRound{.sessions = 1, .round_width = 7}.stamp(&work);
@@ -3887,16 +3888,19 @@ void test_workload_prior() {
         "stamp: a round on the whole budget takes the room back");
   WorkBatch drafting;
   drafting.speculation = true;
-  WorkBatch looking_up = drafting, alone;
-  looking_up.draft_share = 0.0;
-  check(reply_class(drafting) == ReplyClass::drafted && reply_class(looking_up) == ReplyClass::undrafted &&
-            reply_class(alone) == ReplyClass::undrafted,
-        "reply class: drafted where a drafter drafts at share 1; at share 0, or with no drafter, undrafted");
+  WorkBatch looking_up = drafting, single = drafting, alone, copying;
+  looking_up.draft_share = single.draft_share = 0.0;
+  drafting.round_width = looking_up.round_width = copying.round_width = 15;
+  check(reply_class(drafting) == ReplyClass::drafted && reply_class(looking_up) == ReplyClass::lookup &&
+            reply_class(single) == ReplyClass::plain && reply_class(alone) == ReplyClass::plain &&
+            reply_class(copying) == ReplyClass::lookup,
+        "reply class: drafted where a drafter drafts at share 1; at share 0, or with no drafter, a lookup where the "
+        "round has drafts, else plain");
 }
 
 // plan::prepared_rates, plan::fastest_layout and plan::start_layout on hand-made prices.  The rounds: plain decoding (a
 // token) and a chain of 7 drafts (3 tokens expected), and lookups of 15.  Layout A, drafted, prices them at 10 and 20
-// ms and a lookup at 40 ms; B, undrafted, at 8 and 60 ms and 30 ms.
+// ms and a lookup at 40 ms; B, the lookups', at 8 and 60 ms and 30 ms.
 void test_prepared_rates() {
   const auto close_to = [](double a, double b) { return std::fabs(a - b) <= 1e-12 * std::max(1.0, std::fabs(b)); };
   LayoutRounds rounds;
@@ -3911,7 +3915,7 @@ void test_prepared_rates() {
     return l;
   };
   const PreparedLayout a = layout(ReplyClass::drafted, {10.0, 20.0}, 40.0);
-  const PreparedLayout b = layout(ReplyClass::undrafted, {8.0, 60.0}, 30.0);
+  const PreparedLayout b = layout(ReplyClass::lookup, {8.0, 60.0}, 30.0);
   std::vector<PreparedLayout> layouts = {a, b};
   const std::vector<double> priced = prepared_rates(layouts, rounds, {});
   check(priced.size() == 2 && close_to(priced[0], 0.15) && close_to(priced[1], 0.125) &&
@@ -3963,51 +3967,58 @@ void test_prepared_rates() {
         "price prepared layout: a session's prices given, one session: those, for both");
 }
 
-// UnifiedPlanner::prepare_decode_layouts on BlockDrafterRig against the two-layout rule written out, each on a planner
-// of its own: the request's layout and the other share's, solved at that share's round (lround(share * 7 + (1 - share)
-// * 15): the drafters' 7 drafts, a lookup of 15); two layouts where the held one does not hold all the other holds
-// (holds_all_of), else the held one, which a failed solve of the other leaves alone; each priced at the context given
-// (64, or 4,096) on the layers its solve gives the expert cache (or those given), with its move to the other, and
-// decoding starting in the one rated higher by no mix, the held one of equals.  The rig lends no graph room: no layout
-// drops its rounds' own graphs.
+// UnifiedPlanner::prepare_decode_layouts on BlockDrafterRig against the rule written out, each on a planner of its own:
+// a layout for each class the load decodes, drafted (the drafters' 7 drafts), plain (none) and lookup (15), solved
+// at its round, a class whose solve fails left out; from the last back to the second, one that another left holds all
+// of (holds_all_of) is dropped; each priced at the context given (64, or 4,096) on the layers its solve gives the
+// expert cache (or those given), with its moves to the others, and decoding starting in the one rated highest by no
+// mix, the first of equals.  The rig lends no graph room: no layout drops its rounds' own graphs.
 void test_prepared_decode_layouts() {
   BlockDrafterRig rig;
   const std::vector<int> lookups = {3, 7, 15};
   const Workload workload = workload_prior(true, 7, lookups, 0.0);
   const auto rounds_for = [&](const PlanRequest& req) { return rig.rounds(req); };
   struct ByRule {
-    bool ok = false, apart = false;
-    UnifiedPlan held, in_host;
-    LayoutRoundPrices held_prices, in_host_prices;
-    double held_move = 0.0, in_host_move = 0.0;  // to the other
-    int start = 0;                               // 0: held, 1: in host memory
+    struct Layout {
+      ReplyClass cls;
+      UnifiedPlan plan;
+      LayoutRoundPrices prices;
+      std::vector<double> move_ms;
+    };
+    std::vector<Layout> layouts;
+    int start = 0;
     uint64_t misses = 0;
   };
   const auto by_rule = [&](const PlanRequest& req, const LayoutRounds& rounds, const std::vector<int>* cache_layers,
                            int context = 64) {
     ByRule out;
     UnifiedPlanner planner;
-    const double share = req.work.draft_share;
-    PlanRequest there = req;
-    there.work.draft_share = 1.0 - share;
-    there.work.round_width = int(std::lround(there.work.draft_share * 7.0 + (1.0 - there.work.draft_share) * 15.0));
-    const UnifiedPlan here_plan = planner.solve_decode_layout(req, req.work.post_ctx());
-    const UnifiedPlan there_plan = planner.solve_decode_layout(there, req.work.post_ctx());
+    const std::array<int, kReplyClasses> widths = {7, 0, 15};
+    for (const ReplyClass cls : {ReplyClass::drafted, ReplyClass::plain, ReplyClass::lookup}) {
+      if (cls == ReplyClass::drafted && !req.work.speculation) continue;
+      if (cls == ReplyClass::plain && rounds.plans[0].width != 0) continue;  // no plain round: only drafted ones follow
+      PlanRequest there = req;
+      there.work.draft_share = cls == ReplyClass::drafted ? 1.0 : 0.0;
+      there.work.round_width = widths[size_t(cls)];
+      UnifiedPlan plan = planner.solve_decode_layout(there, req.work.post_ctx());
+      if (plan.ok && plan.manifest) out.layouts.push_back({.cls = cls, .plan = std::move(plan)});
+    }
     out.misses = planner.decode_layout_cache_misses();
-    out.ok = here_plan.ok && here_plan.manifest && there_plan.ok && there_plan.manifest;
-    if (!out.ok) return out;
-    out.held = share > 0.0 ? here_plan : there_plan;
-    out.in_host = share > 0.0 ? there_plan : here_plan;
-    out.apart = !holds_all_of(out.held, out.in_host);
-    const auto price = [&](const UnifiedPlan& p) {
-      return price_layout_rounds(rounds, p, *p.manifest, context,
-                                 cache_layers ? *cache_layers : p.expert_cache_layers);
-    };
-    out.held_prices = price(out.held);
-    out.in_host_prices = price(out.in_host);
-    out.held_move = layout_move_ms(out.held, out.in_host, *rounds.speeds, *rounds.dense_cpu);
-    out.in_host_move = layout_move_ms(out.in_host, out.held, *rounds.speeds, *rounds.dense_cpu);
-    out.start = layout_rate(rounds, out.in_host_prices, {}) > layout_rate(rounds, out.held_prices, {}) ? 1 : 0;
+    for (size_t i = out.layouts.size(); i-- > 1;) {
+      const UnifiedPlan plan = out.layouts[i].plan;
+      if (std::count_if(out.layouts.begin(), out.layouts.end(),
+                        [&](const ByRule::Layout& l) { return holds_all_of(l.plan, plan); }) > 1)  // itself is one
+        out.layouts.erase(out.layouts.begin() + std::ptrdiff_t(i));
+    }
+    double best = 0.0;
+    for (size_t i = 0; i < out.layouts.size(); ++i) {
+      ByRule::Layout& l = out.layouts[i];
+      l.prices = price_layout_rounds(rounds, l.plan, *l.plan.manifest, context,
+                                     cache_layers ? *cache_layers : l.plan.expert_cache_layers);
+      for (const ByRule::Layout& to : out.layouts)
+        l.move_ms.push_back(&to == &l ? 0.0 : layout_move_ms(l.plan, to.plan, *rounds.speeds, *rounds.dense_cpu));
+      if (const double rate = layout_rate(rounds, l.prices, {}); i == 0 || rate > best) best = rate, out.start = int(i);
+    }
     return out;
   };
   const auto prepare = [](UnifiedPlanner& planner, const PlanRequest& req, const LayoutRounds& rounds,
@@ -4020,25 +4031,24 @@ void test_prepared_decode_layouts() {
     return a.ms == b.ms && a.lookup_ms == b.lookup_ms;
   };
   const DecodeLayoutRound held_round = class_round(workload, ReplyClass::drafted);
-  const DecodeLayoutRound in_host_round = class_round(workload, ReplyClass::undrafted);
+  const DecodeLayoutRound lookup_round = class_round(workload, ReplyClass::lookup);
   const auto as_by_rule = [&](const std::vector<PreparedLayout>& got, const ByRule& want, const LayoutRounds& rounds) {
-    if (!want.ok) return false;
-    if (!want.apart)
-      return got.size() == 1 && got[0].round == held_round && got[0].plan.layout_hash == want.held.layout_hash &&
-             same_prices(got[0].prices, want.held_prices) && same_prices(got[0].together, got[0].prices) &&
-             got[0].move_ms == std::vector<double>{0.0} && start_layout(got, rounds) == 0;
-    return got.size() == 2 && got[0].round == held_round && got[1].round == in_host_round &&
-           got[0].plan.layout_hash == want.held.layout_hash && got[1].plan.layout_hash == want.in_host.layout_hash &&
-           same_prices(got[0].prices, want.held_prices) && same_prices(got[1].prices, want.in_host_prices) &&
-           same_prices(got[0].together, got[0].prices) && same_prices(got[1].together, got[1].prices) &&
-           got[0].move_ms == std::vector<double>{0.0, want.held_move} &&
-           got[1].move_ms == std::vector<double>{want.in_host_move, 0.0} && start_layout(got, rounds) == want.start;
+    bool same = !got.empty() && got.size() == want.layouts.size();
+    for (size_t i = 0; same && i < got.size(); ++i) {
+      const ByRule::Layout& w = want.layouts[i];
+      same = got[i].round == class_round(workload, w.cls) && got[i].plan.layout_hash == w.plan.layout_hash &&
+             same_prices(got[i].prices, w.prices) && same_prices(got[i].together, w.prices) &&
+             got[i].move_ms == w.move_ms;
+    }
+    return same && start_layout(got, rounds) == want.start;
   };
   check(held_round == DecodeLayoutRound{.sessions = 1, .round_width = 7, .cls = ReplyClass::drafted} &&
-            in_host_round == DecodeLayoutRound{.sessions = 1, .round_width = 15, .cls = ReplyClass::undrafted},
-        "prepared layouts: the rig's rounds, 7 drafts drafted and a lookup of 15");
+            class_round(workload, ReplyClass::plain) ==
+                DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::plain} &&
+            lookup_round == DecodeLayoutRound{.sessions = 1, .round_width = 15, .cls = ReplyClass::lookup},
+        "prepared layouts: the rig's rounds, 7 drafts drafted, a plain one and a lookup of 15");
 
-  // At 3 GiB, or the first budget below it in steps of 256 MiB where the rule finds two layouts.
+  // At 3 GiB, or the first budget below it in steps of 256 MiB where the rule finds more than one layout.
   uint64_t budget = 3 * kGiB;
   PlanRequest drafted;
   ByRule rule;
@@ -4046,29 +4056,57 @@ void test_prepared_decode_layouts() {
     drafted = rig.request(1.0, 0, budget);
     held_round.stamp(&drafted);
     rule = by_rule(drafted, rounds_for(drafted), nullptr);
-    if (rule.ok && rule.apart) break;
+    if (rule.layouts.size() > 1) break;
   }
-  check(rule.ok && rule.apart, "prepared layouts: the rule finds two layouts at 3 GiB or below, down to 1.5 GiB");
-  if (!rule.ok || !rule.apart) return;
+  check(rule.layouts.size() > 1, "prepared layouts: the rule finds several at 3 GiB or below, down to 1.5 GiB");
+  if (rule.layouts.size() < 2) return;
   const std::string at = " at " + std::to_string(budget / kMiB) + " MiB";
   const LayoutRounds rounds = rounds_for(drafted);
   UnifiedPlanner planner;
-  check(as_by_rule(prepare(planner, drafted, rounds, workload, nullptr), rule, rounds) && rule.misses == 2 &&
-            planner.decode_layout_cache_misses() == 2 && planner.decode_layout_cache_hits() == 0,
-        "prepared layouts" + at + ": the rule's two, drafted first, each solved once");
+  check(as_by_rule(prepare(planner, drafted, rounds, workload, nullptr), rule, rounds) && rule.misses == 3 &&
+            planner.decode_layout_cache_misses() == 3 && planner.decode_layout_cache_hits() == 0,
+        "prepared layouts" + at + ": the rule's " + std::to_string(rule.layouts.size()) +
+            ", drafted first, each class's solved once");
   check(as_by_rule(prepare(planner, drafted, rounds, workload, nullptr), rule, rounds) &&
-            planner.decode_layout_cache_misses() == 2 && planner.decode_layout_cache_hits() == 2,
-        "prepared layouts" + at + ": the same again, both from the planner's cache");
-  PlanRequest undrafted = drafted;
-  in_host_round.stamp(&undrafted);
-  UnifiedPlanner from_undrafted;
-  check(as_by_rule(prepare(from_undrafted, undrafted, rounds, workload, nullptr), rule, rounds),
-        "prepared layouts" + at + ": from the undrafted request, the same two, the drafted one first");
+            planner.decode_layout_cache_misses() == 3 && planner.decode_layout_cache_hits() == 3,
+        "prepared layouts" + at + ": the same again, all from the planner's cache");
+  for (const ReplyClass cls : {ReplyClass::plain, ReplyClass::lookup}) {
+    PlanRequest from = drafted;
+    class_round(workload, cls).stamp(&from);
+    UnifiedPlanner from_other;
+    check(as_by_rule(prepare(from_other, from, rounds, workload, nullptr), rule, rounds),
+          "prepared layouts" + at + ": from the request of another class, the same in the same order");
+  }
+  // Rounds of 7 drafts alone (--width 7): no layout for plain ones, none solved.
+  LayoutRounds drafting = rounds;
+  drafting.plans.erase(drafting.plans.begin());
+  UnifiedPlanner drafting_planner;
+  const std::vector<PreparedLayout> no_plain = prepare(drafting_planner, drafted, drafting, workload, nullptr);
+  check(as_by_rule(no_plain, by_rule(drafted, drafting, nullptr), drafting) &&
+            std::none_of(no_plain.begin(), no_plain.end(),
+                         [](const PreparedLayout& l) { return l.round.cls == ReplyClass::plain; }) &&
+            drafting_planner.decode_layout_cache_misses() == 2,
+        "prepared layouts" + at + " for rounds that all draft: the drafted one and the lookups'");
+  // Over the budgets: the kinds of rounds share one layout or two.
+  std::array<int, kReplyClasses + 1> counts{};
+  bool all_as_ruled = true;
+  for (uint64_t on = 1536 * kMiB; on <= 5 * kGiB; on += 64 * kMiB) {
+    PlanRequest r = rig.request(1.0, 64, on);
+    held_round.stamp(&r);
+    const LayoutRounds of = rounds_for(r);
+    const ByRule want = by_rule(r, of, nullptr);
+    if (want.layouts.empty()) continue;
+    UnifiedPlanner fresh;
+    all_as_ruled = all_as_ruled && as_by_rule(prepare(fresh, r, of, workload, nullptr), want, of);
+    ++counts[want.layouts.size()];
+  }
+  std::printf("  prepared layouts from 1.5 to 5 GiB: one at %d budgets, two at %d\n", counts[1], counts[2]);
+  check(all_as_ruled && counts[1] > 0 && counts[2] > 0, "prepared layouts from 1.5 to 5 GiB: the rule's, one and two");
   // A context of 4,096 tokens: rounds that read more K/V than at 64, priced there.
   const ByRule at_4096 = by_rule(drafted, rounds, nullptr, 4096);
   UnifiedPlanner long_context;
   check(as_by_rule(prepare(long_context, drafted, rounds, workload, nullptr, 4096), at_4096, rounds) &&
-            !same_prices(at_4096.held_prices, rule.held_prices),
+            !same_prices(at_4096.layouts[0].prices, rule.layouts[0].prices),
         "prepared layouts" + at + " at a context of 4096: the rule's, priced there");
 
   for (const int read_rows : {0, 64, 8}) {
@@ -4081,28 +4119,35 @@ void test_prepared_decode_layouts() {
   }
 
   const PlanRequest roomy = rig.request(1.0, 0, 16 * kGiB);
-  PlanRequest roomy_undrafted = roomy;
-  in_host_round.stamp(&roomy_undrafted);
+  PlanRequest roomy_lookup = roomy;
+  lookup_round.stamp(&roomy_lookup);
   const LayoutRounds roomy_rounds = rounds_for(roomy);
   const ByRule one_layout = by_rule(roomy, roomy_rounds, nullptr);
-  UnifiedPlanner roomy_planner, roomy_from_undrafted;
+  UnifiedPlanner roomy_planner, roomy_from_lookup;
   const std::vector<PreparedLayout> lone = prepare(roomy_planner, roomy, roomy_rounds, workload, nullptr);
-  check(one_layout.ok && !one_layout.apart && as_by_rule(lone, one_layout, roomy_rounds) && !lone[0].prices.ms.empty(),
+  check(one_layout.layouts.size() == 1 && as_by_rule(lone, one_layout, roomy_rounds) && !lone[0].prices.ms.empty() &&
+            lone[0].move_ms == std::vector<double>{0.0},
         "prepared layouts on 16 GiB: one, the held one, priced, no move");
-  check(as_by_rule(prepare(roomy_from_undrafted, roomy_undrafted, roomy_rounds, workload, nullptr), one_layout,
+  check(as_by_rule(prepare(roomy_from_lookup, roomy_lookup, roomy_rounds, workload, nullptr), one_layout,
                    roomy_rounds),
-        "prepared layouts on 16 GiB: from the undrafted request, the held one alone");
+        "prepared layouts on 16 GiB: from the lookups' request, the held one alone");
 
+  // Without a drafter, plain decoding's and the lookups'; with nothing looked up either, plain decoding's alone.
   PlanRequest plain = rig.request(0.0, 0, budget);
   plain.work.speculation = false;
-  const Workload plain_workload = workload_prior(false, 0, lookups, 0.0);
-  class_round(plain_workload, expected_class(false)).stamp(&plain);
-  UnifiedPlanner plain_planner;
-  const std::vector<PreparedLayout> alone = prepare(plain_planner, plain, rounds_for(plain), plain_workload, nullptr);
+  class_round(workload_prior(false, 0, lookups, 0.0), expected_class(false)).stamp(&plain);
+  UnifiedPlanner plain_planner, alone_planner;
+  const std::vector<PreparedLayout> undrafting =
+      prepare(plain_planner, plain, rounds_for(plain), workload_prior(false, 0, lookups, 0.0), nullptr);
+  check(as_by_rule(undrafting, by_rule(plain, rounds_for(plain), nullptr), rounds_for(plain)) &&
+            undrafting[0].round.cls == ReplyClass::plain && plain_planner.decode_layout_cache_misses() == 2,
+        "prepared layouts" + at + " without a drafter: the rule's, plain decoding's first");
+  const std::vector<PreparedLayout> alone =
+      prepare(alone_planner, plain, rounds_for(plain), workload_prior(false, 0, {}, 0.0), nullptr);
   check(alone.size() == 1 && alone[0].plan.ok &&
-            alone[0].round == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::undrafted} &&
-            plain_planner.decode_layout_cache_misses() == 1,
-        "prepared layouts" + at + " without a drafter: plain decoding's, solved once");
+            alone[0].round == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::plain} &&
+            alone_planner.decode_layout_cache_misses() == 1,
+        "prepared layouts" + at + " with no draft of any kind: plain decoding's, solved once");
 
   UnifiedPlanner untouched;
   const std::vector<PreparedLayout> failed =
@@ -4112,8 +4157,8 @@ void test_prepared_decode_layouts() {
             untouched.decode_layout_cache_hits() == 0,
         "prepared layouts: a decode solve that failed, returned alone and unpriced, no layout solved");
 
-  // The other class's solve fails: on a rig whose manifests for rounds of 16 rows (a lookup of 15) state nothing, which
-  // the drafted request's solve (rounds of 8) never asks for.  The drafted layout alone, the rule's held one.
+  // A class's solve fails: on a rig whose manifests for rounds of 16 rows (a lookup of 15) state nothing, which the
+  // solves of the others never ask for.  The others' layouts, as by the rule without it.
   BlockDrafterRig unstated;
   int sixteen_rows = 0;
   unstated.req.build_manifest = [&sixteen_rows, stated = unstated.req.build_manifest](const ManifestRequest& mr) {
@@ -4127,12 +4172,13 @@ void test_prepared_decode_layouts() {
   const int64_t post_ctx = unstated_drafted.work.post_ctx();
   UnifiedPlan unstated_decode = unstated_planner.solve_decode_layout(unstated_drafted, post_ctx);
   const int asked_by_drafted = sixteen_rows;
-  const std::vector<PreparedLayout> held_only = unstated_planner.prepare_decode_layouts(
+  const std::vector<PreparedLayout> without_lookup = unstated_planner.prepare_decode_layouts(
       unstated_drafted, post_ctx, std::move(unstated_decode), workload, rounds, 64, nullptr);
-  ByRule held_by_rule = rule;
-  held_by_rule.apart = false;
-  check(asked_by_drafted == 0 && sixteen_rows > 0 && as_by_rule(held_only, held_by_rule, rounds),
-        "prepared layouts" + at + ", the other class's solve failed: the drafted layout alone, priced, no move");
+  check(asked_by_drafted == 0 && sixteen_rows > 0 &&
+            as_by_rule(without_lookup, by_rule(unstated_drafted, rounds, nullptr), rounds) &&
+            std::none_of(without_lookup.begin(), without_lookup.end(),
+                         [](const PreparedLayout& l) { return l.round.cls == ReplyClass::lookup; }),
+        "prepared layouts" + at + ", the lookups' solve failed: the others', priced, with their moves");
 
   Workload two = workload;
   two.sessions = 2;
@@ -4140,7 +4186,7 @@ void test_prepared_decode_layouts() {
   class_round(two, ReplyClass::drafted).stamp(&together);
   UnifiedPlanner two_planner;
   const std::vector<PreparedLayout> shared = prepare(two_planner, together, rounds, two, nullptr);
-  bool priced_for_two = shared.size() == 2 && together.state.decode_sessions == 2;
+  bool priced_for_two = shared.size() > 1 && together.state.decode_sessions == 2;
   for (const PreparedLayout& l : shared) {
     const std::vector<int>& layers = l.plan.expert_cache_layers;
     priced_for_two = priced_for_two && l.round.sessions == 2 && l.plan.ok && l.plan.manifest &&
@@ -4159,7 +4205,7 @@ void test_prepared_decode_layouts() {
 
 // A load's decode layouts (UnifiedPlanner::prepare_load_layouts) are those prepare_decode_layouts prepares for the
 // workload it started, the one start_layout names entered and its plan handed over; once the entered one is published
-// (price_published_layouts), both are priced on the layers its expert cache serves, and no plan is kept.
+// (price_published_layouts), all are priced on the layers its expert cache serves, and no plan is kept.
 void test_load_layouts() {
   constexpr double kSolveMs = 10.0;
   BlockDrafterRig rig;
@@ -4177,13 +4223,13 @@ void test_load_layouts() {
                                           planner.solve_decode_layout(req, req.work.post_ctx()), workload, rounds,
                                           kLayoutPriceContext, nullptr);
   }
-  check(want.size() == 2, "load layouts: two layouts at 3 GiB or below, down to 1.5 GiB");
-  if (want.size() != 2) return;
+  check(want.size() > 1, "load layouts: several at 3 GiB or below, down to 1.5 GiB");
+  if (want.size() < 2) return;
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
     return a.ms == b.ms && a.lookup_ms == b.lookup_ms;
   };
   const int start = start_layout(want, rounds);
-  const size_t in = size_t(start), out = 1 - in;
+  const size_t in = size_t(start);
 
   UnifiedPlanner planner;
   planner.start_workload(true, 7, lookups, 0.0);
@@ -4194,43 +4240,67 @@ void test_load_layouts() {
   check(taken.entered == start && planner.entered_layout() == start && planner.decode_round() == want[in].round &&
             entered.ok && entered.layout_hash == want[in].plan.layout_hash,
         "load layouts: decoding enters the one start_layout names, its plan handed over");
-  check(taken.rates == prepared_rates(want, rounds, {}) && taken.layouts.size() == 2 &&
-            taken.layouts[0].round == want[0].round && taken.layouts[1].round == want[1].round &&
-            taken.layouts[0].move_ms == want[0].move_ms && taken.layouts[1].move_ms == want[1].move_ms,
+  // Of every layout, whether `holds` of its index.
+  const auto each = [&](const auto& holds) {
+    bool all = got.size() == want.size();
+    for (size_t i = 0; all && i < want.size(); ++i) all = holds(i);
+    return all;
+  };
+  check(taken.rates == prepared_rates(want, rounds, {}) && taken.layouts.size() == want.size() && each([&](size_t i) {
+          return taken.layouts[i].round == want[i].round && taken.layouts[i].move_ms == want[i].move_ms;
+        }),
         "load layouts: the rates and moves the load's line prints");
-  check(got.size() == 2 && !got[in].plan.ok && got[out].plan.ok &&
-            got[out].plan.layout_hash == want[out].plan.layout_hash && same_prices(got[in].prices, want[in].prices) &&
-            same_prices(got[out].prices, want[out].prices),
-        "load layouts: the other keeps its plan, both their prices");
-  if (got.size() != 2 || !entered.manifest || !want[out].plan.manifest) return;
+  const bool kept = each([&](size_t i) {
+    return same_prices(got[i].prices, want[i].prices) &&
+           (i == in ? !got[i].plan.ok : got[i].plan.ok && got[i].plan.layout_hash == want[i].plan.layout_hash);
+  });
+  check(kept, "load layouts: the others keep their plans, all their prices");
+  if (!kept || !entered.manifest) return;
+
+  // Drafts that give nothing: decoding enters a layout for undrafted rounds, and the round quoted (what --auto compares
+  // its setups by) is still the drafted one the load expects.
+  LayoutRounds poor = rounds;
+  for (LayoutRoundPlan& p : poor.plans) p.tokens = 1.0;
+  UnifiedPlanner undrafted;
+  undrafted.start_workload(true, 7, lookups, 0.0);
+  UnifiedPlan expected = undrafted.solve_decode_layout(req, req.work.post_ctx()), starts;
+  const double expected_ms = expected.exec_ms;
+  const uint64_t expected_off_gpu = bytes_off_gpu(expected);
+  const LayoutsTaken by_poor =
+      undrafted.prepare_load_layouts(req, req.work.post_ctx(), std::move(expected), kSolveMs, poor, &starts);
+  check(undrafted.decode_round().cls != ReplyClass::drafted && by_poor.solved && by_poor.solved->ms == expected_ms &&
+            by_poor.solved->off_gpu == expected_off_gpu && starts.exec_ms != expected_ms &&
+            bytes_off_gpu(starts) != expected_off_gpu,
+        "load layouts: the round quoted is the expected one, whichever layout is entered");
 
   const std::vector<int> cache_layers = {0, 1};
   const auto on_cache = [&](const UnifiedPlan& p) {
     return price_layout_rounds(rounds, p, *p.manifest, kLayoutPriceContext, cache_layers);
   };
-  const LayoutRoundPrices entered_prices = on_cache(entered), other_prices = on_cache(want[out].plan);
+  const LayoutRoundPrices entered_prices = on_cache(entered);
   const LayoutRoundPrices seeded =
       planner.price_published_layouts(rounds, entered, *entered.manifest, kLayoutPriceContext, cache_layers);
-  check(same_prices(seeded, entered_prices) && same_prices(got[in].prices, entered_prices) &&
-            same_prices(got[out].prices, other_prices) && !got[out].plan.ok &&
-            got[in].move_ms == want[in].move_ms && got[out].move_ms == want[out].move_ms,
-        "load layouts: published, both priced on the layers the expert cache serves, no plan kept");
+  check(same_prices(seeded, entered_prices) && each([&](size_t i) {
+          return same_prices(got[i].prices, i == in ? entered_prices : on_cache(want[i].plan)) && !got[i].plan.ok &&
+                 got[i].move_ms == want[i].move_ms;
+        }),
+        "load layouts: published, all priced on the layers the expert cache serves, no plan kept");
   const LayoutRoundPrices again =
       planner.price_published_layouts(rounds, entered, *entered.manifest, kLayoutPriceContext, {});
   check(same_prices(again, price_layout_rounds(rounds, entered, *entered.manifest, kLayoutPriceContext, {})) &&
-            same_prices(got[in].prices, again) && same_prices(got[out].prices, other_prices),
-        "load layouts: priced again, the entered one alone: the other has no plan to price");
+            each([&](size_t i) { return same_prices(got[i].prices, i == in ? again : on_cache(want[i].plan)); }),
+        "load layouts: priced again, the entered one alone: the others have no plan to price");
 }
 
 bool near_to(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
 
-// The sessions decoding together weighed on a load of two layouts (UnifiedPlanner::weigh_decode_layouts): BlockDrafterRig
-// with 3.1 GiB of dense weights on a card of 2 GiB, whose link copies twice as fast as the GPU reads in place, so that
-// one session's layouts stream what two sessions' read in place; no prior ranks its experts, so that a layer the
-// expert cache serves is priced apart.  Both counts' layouts leave a prompt pass the room the entered one does, priced
-// on the cache's layers.  While the sessions' choice stays, the prepared layouts are weighed too, on the rounds asked
-// once; its move prepares two layouts for the sessions measured, and what the drafters' rental lost between the last
-// ones is forgotten.
+// The sessions decoding together weighed on a load of several layouts (UnifiedPlanner::weigh_decode_layouts):
+// BlockDrafterRig with 3.1 GiB of dense weights on a card of 2 GiB, whose link copies twice as fast as the GPU reads in
+// place, so that one session's layouts stream what two sessions' read in place; no prior ranks its experts, so that a
+// layer the expert cache serves is priced apart.  Both counts' layouts leave a prompt pass the room the entered one
+// does, priced on the cache's layers.  While the sessions' choice stays, the prepared layouts are weighed too, on the
+// rounds asked once; its move prepares the layouts for the sessions measured, and what the drafters' rental lost
+// between the last ones is forgotten.
 void test_sessions_weighing_with_drafter() {
   constexpr double kSolveMs = 1000.0;  // so long that a few tokens' loss does not pay for a move
   constexpr int kPricesAt = 4096;
@@ -4263,9 +4333,9 @@ void test_sessions_weighing_with_drafter() {
   planner.decode_round().stamp(&load);
   UnifiedPlan entered;
   planner.prepare_load_layouts(load, post_ctx, planner.solve_decode_layout(load, post_ctx), kSolveMs, rounds, &entered);
-  check(entered.ok && entered.manifest && planner.prepared_layouts().size() == 2,
-        "sessions beside a drafter: the load prepares two layouts");
-  if (!entered.manifest || planner.prepared_layouts().size() != 2) return;
+  check(entered.ok && entered.manifest && planner.prepared_layouts().size() > 1,
+        "sessions beside a drafter: the load prepares several layouts");
+  if (!entered.manifest || planner.prepared_layouts().size() < 2) return;
   const LayoutRoundPrices published =
       planner.price_published_layouts(rounds, entered, *entered.manifest, kLayoutPriceContext, cache_layers);
   check(!same_prices(published, price_layout_rounds(rounds, entered, *entered.manifest, kLayoutPriceContext, {})),
@@ -4313,9 +4383,9 @@ void test_sessions_weighing_with_drafter() {
   const double move_ms = layout_move_ms(from, to, rig.hw, base.dense_cpu_fits) + kSolveMs;
   const std::vector<PreparedLayout> want =
       solver.prepare_decode_layouts(pair, post_ctx, whole, two, rounds, kPricesAt, &cache_layers);
-  check(other > rate && want.size() == 2,
-        "sessions beside a drafter: two sessions' layout leads, and two are prepared for them");
-  if (!(other > rate) || want.size() != 2) return;
+  check(other > rate && want.size() > 1,
+        "sessions beside a drafter: two sessions' layout leads, and several are prepared for them");
+  if (!(other > rate) || want.size() < 2) return;
   const double token_ms = 1.0 / rate - 1.0 / other;
   const double few = 0.3 * move_ms / token_ms, enough = 1.1 * move_ms / token_ms;
 
@@ -4351,7 +4421,7 @@ void test_sessions_weighing_with_drafter() {
   // What a token loses in layout `here` of `layouts`, its replies slower than its prices by `factor`.
   const auto lost_a_token = [&](const std::vector<PreparedLayout>& layouts, size_t here, double factor) {
     const std::vector<double> rates = prepared_rates(layouts, rounds, drafted(1.0));
-    return factor / rates[here] - 1.0 / rates[1 - here];
+    return factor / rates[here] - 1.0 / rates[size_t(fastest_layout(rates, int(here)))];
   };
   constexpr double kSlow = 1.2, kSlower = 2.0;
   check(lost_a_token(first, in, kSlow) > 0.0, "sessions beside a drafter: the other prepared layout leads too");
@@ -4372,13 +4442,13 @@ void test_sessions_weighing_with_drafter() {
   if (!move.taken) return;
   const std::vector<PreparedLayout>& got = planner.prepared_layouts();
   const int start = start_layout(want, rounds);
-  bool as_prepared = got.size() == 2 && move.taken->layouts.size() == 2;
-  for (size_t i = 0; as_prepared && i < 2; ++i)
+  bool as_prepared = got.size() == want.size() && move.taken->layouts.size() == want.size();
+  for (size_t i = 0; as_prepared && i < want.size(); ++i)
     as_prepared = got[i].round == want[i].round && same_prices(got[i].prices, want[i].prices) &&
                   same_prices(got[i].together, want[i].together) && got[i].move_ms == want[i].move_ms &&
                   !got[i].plan.ok && move.taken->layouts[i].round == want[i].round;
   check(as_prepared && planner.workload() == two,
-        "  two layouts prepared for two sessions, priced on the cache's layers at the installed prices' context");
+        "  the layouts prepared for two sessions, priced on the cache's layers at the installed prices' context");
   check(move.taken->entered == start && planner.entered_layout() == start &&
             planner.decode_round() == want[size_t(start)].round && move.install &&
             same_prices(*move.install, want[size_t(start)].prices),
@@ -4417,7 +4487,7 @@ void test_sessions_weighing_with_drafter() {
   loaded(settles, kSolveMs);
   const double block = std::max(8.0 * kPriorDecodeRounds, enough);
   weigh_on(settles, drafted(few));
-  check(near_to(round_count(settles.workload_block(first[in].round.cls).decoded), few / 8.0),
+  check(near_to(settles.workload_block(first[in].round.cls).rounds, few / 8.0),
         "sessions beside a drafter: a block under way");
   settles.prompt_passed(2048);
   const DecodeHomeChoice both = weigh_on(settles, drafted(block));
@@ -4427,7 +4497,7 @@ void test_sessions_weighing_with_drafter() {
   measured.reply_rounds[cls] = int(grid_point((few + block) / 8.0, 1.0, 1.0, 1 << 30));
   check(both.moved() && both.taken && both.settled && !both.prepared &&
             both.settled->prepare == DecodeHomeChoice::WorkloadSettled::Preparation::with_sessions &&
-            settles.workload() == measured && round_count(settles.workload_block(first[in].round.cls).decoded) == 0.0,
+            settles.workload() == measured && settles.workload_block(first[in].round.cls).rounds == 0.0,
         "sessions beside a drafter: moved as the workload settles, both in force and the block closed");
   PlanRequest first_of = base;
   class_round(measured, first[in].round.cls).stamp(&first_of);
@@ -4526,8 +4596,8 @@ struct MeasuredLoad {
 void test_measured_workload_solves() {
   const DecodedMix chain{.tokens = 3.0, .round_tokens = 3.0, .rounds = {0.0, 1.0}};
   Workload stated = workload_prior(true, 7, {3, 7, 15}, 0.0);
-  stated.prompt_rows = {2048, 2048};
-  stated.reply_rounds = {1, 1};
+  stated.prompt_rows = {2048, 2048, 2048};
+  stated.reply_rounds = {1, 1, 1};
   // The budget where layouts prepared for those passes leave one a room.
   uint64_t budget = 3 * kGiB;
   const auto cut_of = [&](uint64_t bytes) {
@@ -4601,9 +4671,9 @@ void test_measured_workload_solves() {
   const DecodeHomeChoice rare = load.weigh(many);  // the block's first rounds had a pass each
   check(rare.settled && planner.workload().reply_rounds[k] >= 512 && rare.prepared && rare.prepared->error.empty(),
         at + "thousands of rounds and no pass, prepared again");
-  for (int n = 0; n < 4 && planner.decode_round().pass_room_mib > 0; ++n) load.weigh(many);
-  check(planner.decode_round().pass_room_mib == 0 && planner.decode_round().cls == start.cls &&
-            planner.workload().reply_rounds[k] == 4096,
+  for (int n = 0; n < 4 && planner.decode_round() != start; ++n) load.weigh(many);
+  load.weigh(many);
+  check(planner.decode_round() == start && planner.workload().reply_rounds[k] >= 4096,
         at + "decoding leaves the room");
 
   // The same in replies of 70 rounds: each block bounds the rounds for a pass by those since the last.
@@ -4634,7 +4704,7 @@ void test_measured_workload_solves() {
                planner.decode_round() == fresh.planner.decode_round() &&
                planner.prepared_layouts().size() == fresh.planner.prepared_layouts().size() &&
                load.entered.layout_hash == fresh.entered.layout_hash &&
-               round_count(planner.workload_block(start.cls).decoded) == 0.0 &&
+               planner.workload_block(start.cls).rounds == 0.0 &&
                planner.reply_estimates() == fresh.planner.reply_estimates();
   for (size_t i = 0; alike && i < fresh.planner.prepared_layouts().size(); ++i) {
     const PreparedLayout &a = planner.prepared_layouts()[i], &b = fresh.planner.prepared_layouts()[i];
@@ -4643,19 +4713,20 @@ void test_measured_workload_solves() {
   }
   check(alike, at + "the next load starts from the prior");
 
-  // Copied text without a drafter on a device that holds every weight: solved for rounds of 4 rows, the same placement.
+  // Copied text without a drafter on a device that holds every weight: the lookups' layout solved for rounds of 4 rows,
+  // which plain decoding's serves as it did, its round one row whatever it decoded.
   MeasuredLoad copies(16 * kGiB, false);
   const DecodeLayoutRound plain = copies.planner.decode_round();
   const uint64_t misses = copies.planner.decode_layout_cache_misses();
   const DecodeHomeChoice width =
       copies.weigh({.tokens = 256.0, .lookup_tokens = 256.0, .lookup_rounds = {64.0}});
-  check(plain.round_width == 0 && width.settled && copies.planner.workload().round_width[1] == 3 && width.prepared &&
+  check(plain == DecodeLayoutRound{.sessions = 1, .round_width = 0, .cls = ReplyClass::plain} && width.settled &&
+            width.settled->kind_rounds == std::array<double, kReplyClasses>{0.0, 0.0, 64.0} &&
+            copies.planner.workload().round_width == std::array<int, kReplyClasses>{0, 0, 3} && width.prepared &&
             width.prepared->error.empty() && width.prepared->kept == std::vector<bool>{true} &&
             width.prepared->stale == -1 && copies.planner.prepared_layouts().size() == 1 &&
-            copies.planner.decode_layout_cache_misses() == misses + 1,
+            copies.planner.decode_layout_cache_misses() == misses + 1 && copies.planner.decode_round() == plain,
         "measured: lookups of 3 drafts, one layout more solved, and the entered one of its placement kept");
-  check(copies.planner.decode_round().round_width == 3 && copies.in().round.round_width == 3,
-        "measured: with no layout bound the home publishes one, for the round settled");
 
   // A room the context does not fit beside: the whole budget's layout, found again under the room's request.
   MeasuredLoad tight(3 * kGiB, true);
@@ -4677,34 +4748,44 @@ void test_measured_workload_solves() {
             solver.decode_layout_cache_misses() == solved && !on_whole.takes_pass_room,
         "measured: a context that does not fit beside the room takes it");
 
-  // What decoding lost against a layout that is prepared anew counts against none.
-  MeasuredLoad lost(2560 * kMiB, true);
-  const DecodedMix alone{.tokens = 1.0, .round_tokens = 1.0, .rounds = {1.0, 0.0}};
-  const DecodedMix copied{.tokens = 1.0, .lookup_tokens = 1.0, .lookup_rounds = {1.0}};
-  for (int n = 0; n < 64; ++n) lost.weigh(alone);
+  // Lookups of 3 drafts, all kept, which another layout decodes faster than the drafted one, whose own rounds do not.
+  const DecodedMix copied{.tokens = 4.0, .lookup_tokens = 4.0, .lookup_rounds = {1.0}};
+  // Prepared again with one more beside it, a layout of the drafted class that leaves a pass room: what was lost against
+  // the lookups' or plain decoding's, prepared as it was, counts on.
+  MeasuredLoad lost(budget, true);
+  for (int n = 0; n < 56; ++n) lost.weigh(chain, 2048);
   DecodeHomeChoice anew;
-  for (int n = 0; n < 64; ++n) anew = lost.weigh(copied);
+  for (int n = 0; n < 8; ++n) anew = lost.weigh(copied, 2048);
   const DecodeHomeChoice after = lost.weigh(copied);
-  check(anew.prepared && anew.drafters && anew.drafters->lost_ms > 1.0 && !anew.moved() && after.drafters &&
-            !after.moved() && after.drafters->lost_ms < 1.0,
-        "measured: prepared again, the loss starts over");
+  check(anew.prepared && anew.prepared->stale >= 0 && anew.drafters && anew.drafters->lost_ms > 4.0 &&
+            !anew.moved() && after.drafters && !after.moved() && after.drafters->to_class != ReplyClass::drafted &&
+            after.drafters->to_class == anew.drafters->to_class &&
+            after.drafters->lost_ms > anew.drafters->lost_ms,
+        "measured: prepared again beside one more, what was lost against a layout that stays counts on");
 
-  // Prepared again for the rounds of a pass alone, the layouts for what they were: the loss goes on.
-  MeasuredLoad kept(2560 * kMiB, true);
-  for (int n = 0; n < 128; ++n) kept.weigh(copied);
-  for (int n = 0; n < 63; ++n) kept.weigh(copied, n % 4 == 0 ? 2048 : 0);
-  const std::vector<PreparedLayout> before = kept.planner.prepared_layouts();
-  const DecodeHomeChoice passes = kept.weigh(copied);
-  const DecodeHomeChoice on = kept.weigh(copied);
-  bool as_before = passes.prepared && passes.prepared->error.empty() && passes.settled &&
-                   passes.settled->was.round_width == passes.settled->now.round_width &&
-                   before.size() == kept.planner.prepared_layouts().size();
-  for (size_t i = 0; as_before && i < before.size(); ++i)
-    as_before = before[i].round == kept.planner.prepared_layouts()[i].round;
-  check(as_before, "measured: a pass every 4 rounds, prepared again and every layout for the round it was");
-  check(passes.drafters && passes.drafters->lost_ms > 1.0 && on.drafters &&
-            on.drafters->lost_ms > passes.drafters->lost_ms,
-        "measured: and what was lost against them still counts");
+  // Prepared again for the rounds of a pass alone, the layouts for what they were: the loss goes on.  On the first
+  // budget, from 4.5 GiB down in steps of 64 MiB, where a pass of 512 rows every 4 rounds asks for that and no room
+  // pays.
+  bool as_before = false;
+  for (uint64_t on = 4608 * kMiB; on >= budget && !as_before; on -= 64 * kMiB) {
+    MeasuredLoad kept(on, true);
+    for (int n = 0; n < 56; ++n) kept.weigh(chain, n % 4 == 0 ? 512 : 0);
+    for (int n = 0; n < 7; ++n) kept.weigh(copied);
+    const std::vector<PreparedLayout> before = kept.planner.prepared_layouts();
+    const DecodeHomeChoice passes = kept.weigh(copied), then = kept.weigh(copied);
+    const std::vector<PreparedLayout>& now = kept.planner.prepared_layouts();
+    if (!passes.prepared || !std::equal(before.begin(), before.end(), now.begin(), now.end(),
+                                        [](const PreparedLayout& a, const PreparedLayout& b) {
+                                          return a.round == b.round;
+                                        }))
+      continue;
+    as_before = true;
+    check(passes.settled && passes.settled->was.round_width == passes.settled->now.round_width && passes.drafters &&
+              passes.drafters->lost_ms > 1.0 && then.drafters && then.drafters->lost_ms > passes.drafters->lost_ms,
+          "measured on " + std::to_string(on / kMiB) +
+              " MiB: prepared again as they were, and what was lost against the others still counts");
+  }
+  check(as_before, "measured: a budget where the layouts prepared again for a pass are those before");
 
   // The passes weighed are those wider than the room every session keeps.
   MeasuredLoad bound(budget, true, /*bound_pass_rows=*/1024);
@@ -4719,43 +4800,55 @@ void test_measured_workload_solves() {
 // place) until a context where the two differ, which is solved for the round measured; what a launch on the bound
 // layout reads is as before the solves.
 void test_settled_round_taken() {
-  const DecodedMix copied{.tokens = 256.0, .lookup_tokens = 256.0, .lookup_rounds = {64.0}};
-  // The least budget where both rounds' layouts are one at 2,048 tokens and two past 4,096, in 16 MiB steps.
+  // A load whose drafter may draft 3 as well, and what it decodes: 64 rounds of those, all kept.
+  const auto start = [](MeasuredLoad* load) {
+    load->rounds.plans.push_back({.width = 3, .drafter = 0, .tokens = 2.0});
+    load->start();
+  };
+  const DecodedMix threes{.tokens = 256.0, .round_tokens = 256.0, .rounds = {0.0, 0.0, 64.0}};
+  constexpr uint64_t kMost = 6 * kGiB;
+  // The least budget where the drafted layout is the one decoding starts in and both rounds' are one at 2,048 tokens
+  // and two past 4,096, in 16 MiB steps.
   const auto one_place = [](const MeasuredLoad& load, int64_t pos) {
     std::array<UnifiedPlan, 2> of;
-    for (const int width : {0, 3}) {
+    for (const int width : {3, 7}) {
       PlanRequest r = load.request();
       r.bound_model = nullptr;
       r.work.pos_begin = pos;
       r.work.round_width = width;
-      of[size_t(width > 0)] = UnifiedPlanner().solve_decode_layout(r, r.work.post_ctx());
+      of[size_t(width > 3)] = UnifiedPlanner().solve_decode_layout(r, r.work.post_ctx());
     }
     return of[0].ok && of[1].ok && holds_all_of(of[0], of[1]) && holds_all_of(of[1], of[0]);
   };
   uint64_t budget = 2 * kGiB;
-  for (; budget < 5 * kGiB; budget += 16 * kMiB)
-    if (const MeasuredLoad at(budget, false); one_place(at, 2048) && !one_place(at, 5000)) break;
-  check(budget < 5 * kGiB, "settled round: a budget where the rounds' rows place the weights only at a longer context");
-  if (budget >= 5 * kGiB) return;
+  for (; budget < kMost; budget += 16 * kMiB) {
+    MeasuredLoad at(budget, true);
+    start(&at);
+    if (at.planner.decode_round().cls == ReplyClass::drafted && one_place(at, 2048) && !one_place(at, 5000)) break;
+  }
+  check(budget < kMost, "settled round: a budget where the rounds' rows place the weights only at a longer context");
+  if (budget >= kMost) return;
   std::printf("  settled round: at %d MiB\n", int(budget / kMiB));
-  MeasuredLoad load(budget, false);
+  MeasuredLoad load(budget, true);
+  start(&load);
   UnifiedPlanner& planner = load.planner;
   const UnifiedPlan bound = load.publish();
-  const DecodeLayoutRound plain = planner.decode_round();
+  const DecodeLayoutRound seven = planner.decode_round();
   check(bound.ok && planner.bound_decode(load.request()), "settled round: the entered layout is bound");
-  const DecodeHomeChoice settles = load.weigh(copied);
+  const DecodeHomeChoice settles = load.weigh(threes);
   const auto serves = [&] {
     const auto by = planner.bound_decode(load.request());
     return by && by->layout_hash == bound.layout_hash;
   };
-  check(settles.prepared && settles.prepared->stale == -1 && planner.workload().round_width[1] == 3 &&
-            planner.decode_round() == plain && serves(),
+  check(settles.prepared && settles.prepared->stale == -1 &&
+            planner.workload().round_width == std::array<int, kReplyClasses>{3, 0, 15} &&
+            planner.decode_round() == seven && serves(),
         "settled round: solved for rounds of 4 rows, and the bound layout of that placement serves on");
-  DecodeLayoutRound fits = plain;
+  DecodeLayoutRound fits = seven;
   fits.round_width = 3;
   check(planner.whole_budget_round() == fits, "settled round: a context has to fit the round homes will solve for");
-  load.weigh(copied);
-  check(planner.decode_round() == plain && serves(), "settled round: at every home the bound layout serves");
+  load.weigh(threes);
+  check(planner.decode_round() == seven && serves(), "settled round: at every home the bound layout serves");
 
   load.base.work.pos_begin = 5000;  // the next bucket of the context: the bound layout does not reach it
   check(!planner.bound_decode(load.request()), "settled round: a context the bound layout does not serve");
@@ -4769,19 +4862,52 @@ void test_settled_round_taken() {
   check(planner.decode_round() == fits && load.in().round == fits && planner.whole_budget_round() == fits &&
             load.publish().layout_hash == UnifiedPlanner().solve_decode_layout(wide, wide.work.post_ctx()).layout_hash,
         "settled round: the home there solves for the round measured, nothing decoded since");
+
+  // With no layout bound the home publishes one anyway: for the round measured, at once.
+  MeasuredLoad unbound(budget, true);
+  start(&unbound);
+  unbound.weigh(threes);
+  check(unbound.planner.decode_round() == fits && unbound.in().round == fits,
+        "settled round: taken at once where no layout is bound");
 }
 
 // The solves of a preparation leave what a launch on the bound layout reads as it was, where they place a layout
 // elsewhere too: the entered one stays, for its round, and a context has to fit that one.
 void test_preparation_keeps_the_bound_layout() {
-  const DecodedMix alone{.tokens = 64.0, .round_tokens = 64.0, .rounds = {64.0, 0.0}};
+  // What is measured of the bound layout's own round, 3 drafts for its 7, places that round's layout elsewhere on some
+  // budget: the bound one is kept beside it, the last.
+  const DecodedMix threes{.tokens = 256.0, .round_tokens = 256.0, .rounds = {0.0, 0.0, 64.0}};
+  int stale_at = 0;
+  for (int mib = 1536; mib <= 6144 && stale_at == 0; mib += 64) {
+    MeasuredLoad load(uint64_t(mib) * kMiB, true);
+    load.rounds.plans.push_back({.width = 3, .drafter = 0, .tokens = 2.0});
+    load.start();
+    UnifiedPlanner& planner = load.planner;
+    const DecodeLayoutRound in = planner.decode_round();
+    if (in.cls != ReplyClass::drafted) continue;
+    const UnifiedPlan bound = load.publish();
+    const KeptDecodeRent rent = planner.kept_decode_rent();
+    const DecodeHomeChoice c = load.weigh(threes);
+    if (!c.prepared || c.prepared->stale < 0 || c.moved()) continue;
+    stale_at = mib;
+    const auto by = planner.bound_decode(load.request());
+    check(c.prepared->error.empty() && planner.entered_layout() == c.prepared->stale && planner.decode_round() == in &&
+              by && by->layout_hash == bound.layout_hash &&
+              planner.kept_decode_rent().layout_hash == rent.layout_hash &&
+              planner.kept_decode_rent().rounds == rent.rounds,
+          "bound layout at " + std::to_string(mib) + " MiB: its round's layout elsewhere, a round launches on it as "
+          "before");
+  }
+  check(stale_at > 0, "bound layout: a budget where the round measured is placed elsewhere");
+
+  const DecodedMix copied{.tokens = 64.0, .lookup_tokens = 64.0, .lookup_rounds = {64.0}};
   for (const uint64_t mib : {2560, 2816, 3072}) {
     MeasuredLoad load(mib * kMiB, true);
     UnifiedPlanner& planner = load.planner;
     const UnifiedPlan bound = load.publish();
     const KeptDecodeRent rent = planner.kept_decode_rent();
     const DecodeLayoutRound in = planner.decode_round();
-    const DecodeHomeChoice c = load.weigh(alone);
+    const DecodeHomeChoice c = load.weigh(copied);
     const std::string at = "bound layout at " + std::to_string(mib) + " MiB: ";
     check(c.prepared && c.prepared->error.empty() && planner.decode_round() == in, at + "layouts prepared beside it");
     PlanRequest prompt = load.request();
@@ -4796,7 +4922,7 @@ void test_preparation_keeps_the_bound_layout() {
     // With none bound, what is left is the layout this home then publishes: bound, it serves with nothing solved.
     MeasuredLoad unbound(mib * kMiB, true);
     unbound.planner.clear_cache();
-    const DecodeHomeChoice d = unbound.weigh(alone);
+    const DecodeHomeChoice d = unbound.weigh(copied);
     PlanRequest home = unbound.request();
     const UnifiedPlan publishes = UnifiedPlanner().solve_decode_layout(home, home.work.post_ctx());
     home.state.active_phase = 1;
@@ -4838,7 +4964,7 @@ void test_bound_layout_that_took_the_room() {
 // prompt settles at no more rows than the context holds.
 void test_quoted_pass_within_the_context() {
   Workload stated = workload_prior(true, 7, {3, 7, 15}, 0.0);
-  stated.prompt_rows = {2048, 2048};
+  stated.prompt_rows = {2048, 2048, 2048};
   const auto quote_at = [&](int64_t pos) {
     MeasuredLoad load(3 * kGiB, true);
     load.base.work.pos_begin = pos;
@@ -5147,10 +5273,10 @@ void test_serves_alone() {
 // UnifiedPlanner::prepare_decode_layouts where the workload states prompt passes, on BlockDrafterRig against the rule
 // written out from the planner's pure functions, on a planner of its own: each class's layout on the whole budget,
 // quoted for its pass; where its replies' rounds are stated, the pass displaces weights and shedding some pays, solved
-// again on the budget less what the layout leaves free and sheds, the one a reply costs less in kept; then the drafted
-// one alone where it serves the other class as well.  Under the prior no pass is weighed and every first-output weight
-// prepares the same layouts. Last, the premise the charge rests on, by the planner's own pass model: a prompt whose
-// home is the cut layout copies less back after it, and still reads over the link before it what the cut gave up.
+// again on the budget less what the layout leaves free and sheds, the one a reply costs less in kept; then those left
+// out whose class another serves as well.  Under the prior no pass is weighed and every first-output weight prepares
+// the same layouts. Last, the premise the charge rests on, by the planner's own pass model: a prompt whose home is the
+// cut layout copies less back after it, and still reads over the link before it what the cut gave up.
 void test_pass_room_layouts() {
   BlockDrafterRig rig;
   struct ByRule {
@@ -5159,8 +5285,8 @@ void test_pass_room_layouts() {
     int dearer_at_end = 0;   // the cuts whose rounds cost more at the end of the served context
     int no_room_at_end = 0;  // of them, those whose room no layout fits beside there
     int room_past_end = 0;   // of those, the rooms as large as the budget there or larger
-    // Where the drafted layout holds all the other holds: its own class's pass against it, the other class's against
-    // it and against that class's own layout.
+    // Where the drafted layout holds all the others hold: its own class's pass against it; and of the class whose pass
+    // costs the most more against it than against its own layout, both.
     double own_pass_ms = 0.0, for_other_ms = 0.0, other_ms = 0.0;
   };
   const auto by_rule = [&](const PlanRequest& req, const Workload& w, uint64_t outside_manifest = 0) {
@@ -5171,7 +5297,7 @@ void test_pass_room_layouts() {
     const PassCharge charge = pass_charge(w.sessions, w.first_output_weight, rig.hw);
     std::array<std::function<PassRoomQuote(const UnifiedPlan&, int)>, kReplyClasses> quote_for;
     out.ok = true;
-    for (const ReplyClass cls : {ReplyClass::drafted, ReplyClass::undrafted}) {
+    for (const ReplyClass cls : {ReplyClass::drafted, ReplyClass::plain, ReplyClass::lookup}) {
       const int rows = std::min(w.prompt_rows[size_t(cls)], 4096), rounds = w.reply_rounds[size_t(cls)];
       const int pass_rows = std::min(rows, req.state.max_prefill_rows);
       PreparedLayout l;
@@ -5267,11 +5393,23 @@ void test_pass_room_layouts() {
       }
       out.layouts.push_back(std::move(l));
     }
-    out.holds_all = holds_all_of(out.layouts[0].plan, out.layouts[1].plan);
     out.own_pass_ms = out.layouts[0].pass.pass_ms;
-    out.for_other_ms = quote_for[1](out.layouts[0].plan, 0).pass_ms;
-    out.other_ms = out.layouts[1].pass.pass_ms;
-    if (out.holds_all && out.for_other_ms <= out.other_ms) out.layouts.pop_back();
+    out.holds_all = true;
+    for (const ReplyClass cls : {ReplyClass::plain, ReplyClass::lookup}) {
+      const PreparedLayout& other = out.layouts[size_t(cls)];
+      out.holds_all = out.holds_all && holds_all_of(out.layouts[0].plan, other.plan);
+      const double for_other_ms = quote_for[size_t(cls)](out.layouts[0].plan, 0).pass_ms;
+      if (cls == ReplyClass::plain || for_other_ms - other.pass.pass_ms > out.for_other_ms - out.other_ms)
+        out.for_other_ms = for_other_ms, out.other_ms = other.pass.pass_ms;
+    }
+    for (size_t i = out.layouts.size(); i-- > 1;) {
+      const PreparedLayout l = out.layouts[i];
+      const bool served = std::any_of(out.layouts.begin(), out.layouts.end(), [&](const PreparedLayout& by) {
+        return by.round.cls != l.round.cls && holds_all_of(by.plan, l.plan) &&
+               quote_for[size_t(l.round.cls)](by.plan, 0).pass_ms <= l.pass.pass_ms;
+      });
+      if (served) out.layouts.erase(out.layouts.begin() + std::ptrdiff_t(i));
+    }
     return out;
   };
   const auto same_quote = [](const PassRoomQuote& a, const PassRoomQuote& b) {
@@ -5319,8 +5457,8 @@ void test_pass_room_layouts() {
   };
 
   Workload stated = prior;
-  stated.prompt_rows = {2048, 1024};
-  stated.reply_rounds = {1, 1};
+  stated.prompt_rows = {2048, 1024, 1024};
+  stated.reply_rounds = {1, 1, 1};
   uint64_t budget = 3 * kGiB;
   ByRule rule;
   for (; budget >= 1536 * kMiB; budget -= 256 * kMiB) {
@@ -5331,10 +5469,13 @@ void test_pass_room_layouts() {
   if (!rule.ok || !rule.cut) return;
   const std::string at = " at " + std::to_string(budget / kMiB) + " MiB";
   const PlanRequest req = request(budget);
+  const auto name_of = [](ReplyClass cls) {
+    return cls == ReplyClass::drafted ? "drafted" : cls == ReplyClass::plain ? "plain" : "lookup";
+  };
   for (const PreparedLayout& l : rule.layouts)
     std::printf("  pass room%s, %s: %d MiB; %.1f MiB displaced, %.1f MiB read over the link, a reply %.3f cost-ms; "
                 "passed over (%d): %.1f, %.1f, %.3f\n",
-                at.c_str(), l.round.cls == ReplyClass::drafted ? "drafted" : "undrafted", int(l.round.pass_room_mib),
+                at.c_str(), name_of(l.round.cls), int(l.round.pass_room_mib),
                 double(l.pass.displaced_bytes) / double(kMiB), double(l.pass.link_read_bytes) / double(kMiB),
                 l.pass.reply_ms, int(l.passed_over.quoted), double(l.passed_over.displaced_bytes) / double(kMiB),
                 double(l.passed_over.link_read_bytes) / double(kMiB), l.passed_over.reply_ms);
@@ -5347,7 +5488,7 @@ void test_pass_room_layouts() {
     const PlanRequest r = request(on);
     UnifiedPlanner zero;
     const std::vector<PreparedLayout> at_zero = prepare(zero, r, prior);
-    check(at_zero.size() == (on == budget ? 2u : 1u),
+    check(on == budget ? at_zero.size() > 1 : at_zero.size() == 1,
           "pass room on " + std::to_string(on / kMiB) + " MiB: the prior's layouts, " + std::to_string(at_zero.size()));
     for (const double weight : {plan::kChatFirstOutputWeight, plan::kMaxFirstOutputWeight}) {
       UnifiedPlanner planner;
@@ -5369,14 +5510,14 @@ void test_pass_room_layouts() {
         "pass room" + at + ": the most a first output may weigh, the rule's");
 
   Workload long_replies = stated;
-  long_replies.reply_rounds = {1000, 1000};
+  long_replies.reply_rounds = {1000, 1000, 1000};
   UnifiedPlanner long_planner;
   const std::vector<PreparedLayout> for_long = prepare(long_planner, req, long_replies);
   check(as_by_rule(for_long, by_rule(req, long_replies)) && same_layouts(for_long, under_prior) &&
             for_long[0].pass.quoted,
         "pass room" + at + ": replies of 1,000 rounds, every resident worth its copy back: the prior's layouts");
   Workload short_prompts = stated;
-  short_prompts.prompt_rows = {256, 256};
+  short_prompts.prompt_rows = {256, 256, 256};
   PlanRequest roomed = req;
   roomed.work.bound_pass_rows = 2048;
   UnifiedPlanner short_planner, roomed_planner;
@@ -5391,10 +5532,10 @@ void test_pass_room_layouts() {
 
   // Three sessions, their rounds more than one launch: held up together, a reply's rounds worth as many launches.
   int cut_together = 0;
-  for (const int reply_rounds : {1, 8, 32, 128}) {
+  for (const int reply_rounds : {1, 8, 128, 8192}) {
     Workload together = stated;
     together.sessions = 3;
-    together.reply_rounds = {reply_rounds, reply_rounds};
+    together.reply_rounds.fill(reply_rounds);
     PlanRequest r = req;
     class_round(together, ReplyClass::drafted).stamp(&r);
     const ByRule want = by_rule(r, together);
@@ -5417,7 +5558,7 @@ void test_pass_room_layouts() {
         PlanRequest r = request(on);
         r.work.max_ctx = max_ctx;
         Workload w = stated;
-        w.reply_rounds = {16, 16};
+        w.reply_rounds = {16, 16, 16};
         const ByRule alone = by_rule(r, w);
         if (!alone.ok) continue;
         PlanRequest more = r;
@@ -5451,7 +5592,7 @@ void test_pass_room_layouts() {
         const uint64_t outside = on - rest;
         r.kv_outside_manifest = [=](int64_t end) { return end >= 8192 ? outside : 0; };
         Workload w = stated;
-        w.reply_rounds = {16, 16};
+        w.reply_rounds = {16, 16, 16};
         const ByRule want = by_rule(r, w, outside);
         if (!want.ok || want.no_room_at_end == 0) continue;
         no_room += want.no_room_at_end;
@@ -5471,7 +5612,7 @@ void test_pass_room_layouts() {
     PlanRequest narrow = req;
     narrow.state.max_prefill_rows = 2048;
     Workload wide_prompts = stated;
-    wide_prompts.prompt_rows = {4096, 4096};
+    wide_prompts.prompt_rows = {4096, 4096, 4096};
     UnifiedPlanner narrow_planner;
     const std::vector<PreparedLayout> quoted = prepare(narrow_planner, narrow, wide_prompts);
     check(as_by_rule(quoted, by_rule(narrow, wide_prompts)) && quoted[0].pass.pass_rows == 2048,
@@ -5534,13 +5675,13 @@ void test_pass_room_layouts() {
     check(given_up, "pass room: a budget from 5 GiB down to 3 where the drafted layout gives up the embedding table");
   }
 
-  // The drafted layout holds all the other holds.  Where its draft parts, which no pass reads, make the other class's
-  // pass displace more, both stay; where that pass costs the same against either, it is alone, however much its own
-  // class's wider pass displaces.  Replies whose rounds are not stated: no layout is cut.
+  // The drafted layout holds all the others hold.  Where its draft parts, which no pass reads, make another class's
+  // pass displace more, one of its own stays; where that pass costs the same against either, it is alone, however much
+  // its own class's wider pass displaces.  Replies whose rounds are not stated: no layout is cut.
   {
     bool apart = false, alone = false;
     Workload no_rounds = stated;
-    no_rounds.reply_rounds = {0, 0};
+    no_rounds.reply_rounds = {};
     for (uint64_t on = 5 * kGiB; on >= 3 * kGiB && !(apart && alone); on -= 64 * kMiB) {
       const PlanRequest r = request(on);
       const ByRule want = by_rule(r, no_rounds);
@@ -5552,23 +5693,23 @@ void test_pass_room_layouts() {
       UnifiedPlanner stated_planner, unstated;
       const std::vector<PreparedLayout> l = prepare(stated_planner, r, no_rounds);
       const std::string there = "pass room on " + std::to_string(on / kMiB) + " MiB: ";
-      std::printf("  %sthe undrafted class's pass %.3f cost-ms against the drafted layout, %.3f against its own; the "
+      std::printf("  %sanother class's pass %.3f cost-ms against the drafted layout, %.3f against its own; the "
                   "drafted class's %.3f\n",
                   there.c_str(), want.for_other_ms, want.other_ms, want.own_pass_ms);
-      check(l.size() == (costs_more ? 2u : 1u) && as_by_rule(l, want),
-            there + (costs_more ? "the drafted layout holds all, the other class's pass costs more against it: two"
-                                : "the drafted layout holds all, the other class's pass costs no more: one"));
+      check((l.size() > 1) == costs_more && as_by_rule(l, want),
+            there + (costs_more ? "the drafted layout holds all, another class's pass costs more against it: not alone"
+                                : "the drafted layout holds all, no other class's pass costs more: one"));
       check(prepare(unstated, r, prior).size() == 1, there + "no pass stated: one");
     }
-    check(apart && alone, "pass room: budgets from 5 GiB down to 3 where the other class's pass keeps two layouts and "
-                          "where it leaves one");
+    check(apart && alone, "pass room: budgets from 5 GiB down to 3 where another class's pass keeps a second "
+                          "layout and where it leaves one");
   }
 
   // The cut's stamp on a fresh request finds the layout in the planner's cache, and a prompt stamped with it returns
   // to it.
   for (const PreparedLayout& l : got) {
     if (l.round.pass_room_mib == 0) continue;
-    const std::string cls = l.round.cls == ReplyClass::drafted ? " drafted" : " undrafted";
+    const std::string cls = std::string(" ") + name_of(l.round.cls);
     PlanRequest again = request(budget);
     l.round.stamp(&again);
     const uint64_t misses = planner.decode_layout_cache_misses();

@@ -947,8 +947,16 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   // backend says which dense layers the CPU runs only of weights it holds (rebuild_dense_cpu_fits), and a layout
   // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
   // From here on `decode` is the layout entered.
-  log_layouts_taken(unified_planner_.prepare_load_layouts(request, /*post_ctx=*/1, std::move(decode), solve_ms,
-                                                          layout_rounds(), &decode));
+  const plan::LayoutsTaken taken = unified_planner_.prepare_load_layouts(
+      request, /*post_ctx=*/1, std::move(decode), solve_ms, layout_rounds(), &decode);
+  log_layouts_taken(taken);
+  // What --auto compares its setups by is a round of the replies the load expects, here as where the context ends
+  // (context_fits_before_weights), whichever layout decoding starts in.
+  if (weights_on_disk && taken.solved) {
+    load_quote_.start_ms = taken.solved->ms;
+    load_quote_.start_off_gpu = taken.solved->off_gpu;
+    load_quote_.start_rate = quoted_rate(decode, plan::kLayoutPriceContext);
+  }
   unified_planner_.decode_round().stamp(work);
   if (decode.ok || !weights_on_disk) {
     steady_decode_budgets_ = request.state.budgets;
@@ -959,8 +967,8 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     if (!decode.layers.empty()) decode_layout_published_ = true;
     decode.update_pinned_reads(session_pinned_keys_);
     decode_off_gpu_keys_.insert(decode.off_gpu_keys.begin(), decode.off_gpu_keys.end());
-    // The other drafters' layout: every weight it leaves off the device keeps its host copy too, and stays pinned where
-    // it reads it in place, so a move to it (UnifiedPlanner::weigh_decode_layouts) finds it there.
+    // The other layouts: every weight one leaves off the device keeps its host copy too, and stays pinned where it
+    // reads it in place, so a move to it (UnifiedPlanner::weigh_decode_layouts) finds it there.
     for (const plan::PreparedLayout& other : unified_planner_.prepared_layouts()) {
       if (!other.plan.ok) continue;
       plan::KeySet pinned;
@@ -1021,11 +1029,6 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     plan::WorkBatch work;
     pre_decode_plan = solve_load_decode(*out, /*weights_on_disk=*/true, &work);
-    if (pre_decode_plan.ok && pre_decode_plan.manifest) {
-      load_quote_.start_ms = pre_decode_plan.exec_ms;
-      load_quote_.start_off_gpu = plan::bytes_off_gpu(pre_decode_plan);
-      load_quote_.start_rate = quoted_rate(pre_decode_plan, /*context=*/64);
-    }
   }
   // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.
   if (setups && !setups->take(load_quote_)) return *err = "another setup is tried", false;

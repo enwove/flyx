@@ -190,6 +190,18 @@ plan::HomeAsk Engine::weigh_decode_layouts(const std::function<plan::PlanRequest
   return c.ask();
 }
 
+namespace {
+// The rounds a class's layout is solved for.
+const char* rounds_name(plan::ReplyClass cls) {
+  switch (cls) {
+    case plan::ReplyClass::drafted: return "drafted";
+    case plan::ReplyClass::plain: return "plain";
+    case plan::ReplyClass::lookup: return "lookup";
+  }
+  return "";
+}
+}  // namespace
+
 void Engine::log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) const {
   const auto when = [](plan::MoveTiming timing) {
     switch (timing) {
@@ -209,28 +221,19 @@ void Engine::log_decode_home(const plan::DecodeHomeChoice& c, double took_ms) co
     // Two layouts of one class: the entered one, and the one prepared again for the workload measured since.
     const bool one_class = d->from_class == d->to_class;
     const auto place = [&](plan::ReplyClass cls, uint16_t room_mib, const char* solved_for) -> std::string {
-      const std::string which = one_class                          ? solved_for
-                                : cls == plan::ReplyClass::drafted ? "held"
-                                                                   : "in host memory";
+      const std::string which = std::string(rounds_name(cls)) + " rounds" + (one_class ? solved_for : "");
       if (d->from_room_mib == 0 && d->to_room_mib == 0) return which;
       return which + ", " + std::to_string(room_mib) + " MiB left to a prompt's pass";
     };
-    log::info("flyx: %s %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
-              "of a %.1f ms move, %.0f tokens ahead%s",
-              !one_class                                   ? "drafter weights"
-              : d->from_class == plan::ReplyClass::drafted ? "drafted replies'"
-                                                           : "undrafted replies'",
-              place(d->from_class, d->from_room_mib, "layout as entered").c_str(), 1000.0 * d->rate, d->factor,
-              place(d->to_class, d->to_room_mib, "the one for the workload measured").c_str(), 1000.0 * d->other,
-              d->other_factor, d->lost_ms, d->move_ms, d->ahead, when(d->timing));
+    log::info("flyx: decode layout for %s (%.1f tokens/s, %.2fx its prices), else for %s (%.1f tokens/s, %.2fx): "
+              "lost %.1f of a %.1f ms move, %.0f tokens ahead%s",
+              place(d->from_class, d->from_room_mib, " as entered").c_str(), 1000.0 * d->rate, d->factor,
+              place(d->to_class, d->to_room_mib, " as measured since").c_str(), 1000.0 * d->other, d->other_factor,
+              d->lost_ms, d->move_ms, d->ahead, when(d->timing));
   }
   if (c.settled) log_workload_settled(*c.settled);
   if (c.prepared) log_layouts_prepared(*c.prepared, took_ms);
 }
-
-namespace {
-const char* class_name(plan::ReplyClass cls) { return cls == plan::ReplyClass::drafted ? "drafted" : "undrafted"; }
-}  // namespace
 
 void Engine::log_workload_settled(const plan::DecodeHomeChoice::WorkloadSettled& s) const {
   std::string text;
@@ -242,8 +245,8 @@ void Engine::log_workload_settled(const plan::DecodeHomeChoice::WorkloadSettled&
   double margin = std::numeric_limits<double>::infinity();
   for (size_t k = 0; k < plan::kReplyClasses; ++k) {
     if (!s.closed[k]) continue;
-    add("%s%s replies: rounds of %d rows (%.0f rounds), ", text.empty() ? "" : "; ", class_name(plan::ReplyClass(k)),
-        s.now.round_width[k] + 1, s.rounds[k]);
+    add("%s%.0f rounds in the layout for %s ones, ", text.empty() ? "" : "; ", s.rounds[k],
+        rounds_name(plan::ReplyClass(k)));
     if (s.passes[k] > 0.0)
       add("prompt passes of %d rows, %d rounds a pass (%.0f passes)", s.now.prompt_rows[k], s.now.reply_rounds[k],
           s.passes[k]);
@@ -251,6 +254,10 @@ void Engine::log_workload_settled(const plan::DecodeHomeChoice::WorkloadSettled&
       add("no prompt pass, taken to come every %d rounds", s.now.reply_rounds[k]);
     if (s.now.prompt_rows[k] > 0) margin = std::min(margin, s.shed_margin[k]);
   }
+  for (size_t k = 0; k < plan::kReplyClasses; ++k)
+    if (s.kind_rounds[k] > 0.0)
+      add("%s%s rounds of %d rows (%.0f rounds)", text.empty() ? "" : "; ", rounds_name(plan::ReplyClass(k)),
+          s.now.round_width[k] + 1, s.kind_rounds[k]);
   if (s.replies > 0.0)
     add("%sa reply's first output weighs %.15g (%.0f replies)", text.empty() ? "" : "; ", s.now.first_output_weight,
         s.replies);
@@ -276,22 +283,40 @@ void Engine::log_layouts_prepared(const plan::DecodeHomeChoice::LayoutsPrepared&
   }
   std::string text;
   for (size_t i = 0; i < p.classes.size(); ++i) {
-    text += (i == 0 ? "" : ", ") + std::string(class_name(p.classes[i])) + (p.kept[i] ? " kept" : " solved anew");
+    text += (i == 0 ? "for " : ", for ") + std::string(rounds_name(p.classes[i])) + " rounds" +
+            (p.kept[i] ? " kept" : " solved anew");
     if (p.room_mib[i] > 0) text += ", leaving " + std::to_string(p.room_mib[i]) + " MiB to a prompt's pass";
   }
   if (p.stale >= 0)
-    text += "; decoding stays in its " + std::string(class_name(p.classes[size_t(p.stale)])) +
-            " layout until another pays its move";
+    text += "; decoding stays in the one for " + std::string(rounds_name(p.classes[size_t(p.stale)])) +
+            " rounds it is in until another pays its move";
   log::info("flyx: decode layouts prepared again in %.1f ms: %s", took_ms, text.c_str());
 }
 
 void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {
   if (!opt_.verbose) return;
-  if (taken.rates.size() > 1)
-    log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a "
-              "session starts from), a move %.1f / %.1f ms: decoding with them %s",
-              1000.0 * taken.rates[0], 1000.0 * taken.rates[1], taken.layouts[0].move_ms[1],
-              taken.layouts[1].move_ms[0], taken.entered == 0 ? "held" : "in host memory");
+  if (taken.rates.size() > 1) {
+    std::string text;
+    for (size_t i = 0; i < taken.layouts.size(); ++i) {
+      const auto& l = taken.layouts[i];
+      char part[128];
+      std::snprintf(part, sizeof part, "%sfor %s rounds %.1f tokens/s", i ? "; " : "", rounds_name(l.round.cls),
+                    1000.0 * taken.rates[i]);
+      text += part;
+      const char* before = " (a move ";
+      for (size_t to = 0; to < taken.layouts.size(); ++to) {
+        if (to == i) continue;
+        std::snprintf(part, sizeof part, "%sto %s %.1f ms", before, rounds_name(taken.layouts[to].round.cls),
+                      l.move_ms[to]);
+        text += part;
+        before = ", ";
+      }
+      text += ")";
+    }
+    log::info("flyx: decode layouts by the acceptance a session starts from: %s: decoding starts in the one for %s "
+              "rounds",
+              text.c_str(), rounds_name(taken.layouts[size_t(taken.entered)].round.cls));
+  }
   for (const plan::LayoutsTaken::Layout& l : taken.layouts) {
     if (!l.pass.quoted) continue;
     const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
@@ -299,9 +324,9 @@ void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {
     if (l.passed_over.quoted)
       std::snprintf(other, sizeof other, "%.1f MiB and %.1f MiB, %.1f cost-ms", mib(l.passed_over.displaced_bytes),
                     mib(l.passed_over.link_read_bytes), l.passed_over.reply_ms);
-    log::info("flyx: %s replies' decode layout leaves a prompt's pass %d MiB: a %d-row pass displaces %.1f MiB of its "
-              "weights and reads %.1f MiB over the link, a reply %.1f cost-ms; the other budget's: %s",
-              class_name(l.round.cls), int(l.round.pass_room_mib), l.pass.pass_rows,
+    log::info("flyx: the decode layout for %s rounds leaves a prompt's pass %d MiB: a %d-row pass displaces %.1f MiB "
+              "of its weights and reads %.1f MiB over the link, a reply %.1f cost-ms; the other budget's: %s",
+              rounds_name(l.round.cls), int(l.round.pass_room_mib), l.pass.pass_rows,
               mib(l.pass.displaced_bytes), mib(l.pass.link_read_bytes), l.pass.reply_ms, other);
   }
 }

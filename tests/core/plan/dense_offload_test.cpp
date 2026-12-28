@@ -971,8 +971,29 @@ void test_resident_values_leave_out_what_the_ring_displaced() {
                           std::to_string(given_up) + ")");
 }
 
+// The rounds decoded on the same load: plain decoding, a chain of 7 drafts giving `chain` tokens, and lookups.
+LayoutRounds muse_drafter_rounds(const DenseRig& rig, const std::vector<int>& lookups, double chain) {
+  LayoutRounds rounds;
+  rounds.plans.resize(2);
+  rounds.plans[1] = {.width = 7, .drafter = 0, .tokens = chain};
+  rounds.lookup_widths = lookups;
+  rounds.context_read_rows = rig.req.work.context_read_rows;
+  rounds.estimate = rig.req.estimate_step_work;
+  rounds.speeds = &rig.hw;
+  rounds.dense_cpu = &rig.req.dense_cpu_fits;
+  return rounds;
+}
+std::vector<PreparedLayout> muse_drafter_layouts(const DenseRig& rig, const Workload& workload,
+                                                 const LayoutRounds& rounds) {
+  PlanRequest req = rig.req;
+  class_round(workload, ReplyClass::drafted).stamp(&req);
+  UnifiedPlanner planner;
+  UnifiedPlan decode = planner.solve_decode_layout(req, req.work.post_ctx());
+  return planner.prepare_decode_layouts(req, req.work.post_ctx(), std::move(decode), workload, rounds, 64, nullptr);
+}
+
 // UnifiedPlanner::prepare_decode_layouts on the same load, its replies' rounds those of plan::workload_prior (7 drafts
-// drafted, a lookup of 15 undrafted), where its two layouts run different layers' MLPs on the CPU: a move between them
+// drafted, a plain one, a lookup of 15), where its layouts run different layers' MLPs on the CPU: a move between them
 // is priced with the MLPs it puts on the CPU laid out for the CPU's kernel (plan::layout_move_ms with the fits
 // LayoutRounds::dense_cpu names, here at 2 GB/s), which a price without the fits leaves out.
 void test_prepared_layouts_lay_out_cpu_mlps() {
@@ -983,44 +1004,81 @@ void test_prepared_layouts_lay_out_cpu_mlps() {
   add_muse_drafter(rig, muse);
   const std::vector<int> lookups = {3, 7, 15};
   const Workload workload = workload_prior(/*drafts=*/true, 7, lookups, /*first_output_weight=*/0.0);
-  LayoutRounds rounds;
-  rounds.plans.resize(2);
-  rounds.plans[1] = {.width = 7, .drafter = 0, .tokens = 3.0};
-  rounds.lookup_widths = lookups;
-  rounds.context_read_rows = rig.req.work.context_read_rows;
-  rounds.estimate = rig.req.estimate_step_work;
-  rounds.speeds = &rig.hw;
-  rounds.dense_cpu = &rig.req.dense_cpu_fits;
+  const LayoutRounds rounds = muse_drafter_rounds(rig, lookups, 3.0);
   const std::vector<DenseCpuFit> no_fits;
-  bool laid_out = false;
-  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB && !laid_out; device += 16 * kMiB) {
+  int moves = 0, laid_out = 0;
+  bool as_priced = true;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
     rig.budgets(device, 14 * kGiB, 30 * kGiB);
-    PlanRequest req = rig.req;
-    class_round(workload, ReplyClass::drafted).stamp(&req);
-    UnifiedPlanner planner;
-    UnifiedPlan decode = planner.solve_decode_layout(req, req.work.post_ctx());
-    const std::vector<PreparedLayout> layouts =
-        planner.prepare_decode_layouts(req, req.work.post_ctx(), std::move(decode), workload, rounds, 64, nullptr);
-    if (layouts.size() != 2) continue;
-    bool as_priced = true;
-    double with[2], without[2];
-    for (size_t from = 0; from < 2; ++from) {
-      const UnifiedPlan& a = layouts[from].plan;
-      const UnifiedPlan& b = layouts[1 - from].plan;
-      with[from] = layout_move_ms(a, b, rig.hw, rig.req.dense_cpu_fits);
-      without[from] = layout_move_ms(a, b, rig.hw, no_fits);
-      as_priced = as_priced && layouts[from].move_ms[1 - from] == with[from];
-      laid_out = laid_out || with[from] != without[from];
-    }
-    check(as_priced, "Muse-30B + drafter, prepared layouts on " + std::to_string(device >> 20) +
-                         " MiB: each move priced with the MLPs it lays out for the CPU");
-    if (laid_out)
-      std::printf("Muse-30B + drafter, prepared layouts on %u MiB: the CPU runs %d MLPs drafted, %d undrafted; moves "
-                  "%.1f and %.1f ms, %.1f and %.1f without the fits\n",
-                  unsigned(device >> 20), census(layouts[0].plan).cpu, census(layouts[1].plan).cpu, with[0], with[1],
-                  without[0], without[1]);
+    const std::vector<PreparedLayout> layouts = muse_drafter_layouts(rig, workload, rounds);
+    for (size_t from = 0; from < layouts.size(); ++from)
+      for (size_t to = 0; to < layouts.size(); ++to) {
+        if (to == from) continue;
+        const double with = layout_move_ms(layouts[from].plan, layouts[to].plan, rig.hw, rig.req.dense_cpu_fits);
+        as_priced = as_priced && layouts[from].move_ms[to] == with;
+        ++moves;
+        laid_out += with != layout_move_ms(layouts[from].plan, layouts[to].plan, rig.hw, no_fits);
+      }
   }
-  check(laid_out, "Muse-30B + drafter: two prepared layouts, a move between them laying out MLPs for the CPU");
+  std::printf("Muse-30B + drafter, prepared layouts from 12.5 to 13.3 GiB: %d moves, %d laying out MLPs for the CPU\n",
+              moves, laid_out);
+  check(as_priced && laid_out > 0,
+        "Muse-30B + drafter, prepared layouts: each move priced with the MLPs it lays out for the CPU");
+}
+
+// The layout plain rounds are fastest in, on the same load: it runs the MLPs of the layers left off the device on the
+// CPU, whose rows the lookups' layout reads over the link instead.  At every budget no prepared layout runs a plain
+// round faster than plain decoding's own, where it has one; and decoding whose drafter gives a round little starts as
+// fast as in the layout of a load without one (within 1%: a drafter's context part is read once in 64 rows), where one
+// whose drafter gives much starts with the drafter's weights held.
+void test_plain_rounds_have_their_layout() {
+  const DenseModel muse = shape30b(260 * kMiB);
+  DenseRig rig(muse, muse_drafter_machine());
+  add_muse_drafter(rig, muse);
+  const std::vector<int> lookups = {3, 7, 15};
+  const Workload workload = workload_prior(/*drafts=*/true, 7, lookups, /*first_output_weight=*/0.0);
+  const LayoutRounds poor = muse_drafter_rounds(rig, lookups, 1.2), rich = muse_drafter_rounds(rig, lookups, 7.0);
+  int budgets = 0, own_layout = 0, cpu_apart = 0, starts_plain = 0, starts_drafted = 0;
+  double best_gain = 0.0;
+  for (uint64_t device = 12800 * kMiB; device <= 13600 * kMiB; device += 16 * kMiB) {
+    rig.budgets(device, 14 * kGiB, 30 * kGiB);
+    const std::string what = "Muse-30B + drafter, plain rounds on " + std::to_string(device >> 20) + " MiB";
+    const std::vector<PreparedLayout> layouts = muse_drafter_layouts(rig, workload, poor);
+    if (layouts.empty() || !layouts[0].plan.ok) continue;
+    ++budgets;
+    const PreparedLayout *plain = nullptr, *lookup = nullptr;
+    for (const PreparedLayout& l : layouts) {
+      if (l.round.cls == ReplyClass::plain) plain = &l;
+      if (l.round.cls == ReplyClass::lookup) lookup = &l;
+    }
+    double least = std::numeric_limits<double>::infinity();
+    for (const PreparedLayout& l : layouts) least = std::min(least, l.prices.ms[0]);
+    if (plain) {
+      ++own_layout;
+      check(plain->prices.ms[0] <= least * 1.001, what + ": fastest in their own layout");
+      best_gain = std::max(best_gain, layouts[0].prices.ms[0] / plain->prices.ms[0]);
+    }
+    cpu_apart += plain && lookup && census(plain->plan).cpu > census(lookup->plan).cpu;
+
+    const int start = start_layout(layouts, poor);
+    starts_plain += layouts[size_t(start)].round.cls == ReplyClass::plain;
+    PlanRequest alone = rig.req;
+    alone.work.speculation = false;
+    class_round(workload_prior(false, 0, {}, 0.0), ReplyClass::plain).stamp(&alone);
+    UnifiedPlanner planner;
+    const UnifiedPlan never = planner.solve_decode_layout(alone, alone.work.post_ctx());
+    const double drafting = prepared_rates(layouts, poor, {})[size_t(start)];
+    const LayoutRoundPrices prices = price_layout_rounds(poor, never, *never.manifest, 64, never.expert_cache_layers);
+    check(never.ok && drafting >= (1.0 / prices.ms[0]) * 0.99,
+          what + ": decoding starts no slower than without a drafter (" + std::to_string(1000.0 * drafting) +
+              " tokens/s, " + std::to_string(1000.0 / prices.ms[0]) + ")");
+    starts_drafted += layouts[size_t(start_layout(layouts, rich))].round.cls == ReplyClass::drafted;
+  }
+  std::printf("Muse-30B + drafter: %d budgets, plain rounds' own layout at %d (up to %.2fx the drafted one's speed), "
+              "more MLPs on the CPU than the lookups' at %d; decoding starts in it at %d, in the drafted one at %d\n",
+              budgets, own_layout, best_gain, cpu_apart, starts_plain, starts_drafted);
+  check(own_layout > 0 && cpu_apart > 0 && starts_plain > 0 && starts_drafted > 0,
+        "Muse-30B + drafter: plain rounds have a layout of their own, and decoding starts by what a draft gives");
 }
 
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
@@ -1356,7 +1414,7 @@ void test_sessions_weighing() {
 
   // The weighing written out on another planner's solves.
   const Workload one = workload_prior(/*drafts=*/false, 0, {}, /*first_output_weight=*/0.0);
-  DecodeLayoutRound round = class_round(one, ReplyClass::undrafted);
+  DecodeLayoutRound round = class_round(one, ReplyClass::plain);
   PlanRequest alone = rig.req, pair = rig.req;
   round.stamp(&alone);
   round.sessions = 2;
@@ -2108,6 +2166,7 @@ int main() {
   test_unread_drafter_weights_give_the_ring_room();
   test_resident_values_leave_out_what_the_ring_displaced();
   test_prepared_layouts_lay_out_cpu_mlps();
+  test_plain_rounds_have_their_layout();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();
   test_short_prompt_arena_takes_nearest_room();
