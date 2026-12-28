@@ -3950,11 +3950,6 @@ void test_prepared_rates() {
   const std::vector<double> mixed = prepared_rates(layouts, rounds, lookups);
   check(close_to(mixed[0], 0.4) && close_to(mixed[1], 128.0 / 240.0),
         "prepared rates: the lookups at each layout's prices of them");
-  std::vector<LayoutTimes> times(2);
-  times[1].note(720.0, 240.0);
-  const std::vector<double> timed = prepared_rates(layouts, rounds, lookups, times);
-  check(close_to(timed[0], 0.4) && close_to(timed[1], 128.0 / 720.0),
-        "prepared rates: B's replies took three times its prices, a third of its rate");
   // Two sessions on A: the rounds of both priced together (`together`), the tokens of both.
   layouts[0].round.sessions = 2;
   layouts[0].together.ms = {16.0, 30.0};
@@ -4296,15 +4291,31 @@ void test_load_layouts() {
 
 bool near_to(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
 
+// plan::in_terms_of on hand-made prices: a layout priced for more sessions while every round is 1.8 times as dear as
+// when the installed prices were taken, and one kind of round is not.
+void test_prices_in_terms() {
+  const LayoutRoundPrices kept{.ms = {20.0, 30.0}, .lookup_ms = {40.0}, .stop_ms = {20.0, 24.0}};
+  const LayoutRoundPrices now{.ms = {36.0, 54.0}, .lookup_ms = {40.0}, .stop_ms = {36.0, 43.2}};
+  const LayoutRoundPrices fresh{.ms = {27.0, 72.0}, .lookup_ms = {50.0}, .stop_ms = {27.0, 54.0}};
+  const LayoutRoundPrices got = in_terms_of(kept, now, fresh);
+  check(near_to(got.ms[0], 15.0) && near_to(got.ms[1], 40.0) && got.lookup_ms[0] == 50.0 &&
+            near_to(got.stop_ms[0], 15.0) && near_to(got.stop_ms[1], 30.0),
+        "prices in the terms of others: each round by its own kind's ratio");
+  const LayoutRoundPrices same = in_terms_of(now, now, fresh), none = in_terms_of({}, {}, fresh);
+  check(same.ms == fresh.ms && same.lookup_ms == fresh.lookup_ms && same.stop_ms == fresh.stop_ms &&
+            none.ms == fresh.ms && none.lookup_ms == fresh.lookup_ms && none.stop_ms == fresh.stop_ms,
+        "  priced alike, or none installed: unchanged to the bit");
+}
+
 // The sessions decoding together weighed on a load of several layouts (UnifiedPlanner::weigh_decode_layouts):
 // BlockDrafterRig with 3.1 GiB of dense weights on a card of 2 GiB, whose link copies twice as fast as the GPU reads in
 // place, so that one session's layouts stream what two sessions' read in place; no prior ranks its experts, so that a
 // layer the expert cache serves is priced apart.  While the sessions' choice stays, the prepared layouts are weighed
-// too, on the rounds asked once; its move prepares the layouts for the sessions measured, and what the drafters' rental
-// lost between the last ones is forgotten.
+// too, on the rounds asked once; its move prepares the layouts for the sessions measured, priced in the terms of the
+// prices installed (plan::in_terms_of), and what replies took in the last ones is forgotten.
 void test_sessions_weighing_with_drafter() {
   constexpr double kSolveMs = 1000.0;  // so long that a few tokens' loss does not pay for a move
-  constexpr int kPricesAt = 4096;
+  constexpr int kPricesAt = 1 << 20;  // so long that a round priced there is dearer than at the load's context
   BlockDrafterRig rig;
   for (ModuleNode& body : rig.tree.children)
     for (ModuleNode& layer : body.children)
@@ -4371,8 +4382,25 @@ void test_sessions_weighing_with_drafter() {
   };
   const double rate = rate_of(from), other = rate_of(to);
   const double move_ms = layout_move_ms(from, to, rig.hw, base.dense_cpu_fits) + kSolveMs;
-  const std::vector<PreparedLayout> want =
+  std::vector<PreparedLayout> want =
       solver.prepare_decode_layouts(pair, post_ctx, to, two, rounds, kPricesAt, &cache_layers);
+  // In the terms of the prices installed: each round by what the entered layout's was priced over what it is now.
+  const LayoutRoundPrices now_priced = price_layout_rounds(rounds, from, *from.manifest, kPricesAt, cache_layers);
+  double least_ratio = 1.0;
+  const auto in_terms = [&](std::vector<double>& ms, const std::vector<double>& was, const std::vector<double>& is) {
+    for (size_t i = 0; i < ms.size(); ++i) {
+      ms[i] *= was[i] / is[i];
+      least_ratio = std::min(least_ratio, was[i] / is[i]);
+    }
+  };
+  for (PreparedLayout& l : want)
+    for (LayoutRoundPrices* p : {&l.prices, &l.together}) {
+      in_terms(p->ms, first[in].prices.ms, now_priced.ms);
+      in_terms(p->lookup_ms, first[in].prices.lookup_ms, now_priced.lookup_ms);
+      in_terms(p->stop_ms, first[in].prices.stop_ms, now_priced.stop_ms);
+    }
+  check(least_ratio < 0.999, "sessions beside a drafter: priced again, the entered layout's rounds are dearer (" +
+                                 std::to_string(least_ratio) + ")");
   check(other > rate && want.size() > 1,
         "sessions beside a drafter: two sessions' layout leads, and several are prepared for them");
   if (!(other > rate) || want.size() < 2) return;
@@ -4383,10 +4411,10 @@ void test_sessions_weighing_with_drafter() {
   bool refused = false;  // every solve not made before
   const auto nothing = [](const ManifestRequest&) { return ResourceManifest{}; };
   double now = 0.0;
-  // `mix` decoded by two sessions together on `by`, then a weighing with no token ahead.
-  const auto weigh_on = [&](UnifiedPlanner& by, const DecodedMix& mix) {
+  // `mix` decoded by `sessions` sessions together on `by`, then a weighing with no token ahead.
+  const auto weigh_on = [&](UnifiedPlanner& by, const DecodedMix& mix, int sessions = 2) {
     requests = round_asks = 0;
-    by.sessions_decoding(now, 2);
+    by.sessions_decoding(now, sessions);
     by.sessions_decoding(now += 500.0, 0);
     by.generation_decoded(mix, mix);
     return by.weigh_decode_layouts({.budget = 0,
@@ -4403,20 +4431,14 @@ void test_sessions_weighing_with_drafter() {
                                     .cache_layers = cache_layers});
   };
   const auto weigh = [&](const DecodedMix& mix) { return weigh_on(planner, mix); };
-  // What a token loses in layout `here` of `layouts`, its replies slower than its prices by `factor`.
-  const auto lost_a_token = [&](const std::vector<PreparedLayout>& layouts, size_t here, double factor) {
-    const std::vector<double> rates = prepared_rates(layouts, rounds, drafted(1.0));
-    return factor / rates[here] - 1.0 / rates[size_t(fastest_layout(rates, int(here)))];
-  };
   constexpr double kSlow = 1.2, kSlower = 2.0;
-  check(lost_a_token(first, in, kSlow) > 0.0, "sessions beside a drafter: the other prepared layout leads too");
   const DecodeHomeChoice stay = weigh(timed(first[in], few, kSlow));
   check(stay.sessions && stay.sessions->timing == MoveTiming::stay && near_to(stay.sessions->rate, rate) &&
             near_to(stay.sessions->other, other) && stay.sessions->move_ms == move_ms &&
             near_to(stay.sessions->lost_ms, few * token_ms),
         "sessions beside a drafter: both counts' layouts on the cache's layers, the loss short");
-  check(stay.drafters && !stay.moved() && near_to(stay.drafters->lost_ms, few * lost_a_token(first, in, kSlow)) &&
-            requests == 1 && round_asks == 1,
+  check(stay.drafters && !stay.moved() && near_to(stay.drafters->factor, kSlow) &&
+            stay.drafters->other_factor == stay.drafters->factor && requests == 1 && round_asks == 1,
         "sessions beside a drafter: the sessions stay, the prepared layouts weighed too, the rounds asked once");
 
   const DecodeHomeChoice move = weigh(drafted(enough));
@@ -4432,7 +4454,7 @@ void test_sessions_weighing_with_drafter() {
                   same_prices(got[i].together, want[i].together) && got[i].move_ms == want[i].move_ms &&
                   !got[i].plan.ok && move.taken->layouts[i].round == want[i].round;
   check(as_prepared && planner.workload() == two,
-        "  the layouts prepared for two sessions, priced on the cache's layers at the installed prices' context");
+        "  the layouts prepared for two sessions, priced on the cache's layers in the terms of the prices installed");
   check(move.taken->entered == start && planner.entered_layout() == start &&
             planner.decode_round() == want[size_t(start)].round && move.install &&
             same_prices(*move.install, want[size_t(start)].prices),
@@ -4440,9 +4462,9 @@ void test_sessions_weighing_with_drafter() {
 
   const size_t here = size_t(start);
   const DecodeHomeChoice next = weigh(timed(want[here], 8.0, kSlower));
-  check(lost_a_token(want, here, kSlower) > 0.0 && next.drafters && !next.sessions && !next.moved() && requests == 0 &&
-            near_to(next.drafters->lost_ms, 8.0 * lost_a_token(want, here, kSlower)),
-        "  the drafters' loss counts what was decoded since the move alone");
+  check(next.drafters && !next.sessions && !next.moved() && requests == 0 && next.drafters->from == start &&
+            near_to(next.drafters->factor, kSlower),
+        "  the layouts' times are those of what was decoded since the move alone");
 
   const auto loaded = [&](UnifiedPlanner& by) {
     by.start_workload(true, 7, lookups, 0.0);
@@ -4459,6 +4481,28 @@ void test_sessions_weighing_with_drafter() {
     as_first = got[i].round == first[i].round && same_prices(got[i].prices, first[i].prices) &&
                got[i].move_ms == first[i].move_ms;
   check(as_first, "sessions beside a drafter: the next load starts from the prior, one session's layouts");
+
+  // Two sessions and one in turn, each long enough to pay for the move to its layouts: the class the prices rank first
+  // runs 3 times slower than priced for both, which a trial finds, and no change of sessions forgets.
+  UnifiedPlanner turns;
+  loaded(turns);
+  const ReplyClass dear = turns.decode_round().cls;
+  int session_moves = 0, found = -1, back = 0;
+  constexpr int kTurns = 400;
+  for (int n = 0; n < kTurns; ++n) {
+    const PreparedLayout& at = turns.prepared_layouts()[size_t(turns.entered_layout())];
+    const bool in_dear = at.round.cls == dear, two_together = n % 2 == 0;
+    if (!in_dear && found < 0) found = n;
+    back += found >= 0 && in_dear;
+    const DecodedMix mix = timed(at, two_together ? enough : 5.0 * enough, in_dear ? 3.0 : 1.0);
+    const DecodeHomeChoice c = weigh_on(turns, mix, two_together ? 2 : 1);
+    session_moves += found < 0 && c.taken;
+  }
+  check(session_moves >= 3 && found > 0 && found < 40,
+        "sessions in turn: after " + std::to_string(session_moves) +
+            " moves between their layouts, the class that runs as priced is tried at turn " + std::to_string(found));
+  check(back < kTurns / 10, "  and kept, whatever sessions decode: " + std::to_string(back) + " of " +
+                                std::to_string(kTurns) + " turns in the slower one after that");
 
   // The same move where the layout to move to is refused.
   UnifiedPlanner refuses;
@@ -4738,6 +4782,7 @@ int main(int argc, char** argv) {
   test_layout_round_prices();
   test_workload_prior();
   test_prepared_rates();
+  test_prices_in_terms();
   test_prepared_decode_layouts();
   test_load_layouts();
   test_sessions_weighing_with_drafter();

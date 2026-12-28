@@ -1893,13 +1893,21 @@ void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, c
       sessions > 1 ? price_layout_rounds(rounds, plan, manifest, context, cache_layers, sessions) : layout->prices;
 }
 
+LayoutRoundPrices in_terms_of(const LayoutRoundPrices& kept, const LayoutRoundPrices& now, LayoutRoundPrices fresh) {
+  const auto scale = [](std::vector<double>& ms, const std::vector<double>& then, const std::vector<double>& again) {
+    for (size_t i = 0; i < std::min({ms.size(), then.size(), again.size()}); ++i) ms[i] *= then[i] / again[i];
+  };
+  scale(fresh.ms, kept.ms, now.ms);
+  scale(fresh.lookup_ms, kept.lookup_ms, now.lookup_ms);
+  scale(fresh.stop_ms, kept.stop_ms, now.stop_ms);
+  return fresh;
+}
+
 std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
-                                   const DecodedMix& mix, const std::vector<LayoutTimes>& times) {
+                                   const DecodedMix& mix) {
   std::vector<double> rates(layouts.size());
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    const double priced = layout_rate(rounds, layouts[i].together, mix, layouts[i].round.sessions);
-    rates[i] = i < times.size() ? times[i].rate(priced) : priced;
-  }
+  for (size_t i = 0; i < layouts.size(); ++i)
+    rates[i] = layout_rate(rounds, layouts[i].together, mix, layouts[i].round.sessions);
   return rates;
 }
 
@@ -1910,8 +1918,12 @@ int fastest_layout(const std::vector<double>& rates, int but) {
   return best;
 }
 
-int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds) {
-  return layouts.size() < 2 ? 0 : fastest_layout(prepared_rates(layouts, rounds, DecodedMix{}));
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                 const std::vector<LayoutTimes::Known>& known) {
+  if (layouts.size() < 2) return 0;
+  std::vector<double> rates = prepared_rates(layouts, rounds, DecodedMix{});
+  for (size_t i = 0; i < std::min(rates.size(), known.size()); ++i) rates[i] /= known[i].slowness;
+  return fastest_layout(rates);
 }
 
 double round_count(const DecodedMix& mix) {
@@ -2027,42 +2039,184 @@ ParkingGain parking_gain(const IdleStates& idle, const IdleStateQuote& without, 
           .later_ms = saves(std::numeric_limits<int>::max(), replies.first_output_weight, kept_rows)};
 }
 
-LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
-                                    const DecodeWeighing& w, const LayoutRounds& rounds,
-                                    std::vector<LayoutTimes>* times, std::vector<LayoutRental>* rentals) {
+LayoutTimes::LayoutTimes(std::vector<Known> known, int entered, double common)
+    : layouts_(std::move(known)), here_(entered), common_(common) {
+  if (!layouts_.empty()) layouts_[size_t(here_)].trial.forget();
+}
+
+bool LayoutTimes::note(double decoded, double timed, double took_ms, double priced_ms) {
+  const bool counted = counts();
+  double& slowness = layouts_[size_t(here_)].slowness;
+  if (took_ms > 0.0 && priced_ms > 0.0) {
+    const double kept = std::exp(-std::max(timed, 0.0) / kTimesRounds);
+    took_ms_ = kept * took_ms_ + took_ms;
+    priced_ms_ = kept * priced_ms_ + priced_ms;
+    timed_rounds_ += timed;
+    if (!compares_) common_ = took_ms_ / priced_ms_ / slowness;
+  }
+  decoded_rounds_ += decoded;
+  if (cold_) {
+    if (decoded_rounds_ < kColdRounds) return false;
+    cold_ = false;
+    decoded_rounds_ = timed_rounds_ = took_ms_ = priced_ms_ = 0.0;
+    return false;
+  }
+  if (!counts()) {
+    if (decoded_rounds_ >= kTimesRounds) trial_ = false;  // too few are timed to tell anything
+    return false;
+  }
+  if (std::exchange(compares_, false)) {
+    const double own = took_ms_ / priced_ms_;
+    if (left_counted_) slowness = own / common_;
+    common_ = own / slowness;
+  }
+  return !counted;
+}
+
+void LayoutTimes::rated(bool fastest) {
+  int& in_vain = layouts_[size_t(here_)].tried_in_vain;
+  if (fastest) in_vain = 0;
+  else if (trial_) ++in_vain;
+  trial_ = false;
+}
+
+void LayoutTimes::enter(int to, bool trial) {
+  left_counted_ = counts();
+  layouts_[size_t(here_)].trial.forget();
+  layouts_[size_t(to)].trial.forget();
+  here_ = to;
+  trial_ = trial;
+  compares_ = cold_ = true;
+  decoded_rounds_ = timed_rounds_ = took_ms_ = priced_ms_ = 0.0;
+}
+
+namespace {
+bool trial_paid(const LayoutTimes::Known& l) { return l.trial.lost_ms() > 0.0 && l.trial.lost_ms() >= l.trial_ms; }
+}  // namespace
+
+void LayoutTimes::pay(int i, double timed_ms, double trial_ms, double known_ms) {
+  Known& l = layouts_[size_t(i)];
+  // trial_ms at the least share: known_ms at kLeastUntriedLead.
+  const double least = known_ms > trial_ms ? kLeastUntriedLead * trial_ms / known_ms : kLeastUntriedLead;
+  l.share = std::max(kUntriedLead * std::pow(kUntriedDecay, -l.tried_in_vain), least);
+  l.trial.lose(l.share * timed_ms);
+  l.trial_ms = trial_ms;
+}
+
+MoveTiming LayoutTimes::try_out(int i, double rate, const MoveWaiters& who) {
+  Known& l = layouts_[size_t(i)];
+  if (trial_ || !counts() || !trial_paid(l)) return MoveTiming::stay;
+  LayoutRental trial = l.trial;
+  const MoveTiming timing = trial.leave(0.0, rate, rate / (1.0 - l.share), l.trial_ms, 0.0, who);
+  // Paid until it is entered: of two that are paid, the dearer waits for the next weighing.
+  l.trial.keep_wait(timing == MoveTiming::now ? l.trial : trial);
+  return timing;
+}
+
+bool LayoutTimes::holds_move(int to) const {
+  if (trial_) return true;
+  if (counts() || (!cold_ && decoded_rounds_ >= kTimesRounds)) return false;
+  for (size_t i = 0; i < layouts_.size(); ++i)
+    if (int(i) != to && trial_paid(layouts_[i])) return true;
+  return false;
+}
+
+void LayoutTimes::keep_wait(const LayoutTimes& weighed) {
+  for (size_t i = 0; i < layouts_.size(); ++i) layouts_[i].trial.keep_wait(weighed.layouts_[i].trial);
+}
+
+namespace {
+std::vector<double> rates_by_times(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                                   const DecodedMix& mix, const LayoutTimes& times) {
+  std::vector<double> rates = prepared_rates(layouts, rounds, mix);
+  for (size_t i = 0; i < rates.size(); ++i) rates[i] /= times.factor(int(i));
+  return rates;
+}
+}  // namespace
+
+void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms, const DecodeWeighing& w,
+                       const LayoutRounds& rounds, LayoutTimes* times, std::vector<LayoutRental>* rentals) {
   const PreparedLayout& in = layouts[size_t(here)];
-  // A generation timed decoded alone: at a session's prices.
-  (*times)[size_t(here)].note(w.timed.ms, rounds_ms(w.timed, layout_chain(rounds, in.prices), in.prices, 1));
-  const std::vector<double> rates = prepared_rates(layouts, rounds, w.mix, *times);
+  const double decoded = round_count(w.mix);
+  double timed = round_count(w.timed), took_ms = w.timed.ms;
+  double priced_ms = rounds_ms(w.timed, layout_chain(rounds, in.prices), in.prices, 1);
+  if (timed < decoded && w.beside.rounds > 0.0 && w.beside.ms > 0.0) {
+    const int sessions = w.together > 1 ? in.round.sessions : 1;
+    const LayoutRoundPrices& prices = w.together > 1 ? in.together : in.prices;
+    timed = w.beside.rounds;
+    took_ms = w.beside.ms;
+    priced_ms = rounds_ms(w.mix, double(sessions) * layout_chain(rounds, prices), prices, sessions) * timed / decoded;
+  }
+  const bool tried = times->in_trial();
+  const bool counts = times->note(decoded, timed, took_ms, priced_ms);
+  const std::vector<double> priced = prepared_rates(layouts, rounds, w.mix);
+  const std::vector<double> rates = rates_by_times(layouts, rounds, w.mix, *times);
+  if (counts) times->rated(!(rates[size_t(fastest_layout(rates, here))] > rates[size_t(here)]));
+  if (tried && !times->in_trial())
+    for (size_t i = 0; i < layouts.size(); ++i)
+      if (int(i) != here) (*rentals)[i].lose(in.move_ms[i] + solve_ms);
+  if (!(took_ms > 0.0) || !(priced_ms > 0.0) || !(rates[size_t(here)] > 0.0) || !(decoded > 0.0)) return;
+  const double tried_tokens = std::max(2.0 * w.ahead, w.mix.tokens * (kColdRounds + kFirstTimesRounds) / decoded);
+  for (size_t i = 0; i < layouts.size(); ++i) {
+    if (int(i) == here || !(priced[i] > 0.0)) continue;
+    const double moves_ms = in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms;
+    const auto cost = [&](double token_ms) {
+      return moves_ms + tried_tokens * std::max(0.0, token_ms - 1.0 / rates[size_t(here)]);
+    };
+    times->pay(int(i), took_ms, cost(std::min(times->factor(here), 1.0) / priced[i]), cost(1.0 / rates[i]));
+  }
+}
+
+LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
+                                    const DecodeWeighing& w, const LayoutRounds& rounds, LayoutTimes* times,
+                                    std::vector<LayoutRental>* rentals) {
+  const PreparedLayout& in = layouts[size_t(here)];
+  const std::vector<double> rates = rates_by_times(layouts, rounds, w.mix, *times);
   LayoutChoice c;
   int there = -1;
-  double most = 0.0;
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (int(i) == here) continue;
-    LayoutRental& rental = (*rentals)[i];
-    const double rate = rates[size_t(here)], other = rates[i], move_ms = in.move_ms[i] + solve_ms;
-    const double lost_ms = rental.lost_ms();
-    const MoveTiming timing = rental.leave(w.mix.tokens, rate, other, move_ms, w.ahead, w.who);
-    if (timing == MoveTiming::stay) continue;
-    const double gain = lost_ms + (w.mix.tokens + std::max(0.0, w.ahead)) * (1.0 / rate - 1.0 / other) - move_ms;
-    if (there >= 0 && !(gain > most)) continue;
+    const MoveTiming timing = times->try_out(int(i), rates[size_t(here)], w.who);
+    if (timing == MoveTiming::stay || (c.trial && !(times->trial_ms(int(i)) < c.move_ms))) continue;
+    there = int(i);
+    c.timing = timing;
+    c.trial = true;
+    c.move_ms = times->trial_ms(there);
+  }
+  double most = 0.0;
+  for (size_t i = 0; i < layouts.size() && !c.trial; ++i) {
+    if (int(i) == here || times->holds_move(int(i))) continue;
+    const double move_ms = in.move_ms[i] + solve_ms;
+    const double token_ms = 1.0 / rates[size_t(here)] - 1.0 / rates[i];
+    const double gain = (*rentals)[i].lost_ms() + (w.mix.tokens + w.ahead) * token_ms - move_ms;
+    const MoveTiming timing =
+        (*rentals)[i].leave(w.mix.tokens, rates[size_t(here)], rates[i], move_ms, w.ahead, w.who);
+    if (timing == MoveTiming::stay || (there >= 0 && !(gain > most))) continue;
     there = int(i);
     most = gain;
     c.timing = timing;
+    c.move_ms = move_ms;
   }
-  if (there < 0) there = fastest_layout(rates, here);
+  if (there < 0) {
+    there = fastest_layout(rates, here);
+    c.move_ms = in.move_ms[size_t(there)] + solve_ms;
+  }
   c.from = here;
   c.to = there;
   c.from_class = in.round.cls;
   c.to_class = layouts[size_t(there)].round.cls;
   c.rate = rates[size_t(here)];
   c.other = rates[size_t(there)];
-  c.factor = (*times)[size_t(here)].factor();
-  c.other_factor = (*times)[size_t(there)].factor();
-  c.move_ms = in.move_ms[size_t(there)] + solve_ms;
+  c.factor = times->factor(here);
+  c.other_factor = times->factor(there);
   c.ahead = w.ahead;
-  c.lost_ms = c.timing == MoveTiming::now ? c.move_ms : (*rentals)[size_t(there)].lost_ms();
-  if (c.timing == MoveTiming::now) rentals->assign(rentals->size(), {});
+  c.lost_ms = c.timing == MoveTiming::now ? c.move_ms
+              : c.trial                   ? times->paid_ms(there)
+                                          : (*rentals)[size_t(there)].lost_ms();
+  if (c.timing == MoveTiming::now) {
+    rentals->assign(rentals->size(), {});
+    times->enter(there, c.trial);
+  }
   return c;
 }
 
@@ -2105,16 +2259,23 @@ void UnifiedPlanner::enter_layout(int i) {
 
 LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
                                                  double solve_ms) {
+  choices_.known = {};
+  return take_known_layouts(std::move(layouts), rounds, solve_ms, /*common=*/1.0);
+}
+
+LayoutsTaken UnifiedPlanner::take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
+                                                double solve_ms, double common) {
   choices_.prepared = std::move(layouts);
-  // Solved anew: what replies took in the last ones tells none.
-  choices_.times.assign(choices_.prepared.size(), {});
   choices_.rentals.assign(choices_.prepared.size(), {});
   forget_in_flight();
   decode_solve_ms_ = solve_ms;
-  enter_layout(start_layout(choices_.prepared, rounds));
+  std::vector<LayoutTimes::Known> known;
+  for (const PreparedLayout& l : choices_.prepared) known.push_back(choices_.known[size_t(l.round.cls)]);
+  enter_layout(start_layout(choices_.prepared, rounds, known));
+  choices_.times = LayoutTimes(std::move(known), choices_.entered, common);
   LayoutsTaken taken;
   taken.entered = choices_.entered;
-  if (choices_.prepared.size() > 1) taken.rates = prepared_rates(choices_.prepared, rounds, {});
+  if (choices_.prepared.size() > 1) taken.rates = rates_by_times(choices_.prepared, rounds, {}, choices_.times);
   for (const PreparedLayout& l : choices_.prepared)
     taken.layouts.push_back({.round = l.round, .move_ms = l.move_ms});
   return taken;
@@ -2178,9 +2339,9 @@ void UnifiedPlanner::request_admitted(int came_for, int ranked, double queued, b
   measured_.behind.admitted(queued);
 }
 
-void UnifiedPlanner::sessions_decoding(double now_ms, int decoding) const {
+void UnifiedPlanner::sessions_decoding(double now_ms, int decoding, double rounds_read, bool only_rounds) const {
   std::lock_guard<std::mutex> lock(measured_mu_);
-  measured_.concurrency.note(now_ms, decoding);
+  measured_.concurrency.note(now_ms, decoding, rounds_read, only_rounds);
 }
 
 void UnifiedPlanner::requests_queued(double weight) const {
@@ -2206,6 +2367,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     w.ahead = tokens_ahead(replies, home.budget);
     w.who = move_waiters(replies, home.objective, home.first_output_shown, home.given, w.ahead);
     concurrency = measured_.concurrency;
+    w.beside = concurrency.rounds_timed();
     w.together = measured_.concurrency.take();
   }
   std::optional<LayoutRounds> asked;
@@ -2217,11 +2379,12 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   // back what was taken above, beside what was measured since.  The rentals keep only since when it waits.
   LayoutRental sessions_rental = choices_.sessions_rental;
   std::vector<LayoutRental> rentals = choices_.rentals;
-  std::vector<LayoutTimes> times = choices_.times;
+  LayoutTimes times = choices_.times;
   const auto wait_until_shown = [&] {
     c.once_shown = true;
     choices_.sessions_rental.keep_wait(sessions_rental);
     for (size_t i = 0; i < rentals.size(); ++i) choices_.rentals[i].keep_wait(rentals[i]);
+    choices_.times.keep_wait(times);
     DecodedMix decoded = w.mix, timed = w.timed;
     std::lock_guard<std::mutex> lock(measured_mu_);
     decoded.add(measured_.decoded);
@@ -2231,12 +2394,17 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     measured_.concurrency.give_back(concurrency);
     return c;
   };
+  // Noted whatever moves: the sessions' moves too would else keep a trial from being paid.
+  if (choices_.prepared.size() > 1)
+    note_layout_times(choices_.prepared, choices_.entered, decode_solve_ms_, w, rounds(), &times, &rentals);
   // The sessions first: a move there prepares the layouts again for them.  None measured (no scheduler counts them:
   // the C API's generations): the layouts stay solved for one.
   if (w.together > 0 && w.together != choices_.workload.sessions) {
-    const MoveTiming timing = weigh_sessions(home, rounds, &sessions_rental, &c);
-    if (timing == MoveTiming::now) return c;
-    if (timing == MoveTiming::once_shown) return wait_until_shown();
+    if (!times.holds_move(-1)) {
+      const MoveTiming timing = weigh_sessions(home, rounds, times, &sessions_rental, &c);
+      if (timing == MoveTiming::now) return c;
+      if (timing == MoveTiming::once_shown) return wait_until_shown();
+    }
   } else {
     sessions_rental.forget();  // the entered layout is the one for them
   }
@@ -2256,7 +2424,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
 }
 
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
-                                          LayoutRental* rental, DecodeHomeChoice* choice) {
+                                          const LayoutTimes& times, LayoutRental* rental, DecodeHomeChoice* choice) {
   const int current = choices_.workload.sessions, together = choice->weighing.together;
   const DecodeLayoutRound in = decode_round();
   DecodeLayoutRound measured = in;
@@ -2283,9 +2451,19 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::fun
   if (weighing.timing != MoveTiming::now) return weighing.timing;
   choices_.sessions_rental = *rental;
   choices_.workload.sessions = together;
-  choice->taken = take_decode_layouts(prepare_decode_layouts(there, post_ctx, std::move(to), choices_.workload, r,
-                                                             home.prices_at, &home.cache_layers),
-                                      r, decode_solve_ms_);
+  // In the terms of the prices installed, by a session's rounds: the chooser's costs were learned beside them.
+  const LayoutRoundPrices kept =
+      choices_.prepared.empty() ? LayoutRoundPrices{} : choices_.prepared[size_t(choices_.entered)].prices;
+  const LayoutRoundPrices now = price_layout_rounds(r, from, *from.manifest, home.prices_at, home.cache_layers);
+  std::vector<PreparedLayout> prepared = prepare_decode_layouts(there, post_ctx, std::move(to), choices_.workload, r,
+                                                                home.prices_at, &home.cache_layers);
+  for (PreparedLayout& layout : prepared) {
+    layout.prices = in_terms_of(kept, now, std::move(layout.prices));
+    layout.together = in_terms_of(kept, now, std::move(layout.together));
+  }
+  for (size_t i = 0; i < choices_.prepared.size(); ++i)
+    choices_.known[size_t(choices_.prepared[i].round.cls)] = times.known(int(i));
+  choice->taken = take_known_layouts(std::move(prepared), r, decode_solve_ms_, times.common());
   // Priced on the layers the published expert cache serves, no plan is read again.
   for (PreparedLayout& layout : choices_.prepared) layout.plan = {};
   choice->install = choices_.prepared[size_t(choices_.entered)].prices;

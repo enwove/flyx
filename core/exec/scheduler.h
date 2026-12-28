@@ -319,6 +319,7 @@ class Scheduler {
   double admitted_at_ = 0;
   bool stop_ = false;
   double last_active_ = 0;
+  int64_t rounds_read_ = 0;  // every generation's, for the sessions decoding (UnifiedPlanner::sessions_decoding)
   std::shared_ptr<Job::CancelGate> gate_ = std::make_shared<Job::CancelGate>(this);
   std::thread thread_;
 };

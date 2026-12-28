@@ -643,7 +643,8 @@ void Scheduler::loop() {
     if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
       int decoding = 0;
       for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
-      engine_->unified_planner().sessions_decoding(os::now_ms(), decoding);
+      engine_->unified_planner().sessions_decoding(os::now_ms(), decoding, double(rounds_read_),
+                                                   decoding == int(running_.size()));
     }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
@@ -689,7 +690,14 @@ void Scheduler::loop() {
     engine_->unified_planner().requests_queued(queued_weight());
 
     lock.unlock();
+    const auto rounds = [&] {
+      int64_t read = 0;
+      for (const auto& r : running_) read += r->gen->result().usage.rounds;
+      return read;
+    };
+    const int64_t before = rounds();
     advance_all();
+    rounds_read_ += rounds() - before;
     lock.lock();
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {

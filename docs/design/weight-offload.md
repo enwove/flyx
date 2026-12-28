@@ -360,17 +360,40 @@ move that waits enters nothing and loses no measurement; the generation asks aga
 first output is shown and it decodes alone (`Generation::note_shown`), and leaves the move to the next reply where it
 ends before that. The wait is a rental too: once decoding has lost, since the move first waited, what waiting saves, a
 move that pays at that output's weight waits no more (`LayoutRental::leave`), so replies that end with their first
-output, a tool call shown whole, do not keep it waiting without end. Each layout is rated at its prices scaled by what
-the rounds of the replies decoded in it took against them, the milliseconds its rate counts for those rounds
-(`plan::LayoutTimes`, `plan::rounds_ms`: a reply's rounds' wall time where no other generation began or ended and the
-layout stayed, all its rounds, those the chooser's clock leaves untimed too; of a reply that moved, the rounds since):
-the prices miss what the planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other
-work), so a layout priced faster whose replies take longer is rated at what they took. Like renting skis before buying:
+output, a tool call shown whole, do not keep it waiting without end. Like renting skis before buying:
 weighed after every token, this would spend at most twice what the better of never moving and moving at once would have
 spent, however long the other layout leads; weighed only where a move can happen, the tokens until the next weighing are
-lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds. A move names the
-new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start from that
-layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
+lost or saved whole, so each weighing counts them, and keeps that bound as far as their count holds.
+
+The layouts are rated at their prices, corrected by what the replies took against them (`plan::LayoutTimes`,
+`plan::rounds_ms`: a reply's rounds' wall time where no other generation began or ended and the layout stayed, all its
+rounds, those the chooser's clock leaves untimed too; of a reply that moved, the rounds since). Where generations ran
+beside each other the scheduler's clock times them: the stretches in which nothing but rounds ran, by the rounds read in
+them (`plan::DecodeConcurrency`). The prices miss what the planner does not model. Much of that is the text's and the
+machine's and slows every layout alike, so the factor of the layout decoding is in, taken over about its last 256
+rounds, is every layout's until decoding has moved: a slow or cold reply moves nothing. A move shows two layouts beside
+each other. The first 32 rounds in the one entered capture graphs and are left out; after 64 timed ones more, its factor
+against that of the one left says how much slower than priced the one runs than the other, and that ratio is kept.
+
+Prices can rank two layouts wrongly, and so can times taken while the text changed, so no layout is ruled out for good.
+What is not known of a layout counts as a loss of 3% of the time timed against it (`plan::kUntriedLead`), and once that
+has paid for a trial (the move there, the move back, and what the tokens decoded there would lose by the prices),
+decoding enters it, whatever it is rated at and before any other move. No move interrupts a trial. Once 64 timed rounds
+say how the layout runs, decoding stays or moves back at once, the way back being paid. After each trial in vain that
+layout's next one takes four times as long to pay, until 0.2% of the time pays for one at what the layout is known to
+take (`plan::kLeastUntriedLead`); a layout its own times rate the fastest starts over at 3%. So trials of one layout
+cost at most about 3% of the time by the prices, ever less of a longer load, and a layout that is or becomes the faster
+one is found however wrong the prices are: in the time its trial takes to pay, which a load of a few replies does not
+reach. Two cases are not covered. Generations beside each other that no scheduler counts (the C API's) time nothing:
+there no layout is tried and the prices decide. And decoding moves only where a generation is alone at its decode home,
+so a server whose generations always overlap stays in the layout it is in. `-v` logs a trial as one. Where decoding
+moves to the layouts of another count of sessions, those are priced when it moves, and in the terms of the prices
+installed (`plan::in_terms_of`): each round by what the entered layout's own was priced over what it would be now, so
+that the costs learned beside the installed prices still hold. What is known of a class of layout (how much slower than
+priced it runs, its trials, what was paid for the next) goes over to the one prepared for the new count.
+
+A move names the new layout's round prices, which the engine installs, so the chooser and the scheduler's batches start
+from that layout's costs. Its publish queues every copy before it repacks the MLPs the CPU takes on
 (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks, and the move's price takes the longer of
 the two (the repacks after the CPU's bounce of the pageable copies).
 

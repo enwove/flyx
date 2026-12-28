@@ -2027,6 +2027,16 @@ void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions 
     check(first->done && second->done && batches_behind > 0,
           "in step: rounds of two sessions behind others in flight, by the turn the scheduler timed: " +
               std::to_string(batches_behind) + " of " + std::to_string(batches_of_two));
+    // What the decode layouts are weighed by: neither reply decoded alone, so only the scheduler timed their rounds.
+    const plan::DecodeWeighing told =
+        const_cast<plan::UnifiedPlanner&>(sched.engine()->unified_planner())
+            .weigh_decode_layouts({.budget = 0, .request = [] { return plan::PlanRequest{}; },
+                                   .rounds = [] { return plan::LayoutRounds{}; }, .prices_at = 0, .cache_layers = {}})
+            .weighing;
+    check(told.together == 2 && told.beside.rounds > 300.0 && told.beside.rounds <= 400.0 && told.beside.ms > 0.0,
+          "in step: the planner is told the rounds of both replies, 200 tokens each, and the time they took: " +
+              std::to_string(told.beside.rounds) + " in " + std::to_string(told.beside.ms) + " ms, " +
+              std::to_string(told.together) + " together");
   }
   flyx_test_delegate(nullptr);
 }

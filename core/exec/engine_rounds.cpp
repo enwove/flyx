@@ -219,9 +219,10 @@ void Engine::log_decode_home(const plan::DecodeHomeChoice& c) const {
   if (c.taken) log_layouts_taken(*c.taken);
   if (const auto& d = c.drafters)
     log::info("flyx: decode layout for %s rounds (%.1f tokens/s, %.2fx its prices), else for %s rounds (%.1f tokens/s, "
-              "%.2fx): lost %.1f of a %.1f ms move, %.0f tokens ahead%s",
+              "%.2fx): lost %.1f of a %.1f ms %s, %.0f tokens ahead%s",
               rounds_name(d->from_class), 1000.0 * d->rate, d->factor, rounds_name(d->to_class), 1000.0 * d->other,
-              d->other_factor, d->lost_ms, d->move_ms, d->ahead, when(d->timing));
+              d->other_factor, d->lost_ms, d->move_ms, d->trial ? "trial there" : "move", d->ahead,
+              when(d->timing));
 }
 
 void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {

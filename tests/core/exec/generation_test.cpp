@@ -1807,8 +1807,8 @@ void test_move_once_shown(const char* model, const flyx_backend_api* cpu) {
   eo.speculative = false;
   eo.lookup = false;
   constexpr int kTokens = 12;
-  // One reply after the layouts are prepared and `decoded` tokens were measured ten times slower than priced in the
-  // one decoding is in.
+  // One reply after the layouts are prepared and `decoded` tokens were copied by lookup rounds, eight times as fast in
+  // the layout decoding is not in.
   struct Reply {
     double weight = 10.0;
     int shown_at = 1;                      // the tokens given once the client is shown the first output
@@ -1838,19 +1838,22 @@ void test_move_once_shown(const char* model, const flyx_backend_api* cpu) {
     const plan::HardwareSpeeds speeds;
     plan::LayoutRounds rounds;
     rounds.plans.resize(1);
+    rounds.lookup_widths = {7};
     rounds.speeds = &speeds;
     plan::PreparedLayout held, in_host;
     held.round = {.sessions = 1, .cls = plan::ReplyClass::drafted};
     in_host.round = {.sessions = 1, .cls = plan::ReplyClass::plain};
     held.prices.ms = held.together.ms = {1.0};
     in_host.prices.ms = in_host.together.ms = {2.0};
+    held.prices.lookup_ms = held.together.lookup_ms = {8.0};
+    in_host.prices.lookup_ms = in_host.together.lookup_ms = {1.0};
     held.move_ms = {0.0, 50.0};
     in_host.move_ms = {50.0, 0.0};
     planner.take_decode_layouts({held, in_host}, rounds, /*solve_ms=*/0.0);
     if (const double decoded = asked.decoded; decoded > 0.0) {
-      const plan::DecodedMix slow{
-          .tokens = decoded, .round_tokens = decoded, .ms = 10.0 * decoded, .rounds = {decoded}};
-      planner.generation_decoded(slow, slow);
+      const plan::DecodedMix copied{
+          .tokens = decoded, .lookup_tokens = decoded, .lookup_rounds = {decoded / 8.0}};
+      planner.generation_decoded(copied, copied);
     }
     Session session(&engine), other(&engine);
     if (!session.init(&err) || !other.init(&err)) return check(false, "move once shown: session: " + err), out;
