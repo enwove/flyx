@@ -27,12 +27,13 @@
 // first bound on the manifest of the prompt's last pass of its rows on its grid (its position plus a multiple of its
 // rows), whose K/V spans hold every position the passes before it read (ManifestRequest::prompt_begin: a sliding
 // window's earlier rows too).  That bind is refused, and the pass binds its own manifest, where a K/V or state object
-// a plan places (not what the session holds in its own memory) stays off the device, where it is over the live budgets,
-// or where its K/V does not fit beside the pool the decode left (no slot moves for it); sizes alone decide, and the
-// prompt's later passes of that width do not try it again (the last refusal stands until the session's next prompt).
-// The pass that tried says why (PreparedExecution::shared_bind_refusal).  Otherwise the prompt's passes of that width hit
-// the fast path: the first maps the K/V of them all, the second binds that manifest once more under its own shape (the
-// first was bound under the plan's), and the others compile, publish and map nothing.
+// a plan places (not what the session holds in its own memory) stays off the device, or where it is over the live
+// budgets; sizes alone decide, and the prompt's later passes of that width do not try it again (the last refusal stands
+// until the session's next prompt).  The pass that tried says why (PreparedExecution::shared_bind_refusal).  Otherwise
+// the prompt's passes of that width hit the fast path: the first maps the K/V of them all, and the others compile,
+// publish and map nothing.  The plan's residents are the same in every pass and its quote holds the last pass's K/V, so
+// the shared bind keeps every resident; where the pool the decode left fills the card, it gives way once, to the size
+// the prompt's last pass of that width needs.
 //
 // A prefill pass's compile can run while the pass before it is on the device (compile_ahead): on a thread of its own,
 // from the request and this allocator as they stand, calling no backend.  The pass's prepare takes what was compiled
@@ -312,8 +313,8 @@ class PlanAllocator {
   struct CompileKey {
     const flyx_bmodel* bm = nullptr;
     uint64_t layout_hash = 0;
-    // The plan's source for projection: its walk plan's size, its manifest's request shape and object count, and the
-    // shape it asks for (a pass narrowed from a solve keeps the solve's layout_hash and walk plan).
+    // The plan's source for projection: its walk plan's size, whether it is a manual plan, and its manifest's request
+    // shape and object count; for a plan without a manifest, the shape the pass is asked under instead.
     uint64_t source_sig = 0;
     interfaces::ManifestPhase phase = interfaces::ManifestPhase::prefill;
     interfaces::ManifestOrder order = interfaces::ManifestOrder::pass_by_pass;
@@ -418,9 +419,9 @@ class PlanAllocator {
   }
   // make_key's geometry identities (make_key is const; the interner only memoizes).
   mutable plan::KvGeometryInterner kv_geometries_;
-  // The last shared bind refused (K/V or state off the device, over the live budgets, or no room beside the pool), by
-  // the manifest it was: its prompt's later passes of its rows bind their own manifests without compiling it again,
-  // until another is refused or the session's next prompt (forget_refused_share).
+  // The last shared bind refused (K/V or state off the device, or over the live budgets), by the manifest it was: its
+  // prompt's later passes of its rows bind their own manifests without compiling it again, until another is refused or
+  // the session's next prompt (forget_refused_share).
   struct SharedBind {
     uint64_t session_id = 0;
     int64_t prompt_begin = -1;
