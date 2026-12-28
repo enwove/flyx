@@ -441,7 +441,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
   return out;
 }
 
-// The node's dims as the manifest generator reads a drafter's (models/common/model_tree_builder.cpp): the widest
+// The node's dims as the manifest generator reads a drafter's (models/common/tree_steps.cpp): the widest
 // layer's shape, n_experts its layers, top_k the rows of its block, shared_inter the vocabulary it scores, loop_rank
 // DSpark's Markov rank, lora_rank the target rows it taps and sliding_window, where every drafter block is a DFlash2
 // with a window, that window (its row-independent context keeps only a prefill pass's last ring of rows), else 0.
