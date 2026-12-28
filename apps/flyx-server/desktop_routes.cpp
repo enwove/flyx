@@ -13,6 +13,10 @@
 //                         "dir"}, or {"launched": false} when the dialog is cancelled.  For a browser on that machine
 //                         only: 403 from another, 409 with no model served or a dialog open, 501 where no window can
 //                         be opened (not Windows, SSH, a service)
+//   GET /v1/device/processes  ?kind=vram|ram: the other applications that hold the graphics card's memory, or this
+//                         machine's
+//   POST /v1/device/close  {"id": ID, "force": BOOL, "kind": "vram|ram"} closes one of those.  For a browser on that
+//                         machine only: 403 from another
 #include <algorithm>
 #include <atomic>
 #include <filesystem>

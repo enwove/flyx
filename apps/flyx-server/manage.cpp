@@ -13,8 +13,9 @@
 //   POST /v1/shutdown     the server ends, as on Ctrl-C
 //
 // The models a load can name: library_routes.cpp; the Hub's: hub_routes.cpp; this machine's desktop:
-// desktop_routes.cpp.  GET /v1/load is gated by Access::kDashboardRead; all other routes change machine state or reach
-// the Hub and require Access::kManage (or Access::kLocalOnly for desktop dialogs / shell launch / closing apps).
+// desktop_routes.cpp.  GET /v1/load is gated by the API key and Access::kDashboardRead; the other routes change machine
+// state or reach the Hub and require Access::kManage, or more: Access::kLocalOnly (the desktop's dialogs, windows and
+// applications, and ending the server) or Access::kLocalOrKeyed (saving the Hub's settings).
 #include <cstdio>
 #include <string>
 

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The dashboard's routes that manage this machine's server, a file a subject.  Each route's access check stands where
-// the route is added, ahead of its handler.
+// the route is added, ahead of its handler; GET /v1/load also asks for the API key, and has both checks in its handler
+// (manage.cpp).
 #pragma once
 
 #include "apps/flyx-server/server.h"

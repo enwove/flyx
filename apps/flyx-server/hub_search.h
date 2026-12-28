@@ -45,8 +45,8 @@ bool search_page(const HubSearchFn& search, const std::string& query, const std:
 // One page without a query: the Hub's GGUF repositories of the `architectures` asked for, in its order for `sort`, up
 // to `limit` of them out of at most four batches of the Hub's.  A cursor is "<skip>:<the Hub's cursor>", the batch to
 // go on from and how many of its matching repositories a page showed already, so that none is left out or shown twice;
-// other text is the Hub's own cursor.  False where the Hub answers the first batch with an error; a later batch's
-// ends the page, what it found standing.
+// other text is the Hub's own cursor.  An error from the Hub fails the page where nothing was found before it, and
+// ends it otherwise, what it found standing.
 bool browse_page(const HubSearchFn& search, const std::set<std::string>& architectures, const std::string& sort,
                  int limit, const std::string& cursor, std::vector<hub::Found>* out, std::string* next_cursor,
                  std::string* err, hub::HubOutcome* outcome);
