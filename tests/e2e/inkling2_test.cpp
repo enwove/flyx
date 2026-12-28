@@ -5319,11 +5319,13 @@ int main(int argc, char** argv) {
         std::vector<int32_t> long_p(420);
         for (int i = 0; i < 420; ++i) long_p[size_t(i)] = 5 + (i * 13) % 240;
         std::vector<int32_t> prefix261(long_p.begin(), long_p.begin() + 261);
-        const auto want_from_261 = fresh_gen(*cu_plain, prefix261, 16, false);
-
-        Session s(cu_plain.get());
+        // The fresh session cuts its prompt at 260 as the restored ones do: the one row after the cut is a pass of 16
+        // rows or fewer, which computes as a round (numerics.md, K: chunks), not as a row of a longer pass.
+        Session fresh(cu_plain.get()), s(cu_plain.get());
         std::string err;
-        if (!s.init(&err)) throw std::runtime_error(err);
+        if (!fresh.init(&err) || !s.init(&err)) throw std::runtime_error(err);
+        const auto want_from_261 = run_gen(fresh, prefix261, 16, false, {260}, 260);
+
         // Prefill to 260, keep checkpoint at 260 (prefix size 260 >= kSnapshotWorth), decode 4 tokens.
         auto first_out = run_gen(s, prefix261, 4, false, {260}, 260);
         check(same_tokens(first_out, std::vector<int32_t>(want_from_261.begin(), want_from_261.begin() + 4)),
