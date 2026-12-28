@@ -42,6 +42,7 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
+#include "core/os/os.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
@@ -1815,9 +1816,12 @@ void test_prepared_once_shown(const char* model, const flyx_backend_api* cpu) {
 }
 
 // What a conversation at rest costs to leave the device and come back (Session::round_trip), on one that copies to
-// host memory at half the rate it copies back: its newest checkpoint each way and the rows past it, without a store
-// every row.
+// host memory at half the rate it copies back: what save_to copies of its checkpoints, the newest one's way back and
+// the rows past it, without a store every row.
+std::map<int, uint64_t> g_copied;  // the bytes snapshot_save took of each checkpoint
+
 void test_round_trip(const char* model, const flyx_backend_api* cpu) {
+  g_cpu = cpu;
   auto device = *cpu;
   device.name = "test_gpu";
   device.startup_measure_pcie = [](int32_t direction, int32_t, uint64_t, int32_t, flyx_startup_point_result* out) {
@@ -1825,6 +1829,10 @@ void test_round_trip(const char* model, const flyx_backend_api* cpu) {
     out->ok = 1;
     out->min_ms = direction == 1 ? 4.0 : 2.0;
     return 0;
+  };
+  device.snapshot_save = [](flyx_seq* s, int32_t slot, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
+    g_copied[slot] = bytes;  // the whole of it, however many calls take its pieces
+    return g_cpu->snapshot_save(s, slot, begin, dst, bytes);
   };
   flyx_test_delegate(&device);
 #ifdef _WIN32  // no other load's rates, and none kept
@@ -1838,28 +1846,89 @@ void test_round_trip(const char* model, const flyx_backend_api* cpu) {
   eo.speculative = false;
   Engine engine;
   std::string err;
-  Session session(&engine);
-  GenerateRequest rq;
-  rq.max_new_tokens = 8;
-  rq.ignore_eos = true;
-  for (int i = 0; i < 320; ++i) rq.prompt.push_back(5 + i % 90);
-  GenerateResult res;
-  const bool ran = engine.load(model, eo, &err) && session.init(&err) &&
-                   generate(session, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) == 0;
-  check(ran, "round trip: a reply to 320 tokens: " + err);
-  if (ran) {
-    const double rows = double(session.tokens().size());
-    const auto way = session.round_trip(/*kept=*/true, 0.5), dropped = session.round_trip(/*kept=*/false, 0.5);
-    check(way && way->load_ms > 0.0 && way->save_ms == 2.0 * way->load_ms && way->recompute_ms == (rows - 320) * 0.5,
-          "round trip: the prompt's state at each rate, the reply's rows again (" +
-              (way ? std::to_string(way->save_ms) + " + " + std::to_string(way->load_ms) + " + " +
-                         std::to_string(way->recompute_ms)
-                   : "no price") +
-              ", " + std::to_string(rows) + " rows)");
-    check(dropped && dropped->save_ms == 0.0 && dropped->load_ms == 0.0 && dropped->recompute_ms == rows * 0.5,
-          "round trip: with no store to keep it, every row again");
-    check(!session.round_trip(true, 0.0), "round trip: no price where a prompt row has none");
+  if (!engine.load(model, eo, &err)) return check(false, "round trip: load: " + err);
+  const auto reply = [&](Session& session, int kept, bool marked = false) {
+    GenerateRequest rq;
+    rq.max_new_tokens = 8;
+    rq.ignore_eos = true;
+    for (int i = 0; i < 400; ++i) rq.prompt.push_back(5 + i % 90);
+    if (kept > 0) rq.checkpoints = {kept};
+    if (marked) rq.cache_prefixes = {kept};
+    rq.keep_checkpoint = kept;
+    GenerateResult res;
+    const bool ran = (session.capacity() > 0 || session.init(&err)) &&
+                     generate(session, rq, [](std::string_view, const int32_t*, int) { return true; }, &res, &err) == 0;
+    check(ran, "round trip: a reply to 400 tokens: " + err);
+    return ran;
+  };
+  const auto said = [](const std::optional<plan::StateRoundTrip>& way) {
+    return way ? std::to_string(way->save_ms) + " + " + std::to_string(way->load_ms) + " + " +
+                     std::to_string(way->recompute_ms)
+               : std::string("no price");
+  };
+  // Gives the conversation up to `store`: the way out priced before is of the bytes copied, at half the rate of the way
+  // back, which is the newest checkpoint's.  Returns how many checkpoints were copied.
+  const auto given_up = [&](Session& session, SnapshotStore& store, const std::string& what) {
+    const auto way = session.round_trip(&store, 0.5);
+    uint64_t newest = 0, copied = 0;
+    size_t rows = 0;
+    const auto checkpoints = session.checkpoints();
+    for (const auto& [pos, kind] : checkpoints) rows = std::max(rows, size_t(pos));
+    for (int slot = 0; slot < FLYX_CHECKPOINTS; ++slot) {
+      uint64_t bytes = 0;
+      if (cpu->snapshot_bytes(session.seq(), slot, 0, &bytes) == 0) newest = std::max(newest, bytes);
+    }
+    g_copied.clear();
+    std::string why;
+    const int longest = session.save_to(store, &why);
+    store.settle();
+    for (const auto& [slot, bytes] : g_copied) copied += bytes;
+    check(way && longest == int(rows) && way->load_ms > 0.0 &&
+              std::abs(way->save_ms * double(newest) - 2.0 * way->load_ms * double(copied)) <=
+                  1e-9 * way->load_ms * double(newest) &&
+              way->recompute_ms == double(session.tokens().size() - rows) * 0.5,
+          "round trip: " + what + ": what is copied at each rate, the reply's rows again (" + said(way) + ", " +
+              std::to_string(copied) + " bytes out, " + std::to_string(newest) + " back; " + why + ")");
+    return int(g_copied.size());
+  };
+  {
+    Session session(&engine);
+    if (reply(session, -1)) {
+      SnapshotStore store(64ull << 20, 4096), none(0);
+      const double rows = double(session.tokens().size());
+      const SnapshotStore* const no_store = nullptr;
+      for (const SnapshotStore* nowhere : {no_store, static_cast<const SnapshotStore*>(&none)}) {
+        const auto dropped = session.round_trip(nowhere, 0.5);
+        check(dropped && dropped->save_ms == 0.0 && dropped->load_ms == 0.0 && dropped->recompute_ms == rows * 0.5,
+              "round trip: with no store to keep it, every row again");
+      }
+      check(!session.round_trip(&store, 0.0), "round trip: no price where a prompt row has none");
+      check(given_up(session, store, "one checkpoint") == 1, "round trip: one checkpoint copied");
+    }
   }
+  {
+    Session session(&engine);
+    SnapshotStore store(64ull << 20, 4096);
+    if (reply(session, 300))
+      check(given_up(session, store, "the question's and the prompt's end") == 2, "round trip: both copied whole");
+  }
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("flyx-round-trip-" + std::to_string(os::process_id()));
+  for (const bool lineage : {false, true}) {
+    // Host memory that holds neither: they go to disk, the later one from the end of the earlier one, which the client
+    // marked and the session's passes have put there already where it has the store.
+    SnapshotStore store(4096, 4096);
+    check(store.set_disk((dir / (lineage ? "live" : "parked")).string(), 64ull << 20, &err),
+          "round trip: a disk: " + err);
+    Session session(&engine);
+    if (lineage && session.init(&err)) session.set_store(&store);
+    if (!reply(session, 300, /*marked=*/true)) continue;
+    const std::string how = lineage ? "on its disk lineage" : "to disk";
+    check(given_up(session, store, how) == (lineage ? 1 : 2), "round trip: " + how + ": what is there is not copied");
+    if (lineage) check(given_up(session, store, how + ", again") == 0, "round trip: nothing copied twice");
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
   flyx_test_delegate(nullptr);
 }
 

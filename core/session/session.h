@@ -171,14 +171,21 @@ class Session {
   // those of its current tokens only.  Returns how many tokens the longest
   // holds (0: none); *why says what was kept or why not.
   int save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore = nullptr);
-  // The device time of giving this conversation's state up and taking it up again: its newest checkpoint's way to host
-  // memory and back where `kept` (a store takes it) and it is one save_to keeps, at the rates the planner prices a
-  // decode round with, and `row_ms` for each token past it, or for all of them, in the prompt pass that runs for the
-  // next message anyway.  nullopt where a rate is missing.
-  std::optional<plan::StateRoundTrip> round_trip(bool kept, double row_ms) const;
+  // The device time of giving this conversation's state up and taking it up again: the way to host memory of what
+  // save_to copies into `store` (null, or one that keeps nothing: none of it), the newest checkpoint's way back, at the
+  // rates the planner prices a decode round with, and `row_ms` for each token past it, or for all of them, in the
+  // prompt pass that runs for the next message anyway.  nullopt where a rate is missing.
+  std::optional<plan::StateRoundTrip> round_trip(const SnapshotStore* store, double row_ms) const;
   // Whether save_to keeps checkpoint c: of the tokens the session holds now, and worth its snapshot at `rates`
   // (plan::snapshot_worth).
   bool saves(int c, const plan::SnapshotRates& rates) const;
+  // The checkpoints save_to keeps, each once, in the order it puts them: the one kept through tool turns, the latest
+  // divergence-signature one and the newest (-1: none).
+  struct Saved {
+    std::vector<int> slots;
+    int newest = -1;
+  };
+  Saved saved_checkpoints(const SnapshotStore& store, const plan::SnapshotRates& rates) const;
   // One step of getting, before its first request, what a prompt of `positions` tokens with `checkpoints` checkpoints
   // and its reply's rounds need in the session (backend_abi.h: seq_commit).  True while there is more to get.
   bool commit(int positions, int checkpoints);

@@ -226,9 +226,10 @@ class Scheduler {
   // `queued`: what the other queued jobs' wait weighs (plan::queued_weight each).
   Start start(const std::shared_ptr<Job>& job, double queued, std::unique_ptr<Running>* out);
   // Applies the planner's choice of the conversations at rest that leave the device for an admitted request
-  // (UnifiedPlanner::idle_states_to_park): it gains rounds, by the weights that take their room, and prompt rows, those
-  // it shares with the one whose session it takes over.  `queued`: start's; `end`, `history`, `active`, `plan` and
-  // *growth: the request's admission (Engine::fits_shared_kv); *growth becomes the one it has then.
+  // (UnifiedPlanner::idle_states_to_park): its rounds and its prompt's passes gain by the weights that take their room,
+  // and it does not compute the prompt rows it shares with the one whose session it takes over.  `queued`: start's;
+  // `end`, `history`, `active`, `plan` and *growth: the request's admission (Engine::fits_shared_kv); *growth becomes
+  // the one it has then.
   void make_way(const GenerateRequest& gen, const plan::ReplyObjective& objective, double queued, int end,
                 const Session* history, const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
                 Engine::KvForecast* growth, PrefixCache::Choice* choice);

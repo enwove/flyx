@@ -40,9 +40,7 @@ plan::FreshPasses Generation::fresh_passes() const {
 
 int Generation::explicit_chunk() const {
   // The bench override belongs to this generation: lowering the engine's row buffers does not change its load options.
-  const int asked = req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
-  const int align = e_->prefill_align();
-  return asked > 0 ? std::max(align, asked / align * align) : 0;
+  return e_->explicit_chunk(req_.prefill_chunk_override);
 }
 
 void Generation::read_ahead(int pos) {

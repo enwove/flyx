@@ -17,6 +17,9 @@
 // 11. Where the session keeps no state inside a pass, a rewind's passes run each row as a fresh prefill does past every
 //    cut, the last one's or an earlier one's, and it takes none of a fresh prefill's round rows from a longer pass; a
 //    round tail prefilled again restarts only where passes can do so too.
+// 12. Which conversation a request comes for, by how recently one came for each, where its state is on the device and
+//    where it has left it: by its key, its images' hashes and what its last request only prepared; and one whose slot
+//    was given up for a session that memory then refused.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -53,6 +56,7 @@ struct Positional {
   int32_t floor = 0;        // the first position a rewind finds (a ring gone round: those before it overwritten)
   int32_t pos = 0, want = -1, snap = -1;
   int32_t slot_at[FLYX_CHECKPOINTS]{};
+  bool refuse_new = false;  // no memory for another sequence
   std::map<const void*, int32_t> saved;  // the position of a snapshot in host memory, by its first byte
   Passes passes;
 } g;
@@ -64,6 +68,7 @@ void ran(int32_t n) {
   g.pos += n;
 }
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+  if (g.refuse_new) return FLYX_ERR_OOM;
   g.pos = 0;
   g.want = g.snap = -1;
   return g.cpu->seq_new_in(m, layout, out);
@@ -420,6 +425,175 @@ int main(int argc, char** argv) {
       check(pool.size() == 1 && store.find(p, 320, 0) == restore && !store.find(q, 320, 0),
             released ? "one released for shared pages leaves it there" : "one that makes way leaves it there");
     }
+  }
+
+  // The conversations by how recently a request came for each: those at rest and those whose state left the device.
+  {
+    SnapshotStore store(64ull << 20, 4096);
+    PrefixCache pool(&engine, 3, &store);
+    const auto& plan = engine.full_session();
+    PrefixCache::Choice c;
+    const auto text_of = [&](unsigned seed) { return engine.tokenizer().decode(prompt_of(40, 0, seed, vocab)); };
+    const auto come = [&](unsigned seed) {  // a request for the conversation of `seed` is admitted, and answered
+      interfaces::RenderedChat chat;
+      chat.text = text_of(seed);
+      pool.history(chat, &c);
+      Session* const s = pool.acquire(plan, {}, {}, &c, &err);
+      check(s != nullptr, "a conversation's session: " + err);
+      if (s) run(*s, prompt_of(40, 0, seed, vocab), 8, {});
+      return s;
+    };
+    const auto came = [&](int rank, int ranked) { return c.came_for == rank && c.ranked == ranked; };
+    Session* const first = come(21);
+    check(came(0, 0), "the first request begins a conversation");
+    Session* const second = come(22);
+    check(came(0, 1) && first && second && first != second, "the second passes one and begins another");
+    come(21);
+    check(came(2, 2), "back to the first: from the second rank");
+    come(21);
+    check(came(1, 2), "its next message: from the first");
+    interfaces::RenderedChat other;
+    other.text = text_of(23);
+    check(!pool.history(other, &c) && came(0, 2) && pool.rank_beside(first, c) == 2 && pool.rank_beside(second, c) == 3,
+          "beside a new conversation those at rest move one rank on");
+    other.text = text_of(22);
+    check(pool.history(other, &c) == second && came(2, 2) && pool.rank_beside(first, c) == 2,
+          "beside one that returns, those come for since move on");
+    other.text = text_of(23);
+    pool.history(other, &c);
+    pool.make_way(2, nullptr, plan.layout.max_ctx, &c);
+    Session* const third = pool.acquire(plan, {}, {}, &c, &err);
+    check(third && pool.size() == 1 && came(0, 2), "two leave for a new conversation, which passes both");
+    if (third) run(*third, prompt_of(40, 0, 23, vocab), 8, {});
+    come(22);
+    check(came(3, 3), "one that left is known when it returns, from its rank");
+    come(24);
+    check(came(0, 3), "a fourth begins");
+    come(21);
+    check(came(0, 3), "one passed by as many as there are sessions for is followed no longer");
+    other.text = text_of(25);
+    pool.release_idle_prefix(nullptr);
+    pool.history(other, &c);
+    const std::vector<Session*> rest = pool.at_rest(nullptr);
+    std::vector<int> ranks;
+    for (const Session* s : rest) ranks.push_back(pool.rank_beside(s, c));
+    check(came(0, 3) && ranks == std::vector<int>{3, 2}, "two at rest beside one that left");
+    const Session* const ahead = pool.reserve(plan, &err);
+    check(ahead != nullptr, "a session made ahead: " + err);
+    pool.history(other, &c);
+    bool same = came(0, 3);
+    for (size_t i = 0; i < rest.size(); ++i) same = same && pool.rank_beside(rest[i], c) == ranks[i];
+    check(ahead && pool.rank_beside(ahead, c) == 4 && same, "one made ahead holds no conversation, and passes none");
+  }
+  // A conversation that left is known again by the rules of one in its slot: its key's before any other, another key's
+  // where the prompt goes on with all of it, its images by their hashes.
+  {
+    PrefixCache pool(&engine, 4);
+    const auto& plan = engine.full_session();
+    PrefixCache::Choice c;
+    const std::vector<int32_t> p = prompt_of(60, 20, 31, vocab), q = prompt_of(60, 20, 32, vocab);
+    const auto& tok = engine.tokenizer();
+    const auto chat_of = [&](const std::string& text) {
+      interfaces::RenderedChat chat;
+      chat.text = text;
+      chat.first_user_end = tok.decode({p.begin(), p.begin() + 20}).size();
+      return chat;
+    };
+    const auto come = [&](const std::vector<int32_t>& prompt, const std::string& key) {
+      pool.history(chat_of(tok.decode(prompt)), &c, 0, key);
+      Session* const s = pool.acquire(plan, {}, {}, &c, &err);
+      check(s != nullptr, "a keyed conversation's session: " + err);
+      if (s) s->publish(prompt, {}, 0, -1);
+      return s;
+    };
+    const auto rank_of = [&](const interfaces::RenderedChat& chat, const std::string& key) {
+      pool.history(chat, &c, 0, key);
+      return c.came_for;
+    };
+    come(p, "A");
+    pool.discard_idle();
+    check(pool.size() == 0 && rank_of(chat_of(tok.decode(q)), "A") == 1 && rank_of(chat_of(tok.decode(q)), "") == 1 &&
+              rank_of(chat_of(tok.decode(q)), "B") == 0 && rank_of(chat_of(tok.decode(p) + " more"), "B") == 1,
+          "one that left under a key: its own next request's, another key's only with its whole history");
+    // Two keys at the same prompt so far, the other key's conversation the first to have left.
+    if (Session* const theirs = come(q, "Y")) {
+      theirs->set_in_use(true);
+      Session* const own = come(q, "X");
+      check(own && own != theirs, "another key's running conversation is not taken");
+      theirs->set_in_use(false);
+    }
+    pool.discard_idle();
+    check(rank_of(chat_of(tok.decode(q)), "X") == 1 && rank_of(chat_of(tok.decode(q)), "Y") == 2,
+          "of two that left with the same text each key's request comes for its own");
+    if (Session* const own = come(q, "X")) {
+      own->set_in_use(true);
+      check(rank_of(chat_of(tok.decode(q)), "Y") == 2, "and leaves the other's to be come for");
+      own->set_in_use(false);
+    }
+    const auto image = [](uint8_t hash) {
+      auto in = std::make_shared<interfaces::ImageInput>();
+      in->bytes = {1, 2, 3};
+      in->sha256.fill(hash);
+      return std::vector<interfaces::RenderedImage>{{4, 8, std::move(in)}};
+    };
+    auto seen = chat_of(tok.decode(prompt_of(60, 0, 33, vocab)));
+    seen.first_user_end = 0;
+    seen.images = image(7);
+    pool.history(seen, &c);
+    if (Session* const s = pool.acquire(plan, {}, {}, &c, &err)) {
+      const std::vector<interfaces::MediaSpan> media{{.token_pos = 1, .n_tokens = 1}};
+      s->publish(prompt_of(60, 0, 33, vocab), {}, 0, -1, &media, &seen.text, &seen.images);
+    }
+    pool.discard_idle();
+    const int with_it = rank_of(seen, "");
+    seen.images = image(8);
+    check(with_it == 1 && rank_of(seen, "") == 0, "one with an image is known by the image's hash");
+  }
+  // A request whose session is refused after its conversation's own slot was given up: the conversation is still known,
+  // and the request sent again comes back for it.
+  {
+    PrefixCache pool(&engine, 2);
+    PrefixCache::Choice c;
+    const std::vector<int32_t> p = prompt_of(60, 0, 41, vocab);
+    interfaces::RenderedChat chat;
+    chat.text = engine.tokenizer().decode(p);
+    const auto small = engine.plan_for_capacity(128);
+    pool.history(chat, &c);
+    Session* const s = pool.acquire(small, {}, {}, &c, &err);
+    check(s && small.layout.max_ctx < engine.full_session().layout.max_ctx, "a short conversation: " + err);
+    if (s) s->publish(p, {}, 0, -1);
+    g.refuse_new = true;
+    check(pool.history(chat, &c) == s && !pool.acquire(engine.full_session(), {}, {}, &c, &err) && c.refused_memory &&
+              pool.size() == 0,
+          "it grows, its slot is given up, and no memory is had");
+    g.refuse_new = false;
+    err.clear();
+    pool.history(chat, &c);
+    check(c.came_for == 1 && c.ranked == 1, "sent again, it returns");
+    check(pool.acquire(engine.full_session(), {}, {}, &c, &err) && !pool.history(chat, &c) && c.came_for == 0 &&
+              c.ranked == 1,
+          "and once it has a session it is followed there alone");
+  }
+  // A prompt only prepared, then the request that goes on with it: one arrival, unless another came between.
+  {
+    PrefixCache pool(&engine, 3);
+    PrefixCache::Choice c;
+    const auto come = [&](unsigned seed, bool prepares) {
+      const std::vector<int32_t> p = prompt_of(40, 0, seed, vocab);
+      interfaces::RenderedChat chat;
+      chat.text = engine.tokenizer().decode(p);
+      pool.history(chat, &c);
+      c.prepares = prepares;
+      if (Session* const s = pool.acquire(engine.full_session(), {}, {}, &c, &err)) s->publish(p, {}, 0, -1);
+      return c.goes_on;
+    };
+    const bool began = come(51, true), longer = come(51, true), asked = come(51, false), next = come(51, false);
+    check(!began && longer && asked && !next, "a request goes on with what the last one only prepared");
+    come(52, true);
+    pool.discard_idle();
+    check(come(52, false), "also where its state has left its slot");
+    come(53, true), come(51, false);
+    check(!come(53, false) && c.came_for == 2, "one that another request came before returns to it");
   }
 
   // Passes too narrow to split every prompt into ones longer than a round's rows: a fresh prefill of 50 rows by 20

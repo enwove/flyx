@@ -73,20 +73,30 @@ A conversation at rest keeps its state on the device in room the weights do not 
 the head is off the device, admission solves the decode layout again without the conversations at rest
 (`Scheduler::make_way`) and asks the planner how many of them to park
 (`UnifiedPlanner::idle_states_to_park`; none where the layout holds every layer): the number, least recently
-used first, that pays the most beyond what their states' way to host memory and back costs at the measured
-rates (`plan::conversations_to_park`). A new conversation takes the slot of one that leaves over. What the
-request saves (`plan::idle_state_saving_ms`) is the time of its rounds on the weights that take the room, as
-many as the load's replies take (`plan::parking_rounds`: 64 until one is measured) within the tokens it may
-decode, and of the prompt rows that slot's session already holds and no stored snapshot does.
+used first, that pays the most beyond what their states' way out and back costs (`plan::conversations_to_park`).
+A new conversation takes the slot of one that leaves over. The request saves (`plan::parking_gain`) the time of its
+rounds and of its prompt's passes on the weights that take the room, as many rounds as the load's replies take
+(`plan::reply_rounds`: 64 until one is measured) within the tokens it may decode, and the prompt rows that slot's
+session already holds and no stored snapshot does. None leaves for a request that saves nothing.
 
-Each side is weighed by [the objective](#the-objective) (`plan::parking_cost_ms`). The way out comes before the
-admitted request's first output and holds up the queue: a millisecond of it costs what it costs the two. The way
-back comes before the first output of the request the conversation returns with, whose weight is taken to be the
-mean of the replies begun; every state that leaves is charged for it. The prompt rows saved come before the
-request's first output too. One request alone seldom pays for a state's way, so what keeping the states lost the
-requests admitted before counts beside what this one saves, as for a layout move (a rental), until some leave or
-none is at rest; none leaves for a request that saves nothing itself. `-v` prints a line for each admission that
-weighed any.
+Each side is weighed by [the objective](#the-objective). The passes and the rounds before the first output count at
+that output's weight too. The way out is certain and runs before the prompt's first pass: a millisecond of it costs
+what it costs the request's first output and the queue. The way back comes before the first output of the request the
+conversation returns with, whose weight and queue are taken to be the means of the replies begun and of the queues
+behind the requests admitted, and is charged by the chance that it returns.
+
+That chance is measured (`plan::ConversationReturns`). The load's conversations are ranked by how recently a request
+came for each, whether their state is on the device or not, and as many are followed as there are sessions for: past
+that the next request would have taken the slot anyway. A request passes the conversations ranked before the one it
+comes for, or all of them where it begins a new one, so each conversation is counted once at every rank it reaches,
+come for or passed; one still at rest is not yet counted at the rank it holds. Before any request the
+chances are worth one request of evidence (`plan::kPriorArrivals`): as likely as not a new conversation, else any of
+them alike. About the last twenty requests count (`plan::kArrivalKeep`), and a load starts over. A request that goes on
+with a prompt the one before it only prepared is one with it.
+
+A conversation kept costs the later requests too, until it returns or its slot goes to another: each loses the room
+it holds, and any of them may park it instead. `plan::keeping_ms` is the cheapest of those ways in the mean, by the
+same chances, and it counts for parking now. `-v` prints a line for each admission that weighed any.
 
 ## The objective
 

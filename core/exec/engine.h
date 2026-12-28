@@ -430,6 +430,12 @@ class Engine {
   // The load's own pass size, under any width a request asked for since: where a prompt's passes end in a pass of a
   // round's rows or fewer (a round's bits, numerics.md: K) goes by it, however wide the passes are.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
+  // The width asked for that no pass exceeds: a request's own (GenerateRequest::prefill_chunk_override; 0: it asks for
+  // none), else the load's, as a multiple of prefill_align(); 0: none asked for.
+  int explicit_chunk(int asked) const {
+    const int rows = asked > 0 ? asked : opt_.prefill_chunk;
+    return rows > 0 ? std::max(prefill_align_, rows / prefill_align_ * prefill_align_) : 0;
+  }
   // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), bounded by the
   // opened backend model's pass-by-pass launch limit (flyx_backend_abilities::prefill_launch_rows) once open.
   // Used to bound automatic pass sizing; user-requested widths are validated via plan::user_prefill_width_refused.
@@ -575,14 +581,16 @@ class Engine {
     uint64_t session_id = 0;
     plan::PrefillBudgets pages{};
     uint64_t demand_device = 0;  // linear buffers outside the manifest
-    // The layout an incoming request was admitted with: a decode round of one row on it, what each further row of a
-    // prompt pass takes (0: not priced), and whether every layer's weights stay on the device beside the sessions.
+    // The layout an incoming request was admitted with: a decode round of one row on it, its prompt's passes (priced
+    // where a layer is off the device, or conversations at rest are forecast as gone), and whether every layer's
+    // weights stay on the device beside the sessions.
     double round_ms = 0.0;
-    double prompt_row_ms = 0.0;
+    plan::PromptPrice prompt;
     bool holds_layers = true;
   };
+  // `chunk`: the incoming request's own pass width (explicit_chunk's `asked`).
   bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
-                      const plan::SessionPlan* requested = nullptr, const SessionChange& change = {});
+                      const plan::SessionPlan* requested = nullptr, const SessionChange& change = {}, int chunk = 0);
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches, their snapshots loading
   // across placements only.  So `layout` keeps the loaded sessions' method, its argument and
@@ -726,7 +734,10 @@ class Engine {
   bool split_load_kv(std::string* err);
   plan::ContextFit check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                        KvForecast* incoming, const plan::SessionPlan* requested,
-                                       const SessionChange& change = {});
+                                       const SessionChange& change = {}, int chunk = 0);
+  // The most rows a prompt pass takes in a context of `context` positions with K/V of `g`, where `chunk` rows are asked
+  // for (explicit_chunk).
+  int widest_pass_rows(int context, const interfaces::SessionKvGeometry* g, int chunk) const;
   // The widest prompt pass every session keeps room for on its bound decode layout, from the load's decode layout
   // `decode` (solved with none kept): UnifiedPlanner::bound_pass_room, which reads the sessions' bytes, has the
   // requests built and its solves timed through here.  0: none.  Under resource_plan_mu().

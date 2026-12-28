@@ -7,9 +7,11 @@
 //     output is shown, and at weight 0 by the loss alone, whoever is queued;
 //   * a round launched behind the one in flight (plan::in_flight_choice), priced on numbers written out and at random
 //     against the rule written out, and the times it is priced at (UnifiedPlanner::in_flight_times), fed by any thread;
-//   * the conversations at rest that leave the device for a request (plan::conversations_to_park,
-//     plan::idle_state_saving_ms, UnifiedPlanner::idle_states_to_park), nothing asked where the weights lack no room,
-//     each side at its weight, with what keeping them lost the requests admitted before;
+//   * the chance that a conversation at rest returns (plan::ConversationReturns), against the counts written out, and
+//     what keeping one costs the later requests (plan::keeping_ms), against its value iterated request by request;
+//   * the conversations at rest that leave the device for a request (plan::parking_gain, conversations_to_park,
+//     UnifiedPlanner::idle_states_to_park), each side at its weight, against every number of them weighed, nothing
+//     asked where the weights lack no room; and loads served by it against parking always and never;
 //   * the layouts a load takes and the round every work batch is stamped with (UnifiedPlanner::take_decode_layouts,
 //     start_workload, whole_budget_round, clear_choices);
 //   * a weighing of two prepared layouts at a lone decode home (UnifiedPlanner::weigh_decode_layouts): moves once the
@@ -426,194 +428,471 @@ void test_ms_weight() {
         "a millisecond weighs its first output's too until that is shown");
 }
 
-// Conversations at rest leave where the request beside them gains more than their way out and back costs.
-void test_conversations_at_rest_priced() {
-  // Three of them; each layer whose room comes free takes 10 ms off each of the request's rounds, and the prompt rows
-  // it shares with the one whose session it takes over take `shared` ms.
-  int asked = 0;
-  const auto park = [](const std::vector<double>& cost, auto&& saved_ms, double lost = 0.0) {
-    return conversations_to_park(cost, saved_ms, lost).park;
-  };
-  auto saved = [&asked](int rounds, std::vector<double> layers, double shared = 0.0) {
-    return [&asked, rounds, layers, shared](size_t gone) -> std::optional<double> {
-      return ++asked, rounds * 10.0 * layers[gone] + shared;
+// Which conversations requests come for, by rank: the chances from the counts, and the prior before any.
+void test_conversation_returns() {
+  {
+    const std::vector<double> prior = ConversationReturns{}.comes_for(8);
+    check(prior.size() == 8 && near(prior[0], 1.0 / 16.0, 1e-12) && near(prior[7], 1.0 / 9.0, 1e-12) &&
+              near(return_chance(prior, 1), 0.5, 1e-12) && near(return_chance(prior, 2), 7.0 / 15.0, 1e-12) &&
+              return_chance(prior, 9) == 0.0,
+          "returns: before any, a request is as likely as not to begin a new conversation, else comes for any alike");
+    check(near(return_chance(ConversationReturns{}.comes_for(1), 1), 0.5, 1e-12),
+          "returns: the same with sessions for one conversation");
+  }
+  {
+    // New conversations alone: the second one passes one conversation, the third two.
+    ConversationReturns r;
+    double last = 1.0;
+    bool falls = true;
+    for (int i = 0; i < 40; ++i) {
+      r.arrived(0, std::min(i, 8));
+      const double chance = return_chance(r.comes_for(8), 2);
+      falls = falls && (i < 2 || chance < last);
+      last = chance;
+    }
+    check(falls && last < 0.05, "returns: none comes back, the chance falls with each: " + std::to_string(last));
+  }
+  {
+    // Two in turn: each comes back from the second rank, and the ranks after it are not reached.
+    ConversationReturns r;
+    r.arrived(0, 0), r.arrived(0, 1);
+    for (int i = 0; i < 20; ++i) r.arrived(2, 2);
+    const std::vector<double> chances = r.comes_for(8);
+    check(chances[0] < 0.01 && chances[1] > 0.85 && near(chances[2], 1.0 / 14.0, 1e-12),
+          "returns: two conversations in turn come back from the second rank; the third keeps the prior");
+    // Clients that change are followed within about as many requests as count.
+    for (int i = 0; i < 40; ++i) r.arrived(0, 8);
+    check(return_chance(r.comes_for(8), 2) < 0.2, "returns: a load that changes is followed");
+  }
+  std::mt19937 rng(5);
+  bool same = true;
+  for (int t = 0; t < 200 && same; ++t) {
+    const int sessions = 1 + int(rng() % 8);
+    ConversationReturns r;
+    std::vector<int> came, reached;
+    for (int i = int(rng() % 60); i > 0; --i) {
+      const int ranked = int(rng() % size_t(sessions + 1)), rank = int(rng() % size_t(ranked + 1));
+      r.arrived(rank, ranked);
+      came.push_back(rank), reached.push_back(rank ? rank : ranked);
+    }
+    const std::vector<double> got = r.comes_for(sessions);
+    for (int rank = 1; rank <= sessions; ++rank) {
+      double hits = kPriorArrivals / double(2 * sessions - rank + 1), of = kPriorArrivals, weight = 1.0;
+      for (size_t i = came.size(); i-- > 0;) {
+        if (reached[i] < rank) continue;
+        hits += came[i] == rank ? weight : 0.0, of += weight, weight *= kArrivalKeep;
+      }
+      same = same && near(got[size_t(rank - 1)], hits / of, 1e-9);
+    }
+  }
+  check(same, "returns: each conversation counted once a rank it reaches, the latest requests the most");
+}
+
+// What keeping one costs the later requests, against its value iterated request by request to rest.
+void test_keeping_ms() {
+  std::mt19937 rng(17);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  int wrong = 0;
+  std::string first;
+  for (int t = 0; t < 400; ++t) {
+    std::vector<double> q(1 + rng() % 8);
+    for (double& c : q) c = u(rng) < 0.2 ? 0.0 : 0.6 * u(rng);
+    const int n = int(q.size()), rank = 1 + int(rng() % size_t(n));
+    const double saves = u(rng) < 0.2 ? 0.0 : 100.0 * u(rng), out = 100.0 * u(rng), back = 400.0 * u(rng);
+    std::vector<double> reaches(size_t(n) + 1, 1.0), here(size_t(n) + 1, out);
+    for (int r = 0; r < n; ++r) reaches[size_t(r) + 1] = reaches[size_t(r)] * (1.0 - q[size_t(r)]);
+    const auto after = [&](size_t r) {  // the next request passes it by before its rank, comes for it, or passes it
+      return (1.0 - reaches[r]) * here[r] + reaches[r] * (1.0 - q[r]) * here[r + 1];
     };
-  };
-  const std::vector<double> small{50.0, 50.0, 50.0};
-  check(park(small, saved(64, {0, 1, 2, 3})) == 3, "each frees a layer: all of them leave");
-  check(park(small, saved(64, {0, 1, 1, 1})) == 1, "one frees all there is: one leaves");
-  check(park(small, saved(64, {0, 0, 1, 1})) == 2, "a layer takes the room of two");
-  check(park(small, saved(4, {0, 1, 1, 1})) == 0, "a short reply does not pay for one");
-  check(park(small, saved(4, {0, 1, 1, 1}, 20.0)) == 1,
-        "a short reply that also shares prompt rows with one pays for that one");
-  check(park({50.0, 2000.0, 50.0}, saved(64, {0, 1, 2, 3})) == 1,
-        "a long history costs more than the layer in its place");
-  asked = 0;
-  check(park(small, saved(64, {0, 0, 0, 0})) == 0 && asked == 1,
-        "no layer comes back with all of them gone: told by one forecast");
-  check(park(small, [](size_t) { return std::optional<double>(); }) == 0 &&
-            park({}, saved(64, {0})) == 0,
-        "no forecast, or none at rest: none leaves");
-
-  // What keeping them lost before counts beside what they would save this request.
-  const auto one = saved(4, {0, 1, 1, 1});
-  const IdleParking kept = conversations_to_park(small, one, 9.0);
-  check(kept.park == 0 && kept.saved_ms == 40.0 && kept.cost_ms == 150.0,
-        "40 ms saved and 9 ms lost before do not pay for 50: what keeping them loses this request is told");
-  const IdleParking left = conversations_to_park(small, one, 11.0);
-  check(left.park == 1 && left.saved_ms == 40.0 && left.cost_ms == 50.0, "with 11 ms lost before they do");
-  asked = 0;
-  check(park(small, saved(64, {0, 0, 0, 0}), 1e6) == 0 && asked == 1,
-        "whatever was lost before, none leaves for a request that saves nothing");
+    for (int step = 0; step < 6000; ++step)
+      for (size_t r = 0; r < size_t(n); ++r)
+        here[r] = std::min(out + return_chance(q, int(r) + 1) * back, saves + after(r));
+    const double want = after(size_t(rank - 1)), got = keeping_ms(q, rank, saves, out, back);
+    if (std::abs(got - want) > 1e-6 * std::max(1.0, want) && ++wrong == 1)
+      first = std::to_string(got) + ", not " + std::to_string(want);
+  }
+  check(wrong == 0, "keeping: the cheapest way to leave or stay, request by request: " + first);
+  check(keeping_ms({0.1, 0.1}, 3, 50.0, 7.0, 9.0) == 7.0, "keeping: past the last rank, its way out");
 }
 
-void test_idle_state_saving() {
-  IdleStates idle{.holds_layers = false, .reply_tokens = 64, .round_ms = 100.0, .prompt_row_ms = 0.5};
-  check(idle_state_saving_ms(idle, {.round_ms = 90.0, .shared_rows = 40}, 64.0) == 660.0,
-        "idle states: 64 rounds 10 ms faster and 40 prompt rows of 0.5 ms");
-  idle.objective.first_output_weight = 10.0;
-  check(idle_state_saving_ms(idle, {.round_ms = 90.0, .shared_rows = 40}, 64.0) == 860.0,
-        "idle states: the prompt rows come before the first output, at its weight");
-  check(parking_rounds({}, 500) == 64.0 && parking_rounds({}, 4) == 4.0 && parking_rounds({}, -1) == 0.0 &&
-            parking_rounds({.decode_rounds = 12.5}, 500) == 12.5,
-        "idle states: the rounds a reply takes, within the tokens it may decode");
-  check(parking_cost_ms({5.0, 4.0, 2.0}, 1.0, 1.0) == 11.0 && parking_cost_ms({5.0, 4.0, 2.0}, 12.0, 3.0) == 78.0,
-        "idle states: the way out at one weight, the way back and the rows at the other");
+void test_parking_gain() {
+  const PromptPrice p{.pass_ms = 50.0, .row_ms = 0.5, .pass_rows = 100};
+  check(p.ms(0) == 0.0 && p.ms(1) == 50.0 && p.ms(100) == 99.5 && p.ms(101) == 149.5 && p.priced() &&
+            !PromptPrice{}.priced(),
+        "prompt price: each pass its first row's time, each further row its own");
+  const ReplyEstimates replies{
+      .reply_tokens = 64.0, .decode_rounds = 32.0, .tokens_until_shown = 5.0, .first_output_weight = 2.0};
+  const ReplyRounds rounds = reply_rounds(replies, 500), few = reply_rounds(replies, 1);
+  const ReplyRounds none = reply_rounds(replies, -1);
+  check(rounds.all == 32.0 && rounds.unshown == 2.0 && few.all == 1.0 && few.unshown == 1.0 && none.all == 0.0 &&
+            none.unshown == 0.0 && reply_rounds({}, 500).all == 64.0,
+        "reply rounds: those the replies take within the tokens it may decode, and those before its first output");
+  const IdleStates idle{.holds_layers = false,
+                        .reply_tokens = 500,
+                        .round_ms = 100.0,
+                        .prompt = p,
+                        .objective = {.first_output_weight = 10.0}};
+  // 200 rows take 199 ms; with some parked 160 of them take 159, and all of them 179.
+  const IdleStateQuote gone{.round_ms = 90.0,
+                            .prompt = {.pass_ms = 40.0, .row_ms = 0.5, .pass_rows = 100},
+                            .prompt_rows = 160,
+                            .shared_rows = 40};
+  const ParkingGain gain = parking_gain(idle, gone, replies);
+  check(near(gain.now_ms, (32.0 + 10.0 * 2.0) * 10.0 + 11.0 * 40.0, 1e-12) &&
+            near(gain.later_ms, (32.0 + 2.0 * 2.0) * 10.0 + 3.0 * 20.0, 1e-12),
+        "parking gain: rounds and prompt passes, those before the first output at its weight too; a later request at "
+        "the replies' weight, sharing no rows");
+  IdleStateQuote rounds_only = gone;
+  rounds_only.prompt = {};
+  rounds_only.prompt_rows = 200, rounds_only.shared_rows = 0;
+  check(near(parking_gain(idle, rounds_only, replies).now_ms, 520.0, 1e-12),
+        "parking gain: passes without a price of their own are taken to stay as they are");
 }
 
+// The number that leaves, against every number of them weighed.
+void test_conversations_to_park() {
+  std::mt19937 rng(23);
+  std::uniform_real_distribution<double> u(0.0, 1.0);
+  int wrong = 0, some = 0, none = 0, part = 0;
+  for (int t = 0; t < 4000; ++t) {
+    std::vector<double> q(8);
+    const double most = u(rng);
+    for (double& c : q) c = most * u(rng);
+    const size_t n = 1 + rng() % 5;
+    std::vector<StateRoundTrip> trips;
+    for (size_t i = 0; i < n; ++i)
+      trips.push_back({.save_ms = 60.0 * u(rng), .load_ms = 60.0 * u(rng), .recompute_ms = 200.0 * u(rng) * u(rng),
+                       .rank = int(n - i) + 1});
+    const ParkingWeights w{.now = 1.0 + 10.0 * u(rng), .later = 1.0 + 10.0 * u(rng)};
+    std::vector<ParkingGain> gains(n + 1);
+    const double scale = 1000.0 * u(rng) * u(rng) * u(rng);
+    for (size_t k = 1; k <= n; ++k) {
+      const double step = u(rng) < 0.4 ? 0.0 : scale * u(rng);
+      gains[k] = {gains[k - 1].now_ms + step, gains[k - 1].later_ms + step * (0.5 + 0.5 * u(rng))};
+    }
+    const size_t unknown = u(rng) < 0.1 ? 1 + rng() % n : 0;
+    size_t want = 0;
+    double want_ms = 0.0;
+    for (size_t k = n; k > 0; --k) {
+      if (k == unknown || gains[k].now_ms <= 0.0) continue;
+      double pays = gains[k].now_ms;
+      for (size_t i = 0; i < k; ++i) {
+        const double back = w.later * (trips[i].load_ms + trips[i].recompute_ms);
+        pays += keeping_ms(q, trips[i].rank, gains[k].later_ms / double(k), w.later * trips[i].save_ms, back) -
+                w.now * trips[i].save_ms - return_chance(q, trips[i].rank) * back;
+      }
+      if (pays > want_ms) want = k, want_ms = pays;
+    }
+    const IdleParking got = conversations_to_park(trips, q, w, [&](size_t k) -> std::optional<ParkingGain> {
+      if (k == unknown) return std::nullopt;
+      return gains[k];
+    });
+    wrong += got.park != want ||
+             (want && std::abs(got.saved_ms + got.later_ms - got.cost_ms - want_ms) > 1e-6 * (1.0 + want_ms));
+    ++(want == 0 ? none : want == n ? some : part);
+  }
+  check(wrong == 0 && some > 200 && none > 200 && part > 200,
+        "parking: the number that pays the most, over random ones (" + std::to_string(wrong) + " wrong; all " +
+            std::to_string(some) + ", some " + std::to_string(part) + ", none " + std::to_string(none) + ")");
+}
+
+// What the planner asks before it chooses: nothing where the weights lack no room, each listing once.
 void test_idle_states_to_park() {
   UnifiedPlanner planner;
   int listed = 0, quoted = 0;
   bool solves = false;  // the quote also asks the planner itself for a layout, as Engine::fits_shared_kv does
   // The request's round takes 100 ms, 10 less for each layer that comes back with the first `gone` parked.
-  const auto park = [&](int reply_tokens, const std::vector<double>& round_trip_ms, const std::vector<double>& layers,
-                        int shared_rows = 0, bool holds_layers = false) {
+  const auto park = [&](const std::vector<double>& round_trip_ms, const std::vector<double>& layers,
+                        bool holds_layers = false) {
     listed = quoted = 0;
     return planner
         .idle_states_to_park(
-            {.holds_layers = holds_layers, .reply_tokens = reply_tokens, .round_ms = 100.0, .prompt_row_ms = 0.5},
+            {.holds_layers = holds_layers, .sessions = 8, .reply_tokens = 64, .round_ms = 100.0},
             [&] {
               ++listed;
               std::vector<StateRoundTrip> trips;
-              for (const double ms : round_trip_ms) trips.push_back({.save_ms = 0.5 * ms, .load_ms = 0.5 * ms});
+              for (size_t i = 0; i < round_trip_ms.size(); ++i)
+                trips.push_back({.save_ms = 0.5 * round_trip_ms[i], .load_ms = 0.5 * round_trip_ms[i],
+                                 .rank = int(round_trip_ms.size() - i) + 1});
               return trips;
             },
             [&](size_t gone) -> std::optional<IdleStateQuote> {
               ++quoted;
               if (solves && planner.solve_decode_layout(PlanRequest{}, 1).ok) return std::nullopt;
               if (layers.empty()) return std::nullopt;
-              return IdleStateQuote{.round_ms = 100.0 - 10.0 * layers[gone], .shared_rows = shared_rows};
+              return IdleStateQuote{.round_ms = 100.0 - 10.0 * layers[gone]};
             })
         .parking.park;
   };
   const std::vector<double> small{50.0, 50.0, 50.0};
-  check(park(64, small, {0, 1, 2, 3}, 0, /*holds_layers=*/true) == 0 && listed == 0 && quoted == 0,
+  check(park(small, {0, 1, 2, 3}, /*holds_layers=*/true) == 0 && listed == 0 && quoted == 0,
         "idle states: every layer held, nothing listed, nothing quoted");
-  check(park(64, {}, {0}) == 0 && listed == 1 && quoted == 0, "idle states: none at rest, nothing quoted");
+  check(park({}, {0}) == 0 && listed == 1 && quoted == 0, "idle states: none at rest, nothing quoted");
   for (const bool reenter : {false, true}) {
     solves = reenter;
     const std::string how = reenter ? " (its quote solving on the same planner)" : "";
-    check(park(64, small, {0, 1, 2, 3}) == 3 && listed == 1, "idle states: each frees a layer, all leave" + how);
-    check(park(500, small, {0, 1, 2, 3}) == 3, "idle states: a longer reply, the same" + how);
-    check(park(64, small, {0, 1, 1, 1}) == 1, "idle states: one frees all there is" + how);
-    check(park(64, small, {0, 0, 1, 1}) == 2, "idle states: a layer takes the room of two" + how);
-    check(park(4, small, {0, 1, 1, 1}) == 0, "idle states: a short reply does not pay" + how);
-    check(park(4, small, {0, 1, 1, 1}, 40) == 1, "idle states: with 40 shared prompt rows it pays for one" + how);
-    check(park(64, {50.0, 2000.0, 50.0}, {0, 1, 2, 3}) == 1, "idle states: a long history stays" + how);
-    check(park(64, small, {0, 0, 0, 0}) == 0 && quoted == 1, "idle states: no layer comes back, one quote" + how);
-    check(park(64, small, {}) == 0 && quoted == 3, "idle states: no quote known, none leaves" + how);
+    check(park(small, {0, 1, 2, 3}) == 3 && listed == 1, "idle states: each frees a layer, all leave" + how);
+    check(park(small, {0, 1, 1, 1}) == 1, "idle states: one frees all there is" + how);
+    check(park(small, {0, 0, 1, 1}) == 2, "idle states: a layer takes the room of two" + how);
+    check(park({50.0, 40000.0, 50.0}, {0, 1, 2, 3}) == 1, "idle states: a long history stays" + how);
+    check(park(small, {0, 0, 0, 0}) == 0 && quoted == 1, "idle states: no layer comes back, one quote" + how);
+    check(park(small, {}) == 0 && quoted == 3, "idle states: no quote known, none leaves" + how);
   }
 }
 
-// Two conversations at rest, each 5 ms out, 5 back and 2 of rows, beside requests of 128 tokens whose round takes 10
-// ms, 9.5 with the first gone, 9.2 with both.
-struct AtRest {
-  double weight = 0.0, queued = 0.0;
-  bool any = true, holds_layers = false, priced = true;
-  IdleChoice ask(const UnifiedPlanner& planner) const {
+// The weights of the two ways, and what the measurements change.
+void test_idle_parking() {
+  const auto ask = [](const UnifiedPlanner& planner, double weight, double queued, bool priced = true) {
     return planner.idle_states_to_park(
-        {.holds_layers = holds_layers, .reply_tokens = 128, .round_ms = 10.0, .prompt_row_ms = 0.5,
+        {.holds_layers = false, .sessions = 8, .reply_tokens = 128, .round_ms = 10.0,
          .objective = {.first_output_weight = weight}, .queued = queued},
         [&]() -> std::optional<std::vector<StateRoundTrip>> {
           if (!priced) return std::nullopt;
-          return std::vector<StateRoundTrip>(any ? 2 : 0, {5.0, 5.0, 2.0});
+          return std::vector<StateRoundTrip>{{5.0, 5.0, 2.0, 2}};
         },
-        [](size_t gone) { return std::optional(IdleStateQuote{.round_ms = gone == 2 ? 9.2 : 9.5}); });
+        [](size_t) { return std::optional(IdleStateQuote{.round_ms = 9.5}); });
+  };
+  const double prior = 7.0 / 15.0;  // the second rank's of eight
+  UnifiedPlanner planner;
+  const IdleChoice whole = ask(planner, 0.0, 0.0);
+  check(whole.parking.park == 1 && whole.at_rest == 1 && whole.rounds.all == 64.0 && whole.weights.now == 1.0 &&
+            whole.weights.later == 1.0 && near(whole.return_chance, prior, 1e-12) &&
+            near(whole.parking.saved_ms, 32.0, 1e-9) && near(whole.parking.cost_ms, 5.0 + prior * 7.0, 1e-9),
+        "parking: the way out for certain, the way back by the chance that it returns");
+  const IdleChoice chat = ask(planner, 10.0, 22.0);
+  check(chat.weights.now == 33.0 && chat.weights.later == 23.0 &&
+            near(chat.parking.cost_ms, 33.0 * 5.0 + prior * 23.0 * 7.0, 1e-9),
+        "parking: the way out holds up this request's first output and the queue's, the way back a later one's");
+  planner.reply_begun({.first_output_weight = 10.0});
+  check(ask(planner, 0.0, 0.0).weights.later == 11.0, "parking: the way back, that of the replies the load begins");
+  planner.request_admitted(0, 1, 4.0, false);
+  check(near(ask(planner, 0.0, 1.0).weights.later, 11.0 + (1.0 + kArrivalKeep * 4.0) / (1.0 + kArrivalKeep), 1e-12),
+        "parking: a queue behind the later requests as behind those before them, in the mean");
+  const IdleChoice unknown = ask(planner, 0.0, 0.0, /*priced=*/false);
+  check(unknown.parking.park == 0 && unknown.at_rest == 0, "parking: some at rest without a price, none leaves");
+  for (int i = 0; i < 40; ++i) planner.request_admitted(0, std::min(i, 8), 0.0, false);
+  check(ask(planner, 0.0, 0.0).return_chance < 0.05,
+        "parking: where conversations do not return, the way back counts for little");
+  planner.clear_choices();
+  check(near(ask(planner, 0.0, 0.0).return_chance, prior, 1e-12), "parking: a new load starts from the prior");
+}
+
+// What the planner weighs an admission by: the measured replies, the request's own weight, its prompt's passes and the
+// rows it shares with the session it takes over.
+void test_idle_parking_prices() {
+  UnifiedPlanner planner;
+  planner.reply_begun({.first_output_weight = 2.0});
+  planner.note_first_shown(5);
+  feed(planner, {.tokens = 40.0, .round_tokens = 40.0, .rounds = {13.0}});
+  const StateRoundTrip trip{.save_ms = 400.0, .load_ms = 300.0, .recompute_ms = 100.0, .rank = 2};
+  const IdleChoice c = planner.idle_states_to_park(
+      {.holds_layers = false,
+       .sessions = 8,
+       .reply_tokens = 500,
+       .round_ms = 100.0,
+       .prompt = {.pass_ms = 50.0, .row_ms = 0.5, .pass_rows = 100},
+       .objective = {.first_output_weight = 10.0}},
+      [&] { return std::optional(std::vector<StateRoundTrip>{trip}); },
+      [](size_t) {
+        return std::optional(IdleStateQuote{.round_ms = 90.0,
+                                            .prompt = {.pass_ms = 40.0, .row_ms = 0.5, .pass_rows = 100},
+                                            .prompt_rows = 160,
+                                            .shared_rows = 40});
+      });
+  // The four tokens after the first, until the output is shown, take 13 / 40 of a round each: 1.3 rounds.  200 rows
+  // take 199 ms, and with it parked 160 take 159 and 200 take 179.
+  check(c.rounds.all == 13.0 && near(c.rounds.unshown, 1.3, 1e-12) &&
+            near(c.parking.saved_ms, (13.0 + 10.0 * 1.3) * 10.0 + 11.0 * 40.0, 1e-9),
+        "parking prices: the measured rounds and the passes, at the request's weight: " +
+            std::to_string(c.parking.saved_ms));
+  const double later = keeping_ms(ConversationReturns{}.comes_for(8), 2, (13.0 + 2.0 * 1.3) * 10.0 + 3.0 * 20.0,
+                                  3.0 * trip.save_ms, 3.0 * (trip.load_ms + trip.recompute_ms));
+  check(near(c.parking.later_ms, later, 1e-9),
+        "parking prices: a later request's at the replies' mean weight, sharing no rows: " +
+            std::to_string(c.parking.later_ms));
+}
+
+// A client that prepares each prompt before it sends the request: the two are one arrival.
+void test_prepared_arrivals() {
+  UnifiedPlanner turns, prepared;
+  for (int i = 0; i < 30; ++i) {
+    const int came_for = i % 3 == 2 ? 2 : 0, ranked = std::min(i, 8);
+    turns.request_admitted(came_for, ranked, 0.0, false);
+    prepared.request_admitted(came_for, ranked, 0.0, false);
+    prepared.request_admitted(1, std::min(ranked + 1, 8), 0.0, true);
+  }
+  const auto ask = [](const UnifiedPlanner& planner) {
+    return planner.idle_states_to_park(
+        {.holds_layers = false, .sessions = 8, .reply_tokens = 128, .round_ms = 10.0},
+        [] { return std::optional(std::vector<StateRoundTrip>{{400.0, 400.0, 100.0, 2}}); },
+        [](size_t) { return std::optional(IdleStateQuote{.round_ms = 9.5}); });
+  };
+  const IdleChoice once = ask(turns), twice = ask(prepared);
+  check(once.parking.later_ms > 0.0 && twice.parking.later_ms == once.parking.later_ms &&
+            twice.return_chance == once.return_chance,
+        "prepared arrivals: a conversation kept costs one reply a turn, not two: " +
+            std::to_string(twice.parking.later_ms) + ", " + std::to_string(once.parking.later_ms));
+}
+
+// Requests one after another on a card that holds a model's weights but for a few layers, a conversation's state
+// taking the room of one or more: every request parks what `policy` says, and pays what the prices say.  The prices are
+// those measured of a 30B model in four bits on a 16 GB budget, a layer off the device at `layer` of its cost there.
+struct Served {
+  int conversation = 0, rows = 0, reply = 0;
+  double queued = 0.0;  // what the queue behind it weighs
+};
+struct ParkingLoad {
+  static constexpr int kSessions = 8;
+  static constexpr double kRowMs = 0.1612, kSaveMsPerToken = 0.05 / 27.9;
+  static constexpr int kSharedRows = 133;  // of any two conversations
+  static constexpr int kUnshown = 3;       // rounds before the first output
+  double layer = 1.0, weight = 0.0;
+
+  struct Conversation {
+    int tokens = 0, prompt = 0;
+    int used = 0;  // the last request for it (0: none)
+    bool held = false;
+  };
+  struct Paid {
+    double objective = 0.0, whole = 0.0, first = 0.0;
+    int asked = 0, all = 0;  // the requests beside some at rest, and of them those that parked all
+    int kept_last = 0;       // the last of them in a row that parked none
+  };
+  enum class Policy { planner, always, never };
+
+  // The layers `mb` of states at rest take off the device.
+  static int off(double mb) { return mb <= 220.0 ? 0 : int(std::ceil((mb - 220.0) / 260.0)); }
+  double round_ms(int layers) const { return 29.3 + layer * 3.42 * layers; }
+  PromptPrice prompt(int layers) const { return {85.0 + layer * 9.76 * layers, kRowMs, 8192}; }
+  static StateRoundTrip trip(const Conversation& c) {
+    if (c.prompt < 256) return {.recompute_ms = c.tokens * kRowMs};
+    const double way = c.prompt * kSaveMsPerToken;
+    return {.save_ms = 2.0 * way, .load_ms = way, .recompute_ms = (c.tokens - c.prompt) * kRowMs};
+  }
+
+  Paid serve(const std::vector<Served>& requests, Policy policy) const {
+    UnifiedPlanner planner;
+    planner.start_workload(false, 0, {}, weight);
+    std::vector<Conversation> all;
+    Paid paid;
+    int clock = 0;
+    for (const Served& r : requests) {
+      if (size_t(r.conversation) >= all.size()) all.resize(size_t(r.conversation) + 1);
+      Conversation& own = all[size_t(r.conversation)];
+      const bool fresh = own.used == 0;
+      std::vector<Conversation*> others;
+      for (Conversation& c : all)
+        if (&c != &own && c.used) others.push_back(&c);
+      std::sort(others.begin(), others.end(), [](const auto* a, const auto* b) { return a->used > b->used; });
+      std::vector<Conversation*> rest;
+      std::vector<StateRoundTrip> trips;
+      for (size_t i = others.size(); i-- > 0;) {
+        if (!others[i]->held) continue;
+        rest.push_back(others[i]);
+        trips.push_back(trip(*others[i]));
+        trips.back().rank = int(i) + 2;
+      }
+      const auto layers = [&](size_t gone) {
+        double mb = 0.0;
+        for (size_t i = gone; i < rest.size(); ++i) mb += 290.0 + 0.05 * rest[i]->tokens;
+        return off(mb);
+      };
+      const int shared = fresh ? std::min(kSharedRows, r.rows) : 0;
+      size_t park = policy == Policy::always ? rest.size() : 0;
+      if (policy == Policy::planner && !rest.empty())
+        park = planner
+                   .idle_states_to_park({.holds_layers = false,
+                                         .sessions = kSessions,
+                                         .reply_tokens = r.reply,
+                                         .round_ms = round_ms(layers(0)),
+                                         .prompt = prompt(layers(0)),
+                                         .objective = {.first_output_weight = weight},
+                                         .queued = r.queued},
+                                        [&] { return std::optional(trips); },
+                                        [&](size_t gone) {
+                                          return std::optional(IdleStateQuote{.round_ms = round_ms(layers(gone)),
+                                                                              .prompt = prompt(layers(gone)),
+                                                                              .prompt_rows = r.rows - shared,
+                                                                              .shared_rows = shared});
+                                        })
+                   .parking.park;
+      if (!rest.empty()) {
+        ++paid.asked, paid.all += park == rest.size();
+        paid.kept_last = park ? 0 : paid.kept_last + 1;
+      }
+      const size_t leave = std::max(park, size_t(rest.size() + 1 > size_t(kSessions)));
+      double out = 0.0;
+      for (size_t i = 0; i < leave; ++i) out += trips[i].save_ms, rest[i]->held = false;
+      // `rest` counts those that stay from `leave` on.
+      const int l = layers(leave);
+      double first = out + prompt(l).ms(r.rows - (leave ? shared : 0)) + kUnshown * round_ms(l);
+      if (!fresh && !own.held) first += trip(own).load_ms + trip(own).recompute_ms;
+      const double whole = first + (r.reply - 1 - kUnshown) * round_ms(l);
+      paid.first += first, paid.whole += whole;
+      paid.objective += whole + weight * first + r.queued * out;
+      int rank = 0;
+      if (!fresh)
+        rank = 1 + int(std::count_if(others.begin(), others.end(), [&](const auto* c) { return c->used > own.used; }));
+      planner.request_admitted(rank > kSessions ? 0 : rank, std::min(kSessions, int(others.size()) + !fresh), r.queued,
+                               /*goes_on=*/false);
+      planner.reply_begun({.first_output_weight = weight});
+      planner.note_first_shown(kUnshown + 1);
+      feed(planner, {.tokens = double(r.reply), .round_tokens = double(r.reply), .rounds = {double(r.reply - 1)}});
+      own.used = ++clock, own.held = true;
+      own.prompt = own.tokens + r.rows, own.tokens = own.prompt + r.reply;
+    }
+    return paid;
   }
 };
 
-void test_idle_parking() {
-  const auto close = [](double a, double b) { return std::abs(a - b) < 1e-9; };
-  {
-    UnifiedPlanner planner;
-    const IdleChoice c = AtRest{}.ask(planner);
-    check(c.parking.park == 2 && close(c.parking.saved_ms, 51.2) && c.parking.cost_ms == 24.0 && c.at_rest == 2 &&
-              c.rounds == 64.0 && c.now_weight == 1.0 && c.back_weight == 1.0 && c.lost_ms == 0.0,
-          "parking: by whole time under the prior, 64 rounds 0.8 ms faster pay for two states' 24 ms");
-  }
-  {
-    // A first output that weighs 10, for the request and those the states come back for: 132 cost-ms a state.
-    UnifiedPlanner planner;
-    planner.start_workload(false, 0, {}, 10.0);
-    const AtRest chat{.weight = 10.0};
-    const IdleChoice first = chat.ask(planner);
-    check(first.parking.park == 0 && close(first.parking.saved_ms, 51.2) && first.parking.cost_ms == 264.0 &&
-              first.now_weight == 11.0 && first.back_weight == 11.0,
-          "parking: at weight 10 one request's rounds do not pay for a state's way");
-    // An admission that waits for room asks again, and loses nothing meanwhile.
-    check(chat.ask(planner).lost_ms == 0.0, "parking: a request that is not admitted has lost nothing");
-    AtRest none = chat, held = chat, unpriced = chat;
-    none.any = false;
-    held.holds_layers = true;
-    unpriced.priced = false;
-    // Never admitted (cancelled as it waited): the next one, whose layout holds every layer, is not charged for it.
-    (void)held.ask(planner);
-    planner.request_admitted();
-    check(chat.ask(planner).lost_ms == 0.0, "parking: what was asked for another request is not the admitted one's");
-    planner.request_admitted();
-    planner.request_admitted();
-    const IdleChoice second = chat.ask(planner);
-    check(second.parking.park == 0 && close(second.lost_ms, 51.2),
-          "parking: admitted, what keeping them lost it is counted once");
-    planner.request_admitted();
-    const IdleChoice unknown = unpriced.ask(planner);
-    check(unknown.parking.park == 0 && unknown.at_rest == 0, "parking: some at rest without a price, none leaves");
-    planner.request_admitted();
-    // 102.4 lost before: 32 more pay for the first, 51.2 not for both.
-    const IdleChoice third = chat.ask(planner);
-    check(third.parking.park == 1 && close(third.lost_ms, 102.4) && close(third.parking.saved_ms, 32.0) &&
-              third.parking.cost_ms == 132.0,
-          "parking: the third request's rounds pay with what the two before lost");
-    planner.request_admitted();
-    check(chat.ask(planner).lost_ms == 0.0, "parking: one left, the loss starts over");
-    // A loss, then none at rest.
-    planner.request_admitted();
-    (void)held.ask(planner);
-    planner.request_admitted();
-    check(close(chat.ask(planner).lost_ms, 51.2), "parking: a request whose layout holds every layer loses nothing");
-    check(none.ask(planner).parking.park == 0 && chat.ask(planner).lost_ms == 0.0,
-          "parking: none at rest, the loss is forgotten");
-  }
-  {
-    UnifiedPlanner planner;
-    planner.reply_begun({});
-    const IdleChoice c = AtRest{.weight = 10.0}.ask(planner);
-    check(c.parking.park == 0 && c.parking.cost_ms == 124.0 && c.back_weight == 1.0,
-          "parking: the way out holds up this request, the way back those that come, which weigh nothing here");
-  }
-  {
-    UnifiedPlanner planner;
-    const IdleChoice c = AtRest{.queued = 11.0}.ask(planner);
-    check(c.parking.park == 0 && c.now_weight == 12.0 && c.parking.cost_ms == 134.0,
-          "parking: a chat request queued behind it waits for the way out too");
-  }
-  {
-    UnifiedPlanner planner;
-    feed(planner, {.tokens = 40.0, .rounds = {13.0}});
-    const IdleChoice c = AtRest{}.ask(planner);
-    check(c.parking.park == 0 && c.rounds == 13.0 && close(c.parking.saved_ms, 10.4),
-          "parking: replies measured at 13 rounds save 10.4 ms, less than one state's 12");
-  }
+void test_parking_loads() {
+  const auto load = [](int count, auto&& of) {
+    std::vector<Served> r;
+    for (int i = 0; i < count; ++i) r.push_back(of(i));
+    return r;
+  };
+  std::mt19937 rng(7);
+  int fresh = 0;
+  const auto one_in_ten = load(200, [&](int) -> Served {
+    if (fresh > 1 && rng() % 10 == 0) return {fresh - 2, 200, 128};
+    return {fresh++, 1386, 128};
+  });
+  struct Named {
+    std::string name;
+    std::vector<Served> requests;
+  };
+  const std::vector<Named> loads{
+      {"chats that do not return", load(60, [](int i) { return Served{i, 176, 128}; })},
+      {"summaries that do not return", load(60, [](int i) { return Served{i, 1386, 128}; })},
+      {"the same with two queued behind each", load(60, [](int i) { return Served{i, 1386, 128, 22.0}; })},
+      {"a user between two long conversations",
+       load(60, [](int i) { return Served{i % 2, i < 2 ? 20000 : 200, 300}; })},
+      {"an agent alternating two long contexts",
+       load(60, [](int i) { return Served{i % 2, i < 2 ? 30000 : 400, 80}; })},
+      {"one in ten returns", one_in_ten}};
+  using Policy = ParkingLoad::Policy;
+  for (const double layer : {1.0, 0.1})
+    for (const double weight : {0.0, 10.0}) {
+      const ParkingLoad at{.layer = layer, .weight = weight};
+      for (const Named& l : loads) {
+        const std::string what = "parking " + l.name + ", a layer at " + std::to_string(layer) + ", weight " +
+                                 std::to_string(int(weight));
+        const ParkingLoad::Paid got = at.serve(l.requests, Policy::planner),
+                                always = at.serve(l.requests, Policy::always),
+                                never = at.serve(l.requests, Policy::never);
+        const double best = std::min(always.objective, never.objective);
+        check(got.objective <= 1.01 * best, what + ": within 1% of the better of always and never: " +
+                                                std::to_string(got.objective) + " against " + std::to_string(best));
+      }
+      // One idle conversation after another, none returning: each leaves for the next request, from the first on.
+      const ParkingLoad::Paid chats = at.serve(loads[0].requests, Policy::planner);
+      check(chats.asked == 59 && chats.all == 59, "parking chats that do not return: " + std::to_string(chats.all) +
+                                                      " of " + std::to_string(chats.asked) + " left");
+    }
+  // Two long contexts in turn, a layer cheap to read: their way out and back costs an agent more than their room saves.
+  const ParkingLoad::Paid agent = ParkingLoad{.layer = 0.1, .weight = 10.0}.serve(loads[4].requests, Policy::planner);
+  check(agent.kept_last >= 50, "parking an agent's two contexts: kept once it is seen to come back for each, " +
+                                   std::to_string(agent.kept_last) + " requests");
 }
 
 // A load of plain decoding and DFlash2's rounds of 15 drafts, lookups of 7 and 15, and its two decode layouts as
@@ -2446,10 +2725,15 @@ int main() {
   test_ms_weight();
   test_in_flight_choice();
   test_in_flight_times();
-  test_conversations_at_rest_priced();
-  test_idle_state_saving();
+  test_conversation_returns();
+  test_keeping_ms();
+  test_parking_gain();
+  test_conversations_to_park();
   test_idle_states_to_park();
   test_idle_parking();
+  test_idle_parking_prices();
+  test_prepared_arrivals();
+  test_parking_loads();
   test_settle_on_grid();
   test_price_equivalent_rows();
   test_settle_round_rows();

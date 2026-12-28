@@ -1,8 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The room every session keeps for prompt passes on the bound decode layout. The engine supplies the session bills,
 // plan requests and solve times to UnifiedPlanner::bound_pass_room and applies the width it chooses.
-#include <algorithm>
-#include <climits>
 #include <cstdio>
 #include <functional>
 #include <mutex>
@@ -30,9 +28,7 @@ int Engine::priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interf
       .session_limit = sessions_.limit(),
       .default_sessions = kDefaultSessions,
       // No pass is wider than an explicit prefill_chunk, one on the bound layout neither.
-      .widest_rows = std::min(opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX,
-                              prefill_pass_rows_cap(std::min(backend_max_prefill_rows(), std::max(opt_.max_ctx, 1)),
-                                                    load_kv_geometry_.get().get())),
+      .widest_rows = widest_pass_rows(opt_.max_ctx, load_kv_geometry_.get().get(), explicit_chunk(0)),
       .max_ctx = opt_.max_ctx,
       .prefill_chunk = opt_.prefill_chunk > 0 ? prefill_chunk_ : 0,
       .vmm = resource_vmm_cost_,

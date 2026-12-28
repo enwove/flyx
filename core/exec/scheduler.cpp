@@ -894,23 +894,26 @@ void Scheduler::make_way(const GenerateRequest& gen, const plan::ReplyObjective&
   std::vector<uint64_t> ids;
   const Session* runs_in = nullptr;
   const SnapshotStore::Entry* restore = nullptr;
-  int stored = 0;
+  int stored = 0;  // the prompt's rows in the store
   std::vector<Engine::KvForecast> without;
+  std::vector<plan::IdleStateQuote> quotes;  // with the first so many parked
   const plan::IdleChoice c = engine_->unified_planner().idle_states_to_park(
       {.holds_layers = growth->holds_layers,
+       .sessions = max_sessions_,
        .reply_tokens = end - int(gen.prompt.size()),
        .round_ms = growth->round_ms,
-       .prompt_row_ms = growth->prompt_row_ms,
+       .prompt = growth->prompt,
        .objective = objective,
        .queued = queued},
       [&]() -> std::optional<std::vector<plan::StateRoundTrip>> {
         std::vector<plan::StateRoundTrip> trips;
         for (const Session* s : prefix_cache_->at_rest(history)) {
-          const auto trip = s->round_trip(store_.keeps(), growth->prompt_row_ms);
+          auto trip = s->round_trip(&store_, growth->prompt.row_ms);
           if (!trip) {
             if (trips.empty()) return std::nullopt;
             break;
           }
+          trip->rank = prefix_cache_->rank_beside(s, *choice);
           ids.push_back(s->plan_session_id());
           trips.push_back(*trip);
         }
@@ -918,20 +921,29 @@ void Scheduler::make_way(const GenerateRequest& gen, const plan::ReplyObjective&
         restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
         stored = restore ? int(restore->prefix.size()) : 0;
         without.resize(ids.size() + 1);
+        quotes.resize(ids.size() + 1);
+        quotes[0].prompt_rows = int(gen.prompt.size()) -
+                                std::max(stored, history ? history->resumes_at(gen.prompt, gen.media_spans) : 0);
         return trips;
       },
       [&](size_t gone) -> std::optional<plan::IdleStateQuote> {
         const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
-        if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change)) return std::nullopt;
+        if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change, gen.prefill_chunk_override))
+          return std::nullopt;
         const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
         const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
-        return plan::IdleStateQuote{.round_ms = without[gone].round_ms, .shared_rows = shared};
+        return quotes[gone] = {.round_ms = without[gone].round_ms,
+                               .prompt = without[gone].prompt,
+                               .prompt_rows = quotes[0].prompt_rows - shared,
+                               .shared_rows = shared};
       });
   const size_t n = c.parking.park;
   if (c.at_rest > 0 && engine_->options().verbose)
-    log::info("flyx: %zu of %zu conversations at rest leave the device: %.1f ms saved over %.1f rounds and %.1f ms "
-              "lost keeping them, against %.1f for their way out (x%.4g) and back (x%.4g)",
-              n, c.at_rest, c.parking.saved_ms, c.rounds, c.lost_ms, c.parking.cost_ms, c.now_weight, c.back_weight);
+    log::info("flyx: %zu of %zu conversations at rest leave the device: %.1f ms saved over %d prompt rows (%d more "
+              "in the session it takes over) and %.1f rounds and %.1f ms over later requests, against %.1f for their "
+              "way out (x%.4g) and back (x%.4g, by the chance that they return, %.2f for the first)",
+              n, c.at_rest, c.parking.saved_ms, quotes[n].prompt_rows, quotes[n].shared_rows, c.rounds.all,
+              c.parking.later_ms, c.parking.cost_ms, c.weights.now, c.weights.later, c.return_chance);
   if (!n) return;
   *growth = without[n];
   prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice, restore);
@@ -969,6 +981,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, double queued
     r->prepared.grammar_cached &= job->grammar_warmup_.cached;
   }
   GenerateRequest& gen = r->prepared.gen;
+  choice.prepares = !gen.shows_output();
   // A prompt the context cannot take is the request's error, told before anything runs (the generation would find the
   // same), with the numbers a client needs to shorten it.
   const int max_ctx = engine_->options().max_ctx;
@@ -994,7 +1007,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, double queued
     const int end = request_kv_end(*engine_, gen);
     // A new conversation takes the session made ahead, whose pages are its own then.
     while (!engine_->fits_shared_kv(end, history ? history : prefix_cache_->reserved(), active, &r->growth, &plan,
-                                    {{}, prefix_cache_->makes_one(history)})) {
+                                    {{}, prefix_cache_->makes_one(history)}, gen.prefill_chunk_override)) {
       if (prefix_cache_->release_idle_prefix(history, prefix_cache_->stored(gen.prompt, gen.media_spans))) continue;
       // Admission holds no pages. Existing requests can finish and wake the queue; admit()
       // refuses immediately when nobody can free space.
@@ -1030,7 +1043,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, double queued
     log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
-  engine_->unified_planner().request_admitted();
+  engine_->unified_planner().request_admitted(choice.came_for, choice.ranked, queued, choice.goes_on);
   next_due_ |= !history;
   next_fits_.reset();  // the running requests changed
   r->session = s;

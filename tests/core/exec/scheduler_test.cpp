@@ -7,6 +7,9 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.
 //
+// On a CUDA-shaped device (parking): the conversations at rest priced for each request, the prompt's rows and passes
+// as they run, and which conversation it comes for told the planner.
+//
 //   scheduler_test MODEL.flyx BACKEND [queue | history | raw-clients | session-keys | ...]
 #include <algorithm>
 #include <atomic>
@@ -15,6 +18,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -26,8 +30,10 @@
 
 #include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
+#include "core/os/env.h"
 #include "core/os/os.h"
 #include "tests/common/check.h"
+#include "tests/common/stderr_capture.h"
 
 using namespace flyx;
 
@@ -2025,6 +2031,263 @@ void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions 
   flyx_test_delegate(nullptr);
 }
 
+// A CUDA-shaped device on cpu_ref whose sessions hold `state` bytes of its pools each, beside weights that fill the
+// room it has: a conversation at rest takes layers off it.
+struct ParkingDevice {
+  static constexpr uint64_t kMiB = 1ull << 20;
+  uint64_t room = 0, state = 0, held = 0;
+  std::mutex mu;
+  std::unordered_map<flyx_seq*, uint64_t> sessions;  // by the id each was made with
+} parking;
+
+flyx_backend_api parking_device() {
+  auto mock = *cpu;
+  mock.name = "cuda";
+  mock.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+    auto copy = *opts;
+    copy.options = nullptr;
+    return cpu->open(desc, &copy, out);
+  };
+  mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+    *out = {};
+    out->total = 4096 * ParkingDevice::kMiB;
+    out->paged_device = parking.held;
+    out->free = parking.room - std::min(parking.room, parking.held);
+    out->granularity = 4096;
+    return 0;
+  };
+  static const auto paged = [](flyx_seq_size* size) {
+    size->paged = 1;
+    size->device = size->unpaged_device = size->host = size->pinned = size->host_mapped = size->demand_device = 0;
+  };
+  mock.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+    const int rc = cpu->seq_size(m, layout, out);
+    if (rc == 0) paged(out);
+    return rc;
+  };
+  mock.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, int32_t* homes,
+                            int32_t n) {
+    const int rc = cpu->seq_kv_geometry(m, layout, size, homes, n);
+    if (rc != 0) return rc;
+    size->kv_cap += 2 * FLYX_MAX_ROWS;
+    paged(size);
+    for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+    return 0;
+  };
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+    const int rc = cpu->seq_new_in(m, layout, out);
+    std::lock_guard<std::mutex> lock(parking.mu);
+    if (rc == 0 && layout->session_id) parking.sessions[*out] = layout->session_id;
+    return rc;
+  };
+  mock.seq_free = [](flyx_seq* s) {
+    {
+      std::lock_guard<std::mutex> lock(parking.mu);
+      parking.sessions.erase(s);
+    }
+    cpu->seq_free(s);
+  };
+  mock.kv_pool_usage = [](flyx_bmodel*, uint64_t session_id, int64_t, flyx_kv_pool_usage* out) {
+    *out = {};
+    std::lock_guard<std::mutex> lock(parking.mu);
+    for (const auto& [seq, id] : parking.sessions) out->other_device += id == session_id ? 0 : parking.state;
+    return 0;
+  };
+  mock.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+    const int rc = cpu->enter_decode(m, plan);
+    if (rc == 0 && plan) parking.held = plan->held_peak_bytes;
+    return rc;
+  };
+  mock.startup_measure_pcie = [](int32_t, int32_t, uint64_t, int32_t, flyx_startup_point_result* out) {
+    *out = {};
+    out->ok = 1;
+    out->min_ms = 2.0;
+    return 0;
+  };
+  return mock;
+}
+
+void check_parking(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api mock = parking_device();
+  flyx_test_delegate(&mock);
+#ifdef _WIN32  // no other load's rates, and none kept
+  _putenv_s(env::kStrataProfileDir, "off");
+#else
+  setenv(env::kStrataProfileDir, "off", 1);
+#endif
+  eo.backend = "test-host-kv";
+  eo.speculative = eo.lookup = false;
+  eo.max_ctx = 1024;
+  eo.prefill_chunk = 0;
+  eo.vram_reserve = 256 * ParkingDevice::kMiB;
+  const uint64_t kept =
+      256 * ParkingDevice::kMiB + plan::steady_headroom_pad(256 * ParkingDevice::kMiB, os::gpu_memory_paged(), true);
+  parking.room = 2048 * ParkingDevice::kMiB;
+  {
+    Engine engine;
+    if (!engine.load(model, eo, &err)) return check(false, "parking: a load with room for everything: " + err);
+  }
+  // The weights fill the room; a tenth of theirs for each session's state.
+  const uint64_t all = parking.held;
+  parking.room = kept + all;
+  parking.state = all / 10;
+  parking.held = 0;
+  {
+    Engine engine;
+    if (!engine.load(model, eo, &err)) return check(false, "parking: load: " + err);
+    Session peer(&engine);
+    check(peer.init(&err), "parking: a session at rest: " + err);
+    const plan::SessionPlan plan = engine.full_session();
+    const auto forecast = [&](std::vector<uint64_t> leaving, int chunk) {
+      Engine::KvForecast f;
+      check(engine.fits_shared_kv(400, nullptr, {}, &f, &plan, {std::move(leaving), true}, chunk),
+            "parking: a request beside it fits");
+      return f;
+    };
+    const Engine::KvForecast beside = forecast({}, 0), alone = forecast({peer.plan_session_id()}, 0);
+    check(!beside.holds_layers && alone.holds_layers && beside.round_ms > alone.round_ms,
+          "parking: a session at rest takes a layer off the device");
+    check(beside.prompt.priced() && alone.prompt.priced() && beside.prompt.pass_ms > alone.prompt.pass_ms &&
+              alone.prompt.pass_rows == engine.options().max_ctx,
+          "parking: the prompt's passes are priced beside it and with it gone, where no layer is off, " +
+              std::to_string(beside.prompt.pass_ms) + " and " + std::to_string(alone.prompt.pass_ms) + " ms");
+    check(forecast({}, 100).prompt.pass_rows == 100 && forecast({peer.plan_session_id()}, 100).prompt.pass_rows == 100,
+          "parking: no pass is priced wider than the request asks for");
+    EngineOptions narrow = eo;
+    narrow.prefill_chunk = 32;
+    parking.held = 0;
+    Engine by32;
+    if (!by32.load(model, narrow, &err)) return check(false, "parking: passes of 32 rows: " + err);
+    Engine::KvForecast load, asked;
+    check(by32.fits_shared_kv(400, nullptr, {}, &load, &plan, {{peer.plan_session_id()}, true}) &&
+              by32.fits_shared_kv(400, nullptr, {}, &asked, &plan, {{peer.plan_session_id()}, true}, 64) &&
+              load.prompt.pass_rows == 32 && asked.prompt.pass_rows == 64,
+          "parking: nor wider than the load's passes, which the request's own replace");
+  }
+  parking.held = 0;
+  eo.verbose = true;
+  // What an admission's line says: how many leave of how many, and the prompt's rows computed and taken over.
+  struct Line {
+    int leave = 0, of = 0, rows = -1, held = -1;
+    double chance = 0.0;   // that the conversation come for before this one returns
+    double keeping = 0.0;  // what it would cost the later requests on the device, a round each 1 ms slower for it
+    int reused = 0, prompt = 0;
+  };
+  const auto admitted = [&](Scheduler& sched, const Request& rq) {
+    StderrCapture stderr_log(std::filesystem::temp_directory_path() /
+                             ("flyx-parking-" + std::to_string(os::process_id()) + ".log"));
+    auto r = send(sched, rq);
+    r->wait();
+    const std::string log = stderr_log.finish();
+    check(r->done, "parking: " + rq.label + " ends " + r->error);
+    Line l;
+    l.reused = r->reused;
+    l.prompt = finished_as(sched, rq.label).record.prompt_tokens;
+    if (const size_t at = log.find(" conversations at rest leave"); at != std::string::npos) {
+      std::sscanf(log.c_str() + log.rfind("flyx: ", at), "flyx: %d of %d", &l.leave, &l.of);
+      if (const size_t over = log.find("saved over ", at); over != std::string::npos)
+        std::sscanf(log.c_str() + over, "saved over %d prompt rows (%d more", &l.rows, &l.held);
+    }
+    const plan::IdleChoice c = sched.engine()->unified_planner().idle_states_to_park(
+        {.holds_layers = false, .sessions = sched.max_sessions(), .reply_tokens = 64, .round_ms = 2.0},
+        [] { return std::optional(std::vector<plan::StateRoundTrip>{{.save_ms = 100.0, .rank = 2}}); },
+        [](size_t) { return std::optional(plan::IdleStateQuote{.round_ms = 1.0}); });
+    l.chance = c.return_chance;
+    l.keeping = c.parking.later_ms;
+    return l;
+  };
+  const auto said = [](const Line& l) {
+    return std::to_string(l.leave) + " of " + std::to_string(l.of) + " leave, " + std::to_string(l.rows) +
+           " rows and " + std::to_string(l.held) + " held of " + std::to_string(l.prompt) + ", " +
+           std::to_string(l.reused) + " reused, returns " + std::to_string(l.chance);
+  };
+  eo.verbose = 1;
+  SchedulerOptions so;
+  so.max_sessions = 4;
+  {
+    so.host_cache_bytes = 16 * SnapshotStore::kPieceBytes;
+    parking.held = 0;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "parking: a server: " + err);
+    const auto talk = [&](const std::string& label, std::vector<int32_t> tokens, bool prewarm = false) {
+      Request rq;
+      rq.label = label;
+      rq.chat = false;
+      rq.tokens = std::move(tokens);
+      rq.gen.max_new_tokens = 4;
+      rq.gen.ignore_eos = true;
+      rq.gen.prefill_only = prewarm;
+      return admitted(sched, rq);
+    };
+    const auto tokens = [](int n, int seed) {
+      std::vector<int32_t> t;
+      for (int i = 0; i < n; ++i) t.push_back(5 + (i * 11 + seed * 13) % 90);
+      return t;
+    };
+    std::vector<int32_t> again = tokens(300, 1);
+    again.insert(again.end(), 40, 9);
+    talk("a first conversation", tokens(300, 1));
+    const Line second = talk("a second", tokens(280, 2)), third = talk("a third", tokens(290, 3));
+    check(second.leave == 1 && second.of == 1 && second.rows == 280 && second.held == 0 && third.leave == 1 &&
+              third.rows == 290 && third.chance < second.chance,
+          "parking: a new conversation's whole prompt is run, and each lowers the chance of a return: " + said(second) +
+              "; " + said(third));
+    const Line back = talk("the first again", again);
+    check(back.leave == 1 && back.rows == 40 && back.reused == 300 && back.chance > third.chance,
+          "parking: of one that returns from the store, the rows past its snapshot, and the chance rises: " +
+              said(back));
+    const Line warm = talk("a prewarm", tokens(260, 4), /*prewarm=*/true), real = talk("its request", tokens(260, 4));
+    check(warm.chance < back.chance && real.chance == warm.chance && warm.keeping > 0.0 &&
+              std::abs(real.keeping - warm.keeping) < 1e-6 * warm.keeping,
+          "parking: a prewarm and the request that goes on with it are one arrival: " + said(warm) + "; " + said(real) +
+              "; keeping costs " + std::to_string(warm.keeping) + " and " + std::to_string(real.keeping) + " ms");
+  }
+  {
+    // Without a store: the instructions two conversations share are in the session taken over alone, up to the pass
+    // that ends short of the client's mark.
+    so.host_cache_bytes = 0;
+    eo.prefill_chunk = 16;
+    parking.held = 0;
+    // A reply's text goes on where its prompt ended: a follow-up continues the whole history.
+    eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                       "{% if add_generation_prompt %}assistant:{% endif %}";
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "parking: a server without a store: " + err);
+    const auto chat = [](const std::string& label, const std::string& key, const std::string& user, int n) {
+      Request rq;
+      rq.label = label;
+      rq.session_key = key;
+      rq.messages = {{"system", words("shared agent instructions", 12), std::nullopt, {}, ""},
+                     {"user", user, std::nullopt, {}, ""}};
+      rq.cache_points = {{1, rq.messages[0].content.size()}};
+      rq.gen.max_new_tokens = n;
+      rq.gen.ignore_eos = true;
+      return rq;
+    };
+    const std::string one = words("Sort these numbers.", 4), two = words("Where is the river?", 4);
+    admitted(sched, chat("one", "1", one, 4));
+    const Line taken = admitted(sched, chat("two", "2", two, 4));
+    check(taken.leave == 1 && taken.held > 0 && taken.rows == taken.prompt - taken.held && taken.reused == taken.held,
+          "parking: the rows the session taken over holds are not run: " + said(taken));
+    // Two at once, so that both stay: the one that goes on runs what its own session does not hold.
+    auto busy = send(sched, chat("both, one", "1", one, 200));
+    busy->wait_started();
+    auto beside = send(sched, chat("both, two", "2", two, 200));
+    busy->wait(), beside->wait();
+    Request more = chat("one again", "1", one, 4);
+    more.messages.push_back({"assistant", busy->text, std::nullopt, {}, ""});
+    more.messages.push_back({"user", "Then add them.", std::nullopt, {}, ""});
+    const Line own = admitted(sched, more);
+    check(own.of == 1 && own.held == 0 && own.reused > taken.held && own.rows == own.prompt - own.reused,
+          "parking: of one that goes on in its own session, the rows past its state: " + said(own));
+  }
+  flyx_test_delegate(nullptr);
+}
+
 void check_fused_batch_publisher() {
   using Calls = std::vector<std::string>;
   FusedLaunchLog normal, refused, empty, split, single;
@@ -2095,6 +2358,10 @@ int main(int argc, char** argv) {
   if (mode == "seq-refused") {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
+  }
+  if (mode == "parking") {
+    check_parking(argv[1], eo);
+    return flyx::test::finish("scheduler parking");
   }
   if (mode == "oom-recovery") {
     check_oom_recovery(argv[1], eo, so);

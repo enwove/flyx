@@ -660,38 +660,60 @@ bool Session::saves(int c, const plan::SnapshotRates& rates) const {
          plan::snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
 }
 
-std::optional<plan::StateRoundTrip> Session::round_trip(bool kept, double row_ms) const {
+std::optional<plan::StateRoundTrip> Session::round_trip(const SnapshotStore* store, double row_ms) const {
   std::unique_lock lock(e_->resource_plan_mu(), std::try_to_lock);
   if (!lock.owns_lock()) return std::nullopt;
   const plan::SnapshotRates rates = plan::planned_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk()),
                             measured = plan::measured_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk());
   lock.unlock();
   if (!rates.priced() || !(row_ms > 0.0)) return std::nullopt;
-  int newest = -1;
-  for (int c = 0; c < FLYX_CHECKPOINTS && kept; ++c)
-    if (saves(c, measured) && (newest < 0 || ck_[c].prefix.size() > ck_[newest].prefix.size())) newest = c;
-  uint64_t bytes = 0;
-  if (newest >= 0 && e_->api()->snapshot_bytes(seq_, newest, 0, &bytes) != 0) return std::nullopt;
-  const size_t held = newest >= 0 ? ck_[newest].prefix.size() : 0;
-  return plan::StateRoundTrip{.save_ms = double(bytes) / rates.save_bytes_per_ms,
-                              .load_ms = double(bytes) / rates.load_bytes_per_ms,
+  const Saved saved = store && store->keeps() ? saved_checkpoints(*store, measured) : Saved{};
+  const uint64_t tip = store_ == store ? disk_tip_ : 0;
+  uint64_t out = 0, back = 0;
+  int written = 0;  // with no lineage yet: the rows of the first that goes to disk, from which the later ones go on
+  for (const int c : saved.slots) {
+    const Ckpt& k = ck_[c];
+    uint64_t whole = 0, bytes = 0;
+    if (e_->api()->snapshot_bytes(seq_, c, 0, &whole) != 0) return std::nullopt;
+    if (c == saved.newest) back = whole;
+    const SnapshotStore::Captured there = store->captured(tip, k.prefix, k.media, k.has_head);
+    if (there.whole) continue;
+    const int from = tip ? there.rows : written;
+    if (from > 0 && e_->api()->snapshot_bytes(seq_, c, from, &bytes) != 0) return std::nullopt;
+    out += from > 0 ? bytes : whole;
+    if (!tip && !written && store->disk_enabled() && !store->fits_in_memory(whole)) written = int(k.prefix.size());
+  }
+  const size_t held = saved.newest >= 0 ? ck_[saved.newest].prefix.size() : 0;
+  return plan::StateRoundTrip{.save_ms = double(out) / rates.save_bytes_per_ms,
+                              .load_ms = double(back) / rates.load_bytes_per_ms,
                               .recompute_ms = double(tokens_.size() - held) * row_ms};
 }
 
-int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
-  // The checkpoints of the tokens this session holds now: the one kept through tool turns, the latest
-  // divergence-signature checkpoint (if distinct), and the newest.  Each worth its snapshot (plan::snapshot_worth).
-  const plan::SnapshotRates rates =
-      snapshot_rates_now(e_->resource_plan_mu(), e_->hardware_speeds_, e_->prefill_chunk());
-  int kept = -1, divergence = -1, newest = -1;
+Session::Saved Session::saved_checkpoints(const SnapshotStore& store, const plan::SnapshotRates& rates) const {
+  Saved s;
+  int kept = -1, divergence = -1;
   for (int c = 0; c < FLYX_CHECKPOINTS; ++c) {
     if (!saves(c, rates)) continue;
     if (ck_[c].keep) kept = c;
     if (ck_[c].kind == CkptKind::kDivergence &&
         (divergence < 0 || ck_[c].prefix.size() > ck_[divergence].prefix.size()))
       divergence = c;
-    if (newest < 0 || ck_[c].prefix.size() > ck_[newest].prefix.size()) newest = c;
+    if (s.newest < 0 || ck_[c].prefix.size() > ck_[s.newest].prefix.size()) s.newest = c;
   }
+  // Disk ranges build from the earlier checkpoints forward; in RAM insert lowest-priority first so the
+  // protected question (and divergence checkpoint when two fit) survives a tight budget.
+  for (const int c : {s.newest, divergence, kept})
+    if (c >= 0 && std::find(s.slots.begin(), s.slots.end(), c) == s.slots.end()) s.slots.push_back(c);
+  if (store.disk_enabled())
+    std::sort(s.slots.begin(), s.slots.end(),
+              [&](int a, int b) { return ck_[a].prefix.size() < ck_[b].prefix.size(); });
+  return s;
+}
+
+int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore::Entry* restore) {
+  // The checkpoints of the tokens this session holds now, each worth its snapshot (plan::snapshot_worth).
+  const auto [slots, newest] =
+      saved_checkpoints(store, snapshot_rates_now(e_->resource_plan_mu(), e_->hardware_speeds_, e_->prefill_chunk()));
   int longest = 0;
   uint64_t current_tip = store_ == &store ? disk_tip_ : 0;
   why->clear();
@@ -702,24 +724,6 @@ int Session::save_to(SnapshotStore& store, std::string* why, const SnapshotStore
                      : std::make_shared<const SnapshotStore::History>(
                            SnapshotStore::History{history_, history_text_, history_media_, history_images_,
                                                   history_encoding_, prev_checkpoints_, prev_system_end_});
-  // Disk ranges build from the earlier checkpoints forward; in RAM insert lowest-priority first so the
-  // protected question (and divergence checkpoint when two fit) survives a tight budget.
-  std::vector<int> slots;
-  const bool disk = store.disk_enabled();
-  auto add_slot = [&](int c) {
-    if (c >= 0 && std::find(slots.begin(), slots.end(), c) == slots.end()) slots.push_back(c);
-  };
-  if (disk) {
-    add_slot(kept);
-    add_slot(divergence);
-    add_slot(newest);
-    std::sort(slots.begin(), slots.end(),
-              [&](int a, int b) { return ck_[a].prefix.size() < ck_[b].prefix.size(); });
-  } else {
-    add_slot(newest);
-    add_slot(divergence);
-    add_slot(kept);
-  }
   for (int c : slots) {
     std::string w;
     bool on_disk = false;
