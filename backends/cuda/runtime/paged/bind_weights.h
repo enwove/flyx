@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Paged Inkling Classes 3 & 4 (dense_weights, expert_group, plus embed_weights & head_weights):
-// binds pinned external host slabs into PagedRuntime's ObjectTable, deletes legacy LayerRing /
-// ExpertAddressSpace backing, populates newly resident VRAM objects, and updates block pointers.
+// binds pinned external host slabs into PagedRuntime's ObjectTable, populates newly
+// resident VRAM objects, and updates block pointers.
 #pragma once
 
 #include "flyx/backend_abi.h"

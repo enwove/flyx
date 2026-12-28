@@ -57,11 +57,6 @@ __device__ __forceinline__ float code_mant(uint32_t w, int at) {
   return __uint_as_float(0x3f800000u | x);
 }
 
-template <int BITS>
-__device__ __forceinline__ float code_at(uint32_t w, int at) {
-  return float((w >> at) & ((1u << BITS) - 1u));
-}
-
 // The scan: grid (rows, nkv, splits), block 128 (4 warps; warp w the 32-key tiles t with t % 4 == w, as the grouped
 // kernel).  Partials as k_attention_gqa writes them; and for each pair of positions (2i, 2i + 1) and query head, the
 // log of the pair's exp-scores, binary16, [rows][nh][lse_stride].

@@ -357,8 +357,8 @@ struct BackendOptions {
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
-  // The CPU cold-expert path's own kernels (weight-offload.md): GGUF NVFP4 and Q8_0 on 8-bit inputs with exact integer
-  // dots (cold_q8.cpp); 0 keeps the generic cold dots. expert_cpu_kernels applies only where the CPU path runs.
+  // The kernel the load times as the CPU's rate for cold experts: ggml's integer dots on 8-bit inputs for GGUF NVFP4
+  // and Q8_0 (cold_q8.cpp); 0: the generic cold dots.  No expert is computed with it.
   bool expert_cpu_kernels = true;
   // moe_nvfp4_rounds and moe_situ given by name: auto, the default, leaves each to
   // resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file the q8exact bundle
@@ -2788,9 +2788,9 @@ struct Pass {
 // refusal of the first rule it breaks.
 bool keeps_mode_rules(const flyx_model_desc& d, std::string* why);
 // Metadata-only skeleton bind: shapes blocks/states and binds only non-paged fixed blocks (0 target
-// weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.
+// weight I/O); paged weight objects are materialized directly from disk at phase=2.
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d);
-// Maximum gather bounce bytes across mapped or paged MoE layers (works with or without legacy MappedExperts).
+// Maximum gather bounce bytes across mapped or paged MoE layers.
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 // Whether MoE block f's prompt passes copy the experts they route to off the device, as far as the model and the
 // options decide it (flyx_backend_api::cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER): option pass_gather, paged experts

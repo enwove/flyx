@@ -15,6 +15,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "ops/activation/ref.h"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ggml.h"
@@ -512,7 +513,7 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   msc.mxfp4_passes = false;
   const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 64 == 0);
   if (fp4_inputs) {
-    msc.a4_bytes = std::max(moe_a4_bytes(kR, H), moe_a4_bytes(kR * top_k, I));
+    msc.a4_bytes = std::max(moe_a4_fast_bytes(kR, H, kMoeA4Terms), moe_a4_fast_bytes(kR * top_k, I, kMoeA4Terms));
     msc.a4 = dev<uint8_t>(msc.a4_bytes);
   }
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, alpha, limit, d_gub};

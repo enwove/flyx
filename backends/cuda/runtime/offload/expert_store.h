@@ -42,29 +42,17 @@ inline CpuIsa cold_fast_isa() {
   return CpuIsa::scalar;
 }
 
-struct ActRows {
-  const int* slots;
-  int n_rows, divisor, cols, dtype;
-  const float* values;
-  const ColdQ8* quant;
-  float gain;
-  FloatDot float_dot;
-  QuantDot quant_dot;
-};
-using ExpertKernel = void (*)(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
-                              size_t ld_out);
-
-QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512, ExpertKernel* shared = nullptr);
-FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr);
+QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512);
+FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit);
 
 // expert_cpu_kernels=1 (cold_q8.cpp): GGUF NVFP4 and Q8_0 in llama.cpp's CPU arithmetic.  The inputs are ggml's Q8_0
 // blocks (quantize_ggml_q8_0: per 32 values d = binary16(m / 127), q = the nearest integer, ties to even, of
 // value * (127 / m)); the dots are ggml's NVFP4 x Q8_0 (AVX-512 order) and Q8_0 x Q8_0 sums.  The scalar function
-// defines the bits, which every instruction set and every tile of up to eight input rows give.  Null for another type,
+// defines the bits, which every instruction set gives.  Null for another type,
 // or a row that is not whole blocks.  vnni = false keeps CPUs with AVX-512 VNNI or AVX-VNNI on the vpmaddubsw kernels
 // (tests).
 void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
-QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
+QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, bool vnni = true);
 float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
 // One hybrid worker's dot (cold_dot.cpp): the row's split planes (payload codes, then their scales) interleaved into
 // file blocks in `scratch` (at least cold_split_scratch_bytes(cols)), then dotted against float `input` in float32, in

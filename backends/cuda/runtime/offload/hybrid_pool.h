@@ -32,20 +32,8 @@ namespace flyx::cuda {
 // (cold_bf16_pack), else the row as it is.
 inline size_t hybrid_float_row(int cols, bool bf16) { return bf16 ? cold_bf16_packed_values(cols) : size_t(cols); }
 
-// Pageable host bytes held by HybridPool's two Visit slots for whole-expert scratch at max intermediate width `max_I`
-// (gu_scratch: 2*max_I floats, act_float: a float row of max_I, act_q8: max_I/32 ColdQ8 groups, per kHybridMaxPairs
-// pairs).
-inline size_t hybrid_whole_scratch_bytes(int max_I, bool bf16 = false) {
-  if (max_I <= 0) return 0;
-  const size_t pairs = size_t(kHybridMaxPairs);
-  const size_t I = size_t(max_I);
-  const size_t per_slot =
-      pairs * (2 * I * sizeof(float) + hybrid_float_row(max_I, bf16) * sizeof(float) + size_t(I / 32) * sizeof(ColdQ8));
-  return 2 * per_slot;
-}
-
-// Shape of all pageable host scratch held by HybridPool (both Visit slots' input/whole buffers + per-worker row
-// scratch) so load-time pre-sizing and the pool share the exact same sizing formula.
+// What HybridPool::reserve_scratch sizes: both Visit slots' input and whole-expert buffers, and the per-worker row
+// scratch.
 struct HybridScratchShape {
   int max_K = 0;            // widest hybrid gate|up hidden width (0: none)
   bool need_f32 = false;    // any eligible gate|up takes float32 inputs (kColdBf16Rows, FLYX_DT_NVFP4)
@@ -55,23 +43,6 @@ struct HybridScratchShape {
   int worker_K = 0;         // widest cols passed to cold_split_project (0: Q8_0 / GGML_NVFP4 / Q4_K / bf16 only)
   bool need_down_q4k = false;  // any eligible whole-expert down is Q4_K (needs act_q8_cuda scratch)
 };
-
-inline size_t hybrid_scratch_bytes(const HybridScratchShape& s, int threads) {
-  size_t total = hybrid_whole_scratch_bytes(s.max_down_I, s.bf16);
-  if (s.need_down_q4k && s.max_down_I >= 256) {
-    total += 2 * size_t(kHybridMaxPairs) * size_t(s.max_down_I / 256) * sizeof(Q8CudaSB);
-  }
-  if (s.max_K > 0) {
-    const size_t rows = size_t(kHybridMaxRows);
-    const size_t K = size_t(s.max_K);
-    const size_t per_slot = (s.need_f32 ? rows * hybrid_float_row(s.max_K, s.bf16) * sizeof(float) : 0) +
-                            (s.need_q8 ? rows * size_t(K / 32) * sizeof(ColdQ8) : 0) +
-                            (s.need_q8 && s.max_K >= 256 ? rows * size_t(K / 256) * sizeof(Q8CudaSB) : 0);
-    total += 2 * per_slot;
-  }
-  if (s.worker_K > 0 && threads > 0) total += size_t(threads) * cold_split_scratch_bytes(s.worker_K);
-  return total;
-}
 
 class HybridPool {
  public:
@@ -92,7 +63,6 @@ class HybridPool {
   // so workers do not allocate on the hot path and allocation failure is handled cleanly at load time.
   bool reserve_scratch(const HybridScratchShape& s) noexcept;
   bool reserve_whole(int max_I) noexcept;
-  size_t scratch_bytes() const;
 
   // A plane of expert pages the CPU may read once marked readable: `pages` pages of `granule` bytes from `base`.
   // Pages change between readable and not only while quiesced.

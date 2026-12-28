@@ -36,7 +36,6 @@
 #include <atomic>
 #include <fstream>
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
@@ -497,24 +496,6 @@ int main() {
 #endif
     fs::remove_all(uni_root, ec);
   }
-  // The rule the plan's prompt slots, the binding's staging and gather, and the plan's concentration of misses share:
-  // a visit is expected to route to a cold expert from top_k * cold >= experts; and the pass that reaches every expert.
-  {
-    test::check(cuda::expects_cold_route(128, 16, 8) && !cuda::expects_cold_route(128, 15, 8) &&
-                    cuda::expects_cold_route(128, 128, 8) && !cuda::expects_cold_route(128, 0, 8),
-                "a visit is expected to route to a cold expert from top_k * cold >= experts");
-    bool same = true;  // the concentration's old form: a layer takes max(cold, E - (k - 1) cold), skipped at cold
-    for (int e = 1; e <= 160; ++e)
-      for (int k = 1; k <= std::min(e, 16); ++k)
-        for (int c = 1; c <= e; ++c) {
-          const int old_take = std::max(c, e - (k - 1) * c);
-          same = same && (old_take == c) == cuda::expects_cold_route(e, c, k);
-        }
-    test::check(same, "the plan's concentration of misses stops where a visit expects a cold route");
-    test::check(cuda::rows_per_expert_route(128, 8) == 16 && cuda::rows_per_expert_route(129, 8) == 17 &&
-                    cuda::rows_per_expert_route(8, 8) == 1 && cuda::rows_per_expert_route(1, 1) == 1,
-                "ceil(experts / top_k) rows route to every expert on average");
-  }
   // The expert profile: its bytes round-trip, and only a whole file of the same fingerprint and layers is read.
   {
     const std::vector<cuda::ProfileLayer> written{{{3, 4}, {9, 0, 7}}, {{5, 6}, {1, 2, 3, 4}}};
@@ -897,34 +878,6 @@ int main() {
       if (auto dot = cuda::cold_q8_kernel(dtype, cuda::cpu_isa_limit(isa)))
         test::check(std::fabs(dot(data.data(), quant.data(), cols) - expected_q8) <= 2e-6 * norm_q8,
                     "integer cold dot vs float64 for dtype " + std::to_string(dtype) + " ISA " + std::to_string(isa));
-    for (int bits : {256, 512}) {
-      const auto isa = cuda::cpu_isa_limit(bits);
-      for (bool packed : {false, true}) {
-        cuda::ExpertKernel shared = nullptr;
-        auto qdot = packed ? cuda::cold_q8_kernel(dtype, isa, &shared) : nullptr;
-        auto fdot = cuda::cold_float_kernel(dtype, cols, isa, packed ? nullptr : &shared);
-        if (!shared) continue;
-        std::vector<float> values(8 * cols);
-        std::vector<cuda::ColdQ8> qs(8 * cols / 32);
-        int slots[8] = {7, 0, 5, 2, 1, 6, 3, 4};
-        for (int i = 0; i < 8; ++i) {
-          auto* row = values.data() + i * cols;
-          std::rotate_copy(x.begin(), x.begin() + i, x.end(), row);
-          cuda::prepare_cold_q8(row, qs.data() + i * (cols / 32), cols, isa);
-        }
-        for (int n = 1; n <= 8; ++n) {
-          cuda::ActRows activations{slots, n, 1, cols, dtype, values.data(), qs.data(), 0.5f, fdot, qdot};
-          float result[16]{};
-          shared(data.data(), data.size(), 0, 1, activations, result, 2);
-          for (int r = 0; r < n; ++r) {
-            const float want = packed ? qdot(data.data(), qs.data() + slots[r] * (cols / 32), cols)
-                                      : fdot(data.data(), values.data() + slots[r] * cols, cols);
-            test::check(result[2 * r] == 0.5f * want && result[2 * r + 1] == 0,
-                        "shared expert dot preserves single-row bits");
-          }
-        }
-      }
-    }
     for (int n : {31, 47, 64, 96, 288}) {
       double sum = 0, abs_sum = 0;
       for (int i = 0; i < n; ++i) {
@@ -993,7 +946,7 @@ int main() {
       const bool nv = dtype == FLYX_DT_GGML_NVFP4;
       for (int cols : nv ? std::vector<int>{64, 128, 1152, 2304, 4160} : std::vector<int>{32, 96, 1152, 2304}) {
         const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
-        constexpr int kRows = 11, kInputs = 12;  // eleven weight rows; twelve input rows (a tile of 8, then 4)
+        constexpr int kRows = 11, kInputs = 12;
         std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
         for (auto& b : data) b = uint8_t(rng());
         for (size_t i = 0; i < data.size(); i += bytes) {
@@ -1035,9 +988,8 @@ int main() {
         test::check(bounded, "ggml cold dot vs float64 of its 8-bit inputs: " + name);
         for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
           const auto isa = isas[std::min(kind, 2)];
-          cuda::ExpertKernel shared = nullptr;
-          const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, isa, &shared, kind == 3);
-          if (!dot || !shared) {
+          const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, isa, kind == 3);
+          if (!dot) {
             test::check(false, "ggml cold dot for every instruction set: " + name);
             continue;
           }
@@ -1049,21 +1001,6 @@ int main() {
               same = same && dot(weights, input, cols) == cuda::cold_ggml_dot_scalar(dtype, weights, input, cols);
             }
           test::check(same, "ggml cold dot: the scalar form's bits (kernel " + std::to_string(kind) + ") " + name);
-          // A tile of n input rows (two tiles past 8; rows picked through slots / divisor) gives each row's own bits.
-          const int slots[kInputs * 2] = {22, 3, 14, 0, 9, 17, 6, 20, 1, 12, 19, 4, 7, 15, 10, 23, 2, 8, 11, 5, 21, 13, 16, 18};
-          bool tiled = true;
-          for (int n = 1; n <= kInputs; ++n) {
-            cuda::ActRows rows{slots, n, 2, cols, dtype, nullptr, q.data(), 0.375f, nullptr, dot};
-            std::vector<float> out(size_t(n) * kRows, -1.f);
-            shared(data.data(), size_t(blocks) * bytes, 1, kRows, rows, out.data(), kRows);
-            for (int r = 0; r < n; ++r)
-              for (int w = 1; w < kRows; ++w) {
-                const float one = dot(data.data() + size_t(w) * blocks * bytes, q.data() + size_t(slots[r] / 2) * (cols / 32),
-                                      cols);
-                tiled = tiled && out[size_t(r) * kRows + w - 1] == 0.375f * one;
-              }
-          }
-          test::check(tiled, "ggml cold dot tiles keep each row's bits (kernel " + std::to_string(kind) + ") " + name);
         }
       }
       // Exact where float32 holds every partial sum: power-of-two scales (NVFP4 e4m3 0x38 is 1; Q8_0 binary16 0x3C00
@@ -1088,7 +1025,7 @@ int main() {
       for (int k = 0; k < cols; ++k) exact += ops::load(&view, k) * x[k];
       bool equal = std::fabs(exact) < std::ldexp(1., 24);
       for (int kind = 0; kind < 4; ++kind)
-        if (auto dot = cuda::cold_ggml_kernel(dtype, cols, isas[std::min(kind, 2)], nullptr, kind == 3))
+        if (auto dot = cuda::cold_ggml_kernel(dtype, cols, isas[std::min(kind, 2)], kind == 3))
           equal = equal && double(dot(data.data(), q.data(), cols)) == exact;
       test::check(equal, std::string("ggml cold dot exact on exact inputs: ") + (nv ? "NVFP4" : "Q8_0"));
     }
@@ -1259,8 +1196,14 @@ int main() {
                               v == gain * cuda::cold_split_f32_dot(dtype, payload.data() + size_t(w) * p_row,
                                                               scales.data() + size_t(w) * s_row, f32_ptrs[r], cols,
                                                               tmp.data(), isa);
-                else
-                  proj_same = proj_same && std::isfinite(v);
+                else {
+                  float one = -999.f;
+                  const int zero = 0;
+                  const bool single = cuda::cold_split_project(
+                      dtype, payload.data() + size_t(w) * p_row, p_row, scales.data() + size_t(w) * s_row, s_row, 0, 1,
+                      cols, &q8_ptrs[size_t(r)], nullptr, &zero, 1, gain, &one, 1, tmp.data(), isa);
+                  proj_same = proj_same && single && std::isfinite(v) && v == one;
+                }
               }
           }
         }
@@ -1744,16 +1687,6 @@ int main() {
       }
       pool.remove(box);
 
-      // Whole-expert scratch estimate, pre-sizing, and allocation-failure handling.
-      {
-        const size_t est_1024 = cuda::hybrid_whole_scratch_bytes(1024);
-        const size_t expect_1024 =
-            size_t(2) * size_t(cuda::kHybridMaxPairs) *
-            (2 * 1024 * sizeof(float) + 1024 * sizeof(float) + size_t(1024 / 32) * sizeof(cuda::ColdQ8));
-        test::check(cuda::hybrid_whole_scratch_bytes(0) == 0 && cuda::hybrid_whole_scratch_bytes(-32) == 0 &&
-                        est_1024 == expect_1024,
-                    "hybrid_whole_scratch_bytes matches both Visit slots' scratch buffers");
-      }
       // ColdWorkExecutor's per-layer cpu_share_of_255 in its plans.
       {
         cuda::ColdWorkExecutor exec;
@@ -1928,8 +1861,6 @@ int main() {
         shape.max_down_I = 0;
         shape.worker_K = kW;
         const bool reserved = p3.reserve_scratch(shape);
-        const size_t want_bytes = cuda::hybrid_scratch_bytes(shape, p3.threads());
-        const bool bytes_ok = p3.scratch_bytes() == want_bytes;
 
         cuda::HybridMailbox l{};
         const size_t bytes = cuda::hybrid_mailbox_layout(kW, N, &l);
@@ -1984,7 +1915,7 @@ int main() {
         const uint32_t zero_rows_ticket = run_visit(b, gen);
         cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
         p3.remove(b);
-        test::check(reserved && bytes_ok && one_row_ok && stale_ticket == (stale_gen | cuda::kHybridRefused) &&
+        test::check(reserved && one_row_ok && stale_ticket == (stale_gen | cuda::kHybridRefused) &&
                         zero_rows_ticket == (gen | cuda::kHybridRefused),
                     "HybridPool active_rows: prepares only active rows, rejects stale x_rows and 0 active_rows, "
                     "and pre-sizes input + worker scratch");

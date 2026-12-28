@@ -768,9 +768,9 @@ int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk,
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
-// The weight layers of the blocks `p` runs: LayerRing's weight_layers() over the target's blocks (a drafter's left out
-// as drafter_blocks() leaves them).  Where the load built the ring's layers they are the same layers, else a step
-// would bind one layer's weights for another's nodes: checked here, once a pass.
+// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks (a
+// drafter's left out as drafter_blocks() leaves them).  They must be the layers the load built, else a step would bind
+// one layer's weights for another's nodes: checked here, once a pass.
 WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
   const size_t nb = m->blocks.size();
   std::vector<char> draft(nb, 0), runs(nb, 0);

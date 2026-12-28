@@ -181,18 +181,6 @@ bool HybridPool::reserve_whole(int max_I) noexcept {
   return reserve_scratch(s);
 }
 
-size_t HybridPool::scratch_bytes() const {
-  size_t total = 0;
-  for (const auto& v : visits_) {
-    total += v.gu_scratch.size() * sizeof(float) + v.act_float.size() * sizeof(float) +
-             v.act_q8.size() * sizeof(ColdQ8) + v.act_q8_cuda.size() * sizeof(Q8CudaSB) +
-             v.in_float.size() * sizeof(float) + v.in_q8.size() * sizeof(ColdQ8) +
-             v.in_q8_cuda.size() * sizeof(Q8CudaSB);
-  }
-  for (const auto& ws : worker_scratch_) total += ws.size();
-  return total;
-}
-
 void HybridPool::insert_plane_locked(Plane&& plane) {
   const uintptr_t p_base = reinterpret_cast<uintptr_t>(plane.base);
   const auto it = std::lower_bound(planes_.begin(), planes_.end(), p_base, [](const Plane& p, uintptr_t a) {

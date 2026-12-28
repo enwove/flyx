@@ -26,10 +26,6 @@ namespace flyx::cuda::cold_simd {
 
 constexpr int kMaxTile = 8;  // input rows that share one decode of a weight row
 
-// ggml file blocks (cold_ggml_kernel): one weight row against up to kMaxTile input rows.
-using Tile = void (*)(const uint8_t* row, const ColdQ8* const* in, int cols, float* out);
-using Tiles = std::array<Tile, kMaxTile>;
-
 // A tile's input rows as the split-plane kernels read them, packed once a call (Q8Set::pack): each row's bytes back to
 // back, its group scales, and the sums of each group's two halves.  The kernels read weight codes with an unsigned
 // offset (NVFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every integer sum
@@ -49,10 +45,11 @@ using SplitTile = void (*)(const uint8_t* codes, const uint8_t* scales, const Pa
 using SplitTiles = std::array<SplitTile, kMaxTile>;
 using Pack = void (*)(const ColdQ8* const* in, int n, int cols, uint8_t* buffer, Packed* out);
 
-// One instruction set's NVFP4 and Q8_0 kernels (cold_q8*.cpp): every tile gives each row the scalar forms' bits.
+// One instruction set's NVFP4 and Q8_0 kernels (cold_q8*.cpp), each with the scalar forms' bits: ggml file blocks one
+// input row at a time (cold_ggml_kernel), split planes in tiles.
 struct Q8Set {
-  const Tiles* nvfp4;
-  const Tiles* q8_0;
+  QuantDot nvfp4;
+  QuantDot q8_0;
   const SplitTiles* nvfp4_split;
   const SplitTiles* q8_0_split;
   Pack pack;
@@ -64,13 +61,11 @@ using RowsQ8 = void (*)(const uint8_t* row, const ColdQ8* const* in, int cols, f
 using SplitF32 = void (*)(const uint8_t* codes, const uint8_t* scales, const float* const* in, int cols, float* out);
 struct FloatKernels {
   FloatDot one = nullptr;
-  RowsF32 rows[3] = {};  // 2, 4, 8
-  ExpertKernel shared = nullptr;
+  RowsF32 rows[3] = {};  // 2, 4, 8 (Q4_K on AVX2 alone: the split-plane projection's)
 };
 struct QuantKernels {
   QuantDot one = nullptr;
   RowsQ8 rows[3] = {};
-  ExpertKernel shared = nullptr;
 };
 struct SplitF32Kernels {
   SplitF32 rows[4] = {};  // 1, 2, 4, 8

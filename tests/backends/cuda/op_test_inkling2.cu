@@ -7324,7 +7324,8 @@ void test_inkling2_moe() {
           uint8_t* a4_tmp = nullptr;
           if (nvfp4_mode == 2) {
             if (!moe_w4a4_supported() || (H % 128 != 0) || (I % 128 != 0)) return;
-            const size_t need_a4 = std::max(moe_a4_bytes(R, H), moe_a4_bytes(int(M_all), I));
+            const size_t need_a4 = std::max(moe_a4_fast_bytes(R, H, kMoeA4Terms),
+                                              moe_a4_fast_bytes(int(M_all), I, kMoeA4Terms));
             if (!sc_local.a4 || sc_local.a4_bytes < need_a4) {
               a4_tmp = dev<uint8_t>(need_a4);
               sc_local.a4 = a4_tmp;
@@ -7554,7 +7555,8 @@ void test_inkling2_moe() {
               sc_own = {sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf};
             }
             if (nvfp4_mode == 2) {
-              const size_t need_a4 = std::max(moe_a4_bytes(ps.rows, H), moe_a4_bytes(int(M), I));
+              const size_t need_a4 = std::max(moe_a4_fast_bytes(ps.rows, H, kMoeA4Terms),
+                                                moe_a4_fast_bytes(int(M), I, kMoeA4Terms));
               if (!sc.a4 || sc.a4_bytes < need_a4) {
                 sc.a4 = dev<uint8_t>(need_a4);
                 sc.a4_bytes = need_a4;
@@ -7924,7 +7926,7 @@ void test_inkling2_moe() {
       Launch L4 = TL;
       L4.opt = &a4_opts;
       auto with_a4 = [&](MoeScratch m, int rows) {
-        m.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(rows * top_k, I));
+        m.a4_bytes = std::max(moe_a4_fast_bytes(rows, H, kMoeA4Terms), moe_a4_fast_bytes(rows * top_k, I, kMoeA4Terms));
         m.a4 = dev<uint8_t>(m.a4_bytes);
         return m;
       };
@@ -7933,7 +7935,7 @@ void test_inkling2_moe() {
       {
         MoeScratch m = with_a4(msc, R);
         moe_quant_a4(d_x, H, R, H, m.a4, L4);
-        std::vector<uint8_t> planes(moe_a4_bytes(R, H));
+        std::vector<uint8_t> planes(moe_a4_fast_bytes(R, H, kMoeA4Terms));
         CK(cudaDeviceSynchronize());
         CK(cuda_copy(planes.data(), m.a4, planes.size(), cudaMemcpyDeviceToHost));
         const size_t codes = size_t(kMoeA4Terms) * R * (H / 2), scales = size_t(kMoeA4Terms) * R * (H / 16);
@@ -8185,7 +8187,7 @@ void test_inkling2_moe() {
       float* y = dev<float>(size_t(n) * H);
       MoeScratch m = msc;
       if (moe_w4a4_supported()) {
-        m.a4_bytes = std::max(moe_a4_bytes(n, I), moe_a4_bytes(n, H));
+        m.a4_bytes = std::max(moe_a4_fast_bytes(n, I, kMoeA4Terms), moe_a4_fast_bytes(n, H, kMoeA4Terms));
         m.a4 = dev<uint8_t>(m.a4_bytes);
       }
       Vec want;
@@ -9163,7 +9165,7 @@ void test_moe_prompt_fast() {
     {  // outside their contract they throw: no other form takes such rows
       const int K = 512;
       float* d_x = dev<float>(size_t(2) * K);
-      uint8_t* planes = dev<uint8_t>(moe_a4_bytes(1, K));
+      uint8_t* planes = dev<uint8_t>(moe_a4_fast_bytes(1, K, kMoeA4Terms));
       int thrown = 0;
       for (const auto& [at, ldx, k] :
            {std::array{0, K, K - 16}, std::array{0, K, 0}, std::array{0, K, -64}, std::array{0, K + 3, K},
@@ -9199,7 +9201,7 @@ void test_moe_prompt_fast() {
       Vec xin = randv(size_t(M4) * K4, 0.8);
       for (int k = 0; k < K4; ++k) xin[size_t(k)] *= 1e5;  // finite FP16 overflow clamp on pair 0
       float* d_xin = up(xin);
-      uint8_t* d_a4 = dev<uint8_t>(moe_a4_bytes(M4, K4));
+      uint8_t* d_a4 = dev<uint8_t>(moe_a4_fast_bytes(M4, K4, kMoeA4Terms));
       moe_quant_a4(d_xin, K4, M4, K4, d_a4, LF);
       // Deterministic non-identity pair permutation across [0, M4).
       std::vector<int> h_pairs(static_cast<size_t>(M4));
@@ -9657,7 +9659,7 @@ void test_moe_prompt_fast() {
       s4.tasks = dev<MoeTask>(size_t(M4));
       s4.n_tasks = dev<int>(1);
       s4.down_buf = dev<float>(size_t(M4) * H4);
-      s4.a4_bytes = std::max(moe_a4_bytes(R4, H4), moe_a4_bytes(M4, I4));
+      s4.a4_bytes = std::max(moe_a4_fast_bytes(R4, H4, kMoeA4Terms), moe_a4_fast_bytes(M4, I4, kMoeA4Terms));
       s4.a4 = dev<uint8_t>(s4.a4_bytes);
       s4.chunk_rows = s4.group_rows = R4;
       s4.max_experts = E4;

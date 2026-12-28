@@ -300,16 +300,16 @@ FloatKernels float_avx2(int dtype) {
 #define FLYX_DOT(T, B, N)                                                                                              \
   case T:                                                                                                              \
     k.one = vector_dot<T, B, N>;                                                                                       \
-    k.rows[0] = vector_dot_rows<T, B, N, 2>;                                                                           \
-    k.rows[1] = vector_dot_rows<T, B, N, 4>;                                                                           \
-    k.rows[2] = vector_dot_rows<T, B, N, 8>;                                                                           \
-    k.shared = project_shared<float, vector_dot_rows<T, B, N, 2>, vector_dot_rows<T, B, N, 4>,                         \
-                              vector_dot_rows<T, B, N, 8>>;                                                            \
     break
     FLYX_DOT(FLYX_DT_BF16, Bf16Eight, 8);
     FLYX_DOT(FLYX_DT_GGML_Q2_K, block_q2_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q3_K, block_q3_K, 256);
-    FLYX_DOT(FLYX_DT_GGML_Q4_K, block_q4_K, 256);
+    case FLYX_DT_GGML_Q4_K:
+      k.one = vector_dot<FLYX_DT_GGML_Q4_K, block_q4_K, 256>;
+      k.rows[0] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 2>;
+      k.rows[1] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 4>;
+      k.rows[2] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 8>;
+      break;
     FLYX_DOT(FLYX_DT_GGML_Q5_K, block_q5_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q6_K, block_q6_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q8_0, block_q8_0, 32);
@@ -339,7 +339,6 @@ QuantKernels iq_avx2(int dtype) {
     k.rows[0] = iq_dot_rows<T, B, 2>;                                                                                  \
     k.rows[1] = iq_dot_rows<T, B, 4>;                                                                                  \
     k.rows[2] = iq_dot_rows<T, B, 8>;                                                                                  \
-    k.shared = project_shared<ColdQ8, iq_dot_rows<T, B, 2>, iq_dot_rows<T, B, 4>, iq_dot_rows<T, B, 8>>;               \
     break
     FLYX_IQ(FLYX_DT_GGML_IQ1_S, block_iq1_s);
     FLYX_IQ(FLYX_DT_GGML_IQ2_XXS, block_iq2_xxs);

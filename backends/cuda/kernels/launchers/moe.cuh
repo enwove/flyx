@@ -143,7 +143,7 @@ struct MoeScratch {
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
   int group_rows = 0;
   // The inputs of NVFP4 experts with NVFP4 inputs (moe_nvfp4=2): a group's rows as moe_quant_a4 leaves them
-  // (moe_a4_bytes of them; null: none, those passes take bf16 inputs).
+  // (moe_a4_fast_bytes of them; null: none, those passes take bf16 inputs).
   uint8_t* a4 = nullptr;
   size_t a4_bytes = 0;
 };
@@ -157,12 +157,10 @@ constexpr int kMoeA4Rows = 64;
 constexpr int kMoeA4RowsWide = 128;
 // Whether this build has the kernels and the device runs them (compute capability 12.0).
 bool moe_w4a4_supported();
-// The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
-// [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
-size_t moe_a4_bytes(int rows, int K);
-// float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
-// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a
-// multiple of 64 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
+// float32 rows x [rows][ldx] -> planes of kMoeA4Terms terms (laid out as moe_a4_fast_bytes, moe_prefill_fast.cuh, sizes
+// them): the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and e2m1 codes (quantize_rows_nvfp4's
+// rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a multiple of 64 up to kMoeA4MaxK, x
+// and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):

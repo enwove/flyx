@@ -731,8 +731,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   *why = std::string(q8exact ? "q8exact" : "not q8exact") +
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
-         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=ggml (the GPU order was removed)" +
-         (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
+         (o->moe_situ_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
 }
 
 void resolve_expert_path(BackendOptions* o, std::string* why) {

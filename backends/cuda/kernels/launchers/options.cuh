@@ -26,7 +26,7 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
 // The experts' and a dense SwiGLU MLP's activation in the rounds' kernels of 8-bit inputs and of experts held as bf16
 // rows (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and __expf; kSituExact situ_exact.h's sequence of
-// rounded binary32 operations, which a CPU reproduces (the CPU path's GPU order, expert_cpu_order=gpu).  Another
+// rounded binary32 operations, which a CPU reproduces.  Another
 // arithmetic contract, not a tuning.  A load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on
 // an NVFP4 expert file under the q8 rounds, on a file of bf16 experts the CPU has a kernel for (bf16_expert_file) and
 // on a dense Q4_K SwiGLU file, else fast).

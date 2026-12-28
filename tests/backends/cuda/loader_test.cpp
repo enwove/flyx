@@ -41,7 +41,6 @@
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
-#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
@@ -7863,29 +7862,6 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
 }
 
-// The hybrid's pageable scratch (hybrid_scratch_bytes) is what HybridPool::reserve_scratch takes, for the shapes a
-// load sizes it at: a stored gate_up with down (1), gate|up alone (2), and float32 inputs beside 8-bit ones with
-// per-worker row scratch (3).
-void hybrid_scratch_matches_pool() {
-  constexpr int K_q8 = 288, K_mix = 512, I = 256, threads = 2;
-  HybridScratchShape shapes[3];
-  shapes[0].max_K = K_q8;
-  shapes[0].need_q8 = true;
-  shapes[0].max_down_I = I;
-  shapes[1].max_K = K_q8;
-  shapes[1].need_q8 = true;
-  shapes[2].max_K = K_mix;
-  shapes[2].worker_K = K_mix;
-  shapes[2].need_q8 = true;
-  shapes[2].need_f32 = true;
-  for (int i = 0; i < 3; ++i) {
-    const size_t expected = hybrid_scratch_bytes(shapes[i], threads);
-    HybridPool pool(threads, CpuIsa::scalar);
-    require(pool.reserve_scratch(shapes[i]) && expected > 0 && pool.scratch_bytes() == expected,
-            ("hybrid_scratch_matches_pool (" + std::to_string(i + 1) + "): HybridPool::scratch_bytes").c_str());
-  }
-}
-
 void per_cache_nonuniform_kv() {
   CK(cudaSetDevice(0));
   BackendOptions options;
@@ -8574,7 +8550,6 @@ int main(int argc, char** argv) {
     probe_out_of_memory();
     probe_device_state_lost();
     probe_capability_failure_and_incomplete_disk_record();
-    hybrid_scratch_matches_pool();
     per_cache_nonuniform_kv();
     explicit_program_order_overrides_option();
     capture_only_seq_not_in_active_seqs();

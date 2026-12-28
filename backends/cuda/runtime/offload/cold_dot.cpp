@@ -206,42 +206,35 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
   round_groups(input, out, cols, limit);
 }
 
-QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa, ExpertKernel* shared) {
+QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa) {
 #ifdef FLYX_COLD_X86
   const ColdCpu& cpu = cold_cpu();
   if (cpu.avx2 && max_isa >= CpuIsa::avx2) {
     const cold_simd::QuantKernels k =
         cpu.vnni && max_isa >= CpuIsa::avx512 ? cold_simd::iq_avx512_vnni(dtype) : cold_simd::iq_avx2(dtype);
-    if (k.one && shared) *shared = k.shared;
     return k.one;
   }
 #endif
   (void)dtype;
   (void)max_isa;
-  (void)shared;
   return nullptr;
 }
 
-FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared) {
+FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa) {
 #ifdef FLYX_COLD_X86
   const ColdCpu& cpu = cold_cpu();
   if (cpu.avx512 && max_isa >= CpuIsa::avx512 && cols % 64 == 0) {
     const cold_simd::FloatKernels k = cold_simd::float_avx512(dtype);
-    if (k.one) {
-      if (shared) *shared = k.shared;
-      return k.one;
-    }
+    if (k.one) return k.one;
   }
   if (cpu.avx2 && max_isa >= CpuIsa::avx2 && cols % 8 == 0) {
     const cold_simd::FloatKernels k = cold_simd::float_avx2(dtype);
-    if (k.one && shared) *shared = k.shared;
     return k.one;
   }
 #endif
   (void)dtype;
   (void)cols;
   (void)max_isa;
-  (void)shared;
   return nullptr;
 }
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa limit) {

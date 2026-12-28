@@ -233,7 +233,7 @@ void refusals() {
   pool.remove(box.get());
 }
 
-// The scratch a load reserves: as many bytes as it counted, and enough that no visit of those shapes allocates.
+// The scratch a load reserves covers even the widest visit without another allocation.
 void scratch() {
   std::mt19937 rng(5);
   constexpr int K = 416, I = 288, H = 416;  // inputs and activations packed into whole blocks: more than their values
@@ -245,8 +245,7 @@ void scratch() {
   shape.max_K = K;
   shape.need_f32 = shape.bf16 = true;
   shape.max_down_I = I;
-  test::check(pool.reserve_scratch(shape) && pool.scratch_bytes() == cuda::hybrid_scratch_bytes(shape, pool.threads()),
-              "bf16 scratch: the bytes the load counts");
+  test::check(pool.reserve_scratch(shape), "reserve scratch for packed bf16 rows");
   Mailbox box(K, std::max(2 * I, H));
   pool.add(box.get());
   std::vector<float> x(size_t(cuda::kHybridMaxRows) * K, 0.25f);
