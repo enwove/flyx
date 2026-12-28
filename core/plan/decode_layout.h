@@ -16,8 +16,8 @@
 //   what a round then costs                             price_layout_round        decode_round_price.cpp
 //
 // solve_decode_candidate runs them for one variant (K/V mode, dense paths) under one set of budgets.
-// DecodeLayoutSolver (decode_search.cpp) compares the variants.  Nothing here reads a cache or live state, so a solve
-// is a pure function of its request.
+// DecodeLayoutSolver (decode_search.cpp) compares the variants.  Nothing here reads live state or keeps anything of its
+// own; two caches of facts about manifests, the planner's, are read and filled (PlacementIndexCache and ManifestFn's).
 #pragma once
 
 #include <array>
