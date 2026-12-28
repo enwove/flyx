@@ -27,11 +27,14 @@ removed.
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 
 For phase 2, the engine supplies measured capacities, budgets and the decode layout to
-`core/plan/load_placement.cpp`. The planner matches weights across manifests by stable key. It can
-place whole expert groups on the device before the first prefill. Under pinned memory pressure it
-can move more hot groups to the device or use pageable memory for streamed weights. Automatic
-placement checks the resulting memory budgets before the backend receives the plan. A manual plan
-keeps its validated placement.
+`core/plan/load_placement.cpp`. The planner matches weights across manifests by stable key. It can place whole
+expert groups on the device before the first prefill. Where the pinned and RAM budgets hold a pinned host copy
+of every weight beside what a prompt pass and the decode layout keep in host memory themselves, the pinned one
+with a reserve left for what is pinned before the weights are, and all K/V is on the device, every weight gets
+its copy: none is staged, so no staging ring is reserved. Otherwise the copies leave room for that ring, and the
+device weights past them have no host copy. Under pinned memory pressure it can move more hot groups to the
+device or use pageable memory for streamed weights. Automatic placement checks the resulting memory budgets
+before the backend receives the plan. A manual plan keeps its validated placement.
 
 The decode layout solved before packing decides where the weights go. After packing, the load
 settles on the memory they left (`Engine::settle_load`). The planner solves the decode layout

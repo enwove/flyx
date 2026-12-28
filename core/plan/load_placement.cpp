@@ -53,6 +53,27 @@ uint64_t pinned_weight_bytes(const ResourceManifest& m, const WalkPlan& wp) {
   return sum;
 }
 
+// The layer-by-layer prompt pass the load leaves host room for, its weights streamed from pinned copies or, pageable,
+// through the pinned stage ring.
+WalkPlan layer_by_layer_plan(const ResourceManifest& m, bool full_device_kv, bool pageable_weights) {
+  WalkPlan p = floor_plan(m);
+  p.stage_ahead = std::max(p.stage_ahead, 2);
+  p.host_pageable.assign(m.objects.size(), 0);
+  for (const auto& o : m.objects) {
+    const size_t id = size_t(o.id);
+    if (is_weight_object_kind(o.kind)) {
+      p.keep[id] = Keep::streamed;
+      p.host_pageable[id] = pageable_weights ? 1 : 0;
+    } else if (o.kind == ObjectKind::recurrent_state || (o.kind == ObjectKind::kv_exact && full_device_kv)) {
+      p.keep[id] = Keep::resident;
+    } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
+      p.keep[id] = Keep::host_read;
+      p.host_pageable[id] = 1;  // host-backed KV lives in pageable RAM, not the pinned weight stage ring
+    }
+  }
+  return p;
+}
+
 // Physical streaming + layer-by-layer host scratch headroom derived directly from the manifest's largest layer and
 // (when available) the layer-by-layer prefill manifest walked with stage_ahead=2 — zero hardcoded MiB ladders.
 HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOptions& walk_opts) {
@@ -68,25 +89,100 @@ HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOpti
   for (const auto& [_, bytes] : layer_weights) h.max_layer = std::max(h.max_layer, bytes);
   if (in.lbl_manifest && !in.lbl_manifest->objects.empty() && !in.lbl_manifest->steps.empty()) {
     const auto& lm = *in.lbl_manifest;
-    WalkPlan lp = floor_plan(lm);
-    lp.stage_ahead = std::max(lp.stage_ahead, 2);
-    lp.host_pageable.assign(lm.objects.size(), 0);
-    for (const auto& o : lm.objects) {
-      const size_t id = size_t(o.id);
-      if (is_weight_object_kind(o.kind)) {
-        lp.keep[id] = Keep::streamed;
-        lp.host_pageable[id] = 1;  // stream through pinned stage ring without double-counting weight pins
-      } else if (o.kind == ObjectKind::recurrent_state || (o.kind == ObjectKind::kv_exact && in.full_device_kv)) {
-        lp.keep[id] = Keep::resident;
-      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
-        lp.keep[id] = Keep::host_read;
-        lp.host_pageable[id] = 1;  // host-backed KV lives in pageable RAM, not the pinned weight stage ring
-      }
-    }
+    // Pageable weights stream through the pinned stage ring without double-counting weight pins.
+    const WalkPlan lp = layer_by_layer_plan(lm, in.full_device_kv, /*pageable_weights=*/true);
     const WalkResult lwr = walk(lm, lp, walk_opts);
     if (lwr.valid) h.lbl_pinned = lwr.host_peak_bytes;
   }
   return h;
+}
+
+// The host memory a walk takes beside its weights' copies, none of them pageable: its state's and its stage ring's.
+struct HostStateNeed {
+  uint64_t pinned = 0;
+  uint64_t pageable = 0;
+};
+
+HostStateNeed host_state_need(const WalkResult& wr) {
+  uint64_t weights = 0;  // (a weight's host copy lives for the whole walk: the peak step counts them all)
+  for (size_t kind = 0; kind < wr.host_peak_by_kind.size(); ++kind)
+    if (is_weight_object_kind(ObjectKind(kind))) weights += wr.host_peak_by_kind[kind];
+  return {wr.host_peak_bytes - weights, wr.private_pageable_bytes};
+}
+
+// The page-locked memory a copy of every weight takes: the backend maps whole granules for each layer's expert groups
+// together and for the other weights together, every object from a 256-byte boundary.
+uint64_t pinned_copies_bytes(const ResourceManifest& m, uint64_t granule) {
+  std::map<int, uint64_t> expert_layers;
+  uint64_t others = 0;
+  for (const auto& o : m.objects) {
+    if (!is_weight_object_kind(o.kind)) continue;
+    (o.kind == ObjectKind::expert_group ? expert_layers[o.owner.index] : others) += (o.bytes + 255) & ~uint64_t(255);
+  }
+  const auto granules = [granule](uint64_t bytes) {
+    return granule > 1 ? ceil_granules(bytes, granule) * granule : bytes;
+  };
+  uint64_t sum = granules(others);
+  for (const auto& [_, bytes] : expert_layers) sum += granules(bytes);
+  return sum;
+}
+
+// Give every weight a pinned host copy, those on the device too, where the pinned and RAM budgets hold the copies
+// beside what each phase keeps in host memory: this pass, the layer-by-layer prompt pass and the decode layout.  The
+// pinned budget keeps mirror_pinned_reserve beside them.  No weight is then staged, so no ring is reserved for one.
+// K/V in host memory grows with the context and may itself be staged: a load that keeps any there is not placed so.
+// False leaves `out` as it was.
+bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, const WalkOptions& walk_opts,
+                         const UnifiedPlan* decode, LoadPlacement& out) {
+  const auto& m = index.manifest();
+  WalkPlan trial = out.plan;
+  for (const auto& o : m.objects) {
+    const size_t id = size_t(o.id);
+    if (!o.bytes) continue;
+    if (o.kind == ObjectKind::kv_exact && trial.keep[id] != Keep::resident) return false;
+    if (!is_weight_object_kind(o.kind)) continue;
+    trial.host_pageable[id] = 0;
+    if (trial.keep[id] != Keep::resident) continue;
+    trial.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+    trial.moves_off_device_in_other_phase[id] = 1;
+  }
+  if (in.dual_copy_cap_bytes > 0) {
+    for (const PoolSlotLayout& s : out.pool_layout.slots)
+      if (s.offset + s.bytes > in.dual_copy_cap_bytes) return false;
+  }
+  const PinnedCap pin_cap = in.budgets.pinned_cap().less(in.mirror_pinned_reserve);
+  const uint64_t ram_cap = in.budgets.ram_bytes;
+  const uint64_t weights =
+      pinned_copies_bytes(m, walk_opts.vmm ? walk_opts.vmm->granule_bytes : walk_opts.held_granule_bytes);
+  const auto holds = [&](const WalkResult& wr) {
+    if (!wr.valid) return false;
+    const HostStateNeed state = host_state_need(wr);
+    const uint64_t pinned = weights + state.pinned;
+    return pin_cap.holds(pinned) && (ram_cap == 0 || pinned + state.pageable <= ram_cap);
+  };
+  WalkResult trial_walk = walk(index, trial, walk_opts);
+  if (!holds(trial_walk)) return false;
+  if (in.lbl_manifest && !in.lbl_manifest->objects.empty() && !in.lbl_manifest->steps.empty()) {
+    const auto& lm = *in.lbl_manifest;
+    if (!holds(walk(lm, layer_by_layer_plan(lm, in.full_device_kv, /*pageable_weights=*/false), walk_opts)))
+      return false;
+  }
+  if (decode && decode->manifest) {
+    // The layout as solved, its weights' copies pinned: what it keeps in host memory beside them stays its own.
+    const auto& dm = *decode->manifest;
+    WalkPlan dp = decode->walk_plan;
+    for (const auto& o : dm.objects) {
+      if (!is_weight_object_kind(o.kind)) continue;
+      const size_t id = size_t(o.id);
+      if (id < dp.host_pageable.size()) dp.host_pageable[id] = 0;
+      if (id < dp.host_tier.size()) dp.host_tier[id] = int8_t(FLYX_RES_HOST_PINNED);
+    }
+    if (!holds(walk(dm, dp, walk_opts))) return false;
+  }
+  out.plan = std::move(trial);
+  out.walk = std::move(trial_walk);
+  tag_dual_copy(out.pool_layout, UINT64_MAX);
+  return true;
 }
 
 class ExpertOrder {
@@ -377,7 +473,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     }
   }
 
-  // 3. Size host tiers & dynamic dual-copy prefix D_dual = min(remaining pinned, remaining RAM, optional W_max cap).
+  // 3. Size host tiers: a pinned copy of every weight where the host holds them all, else the dynamic dual-copy prefix
+  //    D_dual = min(remaining pinned, remaining RAM, optional W_max cap).
   const PinnedCap pin_cap = in.budgets.pinned_cap();
   const uint64_t ram_cap = in.budgets.ram_bytes;
   if (in.explicit_pinned_mb == 0) {
@@ -389,7 +486,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       out.pinned.erase(unscoped_object_key_of(o));
       ++out.spilled;
     }
-  } else {
+  } else if (!mirror_every_weight(in, index, walk_opts, have_decode ? decode_plan : nullptr, out)) {
+    // Not every weight gets a copy: the copies leave room for the ring a prompt pass stages pageable weights through.
     uint64_t host_only_bytes = 0;
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
