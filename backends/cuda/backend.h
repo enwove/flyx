@@ -441,8 +441,8 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // down MXFP4 weights of `desc`, kept packed (packed_blocks), with the clamped SwiGLU (FLYX_MOE_SWIGLU_OAI).  Experts
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
 // GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).  Gateless
-// MXFP4 experts (FLYX_MOE_RELU2) take the 8-bit pass kernel alone (RowNeeds::moe_mxfp4_q8_passes), no bf16 or MXFP8
-// inputs: not this.
+// MXFP4 experts (FLYX_MOE_RELU2) take no bf16 or MXFP8 weights' inputs, but 8-bit ones, whose passes the 8-bit pass
+// kernel computes, or the MXFP8 one (RowNeeds::moe_mxfp4_q8_passes, moe_mxfp4_mxfp8_passes): not this.
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
@@ -715,6 +715,9 @@ struct RowNeeds {
   // moe_mxfp4's, or gateless experts (FLYX_MOE_RELU2) where no gated block has MXFP4 ones.  Gateless passes keep the
   // workspace and the slices of any GGML blocks' (the kernel gives a row the same bits in any slice).
   bool moe_mxfp4_q8_passes = false;
+  // ... those of a model whose MXFP4 experts are gateless blocks' up and down alike, with MXFP8 inputs in place of
+  // 8-bit ones (options moe_pass_mxfp8 and moe_mmq; MoeScratch::mxfp8_passes)
+  bool moe_mxfp4_mxfp8_passes = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)

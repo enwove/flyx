@@ -5294,8 +5294,10 @@ struct MoeRun {
   }
   bool mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTable* gt);
   uint8_t* act8_pass(const Slice& x) const;
-  // Whether the activation's own launch may write down's 8-bit rows (swiglu_moe_q8) where down reads such.
+  // Whether the activation's own launch may write down's 8-bit rows (swiglu_moe_q8) where down reads such: not in a
+  // pass whose down reads MXFP8 ones.
   bool activation_to_q8() const {
+    if (!ps.round && msc && msc->mxfp8_passes) return false;
     if (!f.separate_gate_up) return fused && gateless;
     return fused && f.act.kind == FLYX_MOE_SWIGLU && !f.act.bias && !moe_situ_exact(L, R, f.gate_up);
   }
@@ -5771,9 +5773,10 @@ bool MoeRun::mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTab
   return true;
 }
 
-// Where a pass's gate|up GEMM on MXFP4 experts with MXFP8 or 8-bit inputs (gateless ones: 8-bit) stages its activations
-// for the down GEMM (moe_act; values and scales under a third of it), else null: both GEMMs' experts so and in one of
-// the two formats, else each GEMM stages its own, the same bits.  Gateless experts' by the rule moe_gu was sized by.
+// Where a pass's gate|up GEMM on MXFP4 experts with MXFP8 or 8-bit inputs (gateless ones: FLYX_ACT_Q8's, in MXFP8 where
+// the scratch has mxfp8_passes) stages its activations for the down GEMM (moe_act; values and scales under a third of
+// it), else null: both GEMMs' experts so and in one of the two formats, else each GEMM stages its own, the same bits.
+// Gateless experts' by the rule moe_gu was sized by.
 uint8_t* MoeRun::act8_pass(const Slice& x) const {
   const auto mxfp8 = [](const ExpertMat& w) { return w.blk.mxfp8 || w.blk.mxfp8_q8; };
   const bool takes = gateless ? x.rows > FLYX_MAX_ROWS && !L.round_rows &&

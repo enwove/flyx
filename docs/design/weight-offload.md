@@ -281,8 +281,9 @@ keeps more memory in every sequence (`kPassGatherHalfBytes`).
 The planner prices each layer's prompt passes as they run. `cold_layer_caps` marks the layers whose passes copy
 (`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the mapped
 rate. The other layers' passes read their experts in place, at the rate `expert_pass_read_rate` measures at load (the
-prompt MMQ kernel's down projection of a 32-row pass over experts in mapped host pages, kept in the disk cache;
-`flyx_plan_facts::pass_read_measured`, logged at load as the rate the others' passes read in place). The manifest
+down projection of a 32-row pass over experts in mapped host pages, on the prompt kernel those passes take, kept in the
+disk cache for each kernel; `flyx_plan_facts::pass_read_measured`, logged at load as the rate the others' passes read in
+place). The manifest
 states the bytes; the walk's price reads a prompt step's expert groups at that rate where it is below the mapped one
 (`HardwareSpeeds::pass_expert_read_bytes_per_ms`, `PrefillStepSpeeds::pass_expert_read_bytes_per_ms`), the step's
 other in-place reads at the mapped rate, and a pass's speed sample counts its reads as the bytes the mapped rate moves

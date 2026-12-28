@@ -1237,7 +1237,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
-  plan::PrecisionVerdict prompt_e4m3;
+  plan::PrecisionVerdict prompt_e4m3, prompt_mxfp8;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
     setup_models.swap_in(*setup, model_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
@@ -1248,6 +1248,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     opt_.draft_trees = setup->draft_trees;
     prompt_e4m3 = plan::prompt_e4m3_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx);
     prompt_attention_ = prompt_e4m3.allowed ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
+    prompt_mxfp8 = plan::prompt_mxfp8_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx);
+    prompt_experts_ = prompt_mxfp8.allowed ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
     load_kv_geometry_.clear();
     configure_kv(setup->kv.copy);
     std::string why;
@@ -1258,12 +1260,16 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (!loaded) *err = setups.refusal();
   else if (const std::string reason = setups.reason(); !reason.empty())
     log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
-  // A backend option naming how prompt passes round their attention's inputs (flash_fp8) wins over --auto
-  // (flyx_open_options::prompt_attention).
-  const bool prompt_named = !interfaces::backend_opt_get(clean_backend_opts, "flash_fp8").empty();
-  if (loaded && prompt_e4m3.allowed && !prompt_named)
+  // A backend option naming how prompt passes round their attention's inputs (flash_fp8) or their experts'
+  // (moe_pass_mxfp8) wins over --auto (flyx_open_options::prompt_attention, prompt_experts).
+  const auto named = [&](const char* opt) { return !interfaces::backend_opt_get(clean_backend_opts, opt).empty(); };
+  if (loaded && prompt_e4m3.allowed && !named("flash_fp8"))
     log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
               "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
+  if (loaded && prompt_mxfp8.allowed && !named("moe_pass_mxfp8"))
+    log::info("flyx: --auto %s: prompt experts' inputs in MXFP8 where the GPU's tensor cores and the backend's options "
+              "allow it, %s",
+              plan::auto_level_name(opt_.auto_level), prompt_mxfp8.why.c_str());
   if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
     log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
               block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
@@ -2437,6 +2443,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
   open_oo.prompt_attention = prompt_attention_;
+  open_oo.prompt_experts = prompt_experts_;
   // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
   // process-lived, so its cap word and brand outlive the model.
   const resources::CoreLedger& cores = resources::CoreLedger::process();

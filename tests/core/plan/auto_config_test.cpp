@@ -258,6 +258,28 @@ void test_prompt_e4m3() {
         "Mistral 5 Nano's records: its index scores in e4m3 over its own binary16 K/V, aggressive only");
 }
 
+// ... and the routed experts' inputs in MXFP8 beside them: by the records of the two together alone.
+void test_prompt_mxfp8() {
+  const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
+  const std::vector<PrecisionRecord> records = {{kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
+                                                {kModel, kFp8, 0.020, 0.008, kFull, 0, "code", true},
+                                                {kModel, kFp8, 0.026, 0.008, kFull, 0, "code", true, true}};
+  const PrecisionVerdict a = prompt_mxfp8_precision(kA, kModel, kFp8, kFp8, 1024, records);
+  check(a.allowed && a.why.find("0.0120 more than FP8 K/V on code") != std::string::npos,
+        "aggressive: 0.012 over FP8 read with the backend's rounding");
+  check(!prompt_mxfp8_precision(kD, kModel, kFp8, kFp8, 1024, records).allowed, "default: not verified");
+  check(prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, records).why.find("0.0060 more") != std::string::npos,
+        "e4m3 attention's own verdict reads no record of MXFP8 experts");
+  check(!prompt_mxfp8_precision(kA, kModel, kFp8, kFp8, 1024, std::span(records).first(2)).allowed,
+        "e4m3 attention's records say nothing of MXFP8 experts");
+  const KvSetup own{KvFormat::binary16, false};
+  const PrecisionVerdict nano = prompt_mxfp8_precision(kA, kNano, own, own, 262144);
+  check(nano.allowed && nano.why.find("KL 0.0022 on code") != std::string::npos &&
+            !prompt_mxfp8_precision(kD, kNano, own, own, 262144).allowed &&
+            !prompt_mxfp8_precision(kA, kNano, kFp8, own, 262144).allowed,
+        "Mistral 5 Nano's records: MXFP8 experts over its own binary16 K/V, aggressive only");
+}
+
 void test_setups() {
   SetupFacts f = facts();
   check(names(load_setups(f, kVerified)) == "FP8 K/V | binary16 K/V? | NVFP4 K/V", "the least lossy first");
@@ -1202,6 +1224,7 @@ int main() {
   test_model_shape();
   test_levels();
   test_prompt_e4m3();
+  test_prompt_mxfp8();
   test_setups();
   test_search();
   test_block_drafters();

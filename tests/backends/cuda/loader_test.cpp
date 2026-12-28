@@ -4248,6 +4248,61 @@ void mxfp4_pass_needs() {
   require(!q8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}) &&
               !q8_passes({gateless(mx, mx), block(FLYX_MOE_SITU, false, mx, mx)}),
           "gateless MXFP4 experts beside gated ones that take the GGML blocks' kernels: not");
+  // those passes on MXFP8 inputs (RowNeeds::moe_mxfp4_mxfp8_passes): by the options, and where every MXFP4 expert
+  // matrix is a gateless block's up or down of a shape the kernel takes
+  auto mxfp8_passes = [](std::vector<Block> blocks, bool asked = true, bool mmq = true) {
+    BackendOptions o;
+    o.kernels.moe_pass_mxfp8 = asked;
+    o.kernels.moe_mmq = mmq;
+    flyx_bmodel m(o);
+    m.hidden = 64;
+    m.blocks = std::move(blocks);
+    const RowNeeds n = row_needs(&m);
+    require(!n.moe_mxfp4_mxfp8_passes || n.moe_mxfp4_q8_passes, "MXFP8 passes are the 8-bit pass kernel's alone");
+    return n.moe_mxfp4_mxfp8_passes;
+  };
+  require(mxfp8_passes({gateless(mx, mx)}) && mxfp8_passes({gateless(mx, mx), gateless(q8, q8)}) &&
+              mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, q8, q8)}),
+          "gateless MXFP4 experts asked for MXFP8 passes, alone or beside a layer without MXFP4 experts: they take them");
+  require(!mxfp8_passes({gateless(mx, mx)}, false), "... not asked for: 8-bit inputs");
+  require(!mxfp8_passes({gateless(mx, mx)}, true, false), "... with moe_mmq=0: the kernels with the rounds' bits");
+  require(!mxfp8_passes({gateless(q8, mx)}) && !mxfp8_passes({gateless(mx, q8)}) &&
+              !mxfp8_passes({gateless(mx, mx), gateless(q8, mx)}) && !mxfp8_passes({gateless(q8, q8)}),
+          "a gateless block with one projection MXFP4, or none: not");
+  require(!mxfp8_passes({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}) &&
+              !mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}) &&
+              !mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}),
+          "gated MXFP4 experts, alone or beside gateless ones: not");
+  auto shaped = [&](int hidden, int latent, int inter, int n_experts) {
+    MoeBlock f = gateless(mx, mx);
+    f.hidden = hidden;
+    f.latent = latent;
+    f.inter = inter;
+    f.n_experts = f.gate_up.n_experts = f.down.n_experts = n_experts;
+    f.gate_up.N = inter;
+    f.down.N = f.expert_in();
+    return f;
+  };
+  require(mxfp8_passes({shaped(3072, 768, 4096, 512)}) && mxfp8_passes({shaped(5632, 1536, 7168, 512)}),
+          "NemoChonk Nano's and Flash's latent experts: they take them");
+  require(!mxfp8_passes({shaped(64, 0, 96, 8)}) && !mxfp8_passes({shaped(96, 0, 64, 8)}) &&
+              !mxfp8_passes({shaped(64, 96, 64, 8)}),
+          "a K off 64, down's, up's or the latent up's: not");
+  require(mxfp8_passes({shaped(1024, 0, 8192, 1023)}) && !mxfp8_passes({shaped(1024, 0, 8192, 1024)}),
+          "codes past 32-bit offsets (2^32 bytes a matrix): not");
+  // A paged layer before its first group is bound: by its description, its matrices without addresses.
+  auto described = [&](int up_dtype, int down_dtype) {
+    MoeBlock f = gateless(up_dtype, down_dtype);
+    auto l = std::make_shared<PagedExpertLayer>();
+    l->gate_up.dtype = up_dtype;
+    l->down.dtype = down_dtype;
+    f.described_experts = l;
+    f.gate_up.blk.data = f.down.blk.data = nullptr;
+    return f;
+  };
+  require(mxfp8_passes({described(mx, mx)}) && !mxfp8_passes({described(q8, mx)}) &&
+              !mxfp8_passes({described(mx, q8)}),
+          "a paged layer: by its description, as a resident one");
 }
 
 // A prefill pass's MoE stage (state.cpp's moe_stage_size).  Experts in bf16 take a pass's rows from its bf16 view

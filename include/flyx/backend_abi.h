@@ -1294,6 +1294,14 @@ typedef enum {
                                     their sums in binary16); elsewhere its own */
 } flyx_prompt_attention;
 
+/* How prompt passes round the inputs of the target's and its MTP layer's routed experts. */
+typedef enum {
+  FLYX_PROMPT_EXPERTS_OWN = 0,  /* as the weights ask (flyx_weight::activations) */
+  FLYX_PROMPT_EXPERTS_MXFP8 = 1 /* e4m3 values with a power-of-two scale per 32 in place of 8-bit ones, where the
+                                   backend has kernels for it (CUDA: gateless MXFP4 experts on sm_120); elsewhere, and
+                                   in rounds, as the weights ask */
+} flyx_prompt_experts;
+
 typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
   FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
@@ -1355,6 +1363,7 @@ typedef struct {
   /* the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
   const flyx_file_reads* file_reads;
   int32_t prompt_attention; /* flyx_prompt_attention (0 = the backend's own); a backend option naming it wins */
+  int32_t prompt_experts;   /* flyx_prompt_experts (0 = as the weights ask); a backend option naming it wins */
 } flyx_open_options;
 
 /* What a session's own state lets one prefill pass take

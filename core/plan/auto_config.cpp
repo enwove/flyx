@@ -49,9 +49,12 @@ constexpr PrecisionRecord kRecords[] = {
     {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00972, 0, 244192, 0, "code", true},
     {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00511, 0, 244192, 0, "prose", true},
     // Mistral 5 Nano over its own binary16 K/V, the index scores of its prompt passes in e4m3: the same texts and
-    // positions, against the backend's own rounding (its experts take 8-bit inputs alone).
+    // positions, against the backend's own rounding (its experts on 8-bit inputs).
     {kMistral5Nano, {KvFormat::binary16, false}, 0.00224, 0, 244192, 0, "code", true},
     {kMistral5Nano, {KvFormat::binary16, false}, 0.00172, 0, 244192, 0, "prose", true},
+    // ... and its prompt passes' experts on MXFP8 inputs beside them.
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00223, 0, 244192, 0, "code", true, true},
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00179, 0, 244192, 0, "prose", true, true},
 };
 
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
@@ -146,19 +149,27 @@ DraftTokens offered_draft_tokens(const ModelShape& model, std::string_view draft
 
 namespace {
 
-// The records of `kv` with the prompt passes' rounding `prompt_e4m3`: this model's largest loss, else the
-// architecture's, counted from `base` read with the backend's own rounding.
-PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, bool prompt_e4m3,
+// How a record's prompt passes rounded their inputs (PrecisionRecord::prompt_e4m3, prompt_mxfp8).
+enum class PromptInputs { kOwn, kE4m3, kE4m3Mxfp8 };
+PromptInputs prompt_inputs(const PrecisionRecord& r) {
+  return r.prompt_mxfp8 ? PromptInputs::kE4m3Mxfp8 : r.prompt_e4m3 ? PromptInputs::kE4m3 : PromptInputs::kOwn;
+}
+
+// The records of `kv` with the prompt passes' rounding `prompt`: this model's largest loss, else the architecture's,
+// counted from `base` read with the backend's own rounding.
+PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, PromptInputs prompt,
                            const KvSetup& base, int ctx, std::span<const PrecisionRecord> records) {
-  const std::string name = kv_name(kv) + (prompt_e4m3 ? ", prompt attention in e4m3" : "");
+  const std::string name = kv_name(kv) + (prompt == PromptInputs::kOwn ? "" : ", prompt attention in e4m3") +
+                           (prompt == PromptInputs::kE4m3Mxfp8 ? ", prompt experts in MXFP8" : "");
   const auto loss = [&](const PrecisionRecord& x) {
     for (const PrecisionRecord& b : records)
-      if (b.kv == base && !b.prompt_e4m3 && b.model == x.model && b.text == x.text) return x.kl - b.kl;
+      if (b.kv == base && prompt_inputs(b) == PromptInputs::kOwn && b.model == x.model && b.text == x.text)
+        return x.kl - b.kl;
     return x.kl;
   };
   const PrecisionRecord* r = nullptr;
   for (const PrecisionRecord& x : records) {
-    if (x.kv != kv || x.prompt_e4m3 != prompt_e4m3 || x.model.arch != model.arch) continue;
+    if (x.kv != kv || prompt_inputs(x) != prompt || x.model.arch != model.arch) continue;
     const bool own = x.model == model, have_own = r && r->model == model;
     if (!r || (own && !have_own) || (own == have_own && loss(x) > loss(*r))) r = &x;
   }
@@ -183,12 +194,17 @@ PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSet
 
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records) {
-  return precision(level, model, kv, false, base, ctx, records);
+  return precision(level, model, kv, PromptInputs::kOwn, base, ctx, records);
 }
 
 PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
                                        int ctx, std::span<const PrecisionRecord> records) {
-  return precision(level, model, kv, true, base, ctx, records);
+  return precision(level, model, kv, PromptInputs::kE4m3, base, ctx, records);
+}
+
+PrecisionVerdict prompt_mxfp8_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv,
+                                        const KvSetup& base, int ctx, std::span<const PrecisionRecord> records) {
+  return precision(level, model, kv, PromptInputs::kE4m3Mxfp8, base, ctx, records);
 }
 
 std::string setup_name(const LoadSetup& setup) {

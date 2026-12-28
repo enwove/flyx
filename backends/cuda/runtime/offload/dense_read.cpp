@@ -136,8 +136,8 @@ double measure(const Shape& s, const BackendOptions& o) {
 constexpr int kPassReadRows = 32;
 
 // The pass probe's experts: the down projection of the model's first MoE layer whose prompt passes read the experts
-// off the device in place (paged_pass_gather_layer refuses it) where the prompt MMQ kernel, or a gateless layer's 8-bit
-// MXFP4 pass kernel, runs it.
+// off the device in place (paged_pass_gather_layer refuses it) where the prompt MMQ kernel, or a gateless layer's
+// MXFP4 pass kernel (on 8-bit or MXFP8 inputs), runs it.
 struct PassShape {
   int dtype = 0, n = 0, k = 0, experts = 0, top_k = 0;
   const ExpertMat* down = nullptr;
@@ -242,12 +242,13 @@ double expert_pass_read_rate(const flyx_bmodel* m) {
   if (!m || !paged::has_paged_weights(m)) return 0;
   const PassShape s = pass_probe_shape(m);
   if (!s.dtype) return 0;
-  // (the kernel that reads them: MXFP4's 8-bit pass kernel, else the prompt MMQ kernel)
-  const bool pass_kernel = s.dtype == FLYX_DT_GGML_MXFP4 && m->need.moe_mxfp4_q8_passes;
+  const char* kernel = s.dtype != FLYX_DT_GGML_MXFP4 || !m->need.moe_mxfp4_q8_passes ? ""  // the prompt MMQ kernel
+                       : m->need.moe_mxfp4_mxfp8_passes                              ? "|mxfp8 pass"
+                                                                                     : "|q8 pass";
   char shape[80];
   std::snprintf(shape, sizeof(shape), "%d|%d|%d|%d|%d%s", s.dtype, s.n, s.k, s.experts, s.top_k,
-                pass_kernel ? "|q8 pass" : "");
-  return cached_rate(m->opt, "pass-read", shape, [&] { return measure_pass(m, s); });
+                kernel);
+  return cached_rate(m->opt, "pass read", shape, [&] { return measure_pass(m, s); });
 }
 
 }  // namespace flyx::cuda

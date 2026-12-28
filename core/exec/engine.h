@@ -1018,6 +1018,8 @@ class Engine {
   // How the setup being opened rounds its prompt passes' attention inputs (flyx_prompt_attention): e4m3 where --auto
   // allows it over the setup's K/V (plan::prompt_e4m3_precision).
   int32_t prompt_attention_ = FLYX_PROMPT_ATTENTION_OWN;
+  // ... and its routed experts' inputs (flyx_prompt_experts): MXFP8 where --auto allows it (prompt_mxfp8_precision).
+  int32_t prompt_experts_ = FLYX_PROMPT_EXPERTS_OWN;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;

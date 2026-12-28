@@ -37,6 +37,10 @@
 //                  and in rounds, give the resident ones' tokens, the logits of each pass's last row and of the rounds,
 //                  and the MTP rounds bit for bit, each pass placed as its rules ask; with an expert an object and a
 //                  few of a layer's in rounds, the decode expert cache's rounds too, and the same with the cache off;
+//   test_prompt_mxfp8  CUDA, the nano's MXFP4 set with its prompt passes' experts on MXFP8 inputs (moe_pass_mxfp8=1):
+//                  its passes give other bits than 8-bit inputs do where the GPU has the kernels (sm_120), and the
+//                  same bits elsewhere and with moe_mmq=0; the MTP's tokens plain decoding's, greedy and sampled;
+//                  fusion=0 and paged groups the bits of the resident fused passes and of the rounds after them;
 //   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
@@ -1479,6 +1483,55 @@ void test_offload(const FileSet& set) {
                                std::to_string(pageable_cold) + " layouts)");
 }
 
+// The prompt passes' experts on MXFP8 inputs (moe_pass_mxfp8=1), the rounds' on 8-bit ones: taken where the GPU has the
+// kernels, and speculation, fusion and residency change no bit.
+void test_prompt_mxfp8(const FileSet& set) {
+  const std::string who = set.label() + " moe_pass_mxfp8";
+  const Passes passes{64, 32};
+  const auto start = ints(long_case(set).at("prompt"));
+  std::vector<int32_t> prompt;
+  for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
+  auto run_of = [&](const std::string& backend_options, const Json& rules) {
+    test::PlacementPlan plan(passes.rows, rules, 8, passes.sub_rows);
+    EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
+    o.backend_options = backend_options;
+    o.prefill_chunk = passes.rows;
+    o.max_ctx = 512;
+    o.resource_plan_file = plan.path();
+    auto e = load(set, o);
+    return placed(e.get(), prompt, passes, kRoomy, who + " (" + backend_options + ")");
+  };
+  auto same = [](const Placed& a, const Placed& b) {
+    bool rounds = a.drafted.size() == b.drafted.size();
+    for (size_t i = 0; rounds && i < a.drafted.size(); ++i) rounds = same_round(a.drafted[i], b.drafted[i]);
+    return rounds && a.tokens == b.tokens && a.logits.size() == b.logits.size() &&
+           std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)) == 0;
+  };
+  const Json none = Json::array(), streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
+  flyx_device_info device{};
+  require(load(set, options(set, "cuda", true, Mode::kPlain))->api()->probe(&device) == 0, who + ": the device");
+  const bool kernels = device.fp4_inputs != 0;  // sm_120's block-scaled tensor cores, in a build with their kernels
+  const Placed q8 = run_of("", none), mxfp8 = run_of("moe_pass_mxfp8=1", none);
+  check(same(q8, mxfp8) != kernels, who + (kernels ? ": other bits than 8-bit inputs give, on a GPU with the kernels"
+                                                   : ": the 8-bit inputs' bits, on a GPU without the kernels"));
+  check(same(run_of("moe_mmq=0", none), run_of("moe_mmq=0,moe_pass_mxfp8=1", none)),
+        who + ": with moe_mmq=0 the bits of moe_mmq=0 alone");
+  check(same(mxfp8, run_of("moe_pass_mxfp8=1,fusion=0", none)), who + ": fusion=0 gives the fused bits");
+  check(same(mxfp8, run_of("moe_pass_mxfp8=1", Json::array({streamed}))), who + ": paged experts give the resident ones' bits");
+
+  SamplingParams sampling;
+  sampling.temperature = 0.8f;
+  sampling.top_p = 0.95f;
+  sampling.seed = 11;
+  auto tokens = [&](Mode mode) {
+    EngineOptions o = options(set, "cuda", true, mode);
+    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + "moe_pass_mxfp8=1";
+    auto e = load(set, o);
+    return std::pair(fresh(e.get(), prompt, 24).tokens, fresh(e.get(), prompt, 24, sampling).tokens);
+  };
+  check(tokens(Mode::kMtp) == tokens(Mode::kPlain), who + ": the MTP's tokens are plain decoding's, greedy and sampled");
+}
+
 // Gate 4 for a layer-major pass beside the MTP: a prompt of 320 rows in one pass layer by layer, its sub-passes of 160
 // rows, and in two passes of 160 rows each, both under their hand plans with every weight on the device.  The MTP's
 // context of the prompt (its K/V, index keys and ring) is what its rounds draft from: its rounds after the prompt, their
@@ -1851,6 +1904,7 @@ int main(int argc, char** argv) {
       test_decode(set, backend, fused);
       test_state(set, backend, fused);
       if (backend == "cuda" && fused) test_fusion(set);
+      if (backend == "cuda" && fused && set.flavour == "nano" && set.name == "MXFP4") test_prompt_mxfp8(set);
     }
     test_vision(sets, backend, fused);
     if (refusals) test_refusals(sets.front(), backend, fused);

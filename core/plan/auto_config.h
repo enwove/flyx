@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
 // through their low-bit copy, the draft trees, which of the drafters nobody named are loaded (the block drafters, and
-// the MTP layer beside them), and how prompt passes round their attention's inputs.  What the caller named is a
-// condition, not a choice.  The rest is computed from this machine and this model:
+// the MTP layer beside them), and how prompt passes round their attention's and experts' inputs.  What the caller named
+// is a condition, not a choice.  The rest is computed from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight (the model with its drafters: SetupModels), solves its
@@ -23,7 +23,8 @@
 //      a round with the MTP layer costs no less, so no quote makes it pay.  Past a setup that holds everything without
 //      the block drafter, the lossier caches are opened for its room alone: one that leaves it out too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
-//      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
+//      (prompt_e4m3_precision), and beside them its routed experts' inputs to MXFP8 where the two together are
+//      (prompt_mxfp8_precision): they change neither what fits nor a round's cost, so no quote weighs them.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
@@ -103,6 +104,8 @@ struct PrecisionRecord {
   // Prompt passes' attention took q and the probabilities in e4m3 (FLYX_PROMPT_ATTENTION_E4M3) over these K/V; false:
   // the backend's own rounding.
   bool prompt_e4m3 = false;
+  // ... and the routed experts' inputs in MXFP8 beside them (FLYX_PROMPT_EXPERTS_MXFP8)
+  bool prompt_mxfp8 = false;
 };
 std::span<const PrecisionRecord> precision_records();
 
@@ -149,6 +152,10 @@ PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const Kv
 // together, their loss counted from `base` as kv_precision counts it.
 PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
                                        int ctx, std::span<const PrecisionRecord> records = precision_records());
+// The same with the routed experts' inputs in MXFP8 beside the attention's in e4m3, by the records of all of it.
+PrecisionVerdict prompt_mxfp8_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv,
+                                        const KvSetup& base, int ctx,
+                                        std::span<const PrecisionRecord> records = precision_records());
 
 struct LoadSetup {
   KvSetup kv;

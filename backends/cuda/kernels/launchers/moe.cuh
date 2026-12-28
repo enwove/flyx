@@ -140,6 +140,9 @@ struct MoeScratch {
   // 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the kernels with the rounds' bits (tasks of 16 or 32
   // rows).
   bool mxfp4_passes = false;
+  // Those passes take MXFP8 inputs in place of 8-bit ones (moe_mxfp4_mxfp8_pass; option moe_pass_mxfp8): the model's
+  // gateless experts, each block's up and down MXFP4 of shapes that kernel takes (need.moe_mxfp4_mxfp8_passes).
+  bool mxfp8_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
   int group_rows = 0;
@@ -347,17 +350,24 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 // has (moe_mxfp4_mxfp8_pass_rows), the tasks grouped so; offsets in 32 bits (kernel_limits).
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
 // k_moe_stage_mxfp8 stages them (e4m3 codes [pairs][I_or_H], ue8m0 exponents [pairs][I_or_H / 32]), in place of out.
+// Experts without the exponents' plane (W.blk.e8 null: 8-bit rounds' experts, MoeScratch::mxfp8_passes) give them by
+// their blocks' scales, the same bits: gateless ones alone (mact FLYX_MOE_RELU2: staged so alone, fuse_act without oq
+// is refused), at shapes moe_mxfp4_mxfp8_scales_fit takes, a paged layer's through its table gt.
+struct ExpertGroupTable;
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
                           int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq = nullptr,
-                          uint8_t* os = nullptr);
+                          uint8_t* os = nullptr, const ExpertGroupTable* gt = nullptr);
+// The scales read in pairs of blocks, the codes (K / 2 bytes a row) by 32-bit offsets.
+inline bool moe_mxfp4_mxfp8_scales_fit(int64_t n_experts, int64_t N, int64_t K) {
+  return n_experts > 0 && N > 0 && K > 0 && K % 64 == 0 && n_experts <= UINT32_MAX && N <= UINT32_MAX / n_experts &&
+         n_experts * N <= int64_t(UINT32_MAX) / (K / 2);
+}
 // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16) on the bf16 tensor cores (moe_mxfp4_bf16.cu): float32 rows staged as
 // bf16 with each 32-value block's values in the pairs (c, c + 16) (K a multiple of 32); the rows a task of the MXFP4
 // expert GEMMs (these and moe_mxfp4_mxfp8_mma) for `pairs` (row, expert) pairs over n_experts (16 or 32: the same
 // bits); and the expert GEMM over the tasks sc holds (grouped bm rows a task) of the staged rows xa [rows][K]: is_down
 // the down projection, else gate | up, fuse_act its activation.
-struct ExpertGroupTable;
-
 void moe_mxfp4_bf16_stage(const float* x, int ldx, int K, int rows, bf16* out, const Launch& L);
 int moe_mxfp4_bm(int pairs, int n_experts);
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
@@ -617,8 +627,8 @@ bool moe_group_cluster_takes(int E);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
 // nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the
-// 8-bit rows without or with their 16-value sums.
-enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins };
+// 8-bit rows without or with their 16-value sums, or the MXFP8 rows.
+enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins, mxfp8 };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;

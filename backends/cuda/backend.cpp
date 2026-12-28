@@ -1074,6 +1074,7 @@ const std::vector<OptionSpec>& option_specs() {
                            {"mma", "q8"}),
       auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
+      kernel_flag_opt("moe_pass_mxfp8", &KernelOptions::moe_pass_mxfp8),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
@@ -1588,6 +1589,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       else
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
       resolved.kernels.flash_fp8 = opts->prompt_attention == FLYX_PROMPT_ATTENTION_E4M3;  // flash_fp8= wins
+      resolved.kernels.moe_pass_mxfp8 = opts->prompt_experts == FLYX_PROMPT_EXPERTS_MXFP8;  // moe_pass_mxfp8= wins
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     const std::string_view options = opts && opts->options ? opts->options : "";
@@ -1710,6 +1712,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // FP8 tensor cores summing in binary16 (prompt attention, flash_fp8): sm_89 and later.
     resolved.kernels.flash_fp8 = resolved.kernels.flash_fp8 && dev_cc >= 89 && code_cc >= 89;
+    resolved.kernels.moe_pass_mxfp8 = resolved.kernels.moe_pass_mxfp8 && moe_mxfp4_mxfp8_supported();
     // The GPU's own table, else its architecture's, unless the options name one or none.
     if (!resolve_tuning(&resolved, &err)) return fail(err);
     const int grid_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);

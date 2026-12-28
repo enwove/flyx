@@ -115,6 +115,15 @@ bool gateless_q8_mxfp4(const MoeBlock& f) {
   };
   return f.gateless() && takes(f.gate_up) && takes(f.down);
 }
+// Whether moe_mxfp4_mxfp8_pass takes a gateless block's up and down by their blocks' scales.
+bool mxfp8_pass_block(const MoeBlock& f) {
+  const auto* l = described_layer(f);
+  const auto takes = [&](const ExpertMat& w, int dtype, int N, int K) {
+    return dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && moe_mxfp4_mxfp8_scales_fit(f.n_experts, N, K);
+  };
+  return takes(f.gate_up, l ? l->gate_up.dtype : f.gate_up.blk.dtype, f.inter, f.expert_in()) &&
+         takes(f.down, l ? l->down.dtype : f.down.blk.dtype, f.expert_in(), f.inter);
+}
 // A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
 // MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
 // the 8-bit views alone (MoeScratch::q8_capacity) and NVFP4 experts keep chunks of 256.  By the experts' format, on
@@ -259,6 +268,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   bool has_rel_attn = false;
   bool mxfp4_moe = false, other_moe = false;         // sparse MoEs of MXFP4 pass experts, and the others
   bool gateless_mxfp4 = false, gated_mxfp4 = false;  // MoEs with MXFP4 experts, by their experts' gate
+  // (moe_mmq=0 asks for the kernels with the rounds' bits, in place of every pass kernel)
+  bool gateless_mxfp8 = m->opt.kernels.moe_pass_mxfp8 && m->opt.kernels.moe_mmq;
   bool nvfp4_moe = false;                            // ... with NVFP4 experts (not GGML blocks), on the device or cold
   bool cur_drafter = false;
   auto ks = [&](std::initializer_list<int> l) {
@@ -385,7 +396,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       }
       n.moe_nvfp4 |= has_nvfp4;
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
-      if (mxfp4_block(*e)) (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
+      if (mxfp4_block(*e)) {
+        (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
+        gateless_mxfp8 = gateless_mxfp8 && e->gateless() && mxfp8_pass_block(*e);
+      }
       if (has_nvfp4) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
@@ -441,6 +455,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   n.target_k_max = target_k ? (target_k + 63) / 64 * 64 : n.k_max;
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
   n.moe_mxfp4_q8_passes = n.moe_mxfp4 || (gateless_mxfp4 && !gated_mxfp4);
+  n.moe_mxfp4_mxfp8_passes = gateless_mxfp4 && gateless_mxfp8;
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
   ws_sizing::MoePairWidths quoted{};  // the models' sizing, which sees no option
   for (const Block& b : m->blocks)
@@ -501,6 +516,7 @@ void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, 
   sc.prompt_q8_elems = stage.q8_elems;
   sc.chunk_rows = stage.chunk_rows;
   sc.mxfp4_passes = m->need.moe_mxfp4_q8_passes;
+  sc.mxfp8_passes = m->need.moe_mxfp4_mxfp8_passes;
   sc.group_rows = R;
   if (stage.a4) {
     sc.a4 = base;
