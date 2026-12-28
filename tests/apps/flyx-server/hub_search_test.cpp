@@ -118,10 +118,17 @@ void browse() {
   check(ok && ids(found) == std::vector<std::string>{"a/9"} && next.empty() && hub.asked.front() == "gguf:b4",
         "one without a colon is the Hub's own");
 
-  hub.gguf.erase("b2");  // the Hub fails after the first batch
+  const auto second = hub.gguf.extract("b2");  // the Hub fails after the first batch
   ok = page(both, 20, "");
-  check(ok && ids(found) == std::vector<std::string>{"a/1", "a/3", "a/4"} && next.empty(),
-        "a later batch unanswered ends the page, what it found standing");
+  check(ok && ids(found) == std::vector<std::string>{"a/1", "a/3", "a/4"} && next == "0:b2",
+        "a later batch unanswered ends the page, what it found standing, and the next asks for it again: " + next);
+  ok = page(both, 20, next);
+  check(!ok && found.empty() && hub.asked == std::vector<std::string>{"gguf:b2"},
+        "still unanswered, it fails the page that begins with it: " + joined(hub.asked));
+  hub.gguf[second.key()] = second.mapped();
+  ok = page(both, 20, "0:b2");
+  check(ok && ids(found) == std::vector<std::string>{"a/6", "a/7", "a/9"} && next.empty(),
+        "answered again, the list goes on where it stopped: " + joined(ids(found)));
   hub.gguf_fails = true;
   ok = page(both, 20, "");
   check(!ok && found.empty() && outcome.error == flyx::hub::HubError::kRateLimited && outcome.retry_after == "30",

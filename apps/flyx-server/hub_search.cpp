@@ -147,7 +147,11 @@ bool browse_page(const HubSearchFn& search, const std::set<std::string>& archite
   for (int step = 0; step < kMaxBatches && int(out->size()) < limit; ++step) {
     std::vector<hub::Found> batch;
     std::string after;
-    if (!search("", sort, kBatch, &batch, err, at.batch, &after, /*gguf_only=*/true, outcome)) return !out->empty();
+    if (!search("", sort, kBatch, &batch, err, at.batch, &after, /*gguf_only=*/true, outcome)) {
+      if (out->empty()) return false;
+      *next_cursor = std::to_string(at.shown) + ":" + at.batch;  // the list goes on: the next page asks again
+      return true;
+    }
     std::erase_if(batch, [&](const hub::Found& f) { return architectures.count(f.architecture) == 0; });
     size_t i = at.shown;
     for (; i < batch.size() && int(out->size()) < limit; ++i) out->push_back(std::move(batch[i]));
