@@ -320,6 +320,9 @@ It was not measured on an RTX 3090.
 | RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
 | RTX 5080 (16 GB) | 42 s, 61 tok/s | 24 s, 64 tok/s | 338 s, 36 tok/s | - | **25 s, 98 tok/s** |
 
+The RTX 5080's cells are from a machine with 14 CPUs, where the whole request took Basalt 29.8 s. Basalt computes some of
+the experts on the CPU: on the RTX 5080 machine with 24 CPUs it took 26.5 s (24 s, 194 tok/s; two runs).
+
 <details>
 <summary>The llama.cpp and Basalt commands</summary>
 
