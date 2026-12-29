@@ -38,16 +38,14 @@ ShapeInputs& PrefillSearch::inputs(const HandPlanShape& shape) {
 ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
   const PlanRequest& req = t_.req;
   const RuntimeStateSnapshot& st = req.state;
-  const PrefillSearchPolicy& policy = req.prefill_policy;
   ResidencySolverInput in;
   in.shape.rows = t_.rows;
   in.budgets = st.budgets;
   in.min_shape_rows = min_rows;
   in.max_shape_rows = max_rows;
-  in.candidate_pull_ahead = policy.candidate_pull_ahead.empty() ? std::vector<int>{1} : policy.candidate_pull_ahead;
-  in.candidate_stage_ahead = policy.candidate_stage_ahead.empty() ? std::vector<int>{2} : policy.candidate_stage_ahead;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {2};
   in.certify_small_domain = !t_.automatic();
-  in.max_walks = policy.max_walks;
   in.plan_name = "unified-" + std::to_string(t_.rows);
   in.model_name = req.model_name;
   in.stream_arena_kind_mask = st.active_classes_mask;

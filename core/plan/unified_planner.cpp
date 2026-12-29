@@ -135,18 +135,9 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, uint64_t(int64_t(sh.sub_rows)));
     h = fnv1a_mix(h, uint64_t(int64_t(sh.pass_rows)));
   }
-  // The supplied depths, caps and permission to deepen all affect the result.
+  // Either cap can change the result.
   h = fnv1a_mix(h, req.prefill_policy.max_walks);
   h = fnv1a_mix(h, req.prefill_policy.max_stay_passes);
-  h = fnv1a_mix(h, req.prefill_policy.allow_depth_proposal);
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_pull_ahead.size()));
-  for (const int pull : req.prefill_policy.candidate_pull_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(pull)));
-  }
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_stage_ahead.size()));
-  for (const int stage : req.prefill_policy.candidate_stage_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(stage)));
-  }
   return h;
 }
 

@@ -370,18 +370,14 @@ struct DecodeLayoutAmortization {
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
-// Default prefill uses one pull/stage pair and may verify one deeper pair derived from
-// measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
-// The optional depth verification gets at most the number of initial walks. It must improve
-// the complete quote without increasing predicted pass time.
+// The prompt search tries one pull/stage pair, all shapes sharing max_walks, and without a walk limit may verify one
+// deeper pair derived from the winner's uncovered transfer time.  That verification gets at most the number of initial
+// walks, and must improve the complete quote without increasing predicted pass time.
 // A width quoted on the decode layout is no search: max_walks does not count its passes, max_stay_passes bounds them
 // (each costs a walk, and a manifest kept until the quote ends).
 struct PrefillSearchPolicy {
-  std::vector<int> candidate_pull_ahead;   // empty = production {1}
-  std::vector<int> candidate_stage_ahead;  // empty = production {2}
-  size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
-  size_t max_stay_passes = 0;              // the most passes of a width quoted on the decode layout (0: any)
-  bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
+  size_t max_walks = 0;        // 0 = unlimited (the solver's meaning, across all batches of the call)
+  size_t max_stay_passes = 0;  // the most passes of a width quoted on the decode layout (0: any)
   bool operator==(const PrefillSearchPolicy&) const = default;
 };
 
@@ -407,7 +403,7 @@ struct PlanRequest {
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
-  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  PrefillSearchPolicy prefill_policy;  // automatic wide solver search budgets
   // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
   // the caller's alone).  Every count gives the same plan to the bit.
   int quote_threads = 1;
