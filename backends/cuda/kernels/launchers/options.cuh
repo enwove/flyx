@@ -98,8 +98,7 @@ struct KernelOptions {
   int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
                               // (-1: none given)
   int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
-  bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
-  bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
+  bool strata_cta2 = true;    // a 2-bit copy's scan of rows over two warps' columns or more on the CTA-packed kernel
                               // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
                               // layers before its attention, two stagings taking turns (flyx_seq::stage_begin)

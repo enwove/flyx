@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -511,8 +510,7 @@ KvRef strata_bench_cache(Buffers& mem, int nkv, int cap, int bits) {
 // Strata attention of one round over a long context: `cuda_bench strata NH NKV CTX ROWS BITS` (by
 // default the 27B: 24 query heads over 4 KV heads, head dim 256, 531,072 positions, 7 rows, a 3-bit copy), random
 // queries, copy and FP8 cache (every position on the device), 1 pair in 64 refined, at most 256 a row; ms a round.
-// Under the CUPTI tracer the scan, selection and correction show apart.  FLYX_BENCH_STRATA=check also compares the
-// tensor-core scan with the float32 one (strata_scan=cores): the heads' combined outputs and the pairs' log-sum-exps.
+// Under the CUPTI tracer the scan, selection and correction show apart.
 void bench_strata(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 24, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
@@ -546,55 +544,6 @@ void bench_strata(int argc, char** argv) {
   sc.qr = mem.alloc<float>(size_t(rows) * nh * hd);
   DevParams* P = mem.zeroed<DevParams>(1);
   CK(cudaMemcpy(&P->position, &ctx, sizeof(int), cudaMemcpyHostToDevice));
-  if (const char* e = std::getenv("FLYX_BENCH_STRATA"); e && std::string(e) == "check") {
-    if (!has_candidates("strata with FLYX_BENCH_STRATA=check")) std::exit(2);
-    const size_t np = attention_partial_floats(rows, nh, hd, slots), nl = size_t(rows) * nh * sc.lse_stride;
-    std::vector<float> pa(np), pr(np);
-    std::vector<uint16_t> la(nl), lr(nl);
-    for (int cores = 0; cores < 2; ++cores) {
-      g_bench_opts.strata_mma = cores == 0;
-      CK(cudaMemset(sc.lse, 0x7f, nl * 2));
-      attention_strata(q, kv, sc, nh, nkv, hd, rows, 1.f / 16.f, P, nullptr, 0, out, nh * hd, part, slots, BL(0), 0);
-      CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(cores ? pr.data() : pa.data(), part, np * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(cores ? lr.data() : la.data(), sc.lse, nl * 2, cudaMemcpyDeviceToHost));
-    }
-    g_bench_opts.strata_mma = true;
-    auto combined = [&](const std::vector<float>& pp, int splits, int r, int h, std::vector<double>& o) {
-      const int used = attn_split_used(ctx + r + 1, splits);
-      double M = -std::numeric_limits<double>::infinity(), L = 0;
-      for (int sp = 0; sp < used; ++sp) M = std::max(M, double(pp[((size_t(r) * nh + h) * slots + sp) * (hd + 2)]));
-      o.assign(hd, 0.0);
-      for (int sp = 0; sp < used; ++sp) {
-        const float* x = &pp[((size_t(r) * nh + h) * slots + sp) * (hd + 2)];
-        if (std::isinf(x[0])) continue;
-        const double f = std::exp(double(x[0]) - M);
-        L += x[1] * f;
-        for (int d = 0; d < hd; ++d) o[d] += x[2 + d] * f;
-      }
-      for (int d = 0; d < hd; ++d) o[d] /= L;
-    };
-    double worst = 0, mean = 0, lworst = 0, lmean = 0;
-    size_t n = 0, nn = 0;
-    std::vector<double> oa, orf;
-    for (int r = 0; r < rows; ++r)
-      for (int h = 0; h < nh; ++h) {
-        combined(pa, slots, r, h, oa);
-        combined(pr, kAttnCoresSplits, r, h, orf);
-        double big = 0, d = 0;
-        for (int i = 0; i < hd; ++i) big = std::max(big, std::fabs(orf[i])), d = std::max(d, std::fabs(oa[i] - orf[i]));
-        worst = std::max(worst, d / big), mean += d / big, ++n;
-      }
-    for (size_t i = 0; i < nl; ++i) {
-      if (lr[i] == 0x7f7f) continue;
-      const double x = __half2float(__ushort_as_half(lr[i])), y = __half2float(__ushort_as_half(la[i]));
-      if (!std::isfinite(x)) continue;
-      lworst = std::max(lworst, std::fabs(x - y)), lmean += std::fabs(x - y), ++nn;
-    }
-    std::printf("tensor-core scan against the float32 one: the heads' outputs %.2e worst, %.2e mean (relative to the "
-                "largest value); the pairs' log-sum-exps %.2e worst, %.2e mean\n",
-                worst, mean / n, lworst, lmean / nn);
-  }
   const double ms = time_ms([&] {
     attention_strata(q, kv, sc, nh, nkv, hd, rows, 1.f / 16.f, P, nullptr, 0, out, nh * hd, part, slots, BL(0), 0);
   }, 10);

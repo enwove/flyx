@@ -2938,46 +2938,32 @@ void test_inkling2_rel_strata() {
     DevParams* P = params(c.ctx, 0);
     const RelStrata rel{d_btab, c.rel_extent, d_sink, c.nh};
 
-    // 3. Every pair refined (how.least = 100000) == exact attend_rel float64 ref (both MMA and cores scan).
+    // 3. Every pair refined (how.least = 100000) == exact attend_rel float64 ref.
     sc.how = {16, 100000, 16, 0};
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions kopt{};
-      kopt.strata_mma = mma;
-      Launch L = TL;
-      L.opt = &kopt;
-      attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                       q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
-      expect(std::string("rel_strata all-refined ") + (mma ? "mma " : "cores ") + tag,
-             down(d_out, size_t(c.rows) * q_dim), want_exact, 6e-3);
-    }
+    attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                     q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
+    expect("rel_strata all-refined " + tag, down(d_out, size_t(c.rows) * q_dim), want_exact, 6e-3);
 
     // 4. Partial refinement: Gate 4 bit-identity (R=1 vs R=rows) + FP8 hot-cache bit-identity.
     sc.how = {8, 4, 16, 64};
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions kopt{};
-      kopt.strata_mma = mma;
-      Launch L = TL;
-      L.opt = &kopt;
+    {
       attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                       q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                       q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
       Vec multi = down(d_out, size_t(c.rows) * q_dim);
       for (int rr : {0, c.rows - 1}) {
         DevParams* P1 = params(c.ctx + rr, 0);
         float* d_o1 = dev<float>(size_t(q_dim));
         const RelStrata rel1{d_btab + size_t(rr) * c.nh * c.rel_extent, c.rel_extent, d_sink + size_t(rr) * c.nh, c.nh};
         attention_strata(dq_out + size_t(c.ctx + rr) * q_dim, kv, sc, c.nh, c.nkv, c.hd, 1, float(scale), P1,
-                         d_gate + size_t(rr) * q_dim, q_dim, d_o1, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel1);
+                         d_gate + size_t(rr) * q_dim, q_dim, d_o1, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel1);
         Vec got1 = down(d_o1, size_t(q_dim));
         Vec slice(multi.begin() + ptrdiff_t(rr) * q_dim, multi.begin() + ptrdiff_t(rr + 1) * q_dim);
-        expect_bits(std::string("rel_strata R=1 vs multi r=") + std::to_string(rr) + (mma ? " mma " : " cores ") + tag,
-                    got1, slice);
+        expect_bits(std::string("rel_strata R=1 vs multi r=") + std::to_string(rr) + " " + tag, got1, slice);
         cudaFree(P1);
         cudaFree(d_o1);
       }
 
-      if (c.fp8 && mma) {
+      if (c.fp8) {
         KvRef hkv = kv;
         hkv.hot_bits = 7;  // 128 slots per KV head
         hkv.host_from = 0;
@@ -2991,10 +2977,10 @@ void test_inkling2_rel_strata() {
         CK(cuda_copy(hkv.hot_claim, freev.data(), htags * 4, cudaMemcpyHostToDevice));
         // Cold pass (claims & fills hot cache), then warm pass (reads from hot cache).
         attention_strata(dq_out + size_t(c.ctx) * q_dim, hkv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                         q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
         Vec cold = down(d_out, size_t(c.rows) * q_dim);
         attention_strata(dq_out + size_t(c.ctx) * q_dim, hkv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                         q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
         Vec warm = down(d_out, size_t(c.rows) * q_dim);
         expect_bits("rel_strata fp8 hot-cache cold==uncached " + tag, cold, multi);
         expect_bits("rel_strata fp8 hot-cache warm==uncached " + tag, warm, multi);
@@ -3006,32 +2992,22 @@ void test_inkling2_rel_strata() {
     }
 
     // 5. A copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
-    //    refined from the home in page-locked host memory: the copy whole's bits, both scans.
+    //    refined from the home in page-locked host memory: the copy whole's bits.
     {
       KvRef home = kv;
       home.kq = host_mapped(dkq, ncode);
       home.vq = host_mapped(dvq, ncode);
       home.kqs = host_mapped(dkqs, size_t(cap) * c.nkv);
       home.vqs = host_mapped(dvqs, size_t(cap) * c.nkv);
-      for (bool mma : {true, false}) {
-        if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-        KernelOptions kopt{};
-        kopt.strata_mma = mma;
-        Launch L = TL;
-        L.opt = &kopt;
-        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
-        const Vec whole = down(d_out, size_t(c.rows) * q_dim);
-        const int splits = strata_scan_splits(slots, mma);
-        for (int n : {2, 8, 32}) {
-          if (n > splits) continue;
-          const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, splits, n, TL.st);
-          attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
-                           d_gate, q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel, &chunks);
-          expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole" +
-                          (mma ? " mma " : " cores ") + tag,
-                      down(d_out, size_t(c.rows) * q_dim), whole);
-        }
+      attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                       q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
+      const Vec whole = down(d_out, size_t(c.rows) * q_dim);
+      for (int n : {2, 8, 32}) {
+        const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, slots, n, TL.st);
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
+                         d_gate, q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel, &chunks);
+        expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole " + tag,
+                    down(d_out, size_t(c.rows) * q_dim), whole);
       }
       for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
                             static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})

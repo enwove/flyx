@@ -1725,15 +1725,15 @@ flyx_graph_stats graph_stats(Engine* e, Session& s);
 // Strata's copies in host memory read through the copy ring a chunk of the scan's splits at a time
 // (runtime/tiers.cpp copy_chunks, strata_copy_chunks=16): at 21,000 to 29,600 positions in chunks of up to 16,384,
 // two to four a copy, staged ahead by DMA (and by the stage kernel: stage_dma=0), copied on the attention's stream
-// (stage_ahead=0), the float32 scan's 32 splits (strata_scan=cores), in 64 KiB pieces, in chunks of half the ring,
-// plain decoding and each drafter's rows, and two sessions' rounds batched; and whole copies (strata_copy_chunks=1),
-// asked for and as the default chooses (here, where the ring's chunks take no less than whole copies).  Each session
-// decodes, takes an edited prompt that keeps the first 21,000 tokens (a rewind below the positions its round graphs
-// were made for: they are made again), then one that runs on past 29,000 (past their 4,096 positions: made again, at
-// four chunks).  Every one gives the tokens of the same engine with every copy on the GPU, whose scan reads the whole
-// copies; the chunks' rounds hold graphs of more nodes than whole copies' (their scans and copies a chunk: the chunks
-// ran).  And wide lookup rounds (wide=1: a copy staged once for all of a round's rows, flyx_bmodel::wide_round) the
-// tokens of that engine's plain decoding.
+// (stage_ahead=0), in 64 KiB pieces, in chunks of half the ring, plain decoding and each drafter's rows, and two
+// sessions' rounds batched; and whole copies (strata_copy_chunks=1), asked for and as the default chooses (here,
+// where the ring's chunks take no less than whole copies).  Each session decodes, takes an edited prompt that keeps
+// the first 21,000 tokens (a rewind below the positions its round graphs were made for: they are made again), then
+// one that runs on past 29,000 (past their 4,096 positions: made again, at four chunks).  Every one gives the
+// tokens of the same engine with every copy on the GPU, whose scan reads the whole copies; the chunks' rounds hold
+// graphs of more nodes than whole copies' (their scans and copies a chunk: the chunks ran).  And wide lookup rounds
+// (wide=1: a copy staged once for all of a round's rows, flyx_bmodel::wide_round) the tokens of that engine's plain
+// decoding.
 void copy_ring_rounds(const std::string& model, const std::string& backend, const std::vector<int32_t>& seed) {
   if (backend != "cuda") return;
   constexpr int kCtx = 32768, kChunk = 512, kN = 40, kFirst = 24000, kKept = 21000, kLast = 29600;
@@ -1791,27 +1791,24 @@ void copy_ring_rounds(const std::string& model, const std::string& backend, cons
     const char* what;
     bool spec;
     std::string drafter, options;
-    bool own_scan;  // its scan's sums are not the tensor-core scan's: held to the copies on the GPU scanned the same
-    int graphs;     // against whole copies' graphs: 1 more (the chunks ran), 0 the same, -1 not compared
+    int graphs;  // against whole copies' graphs: 1 more (the chunks ran), 0 the same, -1 not compared
   } cases[] = {
-      {"plain decoding", false, "", chunked, false, 1},
-      {"staged by the stage kernel (stage_dma=0)", false, "", chunked + ",stage_dma=0", false, 1},
-      {"copied on the attention's stream (stage_ahead=0)", false, "", chunked + ",stage_ahead=0", false, -1},
-      {"the float32 scan (strata_scan=cores)", false, "", chunked + ",strata_scan=cores", true, -1},
-      {"MTP's rows", true, "mtp", chunked, false, -1},
-      {"the block drafter's rows", true, g_block, chunked, false, -1},
-      {"as the default chooses (whole copies here)", false, "", "", false, 0},
-      {"in pieces of 64 KiB (copy_dma_us=1)", false, "", chunked + ",copy_dma_us=1", false, 1},
-      {"wide chunks (copy_lead=2)", false, "", chunked + ",copy_lead=2", false, -1},
+      {"plain decoding", false, "", chunked, 1},
+      {"staged by the stage kernel (stage_dma=0)", false, "", chunked + ",stage_dma=0", 1},
+      {"copied on the attention's stream (stage_ahead=0)", false, "", chunked + ",stage_ahead=0", -1},
+      {"MTP's rows", true, "mtp", chunked, -1},
+      {"the block drafter's rows", true, g_block, chunked, -1},
+      {"as the default chooses (whole copies here)", false, "", "", 0},
+      {"in pieces of 64 KiB (copy_dma_us=1)", false, "", chunked + ",copy_dma_us=1", 1},
+      {"wide chunks (copy_lead=2)", false, "", chunked + ",copy_lead=2", -1},
   };
   for (const auto& c : cases) {
-    const Run ref = c.own_scan ? three(engine(false, "", c.options, -1).get()) : want;
     auto hosted = engine(c.spec, c.drafter, c.options, 0);
     const int copies = hosted->kv_layout().copy_host;
     const Run got = three(hosted.get());
     const bool held = c.graphs < 0 || (c.graphs > 0 ? got.graphs.held > whole.graphs.held
                                                     : got.graphs.held == whole.graphs.held);
-    check(copies > 0 && ref.tokens.size() == size_t(3 * kN) && got.tokens == ref.tokens && held,
+    check(copies > 0 && got.tokens == want.tokens && held,
           std::string("copy ring, ") + c.what + ": every copy in host memory (" + std::to_string(copies) +
               "), the tokens of the copies on the GPU, graphs holding " + std::to_string(got.graphs.held) +
               " bytes (whole copies' " + std::to_string(whole.graphs.held) + ")");

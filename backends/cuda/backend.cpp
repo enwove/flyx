@@ -960,7 +960,6 @@ const std::vector<OptionSpec>& option_specs() {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
       kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
-      with_candidates(kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"), {"cores"}),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),

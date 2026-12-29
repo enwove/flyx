@@ -1146,7 +1146,6 @@ bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
-  const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
   int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
@@ -1171,8 +1170,8 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
   const int asked = m->opt.strata_copy_chunks;
   if (m->wide_round || asked == 1) return whole();
-  const int chunks = std::min(asked > 0 ? asked : kCopyChunksAuto, splits);
-  s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
+  const int chunks = std::min(asked > 0 ? asked : kCopyChunksAuto, kRoundSplits);
+  s->copy_chunk_positions = copy_chunk_positions(s->cap, kRoundSplits, chunks);
   if (s->copy_chunk_positions >= strata_positions(s->cap)) return whole();
   // Twice as many chunks of a layer as whole copies (pool_finish takes more bytes where the pool holds them anyway);
   // without stage_ahead one, the attention's stream copying each chunk itself.
@@ -1213,8 +1212,7 @@ void flyx_seq::plan_copies(int anchor) {
     const long long part = (long long)ring_layout.positions / m->opt.copy_lead / 32 * 32;
     positions = int(std::max<long long>(positions, std::min<long long>(part, strata_positions(cap))));
   }
-  copy_plan = plan_copy_chunks(cap, strata_scan_splits(flyx::cuda::kRoundSplits, m->opt.kernels.strata_mma),
-                               positions, anchor);
+  copy_plan = plan_copy_chunks(cap, flyx::cuda::kRoundSplits, positions, anchor);
 }
 
 // A chunk at ring position `at` of the four sub-rings (calendar::Layout), addressed by position as the

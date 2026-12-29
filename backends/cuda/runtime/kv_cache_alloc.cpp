@@ -362,7 +362,7 @@ class KvCacheBuilder {
     b_.bits = s_->kv_bits;
     b_.grid = m_->opt.kernels.strata_grid;
     b_.words = kv_storage::hosted_copy_words(strata_words(k_.hd, b_.bits), k_.hd, b_.bits,
-                                             m_->opt.strata_compact && b_.vk && hosted && m_->opt.kernels.strata_mma);
+                                             m_->opt.strata_compact && b_.vk && hosted);
     const size_t codes = size_t(strata_positions(s_->cap)) * k_.nkv * b_.words;  // whole tiles (0071)
     if (b_.vk) {  // with a staging: in the pool the stagings share (homes set by pool_finish)
       b_.q_bytes = codes * sizeof(uint32_t);

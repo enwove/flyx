@@ -2307,20 +2307,15 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   verdict(bounds, "strata pair-count bounds and recent-only eligibility", bounds ? 0.0 : 2.0);
   // Both selectors must return the same ordered pairs: the correction accumulates them in list order.
   // This window covers all pairs in the first row and part of the last row of a multirow pass.
-  for (bool mma : {false, true}) {
-    if (!mma && !kEveryKernel) continue;  // strata_scan=cores
+  {
     StrataScratch recent = sc;
     recent.how = {1 << 20, 0, 2 * (ctx / 2 + 1), ctx / 2 + 1};
-    KernelOptions options;
-    options.strata_mma = mma;
-    Launch launch = TL;
-    launch.opt = &options;
     const size_t counts = size_t(rows) * nkv, pairs = counts * recent.sel_stride, outputs = size_t(rows) * nh * hd;
     auto selected = [&](__half* scores) {
       recent.lse = scores;
       CK(cudaMemset(recent.sel, 0xff, pairs * sizeof(int)));
       attention_strata(dqr, kv, recent, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
-                       launch);
+                       TL);
       std::vector<uint32_t> bits(counts + pairs + outputs);
       CK(cuda_copy(bits.data(), recent.sel_n, counts * sizeof(int), cudaMemcpyDeviceToHost));
       CK(cuda_copy(bits.data() + counts, recent.sel, pairs * sizeof(int), cudaMemcpyDeviceToHost));
@@ -2329,8 +2324,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     };
     const auto generic = selected(sc.lse);
     const bool same = recent.how.recent_only() && selected(nullptr) == generic;
-    verdict(same, std::string("strata recent pairs and output bits, ") + (mma ? "MMA " : "cores ") + tag,
-            same ? 0.0 : 2.0);
+    verdict(same, "strata recent pairs and output bits " + tag, same ? 0.0 : 2.0);
   }
   {  // a row alone: the same bits
     StrataScratch one;
@@ -2354,34 +2348,24 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     home.kqs = host_mapped(dkqs, size_t(cap) * nkv);
     home.vqs = host_mapped(dvqs, size_t(cap) * nkv);
     const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions options;
-      options.strata_mma = mma;
-      Launch launch = TL;
-      launch.opt = &options;
-      auto run = [&](const KvRef& at, const StrataChunks* chunks) {
-        CK(cudaMemset(part, 0, np * sizeof(float)));
-        CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
-        attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
-                         launch, 0, nullptr, nullptr, {}, chunks);
-        std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
-        CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
-        return bits;
-      };
-      const auto whole = run(kv, nullptr);
-      const int splits = strata_scan_splits(slots, mma);
-      bool same = true;
-      for (int n : {1, 2, 8, 64}) {
-        if (n > splits) continue;
-        const StrataChunks chunks = chunked_copy(kv, nkv, cap, stored_words, ctx, rows, splits, n, TL.st);
-        same = same && run(home, &chunks) == whole;
-      }
-      verdict(same, std::string("strata, a copy in chunks of 1 to 64 splits: the same bits, ") +
-                        (mma ? "MMA " : "cores ") + tag, same ? 0.0 : 2.0);
+    auto run = [&](const KvRef& at, const StrataChunks* chunks) {
+      CK(cudaMemset(part, 0, np * sizeof(float)));
+      CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
+      attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
+                       TL, 0, nullptr, nullptr, {}, chunks);
+      std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
+      CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      return bits;
+    };
+    const auto whole = run(kv, nullptr);
+    bool same = true;
+    for (int n : {1, 2, 8, 64}) {
+      const StrataChunks chunks = chunked_copy(kv, nkv, cap, stored_words, ctx, rows, slots, n, TL.st);
+      same = same && run(home, &chunks) == whole;
     }
+    verdict(same, "strata, a copy in chunks of 1 to 64 splits: the same bits " + tag, same ? 0.0 : 2.0);
     for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
                           static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
       CK(cudaFreeHost(const_cast<void*>(h)));
