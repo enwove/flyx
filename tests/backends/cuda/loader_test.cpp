@@ -1713,7 +1713,7 @@ void nvfp4_cache_shapes_and_refusals() {
       mex.states.kv = {m.states.kv[0]};
       require(supported(&mex, a, &why), ("NVFP4 on QSA with exact host store accepted: " + why).c_str());
     }
-    for (int bad_store : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
+    for (int bad_store : {kQsaStoreQ4_0, kQsaStoreK8V4}) {
       BackendOptions bad_opt;
       bad_opt.qsa_host_store = bad_store;
       flyx_bmodel mbad(bad_opt);
@@ -1781,8 +1781,7 @@ void nvfp4_cache_shapes_and_refusals() {
     require(api->qsa_host_bytes_per_position(&d, &oo, &bytes_fp8) == 0 && bytes_fp8 == 10400,
             ("FP8 QSA host bytes/pos (auto): got " + std::to_string(bytes_fp8)).c_str());
     oo.kv_format = int32_t(kv_storage::KvFormat::nvfp4);
-    for (const char* bad : {"qsa_host=1,qsa_host_store=q4_0", "qsa_host=1,qsa_host_store=k8v4",
-                            "qsa_host=1,qsa_host_store=sym4", "qsa_host=1,qsa_host_store=nvfp4"}) {
+    for (const char* bad : {"qsa_host=1,qsa_host_store=q4_0", "qsa_host=1,qsa_host_store=k8v4"}) {
       oo.options = bad;
       uint64_t dummy = 0;
       require(api->qsa_host_bytes_per_position(&d, &oo, &dummy) != 0 &&

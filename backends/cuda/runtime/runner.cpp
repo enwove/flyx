@@ -3577,7 +3577,7 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
           mix(uint64_t(b.ring) << 32 | 75);  // a DFlash2 drafter's context ring: saved as its slots are
         }
         if (k.sparse) {
-          // Legacy emulated stores shared the untagged exact payload. Tag exact QSA as well so it cannot load them.
+          // What host memory holds of the layer: exact rows, or a packed store's and its exact window.
           const int store = b.qsa_host() ? b.qsa.host_store : 0;
           mix(0x515350ull);
           mix(uint64_t(store));

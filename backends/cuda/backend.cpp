@@ -1206,13 +1206,13 @@ const std::vector<OptionSpec>& option_specs() {
            o->qsa_host_store = kQsaStoreExact;
            return true;
          }
-         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
-         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2], names[3], names[4]}, err)) return false;
+         static const char* names[] = {"exact", "q4_0", "k8v4"};
+         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2]}, err)) return false;
          o->qsa_host_store = int(std::find(std::begin(names), std::end(names), val) - std::begin(names));
          return true;
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+         static const char* names[] = {"exact", "q4_0", "k8v4"};
          if (o.qsa_host_store == def.qsa_host_store) return "";
          return std::string("qsa_host_store=") +
                 (o.qsa_host_store == kQsaStoreAuto ? "auto" : names[o.qsa_host_store]);

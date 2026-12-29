@@ -417,7 +417,7 @@ struct BackendOptions {
   int qsa_stage = -1;  // qsa_stage=auto|0|1: stage QSA layers' host K/V on the device during wide prefill passes
   bool qsa_stats = false;
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
-  int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto: qsa_store_resolve)
+  int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|q4_0|k8v4 (auto: qsa_store_resolve)
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
   std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's plan_cache reads; none here
 };

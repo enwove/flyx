@@ -670,7 +670,7 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 }
 
 // cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
-//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
+//   [store=exact|q4_0|k8v4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
 //   [union=auto|off|f16|e4m3] [q8=1]:
 // QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
 // decode_tc: qsa_selected_attention's decode_tc_parts for a round's attention (-1 the backend's choice, 0 the float32
@@ -699,10 +699,8 @@ void bench_qsa(int argc, char** argv) {
     else if (arg == "stages=1") stages = true;
     else if (arg == "host=1") use_host = true;
     else if (arg == "store=exact") store = 0;
-    else if (arg == "store=sym4") store = kQsaStoreSym4, use_host = true;
     else if (arg == "store=q4_0") store = kQsaStoreQ4_0, use_host = true;
     else if (arg == "store=k8v4") store = kQsaStoreK8V4, use_host = true;
-    else if (arg == "store=nvfp4") store = kQsaStoreNvfp4, use_host = true;
     else if (arg.rfind("slots=", 0) == 0) slots_opt = std::atoi(arg.c_str() + 6), use_host = true;
     else if (arg.rfind("nh=", 0) == 0) nh = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
@@ -727,7 +725,7 @@ void bench_qsa(int argc, char** argv) {
   float* out = mem.alloc<float>(size_t(max_rows) * nh * hd);
   DevParams* P = mem.alloc<DevParams>(1);
   const char* pnames[3] = {"fp32", "fp16", "fp8"};
-  const char* snames[5] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+  const char* snames[3] = {"exact", "q4_0", "k8v4"};
   const size_t kv_bytes = size_t(2) * nkv * hd * (kv_fp8 ? 1 : 2) + (kv_fp8 ? size_t(2) * nkv * 4 : 0);
   const size_t grp_bytes = prec == kIndexFp32 ? size_t(dim) * 4
                            : prec == kIndexFp16 ? size_t(dim) * 2

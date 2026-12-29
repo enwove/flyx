@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +16,6 @@
 #include <string_view>
 #include <vector>
 
-#include "backends/common/snapshot_format.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
@@ -2323,18 +2321,18 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   }
   {
     auto rounded = opt, exact = opt;
-    rounded.backend_options += ",qsa_host=1,qsa_host_store=sym4,index_prec=fp32";
+    rounded.backend_options += ",qsa_host=1,qsa_host_store=q4_0,index_prec=fp32";
     exact.backend_options += ",qsa_host=1,qsa_host_store=exact,index_prec=fp32";
     rounded.kv_method = exact.kv_method = "exact";
     const std::string fixture = dir + "/qwen4_qsa_snapshot.gguf";
-    Engine emulated, unrounded;
-    load_or_throw(emulated, fixture, rounded, "QSA snapshot: emulated rounding");
+    Engine packed, unrounded;
+    load_or_throw(packed, fixture, rounded, "QSA snapshot: packed host store");
     load_or_throw(unrounded, fixture, exact, "QSA snapshot: exact host store");
-    Session from(&emulated), to(&unrounded);
+    Session from(&packed), to(&unrounded);
     std::string err;
     require(from.init(&err) && to.init(&err), err);
-    run_generate(emulated, from, make_text_req(prompt, 1, false));
-    const auto* api = emulated.api();
+    run_generate(packed, from, make_text_req(prompt, 1, false));
+    const auto* api = packed.api();
     const int at = api->checkpoint(from.seq(), 0);
     uint64_t bytes = 0;
     require(at > 0 && api->snapshot_bytes(from.seq(), 0, 0, &bytes) == 0, api->last_error());
@@ -2343,25 +2341,17 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
     require(api->snapshot_save(from.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
     check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
-          "an exact hosted QSA sequence refuses a snapshot from an emulated rounded store");
+          "an exact hosted QSA sequence refuses a snapshot from a packed store");
 
-    Session same(&emulated);
+    Session same(&packed);
     require(same.init(&err) && api->snapshot_load(same.seq(), &pieces, bytes, 0) == at,
-            "the sym4 snapshot loads with the same exact window");
+            "the q4_0 snapshot loads with the same exact window");
     Engine wide_window;
     load_or_throw(wide_window, dir + "/qwen4_qsa_window24.gguf", rounded, "QSA: 24-position exact window");
     Session destination(&wide_window);
     require(destination.init(&err), err);
     check(api->snapshot_load(destination.seq(), &pieces, bytes, 0) < 0,
-          "sym4 snapshots with exact windows of 8 and 24 are incompatible");
-
-    // f9098dec used the same binary16 payload for sym4 and exact. Its layout hash for this fixture omitted
-    // both store tags. The final mix records the position to which exact attention applied.
-    uint64_t legacy = 0x4a3fdddb731445d6ull;
-    flyx::backends::fnv1a64_mix(&legacy, (0x5357ull << 48) | uint64_t(at));
-    std::memcpy(blob.data() + offsetof(flyx::backends::SnapshotHeader, layout), &legacy, sizeof legacy);
-    check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
-          "an exact hosted QSA sequence refuses an untagged legacy sym4 snapshot");
+          "q4_0 snapshots with exact windows of 8 and 24 are incompatible");
 
     const flyx_seq_layout at_sink{12, INT32_MAX, FLYX_KV_READ_ALL};
     auto host_at_sink = [&](const char* options) {
@@ -2369,7 +2359,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
       sizing.max_ctx = at_sink.max_ctx;
       sizing.options = options;
       flyx_bmodel* model = nullptr;
-      require(api->open(&emulated.model().desc(), &sizing, &model) == 0, api->last_error());
+      require(api->open(&packed.model().desc(), &sizing, &model) == 0, api->last_error());
       const std::unique_ptr<flyx_bmodel, decltype(api->close)> cleanup(model, api->close);
       flyx_seq_size size{};
       require(api->seq_size(model, &at_sink, &size) == 0, api->last_error());
@@ -4335,7 +4325,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
 // - CUDA hosted QSA NVFP4: qsa_host=0 vs qsa_host=1 (auto, exact, small window, spill slots=2) vs qsa_stage=1 give
 //   bit-identical tokens across 300 decode rounds, byte-for-byte identical cross-placement snapshots (full + delta),
 //   checkpoint restore, rewind, chunk-split invariance (32 vs 64), wide=1 rounds, decode workspace release, and
-//   explicit refusal of non-exact qsa_host_store (q4_0, k8v4, sym4, nvfp4).
+//   explicit refusal of non-exact qsa_host_store (q4_0, k8v4).
 void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fused) {
   auto trace_logits = [&](const std::string& path, const std::string& be, bool is_fused, int kv,
                           const std::vector<int32_t>& prompt, const std::string& extra_opt = "") {
@@ -4443,7 +4433,7 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
 
   // Explicit refusal of non-exact qsa_host_store under --kv nvfp4.
   const std::string moe = dir + "/qwen4_moe.gguf";
-  for (const char* bad_store : {"q4_0", "k8v4", "sym4", "nvfp4"}) {
+  for (const char* bad_store : {"q4_0", "k8v4"}) {
     EngineOptions eo = base_opts("cuda", fused);
     eo.kv = FLYX_KV_NVFP4;
     eo.max_ctx = 512;

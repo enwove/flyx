@@ -2580,7 +2580,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // A QSA layer's K/V in host memory: the positions before a pass are there before its rows take their ring cells
   // (a round's rows before a prompt pass among them); a prompt pass's rows, final once written, go there after, by
   // copies on the session's copy stream (beside the pass's work; joined when the pass ends, prefill_ex).  With
-  // qsa_host_store, the ring and host store stay exact while qsa_prepare rounds fetched groups for [sink, q - W).
+  // a packed qsa_host_store the ring stays exact: host memory and the groups qsa_prepare fetches for [sink, q - W) are
+  // rounded.
   const QsaCache* qsa = kb.qsa_host() ? &kb.qsa : nullptr;
   const bool qsa_copies = qsa && !ps.round && s->qsa_side.st;
   // In a multi-sub-pass layer-major prefill (ps.sub > 0), sub-pass j - 1 dispatched async encode/D2H for this same
@@ -2711,7 +2712,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                              prefill_tc, s->index_select_scratch, qsa_L, tiling.score_tile);
         s->qsa_stage_wait(st);
         if (stage_hi > s->position)
-          qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, true, st);
+          qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, st);
         qsa_selected_attention(ix, selected, rv.b.qbuf, kv, nh, nkv, hd, a.gate ? rv.b.proj + a.gate_off() : nullptr,
                                rv.ld_proj, rv.b.act, 0, R, P, nullptr, st, rv.b.part, max_splits, prefill_tc,
                                s->m->qsa_stage_map, s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8, R);

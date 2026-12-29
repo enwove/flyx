@@ -1439,7 +1439,6 @@ void flyx_seq::qsa_stage_copy(size_t item) {
   to.k = static_cast<uint8_t*>(dst.k), to.v = static_cast<uint8_t*>(dst.v), to.ks = dst.ks, to.vs = dst.vs;
   to.row = c.row, to.nkv = c.nkv, to.origin = c.sink;
   qsa_staged_bytes += copy_rows(to, paged::qsa_exact_home(c), c.sink, position, cudaMemcpyHostToDevice, on);
-  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, on);
   ++qsa_staged_passes;
 }
 
@@ -1487,8 +1486,7 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
                                           lanes);
       };
       reload_rows(std::min(reload, c.sink), std::min(c.sink, pos));
-      const int reload_w = std::max(c.ring_window(1), c.exact_window);
-      reload_rows(std::max(c.sink, pos - reload_w), pos);  // the window the next pass reads
+      reload_rows(std::max(c.sink, pos - c.ring_window(1)), pos);  // the window the next pass reads
     }
   }
 }
