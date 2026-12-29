@@ -415,6 +415,28 @@ void like_rounds_are_compared() {
         "no round in common: the prices alone say which is faster");
 }
 
+void moves_do_not_change_the_ranking() {
+  // Only two layouts timed each count of sessions. Compared in pairs, 1 beats 0 alone,
+  // 2 beats 1 with three sessions and 0 beats 2 with two. Moving must not change the evidence.
+  const auto layouts = plain_layouts({4.0, 4.0, 4.0}, 1.0);
+  const TimedKind alone{}, pair{.sessions = 2}, three{.sessions = 3};
+  std::vector<LayoutTimes::Known> known(3);
+  known[0].times = {{alone, one_token(200, 1200)}, {pair, one_token(100, 200)}};
+  known[1].times = {{alone, one_token(200, 600)}, {three, one_token(50, 300)}};
+  known[2].times = {{pair, one_token(100, 400)}, {three, one_token(50, 150)}};
+  const MixByKind mix = later(one_token(100));
+  for (int here = 0; here < 3; ++here) {
+    LayoutTimes times(known, here);
+    std::vector<LayoutRental> rentals(3);
+    const LayoutChoice c = weigh_prepared_layouts(layouts, here, 0.0, {.mix = mix, .recent = mix},
+                                                  plain_rounds(), &times, &rentals);
+    // Even when staying, c.to names the fastest alternative.
+    check(here == 1 ? c.timing == MoveTiming::stay && c.rate > c.other
+                    : c.timing == MoveTiming::now && c.to == 1,
+          "the same timings favor the same layout from " + std::to_string(here));
+  }
+}
+
 void kept_rounds_outlive_the_prices() {
   // The same rounds timed, the layouts prepared again for two sessions at prices that rank them the other way.
   const RoundsTimed first{{TimedKind{}, one_token(100.0, 600.0)}}, second{{TimedKind{}, one_token(100.0, 900.0)}};
@@ -707,6 +729,7 @@ int main() {
   rounds_that_verified_nothing();
   timed_rounds_rate_their_layout();
   like_rounds_are_compared();
+  moves_do_not_change_the_ranking();
   kept_rounds_outlive_the_prices();
   a_small_lead_moves_nothing();
   a_cold_first_reply_moves_nothing();

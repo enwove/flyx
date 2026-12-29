@@ -378,9 +378,12 @@ is not timed; it counts for what decoding does, and neither pays for a trial nor
 prepared layout the rounds timed in it, by the sessions then decoding and by the kind of round (`plan::TimedKind`: one of
 a reply's first 16 tokens, whose rounds read back what its prompt's passes displaced, or a later one), those among about
 the last 16384 timed in any layout. The prices miss what the planner does not model, and much of that is the machine's,
-the count of sessions' or the kind of round's, alike in every layout. Two layouts are therefore compared
-by the rounds both have timed: each is rated at its prices, times how far off the entered layout's prices are, times how
-much further off its own are than those on the rounds the two share. Each kind of round has its own two factors, by the
+the count of sessions' or the kind of round's, alike in every layout. Comparing each candidate with the current layout
+can lead to a cycle when different pairs have timed different rounds. The planner uses one reference for all candidates.
+For each pair it sums the smaller of their two priced times for each kind and session count they both timed. The layout
+with the largest sum across its pairs is the reference. Each layout's prices are multiplied by the reference's timing
+error factor and by its own error relative to the reference on shared rounds. The planner scales all rates together
+to match the entered layout's measured rate before pricing a move. Each kind of round has its own two factors, by the
 rounds behind them: 32 more of the kind count as if they had been as far off as the rounds of both kinds together, so
 that one slow round does not say what its kind costs. Where the layouts share none the prices alone compare them, so a
 slow or cold reply moves nothing. A lead of less than 3% (`plan::kUntriedLead`) is not told from none, and

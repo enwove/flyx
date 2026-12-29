@@ -877,9 +877,9 @@ inline constexpr double kTrialReplies = 2.0;
 
 // What the rounds of each kind took in a load's prepared layouts, which their prices (rounds_ms) are corrected by.
 // Prices are the planner's model of a round; what they miss is partly the machine's, the kind's of round and the
-// count's of sessions, for every layout alike, and partly the layout's own.  Two layouts are therefore compared by the
-// rounds both have timed (TimedKind): how much further off its prices the one was for them than the other.  Of two that
-// share none, the prices alone say which is faster.  A round tells less the more were timed since, in any layout: what
+// count's of sessions, for every layout alike, and partly the layout's own.  Each layout is compared with one common
+// reference by the rounds both have timed (TimedKind). A move alone therefore never changes the ranking. Where none
+// are shared, only the prices tell them apart. A round tells less the more were timed since, in any layout: what
 // a trial times then outweighs what an earlier one did under other text.
 //
 // Prices can rank two layouts wrongly, so none is ruled out for good: what is not known of a layout counts as a small

@@ -2048,29 +2048,49 @@ double kind_factor(Off kind, const Off& all, double round_ms) {
   kind.add({.took_ms = all.factor(), .priced_ms = 1.0}, kFirstTimesRounds * round_ms);
   return kind.factor();
 }
-// The tokens a millisecond each layout decodes `mix` at: its prices of a kind of round times how far off the entered
-// one's were for it, and how much further off its own were than those on the rounds both have timed (kind_factor).  With
-// none in common the prices alone compare them.
+// Pairwise comparisons can form a cycle when each pair timed different rounds. Use one reference for the whole
+// ranking, independent of which layout is entered. Favor the most shared evidence, in the same units as kind_factor.
+using TimedPrices = std::map<TimedKind, Off>;
+size_t timing_reference(const std::vector<TimedPrices>& off) {
+  size_t best = 0;
+  double most = -1.0;
+  for (size_t i = 0; i < off.size(); ++i) {
+    double shared = 0.0;
+    for (const auto& [key, t] : off[i]) {
+      for (size_t j = 0; j < off.size(); ++j) {
+        if (i == j) continue;
+        const auto other = off[j].find(key);
+        if (other != off[j].end()) shared += std::min(t.priced_ms, other->second.priced_ms);
+      }
+    }
+    if (shared > most) best = i, most = shared;
+  }
+  return best;
+}
+
+// The tokens a millisecond each layout decodes `mix` at. Compare like rounds with the reference, then put the
+// rates on the entered layout's clock so the time saved can be compared with the time a move costs.
 std::vector<double> rates_by_times(const std::vector<PreparedLayout>& layouts, int here, const LayoutRounds& rounds,
                                    const MixByKind& mix, const LayoutTimes& times) {
-  std::vector<std::map<TimedKind, Off>> off(layouts.size());
+  std::vector<TimedPrices> off(layouts.size());
   for (size_t i = 0; i < layouts.size(); ++i)
     for (const auto& [key, t] : times.known(int(i)).times)
       off[i][key] = {.took_ms = t.ms, .priced_ms = layout_rounds_ms(layouts[i], rounds, t)};
+  const size_t ref = timing_reference(off);
   std::array<Off, kRoundKinds> own;
   Off all;
-  for (const auto& [key, t] : off[size_t(here)]) own[size_t(key.kind)].add(t), all.add(t);
+  for (const auto& [key, t] : off[ref]) own[size_t(key.kind)].add(t), all.add(t);
   const auto round_ms = [&](size_t i, size_t k) {
     return layout_rounds_ms(layouts[i], rounds, mix[k]) / round_count(mix[k]);
   };
   const double tokens = whole_mix(mix).tokens;
   std::vector<double> rates;
   for (size_t i = 0; i < layouts.size(); ++i) {
-    std::array<Off, kRoundKinds> more;  // took: layout i's factor, priced: the entered one's, on the rounds of both
+    std::array<Off, kRoundKinds> more;  // took: layout i's factor, priced: the reference's, on the rounds of both
     Off any;
     for (const auto& [key, t] : off[i]) {
-      const auto same = off[size_t(here)].find(key);
-      if (same == off[size_t(here)].end()) continue;
+      const auto same = off[ref].find(key);
+      if (same == off[ref].end()) continue;
       const Off both{.took_ms = t.factor(), .priced_ms = same->second.factor()};
       const double weight = std::min(t.priced_ms, same->second.priced_ms);
       more[size_t(key.kind)].add(both, weight);
@@ -2079,10 +2099,24 @@ std::vector<double> rates_by_times(const std::vector<PreparedLayout>& layouts, i
     double ms = 0.0;
     for (size_t k = 0; k < kRoundKinds; ++k) {
       if (!(round_count(mix[k]) > 0.0)) continue;
-      ms += layout_rounds_ms(layouts[i], rounds, mix[k]) * kind_factor(own[k], all, round_ms(size_t(here), k)) *
+      ms += layout_rounds_ms(layouts[i], rounds, mix[k]) * kind_factor(own[k], all, round_ms(ref, k)) *
             kind_factor(more[k], any, round_ms(i, k));
     }
     rates.push_back(ms > 0.0 ? tokens / ms : 0.0);
+  }
+  const size_t entered = size_t(here);
+  if (ref != entered && rates[entered] > 0.0 && !off[entered].empty()) {
+    std::array<Off, kRoundKinds> local;
+    Off total;
+    for (const auto& [key, t] : off[entered]) local[size_t(key.kind)].add(t), total.add(t);
+    double ms = 0.0;
+    for (size_t k = 0; k < kRoundKinds; ++k)
+      if (round_count(mix[k]) > 0.0)
+        ms += layout_rounds_ms(layouts[entered], rounds, mix[k]) * kind_factor(local[k], total, round_ms(entered, k));
+    if (ms > 0.0) {
+      const double scale = (tokens / ms) / rates[entered];
+      for (double& rate : rates) rate *= scale;
+    }
   }
   return rates;
 }
