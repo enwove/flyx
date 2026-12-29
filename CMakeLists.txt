@@ -393,7 +393,9 @@ add_library(flyx_cli_objects OBJECT
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/score.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
-    apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
+    apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp apps/flyx-server/library_routes.cpp
+    apps/flyx-server/hub_routes.cpp apps/flyx-server/desktop_routes.cpp apps/flyx-server/model_library.cpp
+    apps/flyx-server/table_parts.cpp
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp)
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})

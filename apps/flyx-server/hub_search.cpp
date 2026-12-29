@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "apps/flyx-server/hub_search.h"
 
+#include <exception>
 #include <future>
 #include <optional>
 #include <set>
@@ -61,6 +62,23 @@ std::string cursor_of(const Places& p) {
   return j.dump();
 }
 
+// Where browsing goes on from: the Hub's cursor of a batch, and how many of its matching repositories were shown.
+struct BatchPlace {
+  std::string batch;
+  size_t shown = 0;
+};
+
+BatchPlace batch_place_of(const std::string& cursor) {
+  const size_t colon = cursor.find(':');
+  if (colon == std::string::npos) return {cursor};
+  BatchPlace p{cursor.substr(colon + 1)};
+  try {
+    p.shown = std::stoull(cursor.substr(0, colon));
+  } catch (const std::exception&) {
+  }
+  return p;
+}
+
 }  // namespace
 
 std::string repo_key(std::string_view id) { return ascii_lower(id); }
@@ -119,6 +137,30 @@ std::string cursor_excluding(const std::string& next_cursor, const std::string& 
   if (next_cursor.empty() || id.empty() || !places_of(next_cursor, &p, &err, &ours) || !ours) return next_cursor;
   p.excluded = id;
   return cursor_of(p);
+}
+
+bool browse_page(const HubSearchFn& search, const std::set<std::string>& architectures, const std::string& sort,
+                 int limit, const std::string& cursor, std::vector<hub::Found>* out, std::string* next_cursor,
+                 std::string* err, hub::HubOutcome* outcome) {
+  constexpr int kMaxBatches = 4, kBatch = 100;
+  BatchPlace at = batch_place_of(cursor);
+  for (int step = 0; step < kMaxBatches && int(out->size()) < limit; ++step) {
+    std::vector<hub::Found> batch;
+    std::string after;
+    if (!search("", sort, kBatch, &batch, err, at.batch, &after, /*gguf_only=*/true, outcome)) return !out->empty();
+    std::erase_if(batch, [&](const hub::Found& f) { return architectures.count(f.architecture) == 0; });
+    size_t i = at.shown;
+    for (; i < batch.size() && int(out->size()) < limit; ++i) out->push_back(std::move(batch[i]));
+    if (int(out->size()) >= limit) {
+      if (i < batch.size()) *next_cursor = std::to_string(i) + ":" + at.batch;
+      else if (!after.empty()) *next_cursor = "0:" + after;
+      break;
+    }
+    at = {after};
+    if (after.empty()) break;
+    if (step + 1 == kMaxBatches) *next_cursor = "0:" + after;
+  }
+  return true;
 }
 
 }  // namespace flyx::server

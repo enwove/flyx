@@ -1,12 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// GET /v1/hub/search's pages for a query: the Hub's repositories holding GGUF files whose names match it, and beside
-// them the drafters it matches whose files are safetensors (filter=gguf leaves those out).  A drafter is known by what
-// the Hub says of it (hub::Found::is_drafter: a GGUF of architecture dflash, or a config architecture
-// hub::drafter_kind_of reads), never by the query's words, so a drafter family the Hub module learns needs nothing
-// here.  The two are two streams of the Hub's results paged together: a page takes the next page of each, and its
-// cursor resumes both.
+// GET /v1/hub/search's pages, without a query (browse_page) and for one (search_page).
 //
-// What a page is, and is not: each stream gives up to `limit` rows in the Hub's order for `sort`; the page is the
+// For a query: the Hub's repositories holding GGUF files whose names match it, and beside them the drafters it matches
+// whose files are safetensors (filter=gguf leaves those out).  A drafter is known by what the Hub says of it
+// (hub::Found::is_drafter: a GGUF of architecture dflash, or a config architecture hub::drafter_kind_of reads), never
+// by the query's words, so a drafter family the Hub module learns needs nothing here.  The two are two streams of the
+// Hub's results paged together: a page takes the next page of each, and its cursor resumes both.
+//
+// What such a page is, and is not: each stream gives up to `limit` rows in the Hub's order for `sort`; the page is the
 // GGUF stream's rows, then the drafter stream's, so it holds up to twice `limit` (and one more where a first page adds
 // an exact name's repository) and is not one list sorted across the two.  Each repository is on a page once, and an
 // exact name's repository shown on a first page is on no page after it.  The paging keeps no other state: where the
@@ -15,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -39,6 +41,15 @@ using HubSearchFn = std::function<bool(const std::string& query, const std::stri
 bool search_page(const HubSearchFn& search, const std::string& query, const std::string& sort, int limit,
                  const std::string& cursor, std::vector<hub::Found>* out, std::string* next_cursor, std::string* err,
                  hub::HubOutcome* outcome);
+
+// One page without a query: the Hub's GGUF repositories of the `architectures` asked for, in its order for `sort`, up
+// to `limit` of them out of at most four batches of the Hub's.  A cursor is "<skip>:<the Hub's cursor>", the batch to
+// go on from and how many of its matching repositories a page showed already, so that none is left out or shown twice;
+// other text is the Hub's own cursor.  An error from the Hub fails the page where nothing was found before it, and
+// ends it otherwise, what it found standing.
+bool browse_page(const HubSearchFn& search, const std::set<std::string>& architectures, const std::string& sort,
+                 int limit, const std::string& cursor, std::vector<hub::Found>* out, std::string* next_cursor,
+                 std::string* err, hub::HubOutcome* outcome);
 
 // A repository's identity on the Hub, which resolves an ID in any case of its letters: ASCII lower case.  An exact
 // lookup keeps the spelling typed while a search gives the Hub's own, so pages compare, and leave out, by this.

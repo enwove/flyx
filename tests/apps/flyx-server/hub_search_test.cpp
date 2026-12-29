@@ -3,6 +3,7 @@
 // repositories with GGUF files, and all of them with their configs): every page the next of each, the safetensors
 // drafters among the second beside the first's repositories whatever words the query has, each repository once, the
 // pages walked by their cursors to the end of both, a drafter stream the Hub does not answer leaving the GGUF one.
+// And its pages without a query: the repositories of the architectures asked for, picked out of the Hub's batches.
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -70,6 +71,61 @@ std::string joined(const std::vector<std::string>& v) {
   std::string s;
   for (const std::string& x : v) s += (s.empty() ? "" : ", ") + x;
   return s;
+}
+
+// Without a query: five batches of the Hub's, the repositories of the architectures asked for among them.
+void browse() {
+  StandIn hub;
+  hub.gguf = {{"", {{repo("a/1", "qwen35"), repo("a/2", "llama"), repo("a/3", "qwen35"), repo("a/4", "gemma4")}, "b2"}},
+              {"b2", {{repo("a/5", "llama")}, "b3:x"}},
+              {"b3:x", {{repo("a/6", "gemma4"), repo("a/7", "qwen35")}, "b4"}},
+              {"b4", {{repo("a/8", "llama")}, "b5"}},
+              {"b5", {{repo("a/9", "qwen35")}, ""}}};
+  const std::set<std::string> both = {"qwen35", "gemma4"};
+  std::vector<Found> found;
+  std::string next, err;
+  flyx::hub::HubOutcome outcome;
+  const auto page = [&](const std::set<std::string>& architectures, int limit, std::string cursor) {
+    found.clear(), next.clear(), err.clear(), hub.asked.clear(), outcome = {};
+    return flyx::server::browse_page(hub.fn(), architectures, "trending", limit, cursor, &found, &next, &err, &outcome);
+  };
+  std::vector<std::string> walked, cursors;
+  bool ok = true;
+  for (std::string cursor; ok && cursors.size() < 10; cursor = next) {
+    ok = page(both, 2, cursor) && found.size() <= 2;
+    for (const std::string& id : ids(found)) walked.push_back(id);
+    cursors.push_back(next);
+    if (next.empty()) break;
+  }
+  check(ok && walked == std::vector<std::string>{"a/1", "a/3", "a/4", "a/6", "a/7", "a/9"},
+        "browsing: each repository of the architectures once, in the Hub's order: " + joined(walked));
+  check(cursors == std::vector<std::string>{"2:", "1:b3:x", ""},
+        "a cursor is the batch to go on from and how many of its repositories were shown: " + joined(cursors));
+  check(hub.limit == 100 && hub.query.empty() &&
+            hub.asked == std::vector<std::string>{"gguf:b3:x", "gguf:b4", "gguf:b5"},
+        "whole batches asked for, of the GGUF repositories: " + joined(hub.asked));
+
+  ok = page({"gemma4"}, 20, "");
+  check(ok && ids(found) == std::vector<std::string>{"a/4", "a/6"} && next == "0:b5" && hub.asked.size() == 4,
+        "a page asks for four batches at most, and the next goes on after them: " + next);
+  ok = page({"gemma4"}, 20, next);
+  check(ok && found.empty() && next.empty(), "the last batch without a match: an empty page, and no other after it");
+
+  ok = page(both, 1, "b3:x");
+  check(!ok && hub.asked == std::vector<std::string>{"gguf:x"},
+        "a cursor's text up to its first colon is the count, no part of the Hub's cursor: " + joined(hub.asked));
+  ok = page(both, 1, "b4");
+  check(ok && ids(found) == std::vector<std::string>{"a/9"} && next.empty() && hub.asked.front() == "gguf:b4",
+        "one without a colon is the Hub's own");
+
+  hub.gguf.erase("b2");  // the Hub fails after the first batch
+  ok = page(both, 20, "");
+  check(ok && ids(found) == std::vector<std::string>{"a/1", "a/3", "a/4"} && next.empty(),
+        "a later batch unanswered ends the page, what it found standing");
+  hub.gguf_fails = true;
+  ok = page(both, 20, "");
+  check(!ok && found.empty() && outcome.error == flyx::hub::HubError::kRateLimited && outcome.retry_after == "30",
+        "the first unanswered fails it with the Hub's error: " + err);
 }
 
 }  // namespace
@@ -167,7 +223,7 @@ int main() {
             hub.asked == std::vector<std::string>{R"(gguf:{"page":2})"},
         "an object that is not this search's cursor goes to the GGUF stream as it is (" + joined(hub.asked) + ")");
 
-  // An exact name's repository a first page showed (manage.cpp's lookup) on no page after it, whichever stream
+  // An exact name's repository a first page showed (hub_routes.cpp's lookup) on no page after it, whichever stream
   // lists it there, the exclusion carried to the end.
   ok = flyx::server::search_page(hub.fn(), "acme model", "trending", 20, "", &found, &next, &err, nullptr);
   next = flyx::server::cursor_excluding(next, "acme/Model-Q8-GGUF");
@@ -213,5 +269,6 @@ int main() {
   ok = flyx::server::search_page(hub.fn(), "acme model", "trending", 20, "", &found, &next, &err, nullptr);
   check(ok && ids(found) == std::vector<std::string>{"acme/Model-EAGLE4"} && !next.empty(),
         "no GGUF match: the safetensors drafters still found, and the drafter stream goes on");
+  browse();
   return flyx::test::finish("hub_search_test");
 }
