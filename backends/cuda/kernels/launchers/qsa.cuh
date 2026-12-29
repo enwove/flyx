@@ -118,15 +118,10 @@ struct SparseIndex {
 // read in the ring (`window`, when set, at most that many: an ablation).  trace (qsa_trace, null: none): per tile its
 // first row's position and selected groups, trace_cap tiles round.
 // QSA host store modes: auto (-1, resolves by qsa_store_resolve: q4_0 over a binary16 cache, exact over an FP8 or
-// NVFP4 one), exact (0), sym4 (1, emulated: 32 values a scale, amax/7), q4_0 (2, packed: WHT + ggml Q4_0, 18 B per 32
-// vals), k8v4 (3, packed: K native FP8 when kv_fp8 else INT8 64-val blocks, V packed WHT + Q4_0), nvfp4 (4, emulated:
-// E2M1 codes, E4M3 scale per 16, K transformed).  The transform and formats follow Basalt's kv_q4 / kv_q8 / kv_fp4
+// NVFP4 one), exact (0), and the packed ones: q4_0 (1: WHT + ggml Q4_0, 18 B per 32 vals), k8v4 (2: K native FP8 when
+// kv_fp8 else INT8 64-val blocks, V WHT + Q4_0).  The transform and formats follow Basalt's kv_q4 / kv_q8
 // (docs/prior-art.md).
-constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreSym4 = 1, kQsaStoreQ4_0 = 2, kQsaStoreK8V4 = 3,
-              kQsaStoreNvfp4 = 4;
-__host__ __device__ inline bool qsa_store_packed(int mode) {
-  return mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4;
-}
+constexpr int kQsaStoreAuto = -1, kQsaStoreExact = 0, kQsaStoreQ4_0 = 1, kQsaStoreK8V4 = 2;
 // auto: q4_0 over a binary16 cache (power-of-two head dims 32..256; exact otherwise); exact over FP8 and NVFP4 caches
 // (over FP8, q4_0 or k8v4 added rounding past the owner's bar at 256K; NVFP4 is already 4-bit packed in host memory).
 inline int qsa_store_resolve(int opt_mode, int hd, kv_storage::KvFormat fmt) {
@@ -145,7 +140,7 @@ __host__ __device__ inline int qsa_host_k_row(int mode, int nkv, int hd, kv_stor
   return int(kv_storage::row_bytes(nkv, hd, fmt));
 }
 __host__ __device__ inline int qsa_host_v_row(int mode, int nkv, int hd, kv_storage::KvFormat fmt) {
-  if (mode == kQsaStoreQ4_0 || mode == kQsaStoreK8V4) return nkv * (hd / 32) * 18;
+  if (mode != kQsaStoreExact) return nkv * (hd / 32) * 18;
   return int(kv_storage::row_bytes(nkv, hd, fmt));
 }
 // Reuse distances of a tile's groups that the cache keeps (not below sink, not in the ring's window): how many tiles
@@ -175,13 +170,13 @@ struct QsaCache {
   int sink = 0, slots = 0, group = 0, tail = 0, window = 0, keep = 0, wide_rows = 0;
   int protect = 0;  // tiles a slot read lately stays (0: the hand takes any slot this tile did not read)
   int nkv = 0, row = 0;            // bytes a position of device k (and of v)
-  int host_k_row = 0, host_v_row = 0;  // bytes a position of host_k and host_v (packed when qsa_store_packed(host_store))
+  int host_k_row = 0, host_v_row = 0;  // bytes a position of host_k and host_v (packed when packed_host())
   int host_store = 0;    // qsa_host_store: query-relative exact window (p < sink || p >= q - exact_window exact; else rounded)
   int exact_window = 0;  // W = keep * group when host_store != 0 (0 when host_store == 0)
   int* trace = nullptr;
   int trace_cap = 0;
   int* last = nullptr;  // [cap / group + 1]: the tile that last selected group g (0: none), for the reuse distances
-  __host__ __device__ bool packed_host() const { return qsa_store_packed(host_store); }
+  __host__ __device__ bool packed_host() const { return host_store != kQsaStoreExact; }
   // The positions before P->position the ring holds for reading in a pass writing `reach` rows past it.
   __host__ __device__ int ring_window(int reach) const {
     const int w = tail - (reach > wide_rows ? reach : wide_rows) - group;
@@ -209,8 +204,8 @@ void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, 
 // Between a tile's selection and its attention: the groups its rows selected that neither sink nor the ring holds,
 // into slots (from host memory), map updated (rows first .. first + n, n at most kQsaCacheTile, of a pass of `reach`
 // rows past P->position; `selected` those rows').  With host_store != 0, fetches every selected group with any position
-// in [sink, q - exact_window) (up to host_hi) into the cache slot or spill cell (decoding packed host_k/host_v when
-// packed_host(), else rounding), leaving the exact device ring untouched.
+// in [sink, q - exact_window) (up to host_hi) into the cache slot or spill cell (decoding host_k/host_v, or rounding a
+// pass's own rows from the ring), leaving the exact device ring untouched.
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st);
 // Outside a pass: positions [host_hi, committed) to host memory, then every cached group from `pos` on forgotten and
@@ -221,9 +216,9 @@ void qsa_init(const QsaCache& c, int groups, cudaStream_t st);
 // Prefill staging map for groups covering [0, base): groups below `sink` map in place to device `kv` (g * group),
 // groups from `sink` up to `base` map into the staged `far` buffer (-2 - (g * group - sink)).
 void qsa_stage_map(int* map, int sink, int base, int group, cudaStream_t st);
-// Apply qsa_store_round to staged prefill positions [pos_lo, pos_hi) in `dst` (at row `pos - c.sink`), reading
-// in-place from `dst` when !from_ring or from `src_kv.slot_of(pos)` when from_ring (same-pass rows with R > W).
-void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi, bool from_ring,
+// A pass's own rows [pos_lo, pos_hi) that its later rows read rounded (R > W): from the ring (`src_kv.slot_of(pos)`)
+// through qsa_store_round into the staged `dst` (at row `pos - c.sink`).
+void qsa_stage_round(const QsaCache& c, const KvRef& dst, const KvRef& src_kv, int pos_lo, int pos_hi,
                      cudaStream_t st);
 // Encode exact GPU ring rows [pos_lo, pos_hi) into packed contiguous device staging buffers (enc_k / enc_v) for
 // async D2H DMA on qsa_side.st.  For k8v4 + fp8, K is copied as native FP8 (only V is WHT+Q4_0 encoded).
@@ -281,9 +276,9 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
 // that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
 // rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
 // first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
-// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4):
-// the rows also in 8 bits where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion
-// kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
+// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows): the rows also in 8 bits where
+// split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place of
+// `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).

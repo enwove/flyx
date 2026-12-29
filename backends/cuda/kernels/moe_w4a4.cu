@@ -1019,11 +1019,6 @@ static_assert(sizeof(Smem<kMoeA4Terms, kMoeA4Rows>) <= kSmemMax &&
               sizeof(Smem<kMoeA4Terms, kMoeA4RowsWide>) <= kSmemMax);
 static_assert(sizeof(Smem<1, kMoeA4Rows>) <= kSmemMax && sizeof(Smem<1, kMoeA4RowsWide>) <= kSmemMax);
 
-size_t moe_a4_bytes(int rows, int K) {
-  const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
-  return (codes + 255) / 256 * 256 + (scales + 255) / 256 * 256 + size_t(rows) * sizeof(float);
-}
-
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {
   quant_a4_terms(x, ldx, rows, K, planes, L);
 }

@@ -290,8 +290,7 @@ bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k
     ++residents;
     if (!t.session_resident(t.object(id)) && is_slot(t, d, id)) ++replaceable;
   }
-  const int64_t slots = std::min<int64_t>(
-      std::max<int64_t>(0, replaceable - residents * bounds->fixed_percent / 100), bounds->most_slots);
+  const int64_t slots = std::min<int64_t>(replaceable, bounds->most_slots);
   return residents < int64_t(experts->second.size()) && slots >= int64_t(top_k);
 }
 

@@ -93,10 +93,6 @@ inline constexpr int attention_rows_warps_per_row(int nh, int nkv) {
   return nkv > 0 && nh >= nkv && nh % nkv == 0 ? (nh / nkv + 7) / 8 : 0;
 }
 
-inline constexpr bool attention_rows_one_warp(int nh, int nkv) {
-  return attention_rows_warps_per_row(nh, nkv) == 1;
-}
-
 // The configuration table `sku` names for a round of `rows` rows on cache format `kv` (fp8 or nvfp4),
 // `warps_a_row` = ceil((nh / nkv) / 8) (1 or 2), and head dim `hd` (0 matches wildcard rules only),
 // else the default.

@@ -2658,7 +2658,7 @@ void test_inkling2_rel_strata() {
     const size_t ncode = size_t(strata_positions(cap)) * c.nkv * words;
     uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
     __half2 *dkqs = dev<__half2>(size_t(cap) * c.nkv), *dvqs = dev<__half2>(size_t(cap) * c.nkv);
-    KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, c.bits, words, 0};
+    KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, c.bits, words};
 
     float *dq_in = up(q_all), *dk_in = up(k_all), *dv_in = up(v_all), *dr_in = up(r_all);
     float *d_qcw = up(q_cw), *d_rcw = up(r_cw), *d_rb = up(rel_bias), *d_sink = up(sink), *d_gate = up(gate);
@@ -2669,34 +2669,20 @@ void test_inkling2_rel_strata() {
                   v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, total, P0, kPosPosition, false, dq_out,
                   dr_out, kv, 0);
     CK(cudaDeviceSynchronize());
-    // The low-bit copy on the normal grid as well (option strata_grid), in buffers of its own: steps 2 to 6 read kv's,
-    // on the range grid.
-    KvRef normal = kv;
-    normal.grid = 1;
-    normal.kq = dev<uint32_t>(ncode);
-    normal.vq = dev<uint32_t>(ncode);
-    normal.kqs = dev<__half2>(size_t(cap) * c.nkv);
-    normal.vqs = dev<__half2>(size_t(cap) * c.nkv);
-    rel_attn_prep(dq_in, q_dim, dk_in, kv_dim, dv_in, kv_dim, dr_in, c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip,
-                  v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, total, P0, kPosPosition, false, dq_out,
-                  dr_out, normal, 0);
-    CK(cudaDeviceSynchronize());
-    const KvRef on_grid[2] = {kv, normal};
 
     // 1. A prompt pass's Strata writes through a staging whose first word is position 16's group's (strata_base =
     //    16): the words and grids of the pass's positions are the direct writes', and the staging's other words stay
     //    as they were (a layer flushes whole groups of 16 positions: what the staging holds for the positions a pass
     //    does not write goes home with them).  A pass of a whole group, one that starts and ends inside groups and
     //    one of fewer than 16 rows across a group's end; the block prep and, at head dim 128, the warp prep (option
-    //    attn_prep_warp: from 16 rows its 16-position tiles, below that a warp a (row, head)).  Both grids.
-    for (const KvRef& gkv : on_grid) {
-      const std::string gtag = tag + (gkv.grid ? " normal grid" : " range grid");
+    //    attn_prep_warp: from 16 rows its 16-position tiles, below that a warp a (row, head)).
+    {
       std::vector<uint32_t> kq_all(ncode), vq_all(ncode);
       std::vector<__half2> kqs_all(size_t(cap) * c.nkv), vqs_all(size_t(cap) * c.nkv);
-      CK(cuda_copy(kq_all.data(), gkv.kq, ncode * 4, cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vq_all.data(), gkv.vq, ncode * 4, cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kqs_all.data(), gkv.kqs, kqs_all.size() * 4, cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vqs_all.data(), gkv.vqs, vqs_all.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kq_all.data(), kv.kq, ncode * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vq_all.data(), kv.vq, ncode * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(kqs_all.data(), kv.kqs, kqs_all.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cuda_copy(vqs_all.data(), kv.vqs, vqs_all.size() * 4, cudaMemcpyDeviceToHost));
       const StrataLayout SL(c.hd, c.bits);
       const int base = 16;
       const size_t woff = strata_words_at(base, 0, c.nkv, words), goff = size_t(base) * c.nkv;
@@ -2706,7 +2692,7 @@ void test_inkling2_rel_strata() {
       for (const StagedPass sp : {StagedPass{16, 16}, StagedPass{21, 20}, StagedPass{29, 7}}) {
         const int lead = sp.first - base, groups = (lead + sp.rows + 15) / 16;
         const size_t sw = size_t(groups) * 16 * c.nkv * words, sg = size_t(lead + sp.rows) * c.nkv;
-        KvRef staged = gkv;
+        KvRef staged = kv;
         staged.kq = dev<uint32_t>(sw);
         staged.vq = dev<uint32_t>(sw);
         staged.kqs = dev<__half2>(sg);
@@ -2758,7 +2744,7 @@ void test_inkling2_rel_strata() {
           }
           const bool eq = differ == 0 && touched == 0;
           std::printf("  %-4s rel_attn_prep %sstrata_base=16 staged==direct, positions [%d, %d) (%s)",
-                      eq ? "ok" : "FAIL", warp ? "attn_prep_warp " : "", sp.first, sp.first + sp.rows, gtag.c_str());
+                      eq ? "ok" : "FAIL", warp ? "attn_prep_warp " : "", sp.first, sp.first + sp.rows, tag.c_str());
           if (!eq) std::printf(": %zu of the pass's words and grids differ, %zu others touched", differ, touched);
           std::printf("\n");
           if (!eq) ++g_fail;
@@ -2777,9 +2763,8 @@ void test_inkling2_rel_strata() {
     //     failed to write shows; in one pass (its 16-position tiles) and in passes of 15 rows (a warp a (row, head)).
     //     And at every head dim the copy is the one materialize_strata_from_kv makes from that cache alone: the codes
     //     come from the values the cache holds (binary16, or FP8 times its scale), not from the float32 values before
-    //     them.  Both grids; the buffers end as they were.
-    for (const KvRef& gkv : on_grid) {
-      const std::string gtag = tag + (gkv.grid ? " normal grid" : " range grid");
+    //     them.  The buffers end as they were.
+    {
       const size_t kv_bytes = nv * (c.fp8 ? 1 : 2), ngrid = size_t(cap) * c.nkv;
       const size_t q_bytes = size_t(total) * q_dim * 4, r_bytes = size_t(total) * c.nh * c.d_rel * 4;
       struct Buf {
@@ -2787,10 +2772,10 @@ void test_inkling2_rel_strata() {
         size_t bytes;
         int fill;
       };
-      std::vector<Buf> bufs = {{gkv.kq, ncode * 4, 0xcd},
-                               {gkv.vq, ncode * 4, 0xcd},
-                               {gkv.kqs, ngrid * sizeof(__half2), 0xcd},
-                               {gkv.vqs, ngrid * sizeof(__half2), 0xcd},
+      std::vector<Buf> bufs = {{kv.kq, ncode * 4, 0xcd},
+                               {kv.vq, ncode * 4, 0xcd},
+                               {kv.kqs, ngrid * sizeof(__half2), 0xcd},
+                               {kv.vqs, ngrid * sizeof(__half2), 0xcd},
                                {dK, kv_bytes, 0x7b},
                                {dV, kv_bytes, 0x7b},
                                {dq_out, q_bytes, 0xff},
@@ -2815,7 +2800,7 @@ void test_inkling2_rel_strata() {
                         dv_in + size_t(first) * kv_dim, kv_dim, dr_in + size_t(first) * c.nh * c.d_rel,
                         c.nh * c.d_rel, d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd,
                         c.d_rel, std::min(rows, total - first), P0, kPosPosition, false, dq_out + size_t(first) * q_dim,
-                        dr_out + size_t(first) * c.nh * c.d_rel, gkv, 0, first, 0, nullptr, warp);
+                        dr_out + size_t(first) * c.nh * c.d_rel, kv, 0, first, 0, nullptr, warp);
         CK(cudaDeviceSynchronize());
         return take(bufs);
       };
@@ -2829,7 +2814,7 @@ void test_inkling2_rel_strata() {
       CK(cudaDeviceSynchronize());
       const std::vector<uint8_t> before = take(bufs), block = shot(false, total);
       {  // the lazy copy, in buffers of its own filled as the eager copy's (bufs' first four) were
-        KvRef lazy = gkv;
+        KvRef lazy = kv;
         lazy.kq = dev<uint32_t>(ncode);
         lazy.vq = dev<uint32_t>(ncode);
         lazy.kqs = dev<__half2>(ngrid);
@@ -2845,7 +2830,7 @@ void test_inkling2_rel_strata() {
         size_t first_diff = 0;
         const size_t diffs = differ(got, block, got.size(), first_diff);
         std::printf("  %-4s materialize_strata_from_kv == rel_attn_prep's copy (%s): %d positions' words and grids",
-                    diffs ? "FAIL" : "ok", gtag.c_str(), total);
+                    diffs ? "FAIL" : "ok", tag.c_str(), total);
         if (diffs) std::printf(": %zu bytes differ, the first at %zu of %zu", diffs, first_diff, got.size());
         std::printf("\n");
         g_fail += diffs != 0;
@@ -2858,7 +2843,7 @@ void test_inkling2_rel_strata() {
           const size_t diffs = differ(block, warp, block.size(), first_diff);
           std::printf("  %-4s rel_attn_prep attn_prep_warp == block prep (%s, passes of %d rows): %d positions' "
                       "low-bit copy (words, grids), K/V cache%s, q, r",
-                      diffs ? "FAIL" : "ok", gtag.c_str(), rows, total, c.fp8 ? " and scales" : "");
+                      diffs ? "FAIL" : "ok", tag.c_str(), rows, total, c.fp8 ? " and scales" : "");
           if (diffs) std::printf(": %zu bytes differ, the first at %zu of %zu", diffs, first_diff, block.size());
           std::printf("\n");
           g_fail += diffs != 0;
@@ -2869,10 +2854,6 @@ void test_inkling2_rel_strata() {
         at += b.bytes;
       }
     }
-    cudaFree(normal.kq);
-    cudaFree(normal.vq);
-    cudaFree(normal.kqs);
-    cudaFree(normal.vqs);
 
     // 2. rel_bias_table vs float64 dot product.
     float* d_btab = dev<float>(size_t(c.rows) * c.nh * c.rel_extent);
@@ -2938,46 +2919,32 @@ void test_inkling2_rel_strata() {
     DevParams* P = params(c.ctx, 0);
     const RelStrata rel{d_btab, c.rel_extent, d_sink, c.nh};
 
-    // 3. Every pair refined (how.least = 100000) == exact attend_rel float64 ref (both MMA and cores scan).
+    // 3. Every pair refined (how.least = 100000) == exact attend_rel float64 ref.
     sc.how = {16, 100000, 16, 0};
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions kopt{};
-      kopt.strata_mma = mma;
-      Launch L = TL;
-      L.opt = &kopt;
-      attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                       q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
-      expect(std::string("rel_strata all-refined ") + (mma ? "mma " : "cores ") + tag,
-             down(d_out, size_t(c.rows) * q_dim), want_exact, 6e-3);
-    }
+    attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                     q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
+    expect("rel_strata all-refined " + tag, down(d_out, size_t(c.rows) * q_dim), want_exact, 6e-3);
 
     // 4. Partial refinement: Gate 4 bit-identity (R=1 vs R=rows) + FP8 hot-cache bit-identity.
     sc.how = {8, 4, 16, 64};
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions kopt{};
-      kopt.strata_mma = mma;
-      Launch L = TL;
-      L.opt = &kopt;
+    {
       attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                       q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                       q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
       Vec multi = down(d_out, size_t(c.rows) * q_dim);
       for (int rr : {0, c.rows - 1}) {
         DevParams* P1 = params(c.ctx + rr, 0);
         float* d_o1 = dev<float>(size_t(q_dim));
         const RelStrata rel1{d_btab + size_t(rr) * c.nh * c.rel_extent, c.rel_extent, d_sink + size_t(rr) * c.nh, c.nh};
         attention_strata(dq_out + size_t(c.ctx + rr) * q_dim, kv, sc, c.nh, c.nkv, c.hd, 1, float(scale), P1,
-                         d_gate + size_t(rr) * q_dim, q_dim, d_o1, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel1);
+                         d_gate + size_t(rr) * q_dim, q_dim, d_o1, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel1);
         Vec got1 = down(d_o1, size_t(q_dim));
         Vec slice(multi.begin() + ptrdiff_t(rr) * q_dim, multi.begin() + ptrdiff_t(rr + 1) * q_dim);
-        expect_bits(std::string("rel_strata R=1 vs multi r=") + std::to_string(rr) + (mma ? " mma " : " cores ") + tag,
-                    got1, slice);
+        expect_bits(std::string("rel_strata R=1 vs multi r=") + std::to_string(rr) + " " + tag, got1, slice);
         cudaFree(P1);
         cudaFree(d_o1);
       }
 
-      if (c.fp8 && mma) {
+      if (c.fp8) {
         KvRef hkv = kv;
         hkv.hot_bits = 7;  // 128 slots per KV head
         hkv.host_from = 0;
@@ -2991,10 +2958,10 @@ void test_inkling2_rel_strata() {
         CK(cuda_copy(hkv.hot_claim, freev.data(), htags * 4, cudaMemcpyHostToDevice));
         // Cold pass (claims & fills hot cache), then warm pass (reads from hot cache).
         attention_strata(dq_out + size_t(c.ctx) * q_dim, hkv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                         q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
         Vec cold = down(d_out, size_t(c.rows) * q_dim);
         attention_strata(dq_out + size_t(c.ctx) * q_dim, hkv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
+                         q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
         Vec warm = down(d_out, size_t(c.rows) * q_dim);
         expect_bits("rel_strata fp8 hot-cache cold==uncached " + tag, cold, multi);
         expect_bits("rel_strata fp8 hot-cache warm==uncached " + tag, warm, multi);
@@ -3006,32 +2973,22 @@ void test_inkling2_rel_strata() {
     }
 
     // 5. A copy in host memory read in chunks of the scan's splits (the copy ring, StrataChunks), its pairs' codes
-    //    refined from the home in page-locked host memory: the copy whole's bits, both scans.
+    //    refined from the home in page-locked host memory: the copy whole's bits.
     {
       KvRef home = kv;
       home.kq = host_mapped(dkq, ncode);
       home.vq = host_mapped(dvq, ncode);
       home.kqs = host_mapped(dkqs, size_t(cap) * c.nkv);
       home.vqs = host_mapped(dvqs, size_t(cap) * c.nkv);
-      for (bool mma : {true, false}) {
-        if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-        KernelOptions kopt{};
-        kopt.strata_mma = mma;
-        Launch L = TL;
-        L.opt = &kopt;
-        attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
-                         q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel);
-        const Vec whole = down(d_out, size_t(c.rows) * q_dim);
-        const int splits = strata_scan_splits(slots, mma);
-        for (int n : {2, 8, 32}) {
-          if (n > splits) continue;
-          const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, splits, n, TL.st);
-          attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
-                           d_gate, q_dim, d_out, q_dim, d_part, slots, L, 0, nullptr, nullptr, rel, &chunks);
-          expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole" +
-                          (mma ? " mma " : " cores ") + tag,
-                      down(d_out, size_t(c.rows) * q_dim), whole);
-        }
+      attention_strata(dq_out + size_t(c.ctx) * q_dim, kv, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P, d_gate,
+                       q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel);
+      const Vec whole = down(d_out, size_t(c.rows) * q_dim);
+      for (int n : {2, 8, 32}) {
+        const StrataChunks chunks = chunked_copy(kv, c.nkv, cap, words, c.ctx, c.rows, slots, n, TL.st);
+        attention_strata(dq_out + size_t(c.ctx) * q_dim, home, sc, c.nh, c.nkv, c.hd, c.rows, float(scale), P,
+                         d_gate, q_dim, d_out, q_dim, d_part, slots, TL, 0, nullptr, nullptr, rel, &chunks);
+        expect_bits(std::string("rel_strata, a copy in ") + std::to_string(n) + " chunks == whole " + tag,
+                    down(d_out, size_t(c.rows) * q_dim), whole);
       }
       for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
                             static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
@@ -4120,11 +4077,10 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     sc.q8_s = dev<float>(sc.stage_elems / 16);
     sc.down_buf = dev<float>(size_t(Mmax) * std::max(2 * I, H));
 
-    KernelOptions ko_q8 = opts(TL), ko_mma = opts(TL), ko_vec = opts(TL);
+    KernelOptions ko_q8 = opts(TL), ko_mma = opts(TL);
     ko_q8.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     ko_q8.moe_dp4a = -1;
     ko_mma.moe_nvfp4_rounds = kNvfp4RoundsMma;
-    ko_vec.moe_nvfp4_rounds = kNvfp4RoundsVec;
     Launch RL = TL;
     RL.opt = &ko_q8;
     RL.round_rows = true;
@@ -4135,11 +4091,10 @@ void test_nvfp4_moe_q8_mma_and_gather() {
                             (gc.has_rs ? " rs)" : ")");
     const bool gate_ok = paged_gather_shape_refusal(l) != nullptr &&
                          paged_gather_shape_refusal(l, &ko_mma) != nullptr &&
-                         paged_gather_shape_refusal(l, &ko_vec) != nullptr &&
                          paged_gather_shape_refusal(l, &ko_q8) == nullptr &&
                          paged_gather_refusal(l, Rmax, &sc, RL) == nullptr &&
                          paged_gather_refusal(l, Rmax, &sc, RL_mma) != nullptr;
-    std::printf("  %-4s %-56s\n", gate_ok ? "ok" : "FAIL", (tag + " admits q8 only, refuses default/mma/vec").c_str());
+    std::printf("  %-4s %-56s\n", gate_ok ? "ok" : "FAIL", (tag + " admits q8 only, refuses default/mma").c_str());
     if (!gate_ok) ++g_fail;
 
     float* x = up(randv(size_t(Rmax) * H, 0.25));
@@ -5979,19 +5934,11 @@ void test_inkling2_moe() {
   msc.max_experts = E;
   msc.max_top_k = top_k;
 
-  // NVFP4 experts in either arithmetic contract at every width: bf16 inputs on tensor cores (the default,
-  // moe_nvfp4_rounds=mma) or float32 inputs on the vector kernels (moe_vec=1), each against float64 with its own input
-  // rounding.  moe_nvfp4_rounds=vec takes the vector kernels for rounds and passes of 16 rows or fewer and the tensor
-  // cores for longer prompt passes (checked below against both).
-  bool vec_nvfp4 = false;
+  // NVFP4 experts on the tensor cores (moe_nvfp4_rounds=mma) at every width, against float64 with bf16 inputs.
   const KernelOptions* const default_opts = TL.opt;
-  KernelOptions vec_opts = opts(TL), mma_opts = opts(TL);
-  vec_opts.moe_vec = true;
+  KernelOptions mma_opts = opts(TL);
   mma_opts.moe_nvfp4_rounds = kNvfp4RoundsMma;
-  auto set_moe_vec = [&](bool vec) {
-    vec_nvfp4 = vec;
-    TL.opt = vec ? &vec_opts : &mma_opts;
-  };
+  TL.opt = &mma_opts;
   ExpertMat nvfp4_down{};
   // Single-launch grouped-expert decode and grouped gather (backends/cuda/kernels/expert_groups.h): split the E
   // experts across independent fixed-VA buffers (first half on device, second half in mapped pinned host memory
@@ -6281,7 +6228,7 @@ void test_inkling2_moe() {
     // kernel in the scratch's chunks: the same bits, checked below).
     const KernelOptions* entry_opts = TL.opt;
     KernelOptions legacy_opts = opts(TL);
-    const bool nvfp4_tiles = round_a16 && w_gu.q && !w_gu.packed() && !vec_nvfp4;
+    const bool nvfp4_tiles = round_a16 && w_gu.q && !w_gu.packed();
     const std::string pk = w_gu.packed() ? "moe_mmq " : "moe_nvfp4 ";
     if ((round_q8 && w_gu.packed()) || nvfp4_tiles) {
       float* d_want_in = up(want_act);
@@ -6511,21 +6458,20 @@ void test_inkling2_moe() {
         Vec staged = down(d_act_unfused, elems);
         const Vec y = down(d_y_direct, size_t(rows) * H);
 
-        const bool bf16_down = moe_round_bf16_down(nvfp4_down, rows, top_k, I, &msc, TL);
-        if (bf16_down == vec_nvfp4) {
+        if (!moe_round_bf16_down(nvfp4_down, rows, top_k, I, &msc, TL)) {
           std::printf("  FAIL mixed MoE down input representation %s\n", tag.c_str());
           ++g_fail;
+          continue;
         }
-        if (bf16_down) round_bf16(staged);
+        round_bf16(staged);
         moe_stage_q8(d_x, H, H, rows, msc, moe_q8_mins(scaled_gu), TL.st);
         CK(cudaMemset(d_y_direct, 0, size_t(rows) * H * sizeof(float)));  // an accidental restage sees zeros
         CK(cudaMemset(d_act_unfused, 0xFF, elems * sizeof(float)));
         moe_gate_up(d_y_direct, H, scaled_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
-                    bf16_down ? nullptr : d_act_unfused, I, &msc, TL, true, bf16_down ? packed_act : nullptr);
-        const Vec got = bf16_down ? down_bf16(packed_act, elems) : down(d_act_unfused, elems);
+                    nullptr, I, &msc, TL, true, packed_act);
+        const Vec got = down_bf16(packed_act, elems);
         expect_bits("mixed MoE fused SiTU == generic " + tag, got, staged);
-        moe_down(bf16_down ? nullptr : d_act_unfused, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I,
-                 d_y_direct, H, false, &msc, TL, bf16_down ? packed_act : nullptr);
+        moe_down(nullptr, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I, d_y_direct, H, false, &msc, TL, packed_act);
         expect_bits("mixed MoE NVFP4 down fused == generic " + tag, down(d_y_direct, size_t(rows) * H), y);
         if (rows == 1) solo = got;
         else expect_bits("mixed SiTU row alone == grouped " + tag, solo, Vec(got.begin(), got.begin() + solo.size()));
@@ -6546,7 +6492,7 @@ void test_inkling2_moe() {
         bool within = true;
         for (size_t i = 0; i < elems; ++i) {
           const double lo = from_bf16(to_bf16(ref[i] - tolerance)), hi = from_bf16(to_bf16(ref[i] + tolerance));
-          within &= bf16_down ? (lo <= got[i] && got[i] <= hi) : std::fabs(ref[i] - got[i]) <= tolerance;
+          within &= lo <= got[i] && got[i] <= hi;
         }
         std::printf("  %-4s mixed MoE SiTU against float64 %s\n", within ? "ok" : "FAIL", tag.c_str());
         if (!within) ++g_fail;
@@ -6639,10 +6585,10 @@ void test_inkling2_moe() {
     expect_bits("expert bank down " + label, down(d_y_direct, size_t(R) * H), prefill_bf16 ? chunks_y : got_y_grp);
     // A staged prompt pass's banks (the CPU cold-expert path's streamed_prefill): each bank takes the whole pass, which
     // the dispatcher splits into its own chunks (8 rows a chunk, room staged for 16 to 32), the deferred down pairs
-    // each at its place for the one sum.  The one GEMM's bits.  (NVFP4's vector kernels take 16 rows a call there.)
+    // each at its place for the one sum.  The one GEMM's bits.
     Launch whole_pass = TL;
     whole_pass.pass_rows = R;
-    if (!(w_gu.q && moe_nvfp4_vec(whole_pass, R))) {
+    {
       auto whole = msc;
       whole.chunk_rows = 8;
       whole.group_rows = R;
@@ -6668,7 +6614,7 @@ void test_inkling2_moe() {
     // read them from the stage buffer: the input rows are poisoned (NaN) after that first call wherever it left them
     // staged whole, so a later call that staged again, or read them directly, would read the poison.  Types whose
     // kernels read the float32 rows (bf16, a16h) stage nothing and keep their inputs.  The one GEMM's bits.
-    if (!(w_gu.q && moe_nvfp4_vec(whole_pass, R))) {
+    {
       auto once = msc;  // chunk_rows R: one chunk for the whole pass
       once.group_rows = R;
       float* x_in = dev<float>(size_t(R) * H);
@@ -6713,7 +6659,7 @@ void test_inkling2_moe() {
     float* d_y_1 = dev<float>(size_t(H));
     const MoeScratch* sc_gu_1 = (w_gu.packed() && w_gu.blk.q8) ? &msc : nullptr;
     // NVFP4 weights' tensor-core down GEMM refuses to run without a scratch.
-    const MoeScratch* sc_dn_1 = (w_dn.q ? !vec_nvfp4 : w_dn.packed() && w_dn.blk.q8) ? &msc : nullptr;
+    const MoeScratch* sc_dn_1 = (w_dn.q || (w_dn.packed() && w_dn.blk.q8)) ? &msc : nullptr;
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                 beta, lb}, true, d_act_1, I,
                 sc_gu_1, TL);
@@ -6823,58 +6769,9 @@ void test_inkling2_moe() {
              false, &msc, TL);
     Vec got_y8 = down(d_y_8, size_t(8) * H);
     if (prefill_bf16) expect("moe R=8 grouped vs float64 on float32 inputs " + label, got_y8, round_rows(r8_0, 8), tol);
-    if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
-      const auto a = want_act.begin() + ptrdiff_t(r8_0) * top_k * I;
-      const auto y = want_out.begin() + ptrdiff_t(r8_0) * H;
-      expect("NVFP4 R=8 SiTU vs float64", down(d_act_8, size_t(8) * top_k * I), Vec(a, a + 8 * top_k * I), 1.5e-4);
-      expect("NVFP4 R=8 down vs float64", got_y8, Vec(y, y + 8 * H), 1.5e-4);
-    }
     Vec got_y8_rr(got_y8.begin() + ptrdiff_t(rr - r8_0) * H, got_y8.begin() + ptrdiff_t(rr - r8_0 + 1) * H);
     if (!prefill_bf16) expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
     expect_bits("moe R=8 grouped == R=1 staged " + label, got_y8_rr, got_y1_staged);
-
-    if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
-      // Repeat reference rows across the scratch/microtile boundaries. Shift the input and output of gate/up
-      // by a float and pad the input stride so both aligned and scalar loads must produce the same bits.
-      constexpr int max_rows = 257;
-      const int stride = H + 1;
-      Vec padded(1 + size_t(max_rows) * stride), weights(size_t(max_rows) * top_k);
-      std::vector<int> ids(size_t(max_rows) * top_k);
-      Vec acts(size_t(max_rows) * top_k * I), outputs(size_t(max_rows) * H);
-      for (int r = 0; r < max_rows; ++r) {
-        const int src = r % R;
-        std::copy_n(x.data() + src * H, H, padded.data() + 1 + r * stride);
-        std::copy_n(eidx.data() + src * top_k, top_k, ids.data() + r * top_k);
-        std::copy_n(ew.data() + src * top_k, top_k, weights.data() + r * top_k);
-        std::copy_n(got_act_f.data() + src * top_k * I, top_k * I, acts.data() + r * top_k * I);
-        std::copy_n(got_y_grp.data() + src * H, H, outputs.data() + r * H);
-      }
-      float* input = up(padded);
-      float* weight = up(weights);
-      int* expert = dev<int>(ids.size());
-      CK(cuda_copy(expert, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-      float* activation = dev<float>(1 + acts.size());
-      float* output = dev<float>(outputs.size());
-      const MoeScratch* scratch_modes[] = {&msc, nullptr};
-      for (const MoeScratch* scratch : scratch_modes) {
-        for (int nr : {1, 8, 16, 17, 37, 256, 257}) {
-          const int grouped = moe_gate_up(input + 1, stride, w_gu, expert, nr, top_k, I, H, MoeAct{FLYX_MOE_SITU,
-                                          beta, lb}, true,
-                                          activation + 1, I, scratch, TL);
-          moe_down(activation + 1, I, w_dn, expert, weight, nr, top_k, H, I, output, H, false, scratch, TL,
-                   nullptr, grouped);
-          const size_t ac = size_t(nr) * top_k * I, yc = size_t(nr) * H;
-          const std::string tag = std::to_string(nr) + (scratch ? " with scratch" : " without scratch");
-          expect_bits("NVFP4 gate/up R=" + tag, down(activation + 1, ac), Vec(acts.begin(), acts.begin() + ac));
-          expect_bits("NVFP4 down R=" + tag, down(output, yc), Vec(outputs.begin(), outputs.begin() + yc));
-        }
-      }
-      CK(cudaFree(input));
-      CK(cudaFree(weight));
-      CK(cudaFree(expert));
-      CK(cudaFree(activation));
-      CK(cudaFree(output));
-    }
 
     // The down GEMM takes over the grouping by expert that the gate|up GEMM leaves (moe_gate_up's return) where its
     // tiles are the ones it would make, else groups again: the same bits either way, at row counts where the two
@@ -7137,14 +7034,10 @@ void test_inkling2_moe() {
     Vec gu_f64, dn_f64;
     make_nvfp4_experts(gu_raw, 2 * I, H, &w_gu, &gu_f64);
     make_nvfp4_experts(dn_raw, H, I, &nvfp4_down, &dn_f64);
-    for (bool vec : {false, true}) {
-      set_moe_vec(vec);
-      run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4 mma", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false, false, 3e-5);
-    }
-    // moe_nvfp4_rounds=vec: a call's bits are moe_vec's where its pass has 16 rows or fewer or it is a round's
-    // (Launch::round_rows, a wide round of 37 here), the tensor cores' where its pass is longer (Launch::pass_rows: a
-    // call of 4 rows of a pass of 37 too), gate|up SiTU and the down GEMM both.  The default: the tensor cores' bits in
-    // every one of those calls.
+    run_and_check("nvfp4 mma", w_gu, nvfp4_down, gu_f64, dn_f64, true, false, false, 3e-5);
+    // The kernels' default: the tensor cores' bits in every call of a round or a pass, a wide round of 37
+    // (Launch::round_rows) and a call of 4 rows of a pass of 37 (Launch::pass_rows) too, gate|up SiTU and the down GEMM
+    // both.
     {
       auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round) {
         Launch l = TL;
@@ -7164,36 +7057,21 @@ void test_inkling2_moe() {
         cudaFree(y);
         return got;
       };
+      KernelOptions defaults = opts(TL);
+      defaults.moe_nvfp4_rounds = KernelOptions{}.moe_nvfp4_rounds;
       struct Case {
         int r0, rows, pass;
-        bool round, vec;
+        bool round;
         const char* what;
       };
-      for (const Case& c : {Case{19, 1, 0, false, true, "1 row"}, Case{16, 8, 0, false, true, "8 rows"},
-                            Case{0, 16, 0, false, true, "16 rows"}, Case{0, R, 0, false, false, "a pass of 37"},
-                            Case{R - 4, 4, R, false, false, "4 rows of a pass of 37"},
-                            Case{0, R, 0, true, true, "a wide round of 37"}}) {
-        KernelOptions vec_rounds = opts(TL), defaults = opts(TL);
-        vec_rounds.moe_vec = defaults.moe_vec = false;
-        vec_rounds.moe_nvfp4_rounds = kNvfp4RoundsVec;
-        defaults.moe_nvfp4_rounds = KernelOptions{}.moe_nvfp4_rounds;
-        expect_bits(std::string("nvfp4 moe_nvfp4_rounds=vec: ") + c.what + (c.vec ? " == moe_vec" : " == mma"),
-                    run(&vec_rounds, c.r0, c.rows, c.pass, c.round),
-                    run(c.vec ? &vec_opts : &mma_opts, c.r0, c.rows, c.pass, c.round));
+      for (const Case& c : {Case{19, 1, 0, false, "1 row"}, Case{16, 8, 0, false, "8 rows"},
+                            Case{0, 16, 0, false, "16 rows"}, Case{0, R, 0, false, "a pass of 37"},
+                            Case{R - 4, 4, R, false, "4 rows of a pass of 37"},
+                            Case{0, R, 0, true, "a wide round of 37"}})
         expect_bits(std::string("nvfp4 default: ") + c.what + " == mma", run(&defaults, c.r0, c.rows, c.pass, c.round),
                     run(&mma_opts, c.r0, c.rows, c.pass, c.round));
-      }
-      KernelOptions vec_rounds = opts(TL);
-      vec_rounds.moe_vec = false;
-      vec_rounds.moe_nvfp4_rounds = kNvfp4RoundsVec;
-      Launch lv{};
-      lv.opt = &vec_rounds;
-      const bool rounds = moe_nvfp4_vec(lv, 16) && !moe_nvfp4_vec(lv, 17) &&
-                          !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, lv);
-      std::printf("  %-4s nvfp4 moe_nvfp4_rounds=vec: 16 rows or fewer on the vector kernels, float32 down inputs\n",
-                  rounds ? "ok" : "FAIL");
-      if (!rounds) ++g_fail;
-      const bool mma = moe_nvfp4_rounds_kind(Launch{}, 1) == kNvfp4RoundsMma && !moe_nvfp4_vec(Launch{}, 16) &&
+      const bool mma = moe_nvfp4_rounds_kind(Launch{}, 1) == kNvfp4RoundsMma &&
+                       moe_nvfp4_rounds_kind(Launch{}, 16) == kNvfp4RoundsMma &&
                        moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, Launch{});
       std::printf("  %-4s nvfp4 default: the tensor cores at every width, bf16 down inputs\n", mma ? "ok" : "FAIL");
       if (!mma) ++g_fail;
@@ -7202,10 +7080,9 @@ void test_inkling2_moe() {
     // against float64 on those inputs (the rows and the activations rounded to 8 bits a 32-value group, as the GGML
     // block experts' rounds take theirs): calls of 1, 8 and 16 rows and a wide round of 37, gate|up raw, SiTU and down;
     // fused == unfused (situ_rows); every row's bits those it has alone (class R), gate|up and down; and a pass of
-    // more than 16 rows (37, and a call of 4 of its rows) the tensor cores' bits, as the other rounds' kinds keep.
+    // more than 16 rows (37, and a call of 4 of its rows) the tensor cores' bits.
     {
       KernelOptions q8_opts = opts(TL);
-      q8_opts.moe_vec = false;
       q8_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       struct Got {
         Vec raw, act, unfused, out;
@@ -7288,7 +7165,7 @@ void test_inkling2_moe() {
       Launch lq{};
       lq.opt = &q8_opts;
       const bool kinds = moe_nvfp4_rounds_kind(lq, 16) == kNvfp4RoundsQ8 &&
-                         moe_nvfp4_rounds_kind(lq, 17) == kNvfp4RoundsMma && !moe_nvfp4_vec(lq, 1) &&
+                         moe_nvfp4_rounds_kind(lq, 17) == kNvfp4RoundsMma &&
                          !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, lq) &&
                          moe_round_q8(w_gu, 4, top_k, H, &msc, lq) && !moe_round_q8(w_gu, 4, top_k, H, &msc, Launch{});
       std::printf("  %-4s nvfp4 q8 rounds: 16 rows or fewer staged in 8 bits, float32 down inputs\n",
@@ -7324,7 +7201,8 @@ void test_inkling2_moe() {
           uint8_t* a4_tmp = nullptr;
           if (nvfp4_mode == 2) {
             if (!moe_w4a4_supported() || (H % 128 != 0) || (I % 128 != 0)) return;
-            const size_t need_a4 = std::max(moe_a4_bytes(R, H), moe_a4_bytes(int(M_all), I));
+            const size_t need_a4 = std::max(moe_a4_fast_bytes(R, H, kMoeA4Terms),
+                                              moe_a4_fast_bytes(int(M_all), I, kMoeA4Terms));
             if (!sc_local.a4 || sc_local.a4_bytes < need_a4) {
               a4_tmp = dev<uint8_t>(need_a4);
               sc_local.a4 = a4_tmp;
@@ -7554,7 +7432,8 @@ void test_inkling2_moe() {
               sc_own = {sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf};
             }
             if (nvfp4_mode == 2) {
-              const size_t need_a4 = std::max(moe_a4_bytes(ps.rows, H), moe_a4_bytes(int(M), I));
+              const size_t need_a4 = std::max(moe_a4_fast_bytes(ps.rows, H, kMoeA4Terms),
+                                                moe_a4_fast_bytes(int(M), I, kMoeA4Terms));
               if (!sc.a4 || sc.a4_bytes < need_a4) {
                 sc.a4 = dev<uint8_t>(need_a4);
                 sc.a4_bytes = need_a4;
@@ -7861,7 +7740,6 @@ void test_inkling2_moe() {
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
       }
     }
-    set_moe_vec(false);
     // DIRECT_R1 fused down combine (L.scratch->round_count) vs unfused k_moe_weighted_sum (L.scratch == nullptr):
     // bit-identical for both accumulate=false and accumulate=true, including partial trailing tiles (H % 32 != 0)
     // and top_k > 2, with all ceil_div(H, 32) split counters reset to zero.
@@ -7924,7 +7802,7 @@ void test_inkling2_moe() {
       Launch L4 = TL;
       L4.opt = &a4_opts;
       auto with_a4 = [&](MoeScratch m, int rows) {
-        m.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(rows * top_k, I));
+        m.a4_bytes = std::max(moe_a4_fast_bytes(rows, H, kMoeA4Terms), moe_a4_fast_bytes(rows * top_k, I, kMoeA4Terms));
         m.a4 = dev<uint8_t>(m.a4_bytes);
         return m;
       };
@@ -7933,7 +7811,7 @@ void test_inkling2_moe() {
       {
         MoeScratch m = with_a4(msc, R);
         moe_quant_a4(d_x, H, R, H, m.a4, L4);
-        std::vector<uint8_t> planes(moe_a4_bytes(R, H));
+        std::vector<uint8_t> planes(moe_a4_fast_bytes(R, H, kMoeA4Terms));
         CK(cudaDeviceSynchronize());
         CK(cuda_copy(planes.data(), m.a4, planes.size(), cudaMemcpyDeviceToHost));
         const size_t codes = size_t(kMoeA4Terms) * R * (H / 2), scales = size_t(kMoeA4Terms) * R * (H / 16);
@@ -8099,36 +7977,25 @@ void test_inkling2_moe() {
         moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, L0);
         expect_bits("moe_nvfp4=2 a round's 37 rows == moe_nvfp4=0", round_act, down(act_s, size_t(R) * top_k * I));
       }
-      // moe_vec=1 + moe_nvfp4=2 decoupling: prompt passes (> 16 rows) keep W4A4 bits; rounds keep F32 vector bits.
+      // moe_nvfp4_rounds=q8 with moe_nvfp4=2: prompt passes (> 16 rows) keep W4A4's bits; rounds the q8 rounds' bits.
       {
-        KernelOptions vec_a4_opts = a4_opts;
-        vec_a4_opts.moe_vec = true;
-        Launch Lv4 = TL;
-        Lv4.opt = &vec_a4_opts;
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, Lv4);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt gate|up == moe_nvfp4=2", down(act_s, size_t(R) * top_k * I),
-                    got_act);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt down == moe_nvfp4=2", down(y_s, size_t(R) * H), y37);
-
-        Launch Lv4_round = Lv4;
-        Lv4_round.round_rows = true;
-        KernelOptions vec_only_opts = a4_opts;
-        vec_only_opts.moe_nvfp4 = 1;
-        vec_only_opts.moe_vec = true;
-        Launch Lv1_round = TL;
-        Lv1_round.opt = &vec_only_opts;
-        Lv1_round.round_rows = true;
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m,
-                    Lv4_round);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4_round);
-        const Vec got_vr_act = down(act_s, size_t(R) * top_k * I), got_vr_y = down(y_s, size_t(R) * H);
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m,
-                    Lv1_round);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv1_round);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 round gate|up == moe_vec=1", got_vr_act,
-                    down(act_s, size_t(R) * top_k * I));
-        expect_bits("moe_vec=1 + moe_nvfp4=2 round down == moe_vec=1", got_vr_y, down(y_s, size_t(R) * H));
+        KernelOptions q8_a4_opts = a4_opts, q8_only_opts = a4_opts;
+        q8_a4_opts.moe_nvfp4_rounds = q8_only_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+        q8_only_opts.moe_nvfp4 = 1;
+        auto run = [&](const KernelOptions* o, bool round) {
+          Launch l = TL;
+          l.opt = o;
+          l.round_rows = round;
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, l);
+          moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, l);
+          return std::pair{down(act_s, size_t(R) * top_k * I), down(y_s, size_t(R) * H)};
+        };
+        const auto pass = run(&q8_a4_opts, false);
+        expect_bits("q8 rounds + moe_nvfp4=2 prompt gate|up == moe_nvfp4=2", pass.first, got_act);
+        expect_bits("q8 rounds + moe_nvfp4=2 prompt down == moe_nvfp4=2", pass.second, y37);
+        const auto both = run(&q8_a4_opts, true), q8_only = run(&q8_only_opts, true);
+        expect_bits("q8 rounds + moe_nvfp4=2 round gate|up == q8 rounds", both.first, q8_only.first);
+        expect_bits("q8 rounds + moe_nvfp4=2 round down == q8 rounds", both.second, q8_only.second);
       }
       // The 37 rows over and over in a pass of 300, and in passes of 260 and 257 grouped 256 rows at a time.
       for (const auto& [RR, group] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {
@@ -8185,7 +8052,7 @@ void test_inkling2_moe() {
       float* y = dev<float>(size_t(n) * H);
       MoeScratch m = msc;
       if (moe_w4a4_supported()) {
-        m.a4_bytes = std::max(moe_a4_bytes(n, I), moe_a4_bytes(n, H));
+        m.a4_bytes = std::max(moe_a4_fast_bytes(n, I, kMoeA4Terms), moe_a4_fast_bytes(n, H, kMoeA4Terms));
         m.a4 = dev<uint8_t>(m.a4_bytes);
       }
       Vec want;
@@ -8237,11 +8104,6 @@ void test_inkling2_moe() {
       make_blk_experts(H, I, use_q8 != 0, &w_dn, &dn_f64);
       run_and_check(std::string(bt.name) + (use_q8 ? "_q8" : "_a16h"), w_gu, w_dn, gu_f64, dn_f64, false,
                     use_q8 != 0, use_q8 == 0, 5e-5);
-      if (dt == FLYX_DT_GGML_Q4_K && use_q8) {  // the mixed MoE's float32 SiTU into the vector NVFP4 down GEMM
-        set_moe_vec(true);
-        run_and_check(std::string(bt.name) + "_q8 moe_vec", w_gu, w_dn, gu_f64, dn_f64, false, true, false, 5e-5);
-        set_moe_vec(false);
-      }
       cudaFree(const_cast<uint8_t*>(w_gu.blk.data));
       cudaFree(const_cast<uint16_t*>(w_gu.blk.scales));
       cudaFree(const_cast<uint8_t*>(w_dn.blk.data));
@@ -8252,7 +8114,7 @@ void test_inkling2_moe() {
   cudaFree(const_cast<uint8_t*>(nvfp4_down.q));
   cudaFree(const_cast<uint8_t*>(nvfp4_down.s));
   cudaFree(const_cast<float*>(nvfp4_down.rs));
-  TL.opt = default_opts;  // set_moe_vec's options live in this function: the tests after it take the defaults again
+  TL.opt = default_opts;  // mma_opts lives in this function: the tests after it take the defaults again
 
   // (d) Multi-span non-power-of-2 K (Inkling-2 dimensions: H = 2304 -> 3 spans tail 8; I = 1152 -> 2 spans tail 4), in
   // passes of 19 and of 70 rows (4 experts, 2 a row: 9.5 and 35 rows an expert on average).  Under the tests' options
@@ -9163,7 +9025,7 @@ void test_moe_prompt_fast() {
     {  // outside their contract they throw: no other form takes such rows
       const int K = 512;
       float* d_x = dev<float>(size_t(2) * K);
-      uint8_t* planes = dev<uint8_t>(moe_a4_bytes(1, K));
+      uint8_t* planes = dev<uint8_t>(moe_a4_fast_bytes(1, K, kMoeA4Terms));
       int thrown = 0;
       for (const auto& [at, ldx, k] :
            {std::array{0, K, K - 16}, std::array{0, K, 0}, std::array{0, K, -64}, std::array{0, K + 3, K},
@@ -9199,7 +9061,7 @@ void test_moe_prompt_fast() {
       Vec xin = randv(size_t(M4) * K4, 0.8);
       for (int k = 0; k < K4; ++k) xin[size_t(k)] *= 1e5;  // finite FP16 overflow clamp on pair 0
       float* d_xin = up(xin);
-      uint8_t* d_a4 = dev<uint8_t>(moe_a4_bytes(M4, K4));
+      uint8_t* d_a4 = dev<uint8_t>(moe_a4_fast_bytes(M4, K4, kMoeA4Terms));
       moe_quant_a4(d_xin, K4, M4, K4, d_a4, LF);
       // Deterministic non-identity pair permutation across [0, M4).
       std::vector<int> h_pairs(static_cast<size_t>(M4));
@@ -9657,7 +9519,7 @@ void test_moe_prompt_fast() {
       s4.tasks = dev<MoeTask>(size_t(M4));
       s4.n_tasks = dev<int>(1);
       s4.down_buf = dev<float>(size_t(M4) * H4);
-      s4.a4_bytes = std::max(moe_a4_bytes(R4, H4), moe_a4_bytes(M4, I4));
+      s4.a4_bytes = std::max(moe_a4_fast_bytes(R4, H4, kMoeA4Terms), moe_a4_fast_bytes(M4, I4, kMoeA4Terms));
       s4.a4 = dev<uint8_t>(s4.a4_bytes);
       s4.chunk_rows = s4.group_rows = R4;
       s4.max_experts = E4;
@@ -12519,255 +12381,238 @@ void test_inkling2_materialize_strata() {
     const bool fp8 = fmt == kv_storage::KvFormat::fp8;
     const bool nvfp4 = fmt == kv_storage::KvFormat::nvfp4;
     const bool scaled = fp8 || nvfp4;
-    for (int grid_mode : {0, 1}) {
-      seed("inkling2_mat_strata", int(fmt), grid_mode);
-      const size_t kv_elems = size_t(cap) * nkv * hd;
-      const Vec h_k_src_d = randv(kv_elems, 0.7);
-      const Vec h_v_src_d = randv(kv_elems, 0.7);
-      std::vector<float> h_k_src(kv_elems), h_v_src(kv_elems);
-      for (size_t i = 0; i < kv_elems; ++i) {
-        h_k_src[i] = float(h_k_src_d[i]);
-        h_v_src[i] = float(h_v_src_d[i]);
+    seed("inkling2_mat_strata", int(fmt));
+    const size_t kv_elems = size_t(cap) * nkv * hd;
+    const Vec h_k_src_d = randv(kv_elems, 0.7);
+    const Vec h_v_src_d = randv(kv_elems, 0.7);
+    std::vector<float> h_k_src(kv_elems), h_v_src(kv_elems);
+    for (size_t i = 0; i < kv_elems; ++i) {
+      h_k_src[i] = float(h_k_src_d[i]);
+      h_v_src[i] = float(h_v_src_d[i]);
+    }
+    std::vector<double> h_k_exact(kv_elems, 0.0), h_v_exact(kv_elems, 0.0);
+
+    // Prepare exact stored KV (NVFP4+scales, FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
+    void *d_k = nullptr, *d_v = nullptr, *h_k_pin = nullptr, *h_v_pin = nullptr;
+    float *d_ks = nullptr, *d_vs = nullptr, *h_ks_pin = nullptr, *h_vs_pin = nullptr;
+    if (nvfp4) {
+      const size_t pr = ops::kv_nvfp4_row_bytes(nkv, hd);
+      const size_t kv_bytes = size_t(cap) * pr;
+      std::vector<uint8_t> kq4(kv_bytes, 0), vq4(kv_bytes, 0);
+      std::vector<float> ksc(g_elems, 1.f), vsc(g_elems, 1.f);
+      for (int p = 0; p < pos_end; ++p) {
+        ops::kv_nvfp4_pack(&h_k_src[size_t(p) * nkv * hd], nkv, hd, kq4.data() + size_t(p) * pr,
+                           ksc.data() + size_t(p) * nkv);
+        ops::kv_nvfp4_pack(&h_v_src[size_t(p) * nkv * hd], nkv, hd, vq4.data() + size_t(p) * pr,
+                           vsc.data() + size_t(p) * nkv);
+        ops::kv_nvfp4_unpack(kq4.data() + size_t(p) * pr, ksc.data() + size_t(p) * nkv, nkv, hd,
+                             h_k_exact.data() + size_t(p) * nkv * hd);
+        ops::kv_nvfp4_unpack(vq4.data() + size_t(p) * pr, vsc.data() + size_t(p) * nkv, nkv, hd,
+                             h_v_exact.data() + size_t(p) * nkv * hd);
       }
-      std::vector<double> h_k_exact(kv_elems, 0.0), h_v_exact(kv_elems, 0.0);
-
-      // Prepare exact stored KV (NVFP4+scales, FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
-      void *d_k = nullptr, *d_v = nullptr, *h_k_pin = nullptr, *h_v_pin = nullptr;
-      float *d_ks = nullptr, *d_vs = nullptr, *h_ks_pin = nullptr, *h_vs_pin = nullptr;
-      if (nvfp4) {
-        const size_t pr = ops::kv_nvfp4_row_bytes(nkv, hd);
-        const size_t kv_bytes = size_t(cap) * pr;
-        std::vector<uint8_t> kq4(kv_bytes, 0), vq4(kv_bytes, 0);
-        std::vector<float> ksc(g_elems, 1.f), vsc(g_elems, 1.f);
-        for (int p = 0; p < pos_end; ++p) {
-          ops::kv_nvfp4_pack(&h_k_src[size_t(p) * nkv * hd], nkv, hd, kq4.data() + size_t(p) * pr,
-                             ksc.data() + size_t(p) * nkv);
-          ops::kv_nvfp4_pack(&h_v_src[size_t(p) * nkv * hd], nkv, hd, vq4.data() + size_t(p) * pr,
-                             vsc.data() + size_t(p) * nkv);
-          ops::kv_nvfp4_unpack(kq4.data() + size_t(p) * pr, ksc.data() + size_t(p) * nkv, nkv, hd,
-                               h_k_exact.data() + size_t(p) * nkv * hd);
-          ops::kv_nvfp4_unpack(vq4.data() + size_t(p) * pr, vsc.data() + size_t(p) * nkv, nkv, hd,
-                               h_v_exact.data() + size_t(p) * nkv * hd);
-        }
-        CK(cudaMalloc(&d_k, kv_bytes));
-        CK(cudaMalloc(&d_v, kv_bytes));
-        CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
-        CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
-        CK(cuda_copy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaHostAlloc(&h_k_pin, kv_bytes, cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_v_pin, kv_bytes, cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
-        std::memcpy(h_k_pin, kq4.data(), kv_bytes);
-        std::memcpy(h_v_pin, vq4.data(), kv_bytes);
-        std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
-        std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
-      } else if (fp8) {
-        std::vector<uint8_t> kq8(kv_elems), vq8(kv_elems);
-        std::vector<float> ksc(g_elems), vsc(g_elems);
-        for (int p = 0; p < pos_end; ++p) {
-          for (int kh = 0; kh < nkv; ++kh) {
-            float km = 0.f, vm = 0.f;
-            for (int d = 0; d < hd; ++d) {
-              const size_t at = (size_t(p) * nkv + kh) * hd + d;
-              km = std::max(km, std::fabs(h_k_src[at]));
-              vm = std::max(vm, std::fabs(h_v_src[at]));
-            }
-            const float ks = km / 448.f, vs = vm / 448.f;
-            ksc[size_t(p) * nkv + kh] = ks;
-            vsc[size_t(p) * nkv + kh] = vs;
-            for (int d = 0; d < hd; ++d) {
-              const size_t at = (size_t(p) * nkv + kh) * hd + d;
-              const uint8_t kc = ks > 0.f ? __nv_cvt_float_to_fp8(h_k_src[at] / ks, __NV_SATFINITE, __NV_E4M3) : 0;
-              const uint8_t vc = vs > 0.f ? __nv_cvt_float_to_fp8(h_v_src[at] / vs, __NV_SATFINITE, __NV_E4M3) : 0;
-              kq8[at] = kc;
-              vq8[at] = vc;
-              h_k_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3))) * double(ks);
-              h_v_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3))) * double(vs);
-            }
-          }
-        }
-        CK(cudaMalloc(&d_k, kv_elems));
-        CK(cudaMalloc(&d_v, kv_elems));
-        CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
-        CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
-        CK(cuda_copy(d_k, kq8.data(), kv_elems, cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_v, vq8.data(), kv_elems, cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
-        CK(cudaHostAlloc(&h_k_pin, kv_elems, cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_v_pin, kv_elems, cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
-        std::memcpy(h_k_pin, kq8.data(), kv_elems);
-        std::memcpy(h_v_pin, vq8.data(), kv_elems);
-        std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
-        std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
-      } else {
-        std::vector<kv16> kh16(kv_elems), vh16(kv_elems);
-        for (size_t i = 0; i < kv_elems; ++i) {
-          kh16[i] = __float2half_rn(h_k_src[i]);
-          vh16[i] = __float2half_rn(h_v_src[i]);
-          h_k_exact[i] = double(__half2float(kh16[i]));
-          h_v_exact[i] = double(__half2float(vh16[i]));
-        }
-        CK(cudaMalloc(&d_k, kv_elems * sizeof(kv16)));
-        CK(cudaMalloc(&d_v, kv_elems * sizeof(kv16)));
-        CK(cuda_copy(d_k, kh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
-        CK(cuda_copy(d_v, vh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
-        CK(cudaHostAlloc(&h_k_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
-        CK(cudaHostAlloc(&h_v_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
-        std::memcpy(h_k_pin, kh16.data(), kv_elems * sizeof(kv16));
-        std::memcpy(h_v_pin, vh16.data(), kv_elems * sizeof(kv16));
-      }
-
-      auto alloc_draft = [&]() {
-        struct DraftBuf {
-          uint32_t *kq = nullptr, *vq = nullptr;
-          __half2 *kqs = nullptr, *vqs = nullptr;
-        } b;
-        CK(cudaMalloc(&b.kq, q_words * sizeof(uint32_t)));
-        CK(cudaMalloc(&b.vq, q_words * sizeof(uint32_t)));
-        CK(cudaMalloc(&b.kqs, g_elems * sizeof(__half2)));
-        CK(cudaMalloc(&b.vqs, g_elems * sizeof(__half2)));
-        CK(cudaMemset(b.kq, 0, q_words * sizeof(uint32_t)));
-        CK(cudaMemset(b.vq, 0, q_words * sizeof(uint32_t)));
-        CK(cudaMemset(b.kqs, 0, g_elems * sizeof(__half2)));
-        CK(cudaMemset(b.vqs, 0, g_elems * sizeof(__half2)));
-        return b;
-      };
-      auto b_full = alloc_draft();
-      auto b_inc = alloc_draft();
-      auto b_host = alloc_draft();
-
-      KvRef kv_full{d_k, d_v, d_ks, d_vs, b_full.kq, b_full.vq, b_full.kqs, b_full.vqs, bits, words, grid_mode};
-      KvRef kv_inc{d_k, d_v, d_ks, d_vs, b_inc.kq, b_inc.vq, b_inc.kqs, b_inc.vqs, bits, words, grid_mode};
-      KvRef kv_host{h_k_pin, h_v_pin, h_ks_pin, h_vs_pin, b_host.kq, b_host.vq, b_host.kqs, b_host.vqs, bits, words,
-                    grid_mode};
-      kv_full.fmt = kv_inc.fmt = kv_host.fmt = fmt;
-      kv_host.host_writes = true;
-
-      materialize_strata_from_kv(kv_full, nkv, hd, 0, pos_end, 0);
-      materialize_strata_from_kv(kv_inc, nkv, hd, 0, split_pos, 0);
-      materialize_strata_from_kv(kv_inc, nkv, hd, split_pos, pos_end, 0);
-      materialize_strata_from_kv(kv_host, nkv, hd, 0, pos_end, 0);
-      CK(cudaDeviceSynchronize());
-
-      std::vector<uint32_t> kq_full(q_words), vq_full(q_words), kq_inc(q_words), vq_inc(q_words), kq_host(q_words),
-          vq_host(q_words);
-      std::vector<__half2> kqs_full(g_elems), vqs_full(g_elems), kqs_inc(g_elems), vqs_inc(g_elems), kqs_host(g_elems),
-          vqs_host(g_elems);
-      CK(cuda_copy(kq_full.data(), b_full.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vq_full.data(), b_full.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kqs_full.data(), b_full.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vqs_full.data(), b_full.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kq_inc.data(), b_inc.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vq_inc.data(), b_inc.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kqs_inc.data(), b_inc.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vqs_inc.data(), b_inc.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kq_host.data(), b_host.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vq_host.data(), b_host.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(kqs_host.data(), b_host.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-      CK(cuda_copy(vqs_host.data(), b_host.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
-
-      const bool inc_ok = (kq_full == kq_inc) && (vq_full == vq_inc) &&
-                          std::memcmp(kqs_full.data(), kqs_inc.data(), g_elems * sizeof(__half2)) == 0 &&
-                          std::memcmp(vqs_full.data(), vqs_inc.data(), g_elems * sizeof(__half2)) == 0;
-      const bool host_ok = (kq_full == kq_host) && (vq_full == vq_host) &&
-                           std::memcmp(kqs_full.data(), kqs_host.data(), g_elems * sizeof(__half2)) == 0 &&
-                           std::memcmp(vqs_full.data(), vqs_host.data(), g_elems * sizeof(__half2)) == 0;
-
-      // Float64 FWHT + uniform quantization + StrataLayout reference check (Gate 1).
-      const StrataLayout L(hd, bits);
-      const int top = (1 << bits) - 1;
-      const double inv_s = 1.0 / std::sqrt(double(hd));
-      double max_grid_err = 0.0;
-      int code_mismatch = 0;
+      CK(cudaMalloc(&d_k, kv_bytes));
+      CK(cudaMalloc(&d_v, kv_bytes));
+      CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
+      CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
+      CK(cuda_copy(d_k, kq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, vq4.data(), kv_bytes, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaHostAlloc(&h_k_pin, kv_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_v_pin, kv_bytes, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+      std::memcpy(h_k_pin, kq4.data(), kv_bytes);
+      std::memcpy(h_v_pin, vq4.data(), kv_bytes);
+      std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
+      std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
+    } else if (fp8) {
+      std::vector<uint8_t> kq8(kv_elems), vq8(kv_elems);
+      std::vector<float> ksc(g_elems), vsc(g_elems);
       for (int p = 0; p < pos_end; ++p) {
         for (int kh = 0; kh < nkv; ++kh) {
-          auto check_vec = [&](const std::vector<double>& exact, const std::vector<uint32_t>& qbuf,
-                               const std::vector<__half2>& gbuf, bool is_k) {
-            std::vector<double> x(hd);
-            for (int d = 0; d < hd; ++d) x[d] = exact[(size_t(p) * nkv + kh) * hd + d];
-            for (int len = 1; len < hd; len <<= 1) {
-              for (int i = 0; i < hd; i += 2 * len) {
-                for (int j = 0; j < len; ++j) {
-                  const double a = x[i + j], b = x[i + j + len];
-                  x[i + j] = a + b;
-                  x[i + j + len] = a - b;
-                }
-              }
-            }
-            for (double& v : x) v *= inv_s;
-            double lo = 0.0, step = 0.0;
-            if (grid_mode) {
-              double mean = 0.0;
-              for (double v : x) mean += v;
-              mean /= double(hd);
-              double var = 0.0;
-              for (double v : x) var += (v - mean) * (v - mean);
-              const double c = 0.9957;
-              step = c * std::sqrt(var / double(hd));
-              lo = mean - double((top + 1) / 2) * step;
-            } else {
-              double mn = x[0], mx = x[0];
-              for (double v : x) {
-                mn = std::min(mn, v);
-                mx = std::max(mx, v);
-              }
-              lo = mn;
-              step = (mx - mn) / double(top + 1);
-            }
-            const __half2 ref_g = __floats2half2_rn(float(lo), float(step));
-            const __half2 got_g = gbuf[size_t(p) * nkv + kh];
-            max_grid_err = std::max(max_grid_err, std::fabs(double(__low2float(got_g)) - double(__low2float(ref_g))));
-            max_grid_err =
-                std::max(max_grid_err, std::fabs(double(__high2float(got_g)) - double(__high2float(ref_g))));
-            const double glo = double(__low2float(got_g)), gstep = double(__high2float(got_g));
-            const size_t woff = strata_words_at(p, kh, nkv, words);
-            const int p16 = p & 15;
-            for (int d = 0; d < hd; ++d) {
-              int idx = 0, shift = 0;
-              if (is_k) L.k_code(p16, d, &idx, &shift);
-              else L.v_code(p16, d, &idx, &shift);
-              const int got_c = int((qbuf[woff + idx] >> shift) & uint32_t(top));
-              const double z = gstep > 0.0 ? (x[d] - glo) / gstep : 0.0;
-              const int ref_c = gstep > 0.0 ? std::clamp(int(std::floor(z)), 0, top) : 0;
-              const bool near_tie = std::fabs(z - std::round(z)) < 1e-4;
-              if (got_c != ref_c && !near_tie) ++code_mismatch;
-            }
-          };
-          check_vec(h_k_exact, kq_full, kqs_full, true);
-          check_vec(h_v_exact, vq_full, vqs_full, false);
+          float km = 0.f, vm = 0.f;
+          for (int d = 0; d < hd; ++d) {
+            const size_t at = (size_t(p) * nkv + kh) * hd + d;
+            km = std::max(km, std::fabs(h_k_src[at]));
+            vm = std::max(vm, std::fabs(h_v_src[at]));
+          }
+          const float ks = km / 448.f, vs = vm / 448.f;
+          ksc[size_t(p) * nkv + kh] = ks;
+          vsc[size_t(p) * nkv + kh] = vs;
+          for (int d = 0; d < hd; ++d) {
+            const size_t at = (size_t(p) * nkv + kh) * hd + d;
+            const uint8_t kc = ks > 0.f ? __nv_cvt_float_to_fp8(h_k_src[at] / ks, __NV_SATFINITE, __NV_E4M3) : 0;
+            const uint8_t vc = vs > 0.f ? __nv_cvt_float_to_fp8(h_v_src[at] / vs, __NV_SATFINITE, __NV_E4M3) : 0;
+            kq8[at] = kc;
+            vq8[at] = vc;
+            h_k_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3))) * double(ks);
+            h_v_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3))) * double(vs);
+          }
         }
       }
-      const bool ref_ok = (max_grid_err <= 2e-3) && (code_mismatch == 0);
-      const bool all_ok = inc_ok && host_ok && ref_ok;
-      const std::string tag = std::string("materialize_strata ") + (nvfp4 ? "nvfp4" : fp8 ? "fp8" : "f16") +
-                              " grid=" + std::to_string(grid_mode);
-      std::printf("  %-4s %-48s inc=%d host=%d grid_err=%.2e mismatch=%d\n", all_ok ? "ok" : "FAIL", tag.c_str(),
-                  int(inc_ok), int(host_ok), max_grid_err, code_mismatch);
-      g_fail += !all_ok;
+      CK(cudaMalloc(&d_k, kv_elems));
+      CK(cudaMalloc(&d_v, kv_elems));
+      CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
+      CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
+      CK(cuda_copy(d_k, kq8.data(), kv_elems, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, vq8.data(), kv_elems, cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaHostAlloc(&h_k_pin, kv_elems, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_v_pin, kv_elems, cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+      std::memcpy(h_k_pin, kq8.data(), kv_elems);
+      std::memcpy(h_v_pin, vq8.data(), kv_elems);
+      std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
+      std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
+    } else {
+      std::vector<kv16> kh16(kv_elems), vh16(kv_elems);
+      for (size_t i = 0; i < kv_elems; ++i) {
+        kh16[i] = __float2half_rn(h_k_src[i]);
+        vh16[i] = __float2half_rn(h_v_src[i]);
+        h_k_exact[i] = double(__half2float(kh16[i]));
+        h_v_exact[i] = double(__half2float(vh16[i]));
+      }
+      CK(cudaMalloc(&d_k, kv_elems * sizeof(kv16)));
+      CK(cudaMalloc(&d_v, kv_elems * sizeof(kv16)));
+      CK(cuda_copy(d_k, kh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+      CK(cuda_copy(d_v, vh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+      CK(cudaHostAlloc(&h_k_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
+      CK(cudaHostAlloc(&h_v_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
+      std::memcpy(h_k_pin, kh16.data(), kv_elems * sizeof(kv16));
+      std::memcpy(h_v_pin, vh16.data(), kv_elems * sizeof(kv16));
+    }
 
-      for (auto b : {b_full, b_inc, b_host}) {
-        cudaFree(b.kq);
-        cudaFree(b.vq);
-        cudaFree(b.kqs);
-        cudaFree(b.vqs);
+    auto alloc_draft = [&]() {
+      struct DraftBuf {
+        uint32_t *kq = nullptr, *vq = nullptr;
+        __half2 *kqs = nullptr, *vqs = nullptr;
+      } b;
+      CK(cudaMalloc(&b.kq, q_words * sizeof(uint32_t)));
+      CK(cudaMalloc(&b.vq, q_words * sizeof(uint32_t)));
+      CK(cudaMalloc(&b.kqs, g_elems * sizeof(__half2)));
+      CK(cudaMalloc(&b.vqs, g_elems * sizeof(__half2)));
+      CK(cudaMemset(b.kq, 0, q_words * sizeof(uint32_t)));
+      CK(cudaMemset(b.vq, 0, q_words * sizeof(uint32_t)));
+      CK(cudaMemset(b.kqs, 0, g_elems * sizeof(__half2)));
+      CK(cudaMemset(b.vqs, 0, g_elems * sizeof(__half2)));
+      return b;
+    };
+    auto b_full = alloc_draft();
+    auto b_inc = alloc_draft();
+    auto b_host = alloc_draft();
+
+    KvRef kv_full{d_k, d_v, d_ks, d_vs, b_full.kq, b_full.vq, b_full.kqs, b_full.vqs, bits, words};
+    KvRef kv_inc{d_k, d_v, d_ks, d_vs, b_inc.kq, b_inc.vq, b_inc.kqs, b_inc.vqs, bits, words};
+    KvRef kv_host{h_k_pin, h_v_pin, h_ks_pin, h_vs_pin, b_host.kq, b_host.vq, b_host.kqs, b_host.vqs, bits, words};
+    kv_full.fmt = kv_inc.fmt = kv_host.fmt = fmt;
+    kv_host.host_writes = true;
+
+    materialize_strata_from_kv(kv_full, nkv, hd, 0, pos_end, 0);
+    materialize_strata_from_kv(kv_inc, nkv, hd, 0, split_pos, 0);
+    materialize_strata_from_kv(kv_inc, nkv, hd, split_pos, pos_end, 0);
+    materialize_strata_from_kv(kv_host, nkv, hd, 0, pos_end, 0);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<uint32_t> kq_full(q_words), vq_full(q_words), kq_inc(q_words), vq_inc(q_words), kq_host(q_words),
+        vq_host(q_words);
+    std::vector<__half2> kqs_full(g_elems), vqs_full(g_elems), kqs_inc(g_elems), vqs_inc(g_elems), kqs_host(g_elems),
+        vqs_host(g_elems);
+    CK(cuda_copy(kq_full.data(), b_full.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vq_full.data(), b_full.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(kqs_full.data(), b_full.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vqs_full.data(), b_full.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(kq_inc.data(), b_inc.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vq_inc.data(), b_inc.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(kqs_inc.data(), b_inc.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vqs_inc.data(), b_inc.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(kq_host.data(), b_host.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vq_host.data(), b_host.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(kqs_host.data(), b_host.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(vqs_host.data(), b_host.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+
+    const bool inc_ok = (kq_full == kq_inc) && (vq_full == vq_inc) &&
+                        std::memcmp(kqs_full.data(), kqs_inc.data(), g_elems * sizeof(__half2)) == 0 &&
+                        std::memcmp(vqs_full.data(), vqs_inc.data(), g_elems * sizeof(__half2)) == 0;
+    const bool host_ok = (kq_full == kq_host) && (vq_full == vq_host) &&
+                         std::memcmp(kqs_full.data(), kqs_host.data(), g_elems * sizeof(__half2)) == 0 &&
+                         std::memcmp(vqs_full.data(), vqs_host.data(), g_elems * sizeof(__half2)) == 0;
+
+    // Float64 FWHT + uniform quantization + StrataLayout reference check (Gate 1).
+    const StrataLayout L(hd, bits);
+    const int top = (1 << bits) - 1;
+    const double inv_s = 1.0 / std::sqrt(double(hd));
+    double max_grid_err = 0.0;
+    int code_mismatch = 0;
+    for (int p = 0; p < pos_end; ++p) {
+      for (int kh = 0; kh < nkv; ++kh) {
+        auto check_vec = [&](const std::vector<double>& exact, const std::vector<uint32_t>& qbuf,
+                             const std::vector<__half2>& gbuf, bool is_k) {
+          std::vector<double> x(hd);
+          for (int d = 0; d < hd; ++d) x[d] = exact[(size_t(p) * nkv + kh) * hd + d];
+          for (int len = 1; len < hd; len <<= 1) {
+            for (int i = 0; i < hd; i += 2 * len) {
+              for (int j = 0; j < len; ++j) {
+                const double a = x[i + j], b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+              }
+            }
+          }
+          for (double& v : x) v *= inv_s;
+          double mn = x[0], mx = x[0];
+          for (double v : x) {
+            mn = std::min(mn, v);
+            mx = std::max(mx, v);
+          }
+          const double lo = mn, step = (mx - mn) / double(top + 1);
+          const __half2 ref_g = __floats2half2_rn(float(lo), float(step));
+          const __half2 got_g = gbuf[size_t(p) * nkv + kh];
+          max_grid_err = std::max(max_grid_err, std::fabs(double(__low2float(got_g)) - double(__low2float(ref_g))));
+          max_grid_err =
+              std::max(max_grid_err, std::fabs(double(__high2float(got_g)) - double(__high2float(ref_g))));
+          const double glo = double(__low2float(got_g)), gstep = double(__high2float(got_g));
+          const size_t woff = strata_words_at(p, kh, nkv, words);
+          const int p16 = p & 15;
+          for (int d = 0; d < hd; ++d) {
+            int idx = 0, shift = 0;
+            if (is_k) L.k_code(p16, d, &idx, &shift);
+            else L.v_code(p16, d, &idx, &shift);
+            const int got_c = int((qbuf[woff + idx] >> shift) & uint32_t(top));
+            const double z = gstep > 0.0 ? (x[d] - glo) / gstep : 0.0;
+            const int ref_c = gstep > 0.0 ? std::clamp(int(std::floor(z)), 0, top) : 0;
+            const bool near_tie = std::fabs(z - std::round(z)) < 1e-4;
+            if (got_c != ref_c && !near_tie) ++code_mismatch;
+          }
+        };
+        check_vec(h_k_exact, kq_full, kqs_full, true);
+        check_vec(h_v_exact, vq_full, vqs_full, false);
       }
-      cudaFree(d_k);
-      cudaFree(d_v);
-      cudaFreeHost(h_k_pin);
-      cudaFreeHost(h_v_pin);
-      if (scaled) {
-        cudaFree(d_ks);
-        cudaFree(d_vs);
-        cudaFreeHost(h_ks_pin);
-        cudaFreeHost(h_vs_pin);
-      }
+    }
+    const bool ref_ok = (max_grid_err <= 2e-3) && (code_mismatch == 0);
+    const bool all_ok = inc_ok && host_ok && ref_ok;
+    const std::string tag = std::string("materialize_strata ") + (nvfp4 ? "nvfp4" : fp8 ? "fp8" : "f16");
+    std::printf("  %-4s %-48s inc=%d host=%d grid_err=%.2e mismatch=%d\n", all_ok ? "ok" : "FAIL", tag.c_str(),
+                int(inc_ok), int(host_ok), max_grid_err, code_mismatch);
+    g_fail += !all_ok;
+
+    for (auto b : {b_full, b_inc, b_host}) {
+      cudaFree(b.kq);
+      cudaFree(b.vq);
+      cudaFree(b.kqs);
+      cudaFree(b.vqs);
+    }
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFreeHost(h_k_pin);
+    cudaFreeHost(h_v_pin);
+    if (scaled) {
+      cudaFree(d_ks);
+      cudaFree(d_vs);
+      cudaFreeHost(h_ks_pin);
+      cudaFreeHost(h_vs_pin);
     }
   }
 }

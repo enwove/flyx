@@ -26,10 +26,6 @@ namespace flyx::cuda::cold_simd {
 
 constexpr int kMaxTile = 8;  // input rows that share one decode of a weight row
 
-// ggml file blocks (cold_ggml_kernel): one weight row against up to kMaxTile input rows.
-using Tile = void (*)(const uint8_t* row, const ColdQ8* const* in, int cols, float* out);
-using Tiles = std::array<Tile, kMaxTile>;
-
 // A tile's input rows as the split-plane kernels read them, packed once a call (Q8Set::pack): each row's bytes back to
 // back, its group scales, and the sums of each group's two halves.  The kernels read weight codes with an unsigned
 // offset (NVFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every integer sum
@@ -49,10 +45,11 @@ using SplitTile = void (*)(const uint8_t* codes, const uint8_t* scales, const Pa
 using SplitTiles = std::array<SplitTile, kMaxTile>;
 using Pack = void (*)(const ColdQ8* const* in, int n, int cols, uint8_t* buffer, Packed* out);
 
-// One instruction set's NVFP4 and Q8_0 kernels (cold_q8*.cpp): every tile gives each row the scalar forms' bits.
+// One instruction set's NVFP4 and Q8_0 kernels (cold_q8*.cpp), each with the scalar forms' bits: ggml file blocks one
+// input row at a time (cold_ggml_kernel), split planes in tiles.
 struct Q8Set {
-  const Tiles* nvfp4;
-  const Tiles* q8_0;
+  QuantDot nvfp4;
+  QuantDot q8_0;
   const SplitTiles* nvfp4_split;
   const SplitTiles* q8_0_split;
   Pack pack;
@@ -61,19 +58,13 @@ struct Q8Set {
 // The cold_dot.cpp kernels of one instruction set: one row, or 2, 4 or 8 rows sharing one decode of a weight row.
 using RowsF32 = void (*)(const uint8_t* row, const float* const* in, int cols, float* out);
 using RowsQ8 = void (*)(const uint8_t* row, const ColdQ8* const* in, int cols, float* out);
-using SplitF32 = void (*)(const uint8_t* codes, const uint8_t* scales, const float* const* in, int cols, float* out);
 struct FloatKernels {
   FloatDot one = nullptr;
-  RowsF32 rows[3] = {};  // 2, 4, 8
-  ExpertKernel shared = nullptr;
+  RowsF32 rows[3] = {};  // 2, 4, 8 (Q4_K on AVX2 alone: the split-plane projection's)
 };
 struct QuantKernels {
   QuantDot one = nullptr;
   RowsQ8 rows[3] = {};
-  ExpertKernel shared = nullptr;
-};
-struct SplitF32Kernels {
-  SplitF32 rows[4] = {};  // 1, 2, 4, 8
 };
 
 // A row of bfloat16 weights against up to kMaxTile input rows packed for the set (cold_bf16.cpp); `ahead` is the row
@@ -91,7 +82,6 @@ inline int l2_strip_rows(size_t row_bytes) {
 // Tables the sets read, made at start-up by the dispatchers' files.
 const float* half_e4m3();       // cold_q8.cpp: ggml's NVFP4 e4m3 scale halved, 0x7F as zero
 const float* fp4_codes();       // cold_dot.cpp: e2m1 values (kvalues_mxfp4 / 2)
-const float* e4m3_signed();     // cold_dot.cpp: e4m3 with its sign, 0x7F and 0xFF as zero
 const float* fp4_scales_nv();   // cold_dot.cpp: NVFP4 e4m3 scale bytes (sign ignored), 0x7F as zero
 const float* fp4_scales_mx();   // cold_dot.cpp: MXFP4 e8m0 bytes, halved
 
@@ -109,9 +99,6 @@ FloatKernels float_avx2(int dtype);    // every cold_float_kernel type (cols a m
 FloatKernels float_avx512(int dtype);  // NVFP4, Q2_0, MXFP4, IQ4_NL (cols a multiple of 64)
 QuantKernels iq_avx2(int dtype);       // IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS against ColdQ8
 QuantKernels iq_avx512_vnni(int dtype);
-SplitF32Kernels nvfp4_split_f32_avx2();
-SplitF32Kernels nvfp4_split_f32_avx512();
-
 // cold_bf16_avx2.cpp and cold_bf16_avx512.cpp.
 const Bf16Tiles* bf16_avx2();
 const Bf16Tiles* bf16_avx512();

@@ -37,19 +37,7 @@ const flyx_model_desc* fp8_desc;  // the description the last FP8 open was given
 int reads_offered, tickets;
 const flyx_backend_api* entry() { return &probe; }
 
-// Retired options: no backend takes them, so they fail as unknown options.
-constexpr const char* kRetiredOptions[] = {
-    "gpu_layers=1",          "gpu_experts=1",         "expert_direct=0",      "expert_pack=legacy",
-    "paged_skeleton=0",      "paged_skeleton=1",      "prefill_layer_major=1", "expert_hybrid_share=0",
-    "expert_hybrid_mode=fixed", "expert_hybrid_cache=0", "expert_split_strict=1", "expert_cpu_order=gpu",
-    "expert_cpu_planes=1",   "expert_cpu_profile=1",  "expert_cpu_pool=0",    "expert_cpu_handoff=0",
-    "expert_cpu_driver=1",   "expert_ticket=0",       "expert_mapped_output=1", "expert_adapt=1",
-    "expert_load_order=0",   "expert_load_caches=1",  "expert_relocate_batch=0", "expert_bank_experts=2",
-    "expert_probe_rounds=8", "head_cert=0",           "head_w12=0",           "cost_fit=on",
-    "cost_fit_long=1",       "cost_switch=on",        "joint_fit=on",         "plan_switch=off",
-    "expert_integer=0",      "ddr_probe=1",           "expert_prefill_min=2", "moe_stage_once=0",
-    "kv_full_precision_rows=96", "moe_vec_rounds=1",
-};
+constexpr const char* kUnknownOption = "no_such_option=1";
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -110,13 +98,13 @@ int main(int argc, char** argv) {
 
   if (cuda) {
     flyx_model_desc desc{};
-    for (const char* options : kRetiredOptions) {
+    {
       flyx_open_options oo{};
-      oo.options = options;
+      oo.options = kUnknownOption;
       flyx_bmodel* m = nullptr;
       const int rc = host->open(&desc, &oo, &m);
       check(rc != 0 && !m && std::string(host->last_error()).find("unknown option") != std::string::npos,
-            std::string("CUDA refuses a retired option as unknown: ") + options);
+            "CUDA refuses an unknown option");
       if (m) host->close(m);
     }
     {
@@ -265,11 +253,11 @@ int main(int argc, char** argv) {
     options.backend_options = opt;
     reject(argv[1], options, std::string(opt).substr(0, std::string(opt).find('=')));
   }
-  for (const char* opt : kRetiredOptions) {
+  {
     auto options = o;
     options.backend = "cpu_ref";
-    options.backend_options = opt;
-    reject(argv[1], options, "unknown option \"" + std::string(opt) + "\"");
+    options.backend_options = kUnknownOption;
+    reject(argv[1], options, "unknown option \"" + std::string(kUnknownOption) + "\"");
   }
   const auto publish = probe.place_weights;
   probe.place_weights = nullptr;
@@ -687,7 +675,7 @@ int main(int argc, char** argv) {
     };
     probe.expert_cache_layers = [](flyx_bmodel*, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
       *n = 1;
-      if (capacity > 0) out[0] = {0, INT32_MAX, 0, 1};
+      if (capacity > 0) out[0] = {0, INT32_MAX, 1};
       return 0;
     };
     auto e = std::make_unique<Engine>();
