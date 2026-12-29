@@ -64,8 +64,6 @@ struct DecodeProblem {
   bool cpu_backend;
   bool unlimited_device;
 
-  // The bounds the backend sets on `layer`'s expert cache; nullptr: it gives the layer none.
-  const RuntimeStateSnapshot::ExpertCacheLayer* cache_bounds(int layer) const;
   // A visit's scan of the low-bit copy, its block selection and refinement: their launches and syncs.
   double index_scan_ms() const;
 };

@@ -1,8 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The decode expert cache (expert_cache.cu): a round's routed experts found in a layer's device slots, or brought
-// there from pinned host memory, ahead of the layer's expert GEMMs, which read every expert through the layer's base
-// table.  An expert that leaves the device without a host copy takes the host place of the one that comes in: every
-// expert has one home, and a layer's host places hold the experts its slots do not.
+// The decode expert cache (expert_cache.cu): a round's routed experts found in device slots, or brought there from
+// pinned host memory, ahead of the layer's expert GEMMs, which read every expert through the layer's base table.  The
+// layers whose experts take the same bytes share one cache: a miss in one takes the slot of the expert any of them used
+// longest ago, so that each layer holds as many as its routes keep warm.  An expert that leaves the device without a
+// host copy takes the host place of the one that comes in: every expert has one home, and the host places hold the
+// experts the slots do not.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -14,18 +16,19 @@ namespace flyx::cuda {
 
 constexpr int kExpertCacheExperts = 1024;  // the most experts a cached layer has
 constexpr int kExpertCachePairs = 1024;    // the most (row, expert) pairs one plan takes
+// The most slots of one cache: a plan holds their ages in shared memory, of which every GPU gives a block 96 KB.
+constexpr int kExpertCacheSlots = 22528;
 
-// expert_slot of an expert without a slot: its bytes are the pinned host copy's (kExpertCacheHost), or it stays on the
-// device at an address no round changes (kExpertCachePinned).
+// expert_slot of an expert in host memory: its bytes are the pinned host copy's.
 constexpr int32_t kExpertCacheHost = -1;
-constexpr int32_t kExpertCachePinned = -2;
 
-// A cached layer's counts since its tables were written, in distinct routed experts of a plan: found at a fixed device
-// address, found in a slot, copied into one, and left in host memory because the round needed more slots than it has.
+// A cache's counts since its tables were written, in distinct routed experts of a plan: found in a slot, copied into
+// one, and left in host memory because the round needed more slots than there are.
 struct ExpertCacheHead {
   int32_t slots = 0;
-  uint32_t tick = 0;  // plans made: the clock of slot_used
-  uint64_t pinned = 0, hits = 0, fills = 0, mapped = 0;
+  uint32_t layers = 1;  // the layers that plan on it, once a round each
+  uint32_t tick = 0;    // plans made, every layer's: the clock of slot_used
+  uint64_t hits = 0, fills = 0, mapped = 0;
 };
 
 // An expert's bytes from its host copy at `src` to the slot at `dst`; `back`: where the slot's own bytes go first (the
@@ -36,27 +39,43 @@ struct ExpertCacheCopy {
   uint8_t* back = nullptr;
 };
 
-// A layer's cache on the device.  The addresses do not change while the model is open, so a captured round graph
-// holds them; the slot count and everything a plan changes lie behind them.
-struct ExpertCacheTables {
-  ExpertCacheHead* head = nullptr;
-  int32_t* slot_expert = nullptr;       // [experts]: the expert whose bytes slot s holds (-1: none)
-  uint32_t* slot_used = nullptr;        // [experts]: the tick of the last plan that routed to slot s
-  uint8_t** slot_base = nullptr;        // [experts]: slot s's device address
-  int32_t* expert_slot = nullptr;       // [experts]: expert e's slot, kExpertCacheHost or kExpertCachePinned
-  int32_t* copies = nullptr;            // the last plan's copies, and the list of them [experts]
-  ExpertCacheCopy* copy = nullptr;
+// What a plan changes of a layer whose expert comes or goes.
+struct ExpertCacheLayerTables {
+  int32_t* expert_slot = nullptr;       // [experts]: expert e's slot, or kExpertCacheHost
   const uint8_t** bases = nullptr;      // [experts]: the layer's base table, what its GEMMs read (ExpertGroupTable)
   const uint8_t** hosts = nullptr;      // [experts]: the experts' pinned host copies (null: on the device alone)
   uint8_t* resident = nullptr;          // [experts]: 1 where bases[e] is device memory
-  int experts = 0;
-  size_t bytes = 0;                     // an expert's bytes, a multiple of 16
 };
 
+// The expert `e` of the cache's layer `layer`, as a slot names it.
+struct ExpertCacheName {
+  uint16_t layer = 0, expert = 0;
+};
+
+// A cache on the device, as one of its layers' plans take it.  The addresses do not change while the model is open, so
+// a captured round graph holds them; the slot count and everything a plan changes lie behind them.
+struct ExpertCacheTables {
+  ExpertCacheHead* head = nullptr;
+  ExpertCacheName* slot_expert = nullptr;           // [slots]: whose bytes slot s holds
+  uint32_t* slot_used = nullptr;                    // [slots]: the tick of the last plan that routed to slot s
+  uint8_t** slot_base = nullptr;                    // [slots]: slot s's device address
+  const ExpertCacheLayerTables* layers = nullptr;   // the cache's layers
+  int32_t* copies = nullptr;                        // this layer's last plan's copies, and the list of them [experts]
+  ExpertCacheCopy* copy = nullptr;
+  int layer = 0, experts = 0;                       // this layer among them, and its experts
+  int most_slots = 0;                               // the arrays' length: the experts of every layer of the cache
+  size_t bytes = 0;                                 // an expert's bytes, a multiple of 16
+};
+
+// Once, before the first plan, and not inside a graph's capture: the plan's shared memory for kExpertCacheSlots ages.
+void prepare_expert_cache();
+
 // Gives every expert of `ids` [pairs] that lies in host memory a slot: the slots whose expert was routed to longest ago
-// (slot_used, the lower slot on a tie), never one this plan's own ids need.  Rewrites bases, resident, hosts and the
-// slot tables, and lists the copies expert_cache_fill makes.  An expert past the slots stays in host memory, where its
-// base goes on pointing: the GEMMs read the same bytes either way.
+// (slot_used, the lower slot on a tie), never one routed to within the last round (this plan's own, and those of fewer
+// plans ago than the cache has layers: a round that routes to more experts than there are slots would otherwise have
+// each layer throw out what the next ones are about to read, and find none).  Rewrites the slot tables and both layers'
+// (bases, resident, hosts, expert_slot), and lists the copies expert_cache_fill makes.  An expert past the slots stays
+// in host memory, where its base goes on pointing: the GEMMs read the same bytes either way.
 void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st);
 
 // The last plan's copies, read (and, with a copy's `back`, written) by the shaders in mapped host memory, in one launch

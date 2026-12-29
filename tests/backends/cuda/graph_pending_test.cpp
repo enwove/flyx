@@ -16,9 +16,8 @@
 //             and fill ahead of each MoE block's GEMMs, and a latent block's fork, its copies beside its projections,
 //             plus +1 moe_group_tasks kernel on R >= 2 / adaptive verify plans where routes_ahead() disables
 //             routes_grouped()) a later decode plan may give the layer, as long as that count stays: on a model whose
-//             gather flags do not change, the count made at load, before any decode plan.  No room for a layer no plan
-//             can give one: expert_cache_mb leaves it fewer than top-k slots, or the last decode plan left its cold
-//             experts to other reads than the GPU's of pinned memory.
+//             gather flags do not change, the count made at load, before any decode plan.  No room for a layer
+//             whose cold experts the last decode plan left to other reads than the GPU's of pinned memory.
 //   subsumed: a drafter's chain no wider than its counted adaptive plan runs in that plan's graph (subsuming_drafter,
 //             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
@@ -318,18 +317,6 @@ void cached() {
   plan_counted(&m, &adaptive, first, m.gather_flips.load());
   require(graph_keep(s, false) == first + 3 * (heads + cache_room(2)), "cached: room in each verify branch");
   forget_graphs(&m, &adaptive);
-
-  // expert_cache_mb leaving a layer fewer than top-k slots: none of its room either (6 MiB shared by the three layers
-  // with tables: 2 slots each, 5 MiB: 1).
-  for (const auto& [mb, layers] : {std::pair{6, 2}, std::pair{5, 0}}) {
-    BackendOptions o = options;
-    o.expert_cache_mb = mb;
-    flyx_bmodel capped(o);
-    cache_model(capped);
-    const size_t n = paged::expert_cache_blocks(&capped, false, 0);
-    const std::string what = "cached: expert_cache_mb's slots against top-k (mb " + std::to_string(mb) + ")";
-    require(int(n) == layers, what.c_str());
-  }
 }
 
 void subsumed() {

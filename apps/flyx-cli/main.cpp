@@ -758,7 +758,7 @@ struct ExpertCacheUse {
   }
 };
 ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_expert_cache_stats& b) {
-  return {b.rounds - a.rounds, b.pinned + b.hits - a.pinned - a.hits, b.fills - a.fills, b.mapped - a.mapped};
+  return {b.rounds - a.rounds, b.hits - a.hits, b.fills - a.fills, b.mapped - a.mapped};
 }
 
 // What both kinds of bench record start with.

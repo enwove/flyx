@@ -909,7 +909,7 @@ class Engine {
   // RuntimeStateSnapshot::expert_cache: the backend's flyx_expert_cache_stats::enabled, and once the experts are packed,
   // whether it names a layer (expert_cache_layers_).
   bool expert_cache_ = false;
-  std::vector<plan::RuntimeStateSnapshot::ExpertCacheLayer> expert_cache_layers_;
+  std::vector<int> expert_cache_layers_;
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
   // Physical layer -> the bytes of its placed dense object the CPU's MLP reads in place (place_weights' report; empty
   // before it).

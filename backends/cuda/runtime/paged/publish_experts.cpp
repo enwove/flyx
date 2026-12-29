@@ -30,7 +30,7 @@ class LayerBinding {
     el_.resident_experts = resident_experts_;
     el_.baseline_bases = bases_;
     size_stage();
-    all_resident_ = resident_experts_ >= el_.n_experts;
+    all_resident_ = !cached_ && resident_experts_ >= el_.n_experts;  // (a cached layer's experts may leave)
     for (int blk : el_.moe_blocks) bind_block(std::get<MoeBlock>(pub_.m->blocks[size_t(blk)]));
     upload_tables();
   }

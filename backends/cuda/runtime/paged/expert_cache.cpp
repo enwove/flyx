@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
+#include <utility>
 
 namespace flyx::cuda::paged {
 
@@ -15,17 +17,18 @@ namespace {
 constexpr size_t kAlign = 64;
 size_t aligned(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
-// A layer's image: what a seeding writes and a sync reads back, one after the other at `base` (the device's address or
-// the mirror's).
+// What a seeding writes and a sync reads back of a cache, one after the other at `base` (the device's address or the
+// mirror's); a layer's expert_slot lies apart.
 struct Image {
   ExpertCacheHead* head = nullptr;
-  int32_t *slot_expert = nullptr, *expert_slot = nullptr;
+  ExpertCacheName* slot_expert = nullptr;
   uint32_t* slot_used = nullptr;
   uint8_t** slot_base = nullptr;
+  ExpertCacheLayerTables* layers = nullptr;
   size_t bytes = 0;
 };
 
-Image image_of(uint8_t* base, int experts) {
+Image image_of(uint8_t* base, const ExpertCache& c) {
   Image im;
   size_t at = 0;
   auto take = [&](auto*& p, size_t n) {
@@ -33,12 +36,11 @@ Image image_of(uint8_t* base, int experts) {
     p = reinterpret_cast<T*>(base + at);
     at += aligned(n * sizeof(T));
   };
-  const size_t E = size_t(experts);
   take(im.head, 1);
-  take(im.slot_expert, E);
-  take(im.expert_slot, E);
-  take(im.slot_used, E);
-  take(im.slot_base, E);
+  take(im.slot_expert, size_t(c.most_slots));
+  take(im.slot_used, size_t(c.most_slots));
+  take(im.slot_base, size_t(c.most_slots));
+  take(im.layers, c.layers.size());
   im.bytes = at;
   return im;
 }
@@ -87,19 +89,6 @@ bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {
   });
 }
 
-// The most slots expert_cache_mb leaves a layer: its share of the bytes, by every layer with tables.
-int64_t most_slots(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l) {
-  if (m->opt.expert_cache_mb <= 0) return INT32_MAX;
-  int64_t cached_layers = 0;
-  for (const ExpertCacheLayer& x : c.layers) cached_layers += x.tables.head != nullptr;
-  return std::min<int64_t>(INT32_MAX, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
-}
-
-// Whether expert_cache_mb leaves a layer top-k slots at the most residents it can have (all of its experts but one).
-bool slots_can_serve(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, const ExpertLayer& el) {
-  return std::min(int64_t(el.n_experts) - 1, most_slots(m, c, l)) >= std::max(1, el.top_k);
-}
-
 }  // namespace
 
 ExpertCacheState::~ExpertCacheState() {
@@ -108,42 +97,60 @@ ExpertCacheState::~ExpertCacheState() {
 
 void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   ExpertCacheState& c = st.expert_cache;
-  if (!m || st.from_test || m->opt.expert_cache_mb == 0 || c.device) return;
+  if (!m || st.from_test || !m->opt.expert_cache || c.device) return;
   c.layers.resize(st.expert_layers.size());
   size_t lists = 0;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
     if (!swappable(el)) continue;
+    const size_t bytes = el.groups.front().slab_bytes;
+    int at = 0;
+    while (at < int(c.caches.size()) && (c.caches[size_t(at)].bytes != bytes ||
+                                         c.caches[size_t(at)].most_slots + el.n_experts > kExpertCacheSlots))
+      ++at;
+    if (at == int(c.caches.size())) c.caches.emplace_back().bytes = bytes;
+    ExpertCache& cache = c.caches[size_t(at)];
+    c.layers[li].cache = at;
+    c.layers[li].tables.layer = int(cache.layers.size());
+    cache.layers.push_back(int(li));
+    cache.most_slots += el.n_experts;
     c.layers[li].image_at = c.image_bytes;
-    c.image_bytes += image_of(nullptr, el.n_experts).bytes;
+    c.image_bytes += aligned(size_t(el.n_experts) * sizeof(int32_t));
     lists += copy_list_bytes(el.n_experts);
   }
   if (!c.image_bytes) return;
+  prepare_expert_cache();
+  for (ExpertCache& cache : c.caches) {
+    cache.image_at = c.image_bytes;
+    c.image_bytes += image_of(nullptr, cache).bytes;
+  }
   c.host = m->host_pinned<uint8_t>(c.image_bytes);
   c.places = m->host_pinned<const uint8_t*>(c.layers.size() * kExpertCacheExperts);
   std::memset(c.host, 0, c.image_bytes);
   CK(create_event_flags(&c.turn, cudaEventDisableTiming));
   uint8_t* const device = m->alloc<uint8_t>(c.image_bytes + lists);
   uint8_t* list = device + c.image_bytes;
-  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-    const ExpertLayer& el = st.expert_layers[li];
-    if (!swappable(el)) continue;
-    ExpertCacheLayer& l = c.layers[li];
-    const Image im = image_of(device + l.image_at, el.n_experts);
-    l.tables.head = im.head;
-    l.tables.slot_expert = im.slot_expert;
-    l.tables.slot_used = im.slot_used;
-    l.tables.slot_base = im.slot_base;
-    l.tables.expert_slot = im.expert_slot;
-    l.tables.copies = reinterpret_cast<int32_t*>(list);
-    l.tables.copy = reinterpret_cast<ExpertCacheCopy*>(list + aligned(sizeof(int32_t)));
-    list += copy_list_bytes(el.n_experts);
-    l.tables.bases = el.dev_bases;
-    l.tables.hosts = el.dev_hosts;
-    l.tables.resident = el.dev_resident;
-    l.tables.experts = el.n_experts;
-    l.tables.bytes = el.groups.front().slab_bytes;
-    l.prompt_seen.assign(size_t(el.n_experts), 0);
+  for (const ExpertCache& cache : c.caches) {
+    const Image im = image_of(device + cache.image_at, cache), mirror = image_of(c.host + cache.image_at, cache);
+    for (size_t at = 0; at < cache.layers.size(); ++at) {
+      const ExpertLayer& el = st.expert_layers[size_t(cache.layers[at])];
+      ExpertCacheLayer& l = c.layers[size_t(cache.layers[at])];
+      ExpertCacheTables& t = l.tables;
+      mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), el.dev_bases, el.dev_hosts,
+                           el.dev_resident};
+      t.head = im.head;
+      t.slot_expert = im.slot_expert;
+      t.slot_used = im.slot_used;
+      t.slot_base = im.slot_base;
+      t.layers = im.layers;
+      t.copies = reinterpret_cast<int32_t*>(list);
+      t.copy = reinterpret_cast<ExpertCacheCopy*>(list + aligned(sizeof(int32_t)));
+      list += copy_list_bytes(el.n_experts);
+      t.experts = el.n_experts;
+      t.most_slots = cache.most_slots;
+      t.bytes = cache.bytes;
+      l.prompt_seen.assign(size_t(el.n_experts), 0);
+    }
   }
   c.device = device;
 }
@@ -155,28 +162,27 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
   if (li >= c.layers.size() || !c.layers[li].tables.head) return false;
   ExpertCacheLayer& l = c.layers[li];
   const ExpertLayer& el = st.expert_layers[li];
+  ExpertCache& cache = c.caches[size_t(l.cache)];
   const int E = el.n_experts;
-  const Image im = image_of(c.host + l.image_at, E);
-
-  std::vector<int> order;  // the residents
-  for (int e = 0; e < E; ++e) {
+  for (int e = 0; e < E && cold; ++e) {
     const int tid = el.groups[size_t(e)].tid;
     const ObjectRecord& rec = m->paged->objects().get(tid);
     // Every copy in host memory is one the GPU reads there.  A resident may have none, or lose its own with this bind
     // (ResidentWeights::release_hosts).
     const bool alone = resident[size_t(e)] && (!rec.has_host_backing() ||
                                                (rec.release_host_on_move && !m->paged->is_dual_copy_host(tid)));
-    cold &= alone || (rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes));
-    if (resident[size_t(e)]) order.push_back(e);
+    cold = alone || (rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes));
   }
-  const int64_t slots = std::min(int64_t(order.size()), most_slots(m, c, l));
-  if (!cold || int(order.size()) >= E || slots < std::max(1, el.top_k) || !layer_takes_cache(m, el)) {
-    *im.head = {};  // (no order to keep: the next plan with a cache starts from the prompt's routes)
-    return false;
-  }
+  // (a cache whose layers the device holds whole has nothing to bring in)
+  const bool any_cold = std::any_of(cache.layers.begin(), cache.layers.end(), [&](int at) {
+    const auto& groups = st.expert_layers[size_t(at)].groups;
+    return std::any_of(groups.begin(), groups.end(),
+                       [&](const ExpertGroupEntry& ge) { return !m->paged->is_resident_object(ge.tid); });
+  });
+  if (!cold || !any_cold || !layer_takes_cache(m, el)) return false;
 
-  // How lately each expert was routed to, hottest first: the prompt's own routes (read once a bind, for the first
-  // layer that takes the cache), then the last sync's order, then the routing prior.
+  // How lately each expert was routed to: the prompt's own routes (read once a bind, for the first layer that takes the
+  // cache), then the last sync's order, then the routing prior.
   if (!st.hist_cached_for_gather) {
     st.hist_cached_for_gather = fetch_route_histograms(st);
     ++c.route_reads;
@@ -184,44 +190,23 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
   const uint32_t* prompt = nullptr;
   if (st.hist_cached_for_gather && st.host_hist_pinned.data && li < st.hist_offsets.size() && el.route_histogram)
     prompt = st.host_hist_pinned.data + st.hist_offsets[li];
-  std::vector<uint32_t> routed(size_t(E), 0), used(size_t(E), 0);
-  for (int e = 0; prompt && e < E; ++e) {
-    routed[size_t(e)] = prompt[e] - l.prompt_seen[size_t(e)];
-    l.prompt_seen[size_t(e)] = prompt[e];
-  }
-  for (int s = 0; s < im.head->slots; ++s)
-    if (const int e = im.slot_expert[s]; e >= 0 && e < E) used[size_t(e)] = im.slot_used[s];
+  std::unordered_map<int, uint32_t> used;  // by object
+  for (const ExpertCache::Slot& s : cache.last_slots)
+    if (s.name.layer == l.tables.layer) used[s.tid] = s.used;
   const bool prior = int(el.prior_scores.size()) == E;
-  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-    if (routed[size_t(a)] != routed[size_t(b)]) return routed[size_t(a)] > routed[size_t(b)];
-    if (used[size_t(a)] != used[size_t(b)]) return used[size_t(a)] > used[size_t(b)];
-    return prior && el.prior_scores[size_t(a)] > el.prior_scores[size_t(b)];
-  });
-
-  ExpertCacheHead head;
-  head.slots = int(slots);
-  head.tick = uint32_t(slots);
-  *im.head = head;
-  l.seen = head;
-  l.slot_tid.assign(size_t(slots), -1);
   for (int e = 0; e < E; ++e) {
-    im.expert_slot[e] = resident[size_t(e)] ? kExpertCachePinned : kExpertCacheHost;
-    im.slot_expert[e] = -1;
-    im.slot_used[e] = 0;
-    im.slot_base[e] = nullptr;
-  }
-  for (int s = 0; s < int(slots); ++s) {
-    const int e = order[order.size() - size_t(slots) + size_t(s)];  // hottest first
-    im.expert_slot[e] = s;
-    im.slot_expert[s] = e;
-    im.slot_used[s] = uint32_t(slots) - uint32_t(s);
-    im.slot_base[s] = const_cast<uint8_t*>(bases[size_t(e)]);
-    l.slot_tid[size_t(s)] = el.groups[size_t(e)].tid;
+    ExpertCache::Slot s;
+    if (prompt) s.routed = prompt[e] - std::exchange(l.prompt_seen[size_t(e)], prompt[e]);
+    if (!resident[size_t(e)]) continue;
+    s.name = {uint16_t(l.tables.layer), uint16_t(e)};
+    s.tid = el.groups[size_t(e)].tid;
+    s.base = const_cast<uint8_t*>(bases[size_t(e)]);
+    if (const auto it = used.find(s.tid); it != used.end()) s.used = it->second;
+    s.prior = prior ? el.prior_scores[size_t(e)] : 0.0;
+    cache.slots.push_back(s);
   }
   l.live = true;
   ++c.live_layers;
-  c.live_slots += size_t(slots);
-  c.slot_bytes += size_t(slots) * l.tables.bytes;
   return true;
 }
 
@@ -232,6 +217,31 @@ bool expert_cache_live(const PagedWeightsState& st, size_t li) {
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   ExpertCacheState& c = st.expert_cache;
   if (!c.live_layers) return false;
+  for (ExpertCacheLayer& l : c.layers)
+    if (l.tables.head) std::fill_n(reinterpret_cast<int32_t*>(c.host + l.image_at), l.tables.experts, kExpertCacheHost);
+  for (ExpertCache& cache : c.caches) {
+    // the coldest first: a slot's place is its age
+    std::stable_sort(cache.slots.begin(), cache.slots.end(), [](const ExpertCache::Slot& a, const ExpertCache::Slot& b) {
+      return std::tie(a.routed, a.used, a.prior) < std::tie(b.routed, b.used, b.prior);
+    });
+    const Image im = image_of(c.host + cache.image_at, cache);
+    ExpertCacheHead head;
+    head.slots = int(cache.slots.size());
+    head.layers = uint32_t(std::count_if(cache.layers.begin(), cache.layers.end(),
+                                         [&](int li) { return c.layers[size_t(li)].live; }));
+    head.tick = uint32_t(cache.slots.size());
+    *im.head = cache.seen = head;
+    for (size_t s = 0; s < cache.slots.size(); ++s) {
+      ExpertCache::Slot& slot = cache.slots[s];
+      im.slot_expert[s] = slot.name;
+      im.slot_used[s] = slot.used = uint32_t(s) + 1;
+      im.slot_base[s] = slot.base;
+      const ExpertCacheLayer& l = c.layers[size_t(cache.layers[slot.name.layer])];
+      reinterpret_cast<int32_t*>(c.host + l.image_at)[slot.name.expert] = int32_t(s);
+    }
+    c.live_slots += cache.slots.size();
+    c.slot_bytes += cache.slots.size() * cache.bytes;
+  }
   (void)m->paged->lanes().h2d(
       [&](cudaStream_t s) { copy_on_stream(c.device, c.host, c.image_bytes, cudaMemcpyHostToDevice, s); });
   return true;
@@ -240,6 +250,10 @@ bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
 void retire_expert_cache(PagedWeightsState& st) noexcept {
   ExpertCacheState& c = st.expert_cache;
   for (ExpertCacheLayer& l : c.layers) l.live = false;
+  for (ExpertCache& cache : c.caches) {
+    if (!cache.slots.empty()) cache.last_slots = std::move(cache.slots);
+    cache.slots.clear();
+  }
   c.live_layers = 0;
   c.live_slots = c.slot_bytes = 0;
   c.moves.clear();
@@ -251,27 +265,37 @@ bool expert_cache_dirty(const flyx_bmodel* m) {
 
 namespace {
 
-// The layer's objects in the host places the rounds left its experts at (`at`, by expert: null, on the device alone).
-void take_host_places(ObjectTable& tbl, ExpertLayer& el, const uint8_t* const* at) {
+// The live layers' objects in the host places the rounds left their experts at (null: on the device alone).
+void take_host_places(ObjectTable& tbl, PagedWeightsState& st, const ExpertCache& cache) {
+  const ExpertCacheState& c = st.expert_cache;
   const auto place = [&](int tid) { return dense_host_ptr(tbl.get(tid), /*from_test=*/false); };
+  const auto each = [&](auto&& f) {
+    for (int li : cache.layers) {
+      if (!c.layers[size_t(li)].live) continue;
+      ExpertLayer& el = st.expert_layers[size_t(li)];
+      for (int e = 0; e < el.n_experts; ++e) f(el, e, c.places[size_t(li) * kExpertCacheExperts + size_t(e)]);
+    }
+  };
   std::unordered_map<const uint8_t*, int> holder;  // a place's object
-  for (const ExpertGroupEntry& ge : el.groups)
-    if (const uint8_t* p = place(ge.tid)) holder[p] = ge.tid;
-  for (int e = 0; e < el.n_experts; ++e) {
+  each([&](ExpertLayer& el, int e, const uint8_t*) {
+    const int tid = el.groups[size_t(e)].tid;
+    if (const uint8_t* p = place(tid)) holder[p] = tid;
+  });
+  each([&](ExpertLayer& el, int e, const uint8_t* at) {
     const int tid = el.groups[size_t(e)].tid;
     const uint8_t* const had = place(tid);
-    if (!at[e] || at[e] == had) continue;
-    const int other = holder.at(at[e]);
+    if (!at || at == had) return;
+    const int other = holder.at(at);
     tbl.exchange_host_places(tid, other);
-    holder[at[e]] = tid;
+    holder[at] = tid;
     if (had) holder[had] = other;
-  }
-  for (int e = 0; e < el.n_experts; ++e) {
+  });
+  each([&](ExpertLayer& el, int e, const uint8_t* at) {
     ExpertGroupEntry& ge = el.groups[size_t(e)];
     refresh_expert_group_host(ge, tbl.get(ge.tid), /*from_test=*/false);
-    if (ge.host_ptr != at[e]) throw std::logic_error("expert cache: a host place of two experts");
-    el.last_hosts[size_t(e)] = at[e];
-  }
+    if (ge.host_ptr != at) throw std::logic_error("expert cache: a host place of two experts");
+    el.last_hosts[size_t(e)] = at;
+  });
 }
 
 }  // namespace
@@ -288,42 +312,54 @@ void sync_expert_cache(flyx_bmodel* m) {
     copy_on_stream(c.host, c.device, c.image_bytes, cudaMemcpyDeviceToHost, s);
     for (size_t li = 0; li < c.layers.size(); ++li)
       if (c.layers[li].live)
-        copy_on_stream(c.places + li * kExpertCacheExperts, c.layers[li].tables.hosts,
+        copy_on_stream(c.places + li * kExpertCacheExperts, st.expert_layers[li].dev_hosts,
                        size_t(st.expert_layers[li].n_experts) * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, s);
   });
   rt.lanes().sync(FenceStream::kD2H);
   ObjectTable& tbl = rt.objects();
-  for (size_t li = 0; li < c.layers.size(); ++li) {
-    ExpertCacheLayer& l = c.layers[li];
-    if (!l.live) continue;
-    ExpertLayer& el = st.expert_layers[li];
-    const Image im = image_of(c.host + l.image_at, el.n_experts);
-    c.rounds += im.head->tick - l.seen.tick;
-    c.pinned += im.head->pinned - l.seen.pinned;
-    c.hits += im.head->hits - l.seen.hits;
-    c.fills += im.head->fills - l.seen.fills;
-    c.mapped += im.head->mapped - l.seen.mapped;
-    l.seen = *im.head;
+  for (ExpertCache& cache : c.caches) {
+    if (cache.slots.empty()) continue;
+    const Image im = image_of(c.host + cache.image_at, cache);
+    c.rounds += im.head->tick - cache.seen.tick;
+    c.hits += im.head->hits - cache.seen.hits;
+    c.fills += im.head->fills - cache.seen.fills;
+    c.mapped += im.head->mapped - cache.seen.mapped;
+    cache.seen = *im.head;
     // A slot at a time, the object at its pool bytes takes the name of the expert in them, and that expert's old object
     // the name it had.  Slots hold different experts, so an exchange undoes none before it.
-    for (size_t slot = 0; slot < l.slot_tid.size(); ++slot) {
-      const int in = im.slot_expert[slot], tid = l.slot_tid[slot];
-      if (in < 0 || in >= el.n_experts) throw std::logic_error("expert cache: a slot without an expert");
-      const int out = int(tbl.get(tid).expert_first), in_tid = el.groups[size_t(in)].tid;
-      if (in_tid == tid) continue;
-      const flyx_expert_move move{tbl.get(tid).key, tbl.get(in_tid).key};
-      tbl.exchange_names(tid, in_tid);
-      std::swap(el.groups[size_t(in)].tid, el.groups[size_t(out)].tid);
+    const auto entry = [&](ExpertCacheName n) -> ExpertGroupEntry& {
+      return st.expert_layers[size_t(cache.layers.at(n.layer))].groups.at(n.expert);
+    };
+    std::unordered_map<int, size_t> slot_of;  // by object
+    for (size_t s = 0; s < cache.slots.size(); ++s) slot_of[cache.slots[s].tid] = s;
+    for (size_t s = 0; s < cache.slots.size(); ++s) {
+      ExpertCache::Slot& slot = cache.slots[s];
+      slot.used = ~(im.head->tick - im.slot_used[s]);  // (the later the larger, though the clock wraps round)
+      const ExpertCacheName in = im.slot_expert[s], out = slot.name;
+      ExpertGroupEntry &came = entry(in), &left = entry(out);
+      const int in_tid = came.tid;
+      if (in_tid == slot.tid) continue;
+      const flyx_expert_move move{tbl.get(slot.tid).key, tbl.get(in_tid).key};
+      tbl.exchange_names(slot.tid, in_tid);
+      std::swap(came.tid, left.tid);
+      slot.name = in;
+      if (const auto it = slot_of.find(in_tid); it != slot_of.end()) cache.slots[it->second].name = out;
       c.moves.push_back(move);
     }
-    take_host_places(tbl, el, c.places + li * kExpertCacheExperts);
-    for (int e = 0; e < el.n_experts; ++e) {
-      const int slot = im.expert_slot[e];
-      if (slot == kExpertCachePinned) continue;
-      el.last_bases[size_t(e)] = slot >= 0 ? im.slot_base[slot] : el.last_hosts[size_t(e)];
-      el.last_resident[size_t(e)] = slot >= 0;
+    take_host_places(tbl, st, cache);
+    for (int li : cache.layers) {
+      if (!c.layers[size_t(li)].live) continue;
+      ExpertLayer& el = st.expert_layers[size_t(li)];
+      const int32_t* const expert_slot = reinterpret_cast<const int32_t*>(c.host + c.layers[size_t(li)].image_at);
+      el.resident_experts = 0;
+      for (int e = 0; e < el.n_experts; ++e) {
+        const int slot = expert_slot[e];
+        el.last_bases[size_t(e)] = slot >= 0 ? im.slot_base[slot] : el.last_hosts[size_t(e)];
+        el.last_resident[size_t(e)] = slot >= 0;
+        el.resident_experts += slot >= 0;
+      }
+      el.baseline_bases = el.last_bases;
     }
-    el.baseline_bases = el.last_bases;
   }
   c.dirty = false;
 }
@@ -340,7 +376,7 @@ int take_expert_moves(flyx_bmodel* m, flyx_expert_move* out, uint32_t capacity, 
 
 void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out) {
   *out = {};
-  out->enabled = m->opt.expert_cache_mb != 0 &&
+  out->enabled = m->opt.expert_cache &&
                  std::any_of(m->blocks.begin(), m->blocks.end(), [&](const auto& b) {
                    const auto* moe = std::get_if<MoeBlock>(&b);
                    return moe && moe->n_experts > 1 && rounds_read_tables(m, *moe);
@@ -351,7 +387,6 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->slots = int32_t(c.live_slots);
   out->slot_bytes = c.slot_bytes;
   out->rounds = c.rounds;
-  out->pinned = c.pinned;
   out->hits = c.hits;
   out->fills = c.fills;
   out->mapped = c.mapped;
@@ -366,9 +401,8 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
   for (size_t li = 0; li < c.layers.size() && li < st.expert_layers.size(); ++li) {
     const ExpertCacheLayer& l = c.layers[li];
     const ExpertLayer& el = st.expert_layers[li];
-    if (!l.tables.head || !layer_takes_cache(m, el) || !slots_can_serve(m, c, l, el)) continue;
-    if (*n < capacity)
-      out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), l.live ? 1 : 0};
+    if (!l.tables.head || !layer_takes_cache(m, el)) continue;
+    if (*n < capacity) out[*n] = {el.physical_layer, l.live ? 1 : 0};
     ++*n;
   }
 }
@@ -381,7 +415,7 @@ size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) 
   for (size_t li = 0; li < c.layers.size() && li < st.expert_layers.size(); ++li) {
     const ExpertCacheLayer& l = c.layers[li];
     const ExpertLayer& el = st.expert_layers[li];
-    if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el) && slots_can_serve(m, c, l, el))) continue;
+    if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el))) continue;
     const bool drafter = st.drafter_expert_layer >= 0 && el.physical_layer == st.drafter_expert_layer;
     n += el.moe_blocks.size() * (drafter ? size_t(std::max(mtp_steps, 0)) : 1);
   }

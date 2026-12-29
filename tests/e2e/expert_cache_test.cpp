@@ -96,8 +96,8 @@ flyx_expert_cache_stats stats_of(Engine& e) {
 }
 
 std::string counted(const flyx_expert_cache_stats& s) {
-  return std::to_string(s.layers) + " layers, " + std::to_string(s.slots) + " slots, " + std::to_string(s.pinned) +
-         " pinned, " + std::to_string(s.hits) + " found, " + std::to_string(s.fills) + " copied, " +
+  return std::to_string(s.layers) + " layers, " + std::to_string(s.slots) + " slots, " +
+         std::to_string(s.hits) + " found, " + std::to_string(s.fills) + " copied, " +
          std::to_string(s.mapped) + " read in place, " + std::to_string(s.route_reads) + " waits for routes";
 }
 
@@ -485,7 +485,7 @@ void model_cases(const Model& m, const char* only) {
                                    {"fusion=0", Case::kCache, true},
                                    {"pdl=1", Case::kCache},
                                    {"pdl=0", Case::kCache},
-                                   {"expert_cache_mb=0", Case::kNone},
+                                   {"expert_cache=0", Case::kNone},
                                    // Rounds that read each expert at an address of its own: no layer has a cache.
                                    {"moe_tables=0", Case::kNone},
                                    // The copies in line, before the experts.
@@ -521,7 +521,7 @@ void model_cases(const Model& m, const char* only) {
     check(same_replies(got, want), what + ": the replies of every expert on the device");
     if (c.options.empty()) graphed(m, what);
     if (c.layers == Case::kCache)
-      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0 && s.pinned == 0,
+      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0,
             what + ": rounds replaced experts (" + counted(s) + ")");
     else if (c.layers == Case::kNone)
       check(s.layers == 0 && s.fills == 0 && s.route_reads == 0,
@@ -554,7 +554,7 @@ void model_cases(const Model& m, const char* only) {
     auto e = load(m, o, what);
     check(same_replies(conversations(*e), want), what + ": the replies of every expert on the device");
     const auto s = stats_of(*e);
-    check(s.layers > 0 && s.fills > 0 && s.pinned == 0, what + ": rounds replaced experts (" + counted(s) + ")");
+    check(s.layers > 0 && s.fills > 0, what + ": rounds replaced experts (" + counted(s) + ")");
     turns(*whole, *e, 0, what);
   }
   // Drafted rounds: lookup's and the MTP layer's (whose experts are a layer of their own).
@@ -573,8 +573,6 @@ void model_cases(const Model& m, const char* only) {
     if (mtp) graphed(m, what, /*mtp=*/true);
     const auto s = stats_of(*e);
     check(s.layers > 0 && s.fills > 0, what + ": rounds replaced experts (" + counted(s) + ")");
-    // (A verifying round's rows route to more experts than a layer has slots: the rest are read where they are.)
-    if (mtp) check(s.mapped > 0, what + ": routes past the slots read in place");
     if (mtp) {
       auto all = load(m, full, what);
       turns(*all, *e, 3, what);

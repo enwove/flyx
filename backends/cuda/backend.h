@@ -340,9 +340,7 @@ struct BackendOptions {
   // beside its GEMMs too (else right before them).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
-  // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
-  // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache).
-  int expert_cache_mb = -1;
+  bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots

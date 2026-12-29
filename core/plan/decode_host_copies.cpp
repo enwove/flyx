@@ -222,19 +222,12 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
   make_kv_pageable(t, spilled_kv, d);
 }
 
-// Whether the backend keeps a cache on `layer` as the layout now is: enough residents, and every cold expert read in
-// place from pinned memory.
-bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k) {
-  const RuntimeStateSnapshot::ExpertCacheLayer* bounds = t.problem.cache_bounds(layer);
-  const auto experts = t.facts.experts.find(layer);
-  if (!bounds || experts == t.facts.experts.end()) return false;
-  int64_t residents = 0;
-  for (int id : experts->second) {
-    if (d.resident(id)) ++residents;
-    else if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
-  }
-  const int64_t slots = std::min<int64_t>(residents, bounds->most_slots);
-  return residents < int64_t(experts->second.size()) && slots >= int64_t(top_k);
+// Whether the backend keeps a cache on `layer` as the layout now is: every cold expert read in place from pinned memory.
+bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer) {
+  const std::vector<int>& ids = t.facts.experts.at(layer);
+  return std::all_of(ids.begin(), ids.end(), [&](int id) {
+    return d.resident(id) || (d.location(id) == ObjectLocation::host_read && d.pinned(id));
+  });
 }
 
 }  // namespace
@@ -250,7 +243,7 @@ void place_host_copies(const DecodeTask& t, DecodeDraft* d) {
 // The stages since the residency may have taken a cached layer's residents or moved a cold expert to where the GPU does
 // not read it in place.  Such a layer is planned without the cache: its misses are priced as any layer's.
 void confirm_expert_caches(const DecodeTask& t, DecodeDraft* d) {
-  std::erase_if(d->caches, [&](const auto& c) { return !keeps_cache(t, *d, c.first, c.second); });
+  std::erase_if(d->caches, [&](const auto& c) { return !keeps_cache(t, *d, c.first); });
 }
 
 // Where host memory holds every weight beside decode's other host state (32K to 256K contexts), the residents the next

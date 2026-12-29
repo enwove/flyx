@@ -18,7 +18,7 @@ namespace flyx::bench {
 namespace {
 
 // A layer's cache as the backend lays it out: E experts of B bytes in mapped pinned host memory, S slots on the
-// device, experts 0 .. held - 1 in slots 0 .. held - 1 (none at a fixed address).
+// device, experts 0 .. held - 1 in slots 0 .. held - 1.
 struct CacheLayer {
   Buffers mem;
   ExpertCacheTables t{};
@@ -28,7 +28,8 @@ struct CacheLayer {
     host = mem.pinned<uint8_t>(size_t(E) * B);
     CK(cudaHostGetDevicePointer(&host_dev, host, 0));
     pool = mem.zeroed<uint8_t>(size_t(S) * B);
-    std::vector<int32_t> slot_expert(size_t(E), -1), expert_slot(size_t(E), kExpertCacheHost);
+    std::vector<ExpertCacheName> slot_expert(static_cast<size_t>(E));
+    std::vector<int32_t> expert_slot(size_t(E), kExpertCacheHost);
     std::vector<uint32_t> used(size_t(E), 0);
     std::vector<uint8_t*> slot_base(size_t(E), nullptr);
     std::vector<const uint8_t*> bases(static_cast<size_t>(E)), hosts(static_cast<size_t>(E));
@@ -36,7 +37,8 @@ struct CacheLayer {
     for (int s = 0; s < S; ++s) slot_base[size_t(s)] = pool + size_t(s) * B;
     for (int e = 0; e < E; ++e) bases[size_t(e)] = hosts[size_t(e)] = host_dev + size_t(e) * B;
     for (int e = 0; e < held; ++e) {
-      slot_expert[size_t(e)] = expert_slot[size_t(e)] = e;
+      slot_expert[size_t(e)] = {0, uint16_t(e)};
+      expert_slot[size_t(e)] = e;
       used[size_t(e)] = uint32_t(held - e);
       bases[size_t(e)] = slot_base[size_t(e)];
       resident[size_t(e)] = 1;
@@ -48,13 +50,11 @@ struct CacheLayer {
     t.slot_expert = mem.copy(slot_expert);
     t.slot_used = mem.copy(used);
     t.slot_base = mem.copy(slot_base);
-    t.expert_slot = mem.copy(expert_slot);
-    t.bases = mem.copy(bases);
-    t.hosts = mem.copy(hosts);
-    t.resident = mem.copy(resident);
+    t.layers = mem.copy(std::vector<ExpertCacheLayerTables>{
+        {mem.copy(expert_slot), mem.copy(bases), mem.copy(hosts), mem.copy(resident)}});
     t.copies = mem.zeroed<int32_t>(1);
     t.copy = mem.zeroed<ExpertCacheCopy>(size_t(E));
-    t.experts = E;
+    t.experts = t.most_slots = E;
     t.bytes = B;
   }
 };
@@ -68,6 +68,7 @@ void bench_expert_cache() {
   constexpr size_t B = 3538944;  // about a Mistral 5 Nano expert
   cudaStream_t st = nullptr;
   CK(cudaStreamCreate(&st));
+  prepare_expert_cache();
   auto median_us = [&](auto&& launch) {
     std::vector<double> us;
     for (int i = 0; i < 41; ++i) {

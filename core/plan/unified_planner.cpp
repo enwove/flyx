@@ -317,26 +317,26 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
 
 namespace {
 
-// Rounds exchange the experts of a layer with an expert cache one for one: each takes the decisions of the one it
-// changed places with, so that the device keeps what it holds now (`on_device`).  A layer whose residents are not as
-// many as the plan gives it did not change so, and keeps the plan's.
+// Rounds exchange experts of the same bytes one for one, whichever layers' they are (the expert cache): each takes the
+// decisions of the one it changed places with, so that the device keeps what it holds now (`on_device`).  Where the
+// residents of a size are not as many as the plan's, they did not change so, and keep the plan's.
 void follow_expert_exchanges(const ResourceManifest& m, const KeySet& on_device, WalkPlan* wp,
                              std::vector<interfaces::ObjectLocation>* locations) {
   struct Moved {
     std::vector<int> out, in;
   };
-  std::map<int, Moved> layers;
+  std::map<uint64_t, Moved> sizes;
   for (const ResourceObject& o : m.objects) {
     if (o.kind != ObjectKind::expert_group) continue;
     const bool planned = wp->keep[size_t(o.id)] == Keep::resident;
     if (planned == on_device.contains(object_key_of(o))) continue;
-    Moved& moved = layers[o.owner.index];
+    Moved& moved = sizes[o.bytes];
     (planned ? moved.out : moved.in).push_back(o.id);
   }
   const auto exchange = [](auto* decisions, size_t a, size_t b) {
     if (std::max(a, b) < decisions->size()) std::swap((*decisions)[a], (*decisions)[b]);
   };
-  for (const auto& [layer, moved] : layers) {
+  for (const auto& [bytes, moved] : sizes) {
     if (moved.out.size() != moved.in.size()) continue;
     for (size_t i = 0; i < moved.out.size(); ++i) {
       const size_t a = size_t(moved.out[i]), b = size_t(moved.in[i]);
@@ -671,10 +671,9 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.decode_streamed_weights = req.state.decode_streamed_weights;
   ckey.decode_stream_all = req.state.decode_stream_all;
   ckey.expert_cache = req.state.expert_cache;
-  for (const RuntimeStateSnapshot::ExpertCacheLayer& l : req.state.expert_cache_layers) {
+  for (const int layer : req.state.expert_cache_layers) {
     if (!ckey.expert_cache_layers_hash) ckey.expert_cache_layers_hash = 14695981039346656037ull;
-    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.layer)));
-    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.most_slots)));
+    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(layer)));
   }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);

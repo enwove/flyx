@@ -41,7 +41,7 @@ bool names_object(const ResourceManifest& m, const interfaces::StepUse& u) {
 bool takes_expert_cache(const DecodeProblem& p, const ResourceManifest& m, int layer, const std::vector<int>& ids) {
   const RuntimeStateSnapshot& st = p.req.state;
   if (!st.expert_cache || p.req.work.force_host_compute || st.pageable_weights_only || ids.size() < 2 ||
-      !p.cache_bounds(layer))
+      !(st.expert_cache_layers.empty() || std::ranges::count(st.expert_cache_layers, layer)))
     return false;
   const uint64_t bytes = m.objects[size_t(ids.front())].bytes;
   return std::all_of(ids.begin(), ids.end(), [&](int id) {
@@ -70,14 +70,6 @@ DecodeProblem::DecodeProblem(const PlanRequest& request, int64_t post_ctx)
       stage_bytes_per_ms(stage_rate(req.speeds)),
       cpu_backend(req.speeds && req.speeds->is_cpu_backend),
       unlimited_device(budgets.device_bytes == 0 || cpu_backend) {}
-
-const RuntimeStateSnapshot::ExpertCacheLayer* DecodeProblem::cache_bounds(int layer) const {
-  static const RuntimeStateSnapshot::ExpertCacheLayer kUnbounded{};
-  if (req.state.expert_cache_layers.empty()) return &kUnbounded;
-  for (const auto& l : req.state.expert_cache_layers)
-    if (l.layer == layer) return &l;
-  return nullptr;
-}
 
 double DecodeProblem::index_scan_ms() const {
   if (indexer.fixed_scan_overhead_ms > 0.0) return indexer.fixed_scan_overhead_ms;

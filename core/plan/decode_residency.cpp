@@ -308,71 +308,48 @@ void cap_experts(const DecodeTask& t, int most, std::vector<HeldWeight>* chosen)
   std::erase_if(*chosen, [&](const HeldWeight& w) { return past[size_t(w.id)] != 0; });
 }
 
-// The gain curves price a fixed set of residents, and may give one layer all of its experts and another none.  Where
-// the rounds replace them, a layer's hits follow from how many it holds: the layers with a cache share the room the
-// curves gave them, each the same part of its experts, hottest first.  A layer whose share leaves it fewer slots than
-// the experts a token routes to (within its bounds, as the backend seeds them) has no cache: it keeps what the curves
-// gave it, and the others share the rest.
+// The gain curves price a fixed set of residents.  Where the rounds replace them, the layers with a cache share the
+// room the curves gave them as one: the experts the device holds stay, whichever layers' they are (the rounds left them
+// there), and what room is left goes to every layer alike, its hottest first.  Room taken back comes off the layers
+// that hold the most.
 void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
-  struct Share {
-    int layer = -1;
-    const RuntimeStateSnapshot::ExpertCacheLayer* bounds = nullptr;
-    std::vector<int> ids;  // hottest first
-    size_t n = 0;          // of them, on the device
-    uint64_t bytes = 0;    // an expert's
-    int64_t slots() const { return std::min<int64_t>(int64_t(n), bounds->most_slots); }
+  struct Candidate {
+    bool held = false;   // on the device now
+    double depth = 0.0;  // its place among its layer's experts, hottest first, over their number
+    int id = -1;
   };
-  std::vector<Share> shares;
+  const KeySet& before = t.state().prev_decode_resident_keys;
+  std::vector<Candidate> all;
   for (const auto& [layer, ids] : t.facts.experts) {
     if (t.facts.cacheable_layers.count(layer) == 0) continue;
-    Share s;
-    s.layer = layer;
-    s.bounds = t.problem.cache_bounds(layer);
-    s.bytes = t.object(ids.front()).bytes;
-    for (int id : ids)  // Residents already placed have no host copy for a replacement.
-      if (!d->resident(id)) s.ids.push_back(id);
-    shares.push_back(std::move(s));
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (!d->resident(ids[i]))
+        all.push_back({before.count(object_key_of(t.object(ids[i]))) != 0, double(i) / double(ids.size()), ids[i]});
   }
-  if (shares.empty()) return;
-  std::vector<uint8_t> is_chosen(t.objects(), 0);
-  for (const HeldWeight& w : *chosen) is_chosen[size_t(w.id)] = 1;
-  for (size_t layers = 0; layers != shares.size();) {
-    layers = shares.size();
-    uint64_t room = 0, all = 0;
-    for (const Share& s : shares)
-      for (int id : s.ids) {
-        all += s.bytes;
-        if (is_chosen[size_t(id)]) room += s.bytes;
-      }
-    if (room == 0 || room >= all) return;
-    uint64_t left = room;
-    for (Share& s : shares) {
-      s.n = size_t(double(room) / double(all) * double(s.ids.size()));
-      left -= std::min(left, uint64_t(s.n) * s.bytes);
-    }
-    for (Share& s : shares) {
-      if (s.n >= s.ids.size() || left < s.bytes) continue;
-      ++s.n;
-      left -= s.bytes;
-    }
-    std::erase_if(shares, [&](const Share& s) { return s.slots() < int64_t(t.facts.routed_top_k(s.layer)); });
-  }
-  if (shares.empty()) return;
   std::vector<uint8_t> shared(t.objects(), 0);
-  for (const Share& s : shares)
-    for (int id : s.ids) shared[size_t(id)] = 1;
+  for (const Candidate& c : all) shared[size_t(c.id)] = 1;
+  uint64_t room = 0;
   double least = std::numeric_limits<double>::infinity();
-  for (const HeldWeight& w : *chosen)
-    if (shared[size_t(w.id)]) least = std::min(least, w.density);
-  std::erase_if(*chosen, [&](const HeldWeight& w) { return shared[size_t(w.id)] != 0; });
-  // Room taken back comes off every layer's coldest experts alike: a share's densities fall from the least of those it
-  // took over by up to this part of it, its coldest expert lowest.
-  constexpr double kShareDensityFall = 0.5;
-  for (const Share& s : shares) {
-    d->caches.emplace(s.layer, t.facts.routed_top_k(s.layer));
-    for (size_t i = 0; i < s.n; ++i)
-      chosen->push_back({s.ids[i], least * (1.0 - kShareDensityFall * double(i) / double(s.ids.size()))});
+  for (const HeldWeight& w : *chosen) {
+    if (!shared[size_t(w.id)]) continue;
+    room += t.object(w.id).bytes;
+    least = std::min(least, w.density);
   }
+  if (room == 0) return;
+  std::stable_sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
+    return a.held != b.held ? a.held : a.depth < b.depth;
+  });
+  std::erase_if(*chosen, [&](const HeldWeight& w) { return shared[size_t(w.id)] != 0; });
+  // What the budget takes back comes off the last taken: their densities fall from the least of those they took over
+  // by up to this part of it.
+  constexpr double kShareDensityFall = 0.5;
+  for (size_t i = 0; i < all.size(); ++i) {
+    const uint64_t bytes = t.object(all[i].id).bytes;
+    if (bytes > room) break;
+    room -= bytes;
+    chosen->push_back({all[i].id, least * (1.0 - kShareDensityFall * double(i) / double(all.size()))});
+  }
+  for (int layer : t.facts.cacheable_layers) d->caches.emplace(layer, t.facts.routed_top_k(layer));
 }
 
 // Puts the chosen weights on the device, less the least valuable of them that pay for what the walk finds over the

@@ -7558,7 +7558,8 @@ void test_paged_separate_gate_up(bool swap_groups) {
     }
   };
   flyx_open_options sk_opts{};
-  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  // (no expert cache: a cached layer's rounds read its table alone, and the swaps below run the bank loop too)
+  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000,expert_cache=0";
   CloseGuard sk_g{api, nullptr};
   EXPECT(api->open(&d, &sk_opts, &sk_g.m) == 0 && sk_g.m != nullptr);
   if (!sk_g.m) return;
@@ -10631,13 +10632,14 @@ void test_expert_cache_turn_beside_a_capture() {
 // Captured only: the tables point at scratch, and the graph is never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
+  prepare_expert_cache();
   uint8_t* scratch = nullptr;
   CK(cudaMalloc(&scratch, 4096));
   ExpertCacheTables t;
   t.head = reinterpret_cast<ExpertCacheHead*>(scratch);
   t.copies = reinterpret_cast<int32_t*>(scratch + 1024);
   t.copy = reinterpret_cast<ExpertCacheCopy*>(scratch + 2048);
-  t.experts = 8;
+  t.experts = t.most_slots = 8;
   t.bytes = size_t(1) << 20;
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
   cudaStream_t st = nullptr, side = nullptr;
@@ -10672,15 +10674,12 @@ void test_expert_cache_beside_forks() {
 
 // Every resident of a layer the cache seeds is a slot, also one whose only host copy goes with the bind: the expert a
 // round moves out takes the host place of the one that comes in.  A copy the GPU cannot read in host memory has no such
-// place, and the layer no cache: a cold expert's, or one kept beside a resident.  Of more residents than
-// expert_cache_mb leaves slots, the hottest keep their places.
+// place, and the layer no cache: a cold expert's, or one kept beside a resident.
 void test_expert_cache_seeds_single_copies() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
-  BackendOptions options;
-  options.expert_cache_mb = 1024;  // (slots for every expert here)
-  flyx_bmodel bm(options);
+  flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
   const size_t g = rt.device_pool().granule();
@@ -10755,6 +10754,10 @@ void test_expert_cache_seeds_single_copies() {
   cache.layers[0].tables.head = &head;
   cache.layers[0].tables.bytes = g;
   cache.layers[0].prompt_seen.assign(kExperts, 0);
+  cache.layers[0].cache = 0;
+  cache.caches.resize(1);
+  cache.caches[0].bytes = g;
+  cache.caches[0].layers = {0};
   std::vector<const uint8_t*> bases(kExperts);
   for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
   const std::vector<uint8_t> resident = {1, 1, 0, 0};
@@ -10766,12 +10769,12 @@ void test_expert_cache_seeds_single_copies() {
   };
 
   // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
-  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
   EXPECT(!seeds(false));
   rt.objects().set_release_host_on_move(tid[1], true);
-  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
   rt.objects().release_host_backing(tid[1]);
-  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
   // Half of 0's copy valid; then half of the cold expert 2's.
   for (const int e : {0, 2}) {
     rt.objects().clear_host_valid_range(tid[e], 0, g / 2);
@@ -10779,12 +10782,6 @@ void test_expert_cache_seeds_single_copies() {
     rt.objects().add_host_valid_range(tid[e], 0, g / 2);
     EXPECT(seeds(true));
   }
-  // One slot in expert_cache_mb (an expert as large as all of it): expert 0, the hotter by the last seeding's order,
-  // keeps its place, and 1 is the slot.
-  retire_expert_cache(st);
-  cache.layers[0].tables.bytes = size_t(1024) << 20;
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, bases, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[1]});
   retire_expert_cache(st);
   cache.host = nullptr;
   bm.paged_weights.reset();
@@ -13989,13 +13986,10 @@ int main() {
     try {
       fn();
     } catch (const std::exception& e) {
+      // The rest do not run: a case left midway may leave a stream capturing or the device faulted, and theirs would
+      // fault it again, one after the other.
       std::fprintf(stderr, "UNCAUGHT in %s: %s\n", name, e.what());
-      (void)cudaGetLastError();
-      ++g_failed;
-    } catch (...) {
-      std::fprintf(stderr, "UNCAUGHT unknown exception in %s\n", name);
-      (void)cudaGetLastError();
-      ++g_failed;
+      std::exit(1);
     }
   };
   run("test_page_pool_edge_cases", test_page_pool_edge_cases);

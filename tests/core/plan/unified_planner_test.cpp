@@ -1021,11 +1021,11 @@ void expert_cache_round(MoeRig& rig) {
   rig.req.work.allow_host_compute = true;
 }
 
-// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
-// same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
-// already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
-// leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
-// read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
+// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): at first every layer
+// gets the same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the
+// device holds already stay, whichever layers' they are; no layer computes its misses on the CPU; a layer the backend
+// does not name is planned as a fixed set; a layer whose host copies the GPU cannot read keeps the planner's own split,
+// and where no layer takes the cache the layout is the one without it.
 void test_expert_cache_layout() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1107,6 +1107,23 @@ void test_expert_cache_layout() {
   rig.req.state.prev_decode_resident_keys = traded(cached);
   check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
         "expert cache: a layout solved anew keeps the experts the rounds brought in");
+  // The rounds give a layer more of the slots and another fewer: here layer 0 every expert it has, off the others.
+  KeySet uneven = cached.resident_keys;
+  std::vector<uint64_t> theirs, wanted;
+  for (const auto& o : cached.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    const bool on_device = uneven.contains(o.key);
+    if (o.owner.index == 0 && !on_device) wanted.push_back(o.key);
+    if (o.owner.index != 0 && on_device) theirs.push_back(o.key);
+  }
+  for (size_t i = 0; i < wanted.size(); ++i) {
+    uneven.erase(theirs[i]);
+    uneven.insert(wanted[i]);
+  }
+  rig.req.state.prev_decode_resident_keys = uneven;
+  const UnifiedPlan kept = solve(planner);
+  check(wanted.size() > size_t(sh.top_k) && kept.resident_keys == uneven && kept.expert_cache_layers == every_layer,
+        "expert cache: a layer keeps the slots the rounds gave it, and one they left none its cache");
   rig.req.state.prev_decode_resident_keys.clear();
   const auto with_priors = rig.req.build_manifest;
   rig.req.build_manifest = [&](const ManifestRequest& mr) {
@@ -1131,29 +1148,20 @@ void test_expert_cache_layout() {
   for (int n : held(few_fixed).n) check(n <= sh.top_k + 3, "decode_experts bounds a fixed set of residents");
   check(!few_fixed.host_compute_keys.empty(), "a fixed set of few residents leaves its misses to the CPU here");
   rig.req.state.expert_cache = true;
-  // The layers the backend names once it packed the experts, and the slots their options leave each: a layer it does
-  // not name, or whose options leave it fewer slots than a round routes to, is a fixed set's (here: its misses go to
-  // the CPU), and the others keep the cache.
+  // The layers the backend names once it packed the experts: one it does not name is a fixed set's (here: its misses go
+  // to the CPU), and the others keep the cache.
   auto cpu_layers = [&](const UnifiedPlan& p) {
     std::set<int> out;
     for (const auto& o : p.manifest->objects)
       if (o.kind == ObjectKind::expert_group && p.host_compute_keys.count(o.key)) out.insert(o.owner.index);
     return out;
   };
-  const auto bounded = [&](int odd, int most_slots) {
-    rig.req.state.expert_cache_layers.clear();
-    for (int l = 0; l < sh.layers; ++l)
-      if (l != odd || most_slots > 0)
-        rig.req.state.expert_cache_layers.push_back({l, l == odd ? most_slots : 0x7fffffff});
-    const std::set<int> cpu = cpu_layers(solve(planner));
-    rig.req.state.expert_cache_layers.clear();
-    return cpu;
-  };
-  check(bounded(-1, 0).empty(), "expert cache: every layer the backend names takes it");
-  check(bounded(3, 0) == std::set<int>{3}, "expert cache: a layer the backend does not name is a fixed set's");
-  check(bounded(5, sh.top_k - 1) == std::set<int>{5},
-        "expert cache: expert_cache_mb leaving fewer than top_k slots");
-  check(bounded(5, sh.top_k).empty(), "expert cache: expert_cache_mb leaving top_k slots");
+  rig.req.state.expert_cache_layers = every_layer;
+  check(cpu_layers(solve(planner)).empty(), "expert cache: every layer the backend names takes it");
+  std::erase(rig.req.state.expert_cache_layers, 3);
+  check(cpu_layers(solve(planner)) == std::set<int>{3},
+        "expert cache: a layer the backend does not name is a fixed set's");
+  rig.req.state.expert_cache_layers.clear();
   rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
   check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
   rig.req.state.decode_experts = -1;
@@ -1297,9 +1305,8 @@ void test_expert_cache_pinned_budget() {
   check(spilled > 0 && on_cpu > 0, "pinned cache: a layer the tier solve left pageable cold experts has no cache");
 }
 
-// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first: a layer it
-// leaves fewer residents than a round routes to has no cache (the backend seeds none on it), and its misses are priced as
-// a fixed set's (here the CPU computes them); the layers it leaves enough keep the cache.
+// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first.  A layer it
+// leaves few residents, or none, still takes the slots of the others: no layer's misses go to the CPU.
 void test_expert_cache_beside_the_dense_ring() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1315,27 +1322,15 @@ void test_expert_cache_beside_the_dense_ring() {
   const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), true);
   check(p.ok && p.manifest, "dense ring: plan ok: " + p.error);
   if (!p.ok || !p.manifest) return;
-  std::vector<int> residents(size_t(sh.layers), 0), cpu(size_t(sh.layers), 0);
-  for (const auto& o : p.manifest->objects) {
-    if (o.kind != ObjectKind::expert_group) continue;
-    residents[size_t(o.owner.index)] += p.resident_keys.count(o.key) != 0;
-    cpu[size_t(o.owner.index)] += p.host_compute_keys.count(o.key) != 0;
-  }
-  int few = 0, enough = 0;
-  bool priced = true;
-  for (int l = 0; l < sh.layers; ++l) {
-    if (residents[size_t(l)] < sh.top_k) {
-      ++few;
-      priced &= cpu[size_t(l)] == sh.experts - residents[size_t(l)];
-    } else {
-      ++enough;
-      priced &= cpu[size_t(l)] == 0;
-    }
-  }
-  std::printf("  expert cache beside the dense ring: %d layers left fewer residents than top_k, %d enough\n", few,
-              enough);
-  check(few > 0 && enough > 0, "dense ring: it leaves some cached layers fewer residents than a round routes to");
-  check(priced, "dense ring: those compute their misses on the CPU, the layers that keep the cache none");
+  std::vector<int> residents(size_t(sh.layers), 0);
+  for (const auto& o : p.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) residents[size_t(o.owner.index)] += p.resident_keys.count(o.key) != 0;
+  const auto few = std::count_if(residents.begin(), residents.end(), [&](int n) { return n < sh.top_k; });
+  std::printf("  expert cache beside the dense ring: %d of %d layers left fewer residents than top_k\n", int(few),
+              sh.layers);
+  check(few > 0 && few < sh.layers, "dense ring: it leaves some layers fewer residents than a round routes to");
+  check(p.expert_cache_layers.size() == size_t(sh.layers) && p.host_compute_keys.empty(),
+        "dense ring: every layer keeps the cache, none computes its misses on the CPU");
 }
 
 void test_dflash2_host_codebooks_placement() {
@@ -2357,8 +2352,8 @@ void test_decode_layout_for_session() {
             itself.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
         "join walk: walked for its own session it is the layout itself");
 
-  // The rounds since exchanged an expert of each layer: the walk holds what the device holds.  A layer with more
-  // residents than the layout gave it keeps the layout's.
+  // The rounds since exchanged some experts, here a resident of each layer with a cold one of the next: the walk holds
+  // what the device holds.
   auto held = state;
   held.prev_decode_resident_keys = from.resident_keys;
   std::map<int, std::pair<uint64_t, uint64_t>> pair_of;  // by layer: a resident, a cold expert
@@ -2366,27 +2361,32 @@ void test_decode_layout_for_session() {
     if (o.kind == ObjectKind::expert_group)
       (from.resident_keys.contains(object_key_of(o)) ? pair_of[o.owner.index].first : pair_of[o.owner.index].second) =
           object_key_of(o);
+  std::erase_if(pair_of, [](const auto& p) { return !p.second.first || !p.second.second; });
   KeySet expected = joined.resident_keys;
-  int exchanged = 0;
-  for (const auto& [layer, pair] : pair_of) {
-    if (!pair.first || !pair.second) continue;
-    held.prev_decode_resident_keys.insert(pair.second);
-    if (layer == 2) continue;  // (one more, none less)
-    held.prev_decode_resident_keys.erase(pair.first);
-    expected.erase(pair.first);
-    expected.insert(pair.second);
-    ++exchanged;
+  const size_t exchanged = pair_of.size();
+  for (auto it = pair_of.begin(); it != pair_of.end(); ++it) {
+    const auto next = std::next(it) == pair_of.end() ? pair_of.begin() : std::next(it);
+    for (KeySet* keys : {&held.prev_decode_resident_keys, &expected}) {
+      keys->erase(it->second.first);
+      keys->insert(next->second.second);
+    }
   }
   const UnifiedPlan followed = decode_layout_for_session(from, other.manifest, other.manifest_req, held);
   check(exchanged > 1 && followed.ok && followed.resident_keys == expected &&
             followed.held_peak_bytes == joined.held_peak_bytes,
-        "join walk: a layer's experts are those the rounds left on the device");
+        "join walk: the experts on the device are those the rounds left there");
   bool located = followed.ok;
   for (const auto& o : other.manifest->objects)
     if (located && o.kind == ObjectKind::expert_group)
       located = (followed.object_locations[size_t(o.id)] == interfaces::ObjectLocation::resident) ==
                 expected.contains(object_key_of(o));
   check(located, "join walk: and so are their places");
+  // One more than the layout holds, none less: not an exchange, so the layout's stay.
+  auto more = state;
+  more.prev_decode_resident_keys = from.resident_keys;
+  more.prev_decode_resident_keys.insert(pair_of.begin()->second.second);
+  const UnifiedPlan stayed = decode_layout_for_session(from, other.manifest, other.manifest_req, more);
+  check(stayed.ok && stayed.resident_keys == joined.resident_keys, "join walk: a count the layout lacks changes none");
 
   auto fewer = std::make_shared<ResourceManifest>(*other.manifest);
   fewer->objects.pop_back();

@@ -4417,7 +4417,7 @@ int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t cap
 // Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
 int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
   *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
-  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 1};
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), 1};
   return 0;
 }
 

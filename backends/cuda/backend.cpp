@@ -605,14 +605,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
       flag_opt("pass_gather", &BackendOptions::pass_gather),
-      {"expert_cache_mb",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;
-         return parse_whole_val(key, val, &o->expert_cache_mb, err);
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
-       }},
+      flag_opt("expert_cache", &BackendOptions::expert_cache),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;

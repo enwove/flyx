@@ -178,19 +178,13 @@ struct RuntimeStateSnapshot {
   bool decode_stream_all = false;
   // Decode rounds may replace a layer's resident experts by the ones they route to (flyx_expert_cache_stats::enabled),
   // where every expert of the layer is an object of its own, pinned in host memory or on the device alone.  A decode
-  // layout then gives such layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold
-  // experts to the GPU.
+  // layout then gives such layers their experts' room together, keeps the residents it finds, whichever layers' they
+  // are, and leaves their cold experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
-  // With expert_cache, the layers the backend can give it and the slots its options leave each
-  // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
-  // not packed yet).
-  struct ExpertCacheLayer {
-    int layer = -1;                                     // physical
-    int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
-    bool operator==(const ExpertCacheLayer&) const = default;
-  };
-  std::vector<ExpertCacheLayer> expert_cache_layers;
+  // With expert_cache, the (physical) layers the backend can give it (flyx_backend_api::expert_cache_layers); empty:
+  // every layer whose experts qualify (the experts are not packed yet).
+  std::vector<int> expert_cache_layers;
   // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
   int decode_experts = -1;
   // The sessions decoding together that decode layouts are priced for (Engine::weigh_decode_layouts: one from the load,
@@ -658,7 +652,7 @@ class UnifiedPlanner {
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
     bool expert_cache = false;
-    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers, every field
+    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers
     int decode_experts = -1;
     int decode_sessions = 1;
     uint64_t graph_own = 0, graph_batch = 0, graph_own_taken = 0, graph_batch_taken = 0;  // RuntimeStateSnapshot::graph_room
