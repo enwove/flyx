@@ -898,6 +898,7 @@ struct LoadOpts {
   int verbose = 0;           // EngineOptions::verbose: the backend's own report on stderr
   std::string lora{};        // EngineOptions::lora_file: a PEFT adapter's directory (--lora)
   std::string plan_file{};
+  int decode_experts = -1;  // EngineOptions::decode_experts: the experts a layer keeps on the device (-1: the planner's)
   bool decode_stream_all = false;  // EngineOptions::decode_stream + decode_stream_all (no global env mutation)
 };
 
@@ -913,6 +914,7 @@ EngineOptions engine_options(const std::string& backend, const LoadOpts& o) {
     if (const std::string run = os::getenv_str("FLYX_TEST_CUDA_OPTIONS"); !run.empty())
       eo.backend_options = eo.backend_options.empty() ? run : run + "," + eo.backend_options;
   eo.resource_plan_file = o.plan_file;
+  eo.decode_experts = o.decode_experts;
   eo.max_ctx = o.max_ctx;
   eo.prefill_chunk = o.prefill_chunk;
   eo.lookup = o.lookup;
@@ -2077,41 +2079,70 @@ void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) 
   }
 }
 
-// Explicit host placement, including nonzero group offsets, replaces the retired
-// expert-count cap and per-load residency mutations.
-void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const std::vector<int32_t>& prompt) {
+// How often a closed engine's verbose report says its sessions' layer visits handed the CPU cold experts, and how many
+// of those visits the GPU then computed itself, late or refused (hybrid cold experts, weight-offload.md).
+std::pair<long, long> cpu_visits(const std::string& log) {
+  long handed = 0, late = 0;
+  const std::string key = "layer visits handed the CPU ";
+  for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    unsigned h = 0, l = 0;
+    if (std::sscanf(log.c_str() + at + key.size(), "%u times, %u of them", &h, &l) == 2) handed += h, late += l;
+  }
+  return {handed, late};
+}
+
+// Experts in host memory give the replies of every expert on the device: read by the GPU where a hand plan leaves them,
+// nonzero group offsets among them (a hand plan gives the CPU no work), or, half or all of a layer's off the device,
+// their gate and up (expert_hybrid=1) or whole experts (2) computed by the CPU.  Of GGUF NVFP4 and Q8_0 experts, and of
+// an F32 file's, held as rows of bf16.
+void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const std::vector<int32_t>& prompt,
+                        bool bf16) {
   spec.H = 512;
   spec.inter = 1024;
   spec.n_experts = 8;
-  spec.gguf_experts = true;
-  const auto model = dir / "tiny_inkling2_mapped.gguf";
-  const auto draft = dir / "tiny_inkling2_mapped_dspark.gguf";
+  spec.gguf_experts = !bf16;
+  spec.f32_linears = bf16;
+  const std::string kind = bf16 ? "bf16 rows, " : "", name = bf16 ? "tiny_inkling2_mapped_f32" : "tiny_inkling2_mapped";
+  const auto model = dir / (name + ".gguf");
+  const auto draft = dir / (name + "_dspark.gguf");
   write_tiny_inkling2(model, spec, false, 2004);
   write_tiny_dspark(draft, spec, false, 3104);
   auto ref = load_engine(model.string(), "cuda", {.prefill_chunk = 64});
-  for (const bool sampled : {false, true}) {
-    const auto want = fresh_gen(*ref, prompt, 12, sampled);
-    for (const std::string mode : {"expert_path=mapped", "expert_hybrid=1", "expert_hybrid=2"}) {
-      for (const bool all : {false, true}) {
-        json rule = {{"kind", "expert_group"}, {"keep", "host_read"}};
-        if (!all) rule["parts"] = {1};
-        test::PlacementPlan plan(64, json::array({rule}), 4);
-        LoadOpts how;
-        how.prefill_chunk = 64;
-        how.backend_opts = mode;
-        how.plan_file = plan.path();
+  const std::vector<int32_t> want[] = {fresh_gen(*ref, prompt, 12, false), fresh_gen(*ref, prompt, 12, true)};
+  for (const std::string mode : {"expert_path=mapped", "expert_hybrid=1", "expert_hybrid=2"}) {
+    for (const bool all : {false, true}) {
+      json rule = {{"kind", "expert_group"}, {"keep", "host_read"}};
+      if (!all) rule["parts"] = {1};
+      test::PlacementPlan plan(64, json::array({rule}), 4);
+      const bool cpu = mode != "expert_path=mapped";
+      LoadOpts how;
+      how.prefill_chunk = 64;
+      how.backend_opts = mode;
+      if (cpu) how.decode_experts = all ? 0 : spec.n_experts / 2;
+      else how.plan_file = plan.path();
+      how.verbose = 1;
+      const std::string what = kind + mode + (all ? " all" : " half") + " host";
+      StderrCapture log(dir / (name + "_visits.log"));
+      for (const bool sampled : {false, true}) {
+        how.speculative = false;
+        how.drafter = "none";
+        how.drafter_files = {};
         auto plain = load_engine(model.string(), "cuda", how);
         how.speculative = true;
         how.drafter = "dspark";
         how.drafter_files = {draft.string()};
         auto drafted = load_engine(model.string(), "cuda", how);
-        auto got = fresh_gen(*plain, prompt, 12, sampled);
-        check(got.size() == 12 && got == want && fresh_gen(*drafted, prompt, 12, sampled) == got,
-              mode + (all ? " all" : " half") + " host, plain and DSpark match reference" +
-                  (sampled ? " sampled" : " greedy"));
+        const auto got = fresh_gen(*plain, prompt, 12, sampled);
+        check(got.size() == 12 && got == want[sampled] && fresh_gen(*drafted, prompt, 12, sampled) == got,
+              what + ", plain and DSpark match reference" + (sampled ? " sampled" : " greedy"));
       }
+      const auto [handed, late] = cpu_visits(log.finish());
+      const std::string counted = " (" + std::to_string(handed) + " visits, " + std::to_string(late) + " late)";
+      check(cpu ? handed > late : handed == 0,
+            what + (cpu ? ": the CPU computed cold experts in time" : ": the CPU computed none") + counted);
     }
   }
+  if (bf16) return;
   for (const std::string option : {"expert_path=cpu", "expert_profile=learned"}) {
     Engine e;
     EngineOptions opt;
@@ -5059,7 +5090,8 @@ int main(int argc, char** argv) {
       }
       }  // experts_fused
       if (run_section("experts_mapped")) {
-        test_paged_experts(dir, spec, prompt);
+        test_paged_experts(dir, spec, prompt, /*bf16=*/false);
+        test_paged_experts(dir, spec, prompt, /*bf16=*/true);
         test_rewind_unread_rounds(bf16_gguf, prompt);
       }  // experts_mapped
       if (run_section("layer_major")) {

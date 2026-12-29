@@ -825,7 +825,7 @@ void test_physics_ranker_and_online_compute_convergence() {
 
 void test_stay_home_minimal_trim_and_post_router_overlap() {
   // 1) Short prefill (rows=16, e.g. Turn-2 continuation / Vision) when decode layout fills nearly 100% of device_bytes:
-  //    stay_home_cand trims only a small tail of lowest-priority resident weights to fit prefill workspace instead of
+  //    the prompt on the decode layout trims only a small tail of lowest-priority resident weights to fit prefill workspace instead of
   //    evicting the entire model into wide streaming.
   {
     HardwareSpeeds speeds = make_test_speeds();
@@ -851,7 +851,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     CHECK(home_experts > 0);
 
     // Now run a short 16-row continuation with device_bytes tightly equal to decode layout's held peak so extra prefill
-    // workspace forces stay_home_cand to minimally tail-trim rather than failing and evicting everything.
+    // workspace forces the pass on the decode layout to minimally tail-trim rather than failing and evicting everything.
     PlanRequest pf_req = dec_req;
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 1024;

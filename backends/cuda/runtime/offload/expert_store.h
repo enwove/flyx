@@ -85,10 +85,20 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
                              size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
                              const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
                              size_t ld_out, uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
-// One hybrid worker's float-input split-plane dot (cold_dot.cpp): supports all 9 cold_split_dot_type dtypes over mapped
-// split planes (payload codes, then scales) in ascending K order; returns 0.f on unsupported dtype or unaligned cols.
+// One hybrid worker's float-input split-plane dot (cold_dot.cpp): supports every cold_split_dot_type block type over
+// mapped split planes (payload codes, then scales) in ascending K order; returns 0.f on another type (kColdBf16Rows among
+// them) or unaligned cols.
 float cold_split_f32_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
                     uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
+// The hybrid workers' kernel for rows held as bfloat16 (cold_bf16.cpp): rows [c0, c1) of `rows`, `stride` bytes apart,
+// against n_rows float32 input rows, to out[out_rows[i] * ld_out + c], with the bits of the GPU's round kernels on every
+// instruction set.  The input rows are packed first, for the same `limit` they are then read with: cold_bf16_pack
+// writes cold_bf16_packed_values(cols) floats.
+inline size_t cold_bf16_packed_values(int cols) { return size_t(cols + 255) / 256 * 256; }
+void cold_bf16_pack(const float* x, int cols, float* out, CpuIsa limit = CpuIsa::avx512);
+void cold_bf16_project(const uint8_t* rows, size_t stride, int c0, int c1, int cols, const float* const* packed,
+                       const int* out_rows, int n_rows, float gain, float* out, size_t ld_out,
+                       CpuIsa limit = CpuIsa::avx512);
 inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
 // built where nothing fuses its roundings (cold_q8.cpp).

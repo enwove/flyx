@@ -128,12 +128,12 @@ else()
   target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/moe_mxfp4_mxfp8_none.cu)
 endif()
 
-set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
+set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/kv_tier_plan.cpp
                             PROPERTIES OBJECT_DEPENDS ${FLYX_GEMM_TABLES})
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
-  runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/plan_translate.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
+  runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
@@ -142,14 +142,18 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/ddr_envelope.cpp
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp
-  runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/own_pages.cpp runtime/map_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
+  runtime/runner.cpp runtime/prompt_pass.cpp runtime/activation_capture.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/own_pages.cpp runtime/map_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/ple_prefetch.cpp
+  runtime/session_state.cpp runtime/kv_tier_plan.cpp runtime/kv_cache_rules.cpp runtime/kv_cache_alloc.cpp
+  runtime/kv_spill_buffers.cpp runtime/demand_slots.cpp
   regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
   regions/paged_row_banks.cpp regions/plan.cpp)
 set(FLYX_CUDA_BIND_SOURCES
   loader/bind.cpp runtime/state.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
-  runtime/paged/weight_pack.cpp runtime/paged/weight_bind.cpp runtime/paged/weight_retier.cpp
+  runtime/paged/weight_pack.cpp runtime/paged/weight_objects.cpp runtime/paged/weight_backing.cpp
+  runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp runtime/paged/pack_sign_heads.cpp
+  runtime/paged/packed_bytes.cpp runtime/paged/weight_bind.cpp runtime/paged/weight_retier.cpp
   runtime/paged/publish_dense.cpp runtime/paged/publish_experts.cpp runtime/paged/decode_signature.cpp
   runtime/paged/expert_cache.cpp runtime/paged/phase_copies.cpp
   runtime/paged/weight_rebind.cpp runtime/paged/weight_profile.cpp runtime/paged/decode_dense_ring.cpp)
@@ -159,7 +163,8 @@ target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu
 target_sources(flyx_cuda_host PRIVATE runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 # (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
 flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp
-              runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp runtime/paged/weight_pack.cpp
+              runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp
+              runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp
               runtime/paged/sparse_kv_fetcher.cpp)
 target_precompile_headers(flyx_cuda_host PRIVATE
     <cuda.h> <cuda_runtime.h>

@@ -624,7 +624,7 @@ void bench_strata_mtp(int argc, char** argv) {
   float* out = mem.alloc<float>(size_t(nh) * hd);
   float* part = mem.alloc<float>(attention_partial_floats(1, nh, hd, slots));
   const KvRef kv = strata_bench_cache(mem, nkv, cap, bits);
-  StrataScratch sc;  // as the MTP layer's (runtime/state.cpp: mtp.copy)
+  StrataScratch sc;  // as the MTP layer's (kv_cache_alloc.cpp: mtp copy)
   sc.how.denom = 1 << 20;
   sc.how.least = 0;
   sc.how.recent = window;

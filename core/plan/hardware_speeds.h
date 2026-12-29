@@ -20,7 +20,7 @@
 #include "flyx/backend_abi.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/residency_solver.h"
+#include "core/plan/pass_timing.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {

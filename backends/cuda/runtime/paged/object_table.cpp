@@ -986,7 +986,7 @@ void ObjectTable::ensure_span_granules_backed(HostSpanArena& arena, const std::v
   pageable_commit_slots(pb, missing);
 }
 
-void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred) {
+void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<GranuleRange>* out_deferred) {
   auto& pend = pinned_span_.pending_access_granules;
   if (pend.empty()) return;
   std::sort(pend.begin(), pend.end());
@@ -1104,7 +1104,7 @@ void ObjectTable::free_transient_host_spans() noexcept {
 
 std::vector<HostSpan> ObjectTable::alloc_host_span_batch(const std::vector<HostSpanRequest>& reqs, HostTier tier,
                                                          VmmStats* stats,
-                                                         std::vector<PinnedAccessRange>* out_deferred) {
+                                                         std::vector<GranuleRange>* out_deferred) {
   if (reqs.empty()) return {};
   size_t total_need = 0;
   for (const auto& r : reqs) total_need += vmm::round_up(std::max<size_t>(r.bytes, HostSpanPool::kAlign), HostSpanPool::kAlign);
@@ -1146,7 +1146,7 @@ std::vector<HostSpan> ObjectTable::alloc_host_span_batch(const std::vector<HostS
 }
 
 HostSpan ObjectTable::alloc_host_span_one(size_t want_bytes, HostTier tier, HostSpanLifetime lifetime, uint32_t tag,
-                                          VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred) {
+                                          VmmStats* stats, std::vector<GranuleRange>* out_deferred) {
   std::vector<HostSpan> spans = alloc_host_span_batch({HostSpanRequest{want_bytes, lifetime, tag}}, tier, stats, out_deferred);
   return spans.empty() ? HostSpan{} : spans.front();
 }
@@ -1227,7 +1227,7 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
   ensure_host_backing_range(id, offset, bytes, rec.effective_host_tier(), stats);
 }
 
-void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmStats* stats) {
+void ObjectTable::apply_pinned_arena_access(const GranuleRange& range, VmmStats* stats) {
   if (!pinned_span_.va_base || range.end_g <= range.first_g) return;
   const size_t gran = pinned_span_.granule;
   const size_t run_g = range.end_g - range.first_g;
@@ -1252,7 +1252,7 @@ void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmS
 
 void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
                                             VmmStats* stats,
-                                            std::vector<PinnedAccessRange>* out_deferred_access) {
+                                            std::vector<GranuleRange>* out_deferred_access) {
   if (items.empty()) return;
   if (tier != HostTier::pinned && tier != HostTier::pageable) {
     for (const auto& [id, bytes] : items) ensure_host_backing(id, bytes, tier, stats);

@@ -7,10 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
-#include <utility>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/byte_spans.h"
 #include "core/plan/use_timeline.h"
 
 namespace flyx::plan {
@@ -54,8 +54,6 @@ struct PieceUses {
   int slice = 0;
   std::span<const PieceUse> uses;
 };
-
-using ByteSpan = std::pair<uint64_t, uint64_t>;  // [begin, end)
 
 // The bytes of the `granule_bytes` granules the sorted, disjoint `spans` of a `cap`-byte object touch, at most `cap`;
 // the spans' own bytes when the object is smaller than a granule or there is no granule size.
@@ -103,6 +101,11 @@ class WalkIndex {
   // the steps touch. Empty for any other object and for one no step uses.
   std::span<const ByteSpan> state_spans(size_t id) const {
     return std::span(state_spans_).subspan(objects_[id].spans, objects_[id].n_spans);
+  }
+  // Whether the steps touch only part of such an object: it then commits its state_spans(), not its whole capacity.
+  bool partial_state(size_t id) const {
+    const std::span<const ByteSpan> spans = state_spans(id);
+    return !spans.empty() && spans.front() != ByteSpan{0, manifest_->objects[id].bytes};
   }
   // The granule_union_bytes of state_spans(); the object's bytes when it has none.
   uint64_t committed_bytes(size_t id, uint64_t granule_bytes) const {
