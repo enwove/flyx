@@ -369,6 +369,27 @@ These are medians of three pairs, with the 25% run first in the second pair. The
 in each 25% run. No visit was late or refused. Decode improved by 7.6% at the same width, leaving a 2.29 s
 gap to Basalt on the whole request.
 
+**Where Basalt still saves time.** Back on adaptive drafting, about 0.60 s of the gap came before the
+first token and 1.88 s while generating the next 511. Basalt got about 7% more tokens per round and
+spent about 23% less time per round.
+
+| RTX 5080, same prompt | First token | Next 511 tokens | Rounds after first token | Tokens per round | Time per round |
+|---|---:|---:|---:|---:|---:|
+| flyx aggressive, 25% CPU share | 25.12 s | 7.08 s | 222 | 2.30 | 31.84 ms |
+| Basalt | 24.52 s | 5.21 s | 208 | 2.46 | 24.57 ms |
+
+Each column is a median of three runs. For flyx use `decode_ms` and `rounds` in the prompt record.
+For Basalt use the time from the first token to `DONE` and subtract the first window from the window
+count in `DONE`. The whole-request column above uses the page's 512-token convention. The engines
+generated different continuations, so this breakdown cannot isolate the cost of one kernel.
+
+Both engines used 12 CPU workers. Basalt reported 60.5% cache hits and flyx 66.5%. Their draft windows
+and lookup counts differ. On this host, [Basalt's decode path](https://github.com/jesdga95/basalt/blob/9ff41db0dd90b0ada2606fb22e496ef0754c4b16/src/models/mistral5/experts.cpp)
+computed nonresident experts in RAM and promoted selected experts to the GPU separately. Even at 25%,
+flyx still copied 4.91 experts per layer per round. Simply increasing the CPU share to 50% raised the mean
+wait from 61 to 442 µs and slowed decode. A useful automatic choice would need to price both the copies
+and the CPU's work on the current machine.
+
 **Accuracy.** The shared squared ReLU changed some predictions from `3a8114f52`. On code and prose,
 the [eight comparisons](design/numerics.md#mistral-5-nano-with-the-shared-squared-relu)
 against that build's binary16 K/V gave mean KL of 0.00171–0.00590 with binary16 and 0.00206–0.00783 with
