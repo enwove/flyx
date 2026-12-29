@@ -7,6 +7,7 @@
 #include "core/plan/decode_layout.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/request_walk.h"
+#include "core/plan/sort_value.h"
 #include "core/plan/steady_knapsack_dp.h"
 
 namespace flyx::plan {
@@ -304,32 +305,106 @@ void cap_experts(const DecodeTask& t, int most, std::vector<HeldWeight>* chosen)
   std::erase_if(*chosen, [&](const HeldWeight& w) { return past[size_t(w.id)] != 0; });
 }
 
-// The gain curves price a fixed set of residents.  Where the rounds replace them, the layers with a cache share the
-// room the curves gave them as one: the experts the device holds stay, whichever layers' they are (the rounds left them
-// there), and what room is left goes to every layer alike, its hottest first.  Room taken back comes off the layers
-// that hold the most.
-void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
-  struct Candidate {
-    bool held = false;   // on the device now
-    double depth = 0.0;  // its place among its layer's experts, hottest first, over their number
-    int id = -1;
+struct Share {
+  int layer = -1;
+  int top_k = 1;
+  const RuntimeStateSnapshot::ExpertCacheLayer* bounds = nullptr;
+  std::vector<int> ids;  // hottest first
+  size_t n = 0;          // of them, on the device
+  uint64_t bytes = 0;    // an expert's
+  int64_t slots() const { return std::min<int64_t>(int64_t(n), bounds->most_slots); }
+};
+
+// Trade only interchangeable slots. Already placed residents have no host copy for a replacement.
+// Keep one full route in each participating layer and hold unmeasured layers at their initial share.
+void redistribute_cache_slots(const DecodeFacts& f, std::vector<Share>& shares) {
+  if (f.cache_gains.empty() || shares.size() < 2) return;
+  for (const auto& s : shares)
+    if (s.ids.size() != f.experts.at(s.layer).size() || s.bytes != shares.front().bytes ||
+        int64_t(s.ids.size()) > s.bounds->most_slots)
+      return;
+  struct Slot {
+    float gain;
+    size_t rank, layer;
   };
-  const KeySet& before = t.state().prev_decode_resident_keys;
-  std::vector<Candidate> all;
+  std::vector<Slot> bids;
+  size_t extra = 0;
+  for (size_t i = 0; i < shares.size(); ++i) {
+    auto& s = shares[i];
+    const auto it = f.cache_gains.find(s.layer);
+    if (it == f.cache_gains.end()) continue;
+    extra += s.n - size_t(s.top_k);
+    s.n = size_t(s.top_k);
+    for (size_t j = s.n; j < s.ids.size(); ++j) bids.push_back({sort_value(it->second[j]), j, i});
+  }
+  // Only the winning counts matter. Break ties by slot rank so flat curves share the room.
+  const auto better = [](const Slot& a, const Slot& b) {
+    if (a.gain != b.gain) return a.gain > b.gain;
+    if (a.rank != b.rank) return a.rank < b.rank;
+    return a.layer < b.layer;
+  };
+  if (extra && extra < bids.size()) std::nth_element(bids.begin(), bids.begin() + extra, bids.end(), better);
+  for (size_t i = 0; i < extra; ++i) ++shares[bids[i].layer].n;
+}
+
+// The gain curves price a fixed set of residents, and may give one layer all of its experts and another none.  Where
+// the rounds replace them, a layer's hits follow from how many it holds: the layers with a cache share the room the
+// curves gave them, initially the same part of each layer's experts. A layer whose share leaves it fewer slots than
+// the experts a token routes to (within its bounds, as the backend seeds them) has no cache: it keeps what the curves
+// gave it, and the others share the rest.
+void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
+  std::vector<Share> shares;
   for (const auto& [layer, ids] : t.facts.experts) {
     if (t.facts.cacheable_layers.count(layer) == 0) continue;
-    for (size_t i = 0; i < ids.size(); ++i)
-      if (!d->resident(ids[i]))
-        all.push_back({before.count(object_key_of(t.object(ids[i]))) != 0, double(i) / double(ids.size()), ids[i]});
+    Share s;
+    s.layer = layer;
+    s.top_k = t.facts.routed_top_k(layer);
+    s.bounds = t.problem.cache_bounds(layer);
+    s.bytes = t.object(ids.front()).bytes;
+    for (int id : ids)  // Residents already placed have no host copy for a replacement.
+      if (!d->resident(id)) s.ids.push_back(id);
+    shares.push_back(std::move(s));
   }
+  if (shares.empty()) return;
+  std::vector<uint8_t> is_chosen(t.objects(), 0);
+  for (const HeldWeight& w : *chosen) is_chosen[size_t(w.id)] = 1;
+  for (size_t layers = 0; layers != shares.size();) {
+    layers = shares.size();
+    uint64_t room = 0, all = 0;
+    for (const Share& s : shares)
+      for (int id : s.ids) {
+        all += s.bytes;
+        if (is_chosen[size_t(id)]) room += s.bytes;
+      }
+    if (room == 0 || room >= all) return;
+    uint64_t left = room;
+    for (Share& s : shares) {
+      s.n = size_t(double(room) / double(all) * double(s.ids.size()));
+      left -= std::min(left, uint64_t(s.n) * s.bytes);
+    }
+    for (Share& s : shares) {
+      if (s.n >= s.ids.size() || left < s.bytes) continue;
+      ++s.n;
+      left -= s.bytes;
+    }
+    std::erase_if(shares, [](const Share& s) { return s.slots() < int64_t(s.top_k); });
+  }
+  if (shares.empty()) return;
+  redistribute_cache_slots(t.facts, shares);
   std::vector<uint8_t> shared(t.objects(), 0);
   for (const Candidate& c : all) shared[size_t(c.id)] = 1;
   uint64_t room = 0;
   double least = std::numeric_limits<double>::infinity();
-  for (const HeldWeight& w : *chosen) {
-    if (!shared[size_t(w.id)]) continue;
-    room += t.object(w.id).bytes;
-    least = std::min(least, w.density);
+  for (const HeldWeight& w : *chosen)
+    if (shared[size_t(w.id)]) least = std::min(least, w.density);
+  std::erase_if(*chosen, [&](const HeldWeight& w) { return shared[size_t(w.id)] != 0; });
+  // Room taken back comes off every layer's coldest experts alike: a share's densities fall from the least of those it
+  // took over by up to this part of it, its coldest expert lowest.
+  constexpr double kShareDensityFall = 0.5;
+  for (const Share& s : shares) {
+    d->caches.emplace(s.layer, s.top_k);
+    for (size_t i = 0; i < s.n; ++i)
+      chosen->push_back({s.ids[i], least * (1.0 - kShareDensityFall * double(i) / double(s.ids.size()))});
   }
   if (room == 0) return;
   std::stable_sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {

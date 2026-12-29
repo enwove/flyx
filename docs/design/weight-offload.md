@@ -582,7 +582,7 @@ for its first prompt: it takes that layout with each expert that changed places 
 (`decode_layout_for_session`), so its publish moves no expert. A layout solved from older names is still correct, and
 copies the experts it names back in.
 
-**The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
+**The plan.** With the cache on, the planner initially gives each layer the same fraction of its experts, within the
 bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
 (`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` leaves each; before, every layer whose
 experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the fixed split, and the others

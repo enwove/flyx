@@ -1065,7 +1065,7 @@ void test_cache_split_policy() {
   check(solve().empty(), "cache split: no measured concurrent reads");
 }
 
-// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
+// Without measured decode routes, residents that rounds replace (RuntimeStateSnapshot::expert_cache) give each layer the
 // same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
 // already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
 // leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
@@ -1180,6 +1180,43 @@ void test_expert_cache_layout() {
         "expert cache: and where nothing ranks a layer's experts");
   rig.req.state.prev_decode_resident_keys.clear();
   rig.req.build_manifest = with_priors;
+
+  // A layer repeatedly using only top_k experts needs fewer slots than one visiting its whole bank.
+  ExpertHeatTable heat;
+  rig.req.expert_heat = &heat;
+  std::vector<double> concentrated(size_t(sh.experts), 0.0), uniform(size_t(sh.experts), 1.0);
+  std::fill_n(concentrated.begin(), sh.top_k, 1.0);
+  for (int l = 0; l < sh.layers; ++l) heat.set_layer_prior(l, l == 0 ? concentrated : uniform);
+  const Held prior_only = held(solve(planner, /*use_cache=*/true));
+  check(spread(prior_only.n) <= 1, "expert cache: declared priors alone keep proportional budgets");
+  const auto prior_version = heat.version();
+  for (int l = 0; l < sh.layers; ++l)
+    heat.set_layer_prior(l, l == 0 ? concentrated : uniform, /*empirical_decode=*/true);
+  check(heat.version() > prior_version, "expert cache: measured routes invalidate identical declared priors");
+  const UnifiedPlan weighted = solve(planner, /*use_cache=*/true);
+  const Held w = held(weighted);
+  check(w.n[0] == sh.top_k && w.n[1] > w.n[0] && w.bytes == prior_only.bytes,
+        "expert cache: measured reuse redistributes the same bytes, keeping a full route");
+  check(weighted.resident_keys == solve(planner).resident_keys, "expert cache: deterministic marginal ties");
+  rig.req.state.prev_decode_resident_keys = traded(weighted);
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: a change of contents alone preserves the measured layout");
+  rig.req.state.prev_decode_resident_keys.clear();
+  for (int l = 0; l < sh.layers; ++l) rig.req.state.expert_cache_layers.push_back({l, sh.experts, 10});
+  check(spread(held(solve(planner)).n) <= 1, "expert cache: leave a static share alone");
+  for (auto& layer : rig.req.state.expert_cache_layers) layer = {layer.layer, sh.experts - 1, 0};
+  check(spread(held(solve(planner)).n) <= 1, "expert cache: leave a slot limit alone");
+  rig.req.state.expert_cache_layers.clear();
+  rig.req.state.decode_experts = sh.top_k + 3;
+  const Held capped = held(solve(planner));
+  check(spread(capped.n) <= 1 && *std::max_element(capped.n.begin(), capped.n.end()) <= sh.top_k + 3,
+        "expert cache: measured heat leaves an explicit upper bound and proportional allocation intact");
+  rig.req.state.decode_experts = -1;
+  ExpertHeatTable online;
+  const std::vector<uint64_t> counts(size_t(sh.experts), 1);
+  check(online.observe_decode(0, counts) && !online.observe_decode(0, counts),
+        "expert cache: identical uniform replies invalidate the unmeasured layout only once");
+  rig.req.expert_heat = nullptr;
 
   // At most so many experts a layer (the diagnostic option), with the cache and without it: the many misses then go to
   // the CPU, but for the cache's layers.

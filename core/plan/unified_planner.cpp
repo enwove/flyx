@@ -10,7 +10,6 @@
 #include "core/plan/prefill_pricer.h"
 #include "core/plan/request_walk.h"
 #include "core/plan/walk_projection.h"
-#include "flyx/cold_split.h"
 
 #include <algorithm>
 #include <cstring>
@@ -38,11 +37,6 @@ uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
   h *= 1099511628211ull;
   return h;
 }
-
-// The part of a cached layer's priced misses that a layout's choice of the K/V's place counts.  The price draws every
-// round's experts anew from the heat; the expert cache keeps those of the last rounds, so rounds copy fewer: 0.3 of the
-// price on Qwen4-35B-A3B and 0.8 to 0.9 on Mistral 5 Nano (RTX 5080, 260,000 tokens).  Half lies between the two.
-constexpr double kExpertCacheMissShare = 0.5;
 
 // object_key_of and the weight kinds: core/plan/manifest_objects.h.
 constexpr auto is_weight_kind = is_weight_object_kind;
@@ -418,6 +412,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, k.ram_budget);
   h = fnv1a_mix(h, uint64_t(k.has_speeds) | (uint64_t(k.speeds_valid) << 1) | (uint64_t(k.cpu_backend) << 2) |
                        (uint64_t(k.cpu_cold_bit_exact) << 3));
+  h = fnv1a_mix(h, uint64_t(k.cache_split_measured));
   h = fnv1a_mix(h, uint64_t(k.cold_worker_threads));
   h = fnv1a_mix(h, k.speeds_version);
   for (int32_t b : k.rates) h = fnv1a_mix(h, uint64_t(uint32_t(b)));
