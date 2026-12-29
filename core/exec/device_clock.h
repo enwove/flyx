@@ -34,7 +34,8 @@ class DeviceClock {
   // A launch immediately behind this job can account for time the host spent keeping pace with it.
   // An intervening prompt pass or another session's round could have held up the launch instead.
   void kept_pace(Job* job, const Job& behind, double ms) {
-    if (behind.place != job->place + 1) return;
+    // A look after the launch may already have found the job at work.
+    if (behind.place != job->place + 1 || job->watched_ms >= behind.watched_ms) return;
     std::lock_guard<std::mutex> lock(mu_);
     job->watched_ms = std::min(behind.watched_ms, std::max(job->watched_ms, found_ms_) + ms);
   }

@@ -91,6 +91,14 @@ void test_launch_keeps_pace() {
   }
   check(known, "a launch of half a round behind each: known");
 
+  ahead = clock.launched(40.0, 40.0);
+  behind = clock.launched(41.0, 42.0);
+  ahead.watched_ms = 43.0;  // a look after the launch found the device still at work
+  clock.kept_pace(&ahead, behind, 1.0);
+  check(ahead.watched_ms == 43.0, "the launch cannot move a later observation back");
+  clock.found_done(ahead, 43.0, 44.0);
+  clock.found_done(behind, 44.0, 48.0);
+
   // The host launches a pass between this session's rounds. Its second launch waits for both jobs.
   ahead = clock.launched(50.0, 50.5);
   const Job pass = clock.launched(51.0, 52.0);
