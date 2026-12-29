@@ -911,6 +911,9 @@ class LayoutTimes {
   // `timed_ms` more were decoded and timed in the entered layout: its share is paid for a trial of layout `i`, which
   // costs `trial_ms`.
   void pay(int i, double timed_ms, double trial_ms);
+  // A trial must leave a way back to the home layout. A trial that cannot be made holds no other move.
+  int home() const { return home_; }
+  void forget_trial(int i) { layouts_[size_t(i)].trial.forget(); }
   // Whether to try layout `i` while decoding gives `rate` tokens a millisecond, by who that holds up (move_timing).
   // Only once this visit has told what it can.
   MoveTiming try_out(int i, double rate, const MoveWaiters& who);
@@ -1079,6 +1082,12 @@ struct PreparedLayout {
   LayoutRoundPrices prices;     // a session's rounds: what the chooser's costs start from in it (empty: not priced)
   LayoutRoundPrices together;   // the rounds of round.sessions decoding together: what its rate is weighed by
   std::vector<double> move_ms;  // publishing each layout of its set in its place (layout_move_ms), by index; itself 0
+  // Kept past publication, when the solved plans themselves are dropped.
+  struct GraphUse {
+    RuntimeStateSnapshot::GraphRoom room;
+    uint64_t borrowed = 0;
+    uint32_t captures = 0;
+  } graphs{};
 };
 // `layout`'s prices of decode layout `plan` at a context of `context` tokens on `cache_layers` (price_layout_rounds):
 // a session's (`one` where priced already), and those of layout->round.sessions decoding together.

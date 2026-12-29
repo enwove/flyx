@@ -394,7 +394,12 @@ prepared for the new count, with what was paid for its next trial. Those layouts
 terms of the prices installed (`plan::in_terms_of`): each round by what the entered layout's own was priced over what it
 would be now, so that the costs learned beside the installed prices still hold.
 
-Prices can rank two layouts wrongly, and so can times taken while the text changed, so no layout is ruled out for good.
+Prices can rank two layouts wrongly, and so can times taken while the text changed. A trial needs a way back. A
+layout can borrow room for weights from the kinds of graphs it does not use. Trying another layout that captures
+those graphs can put the room in the driver's hands for the rest of the load. The planner skips a trial if the room
+left would no longer cover the loan of the layout it would return to. A move earned by a layout's rate can still go
+ahead.
+
 What is not known of a layout counts as a loss of 3% of the time timed against it, and once that has paid for a trial
 (the move there, the move back, and what its 64 rounds, or two replies where those give more tokens, would lose there:
 at the rate the layout is known to give, or by the prices where nothing was timed there), decoding enters it, whatever

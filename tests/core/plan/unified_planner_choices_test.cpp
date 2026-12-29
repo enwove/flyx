@@ -1440,6 +1440,50 @@ bool due_after(const UnifiedPlanner& planner, const DecodedMix& mix, const Weigh
   return !before && planner.weighing_due(at);
 }
 
+void test_graph_room_after_a_trial() {
+  Load load;
+  Home home{load};
+  load.layouts[0].graphs = {.room = {.own = 80, .batch = 50, .batch_taken = 10}, .borrowed = 41};
+  load.layouts[1].graphs.captures = FLYX_ROUND_GRAPHS_OWN;
+  UnifiedPlanner planner;
+  check(!decode_until_a_trial(planner, home) && planner.entered_layout() == 0,
+        "a trial cannot take the graph room the way back needs");
+
+  // A move for the rate itself need not come back.
+  UnifiedPlanner copying;
+  copying.take_decode_layouts(load.layouts, load.rounds(), kSolveMs);
+  decode(copying, load, {.tokens = 1024.0, .lookup_tokens = 1024.0, .lookup_rounds = {0.0, 64.0}});
+  const auto move = home.weigh(copying, 1024);
+  check(move.moved() && move.drafters && !move.drafters->trial && copying.entered_layout() == 1,
+        "a faster layout can still earn the move");
+
+  load.layouts[0].graphs.borrowed = 40;
+  UnifiedPlanner fits;
+  check(decode_until_a_trial(fits, home), "the remaining batch graph room covers the way back exactly");
+
+  // A trial paid for under an earlier solve cannot hold up a move for more sessions.
+  load.layouts[0].graphs.borrowed = 41;
+  const DecodeWeighing untimed{.recent = {plain_rounds(1.0)}};
+  LayoutTimes carried = nothing_timed(2, 0);
+  carried.pay(1, 10000.0, 100.0);
+  std::vector<LayoutRental> rentals(2);
+  check(carried.holds_move(-1), "the trial is paid");
+  note_layout_times(load.layouts, 0, kSolveMs, untimed, load.rounds(), &carried, &rentals);
+  check(!carried.holds_move(-1), "a trial that cannot be made holds no move");
+
+  // Either kind of graph alone leaves enough room. Trying both before going home would take it all.
+  Load three = load_of_each_kind();
+  three.layouts[0].graphs = {.room = {.own = 80, .batch = 50}, .borrowed = 40};
+  three.layouts[1].graphs.captures = FLYX_ROUND_GRAPHS_OWN;
+  three.layouts[2].graphs.captures = FLYX_ROUND_GRAPHS_BATCH;
+  LayoutTimes times = nothing_timed(3, 0);
+  times.pay(2, 10000.0, 100.0);
+  times.enter(1, true);
+  rentals.resize(3);
+  note_layout_times(three.layouts, 1, kSolveMs, untimed, three.rounds(), &times, &rentals);
+  check(times.paid_ms(2) == 0.0, "a second trial must still leave room to go home");
+}
+
 void test_trials_within_a_reply() {
   const Load load;
   Home home{load};
@@ -3017,6 +3061,7 @@ int main() {
   test_replies_prepare_nothing();
   test_weighed_once_shown();
   test_trials_within_a_reply();
+  test_graph_room_after_a_trial();
   test_beside_another_generation();
   test_what_loads_lose();
   test_chat_moves_back();

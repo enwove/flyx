@@ -2136,12 +2136,25 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   if (tried && !times->in_trial())
     for (size_t i = 0; i < layouts.size(); ++i)
       if (int(i) != here) (*rentals)[i].lose(in.move_ms[i] + solve_ms);
-  if (!(timed_ms > 0.0) || !(rates[size_t(here)] > 0.0)) return;
-  const double tried_tokens =
-      std::max(kTrialReplies * w.ahead, recent.tokens * (kColdRounds + kFirstTimesRounds) / round_count(recent));
-  const double as_priced = std::min(priced[size_t(here)] / rates[size_t(here)], 1.0);
+  // The driver can keep a graph's room after the graph is destroyed. A trial pays for the move back to the
+  // home layout, so it cannot spend room that layout borrowed for weights. This also applies to a second trial
+  // before going home and to trials paid for before the layouts were solved for a new count of sessions.
+  const auto& home = layouts[size_t(times->home())].graphs;
+  const bool paying = timed_ms > 0.0 && rates[size_t(here)] > 0.0;
+  double tried_tokens = 0.0, as_priced = 0.0;
+  if (paying) {
+    tried_tokens =
+        std::max(kTrialReplies * w.ahead, recent.tokens * (kColdRounds + kFirstTimesRounds) / round_count(recent));
+    as_priced = std::min(priced[size_t(here)] / rates[size_t(here)], 1.0);
+  }
   for (size_t i = 0; i < layouts.size(); ++i) {
-    if (int(i) == here || !(priced[i] > 0.0)) continue;
+    if (int(i) == here) continue;
+    const uint32_t graphs = home.captures | in.graphs.captures | layouts[i].graphs.captures;
+    if (home.borrowed && home.room.lent(graphs) < home.borrowed) {
+      times->forget_trial(int(i));
+      continue;
+    }
+    if (!paying || !(priced[i] > 0.0)) continue;
     const double token_ms = times->known(int(i)).times.empty() ? as_priced / priced[i] : 1.0 / rates[i];
     times->pay(int(i), timed_ms, in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms +
                                      tried_tokens * std::max(0.0, token_ms - 1.0 / rates[size_t(here)]));
@@ -2536,6 +2549,7 @@ std::vector<PreparedLayout> UnifiedPlanner::prepare_decode_layouts(const PlanReq
   const std::vector<DenseCpuFit>& fits = rounds.dense_cpu ? *rounds.dense_cpu : no_fits;
   for (size_t i = 0; i < layouts.size(); ++i) {
     PreparedLayout& l = layouts[i];
+    l.graphs = {req.state.graph_room, l.plan.lent_graph_bytes, round_graph_bits(l.plan)};
     price_prepared_layout(&l, rounds, l.plan, *l.plan.manifest, context,
                           cache_layers ? *cache_layers : l.plan.expert_cache_layers);
     l.move_ms.assign(layouts.size(), 0.0);
