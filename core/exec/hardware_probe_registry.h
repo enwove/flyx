@@ -24,4 +24,10 @@ struct HardwareProbeRequest {
 
 plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req);
 
+// What the backend says of `bm` on this machine (flyx_plan_facts, cold_layer_caps) into `speeds`: at the load's probe,
+// and again once the weights are bound, when it knows more (each layer's cold caps, what a gather of cold experts
+// costs, a prompt pass's read in place).  A rate the rounds have observed since stays theirs.  A fact that changed
+// bumps speeds->version, which every kept plan is keyed by.
+void read_backend_facts(const flyx_backend_api& api, flyx_bmodel* bm, plan::HardwareSpeeds* speeds);
+
 }  // namespace flyx::exec

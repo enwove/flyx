@@ -132,7 +132,7 @@ copied from its document is mostly lookup rounds of many drafts and drafted roun
 which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
 32 ms with the drafter's weights in host memory, 43 ms with them held); a chat reply is drafted by the drafter, which
 the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
-there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
+there (the backend says which dense layers its CPU runs only of weights it holds: `read_backend_facts`), decodes
 in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
 off the device gets its host copy, pinned where either reads it in place. In the host-memory layout the sessions
 still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps being measured.

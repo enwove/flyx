@@ -1482,6 +1482,9 @@ struct MockProbeBackendState {
   int32_t pf_exact_situ = 0;
   double pf_link_mapped = 53.0e9;
   double pf_host_read_measured = 51.0e9;
+  double pf_hybrid_dot = 28.0e9;         // the active rounds' CPU kernel
+  double pf_gather_overhead_ms = 0.057;  // 0: not measured yet, as before a CUDA load binds its weights
+  double pf_gather_save_ms = 0.012;
   int event_ovh_calls = 0;
   uint64_t mem_total = 16ull << 30;     // the device memory mock_probe_dev reports
   uint64_t mem_free = 15ull << 30;      // and the part of it free
@@ -1550,11 +1553,11 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
   out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
   out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
-  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
+  out->hybrid_dot[1] = g_mock_probe->pf_hybrid_dot;  // Active q8 kernel: MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;
-  out->gather_overhead_ms = 0.057;
-  out->gather_save_per_cold_ms = 0.012;
+  out->gather_overhead_ms = g_mock_probe->pf_gather_overhead_ms;
+  out->gather_save_per_cold_ms = g_mock_probe->pf_gather_save_ms;
   out->n_ddr = 2;
   out->ddr[0] = {0, 0, 53.0e9, 0.0};
   out->ddr[1] = {8, 0, 42.0e9, 30.0e9};
@@ -1725,6 +1728,47 @@ void test_p1_single_probe_audit() {
 
   g_mock_probe = nullptr;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// The backend's facts are read in one way at the load's probe and once its weights are bound (read_backend_facts): a
+// rate only the second look finds is the one the first would have taken (the CPU's cold rate capped by the DDR it
+// shares with the GPU, the gather's costs), and what the rounds observed since stays.
+void test_backend_facts_read_one_way() {
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.plan_facts = mock_plan_facts;
+  HardwareProbeRequest req{};
+  req.api = &api;
+  req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
+
+  st.pf_hybrid_dot = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
+  const auto at_once = probe_hardware(req);
+  CHECK(at_once.cpu_cold_bytes_per_ms == 30.0e6 && at_once.probed(SpeedParam::cpu_cold));
+  CHECK(at_once.gather_overhead_ms == 0.057 && at_once.gather_save_per_cold_ms == 0.012);
+
+  st.pf_hybrid_dot = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
+  auto later = probe_hardware(req);
+  CHECK(!later.probed(SpeedParam::cpu_cold) && later.gather_overhead_ms == 0.0);
+  const uint64_t version = later.version;
+  st.pf_hybrid_dot = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.cpu_cold_bytes_per_ms == at_once.cpu_cold_bytes_per_ms && later.probed(SpeedParam::cpu_cold));
+  CHECK(later.gather_overhead_ms == at_once.gather_overhead_ms);
+  CHECK(later.gather_save_per_cold_ms == at_once.gather_save_per_cold_ms);
+  CHECK(later.version == version + 1);
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.version == version + 1);  // nothing new, no plan re-solved
+
+  later.cpu_cold_bytes_per_ms = 20.0e6;
+  later.stamp_observed(SpeedParam::cpu_cold);
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.cpu_cold_bytes_per_ms == 20.0e6);
+  g_mock_probe = nullptr;
 }
 
 // The D2D memory probe reads any rate the event timer resolves, with no ceiling (memory past 8 TB/s reads as is), on
@@ -5203,6 +5247,7 @@ int main() {
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_single_probe_audit();
+  test_backend_facts_read_one_way();
   test_hbm_probe_unclipped_sized_against_free_memory();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_a3_calibration_polluted_windows_fit_nothing();

@@ -207,6 +207,7 @@ struct DdrContentionPoint {
   int cpu_threads = 0;
   double gpu_read_bytes_per_ms = 0.0;
   double cpu_read_bytes_per_ms = 0.0;
+  bool operator==(const DdrContentionPoint&) const = default;
 };
 
 // The bytes of weights a CPU kernel reads per ms with `rows` rows.
@@ -319,6 +320,7 @@ class HardwareSpeeds final {
   static constexpr double kObservedCeil = 4.0;
   std::array<ParamStamp, kSpeedParamCount> param_stamps{};
 
+  bool probed(SpeedParam p) const { return param_stamps[size_t(p)].source == ParamProvenance::kProbe; }
   // The live value of `p` (its HardwareSpeeds field).
   double param_value(SpeedParam p) const;
   // The centre of p's online fits: its anchor, else (never stamped) its live value.
