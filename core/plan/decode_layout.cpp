@@ -1,0 +1,107 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// One candidate layout: the stages in their order, and the plan their answers make.
+#include "core/plan/decode_layout.h"
+
+#include <algorithm>
+
+#include "core/plan/pageable_stage.h"
+#include "core/plan/request_walk.h"
+
+namespace flyx::plan {
+
+using interfaces::ManifestOrder;
+using interfaces::ObjectKind;
+using interfaces::OwnerKind;
+using interfaces::ResourceObject;
+
+namespace {
+
+// The rounds the plan's pageable expert stage covers: the widest a lowered round plan may run (never below the plan's
+// own), and the experts a row routes to in each layer that leaves a group pageable (0: the model does not say, and the
+// stage holds the layer's every pageable group).
+PageableStageRounds pageable_stage_rounds(const DecodeTask& t, const WalkPlan& wp) {
+  PageableStageRounds r;
+  std::unordered_set<int> layers;
+  for (const ResourceObject& o : t.manifest().objects)
+    if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && pageable_host_read(wp, size_t(o.id)))
+      layers.insert(o.owner.index);
+  if (layers.empty()) return r;
+  r.round_rows = std::max({t.problem.rows, t.work().widest_round_rows, t.work().bound_pass_rows, 1});
+  const auto& steps = t.manifest().steps;
+  for (size_t s = 0; s < steps.size(); ++s)
+    if (layers.count(steps[s].physical_layer) != 0)
+      r.top_k_by_layer.try_emplace(
+          steps[s].physical_layer,
+          t.problem.req.estimate_step_work ? std::max(t.facts.step_work[s].moe_top_k, 0) : 0);
+  return r;
+}
+
+void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, UnifiedPlan* plan) {
+  const DecodeProblem& p = t.problem;
+  // The stage lies beside the pool the walk sized and is admitted with it (DecodeLayoutSolver::solve_beside_stage).
+  if (!p.cpu_backend) {
+    plan->pageable_stage_rounds = pageable_stage_rounds(t, d.walk);
+    walked->pageable_stage_bytes = decode_pageable_stage_bytes(t.manifest(), d.walk, plan->pageable_stage_rounds);
+  }
+  plan->ok = true;
+  plan->is_decode_layout = true;
+  plan->kv_indexed = t.variant.kv_indexed;
+  plan->phase = 1;
+  plan->shape = {p.rows, ManifestOrder::pass_by_pass, 0, p.rows};
+  plan->manifest = t.facts.manifest;
+  plan->manifest_req = decode_request(p.req, p.rows, p.capacity, p.bucket_end, t.variant.kv_indexed);
+  stamp_walk_contract(plan, p.walk, 0);
+  plan->held_peak_bytes = walk_held_vram(*walked);
+  if (!t.variant.dense_offload) return;
+  plan->decode_ring_bytes = decode_ring_bytes(t.manifest(), d.walk, p.req.dense_cpu_fits);
+  if (plan->decode_ring_bytes == 0) return;
+  // The walk's own held peak says the same, so every walk_device_need (the engine's context check, the stage's solves,
+  // the plan allocator) admits what the device will hold.
+  plan->held_peak_bytes = walked->held_peak_bytes =
+      decode_ring_held_bytes(t.manifest(), d.walk, *walked, p.req.dense_cpu_fits, p.walk.held_granule_bytes);
+  if (p.unlimited_device || plan->held_peak_bytes <= t.budgets.device_bytes) return;
+  plan->ok = false;
+  plan->error = "UnifiedPlanner::solve_decode_layout: the decode dense ring (2 x the largest dense layer or rest it "
+                "carries) does not fit the device budget beside the layout";
+}
+
+}  // namespace
+
+DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache& index) {
+  DecodeCandidate c;
+  c.variant = t.variant;
+  c.plan.error = t.facts.refusal;
+  if (!c.plan.error.empty()) return c;
+
+  DecodeDraft d = base_layout(t);
+  place_weights(t, demote_kv_to_fit(t, &d), index, &d);
+  place_host_copies(t, &d);
+  place_dense_paths(t, &d);
+  c.kv_demoted = d.kv_demoted;
+  c.draft_demoted = d.draft_demoted;
+  c.indexed_kv_worth_ms = d.indexed_kv_worth_ms;
+  c.any_streamed = d.any_streamed;
+  c.any_dense_cpu = d.any_dense_cpu;
+  c.plan.error = d.error;
+  if (!c.plan.error.empty()) return c;
+
+  confirm_expert_caches(t, &d);
+  for (const auto& [layer, top_k] : d.caches) c.plan.expert_cache_layers.push_back(layer);
+  place_cold_experts(t, &d);
+  WalkResult walked = keep_host_mirrors(t, &d);
+  if (!walked.valid) {
+    c.plan.error = walked.error ? walked.error : "UnifiedPlanner::solve_decode_layout: decode walk invalid";
+    return c;
+  }
+  state_plan(t, d, &walked, &c.plan);
+  if (!c.plan.ok) return c;
+  if (t.problem.req.speeds && t.problem.req.speeds->valid())
+    c.plan.exec_ms = c.plan.total_cost_ms = price_layout_round(t, d, walked);
+  c.plan.object_locations.reserve(t.objects());
+  for (size_t id = 0; id < t.objects(); ++id) c.plan.object_locations.push_back(d.location(int(id)));
+  c.plan.walk_plan = std::move(d.walk);
+  c.plan.walk_result = std::move(walked);
+  return c;
+}
+
+}  // namespace flyx::plan

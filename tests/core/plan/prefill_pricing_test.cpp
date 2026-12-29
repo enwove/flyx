@@ -411,7 +411,7 @@ void test_fence_against_hand_and_independent_passes() {
         "its walk is the walk the bind makes");
 }
 
-// One pass: the one-walk pricing (as residency_solver's eval_wp prices a candidate) to the bit, all five keys.
+// One pass: the one-walk pricing (as residency_candidate.cpp prices a candidate) to the bit, all five keys.
 void test_single_pass_equals_one_walk() {
   const PrefillPassSplit split = split_of(0, 2000, {}, plan_4096(2000));
   Harness h(split);

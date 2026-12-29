@@ -137,8 +137,8 @@ bool open_record(const std::string& text, std::string_view magic, unsigned versi
   return split_line_tokens(lines[1], tok, 2) && tok[0] == "key" && parse_hex_u64(tok[1], &file_key) &&
          file_key == key;
 }
+}  // namespace
 
-// The blocks that are an MTP layer's MoE: draft-only experts, which plain decoding never runs.
 std::vector<char> draft_moe_blocks(const flyx_model_desc& d) {
   std::vector<char> draft(size_t(d.n_blocks), 0);
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -149,7 +149,6 @@ std::vector<char> draft_moe_blocks(const flyx_model_desc& d) {
   }
   return draft;
 }
-}  // namespace
 
 const char* expert_path_name(ExpertPath path) {
   switch (path) {

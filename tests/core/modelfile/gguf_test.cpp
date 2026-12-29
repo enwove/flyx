@@ -879,7 +879,12 @@ void qwen4_pretokenizer() {
             "explicit normalizer.nfc=true composes decomposed UTF-8");
     }
   }
-  for (const std::string pre : {"tekken", "pixtral"}) {  // one split, named by either of two models that have it
+  // one split, named by either of two models that have it
+  struct Named {
+    std::string pre, split;
+  };
+  for (const auto& [pre, split] : {Named{"tekken", "tekken"}, Named{"pixtral", "tekken"}, Named{"inkling2", "inkling2"},
+                                   Named{"llama4", "inkling2"}}) {
     ModelFile mf;
     Tokenizer tok;
     std::string err;
@@ -887,10 +892,12 @@ void qwen4_pretokenizer() {
     check(ok, "tokenizer.ggml.pre=" + pre + " loads cleanly: " + err);
     if (ok) {
       const auto& t = mf.header().at("tokenizer");
-      check(t.at("pretokenizer") == "tekken" && t.at("normalizer") == "none" && t.at("ignore_merges") == true &&
+      check(t.at("pretokenizer") == split && t.at("normalizer") == "none" && t.at("ignore_merges") == true &&
                 !t.contains("prefix_ids"),
-            pre + ": Tekken's split, whole pieces taken, no normalizer, no bos the file does not ask for");
+            pre + ": the split of " + split + ", whole pieces taken, no normalizer, no bos the file does not ask for");
       check(tok.encode("hello") == std::vector<int32_t>{hello_id}, pre + ": a piece that is a token taken whole");
+      check(tok.encode("helloA") == std::vector<int32_t>{hello_id, byte_to_id['A']},
+            pre + ": a letter run ends where a capital follows a small letter");
     }
   }
   fs::remove_all(tmp, ec);
