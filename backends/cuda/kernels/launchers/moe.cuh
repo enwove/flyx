@@ -297,8 +297,9 @@ bool moe_q8_mins(const ExpertMat& W);
 int moe_nvfp4_rounds_kind(const Launch& L, int rows);
 bool moe_nvfp4_vec(const Launch& L, int rows);
 // Whether a call of `rows` rows over W computes the activation as situ_exact.h does: option moe_situ=exact, W's rounds
-// on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8), in a round (Launch::round_rows) or a pass of 16 rows
-// or fewer, the rows the CPU path computes too; situ_rows takes it for the unfused rows of such a call.
+// on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8) or W held as bf16 rows, in a round
+// (Launch::round_rows) or a pass of 16 rows or fewer, the rows the CPU path computes too; situ_rows takes it for the
+// unfused rows of such a call.
 bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
 // An NVFP4 ExpertMat as the packed 8-bit block type the q8 rounds take (FLYX_DT_GGML_NVFP4: its Q plane the payload,
 // its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
@@ -307,6 +308,9 @@ ExpertMat nvfp4_q8_view(const ExpertMat& W);
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
 // The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
 bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
+// Whether a round of `rows` rows over bf16 rows W groups a bank's pairs in sc (moe_bank_gate_up and moe_bank_down with a
+// BankRange: a round that hands some of them to the CPU), and leaves its down pairs in sc->down_buf.
+bool moe_round_bf16(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc);
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];
@@ -506,7 +510,7 @@ struct HybridPublish {
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K
-  const float* xf = nullptr;        // NVFP4 vector rounds: the round's float32 inputs [rows][K] instead
+  const float* xf = nullptr;        // bf16 rows, NVFP4 vector rounds: the round's float32 inputs [rows][K] instead
   int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
   // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each.
   const uint8_t* payload = nullptr;
@@ -571,18 +575,20 @@ struct HybridFinish {
   const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
-  const float* xf = nullptr;     // NVFP4: the round's float32 inputs [rows][K]
-  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s, ::rs)
+  const float* xf = nullptr;     // bf16 rows, NVFP4: the round's float32 inputs [rows][K]
+  bool pair_rows = false;        // xf holds a row a pair (a bf16 down's activations), not one a round row
+  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s,
+                                 // ::rs; bf16 rows: ::w, ::rs)
   const uint16_t* D = nullptr;
   const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
-  const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8)
+  const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8 / bf16)
   const uint16_t* D_up = nullptr;
   const float* RS_up = nullptr;
   int N = 0, I = 0, K = 0, top_k = 0;
   int col_off = 0;               // unfused mailbox column offset (0 for stacked or gate, I for separately stored up)
   float situ_beta = 0.f, situ_linear_beta = 0.f;
-  bool exact_situ = false;       // the 8-bit types' activation as the round's GEMM computes it (moe_situ_exact)
+  bool exact_situ = false;       // the activation as the round's GEMM computes it (moe_situ_exact)
   bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;

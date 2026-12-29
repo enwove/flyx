@@ -5755,6 +5755,35 @@ void env_aliases() {
               (std::string("NVFP4 decode: the defaults before the q8exact bundle, and no exact SiTU or auto f16 pairs: ") + what)
                   .c_str());
     }
+    // Experts held as bf16 rows (the file's, or its blocks unpacked) take the exact SiTU, which the CPU's rounds of
+    // them compute too, and nothing else of the bundle; a given moe_situ stays.
+    for (auto& v : views) v.ndim = 3, v.shape[0] = 2, v.shape[1] = v.shape[2] = 256;
+    const Want exact_rows{kNvfp4RoundsMma, true, false};
+    layers(FLYX_DT_BF16, FLYX_DT_BF16, FLYX_DT_F32, FLYX_DT_BF16);
+    require(is(load(""), exact_rows) && std::get<3>(load("")).rfind("experts held as bf16 rows", 0) == 0 &&
+                is(load("moe_situ=fast"), before),
+            "NVFP4 decode: experts held as bf16 rows take the exact SiTU unless moe_situ is given");
+    layers(FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0, FLYX_DT_BF16, FLYX_DT_BF16);
+    require(is(load(""), before) && is(load("blocks=bf16"), exact_rows),
+            "NVFP4 decode: Q8_0 experts beside bf16 ones only where blocks=bf16 unpacks them");
+    layers(FLYX_DT_BF16, FLYX_DT_BF16, FLYX_DT_BF16, FLYX_DT_GGML_Q4_K);
+    const bool q4k_blocks = !std::get<1>(load(""));
+    views[3].shape[2] = 64;  // no whole block of Q4_K's 256 values: held as bf16 rows
+    require(q4k_blocks && is(load(""), exact_rows), "NVFP4 decode: blocks wider than their rows are bf16 rows");
+    layers(FLYX_DT_BF16, FLYX_DT_BF16, FLYX_DT_BF16, FLYX_DT_BF16);
+    const auto one = [&](auto change) {  // whether the exact SiTU is the default with one block's experts changed
+      const flyx_moe_block kept = blocks[1].moe;
+      change(blocks[1].moe);
+      const bool exact = is(load(""), exact_rows);
+      blocks[1].moe = kept;
+      return exact;
+    };
+    require(one([](auto& f) { f.act = FLYX_MOE_SITU; }) &&
+                one([](auto& f) { f.gate = f.up = f.gate_up, f.gate_up = -1; }),
+            "NVFP4 decode: bf16 rows of SiTU, and a gate and an up stored apart, take the exact SiTU");
+    require(!one([](auto& f) { f.act = FLYX_MOE_GELU_TANH; }) && !one([](auto& f) { f.down_b = 0; }) &&
+                !one([](auto& f) { f.latent = 32; }),
+            "NVFP4 decode: bf16 rows the CPU does not compute (GELU, biases, latent experts) keep the fast one");
     // Separate gate/up NVFP4 blocks (separate_gate_up = 1) resolve to the q8exact bundle and moe_pairs_f16=1 too.
     flyx_tensor_view sep_views[3] = {};
     flyx_weight sep_weights[3] = {};

@@ -578,7 +578,7 @@ int main(int argc, char** argv) {
         {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, true, false, false},  // 64, 4 a token, mma
         {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true, true},
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true, true},
-        // Experts held as rows of bf16, which the CPU has no kernel for: GELU ones, and biased ones.
+        // Experts held as rows of bf16 that the CPU leaves to the GPU: GELU ones, and biased ones.
         {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, true, false},
         {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, true, false},
         // Squared-ReLU experts on latent rows, in MXFP4.

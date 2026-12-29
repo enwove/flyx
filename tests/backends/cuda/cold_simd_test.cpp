@@ -3,7 +3,8 @@
 // bit: ggml's NVFP4 and Q8_0 dots and the GPU-ordered split-plane dots on every set this CPU has (scalar, AVX2, AVX-VNNI,
 // AVX-512 BW, AVX-512 VNNI), every tile of 1 to 16 input rows and past it (17, 32: tiles of 8, then the rest), weight-row
 // ranges of odd lengths, rows that end inside a kernel step, the L2 strips of a long range, and edge scales; ggml's Q8_0
-// input groups; and the AVX2 float dots' byte tables (vpshufb) of the 4-bit types, weight by weight.
+// input groups; the bfloat16 rows' sums against the GPU's order written out; and the AVX2 float dots' byte tables
+// (vpshufb) of the 4-bit types, weight by weight.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@
 
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "ops/dtype/ref.h"
+#include "tests/backends/cuda/bf16_round_ref.h"
 #include "tests/common/check.h"
 
 namespace {
@@ -293,6 +295,86 @@ void ggml_blocks(std::mt19937& rng) {
   }
 }
 
+// Rows held as bfloat16 (cold_bf16.cpp) against the GPU's round arithmetic written out.
+void bf16_rows(std::mt19937& rng) {
+  // Magnitudes over many binades, so an order of the sums other than the GPU's shows; zeros of both signs; and rows
+  // whose products all round to zero, whose sums can be -0 (a kernel's step past a row's end must leave them so).
+  const auto value = [&](int row) {
+    const float m = 1.f + float(rng() % 1024) / 1024.f;
+    const float sign = rng() % 2 ? -1.f : 1.f;
+    if (row % 5 == 4) return sign * std::ldexp(m, -100);
+    if (rng() % 16 == 0) return sign * 0.f;
+    return sign * std::ldexp(m, int(rng() % 16) - 8);
+  };
+  for (int cols : {32, 64, 96, 128, 160, 224, 256, 288, 384, 480, 512, 992, 1024, 1536, 2048, 4096, 4128}) {
+    constexpr int kWeights = 19, kInputs = 32;
+    const float gain = 0.7f;  // not a power of two: the product rounds
+    std::vector<uint16_t> w(size_t(kWeights) * cols);
+    for (int r = 0; r < kWeights; ++r)
+      for (int k = 0; k < cols; ++k) w[size_t(r) * cols + k] = test::float_to_bf16_bits(value(r));
+    std::vector<float> x(size_t(kInputs) * cols), want(size_t(kInputs) * kWeights);
+    for (int r = 0; r < kInputs; ++r)
+      for (int k = 0; k < cols; ++k) x[size_t(r) * cols + k] = value(r);
+    for (int r = 0; r < kInputs; ++r)
+      for (int c = 0; c < kWeights; ++c)
+        want[size_t(r) * kWeights + c] =
+            test::bf16_round_dot(w.data() + size_t(c) * cols, x.data() + size_t(r) * cols, cols, gain);
+    for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
+      const size_t width = cuda::cold_bf16_packed_values(cols);
+      std::vector<float> packed(size_t(kInputs) * width);
+      for (int r = 0; r < kInputs; ++r)
+        cuda::cold_bf16_pack(x.data() + size_t(r) * cols, cols, packed.data() + size_t(r) * width, isa);
+      bool same = true;
+      for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 32})
+        for (const Range range : kRanges) {
+          std::vector<const float*> in;
+          std::vector<int> out_rows;
+          for (int i = 0; i < n; ++i) {
+            in.push_back(packed.data() + size_t((i * 7 + 3) % kInputs) * width);
+            out_rows.push_back(n - 1 - i);
+          }
+          std::vector<float> out(size_t(n) * kWeights, -1.f);
+          cuda::cold_bf16_project(reinterpret_cast<const uint8_t*>(w.data()), 2 * size_t(cols), range.begin, range.end,
+                                  cols, in.data(), out_rows.data(), n, gain, out.data(), kWeights, isa);
+          for (int i = 0; i < n; ++i)
+            for (int c = 0; c < kWeights; ++c) {
+              const float got = out[size_t(n - 1 - i) * kWeights + c];
+              same = same && (c >= range.begin && c < range.end
+                                  ? same_bits(got, want[size_t((i * 7 + 3) % kInputs) * kWeights + c])
+                                  : got == -1.f);
+            }
+        }
+      test::check(same, "bfloat16 rows, tiles of 1-32 inputs, odd ranges = the GPU's order (ISA " +
+                            std::to_string(int(isa)) + ") K=" + std::to_string(cols));
+    }
+  }
+  // More weight rows than an L2 strip holds, under more inputs than a tile takes: a strip's end is no row's end.
+  constexpr int kLong = 700, kCols = 1024, kInputs = 11;
+  std::vector<uint16_t> w(size_t(kLong) * kCols);
+  std::vector<float> x(size_t(kInputs) * kCols);
+  for (size_t i = 0; i < w.size(); ++i) w[i] = test::float_to_bf16_bits(value(int(i / kCols)));
+  for (size_t i = 0; i < x.size(); ++i) x[i] = value(int(i / kCols));
+  for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512}) {
+    std::vector<float> packed(x.size()), out(size_t(kInputs) * kLong);
+    const float* in[kInputs];
+    int out_rows[kInputs];
+    for (int r = 0; r < kInputs; ++r) {
+      cuda::cold_bf16_pack(x.data() + size_t(r) * kCols, kCols, packed.data() + size_t(r) * kCols, isa);
+      in[r] = packed.data() + size_t(r) * kCols;
+      out_rows[r] = r;
+    }
+    cuda::cold_bf16_project(reinterpret_cast<const uint8_t*>(w.data()), 2 * size_t(kCols), 0, kLong, kCols, in, out_rows,
+                            kInputs, 1.f, out.data(), kLong, isa);
+    bool same = true;
+    for (int r = 0; r < kInputs; ++r)
+      for (int c = 0; c < kLong; ++c)
+        same = same && same_bits(out[size_t(r) * kLong + c],
+                                 test::bf16_round_dot(w.data() + size_t(c) * kCols, x.data() + size_t(r) * kCols, kCols,
+                                                      1.f));
+    test::check(same, "bfloat16 rows past an L2 strip = the GPU's order (ISA " + std::to_string(int(isa)) + ")");
+  }
+}
+
 // ggml's Q8_0 input groups on every set: the scalar form's bits over scales across binary16's whole range (subnormal,
 // ties at rounding, the largest), including groups that round d to zero.
 void quantize(std::mt19937& rng) {
@@ -359,6 +441,7 @@ int main() {
   quantize(rng);
   ggml_blocks(rng);
   split_planes(rng);
+  bf16_rows(rng);
   float_tables(rng);
   return test::finish("cold_simd");
 }

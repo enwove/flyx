@@ -425,6 +425,12 @@ flyx_register_test(cold_expert_dot cold_dot_test)
 # The cold dots' instruction-set kernels against their scalar bits on every set this CPU has (cold_simd.h).
 flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 flyx_register_test(cold_simd cold_simd_test)
+# The cold experts' workers on bf16 rows: visits' sums against the round kernels' arithmetic, refusals, scratch, rates.
+flyx_add_unit_test(hybrid_bf16_test backends/cuda/hybrid_bf16_test.cpp flyx_cuda_cold_cpu NO_PCH)
+if(NOT MSVC)
+  target_compile_options(hybrid_bf16_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(hybrid_bf16 hybrid_bf16_test)
 # Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
 flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 if(NOT MSVC)
@@ -1467,6 +1473,7 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
                  backends/cuda/op_test_expert_cache.cu backends/cuda/op_test_bf16_experts.cu
+                 backends/cuda/op_test_hybrid_bf16.cu
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.

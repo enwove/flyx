@@ -3,6 +3,7 @@
 // Compiled without AVX2/AVX-512 flags; enters a per-ISA set only after cold_cpu() confirms host support.
 #include "backends/cuda/runtime/offload/q4k_panel_simd.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/cold_rates.h"
 
 #include <algorithm>
 #include <array>
@@ -442,36 +443,9 @@ Q4KPanelRates measure_q4k_rates_common(int rows, size_t raw_bytes, int hidden, C
     t_buf.resize(q4k_rows_transposed_blocks(kBatch, hidden));
     q4k_rows_transpose(a_ptrs, kBatch, hidden, t_buf.data());
   }
-  auto best_of_3 = [](auto&& fn) {
-    double best_s = 0.0;
-    for (int pass = 0; pass < 4; ++pass) {
-      const auto t0 = std::chrono::steady_clock::now();
-      fn();
-      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      if (pass > 0 && (best_s == 0.0 || s < best_s)) best_s = s;
-    }
-    return best_s;
-  };
-  Q4KPanelRates out{};
-  // 1. Cold-DRAM M=1 raw Q4_K streaming bandwidth (GB/s): best of 3 timed passes after 1 warmup.
-  std::vector<float> y(size_t(rows), 0.f);
-  const double best_bw_s = best_of_3([&] { run_gemm(a_ptrs, nullptr, 1, y.data()); });
-  if (best_bw_s > 0.0) out.bw_gbs = double(raw_bytes) / best_bw_s / 1e9;
-  // 2. Cold-DRAM M=8 multi-row effective throughput (GFLOP/s): stream the full matrix so the planner prices real
-  //    DRAM-resident multi-row speed rather than an L2-hot ceiling.
-  std::vector<float> y_batch;
-  try {
-    y_batch.assign(size_t(kBatch) * size_t(rows), 0.f);
-  } catch (const std::bad_alloc&) {
-    return out;
-  }
   const Q8CudaT8* t_ptr = transpose ? t_buf.data() : nullptr;
-  const double best_comp_s = best_of_3([&] { run_gemm(a_ptrs, t_ptr, kBatch, y_batch.data()); });
-  const double total_flops = 2.0 * double(rows) * double(kBatch) * double(hidden);
-  if (best_comp_s > 0.0) out.gflops = total_flops / best_comp_s / 1e9;
-  volatile float keep = y[0] + y_batch[0];
-  (void)keep;
-  return out;
+  return cold_dram_rates(rows, raw_bytes, hidden, kBatch,
+                         [&](int M, float* y) { run_gemm(a_ptrs, M > 1 ? t_ptr : nullptr, M, y); });
 }
 
 }  // namespace

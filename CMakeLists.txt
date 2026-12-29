@@ -406,12 +406,14 @@ endif()
 # unit tests (cold_dot_test, cuda_op_test), and microbenchmarks (cuda_bench). Built once instead of
 # up to 4x across targets (and usable in CPU-only builds without CUDA).
 set(FLYX_COLD_AVX2_SOURCES
+    backends/cuda/runtime/offload/cold_bf16_avx2.cpp
     backends/cuda/runtime/offload/cold_dot_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx2.cpp
     backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp)
 set(FLYX_COLD_AVX512_SOURCES
+    backends/cuda/runtime/offload/cold_bf16_avx512.cpp
     backends/cuda/runtime/offload/cold_dot_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
@@ -430,6 +432,7 @@ foreach(src IN LISTS FLYX_COLD_AVX512_SOURCES)
   endif()
 endforeach()
 add_library(flyx_cuda_cold_cpu STATIC
+    backends/cuda/runtime/offload/cold_bf16.cpp
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/q4k_panel.cpp
@@ -457,6 +460,9 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86_64)$")
   set(FLYX_COLD_X86 ON)
 endif()
 set(FLYX_COLD_Q8_SOURCES
+    backends/cuda/runtime/offload/cold_bf16.cpp
+    backends/cuda/runtime/offload/cold_bf16_avx2.cpp
+    backends/cuda/runtime/offload/cold_bf16_avx512.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avxvnni.cpp

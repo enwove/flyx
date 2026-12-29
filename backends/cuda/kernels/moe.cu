@@ -3263,13 +3263,21 @@ __device__ __forceinline__ void bf16_rows_step(const bf16* const (&w_rows)[NW], 
   }
 }
 
-// MACT (and k_moe_bf16_grouped's): the fused activation gpt-oss's or GELU's (moe_act_of), mact at the end where the
-// other instances read none.
+// The bf16 round kernels' fused activation: MACT, gpt-oss's or GELU's (moe_act_of), mact at the end where the other
+// instances read none; else SwiGLU's or SiTU's, exact: as situ_exact.h computes them (moe_situ_exact).
+template <bool MACT>
+__device__ __forceinline__ float bf16_act(const MoeAct& mact, float beta, float linear_beta, bool exact, float g,
+                                          float u, int e, int col, int I) {
+  if constexpr (!MACT)
+    if (exact) return situ_exact::situ(g, u, beta, linear_beta);
+  return moe_act_of<MACT>(mact, beta, linear_beta, g, u, e, col, I);
+}
+
 template <bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_gu_decode(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
                          int N_exp, int I, int K, const int* __restrict__ eidx, int top_k, float situ_beta,
-                         float situ_linear_beta, float* __restrict__ out, int ld_out, MoeAct mact,
+                         float situ_linear_beta, int exact_situ, float* __restrict__ out, int ld_out, MoeAct mact,
                          ExpertGroupTable gt) {
   static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
@@ -3280,6 +3288,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   const int N_work = FUSE_ACT ? I : N_exp;
   const int k_slot = blockIdx.y, r = blockIdx.z;
   const int e = eidx[r * top_k + k_slot];
+  if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
   const Bf16Expert ex = bf16_expert(gt, W, RS, e, N_exp, K);
   const float rs = ex.scale;
   const bf16* rows[NW];
@@ -3306,7 +3315,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
       const float u = warp_tree_sum(acc[CW + c][0]) * rs;
       if (lane == 0)
         out[size_t(r * top_k + k_slot) * ld_out + col] =
-            moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I);
+            bf16_act<MACT>(mact, situ_beta, situ_linear_beta, exact_situ != 0, g, u, e, col, I);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
@@ -3369,7 +3378,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_grouped(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
                        int N_exp, int I_or_H, int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
                        const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
-                       float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
+                       int exact_situ, float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
   static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
   constexpr int BT = 8, CW = IS_DOWN ? kBf16DownCols : kBf16GuCols, NW = FUSE_ACT ? 2 * CW : CW;
   const int tid_y = int(blockIdx.y);
@@ -3416,10 +3425,75 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
         const float u = warp_tree_sum(acc[CW + c][b]) * rs;
         if (lane == 0)
           out[size_t(pids[b]) * ld_out + col] =
-              moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H);
+              bf16_act<MACT>(mact, situ_beta, situ_linear_beta, exact_situ != 0, g, u, e, col, I_or_H);
       } else if (lane == 0) {
         out[size_t(pids[b]) * ld_out + col] = g;
       }
+    }
+  }
+}
+
+// The hybrid cold experts' bf16 pairs (hybrid.cu, weight-offload.md), a block a pair and its warps' columns.  In time:
+// the CPU's sums (__ldcv: host memory the CPU wrote after this kernel's last visit read it; cold_bf16.cpp gives this
+// kernel's bits) as they are, or activated.  Late or refused: the same sums from the expert's rows and a.xf, whose row
+// is the pair's (a.pair_rows: down, on the pairs' activations) or its round row's.
+template <bool FUSE_ACT>
+__global__ void __launch_bounds__(32 * kMoeWarps) k_hybrid_finish_bf16(HybridFinish a) {
+  constexpr int CW = FUSE_ACT ? kBf16GuCols : kBf16DownCols, NW = FUSE_ACT ? 2 * CW : CW;
+  const HybridVisit& v = *a.visit;
+  const int q = int(blockIdx.y);
+  if (q >= v.count) return;
+  const int pair = v.pair[q], N_work = FUSE_ACT ? a.I : a.N;
+  float* orow = a.out + size_t(pair) * a.ld_out;
+  if (!v.late) {
+    const int col = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (a.only_if_late || col >= N_work) return;
+    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
+    if constexpr (FUSE_ACT)
+      orow[col] = bf16_act<false>(MoeAct{}, a.situ_beta, a.situ_linear_beta, a.exact_situ, __ldcv(raw + col),
+                                  __ldcv(raw + col + a.I), 0, col, a.I);
+    else
+      orow[col] = __ldcv(raw + a.col_off + col);
+    return;
+  }
+  __shared__ __align__(16) float sm[1][kMoeKT];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int col0 = (int(blockIdx.x) * kMoeWarps + warp) * CW;
+  const Bf16Expert ex = bf16_expert(a.gt, reinterpret_cast<const bf16*>(a.W), a.RS, v.slot[q], a.N, a.K);
+  Bf16Expert up = ex;  // its own matrix where stored apart, else the rows after gate's
+  if constexpr (FUSE_ACT) {
+    if (a.W_up || a.gt_up.group_base)
+      up = bf16_expert(a.gt_up, reinterpret_cast<const bf16*>(a.W_up), a.RS_up, v.slot[q], a.N, a.K);
+    else
+      up.w += size_t(a.I) * a.K;
+  }
+  const bf16* rows[NW];
+#pragma unroll
+  for (int c = 0; c < CW; ++c) {
+    const size_t at = size_t(min(col0 + c, N_work - 1)) * a.K;
+    rows[c] = ex.w + at;
+    if constexpr (FUSE_ACT) rows[CW + c] = up.w + at;
+  }
+  const int rids[1] = {a.pair_rows ? pair : pair / a.top_k};
+  float acc[NW][1] = {};
+  for (int k0 = 0; k0 < a.K; k0 += kMoeKT) {
+    const int kt = min(kMoeKT, a.K - k0);
+    stage_f32_tile<1>(a.xf, a.K, rids, 1, k0, kt, sm);
+    __syncthreads();
+    if (col0 < N_work) bf16_rows_step<1, NW>(rows, k0, kt, lane, 1, sm, acc);
+    __syncthreads();
+  }
+#pragma unroll
+  for (int c = 0; c < CW; ++c) {
+    const int col = col0 + c;
+    if (col >= N_work) break;
+    const float g = warp_tree_sum(acc[c][0]) * ex.scale;
+    if constexpr (FUSE_ACT) {
+      const float u = warp_tree_sum(acc[CW + c][0]) * up.scale;
+      if (lane == 0)
+        orow[col] = bf16_act<false>(MoeAct{}, a.situ_beta, a.situ_linear_beta, a.exact_situ, g, u, 0, col, a.I);
+    } else if (lane == 0) {
+      orow[col] = g;
     }
   }
 }
@@ -4152,6 +4226,15 @@ void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const
   k_pass_gather_copy<<<dim3(planes.blocks, slots), 128, 0, st>>>(planes, order, count, first);
 }
 
+static void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
+  if (a.act_bf16 || !a.xf || !a.out || (!a.gt.group_base && !a.W))
+    throw std::logic_error("hybrid_finish: bf16 experts take and give float32 rows");
+  if (pairs <= 0) return;
+  const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kMoeWarps * (fuse_act ? kBf16GuCols : kBf16DownCols)), pairs);
+  if (fuse_act) k_hybrid_finish_bf16<true><<<grid, 32 * kMoeWarps, 0, st>>>(a);
+  else k_hybrid_finish_bf16<false><<<grid, 32 * kMoeWarps, 0, st>>>(a);
+}
+
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
   if (dtype == FLYX_DT_NVFP4) {
     if (a.act_bf16 || !a.xf || (!a.gt.group_base && (!a.W || !a.S)))
@@ -4162,6 +4245,7 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
     else k_hybrid_finish_nvfp4<false><<<grid, 32 * kVecWarps, 0, st>>>(a);
     return;
   }
+  if (dtype == kColdBf16Rows) return hybrid_finish_bf16(a, fuse_act, pairs, st);
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(dtype);
   if (!ops || !ops->hybrid_finish) throw std::logic_error("hybrid_finish: a block type the CPU does not compute");
@@ -4220,6 +4304,7 @@ void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act
 }
 
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
+  if (dtype == kColdBf16Rows) return hybrid_finish_bf16(a, false, pairs, st);
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(dtype);
   if (!ops || !ops->hybrid_finish_down)
@@ -4337,6 +4422,10 @@ bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScrat
   return sums_ok && sc->q8_a && sc->q8_d && sc->stage_elems >= size_t(rows) * K;
 }
 
+bool moe_round_bf16(const ExpertMat& W, int rows, int top_k, const MoeScratch* sc) {
+  return W.bf16_rows() && moe_round_scratch(W, rows, top_k, sc) && sc->down_buf;
+}
+
 ExpertMat nvfp4_q8_view(const ExpertMat& W) {
   if (W.packed() || !W.q || !W.s) return W;
   ExpertMat v;
@@ -4367,8 +4456,8 @@ bool moe_nvfp4_vec(const Launch& L, int rows) { return moe_nvfp4_rounds_kind(L, 
 
 bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W) {
   const int pass = L.pass_rows > 0 ? L.pass_rows : rows;
-  const bool q8 = W.packed() ? W.blk.q8 : W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8;
-  return q8 && opts(L).moe_situ == kSituExact && (L.round_rows || pass <= FLYX_MAX_ROWS);
+  const bool takes = W.packed() ? W.blk.q8 : W.q ? moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8 : W.bf16_rows();
+  return takes && opts(L).moe_situ == kSituExact && (L.round_rows || pass <= FLYX_MAX_ROWS);
 }
 
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
@@ -4647,6 +4736,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   // and biases, Gemma 4's GELU): the bf16 kernels' instances of its own; the others read SiTU's betas
   const bool own = fuse_act && !moe_act_base(mact);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  const int exact = moe_situ_exact(L, rows, W);
   const ExpertGroupTable table = gt ? *gt : ExpertGroupTable{};
   const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                      top_k <= sc->max_top_k;
@@ -4654,13 +4744,13 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16RowCols), top_k, rows);
     if (own)
       k_moe_bf16_gu_decode<true, true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k,
-                                                                        beta, lbeta, out, ld_out, mact, table);
+                                                                        beta, lbeta, 0, out, ld_out, mact, table);
     else if (fuse_act)
       k_moe_bf16_gu_decode<true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                  lbeta, out, ld_out, mact, table);
+                                                                  lbeta, exact, out, ld_out, mact, table);
     else
       k_moe_bf16_gu_decode<false><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                   lbeta, out, ld_out, mact, table);
+                                                                   lbeta, 0, out, ld_out, mact, table);
     return 0;
   }
   const int chunk = std::max(1, sc->chunk_rows);
@@ -4700,15 +4790,15 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     float* oc = out + size_t(r0) * top_k * ld_out;
     if (own)
       k_moe_bf16_grouped<true, false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, 0, oc, ld_out, mact,
           table);
     else if (fuse_act)
       k_moe_bf16_grouped<true, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
-          table);
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, exact, oc, ld_out,
+          mact, table);
     else
       k_moe_bf16_grouped<false, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, 0, oc, ld_out, mact,
           table);
   }
   return rows <= chunk8 ? 8 : 0;
@@ -4966,7 +5056,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     const dim3 grid(ceil_div(H, kMoeWarps * kBf16DownCols), mt);
     k_moe_bf16_grouped<false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
         act + size_t(r0) * top_k * ld_act, ld_act, W.w, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-        0.f, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H, MoeAct{}, table);
+        0.f, 0, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H, MoeAct{}, table);
     if (!dispatch.defer_reduce)
       launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
                           accumulate, L, true, nullptr, eidx + size_t(r0) * top_k, bias);

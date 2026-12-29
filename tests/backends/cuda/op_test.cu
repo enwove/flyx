@@ -421,7 +421,10 @@ void run_shard_models() {
 }
 
 void run_shard_gpt_oss() { test_gpt_oss(); }
-void run_shard_hybrid() { test_hybrid_gate_up(); }
+void run_shard_hybrid() {
+  test_hybrid_gate_up();
+  test_hybrid_bf16();
+}
 
 // NemoChonk's families: op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
 void run_shard_nemochonk() {
@@ -504,6 +507,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
     if (std::strcmp(argv[2], "bf16_experts") == 0) filtered_test = test_bf16_experts_paged;
+    if (std::strcmp(argv[2], "hybrid_bf16") == 0) filtered_test = test_hybrid_bf16;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
     if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
     if (std::strcmp(argv[2], "swiglu_vec4") == 0) filtered_test = test_swiglu_vec4;
