@@ -183,7 +183,7 @@ constexpr int kRowsCap = 512, kWideRows = 16;
 size_t granules(size_t bytes) { return (bytes + kGranule - 1) / kGranule * kGranule; }
 
 // The slots, scale offset and per-plane bytes the walk gives every manifest of a session bound to its own geometry: the
-// K/V objects of models/common/model_tree_builder.cpp, KvCache::total_slots(req) slots, fp8 scales from total_slots x
+// K/V objects of models/common/tree_objects.cpp, KvCache::total_slots(req) slots, fp8 scales from total_slots x
 // plane_row.
 struct WalkPlane {
   int64_t slots;

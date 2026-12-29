@@ -60,6 +60,13 @@ struct ExpertLayout {
   }
 };
 
+// The packed form the experts of a matrix `k` values wide keep (values 0: none; GGML's NVFP4 has planes of its own,
+// any other type's rows are held in bf16).
+inline BlockLayout expert_blocks(int dtype, size_t k, bool packed) {
+  const auto lo = packed ? blocks_layout(dtype) : BlockLayout{};
+  return lo.values && k % lo.values == 0 ? lo : BlockLayout{};
+}
+
 inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
   if (!w.t || !w.t->data) throw std::runtime_error("missing expert tensor payload");
   const auto& v = *w.t;
@@ -93,8 +100,7 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
     if (k % 64) throw std::runtime_error("GGML NVFP4 expert width must be a multiple of 64");
     return {ExpertLayout::nvfp4, rows, k / 2, k / 16, e};
   }
-  const auto lo = packed ? blocks_layout(v.dtype) : BlockLayout{};
-  if (lo.values && k % lo.values == 0) {
+  if (const auto lo = expert_blocks(v.dtype, k, packed); lo.values) {
     const size_t blocks = k / lo.values;
     const bool mxfp4 = v.dtype == FLYX_DT_GGML_MXFP4;
     const bool e8 = mxfp4 && (w.activations == FLYX_ACT_MXFP8 || w.activations == FLYX_ACT_MXFP8_Q8);
