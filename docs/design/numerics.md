@@ -488,7 +488,7 @@ Recall and real tasks were not run on it, so `default` does not take it.
 With the same MXFP4 file on an RTX 5080 (driver 580.65.06, CUDA 13.5.79), compare the shared CPU and GPU
 squared ReLU against the earlier GPU implementation at `3a8114f52`. The reference uses binary16 K/V. The first
 comparison keeps binary16 K/V. The second also enables FP8 K/V, `flash_fp8` and `moe_pass_mxfp8`. Both use
-GPU experts. The [decode cache experiment](../benchmarks.md#6-mistral-5-nano) checks CPU placement separately
+GPU experts. The [decode cache experiment](https://github.com/enwove/flyx/blob/b75e1a4188973693efb80f30dd18c7e8224958bd/docs/benchmarks.md#6-mistral-5-nano) checks CPU placement separately
 by comparing token IDs within a build.
 
 | Text | Start | Reference ppl | Binary16, mean KL, p99, same top-1, ppl | FP8 with both options, same metrics |

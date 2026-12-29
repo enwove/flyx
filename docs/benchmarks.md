@@ -1,6 +1,6 @@
 # Benchmarks
 
-Each cell shows **time to first token** and **decode speed**. Bold marks the fastest whole request,
+Each cell shows **time to first token** and **decode speed**. Bold marks the lowest estimated time for the whole request,
 including ties within measurement noise. A dash means the engine is unsupported or the workload did not fit.
 For the commands, [prepare `prompt.jsonl`](../bench/prompts/256k.md) for each model and put the named files in the working directory.
 
@@ -403,7 +403,7 @@ It was not measured on an RTX 3090.
 | RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
 | RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
 
-¹ On the RTX 5080, flyx used a test-only RAM allowance and Basalt read experts from disk.
+¹ On the RTX 5080, flyx needed a [test build with a RAM allowance](../bench/prompts/256k.md) and Basalt read experts from disk.
 llama.cpp ran on a different host.
 
 <details>
@@ -411,11 +411,19 @@ llama.cpp ran on a different host.
 
 ```sh
 # flyx, RTX 5090, RTX 4090, RTX 5080
-for level in default aggressive; do
+# Set WARM_CACHE to the saved cache directory on the RTX 5090 and RTX 5080. Leave it unset on the RTX 4090.
+for level in default aggressive; do (
+  if [ -n "${WARM_CACHE:-}" ]; then
+    cache=$(mktemp -d) || exit 1
+    trap 'rm -rf -- "$cache"' EXIT
+    cp -a "$WARM_CACHE/." "$cache/" || exit 1
+    export XDG_CACHE_HOME="$cache"
+  fi
   flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
     --drafter-file mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
     --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision \
     --auto "$level" --json "flyx-$level.json" -v
+) || break
 done
 
 # llama.cpp, RTX 5090
@@ -438,7 +446,7 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 
 ## How these were measured
 
-One request per GPU, about 260,000 tokens of C++ source and 512 tokens of greedy generation.
-Whole request time is the first-token delay plus 512 divided by decode speed.
+One request at a time per GPU, about 260,000 tokens of C++ source and 512 tokens of greedy generation.
+We rank by first-token delay plus 512 divided by decode speed. Decode speed covers the 511 tokens after the first.
 flyx uses [automatic settings](models.md#automatic-settings---auto). Other engines use the fastest configuration tested.
 [Hardware, model files and commands](../bench/prompts/256k.md).
