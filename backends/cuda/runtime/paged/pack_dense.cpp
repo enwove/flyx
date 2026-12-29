@@ -3,6 +3,9 @@
 #include "backends/cuda/runtime/paged/weight_load.h"
 
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
 #include <variant>
 
 namespace flyx::cuda::paged {
@@ -31,6 +34,7 @@ class DensePacker {
   void bind(const DenseItem& it, int bi, uint8_t* slab, bool gpu, DenseObject* obj);
   void bind_codebooks(const DenseItem& it, int bi, uint8_t* slab, DenseObject* obj);
   void attach_to_embed(int head_block);
+  void expect_held(const SlabSink& sink, const DenseObject& obj) const;
   void zero_rest(const DenseItem& it, uint8_t* slab, size_t from);
   void settle(const DenseItem& it, uint8_t* slab);
   void keep(const DenseItem& it, DenseObject obj);
@@ -140,6 +144,17 @@ void DensePacker::keep(const DenseItem& it, DenseObject obj) {
   st_.dense_objs.push_back(std::move(obj));
 }
 
+// A paged object's weights move with it: a block holds the address of every one of them, or a kernel would read where
+// one was.
+void DensePacker::expect_held(const SlabSink& sink, const DenseObject& obj) const {
+  std::unordered_set<size_t> held;
+  for (const PagedFixup& f : obj.fixups) held.insert(f.offset);
+  for (const size_t at : sink.pieces)
+    if (!held.count(at))
+      throw std::logic_error("paged bind_weights: the weight at byte " + std::to_string(at) +
+                             " of an object is no block's (block_weights.h names a block's weights)");
+}
+
 void DensePacker::pack(const DenseItem& it) {
   const bool device = it.into == PackInto::device;
   uint8_t* const slab = it.slab_bytes == 0 ? nullptr
@@ -167,7 +182,10 @@ void DensePacker::pack(const DenseItem& it) {
       bind(it, bi, slab, gpu, &obj);
     }
   }
-  if (slab) zero_rest(it, slab, sink.cursor);
+  if (slab) {
+    expect_held(sink, obj);
+    zero_rest(it, slab, sink.cursor);
+  }
   obj.packed_bytes = sink.cursor;
   obj.slab_bytes = it.slab_bytes;
   if (slab && it.kind == ObjectClass::dense_weights) note_cpu_mlp(m_, obj, slab);

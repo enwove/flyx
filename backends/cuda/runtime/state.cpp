@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
+#include "backends/cuda/block_weights.h"
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
@@ -216,6 +217,12 @@ std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
 
 namespace {
 
+// Whether a linear of the block, or the head it is, takes its inputs in 8 bits.
+bool takes_q8(const Block& blk) {
+  const auto* h = std::get_if<HeadBlock>(&blk);
+  return (h && h->wb.q8) || any_lin(blk, [](const Lin& l) { return l.q8_inputs(); });
+}
+
 // Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
 // loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
 // stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
@@ -224,11 +231,9 @@ namespace {
 // or a model without hyper-connections, made none.
 bool hc_made_q8(const flyx_bmodel* m, const RowNeeds& n) {
   if (m->opt.hc_quant == 0 || !n.q8 || n.hc_streams == 0) return false;
-  for (const Block& blk : m->blocks)
-    if (const auto* h = std::get_if<HcBlock>(&blk);
-        h && (h->down.q8_inputs() || h->up.q8_inputs() || h->inject.q8_inputs() || h->down_inject.q8_inputs()))
-      return true;
-  return false;
+  return std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& blk) {
+    return std::holds_alternative<HcBlock>(blk) && takes_q8(blk);
+  });
 }
 
 // A MoE block's expert banks with 8-bit inputs, on the device or cold: RowNeeds::q8 takes them from the file's
@@ -294,14 +299,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     if (r_in > 0 && in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_in, in, 1));
     if (r_out > 0 && last_in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_out, last_in, 1));
   };
-  // Each block's 8-bit inputs are told apart by owner (RowNeeds::q8_target, q8_drafter): q8 is cleared before a
-  // block's branch and folded back after it, so the branches below set it as they always have.
   const std::vector<char> drafter = drafter_owned_blocks(m);
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
     const Block& blk = m->blocks[bi];
     cur_drafter = drafter[bi] != 0;
-    const bool q8_before = n.q8;
-    n.q8 = false;
     if (const auto* p = std::get_if<PleBlock>(&blk)) {
       const int W = p->dims.streams * p->dims.hidden, Z = p->heads() * p->dims.row_width;
       n.ple_embed = std::max(n.ple_embed, Z);
@@ -309,7 +310,6 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.ple_heads = std::max(n.ple_heads, p->heads());
       n.proj = std::max(n.proj, W);
       n.act = std::max(n.act, W);
-      n.q8 |= p->key.q8_inputs() || p->value.q8_inputs();
       ks({Z});
     } else if (const auto* hc = std::get_if<HcBlock>(&blk)) {
       n.hc_streams = std::max(n.hc_streams, hc->streams);
@@ -322,14 +322,12 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         n.proj = std::max({n.proj, hc->streams * hc->hidden, hc->rank + hc->streams});
         n.act = std::max(n.act, hc->rank + hc->streams);
         ks({hc->streams * hc->hidden, hc->rank});
-        n.q8 |= hc->down.q8_inputs() || hc->up.q8_inputs() || hc->inject.q8_inputs() || hc->down_inject.q8_inputs();
       }
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (a->index_state >= 0) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
         n.index_group = n.index_group ? std::min(n.index_group, a->group) : a->group;
         n.index_keep = std::max(n.index_keep, a->budget / a->group);
-        n.q8 |= a->index_in.q8_inputs() || a->index_w.q8_inputs();
         // DSA: its query input's LayerNorm rows in act (attn_layer's dsa_inputs)
         if (a->index_mode == FLYX_INDEX_DSA) n.act = std::max(n.act, a->hidden);
       }
@@ -340,7 +338,6 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.split_state = std::max(n.split_state, a->nh * kSplitStateFloats(a->hd));
       n.lora = std::max({n.lora, a->lora.in_rank, a->lora.out_rank});
       lora_part(a->lora.in_rank, a->lora.out_rank, a->hidden, a->nh * a->hd);
-      if (a->w_in.q8_inputs() || a->w_out.q8_inputs()) n.q8 = true;
       if (a->w_in.packed()) n.mixer_in_blocks = true;
       ks({a->hidden, a->nh * a->hd, a->lora.max_rank});
     } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
@@ -350,27 +347,21 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (g->gd.updates > 1) n.gdp = true;
       n.lora = std::max({n.lora, g->lora.in_rank, g->lora.out_rank});  // qkv|z|b|a's; out's after
       lora_part(g->lora.in_rank, g->lora.out_rank, g->hidden, g->v_width());
-      if (g->w_in.q8_inputs() || g->w_out.q8_inputs()) n.q8 = true;
       if (g->w_out.packed()) n.gdn_out_blocks = true;
       if (g->w_in.packed()) n.mixer_in_blocks = true;
       ks({g->hidden, g->v_width(), g->lora.max_rank});
     } else if (const auto* q = std::get_if<PerLayerInputBlock>(&blk)) {
       n.per_layer = std::max(n.per_layer, q->width());
       n.proj = std::max(n.proj, q->width());  // the embedded rows' projection
-      if (q->w_proj.q8_inputs()) n.q8 = true;
       ks({q->table.hidden});
     } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
       n.proj = std::max(n.proj, f->gateless() ? f->inter : 2 * f->inter);  // a squared-ReLU MLP's up alone
       n.act = std::max(n.act, f->inter);
-      if (f->per_layer >= 0) {
-        if (f->w_pl_gate.q8_inputs() || f->w_pl_proj.q8_inputs()) n.q8 = true;
-        ks({f->per_layer_dim});
-      }
+      if (f->per_layer >= 0) ks({f->per_layer_dim});
       if (!f->w_gu.packed() && !f->w_down.packed()) {
         n.glu = true;
         if (!cur_drafter) n.target_glu = true;
       }
-      if (f->w_gu.q8_inputs() || f->w_down.q8_inputs()) n.q8 = true;
       n.lora = std::max({n.lora, f->lora.in_rank, f->lora.out_rank});
       lora_part(f->lora.in_rank, f->lora.out_rank, f->hidden, f->inter);
       ks({f->hidden, f->inter, f->lora.max_rank});
@@ -406,7 +397,6 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (e->shared_inter) {
         if (m->opt.side_ahead) n.shared_proj = std::max(n.shared_proj, 2 * e->shared_inter);
         ks({e->shared_inter});
-        n.q8 |= e->shared_gu.q8_inputs() || e->shared_down.q8_inputs();
       }
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
@@ -430,24 +420,17 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora = std::max({n.lora, e->lora.in_rank, e->lora.out_rank});  // gate|up's; down's weighted first product after
       lora_part(e->lora.in_rank, 0, e->hidden, 0);
       n.lora_moe |= bool(e->lora);
-      if (e->latent > 0) {  // latent_down's rows and the routed sum (RowBufs::latent_in, latent_out); latent_up's K
-        n.latent = std::max(n.latent, e->latent);
-        n.q8 |= e->latent_down.q8_inputs() || e->latent_up.q8_inputs();
-      }
+      n.latent = std::max(n.latent, e->latent);  // latent_down's rows, the routed sum (RowBufs::latent_in, latent_out)
       ks({e->hidden, e->inter, 2 * e->hidden, e->loop_rank, e->lora.max_rank, e->latent});
     } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
-      if (h->wb.data && h->wb.q8) n.q8 = true;
       n.lora = std::max(n.lora, h->lora.out_rank);
       ks({h->hidden});
     } else if (const auto* t = std::get_if<MtpBlock>(&blk)) {
       n.mtp = true;
       n.side |= t->has_side;  // its draft steps' side rows, in the session's own (RowBufs::side)
-      if (t->fc.q8_inputs()) n.q8 = true;
       ks({2 * m->hidden});
     } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
       n.mtp = true;  // MTP's row buffers: its step's input (mcat, 2 target_hidden), its residual (mx), the ring's (mhn)
-      for (const Lin* l : {&g->pre_proj, &g->post_proj})
-        if (l->q8_inputs()) n.q8 = true;
       ks({2 * g->target_hidden, g->hidden});
     } else if (const auto* e = std::get_if<Eagle4Block>(&blk)) {
       // MTP's row buffers (mcat, mx, mhn), its taps; its context's q|k|v of a prefill pass go to act (mcat and mhn
@@ -460,37 +443,25 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.q = std::max(n.q, a.nh * a.hd);
       n.attn_state = std::max(n.attn_state, a.nh * kFlashStateFloats(a.hd));
       n.split_state = std::max(n.split_state, a.nh * kSplitStateFloats(a.hd));
-      for (const Lin* l : {&e->fc, &a.w_in, &a.w_out, &e->mlp.w_gu, &e->mlp.w_down})
-        if (l->q8_inputs()) n.q8 = true;
       ks({2 * e->hidden, a.nh * a.hd, e->mlp.inter, e->n_taps * e->target_hidden, e->cand_rank});
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk)) {
       const int df_feats = d->n_taps * d->target_hidden;
       n.feats += df_feats;
       n.cx = std::max(n.cx, d->hidden);
       n.ckv = std::max(n.ckv, d->ctx_width());
-      if (d->fc.q8_inputs() || d->ctx.q8_inputs() || d->sel_hid.q8_inputs()) n.q8 = true;
       n.select_q8 = std::max(n.select_q8, size_t(FLYX_MAX_ROWS) * kSelectPoolRowBytes);
       ks({d->hidden, d->inter, d->nh * d->hd, df_feats, d->dspine.code, d->dspine.rank});  // the bridge's GEMMs too
-    } else if (const auto* dl = std::get_if<DFlashLayer>(&blk)) {
-      if (dl->w_qkv.q8_inputs() || dl->w_o.q8_inputs() || dl->w_gu.q8_inputs() || dl->w_down.q8_inputs() ||
-          dl->attn_proj.q8_inputs() || dl->mlp_proj.q8_inputs())
-        n.q8 = true;
     } else if (const auto* ds = std::get_if<DSparkBlock>(&blk)) {
       n.dspark = true;
       n.feats += ds->n_taps * m->hidden;
       n.cx = std::max(n.cx, ds->hidden);
       n.ckv = std::max(n.ckv, 2 * ds->nkv * ds->hd);
-      if (ds->markov_w2.q8_inputs() || ds->joint_proj.q8_inputs()) n.q8 = true;
       ks({ds->hidden, ds->inter, ds->nh * ds->hd, 2 * ds->hidden + 2 * ds->markov_rank, ds->markov_rank});
-    } else if (const auto* dsl = std::get_if<DSparkLayer>(&blk)) {
-      // Its linears made Q8_0 at load (draft_weights q8, or auto beside GGML block weights) declare no 8-bit inputs
-      // in the file: the staging for them is asked here.
-      for (const Lin* l : {&dsl->w_qkv, &dsl->w_q, &dsl->w_k, &dsl->w_v, &dsl->w_o, &dsl->w_ctx_kv, &dsl->w_k_ctx,
-                           &dsl->w_v_ctx, &dsl->w_gu, &dsl->w_gate, &dsl->w_up, &dsl->w_down})
-        if (l->q8_inputs()) n.q8 = true;
     }
-    (drafter[bi] ? n.q8_drafter : n.q8_target) |= n.q8 || experts_take_q8(blk);
-    n.q8 = q8_before || n.q8;
+    // By the weights as the load made them: a drafter's linears made Q8_0 declare no 8-bit inputs in the file.
+    const bool q8 = takes_q8(blk);
+    n.q8 |= q8;
+    (cur_drafter ? n.q8_drafter : n.q8_target) |= q8 || experts_take_q8(blk);
   }
   if (n.lora > 0) n.lora = (n.lora + 3) / 4 * 4;
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
@@ -505,61 +476,18 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
         if (j >= 0) mtp_parts[size_t(j)] = true;
     }
-  auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
-  auto loop_fp4 = [&](const LoopWeights& lw) {
-    return lin_fp4(lw.down) || lin_fp4(lw.gain) || lin_fp4(lw.forget) || lin_fp4(lw.gain_forget);
-  };
+  const auto planes = [](const Lin& l) { return l.q != nullptr; };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     const Block& b = m->blocks[i];
-    if (const auto* g = std::get_if<GdnBlock>(&b)) {
-      if (!mtp_parts[i]) n.fp4 = n.fp4 && g->w_in.q && g->w_out.q;
-      n.fp4_lin = n.fp4_lin || lin_fp4(g->w_in) || lin_fp4(g->w_out);
-    } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
-      if (!mtp_parts[i]) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in) || lin_fp4(a->index_w);
-    } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
-      if (!mtp_parts[i]) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
-      n.fp4_lin = n.fp4_lin || lin_fp4(f->w_gu) || lin_fp4(f->w_down) || lin_fp4(f->w_pl_gate) || lin_fp4(f->w_pl_proj);
-    } else if (const auto* r = std::get_if<RelAttnBlock>(&b)) {
-      if (!mtp_parts[i]) n.fp4 = false;
-      n.fp4_lin = n.fp4_lin || lin_fp4(r->w_qgr) || lin_fp4(r->w_q) || lin_fp4(r->w_gate) || lin_fp4(r->w_rel) ||
-                  lin_fp4(r->w_k) || lin_fp4(r->w_v) || lin_fp4(r->w_o) || lin_fp4(r->w_sink) ||
-                  lin_fp4(r->w_k_conv_proj) || lin_fp4(r->w_v_conv_proj) || loop_fp4(r->loop_ctrl[0]) ||
-                  loop_fp4(r->loop_ctrl[1]) || loop_fp4(r->loop_ctrl[2]);
-    } else if (const auto* e = std::get_if<MoeBlock>(&b)) {
-      if (!mtp_parts[i]) n.fp4 = false;
-      const bool sh_fp4 = lin_fp4(e->shared_gu) || lin_fp4(e->shared_down);
-      n.moe_shared_fp4 = n.moe_shared_fp4 || sh_fp4;
-      n.fp4_lin = n.fp4_lin || lin_fp4(e->router) || lin_fp4(e->latent_down) || lin_fp4(e->latent_up) || sh_fp4 ||
-                  loop_fp4(e->loop_ctrl);
-    } else if (const auto* q = std::get_if<PerLayerInputBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(q->w_proj);
-    } else if (const auto* p = std::get_if<PleBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(p->key) || lin_fp4(p->value);
-    } else if (const auto* hc = std::get_if<HcBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(hc->down) || lin_fp4(hc->up) || lin_fp4(hc->inject) || lin_fp4(hc->down_inject);
-    } else if (const auto* h = std::get_if<HeadBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(h->wn) || lin_fp4(h->draft);
-    } else if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(t->fc);
-    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(g->pre_proj) || lin_fp4(g->post_proj) || lin_fp4(g->centroids);
-    } else if (const auto* e = std::get_if<Eagle4Block>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(e->fc) || lin_fp4(e->cand_down) || lin_fp4(e->cand_up) ||
-                  lin_fp4(e->attn.w_in) || lin_fp4(e->attn.w_out) || lin_fp4(e->mlp.w_gu) || lin_fp4(e->mlp.w_down);
-    } else if (const auto* d = std::get_if<DFlashBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(d->fc) || lin_fp4(d->ctx) || lin_fp4(d->sel_hid);
-    } else if (const auto* dl = std::get_if<DFlashLayer>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(dl->w_qkv) || lin_fp4(dl->w_o) || lin_fp4(dl->w_gu) || lin_fp4(dl->w_down) ||
-                  lin_fp4(dl->attn_proj) || lin_fp4(dl->mlp_proj) || lin_fp4(dl->read) || lin_fp4(dl->write);
-    } else if (const auto* ds = std::get_if<DSparkBlock>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(ds->markov_w2) || lin_fp4(ds->joint_proj);
-    } else if (const auto* dsl = std::get_if<DSparkLayer>(&b)) {
-      n.fp4_lin = n.fp4_lin || lin_fp4(dsl->w_qkv) || lin_fp4(dsl->w_q) || lin_fp4(dsl->w_k) || lin_fp4(dsl->w_v) ||
-                  lin_fp4(dsl->w_o) || lin_fp4(dsl->w_ctx_kv) || lin_fp4(dsl->w_k_ctx) || lin_fp4(dsl->w_v_ctx) ||
-                  lin_fp4(dsl->w_gu) || lin_fp4(dsl->w_gate) || lin_fp4(dsl->w_up) || lin_fp4(dsl->w_down);
-    }
+    n.fp4_lin = n.fp4_lin || any_lin(b, planes);
+    if (const auto* e = std::get_if<MoeBlock>(&b))
+      n.moe_shared_fp4 = n.moe_shared_fp4 || planes(e->shared_gu) || planes(e->shared_down);
+    if (mtp_parts[i]) continue;
+    if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && planes(g->w_in) && planes(g->w_out);
+    else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && planes(a->w_in) && planes(a->w_out);
+    else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && planes(f->w_gu) && planes(f->w_down);
+    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
   }
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
