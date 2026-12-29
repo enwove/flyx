@@ -197,6 +197,38 @@ float q8_0_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ
   return tree32_warp(lane);
 }
 
+// Mapped/paged MXFP4 split planes against staged Q8 inputs: the GPU's FMXFP4 order (0 ULP).  A group of 32 weights is
+// 16 code bytes, value j in byte j's low nibble and value 16 + j in its high one, and one bfloat16 scale (half the
+// block's 2^(e - 127), the codes being doubled: positive and finite for every e), one exact integer sum, one FMA.
+float mxfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols) {
+  float lane[32] = {};
+  const int units = cols / 32;
+  for (int u = 0; u < units; ++u) {
+    const uint8_t* c_ptr = codes + size_t(u) * 16;
+    uint16_t bits;
+    std::memcpy(&bits, scales + size_t(u) * 2, 2);
+    const uint32_t wide = uint32_t(bits) << 16;
+    float scale;
+    std::memcpy(&scale, &wide, 4);
+    const ColdQ8& in = x[u];
+    int s = 0;
+    for (int j = 0; j < 16; ++j)
+      s += kvalues_mxfp4[c_ptr[j] & 15] * int(in.q[j]) + kvalues_mxfp4[c_ptr[j] >> 4] * int(in.q[16 + j]);
+    float& ac = lane[u & 31];
+    ac = std::fma(float(s), in.d * scale, ac);
+  }
+  return tree32_warp(lane);
+}
+
+bool relu2_scalar(const float* v, int n, float limit, float* out) {
+  bool finite = true;
+  for (int i = 0; i < n; ++i) {
+    out[i] = situ_exact::relu2(v[i], limit);
+    finite = finite && std::isfinite(out[i]);
+  }
+  return finite;
+}
+
 template <float (*Dot)(const uint8_t*, const uint8_t*, const ColdQ8*, int), int M>
 void split_scalar_tile(const uint8_t* codes, const uint8_t* scales, const ColdQ8* const* in, int cols, float* out) {
   for (int r = 0; r < M; ++r) out[r] = Dot(codes, scales, in[r], cols);
@@ -300,6 +332,11 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
   const cold_simd::SplitTiles& tiles = split_tiles(*set, dtype);
   constexpr int kTiles = 8;
   const size_t row_bytes = cold_simd::packed_row_bytes(cols);
+  if (n_rows == 1 && dtype == FLYX_DT_GGML_MXFP4 && set->mxfp4_nonnegative && cols % 256 == 0 &&
+      set->mxfp4_nonnegative(payload + size_t(c0) * payload_stride, payload_stride, scales + size_t(c0) * scale_stride,
+                             scale_stride, c1 - c0, in[0], cols, pack_buffer(row_bytes), gain,
+                             out + size_t(out_rows[0]) * ld_out + size_t(c0)))
+    return true;
   for (int r0 = 0; r0 < n_rows; r0 += kTiles * kMaxTile) {
     const int rows = std::min(kTiles * kMaxTile, n_rows - r0), n_tiles = (rows + kMaxTile - 1) / kMaxTile;
     uint8_t* buffer = pack_buffer(size_t(rows) * row_bytes);

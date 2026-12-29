@@ -344,6 +344,78 @@ void mxfp4_split(const uint8_t* codes, const uint8_t* scales, const Packed& in, 
   for (int r = 0; r < M; ++r) out[r] = tree32_warp(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
 }
 
+// One nonnegative Q8 row (the usual case after squared ReLU) can be the unsigned operand. Keep the E2M1 values
+// signed, with no offset to remove. A 128-bit lane holds one group's low or high nibbles, two groups per load.
+template <class Dot, bool Dense>
+FLYX_SIMD_INLINE __m256i mxfp4_pair_sums(const uint8_t* codes, const uint8_t* q, unsigned live, __m256i table) {
+  const __m256i mask = _mm256_set1_epi8(15);
+  __m256i p[4];
+  for (int i = 0; i < 4; ++i) {
+    if (!Dense && !(live & (1u << i))) {
+      p[i] = _mm256_setzero_si256();
+      continue;
+    }
+    const __m256i w = load256(codes + 32 * i);
+    const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(w, mask));
+    const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(w, 4), mask));
+    const __m256i x = load256(q + 64 * i), y = load256(q + 64 * i + 32);
+    if constexpr (Dot::kInt32) {
+      p[i] = _mm256_add_epi32(Dot::sum4(x, lo), Dot::sum4(y, hi));
+    } else {
+      // Four products per int16, at most 4 * 127 * 12 in magnitude.
+      const __m256i s = _mm256_add_epi16(_mm256_maddubs_epi16(x, lo), _mm256_maddubs_epi16(y, hi));
+      p[i] = _mm256_madd_epi16(s, _mm256_set1_epi16(1));
+    }
+  }
+  const __m256i sums = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+  return _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+
+template <class Dot>
+bool mxfp4_nonnegative(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                       int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out) {
+  // Eight groups at a time. The packed row's two sum arrays are unused here, leaving room for the live pair masks.
+  const int units = cols / 32;
+  auto* d = reinterpret_cast<float*>(buffer + size_t(units) * 32);
+  auto* live = reinterpret_cast<uint8_t*>(d + units);
+  for (int u = 0; u < units; u += 8) {
+    unsigned bits = 0;
+    for (int i = 0; i < 4; ++i) {
+      const int g = u + 2 * i;
+      const __m256i a = load256(x[g].q), b = load256(x[g + 1].q), both = _mm256_or_si256(a, b);
+      if (_mm256_movemask_epi8(both)) return false;
+      d[g] = x[g].d;
+      d[g + 1] = x[g + 1].d;
+      if (_mm256_testz_si256(both, both)) continue;
+      bits |= 1u << i;
+      auto* pair = reinterpret_cast<__m256i*>(buffer + size_t(g) * 32);
+      _mm256_storeu_si256(pair, _mm256_permute2x128_si256(a, b, 0x20));
+      _mm256_storeu_si256(pair + 1, _mm256_permute2x128_si256(a, b, 0x31));
+    }
+    live[u / 8] = uint8_t(bits);
+  }
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  for (int c = 0; c < count; ++c) {
+    const uint8_t* row = codes + size_t(c) * code_stride;
+    const uint8_t* scale = scales + size_t(c) * scale_stride;
+    __m256 acc[4]{};
+    for (int u = 0; u < units; u += 8) {
+      const uint8_t* w = row + size_t(u) * 16;
+      const uint8_t* q = buffer + size_t(u) * 32;
+      const unsigned bits = live[u / 8];
+      const __m256i s = bits == 15 ? mxfp4_pair_sums<Dot, true>(w, q, bits, table)
+                                   : mxfp4_pair_sums<Dot, false>(w, q, bits, table);
+      // Only skip the integer dot. Even a zero sum needs the original scale multiplication and FMA (0 * inf).
+      const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scale + size_t(u) * 2));
+      const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
+      __m256& a = acc[(u / 8) & 3];
+      a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(_mm256_loadu_ps(d + u), dw), a);
+    }
+    out[c] = gain * tree32_warp(acc[0], acc[1], acc[2], acc[3]);
+  }
+  return true;
+}
+
 // ---- the squared ReLU (cold_q8.cpp relu2_scalar) --------------------------------------------------------------------
 
 // situ_exact::tanh of eight values (a NaN stays one; relu2_rows uses no result of a value <= 0): its operations in its
@@ -415,7 +487,9 @@ template <class Dot>
 const Q8Set* avx2_set() {
   static constexpr SplitTiles nv_split = nvfp4_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles q8_split = q8_0_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Q8Set set{&nvfp4_ggml<Dot>, &q8_0_ggml<Dot>, &nv_split, &q8_split, &pack_rows};
+  static constexpr SplitTiles mx_split = mxfp4_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
+  static constexpr Q8Set set{&nvfp4_ggml<Dot>, &q8_0_ggml<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
+                             &relu2_rows, &mxfp4_nonnegative<Dot>};
   return &set;
 }
 

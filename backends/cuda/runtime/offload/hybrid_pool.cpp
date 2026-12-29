@@ -559,10 +559,9 @@ bool HybridPool::take_chunk(int worker_index) {
       const int j = next / per_job;
       run_chunk(v, next, worker_index);
       if (v.job_done[j].fetch_add(1, std::memory_order_acq_rel) + 1 == per_job) {
-        if (!v.failed.load(std::memory_order_relaxed)) {
-          // Exact IEEE-754 float32 SiTU (matching GPU moe_situ) or SwiGLU, then full float32-scaled 8-bit
-          // quantization (quantize_q8_cuda for Q4_K, prepare_cold_q8 otherwise; both matching GPU k_moe_stage_q8 0 ULP),
-          // or for a down of bf16 rows the values as they are, packed for its kernel.
+        if (!v.stage_in_chunk() && !v.failed.load(std::memory_order_relaxed)) {
+          // Exact SiTU, SwiGLU or gateless relu2, then the GPU's 8-bit quantization (quantize_q8_cuda for Q4_K,
+          // prepare_cold_q8 otherwise), or for a down of bf16 rows the values as they are, packed for its kernel.
           const HybridJob& hj = v.job[j];
           for (int r = 0; r < hj.rows; ++r) {
             const size_t q = size_t(hj.out_rows[r]);
@@ -665,6 +664,19 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
       }
       ok = cold_split_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K, q8_in, nullptr, hj.out_rows,
                               hj.rows, gain, out, ld_out, row_tmp.data(), isa_);
+    }
+    // A gateless up chunk owns whole 32-value input groups for the down projection, even in the last chunk.
+    // Stage them here, before job_done releases them, rather than serializing a whole row on the last worker.
+    if (ok && v.stage_in_chunk()) {
+      for (int r = 0; r < hj.rows; ++r) {
+        const size_t at = size_t(hj.out_rows[r]) * size_t(v.I) + size_t(c0);
+        float* act = v.act_float.data() + at;
+        if (!cold_relu2(v.gu_scratch.data() + at, c1 - c0, v.act_limit, act, isa_)) {
+          ok = false;
+          break;
+        }
+        prepare_cold_q8(act, v.act_q8.data() + at / 32, c1 - c0, isa_);
+      }
     }
     if (!ok) v.failed.store(true, std::memory_order_relaxed);
   } catch (...) {
@@ -808,12 +820,13 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     if (!block_ok(up_dtype, K) || !cold_hybrid_same_inputs(dtype, up_dtype) || N % 2 != 0) return false;
   }
   const bool gateless = m.gateless != 0;
-  if (gateless && up_dtype) return false;
+  if (gateless && !cold_hybrid_gateless(dtype, up_dtype, down_dtype, m.act_limit)) return false;
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
-    if (!cold_hybrid_whole_pair(dtype, down_dtype) || I <= 0 || 2 * I != N || !block_ok(down_dtype, I) ||
-        I > kColdSplitMaxK || down_N <= 0 || uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
+    if (!cold_hybrid_whole_pair(dtype, down_dtype) || I <= 0 || I > kColdSplitMaxK ||
+        (gateless ? I : 2 * I) != N || !block_ok(down_dtype, I) || down_N <= 0 ||
+        uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
       return false;
   }
   const uint64_t next_vid = visit_id_.load(std::memory_order_relaxed) + 1;

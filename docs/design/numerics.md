@@ -183,8 +183,12 @@ bit for bit: per 32 values one exact integer sum of the doubled codes and the 8-
 scale` (the scale half the block's 2^(e - 127), stored as bfloat16: exact, positive and finite for every e) into
 stream u % 32, the xor tree 1, 2, 4, 8, 16, the gain; `relu2` of `act_limit`; `prepare_cold_q8`'s groups; the same
 sums for down. Within float64's by (K / 1024 + 9) 2^-24 of the sum of the terms' magnitudes, subnormal products aside.
-A visit with an activation that is not finite is refused and the GPU computes its pairs. Groups of zero inputs are
-summed as any other: they add +0 to a stream.
+A visit with an activation that is not finite is refused and the GPU computes its pairs. Each up tile can
+activate and quantize its own complete 32-value groups. For a single nonnegative Q8 row on x86, the
+AVX2 and VNNI paths can skip unpacking and multiplying the weights for two adjacent all-zero groups.
+They still scale and accumulate each integer zero, preserving signed zeros and the result of a scale
+product that overflows. Signed inputs fall back to the general dot. `cold_mxfp4` compares the bits
+against the scalar path for sparse and dense rows.
 
 On Inkling-2-Mini NVFP4 (ggml-org's GGUF) at 71 of 128 experts on the GPU, KL against the BF16 release (`--kv 16`,
 exact activations; 8 wikitext chunks, 2,048 positions / 4 long ones, 1,024; RTX PRO 4000 Blackwell): `mma` 0.00223 /

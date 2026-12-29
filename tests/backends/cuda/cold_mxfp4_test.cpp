@@ -204,6 +204,47 @@ void projections(std::mt19937& rng) {
                   std::to_string(wide_first) + ") give other bits");
 }
 
+// A down row's four pairs of groups per SIMD step. Every live mask, a signed byte in the last pair (the
+// general tile), and a zero integer sum whose scale product overflows (the FMA must still run).
+void sparse_rows(std::mt19937& rng) {
+  constexpr int kRows = 11, kPitch = kRows + 3, kSlot = 1;
+  constexpr float kGain = -0.75f;
+  for (int cols : {256, 512, 768, 1024, 1056, 1280, 4096}) {
+    Matrix m = make_matrix(rng, kRows, cols, 110, 16);
+    m.exponent(1, 0) = 255;
+    m.exponent(2, 0) = 0;
+    m.pack();
+    for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512})
+      for (const bool vnni : {false, true}) {
+        bool same = true, nan = false;
+        for (int pattern = 0; pattern < 18; ++pattern) {
+          std::vector<ColdQ8> x(size_t(cols / 32));
+          for (size_t g = 0; g < x.size(); ++g) {
+            const int bits = (pattern + int(g / 8)) & 15;
+            x[g].d = pattern == 17 && g == 0 ? 4.f : 0.001f * float(1 + g % 7);
+            if (pattern == 17 || !(bits & (1 << (g / 2 % 4)))) continue;
+            for (auto& q : x[g].q) q = pattern == 15 ? int8_t(127) : int8_t(rng() % 128);
+          }
+          if (pattern == 16) x.back().q[31] = -127;
+          const ColdQ8* in = x.data();
+          std::vector<float> out(2 * kPitch, 123.f);
+          same = cuda::cold_split_q8_project(kType, m.payload.data(), m.p_row(), m.scales.data(), m.s_row(), 1,
+                                             kRows - 1, cols, &in, &kSlot, 1, kGain, out.data(), kPitch, isa, vnni) &&
+                 same;
+          for (int i = 0; i < 2 * kPitch; ++i) {
+            const int w = i - kPitch * kSlot;
+            const float expected = w >= 1 && w < kRows - 1 ? gpu_dot(m, w, in, kGain) : 123.f;
+            const float got = out[size_t(i)];
+            same = same && (std::isnan(expected) ? std::isnan(got) : same_bits(expected, got));
+            nan |= pattern == 17 && w == 1 && std::isnan(got);
+          }
+        }
+        test::check(same && nan, "MXFP4 single row, live pairs, signed fallback and zero times infinity (" +
+                                     isa_name(isa) + (vnni ? ", vnni" : "") + ") K=" + std::to_string(cols));
+      }
+  }
+}
+
 void activation(std::mt19937& rng) {
   std::vector<float> v = {0.f, -0.f, -1.f, 1e-30f, 1e-42f, -1e-42f, 9.59f, 145.f, 1e6f, -1e6f};
   while (v.size() % 32) v.push_back(1.f);
@@ -396,5 +437,6 @@ int main() {
   projections(rng);
   activation(rng);
   whole_experts(rng);
+  sparse_rows(rng);
   return test::finish("cold_mxfp4");
 }
