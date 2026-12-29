@@ -248,9 +248,6 @@ inline void destroy_side(SideStream& s) {
 //   strata_profile=auto|off|nocache  the core's per-machine disk cache under FLYX_STRATA_PROFILE_DIR (plan_cache:
 //                         interfaces::strata_cache_enabled) read and written (auto) or neither (off, nocache);
 //                         the backend keeps no cache of its own there
-//   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
-//                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
-//   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
 //   moe_dp4a=default|original|1x1|1x2|2x1|2x2|4x1|4x2  measurement: every staged IQ3_XXS, IQ3_S, IQ2_S, IQ2_XXS,
 //                         IQ2_XS, IQ4_NL, Q4_K, Q8_0 and NVFP4 expert dp4a GEMM in one configuration
 //                         (variants/candidates.toml, moe_dp4a): columns per warp x K/32 units in flight per lane, a

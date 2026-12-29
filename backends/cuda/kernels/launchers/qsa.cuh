@@ -281,9 +281,9 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
 // that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
 // rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
 // first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
-// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows; L's act_group 32, no act_fp4):
-// the rows also in 8 bits where split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion
-// kernel writes them in place of `out`, which is then scratch; the others write `out` and stage it).
+// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows): the rows also in 8 bits where
+// split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place of
+// `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).

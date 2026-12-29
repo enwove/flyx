@@ -86,11 +86,6 @@ struct KernelOptions {
                               // [[attention_rows]] or default; 0: kAttentionRowsDefault; 1..:
                               // kAttentionRowsConfigs[cfg - 1], option rows_attention_cfg).  Same bits
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
-  int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
-                              // coarser scales, written into each group of 32; producers that round their own
-                              // outputs keep 32, so run with fusion=0 and round_glu=0)
-  int act_fp4 = 0;            // measurement: the staging kernels first round each value as an NVFP4 (1) or
-                              // MXFP8 (2) activation
   int strata_denom = -1;      // strata attention refines one in this many pairs of positions a row (-1: 16 with a
                               // 2-bit copy, 64 with 3 or 4 bits), at least
   int strata_least = kv_storage::kStrataLeast;      // this many (StrataSel)

@@ -474,8 +474,8 @@ struct HcMixParams {
   const float* inv_rms;    // [M][streams], or null: norm from hc_norm
   const float* hc_norm;    // [M][streams][H] (inv_rms null)
   float* x;                // [M][H]
-  // STAGE_Q8: x's rows in 8 bits as k_stage_q8 stages them (act_group 32, no act_fp4): codes [M][H], one d = (the
-  // group's largest magnitude) / 127 a group of 32, [M][H / 32].  Neither overlaps A or a_scale (the launcher).
+  // STAGE_Q8: x's rows in 8 bits as k_stage_q8 stages them: codes [M][H], one d = (the group's largest
+  // magnitude) / 127 a group of 32, [M][H / 32].  Neither overlaps A or a_scale (the launcher).
   int8_t* q8_out;
   float* q8_scale_out;
   float norm_offset;

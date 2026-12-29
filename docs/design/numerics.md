@@ -270,7 +270,7 @@ Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, `gemm_i8_ro
 `backends/cuda/kernels/gemm_i8_row_tma.cuh` and `backends/cuda/kernels/hc_prefill_fast.cuh`): the Q8_0 layers it
 takes by their shape alone, in every prompt pass of more than 16 rows (option `i8_row`: by default
 `gemm_i8_row_takes`' layers of N and K from 2,048 and a hyper-connection's of rank 256, `2` every layer, `0` none;
-not a round's, `q8_tma=1`, `act_group <= 32`, `act_fp4 = 0`, `K % 64 == 0`, zero extra VRAM: W's per-row form in
+not a round's, `q8_tma=1`, `K % 64 == 0`, zero extra VRAM: W's per-row form in
 unused `Scratch` room where it fits, else the kernels on W's Q8_0 codes, which give the same bits; a staged row's
 per-row form in `q8` where it holds 2K + 4 bytes a row of the scratch's, `Scratch::pass_rows`). A and W are int8 with
 one float32 scale a row, every product's sum over the whole of K exact

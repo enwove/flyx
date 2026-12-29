@@ -825,8 +825,6 @@ const std::vector<OptionSpec>& option_specs() {
                                                  : o.draft_experts == FLYX_DT_GGML_IQ4_XS ? "iq4_xs"
                                                                                           : "exact");
        }},
-      kernel_int_choice_opt("act_group", &KernelOptions::act_group, {"32", "64", "128", "256"}),
-      kernel_int_choice_opt("act_fp4", &KernelOptions::act_fp4, {"0", "1", "2"}),
       bool_choice_opt("draft_head", &BackendOptions::full_draft_head, "full", "pick"),
       {"eagle4_tree",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {

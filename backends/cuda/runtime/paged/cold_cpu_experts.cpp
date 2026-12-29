@@ -387,24 +387,19 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     if (obj.kind != ObjectClass::dense_weights || obj.layer_index < 0 || obj.blocks.empty()) continue;
     bool has_mlp = false;
     bool all_exec = true;
-    bool all_exact = true;
     for (int blk : obj.blocks) {
       if (blk < 0 || size_t(blk) >= m->blocks.size()) continue;
       const auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)]);
       if (!mlp) continue;
       has_mlp = true;
-      bool mlp_exact = false;
-      const bool exec =
-          dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4, &mlp_exact);
-      all_exec = all_exec && exec;
-      all_exact = all_exact && mlp_exact;
+      all_exec = all_exec && dense_mlp_cpu_fit(*mlp);
     }
     if (!has_mlp || !all_exec) continue;
     const uint32_t p = uint32_t(obj.layer_index);
     n = std::max(n, p + 1u);
     if (p >= capacity) continue;
     out_caps[p] |= FLYX_COLD_CAP_DENSE_MLP_CPU;
-    if (all_exact) out_caps[p] |= FLYX_COLD_CAP_DENSE_MLP_EXACT;
+    if (exact_situ) out_caps[p] |= FLYX_COLD_CAP_DENSE_MLP_EXACT;
   }
   *out_n_layers = n;
   return 0;
@@ -476,7 +471,6 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
   if (!dense_layers.empty()) {
     std::sort(dense_layers.begin(), dense_layers.end());
     dense_layers.erase(std::unique(dense_layers.begin(), dense_layers.end()), dense_layers.end());
-    const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
     int max_hidden = 0;
     int max_inter = 0;
     for (int p : dense_layers) {
@@ -492,7 +486,7 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
         const auto* mlp = std::get_if<MlpBlock>(&m->blocks[size_t(blk)]);
         if (!mlp) continue;
         found_mlp = true;
-        if (!dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) {
+        if (!dense_mlp_cpu_fit(*mlp)) {
           throw std::runtime_error("the plan hands " + layer_text(p) +
                                    "'s dense MLP to the CPU, which cannot run its dtype, shape, or flags");
         }

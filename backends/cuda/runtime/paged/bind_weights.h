@@ -105,8 +105,9 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 
-// Gate 4 / capability check for one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).
-bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int act_fp4, bool* out_exact = nullptr);
+// Whether the CPU can run one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).  Its bits are the GPU round's
+// where moe_situ is kSituExact (gate 4).
+bool dense_mlp_cpu_fit(const MlpBlock& f);
 
 // Dispatches a decode round's CPU-assigned dense Q4_K MLP block (GPU RMSNorm -> CPU Q4_K panel MLP -> GPU post_norm/add).
 void execute_dense_cpu_mlp(flyx_bmodel* m, const MlpBlock& f, float* x, int rows, float* h, const Launch& L);

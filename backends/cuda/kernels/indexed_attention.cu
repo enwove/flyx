@@ -4530,7 +4530,7 @@ void launch_decode_gqa_gh(SparseIndex ix, const int* selected, const float* q, K
 }
 
 // The rows [first, first + n) of x ([rows][K] float32) in 8 bits where o puts them, as k_stage_q8 stages a prefill
-// pass's rows (act_group 32, no act_fp4): a warp a group of 32 (put_q8).
+// pass's rows: a warp a group of 32 (put_q8).
 __global__ void __launch_bounds__(256) k_qsa_stage_q8_rows(const float* x, int K, Out o, int first) {
   pdl_trigger();
   const int r = first + int(blockIdx.x), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -4929,11 +4929,10 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     // stays scratch where the union kernel writes the 8 bits directly).
     Out q8{nullptr, nullptr, nullptr, nullptr};
     if (stage_q8) {
-      if (!L || L->round_rows || hd % 32 != 0 || eff_rows <= FLYX_MAX_ROWS || opts(*L).act_group > 32 ||
-          opts(*L).act_fp4 != 0)
+      if (!L || L->round_rows || hd % 32 != 0 || eff_rows <= FLYX_MAX_ROWS)
         throw std::invalid_argument(
-            "qsa_selected_attention: a prompt pass's Q8 output needs a Launch, hd % 32 == 0, more than "
-            "FLYX_MAX_ROWS rows and k_stage_q8's groups of 32");
+            "qsa_selected_attention: a prompt pass's Q8 output needs a Launch, hd % 32 == 0 and more "
+            "than FLYX_MAX_ROWS rows");
       q8 = split_out(*L, eff_rows, nh * hd, true);
     }
     const int union_option = L ? opts(*L).qsa_union : kQsaUnionAuto;

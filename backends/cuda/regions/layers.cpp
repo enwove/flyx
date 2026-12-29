@@ -444,8 +444,7 @@ bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (w.round.f32 || w.round.b16) return false;
   const size_t need = size_t(R) * size_t(K);
   if (w.packed())
-    return w.q8_inputs() && K % 32 == 0 && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
-           need <= L.scratch->q8_round_cap;
+    return w.q8_inputs() && K % 32 == 0 && need <= L.scratch->q8_round_cap;
   if (opts(L).row_gemms || R > L.scratch->planes_rows || K > L.scratch->planes_k) return false;
   if (w.q) return K % 64 == 0;
   return w.w != nullptr && K % 64 == 0 && (reinterpret_cast<uintptr_t>(w.w) & 15) == 0;
@@ -573,8 +572,8 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16, 
     return;
   }
   if (fused && h.norm.w && !x16 && !h.lora && h.wb.data && h.wb.q8 &&
-      n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && opts(v.L).act_group <= 32 && opts(v.L).act_fp4 == 0 &&
-      v.L.scratch && size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
+      n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && v.L.scratch &&
+      size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
     rmsnorm_split(v.b.x + size_t(r0) * h.hidden, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
     blocks_head(h, v, n, pick);
     return;
@@ -2683,8 +2682,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       if (fused && prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 &&
           (hd == 32 || hd == 64 || hd == 128 || hd == 256) && R > FLYX_MAX_ROWS &&
           !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L) &&
-          L.scratch && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
-          size_t(R) * nh * hd <= L.scratch->dispatch_abuf_cap())
+          L.scratch && size_t(R) * nh * hd <= L.scratch->dispatch_abuf_cap())
         qsa_stage_q8 = true;
       // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
       // and its 8-bit rows only (launched in order on st).
@@ -4144,10 +4142,10 @@ bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
 }
 
 // Whether the block right after a fused prefill pass's HC MIX takes x staged in 8 bits by the MIX's up projection
-// (gemm_q8_0_tma_hc_mix_wide16's q8_out: k_stage_q8's bits, hence act_group <= 32 and no act_fp4) for its first GEMM
-// on x, before anything else of it writes L.scratch: a GDN's or an attention's in-projection (gdn_layer, attn_layer),
-// or a MoE's shared gate|up where its router is k_moe_route_pass256 and the shared expert runs first (moe_layer's
-// shexp_pass_q8; a MoE that does not get there stages x itself).  Only in the same step (next_in_step): both nodes
+// (gemm_q8_0_tma_hc_mix_wide16's q8_out: k_stage_q8's bits) for its first GEMM on x, before anything else of it
+// writes L.scratch: a GDN's or an attention's in-projection (gdn_layer, attn_layer), or a MoE's shared gate|up where
+// its router is k_moe_route_pass256 and the shared expert runs first (moe_layer's shexp_pass_q8; a MoE that does not
+// get there stages x itself).  Only in the same step (next_in_step): both nodes
 // carve the step's workspace alike (WorkspaceOpKind::generic, the same rows; never a compact MoE's carve, which only a
 // model with relative attentions has), so L.scratch is the same and nothing runs between them.  Refused whenever the
 // consumer's unstaged gemm() would take direct float32 -> per-row INT8 (lin_i8_row_f32_takes), so Gate 2 (fused vs
@@ -4155,7 +4153,7 @@ bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
 bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
   if (ps.capture) return false;
   if (!ps.res || !ps.res->next_in_step || !ps.next_block || !ps.next_fused || ps.round || L.round_rows ||
-      R <= FLYX_MAX_ROWS || H % 32 != 0 || opts(L).act_group > 32 || opts(L).act_fp4 != 0)
+      R <= FLYX_MAX_ROWS || H % 32 != 0)
     return false;
   if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) {
     if (!ng->body_only || ng->lora || ng->hidden != H || !ng->w_in.q8_inputs()) return false;
@@ -4515,11 +4513,11 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
                        (reinterpret_cast<uintptr_t>(sc->q8_scale) & 15u) == 0 &&
                        (reinterpret_cast<uintptr_t>(hc.up.blk[0].scales) & 7u) == 0 && opts(L).q8_tma &&
                        gemm_q8_0_tma_supported();
-  const bool pass_stage = pass_up && down_w.q8_inputs() && H % 32 == 0 && opts(L).act_group <= 32 &&
-                          opts(L).act_fp4 == 0 && size_t(R) * size_t(W) <= sc->dispatch_abuf_cap();
+  const bool pass_stage = pass_up && down_w.q8_inputs() && H % 32 == 0 &&
+                          size_t(R) * size_t(W) <= sc->dispatch_abuf_cap();
   const bool fast_hc_down_i8 =
       !pm && w16 && pass_stage && stacked_di && opts(L).q8_tma && opts(L).i8_row != 0 &&
-      opts(L).act_group <= 32 && opts(L).act_fp4 == 0 && gemm_i8_row_tma_supported() && hc.rank == 256 && C >= 1 &&
+      gemm_i8_row_tma_supported() && hc.rank == 256 && C >= 1 &&
       C <= 4 && W >= 64 && (W & 63) == 0 && W <= 131008 && down_w.packed() && down_w.blk.size() == 1 &&
       down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 && down_w.blk[0].rows == down_n &&
       down_w.blk[0].data && down_w.blk[0].scales && (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0 &&

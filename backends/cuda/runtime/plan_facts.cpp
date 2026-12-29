@@ -74,16 +74,11 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   }
   const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
   bool has_dense_q4k = false;
-  bool any_dense_q4k_exact = false;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
     if (non_target_blk[bi]) continue;
     const auto* mlp = std::get_if<MlpBlock>(&m->blocks[bi]);
     if (!mlp) continue;
-    bool mlp_exact = false;
-    if (paged::dense_mlp_cpu_fit(*mlp, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4, &mlp_exact)) {
-      has_dense_q4k = true;
-      any_dense_q4k_exact = any_dense_q4k_exact || mlp_exact;
-    }
+    if (paged::dense_mlp_cpu_fit(*mlp)) has_dense_q4k = true;
   }
   try {
     // The dense layers' in-place read, whatever the model's experts: a layout may leave any dense layer in host memory.
@@ -109,7 +104,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       // Pure dense Q4_K model: the dense MLP kernel's rates by round width, its one-row DRAM BW and its compute ceiling
       // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
       out->rounds = kNvfp4RoundsQ8;
-      out->cpu_gpu_order = any_dense_q4k_exact;
+      out->cpu_gpu_order = exact_situ;
       Q4KPanelRates qr{};
       const int eff_threads = dense_cpu_mlp_threads(m->opt);
       {
