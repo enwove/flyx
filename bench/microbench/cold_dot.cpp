@@ -66,7 +66,9 @@ int cold_dot_bench(int argc, char** argv) {
                         {FLYX_DT_GGML_NVFP4, "NVFP4_fast_avx2_madd", false, CpuIsa::avx2, true, false},
                         {FLYX_DT_GGML_Q8_0, "Q8_0_fast_avx2_madd", false, CpuIsa::avx2, true, false},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_fast_512_madd", false, CpuIsa::avx512, true, false},
-                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_512_madd", false, CpuIsa::avx512, true, false}};
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_512_madd", false, CpuIsa::avx512, true, false},
+                        {FLYX_DT_BF16, "BF16", false, CpuIsa::avx512, true},
+                        {FLYX_DT_BF16, "BF16_avx2", false, CpuIsa::avx2, true}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -90,6 +92,32 @@ int cold_dot_bench(int argc, char** argv) {
                 static_cast<unsigned long long>(checksums.back()));
   }
   for (const auto& type : types) {
+    if (type.dtype == FLYX_DT_BF16) {
+      const size_t stride = 2 * size_t(cols), expert = size_t(rows) * stride;
+      const size_t banks = std::max<size_t>(1, (256u << 20) / expert), packed = cold_bf16_packed_values(cols);
+      std::vector<uint16_t> weights(banks * expert / 2);
+      for (auto& w : weights) w = uint16_t(0x3c00 | (rng() & 0x80ff));
+      std::vector<float> in(size_t(count) * packed);
+      std::vector<const float*> in_rows;
+      for (int r = 0; r < count; ++r) {
+        cold_bf16_pack(input.data() + size_t(r) * cols, cols, in.data() + size_t(r) * packed, type.isa);
+        in_rows.push_back(in.data() + size_t(r) * packed);
+      }
+      auto pass = [&](size_t bank) {
+        const auto* w = reinterpret_cast<const uint8_t*>(weights.data()) + bank * expert;
+        pool.run(rows, [&](size_t first, size_t last) {
+          cold_bf16_project(w, stride, int(first), int(last), cols, in_rows.data(), ids.data(), count, 1.f,
+                            output.data(), size_t(rows), type.isa);
+        });
+      };
+      pass(0);
+      const auto start = std::chrono::steady_clock::now();
+      for (size_t i = 0; i < banks; ++i) pass(i);
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      std::printf("%s,%d,%d,%d,%d,%.3f,%.9g\n", type.name, threads, count, cols, rows, 2 * weights.size() / sec / 1e9,
+                  double(output.back()));
+      continue;
+    }
     const size_t block = flyx_block_bytes(type.dtype);
     if (cols % flyx_block_values(type.dtype)) continue;
     const size_t stride = size_t(cols / flyx_block_values(type.dtype)) * block;

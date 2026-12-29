@@ -280,8 +280,11 @@ flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
 flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
+flyx_add_unit_test(piece_runs_test core/plan/piece_runs_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
+flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
+flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
 flyx_add_unit_test(key_set_test core/plan/key_set_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
@@ -298,6 +301,7 @@ flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
 flyx_register_test(host_tier_allocator host_tier_allocator_test)
 flyx_add_unit_test(stream_arena_test core/plan/stream_arena_test.cpp)
+flyx_add_unit_test(arena_packer_test core/plan/arena_packer_test.cpp)
 flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
 flyx_add_unit_test(decoder_tree_test models/common/decoder_tree_test.cpp)
 flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
@@ -427,6 +431,12 @@ flyx_register_test(cold_expert_dot cold_dot_test)
 # The cold dots' instruction-set kernels against their scalar bits on every set this CPU has (cold_simd.h).
 flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 flyx_register_test(cold_simd cold_simd_test)
+# The cold experts' workers on bf16 rows: visits' sums against the round kernels' arithmetic, refusals, scratch, rates.
+flyx_add_unit_test(hybrid_bf16_test backends/cuda/hybrid_bf16_test.cpp flyx_cuda_cold_cpu NO_PCH)
+if(NOT MSVC)
+  target_compile_options(hybrid_bf16_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(hybrid_bf16 hybrid_bf16_test)
 # Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
 flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 if(NOT MSVC)
@@ -680,6 +690,9 @@ flyx_add_golden_test(golden_cpu_ref_qwen3_gguf ARGS cpu_ref qwen3 ${ASSETS}/tiny
 # Hugging Face's layout beside it (--lora), against transformers with it merged.
 flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny_gguf.gguf
                      ${ASSETS}/peft_qwen35 FIXTURES gguf_assets)
+# An adapter on its head alone (rank 1), which is the embedding table: the logits change, the embeddings do not.
+flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_head_lora ARGS cpu_ref qwen35_head_lora ${ASSETS}/tiny_gguf.gguf
+                     ${ASSETS}/peft_qwen35_head FIXTURES gguf_assets)
 # The same GGUF file with a PEFT LoRA adapter beside it (--lora), against transformers with it merged.
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
@@ -875,12 +888,17 @@ add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
 # The residency solver comparing candidates by their quotes over every pass (fence flips, one move-in, refused callbacks; pure CPU).
 add_test(NAME residency_pricing COMMAND residency_pricing_test)
 add_test(NAME resource_walk COMMAND resource_walk_test)
+add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
+# The decode layout's stages (core/plan/decode_layout.h), each on a small synthetic model (pure CPU).
+add_test(NAME decode_layout COMMAND decode_layout_test)
+# A prompt plan's stages (core/plan/prefill_layout.h), likewise (pure CPU).
+add_test(NAME prefill_layout COMMAND prefill_layout_test)
 # The object key containers against the standard ones: changes, copies that share, order-free hashes (pure CPU).
 add_test(NAME key_set COMMAND key_set_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
@@ -895,6 +913,7 @@ add_test(NAME tier_demotion COMMAND tier_demotion_test)
 add_test(NAME residency_identity COMMAND residency_identity_test)
 add_test(NAME step_position_pricing COMMAND step_position_pricing_test)
 add_test(NAME stream_arena COMMAND stream_arena_test)
+add_test(NAME arena_packer COMMAND arena_packer_test)
 add_test(NAME inkling2_manifest COMMAND inkling2_manifest_test)
 add_test(NAME decoder_tree COMMAND decoder_tree_test)
 add_test(NAME model_tree COMMAND model_tree_test ${CMAKE_SOURCE_DIR}/tools/plans)
@@ -1139,6 +1158,11 @@ flyx_add_golden_test(golden_cpu_ref_qwen3_lora ARGS cpu_ref qwen3_lora ${ASSETS}
 # The tiny Qwen3.5 (gated attention, gated delta nets, its drafters) with a PEFT LoRA adapter on attention, GDN and
 # MLP linears (--lora), against transformers with it merged; drafting must give the same tokens.
 flyx_add_golden_test(golden_cpu_ref_qwen35_lora ARGS cpu_ref qwen35_lora ${ASSETS}/tiny.flyx ${ASSETS}/peft_qwen35)
+# One on its head alone, tied to the embeddings (they stay the table's); one of zeros there leaves the plain tokens.
+flyx_add_golden_test(golden_cpu_ref_qwen35_head_lora ARGS cpu_ref qwen35_head_lora ${ASSETS}/tiny.flyx
+                     ${ASSETS}/peft_qwen35_head)
+flyx_add_golden_test(golden_cpu_ref_qwen35_head_zero_lora ARGS cpu_ref qwen35_head_zero_lora ${ASSETS}/tiny.flyx
+                     ${ASSETS}/peft_qwen35_head_zero)
 # Llama's attention without q/k norms (MiniCPM5's layers), against transformers.
 flyx_add_golden_test(golden_cpu_ref_llama ARGS cpu_ref llama)
 # The tiny Llama with a V-LoRA of its own (the target's adapters, ABI 43) against transformers with it merged.
@@ -1470,7 +1494,9 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_host.cpp backends/cuda/op_test_regions.cpp
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
-                 backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+                 backends/cuda/op_test_expert_cache.cu backends/cuda/op_test_bf16_experts.cu
+                 backends/cuda/op_test_hybrid_bf16.cu
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
@@ -1547,6 +1573,14 @@ if(TARGET flyx-cuda)
                        ENV FLYX_BACKEND_OPTIONS=fusion=0)
   flyx_add_golden_test(golden_cuda_qwen35_gguf_lora ARGS cuda qwen35_lora ${ASSETS}/tiny_gguf.gguf
                        ${ASSETS}/peft_qwen35 FIXTURES gguf_assets)
+  flyx_add_golden_test(golden_cuda_qwen35_head_lora ARGS cuda qwen35_head_lora ${ASSETS}/tiny.flyx
+                       ${ASSETS}/peft_qwen35_head)
+  flyx_add_golden_test(golden_cuda_qwen35_head_lora_unfused ARGS cuda qwen35_head_lora ${ASSETS}/tiny.flyx
+                       ${ASSETS}/peft_qwen35_head ENV FLYX_BACKEND_OPTIONS=fusion=0)
+  flyx_add_golden_test(golden_cuda_qwen35_head_zero_lora ARGS cuda qwen35_head_zero_lora ${ASSETS}/tiny.flyx
+                       ${ASSETS}/peft_qwen35_head_zero)
+  flyx_add_golden_test(golden_cuda_qwen35_gguf_head_lora ARGS cuda qwen35_head_lora ${ASSETS}/tiny_gguf.gguf
+                       ${ASSETS}/peft_qwen35_head FIXTURES gguf_assets)
   flyx_add_golden_test(golden_cuda_qwen3_lora_unfused ARGS cuda qwen3_lora ${ASSETS}/tiny_qwen3.flyx
                        ${ASSETS}/peft_qwen3 ENV FLYX_BACKEND_OPTIONS=fusion=0)
   # Its adapters' rank (6, padded to 8) one lane an output: the SwiGLU takes gate's and up's products by default, here

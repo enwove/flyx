@@ -18,8 +18,10 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/layout.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/offload/cold_rates.h"
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -603,15 +605,15 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
 
 namespace {
 
-// One Q4_K kernel's rates on `threads` threads (0: 16-row panels, 1: raw rows, 2: end-to-end dense_cpu_mlp_run):
-// kept in memory, else the cache's file, else measured and written there.
-Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, int mode, const char** source) {
+// One CPU kernel's rates on `threads` threads (kernel: its name in the cache's key), kept in memory, else the cache's
+// file, else measured and written there.
+Q4KPanelRates cached_kernel_rates(const BackendOptions& o, int threads, const char* kernel,
+                                  Q4KPanelRates (*measure)(int, CpuIsa, size_t), const char** source) {
   const CpuIsa limit = hybrid_isa(o);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
   static std::mutex mu;
   static std::vector<std::pair<uint64_t, Q4KPanelRates>> kept;
-  const char* suffix = mode == 2 ? "|mlp2" : mode == 1 ? "|rows|cold2" : "|cold2";
-  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa) + suffix;
+  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa) + "|" + kernel;
   const uint64_t key = q4k_panel_rates_key(id);
   std::lock_guard lock(mu);
   for (const auto& [k, r] : kept) {
@@ -630,8 +632,7 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, int mode, c
     }
   }
   if (!cached) {
-    r = mode == 2 ? measure_dense_cpu_mlp_rates(threads, limit)
-                  : mode == 1 ? measure_q4k_rows_rates(threads, limit) : measure_q4k_panel_rates(threads, limit);
+    r = measure(threads, limit, size_t(256) << 20);
     if (!file.empty() && r.bw_gbs > 0.0 && r.gflops > 0.0) {
       const std::string encoded = encode_q4k_panel_rates(key, r);
       if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
@@ -645,11 +646,15 @@ Q4KPanelRates cached_q4k_rates(const BackendOptions& o, int threads, int mode, c
 }  // namespace
 
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source) {
-  return cached_q4k_rates(o, effective_hybrid_threads(o), 0, source);
+  return cached_kernel_rates(o, effective_hybrid_threads(o), "cold2", measure_q4k_panel_rates, source);
+}
+
+Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source) {
+  return cached_kernel_rates(o, effective_hybrid_threads(o), "bf16", measure_cold_bf16_rates, source);
 }
 
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source) {
-  return cached_q4k_rates(o, dense_cpu_mlp_threads(o), 2, source);
+  return cached_kernel_rates(o, dense_cpu_mlp_threads(o), "mlp2", measure_dense_cpu_mlp_rates, source);
 }
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
@@ -658,18 +663,37 @@ static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's r
 // identically to nvfp4_expert_file (Gate 4: loading a drafter must not change target prefill arithmetic).
 static bool gateless_experts(const flyx_model_desc& d) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks)) return false;
-  std::vector<char> draft_moe(size_t(d.n_blocks), 0);
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP && b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-        d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE) {
-      draft_moe[size_t(b.mtp.mlp)] = 1;
-    }
-  }
+  const std::vector<char> draft_moe = draft_moe_blocks(d);
   bool any = false;
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     if (d.blocks[i].moe.act != FLYX_MOE_RELU2) return false;
+    any = true;
+  }
+  return any;
+}
+
+// Whether every target MoE block's routed experts are held as bfloat16 rows (loader/layout.h expert_blocks: BF16 and
+// other float files, block types the kernels take no packed form of, any but NVFP4 with blocks=bf16) and the CPU takes
+// their layers: SwiGLU or SiTU, no expert biases, no latent experts.  resolve_nvfp4_decode gives such a file
+// moe_situ=exact, the activation the CPU's rounds compute bit for bit (Gate 4).
+static bool bf16_expert_file(const flyx_model_desc& d, bool packed_blocks) {
+  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  const std::vector<char> draft_moe = draft_moe_blocks(d);
+  bool any = false;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
+    const auto& f = d.blocks[i].moe;
+    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU) || f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0 ||
+        f.latent > 0)
+      return false;
+    for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : f.gate_up, f.down}) {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
+      const auto& t = *d.weights[w].t;
+      if (t.ndim != 3 || t.shape[2] <= 0 || t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4 ||
+          expert_blocks(t.dtype, size_t(t.shape[2]), packed_blocks).values)
+        return false;
+    }
     any = true;
   }
   return any;
@@ -681,6 +705,7 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
   const bool file = nvfp4_expert_file(d);
   const bool dense_q4k = !file && dense_q4k_file(d, o->packed_blocks);
+  const bool bf16_experts = !file && bf16_expert_file(d, o->packed_blocks);
   if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
   // FP4 inputs for a down whose K ends inside a 128-value stage: gateless experts' (Nemotron-3-Nano's 1,856) keep the
   // output close to exact inputs'; Gemma 4 26B-A4B's (704, GELU) moved it twice as far and gained 4% (numerics.md).
@@ -688,12 +713,13 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1);
   if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
-  o->kernels.moe_situ = (c.exact_situ || (!o->moe_situ_given && dense_q4k)) ? kSituExact : kSituFast;
+  const bool exact = c.exact_situ || (!o->moe_situ_given && (dense_q4k || bf16_experts));
+  o->kernels.moe_situ = exact ? kSituExact : kSituFast;
   if (!why) return;
   if (!file) {
-    if (dense_q4k) {
-      *why = std::string("dense Q4_K SwiGLU (auto): moe_situ=") +
-             (o->kernels.moe_situ == kSituExact ? "exact" : "fast") + (o->moe_situ_given ? " (given)" : "");
+    if (dense_q4k || bf16_experts) {
+      *why = std::string(dense_q4k ? "dense Q4_K SwiGLU" : "experts held as bf16 rows") +
+             " (auto): moe_situ=" + (exact ? "exact" : "fast") + (o->moe_situ_given ? " (given)" : "");
     }
     return;
   }

@@ -380,6 +380,7 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
                              const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
                              size_t ld_out, uint8_t* scratch, CpuIsa limit) {
   if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
+  if (dtype == kColdBf16Rows) return false;  // cold_bf16_project's, whose inputs are packed
   if (n_rows <= 0 || c1 <= c0) return true;
   if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4) {
     if (!f32_in) return false;
@@ -401,6 +402,7 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
 float cold_split_f32_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
                     uint8_t* scratch, CpuIsa limit) {
   if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return 0.f;
+  if (dtype == kColdBf16Rows) return 0.f;
   if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4)
     return nvfp4_split_f32_dot(codes, scales, input, cols, limit);
   if (dtype == FLYX_DT_GGML_Q4_K) return cold_dot_limited(dtype, codes, input, cols, limit);

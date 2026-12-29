@@ -8261,6 +8261,70 @@ void test_i8_row_q8w() {
                                       std::to_string(wrong) + " wrong)");
     for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_q), static_cast<void*>(d_s)}) CK(cudaFree(p));
   }
+  // rmsnorm_row_i8 and swiglu_row_i8: i8_row_quant_f32's bytes on rmsnorm's and swiglu's float32 rows, a zero row and
+  // one of other magnitudes among them.
+  const auto same_rows = [&](int M, int K, const float* f32, const int8_t* d_q, const float* d_s) {
+    int8_t* d_wq = dev<int8_t>(size_t(M) * K);
+    float* d_ws = dev<float>(size_t(M));
+    bool ok = i8_row_quant_f32(f32, M, K, d_wq, d_ws, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<int8_t> q(size_t(M) * K), wq(q.size());
+    std::vector<float> s(M), ws(M);
+    CK(cuda_copy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(wq.data(), d_wq, wq.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(s.data(), d_s, s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(ws.data(), d_ws, ws.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaFree(d_wq));
+    CK(cudaFree(d_ws));
+    return ok && q == wq && std::memcmp(s.data(), ws.data(), s.size() * sizeof(float)) == 0;
+  };
+  for (const int K : {4, 68, 1024, 2052, 4096, 6144, 8192, 12288, 16384}) {
+    const int M = 37;
+    seed("i8_row_producers", M, K);
+    const std::string at = " K=" + std::to_string(K);
+    int8_t* d_q = dev<int8_t>(size_t(M) * K);
+    float* d_s = dev<float>(size_t(M));
+    float* d_f = dev<float>(size_t(M) * K);
+    const auto rows_of = [&](int ld) {
+      Vec v = randv(size_t(M) * ld);
+      std::fill(v.begin() + size_t(5) * ld, v.begin() + size_t(6) * ld, 0.0);
+      for (int k = 0; k < ld; ++k) v[size_t(9) * ld + k] *= double(1 << (k % 7));
+      return up(v);
+    };
+    if (K <= 8192) {
+      const int ldx = K + 8;
+      float* d_x = rows_of(ldx);
+      float* d_w = up(randv(size_t(K)));
+      for (const float offset : {0.f, 1.f}) {
+        const bool ran = rmsnorm_row_i8(d_x, ldx, d_w, offset, 1e-6f, M, K, d_q, d_s, TL);
+        rmsnorm(d_x, ldx, d_w, offset, 1e-6f, d_f, K, M, K, 0);
+        check_flag(ran && same_rows(M, K, d_f, d_q, d_s),
+                   "rmsnorm_row_i8" + at + " offset " + std::to_string(int(offset)) + " == rmsnorm, i8_row_quant_f32");
+      }
+      CK(cudaFree(d_x));
+      CK(cudaFree(d_w));
+    }
+    const int ld = 2 * K + 4;
+    float* d_gu = rows_of(ld);
+    for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
+      const bool ran = swiglu_row_i8(d_gu, ld, K, M, act, d_q, d_s, TL);
+      swiglu(d_gu, ld, K, d_f, K, M, 0, act, false);
+      check_flag(ran && same_rows(M, K, d_f, d_q, d_s),
+                 "swiglu_row_i8" + at + " act " + std::to_string(act) + " == swiglu, i8_row_quant_f32");
+    }
+    for (void* p : {static_cast<void*>(d_q), static_cast<void*>(d_s), static_cast<void*>(d_f),
+                    static_cast<void*>(d_gu)})
+      CK(cudaFree(p));
+  }
+  {
+    alignas(16) float a[8] = {};  // (refused before any launch: never read)
+    int8_t q[8];
+    check_flag(!rmsnorm_row_i8(a, 8196, a, 0.f, 1e-6f, 1, 8196, q, a, TL) &&
+                   !rmsnorm_row_i8(a, 6, a, 0.f, 1e-6f, 1, 6, q, a, TL) &&
+                   !swiglu_row_i8(a, 32776, 16388, 1, FLYX_MOE_SWIGLU, q, a, TL) &&
+                   !swiglu_row_i8(a, 8, 4, 1, FLYX_MOE_RELU2, q, a, TL),
+               "rmsnorm_row_i8, swiglu_row_i8 refuse rows too long, no multiple of 4, and RELU2");
+  }
   const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
   const BlockLayout bl = blocks_layout(bt.dtype);
   I8RowSplit split;

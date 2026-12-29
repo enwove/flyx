@@ -297,11 +297,13 @@ int byte_token_value(std::string_view s) {
   return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
 }
 
-// A gpt2 file's pre-tokenizer.  "pixtral" (Nemotron-3-Nano's files) names Mistral's Tekken split by another model that
-// has it: llama.cpp reads both names as one.
+// A gpt2 file's pre-tokenizer.  Two models can share a split, and a converter names it by either:
+//   pixtral  Mistral's Tekken (Nemotron-3-Nano's files); llama.cpp reads both names as one.
+//   llama4   o200k's letter runs, inkling2 here.  Muse Glimmer has Llama 4's vocabulary, merges and split (both
+//            tokenizer.json files: the same expression, no normalizer, ignore_merges), and its GGUFs carry either name.
 std::string pre_tokenizer(const json& meta) {
   const std::string pre = meta.value("tokenizer.ggml.pre", "");
-  return pre == "pixtral" ? "tekken" : pre;
+  return pre == "pixtral" ? "tekken" : pre == "llama4" ? "inkling2" : pre;
 }
 
 // The tokenizer tables core/tokenizer reads (the layout python/convert
