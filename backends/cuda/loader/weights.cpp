@@ -849,6 +849,10 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
     const size_t scale_bytes = layout.scales_row / sizeof(uint16_t) * sizeof(uint16_t);
     c.chunk = std::max<size_t>(1, (LoadStaging::kBytes - (layout.e8_row ? 32 : 16)) /
                                       (layout.payload_row + scale_bytes + layout.e8_row));
+  } else {  // rows of bf16 (or made so): a chunk's fit the slot, and its bytes of the file the core's longest read
+    c.file_row = v->nbytes / (c.all * size_t(v->shape[1]));
+    c.chunk = std::max<size_t>(1, std::min((LoadStaging::kBytes - 16) / layout.payload_row,
+                                           LoadStaging::kBytes / c.file_row));
   }
   return c;
 }
@@ -910,6 +914,18 @@ size_t expert_stack_source(std::span<const int> order, size_t N, const std::vect
   return i;
 }
 
+// `n` values of v's dtype from `in` (whole rows of v) as bf16 at `out`: their own bits, or each rounded once.
+void pack_expert_bf16(const flyx_tensor_view& v, const uint8_t* in, size_t n, uint8_t* out) {
+  if (v.dtype == FLYX_DT_BF16) {
+    std::memcpy(out, in, n * sizeof(uint16_t));
+    return;
+  }
+  flyx_tensor_view at = v;
+  at.data = in;
+  auto* bits = reinterpret_cast<uint16_t*>(out);
+  for (size_t k = 0; k < n; ++k) bits[k] = float_to_bf16(static_cast<float>(flyx::ops::load(&at, k)));
+}
+
 }  // namespace
 
 // A stack's parts checked against its first (expert_mat's refusals): each part's rows an expert and its view, looked
@@ -929,8 +945,8 @@ void WeightLoader::expert_parts(const std::vector<int>& ws, bool first_scales, s
   }
 }
 
-// The NVFP4 or GGML-block rows of `copy` packed a chunk at a time (pack_expert_nvfp4, blocks_pack and blocks_e8m0)
-// from the core's reads (or the mapping) into the runs `plan` supplies for each chunk: host runs are packed directly
+// The rows of `copy` packed a chunk at a time (pack_expert_nvfp4, blocks_pack and blocks_e8m0, pack_expert_bf16) from
+// the core's reads (or the mapping) into the runs `plan` supplies for each chunk: host runs are packed directly
 // into their destination slabs inside the worker pool (zero staging copy, parallel first-touch); device runs pack
 // into double-buffered LoadStaging slots and copy asynchronously on staging_->st. Single shared path for both
 // expert_mat and expert_into.
@@ -939,8 +955,7 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
                                       const std::vector<const flyx_tensor_view*>& part_views,
                                       const ExpertRunPlan& plan) {
   const bool is_nvfp4 = (layout.format == ExpertLayout::nvfp4);
-  if (!is_nvfp4 && layout.format != ExpertLayout::ggml_blocks)
-    throw std::logic_error("pack_expert_chunks: an unpacked layout");
+  const bool is_bf16 = (layout.format == ExpertLayout::bf16_rows);
 
   const size_t N = copy.N, K = copy.K, total_rows = layout.rows, file_row = copy.file_row;
   const auto order = copy.order;
@@ -951,7 +966,7 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
   size_t row_scales = 0;
   if (is_nvfp4) {
     per_row = K / 64;
-  } else {
+  } else if (!is_bf16) {
     const BlockLayout bl = blocks_layout(dtype);
     per_row = K / size_t(bl.values);
     row_scales = s_row / sizeof(uint16_t);
@@ -1053,6 +1068,13 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
             for (size_t r = 0; r < n_sub; ++r)
               pack_expert_nvfp4(file_at(src, r0 + lo + r), per_row, dq + r * q_row, ds + r * s_row);
           }
+        } else if (is_bf16) {
+          if (flat_in) {
+            pack_expert_bf16(*v, flat_in + lo * file_row, n_sub * K, dq);
+          } else {
+            for (size_t r = 0; r < n_sub; ++r)
+              pack_expert_bf16(*v, file_at(src, r0 + lo + r), K, dq + r * q_row);
+          }
         } else {
           auto* ds16 = reinterpret_cast<uint16_t*>(ds);
           if (flat_in) {
@@ -1119,8 +1141,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
   const auto order = copy.order;
   auto plane = [&]<class T>(size_t count) -> T* { return m_->alloc<T>(count); };
   layout.rows = all * N;
-  const size_t total_rows = layout.rows;
-  if (copy.chunk && copy.rows != total_rows)
+  if (copy.rows != layout.rows)
     throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
   ExpertMat em{};
   em.n_experts = int(E);
@@ -1143,94 +1164,21 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
     return rs_dev;
   };
 
-  if (layout.format == ExpertLayout::nvfp4) {
-    const size_t q_row = layout.payload_row, s_row = layout.scales_row;
-    uint8_t* q_dev = plane.operator()<uint8_t>(layout.payload_bytes());
-    uint8_t* s_dev = plane.operator()<uint8_t>(layout.scale_bytes());
-    if (!measure_only) {
-      pack_expert_chunks(ws, copy, layout, part_rows, part_views,
-                         [&](size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs) {
-                           runs.push_back({0, nr, !host_slab, q_dev + r0 * q_row, s_dev + r0 * s_row, nullptr});
-                         });
-    }
-    auto* gains = upload_expert_scales();
-    em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {q_dev, s_dev, nullptr, gains});
-    if (measure_only) return em;
-    return experts_[ws] = em;
-  }
-
-  if (layout.format == ExpertLayout::ggml_blocks) {
-    if (!measure_only) blocks_init();
-    const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
-    const size_t e8_row = layout.e8_row;
-    uint8_t* data = plane.operator()<uint8_t>(layout.payload_bytes());
-    uint16_t* scales = row_scales ? plane.operator()<uint16_t>(layout.scale_bytes() / sizeof(uint16_t)) : nullptr;
-    uint8_t* e8 = e8_row ? plane.operator()<uint8_t>(layout.e8_bytes()) : nullptr;
-    if (!measure_only) {
-      pack_expert_chunks(
-          ws, copy, layout, part_rows, part_views, [&](size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs) {
-            runs.push_back({0, nr, !host_slab, data + r0 * row_bytes,
-                            scales ? reinterpret_cast<uint8_t*>(scales + r0 * row_scales) : nullptr,
-                            e8 ? e8 + r0 * e8_row : nullptr});
-          });
-    }
-    auto* gains = upload_expert_scales();
-    em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
-                       {data, reinterpret_cast<const uint8_t*>(scales), e8, gains});
-    if (measure_only) return em;
-    return experts_[ws] = em;
-  }
-
-  // Fallback: BF16 on device (handles BF16, F16, F32, or blocks=bf16).
-  if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported expert dtype");
-  const size_t bytes = layout.payload_bytes();
-  bf16* dst = plane.operator()<bf16>(bytes / sizeof(bf16));
+  // The matrix's planes, packed a chunk at a time where they stand; its per-expert scales after them.
+  if (layout.format == ExpertLayout::ggml_blocks && !measure_only) blocks_init();
+  uint8_t* data = plane.operator()<uint8_t>(layout.payload_bytes());
+  uint8_t* scales = layout.scales_row ? plane.operator()<uint8_t>(layout.scale_bytes()) : nullptr;
+  uint8_t* e8 = layout.e8_row ? plane.operator()<uint8_t>(layout.e8_bytes()) : nullptr;
   if (!measure_only) {
-    if (v->dtype == FLYX_DT_BF16 && ws.size() == 1 && order.empty()) {
-      if (host_slab) std::memcpy(dst, v->data, bytes);
-      else upload_staged(dst, v->data, bytes);
-    } else {
-      const size_t row_bytes = K * sizeof(uint16_t);
-      auto conv_rows = [&](size_t r0, size_t count, uint16_t* out) {
-        for (size_t i = 0; i < count; ++i) {
-          size_t row = 0;
-          const auto* u = part_views[expert_stack_source(order, N, part_rows, r0 + i, &row)];
-          const size_t from = row * K;
-          if (v->dtype == FLYX_DT_BF16) {
-            std::memcpy(out + i * K, static_cast<const uint8_t*>(u->data) + from * sizeof(uint16_t), row_bytes);
-            continue;
-          }
-          for (size_t k = 0; k < K; ++k)
-            out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(u, from + k)));
-        }
-      };
-      if (host_slab) {
-        parallel_rows(total_rows,
-                      [&](size_t a, size_t e) { conv_rows(a, e - a, reinterpret_cast<uint16_t*>(dst) + a * K); });
-      } else if (bytes < (size_t(1) << 20)) {
-        std::vector<uint16_t> h(total_rows * K);
-        parallel_rows(total_rows, [&](size_t a, size_t e) { conv_rows(a, e - a, h.data() + a * K); });
-        CK(cudaMemcpy(dst, h.data(), bytes, cudaMemcpyHostToDevice));
-      } else {
-        if (!staging_) staging_ = std::make_unique<LoadStaging>();
-        LoadStaging& S = *staging_;
-        const size_t chunk = std::max<size_t>(1, LoadStaging::kBytes / row_bytes);
-        for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
-          const size_t nr = std::min(chunk, total_rows - r0);
-          const int b = S.next;
-          S.next ^= 1;
-          CK(cudaEventSynchronize(S.slots[b].done));
-          auto* hp = reinterpret_cast<uint16_t*>(S.slots[b].buf);
-          parallel_rows(nr, [&](size_t a, size_t e) { conv_rows(r0 + a, e - a, hp + a * K); });
-          CK(cudaMemcpyAsync(dst + r0 * K, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-          CK(cudaEventRecord(S.slots[b].done, S.st));
-        }
-      }
-    }
+    pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                       [&](size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs) {
+                         runs.push_back({0, nr, !host_slab, data + r0 * layout.payload_row,
+                                         scales ? scales + r0 * layout.scales_row : nullptr,
+                                         e8 ? e8 + r0 * layout.e8_row : nullptr});
+                       });
   }
   auto* gains = upload_expert_scales();
-  em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
-                     {reinterpret_cast<const uint8_t*>(dst), nullptr, nullptr, gains});
+  em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {data, scales, e8, gains});
   if (measure_only) return em;
   return experts_[ws] = em;
 }
@@ -1239,9 +1187,10 @@ void WeightLoader::sync_staging() {
   if (staging_) CK(cudaStreamSynchronize(staging_->st));
 }
 
-// The packed experts of ws (expert_mat's stack, every expert of the layer) laid in the group objects of `dest` in
-// logical order: host groups are packed directly into their destination slabs inside the worker pool (zero staging
-// copy, parallel first-touch); device groups pack into LoadStaging and copy asynchronously on the staging stream.
+// The experts of ws as expert_mat packs them (its stack, every expert of the layer) laid in the group objects of
+// `dest` in logical order: host groups are packed directly into their destination slabs inside the worker pool (zero
+// staging copy, parallel first-touch); device groups pack into LoadStaging and copy asynchronously on the staging
+// stream.
 void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales,
                                bool sync_device) {
   if (ws.empty()) throw std::invalid_argument("expert_into: no expert weights");
@@ -1252,7 +1201,6 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   };
   if (experts_.count(ws)) refuse("after planes of their own were uploaded (expert_mat)");
   auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
-  if (layout.format == ExpertLayout::bf16_rows) refuse("must be NVFP4 or packed GGML blocks (bf16 rows are not)");
   if (layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
   std::vector<size_t> part_rows;
   std::vector<const flyx_tensor_view*> part_views;
@@ -1262,7 +1210,7 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   const ExpertCopy copy = expert_copy(ws, int(all), false);
   const size_t N = copy.N;
   layout.rows = all * N;
-  if (!copy.chunk || !copy.order.empty() || copy.rows != layout.rows)
+  if (!copy.order.empty() || copy.rows != layout.rows)
     throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
   const size_t q_row = layout.payload_row, s_row = layout.scales_row;
   check_expert_destination(dest, all, size_mul(N, q_row), size_mul(N, s_row), layout.expert_scales != 0, v->name);

@@ -248,7 +248,7 @@ bool is_hc(const flyx_model_desc& d, int b, int phase) {
 
 // Each block's place among the description's mixers in block order: an ATTN or REL_ATTN block on a K/V state only
 // drafting does not read, and every GDN block, count; -1 for the rest.  The visits a session's paged K/V planes are
-// bound to are numbered this way (CUDA alloc_state's kv_visit).
+// bound to are numbered this way (CUDA target_kv_visits).
 std::vector<int> mixer_ordinals(const flyx_model_desc& d) {
   std::vector<int> out(size_t(std::max(d.n_blocks, 0)), -1);
   auto own_kv = [&](int s) { return s >= 0 && s < d.n_states && !d.states[s].draft; };
@@ -263,7 +263,7 @@ std::vector<int> mixer_ordinals(const flyx_model_desc& d) {
 }
 
 // Each K/V state's ABI 90 target cache ordinal: its place among the description's non-draft K/V states (CUDA
-// alloc_state's target_ord_of, the index of flyx_seq_layout's per-cache arrays); -1 for every other state.
+// KvTierPlan::target_ord, the index of flyx_seq_layout's per-cache arrays); -1 for every other state.
 std::vector<int> target_cache_ordinals(const flyx_model_desc& d) {
   std::vector<int> out(size_t(std::max(d.n_states, 0)), -1);
   int next = 0;

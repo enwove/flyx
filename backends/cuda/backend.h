@@ -4,7 +4,9 @@
 //   blocks.h the model as blocks and the state table
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
-//   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
+//   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
+//   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
+//                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
 //   runtime/prompt_pass.cpp  prefill passes
 //   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
@@ -409,7 +411,7 @@ struct BackendOptions {
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
-  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
+  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / kv_tier_plan.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
   //         ordinary pageable RAM (0 bytes WDDM non-local); no-op on Linux unless pinned_host_mb is set.
   //   on:   place all tiered Strata K/V layers in pageable RAM (testing).
@@ -2302,7 +2304,7 @@ struct flyx_seq {
   };
   Tiered tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats, bool pageable = false,
                       int ring_tail = 0, bool even_dev = false, int cache_dev_pos = -1);
-  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/state.cpp).
+  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/kv_tier_plan.h).
   uint64_t pinned_budget = UINT64_MAX;  // sampled once per seq_size / seq_new_in so dry-run & real build agree
   size_t page_spill_vram = 0;           // extra VRAM headroom reserved in seq_size() for WDDM spill
   size_t page_spill_host = 0;           // extra host memory headroom reserved in seq_size() for WDDM spill
@@ -2797,8 +2799,8 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
 // decide it: paged experts in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for
-// every bank (moe_pass_mmq_weights).  A pass on a decode layout stages the pageable groups its rows route to into
-// those tables alone (MoeRun::paged_experts).
+// every bank (moe_pass_mmq_weights) or rows of bf16.  A pass on a decode layout stages the pageable groups its rows
+// route to into those tables alone (MoeRun::paged_experts).
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:

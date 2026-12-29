@@ -99,14 +99,17 @@ bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows
                             const MoeScratch* sc, const Launch& L);
 
 // The grouped kernel (one launch over every expert group, through the groups' table) that multiplies a projection of the
-// layer.  biased: the layer's experts have biases, which the dp4a and the MXFP4 kernels alone take.  mxfp4: MXFP4
+// layer.  biased: the layer's experts have biases, which the dp4a, MXFP4 and bf16 kernels alone take.  mxfp4: MXFP4
 // blocks as the block kernels' (moe_grouped_blocks_takes: gateless experts'), whose passes a gather and a shared
-// expert's sum take, on moe_mxfp4_q8_pass too.
-enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks };
+// expert's sum take, on moe_mxfp4_q8_pass too.  bf16: rows of bf16, which moe_bank_gate_up and moe_bank_down over all
+// the experts read through the table in every pass and round, whatever the shape and scratch, on moe_gate_up's and
+// moe_down's kernels (the same bits; a bank of them runs others in a pass, moe_bf16_pass taking none).
+enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks, bf16 };
 inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
                                      const Launch& L, bool biased, bool mxfp4 = false) {
   if (moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::dp4a;
   if (!mxfp4 && moe_grouped_mxfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::mxfp4;
+  if (w.bf16_rows()) return GroupedMoe::bf16;
   if (biased) return GroupedMoe::none;
   if (moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
   if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L, mxfp4)) return GroupedMoe::blocks;

@@ -41,6 +41,9 @@ struct PathRates {
 // Squared-ReLU experts on hidden rows (Nemotron-H's) have no CPU path either; open takes those options for them, the
 // planner giving the CPU none of their work.
 std::string cpu_path_refusal(const flyx_model_desc& d);
+// The blocks that are an MTP layer's MoE: draft-only experts, which plain decoding never runs (a flag a block; d's
+// blocks given).
+std::vector<char> draft_moe_blocks(const flyx_model_desc& d);
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation
 // SwiGLU, SiTU or a gateless expert's relu^2, with no expert bias (not gpt-oss's).  Not a file of other GGML blocks
@@ -55,8 +58,9 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
 bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks = std::nullopt);
 // The NVFP4 decode options a load leaves to auto (option values "auto", the default; resolve_nvfp4_decode in
 // expert_path_rates.cpp sets them): on an NVFP4 expert file the q8 rounds and the exact SiTU (the q8exact bundle),
-// elsewhere the tensor-core rounds and the fast SiTU.  An option given keeps its value; one left to auto follows the
-// bundle only where it still holds (the exact SiTU under q8 rounds).
+// elsewhere the tensor-core rounds and the fast SiTU (the exact one on dense_q4k_file's and bf16_expert_file's).  An
+// option given keeps its value; one left to auto follows the bundle only where it still holds (the exact SiTU under q8
+// rounds).
 struct Nvfp4Decode {
   int rounds;       // moe_nvfp4_rounds (kNvfp4Rounds*)
   bool exact_situ;  // moe_situ=exact
@@ -76,7 +80,7 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 std::string encode_path_rates(uint64_t key, const PathRates& r);
 bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
 
-// Lightweight versioned, checksummed cache for the CPU Q4_K kernels' rates (no GPU probes needed).
+// Lightweight versioned, checksummed cache for the CPU kernels' rates (Q4_K's, bfloat16 rows'; no GPU probes needed).
 uint64_t q4k_panel_rates_key(const std::string& cpu_identity);
 std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key);
 std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r);
@@ -91,6 +95,8 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source = nullp
 // Cached CPU-only Q4_K 16-row panel rates, the cold experts' kernel (in-memory + disk cache beside expert_paths; ~0 ms
 // after first load).
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
+// The same for the cold experts' kernel over rows held as bfloat16 (cold_bf16_project).
+Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source = nullptr);
 // The same for the kernel of the dense MLPs the CPU runs (dense_cpu_mlp_layout): the raw rows read in place
 // (q4k_rows_cuda_exact, in its own file), or the panels.
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source = nullptr);

@@ -2509,7 +2509,7 @@ void test_settled_decode_layout_guards() {
 
 // Regression test for shared-pool repack avoidance and shared-pool VMM pricing in UnifiedPlanner::plan():
 // 1. On a narrow stay-home prefill (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
-//    pool and collides with the prefill stream arena, eval_stay_home evicts the overlapping bottom slot so the rest
+//    pool and collides with the prefill stream arena, StayHome evicts the overlapping bottom slot so the rest
 //    of the pool stays stationary (zero full-pool repack).
 // 2. On a wide prefill (rows = 512) under realistic VMM granule costs, shared-pool VMM pricing charges only net pool
 //    growth (not the entire stream arena), keeping move_to_decode_ms bounded by real copy-back + net growth.
@@ -2590,7 +2590,7 @@ void test_shared_pool_repack_beats_stay_home() {
   }
 }
 
-// Multi-row stay-home prefill (FLYX_MAX_ROWS < rows < min_shape_rows): eval_stay_home prices upgrading cold pinned
+// Multi-row stay-home prefill (FLYX_MAX_ROWS < rows < min_shape_rows): StayHome prices upgrading cold pinned
 // expert_group weights to Keep::streamed alongside Keep::host_read under PrefillPricing, picking streamed when async
 // H2D overlap beats serial in-place reads and keeping host_read on narrow rounds (rows <= FLYX_MAX_ROWS) or when
 // mapped reads beat streaming under the cost model.
@@ -2729,7 +2729,7 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
               std::to_string(pf_dual_res) + ", single=" + std::to_string(pf_single_res) + ")");
 
     // 5. Under tight prefill ram_bytes (pinned_bytes generous, but ram_bytes fits single_copy and NOT dual-copy),
-    //    eval_stay_home must keep the feasible single_copy plan rather than flipping to dual-copy and failing RAM.
+    //    StayHome must keep the feasible single_copy plan rather than flipping to dual-copy and failing RAM.
     const uint64_t dual_ram = kpf.walk_result.host_peak_bytes + kpf.walk_result.private_pageable_bytes;
     PlanRequest tight_pr = kpr;
     tight_pr.state.budgets.ram_bytes = dual_ram > 512 * kMiB ? (dual_ram - 512 * kMiB) : (dual_ram / 2);
