@@ -992,7 +992,7 @@ bool head_hc_collapse(const flyx_node& nd, const Block* blk) {
 
 // When a head span holds only its collapse (output_hc's COLLAPSE, the head's READ) and a last-row HeadBlock (no
 // post-norm tap or res_mix reading collapsed x on earlier sub-passes), the collapse also runs on the last sub-pass
-// alone, matching model_tree_builder.cpp's single-slice head step.
+// alone, matching tree_steps.cpp's single-slice head step.
 bool span_skips_collapse_before_last(const flyx_plan* p, const StepSpan& sp) {
   if (sp.kind != FLYX_RES_STEP_HEAD) return false;
   bool has_last_head = false;

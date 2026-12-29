@@ -319,7 +319,8 @@ flyx_for_size(flyx_core FAST
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
 add_library(flyx_models OBJECT models/model.cpp
-            models/common/model_tree_builder.cpp
+            models/common/model_tree_builder.cpp models/common/tree_manifest.cpp
+            models/common/tree_objects.cpp models/common/tree_steps.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
