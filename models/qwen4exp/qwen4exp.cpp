@@ -860,7 +860,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     vision_weight_bytes_ = vision_own.bytes;
     if (!requested.empty()) {
       tree_trunk_.has_drafter = true;
-      drafters::widen_workspace(desc(), &tree_trunk_.draft_workspace);
+      drafters::widen_workspace(desc(), &tree_trunk_.workspace);
       // Both programs use the same trunk_ and registry. Validate the target-only round
       // after removing just the registry's feature taps and post-commit context writes.
       std::erase_if(round, [](const flyx_node& n) {
@@ -870,9 +870,9 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     const bool round_read = read_qwen4_round(desc(), round, &tree_trunk_, &why);
     require(round_read, "the tree route: " + why);
     tree_ = build_qwen4_model_tree(tree_trunk_, &desc());
-    if (tree_trunk_.has_drafter && !tree_trunk_.q8_inputs && !tree_trunk_.draft_workspace.q8_parts) {
+    if (tree_trunk_.has_drafter && !tree_trunk_.workspace.q8_parts) {
       tree_trunk_q8_ = tree_trunk_;
-      tree_trunk_q8_.draft_workspace.q8_parts = true;
+      tree_trunk_q8_.workspace.q8_parts = true;
       tree_q8_ = build_qwen4_model_tree(tree_trunk_q8_, &desc());
     }
   }

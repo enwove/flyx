@@ -598,7 +598,7 @@ ModuleNode build_tree() {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q8_0, no_ws));
+  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q8_0, no_ws));
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   dr.dims.hidden = kHidden;
   dr.dims.n_heads = 4;

@@ -637,22 +637,6 @@ void Inkling2::ensure_model_tree() const {
       ls.top_k = m.top_k;
       ls.inter = m.inter;
       ls.has_q8_dense = false;
-      namespace as = interfaces::adapter_sizing;
-      const int rq = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_Q]);
-      const int rg = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_GATE]);
-      const int rr = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_REL]);
-      const int rk = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_K]);
-      const int rv = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_V]);
-      const int ro = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_O]);
-      ls.lora_rank = std::max({rq, rg, rr, rk, rv, ro});
-      ls.lora_in_floats = std::max({rq + rg + rr, rk, rv});
-      ls.lora_out_rank = ro;
-      const int mg = as::padded_rank(m.lora[0].rank);
-      const int mu = as::padded_rank(m.lora[1].rank);
-      const int md = as::padded_rank(m.lora[2].rank);
-      ls.moe_lora_rank = std::max({mg, mu, md});
-      ls.moe_lora_in_floats = mg + mu;
-      ls.moe_lora_out_rank = md;
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
       // their blocks.
@@ -677,8 +661,6 @@ void Inkling2::ensure_model_tree() const {
     spec.head_tied = layers.tied;
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
-      spec.head_lora_rank =
-          interfaces::adapter_sizing::align4(interfaces::adapter_sizing::out_rank(d, d.blocks[head_].head.lora));
       // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);

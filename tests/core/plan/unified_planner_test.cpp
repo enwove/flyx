@@ -168,7 +168,7 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
   return root;
 }
 
