@@ -621,7 +621,16 @@ pub fn build_load_want_for_target(
         return build_load_want(target_model, form, false);
     };
     if target_model.trim().is_empty() || target_model.trim() == base.model {
-        return build_load_want(target_model, form, true);
+        let mut want = build_load_want(target_model, form, true);
+        // A failed first load may have left either field to the server. Retry it that way while the field
+        // stays blank. A remembered "auto", on the other hand, must still override the server's flag.
+        if base.workload.is_none() && want.workload.as_deref() == Some("auto") {
+            want.workload = None;
+        }
+        if base.first_output_weight.is_none() && want.first_output_weight == Some(AutoOrF64::Auto) {
+            want.first_output_weight = None;
+        }
+        return want;
     }
 
     let mut adjusted = form.clone();

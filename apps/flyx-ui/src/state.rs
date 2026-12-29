@@ -161,10 +161,11 @@ pub enum ModelSettingsTab {
     Lora,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ModelGearMode {
     Library,
-    Again,
+    /// The remembered load or failed attempt whose settings the dialog opened.
+    Again(Box<LoadWant>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
