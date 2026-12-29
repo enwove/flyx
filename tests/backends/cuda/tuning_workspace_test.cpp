@@ -70,7 +70,6 @@ void test_non_target_gpu_isolation() {
       check(round_splits_rule(sku, 24, 4, 256) == 0, "non-target GPU names no round splits");
     }
     // split-KV disabled on non-target GPUs.
-    check(!flash_gqa_split_has_reachable(sku, 24, 4, 256, 4096, 32784), "non-target GPU has no split-KV rules");
     check(flash_gqa_split_partial_floats(sku, 24, 4, 256, 4096, 32784) == 0,
           "non-target GPU reserves 0 split-KV partials");
   }
@@ -180,8 +179,6 @@ void test_split_kv_reachability_and_quote() {
 
   // 1. max_ctx = 4096 (< prefix_min = 6144): split-KV is unreachable, 0 extra bytes reserved/quoted.
   for (int w : {16, 17, 256, 512, 736, 737, 1024, 2048, 4096}) {
-    check(!flash_gqa_split_has_reachable(s_5070ti, nh, nkv, hd, w, 4096),
-          "max_ctx=4096 reports split-KV unreachable");
     check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, w, 4096) == 0,
           "max_ctx=4096 reserves 0 split-KV partials");
   }
@@ -189,8 +186,6 @@ void test_split_kv_reachability_and_quote() {
         "max_ctx=4096 runtime dispatch never selects split-KV");
 
   // 2. Partial reachability near prefix_min (max_ctx = 6200 -> at most 56 rows can start at >= 6144).
-  check(flash_gqa_split_has_reachable(s_5070ti, nh, nkv, hd, 512, 6200),
-        "max_ctx=6200 reaches band 1 for narrow passes");
   check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, 1024, 32784, 256) ==
             flash_gqa_split_floats(256, nh, hd, 7),
         "a sub-pass can inherit either reachable reduction while its scratch holds only its own rows");

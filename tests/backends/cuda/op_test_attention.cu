@@ -2031,7 +2031,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   const size_t ncode = size_t(strata_positions(cap)) * nkv * stored_words;
   uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
   __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
-  KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words, 0};
+  KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words};
   kv.fmt = fmt;
   float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, total,
@@ -2307,20 +2307,15 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   verdict(bounds, "strata pair-count bounds and recent-only eligibility", bounds ? 0.0 : 2.0);
   // Both selectors must return the same ordered pairs: the correction accumulates them in list order.
   // This window covers all pairs in the first row and part of the last row of a multirow pass.
-  for (bool mma : {false, true}) {
-    if (!mma && !kEveryKernel) continue;  // strata_scan=cores
+  {
     StrataScratch recent = sc;
     recent.how = {1 << 20, 0, 2 * (ctx / 2 + 1), ctx / 2 + 1};
-    KernelOptions options;
-    options.strata_mma = mma;
-    Launch launch = TL;
-    launch.opt = &options;
     const size_t counts = size_t(rows) * nkv, pairs = counts * recent.sel_stride, outputs = size_t(rows) * nh * hd;
     auto selected = [&](__half* scores) {
       recent.lse = scores;
       CK(cudaMemset(recent.sel, 0xff, pairs * sizeof(int)));
       attention_strata(dqr, kv, recent, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
-                       launch);
+                       TL);
       std::vector<uint32_t> bits(counts + pairs + outputs);
       CK(cuda_copy(bits.data(), recent.sel_n, counts * sizeof(int), cudaMemcpyDeviceToHost));
       CK(cuda_copy(bits.data() + counts, recent.sel, pairs * sizeof(int), cudaMemcpyDeviceToHost));
@@ -2329,8 +2324,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     };
     const auto generic = selected(sc.lse);
     const bool same = recent.how.recent_only() && selected(nullptr) == generic;
-    verdict(same, std::string("strata recent pairs and output bits, ") + (mma ? "MMA " : "cores ") + tag,
-            same ? 0.0 : 2.0);
+    verdict(same, "strata recent pairs and output bits " + tag, same ? 0.0 : 2.0);
   }
   {  // a row alone: the same bits
     StrataScratch one;
@@ -2354,34 +2348,24 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
     home.kqs = host_mapped(dkqs, size_t(cap) * nkv);
     home.vqs = host_mapped(dvqs, size_t(cap) * nkv);
     const size_t outs = size_t(rows) * nh * hd, scores = size_t(rows) * nh * sc.lse_stride;
-    for (bool mma : {true, false}) {
-      if (!mma && !kEveryKernel) continue;  // strata_scan=cores
-      KernelOptions options;
-      options.strata_mma = mma;
-      Launch launch = TL;
-      launch.opt = &options;
-      auto run = [&](const KvRef& at, const StrataChunks* chunks) {
-        CK(cudaMemset(part, 0, np * sizeof(float)));
-        CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
-        attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
-                         launch, 0, nullptr, nullptr, {}, chunks);
-        std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
-        CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
-        CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
-        return bits;
-      };
-      const auto whole = run(kv, nullptr);
-      const int splits = strata_scan_splits(slots, mma);
-      bool same = true;
-      for (int n : {1, 2, 8, 64}) {
-        if (n > splits) continue;
-        const StrataChunks chunks = chunked_copy(kv, nkv, cap, stored_words, ctx, rows, splits, n, TL.st);
-        same = same && run(home, &chunks) == whole;
-      }
-      verdict(same, std::string("strata, a copy in chunks of 1 to 64 splits: the same bits, ") +
-                        (mma ? "MMA " : "cores ") + tag, same ? 0.0 : 2.0);
+    auto run = [&](const KvRef& at, const StrataChunks* chunks) {
+      CK(cudaMemset(part, 0, np * sizeof(float)));
+      CK(cudaMemset(sc.lse, 0x7f, scores * sizeof(__half)));
+      attention_strata(dqr, at, sc, nh, nkv, hd, rows, float(scale), P, nullptr, 0, dout, nh * hd, part, slots,
+                       TL, 0, nullptr, nullptr, {}, chunks);
+      std::vector<uint32_t> bits(outs + np + (scores + 1) / 2);
+      CK(cuda_copy(bits.data(), dout, outs * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs, part, np * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cuda_copy(bits.data() + outs + np, sc.lse, scores * sizeof(__half), cudaMemcpyDeviceToHost));
+      return bits;
+    };
+    const auto whole = run(kv, nullptr);
+    bool same = true;
+    for (int n : {1, 2, 8, 64}) {
+      const StrataChunks chunks = chunked_copy(kv, nkv, cap, stored_words, ctx, rows, slots, n, TL.st);
+      same = same && run(home, &chunks) == whole;
     }
+    verdict(same, "strata, a copy in chunks of 1 to 64 splits: the same bits " + tag, same ? 0.0 : 2.0);
     for (const void* h : {static_cast<const void*>(home.kq), static_cast<const void*>(home.vq),
                           static_cast<const void*>(home.kqs), static_cast<const void*>(home.vqs)})
       CK(cudaFreeHost(const_cast<void*>(h)));
@@ -2730,7 +2714,7 @@ void strata_select_chunks_case() {
   const size_t np = attention_partial_floats(rows, nh, hd, slots);
   float* part = dev<float>(np);
   DevParams* P = params(ctx);
-  const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+  const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words};
 
   auto run_cfg = [&](int lse_stride, int per_chunk, StrataSel how, bool expect_direct, int* out_chunks = nullptr) {
     StrataScratch x{};
@@ -2870,7 +2854,7 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
   __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
   const KvRef kv{dev<uint8_t>(nv), dev<uint8_t>(nv), dev<float>(size_t(cap) * nkv), dev<float>(size_t(cap) * nkv),
-                 dkq, dvq, dkqs, dvqs, bits, words, 0};
+                 dkq, dvq, dkqs, dvqs, bits, words};
   float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
             params(0), kPosPosition, false, dq, kv, 0);
@@ -2945,7 +2929,7 @@ void strata_g16_unpacked_case() {
       kv16 *dK = dev<kv16>(nv), *dV = dev<kv16>(nv);
       uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
       __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
-      const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+      const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words};
       float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
       DevParams* P0 = params(0);
       attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
@@ -5665,8 +5649,8 @@ void test_attn_prep_pdl_and_nvfp4() {
     CK(cudaMemset(dkqs_1, 0x5a, grid_wr_bytes));
     CK(cudaMemset(dvqs_1, 0x5a, grid_wr_bytes));
     DevParams* P = params(0);
-    KvRef kv_b{dK_b, dV_b, nullptr, nullptr, dkq_b, dvq_b, dkqs_b, dvqs_b, bits, words, 0};
-    KvRef kv_1{dK_1, dV_1, nullptr, nullptr, dkq_1, dvq_1, dkqs_1, dvqs_1, bits, words, 0};
+    KvRef kv_b{dK_b, dV_b, nullptr, nullptr, dkq_b, dvq_b, dkqs_b, dvqs_b, bits, words};
+    KvRef kv_1{dK_1, dV_1, nullptr, nullptr, dkq_1, dvq_1, dkqs_1, dvqs_1, bits, words};
     attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
               kPosPosition, false, dq_b, kv_b, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr,
               &L_off);

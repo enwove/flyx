@@ -27,8 +27,9 @@ void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const flo
                   int snap, int snap_rows, cudaStream_t st, const Launch* L = nullptr);
 void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                  const Launch* L = nullptr);
+// fast_mix: the MIX and COLLAPSE sums take the bf16-stream mix kernels' sigmoid (hc_mix_term_fast), for their bits.
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
-             int rows, int streams, int hidden, cudaStream_t st, float* wide_copy = nullptr);
+             int rows, int streams, int hidden, cudaStream_t st, float* wide_copy = nullptr, bool fast_mix = false);
 void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st);
 // Split stacked [down (rank) | inject (streams)] rows [rows, ld_src] into act[r, k] = silu(src[r, k] / streams)
 // and inject[r, c] = src[r, rank + c] (inject may be null to discard it in FLYX_HC_COLLAPSE).

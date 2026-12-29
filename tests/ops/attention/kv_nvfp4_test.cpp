@@ -78,14 +78,6 @@ void test_row_bytes_and_sizing() {
   static_assert(!kv_storage::copy_takes(512, KvFormat::binary16));
   static_assert(!kv_storage::copy_takes(512, KvFormat::nvfp4));
 
-  // Pageable gather bounce bytes under NVFP4 use per-head NVFP4 row bytes (align16(hd/2 + hd/16)).
-  for (int hd : {32, 64, 128, 256}) {
-    const size_t hb = size_t(kv_storage::row_bytes(1, hd, KvFormat::nvfp4));
-    check(kv_storage::pageable_gather_bytes(16, 4, hd, KvFormat::nvfp4, 32) ==
-              kv_storage::pageable_gather_bytes_head(16, 4, hb, 32),
-          "pageable_gather_bytes(nvfp4) matches pageable_gather_bytes_head for hd=" + std::to_string(hd));
-  }
-
   // KvCache honors allow_scaled: global uses NVFP4, sliding window stays binary16.
   interfaces::KvCache global_kv;
   global_kv.n_kv = 2;

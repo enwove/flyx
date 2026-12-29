@@ -23,7 +23,6 @@ using ops::ggml::kvalues_mxfp4;  // the e2m1 values doubled, as integers (ggml's
 
 using cold_simd::kMaxTile;
 using cold_simd::Q8Set;
-using cold_simd::Tiles;
 
 namespace {
 
@@ -197,27 +196,16 @@ float q8_0_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ
   return tree32_warp(lane);
 }
 
-template <float (*Dot)(const uint8_t*, const ColdQ8*, int), int M>
-void scalar_tile(const uint8_t* row, const ColdQ8* const* in, int cols, float* out) {
-  for (int r = 0; r < M; ++r) out[r] = Dot(row, in[r], cols);
-}
 template <float (*Dot)(const uint8_t*, const uint8_t*, const ColdQ8*, int), int M>
 void split_scalar_tile(const uint8_t* codes, const uint8_t* scales, const ColdQ8* const* in, int cols, float* out) {
   for (int r = 0; r < M; ++r) out[r] = Dot(codes, scales, in[r], cols);
 }
 
-
-template <float (*Dot)(const uint8_t*, const ColdQ8*, int), size_t... I>
-constexpr Tiles scalar_tiles(std::index_sequence<I...>) {
-  return {&scalar_tile<Dot, int(I) + 1>...};
-}
 using SplitScalarTile = void (*)(const uint8_t*, const uint8_t*, const ColdQ8* const*, int, float*);
 template <float (*Dot)(const uint8_t*, const uint8_t*, const ColdQ8*, int), size_t... I>
 constexpr std::array<SplitScalarTile, kMaxTile> split_scalar_tiles(std::index_sequence<I...>) {
   return {&split_scalar_tile<Dot, int(I) + 1>...};
 }
-constexpr auto kNvfpScalar = scalar_tiles<nvfp4_q8_0_scalar>(std::make_index_sequence<kMaxTile>());
-constexpr auto kQ80Scalar = scalar_tiles<q8_0_q8_0_scalar>(std::make_index_sequence<kMaxTile>());
 constexpr auto kNvfpSplitScalar = split_scalar_tiles<nvfp4_split_scalar>(std::make_index_sequence<kMaxTile>());
 constexpr auto kQ80SplitScalar = split_scalar_tiles<q8_0_split_scalar>(std::make_index_sequence<kMaxTile>());
 
@@ -238,58 +226,6 @@ const Q8Set* simd_set(CpuIsa limit, bool vnni) {
   (void)limit;
   (void)vnni;
   return nullptr;
-}
-
-// A type's tiles of one instruction set, by function so that a set's table is read only once the CPU has it.
-using GetTiles = const Tiles& (*)();
-const Tiles& nvfp4_scalar() { return kNvfpScalar; }
-const Tiles& q8_0_scalar() { return kQ80Scalar; }
-#ifdef FLYX_COLD_X86
-const Tiles& nvfp4_avx2() { return *cold_simd::q8_avx2()->nvfp4; }
-const Tiles& q8_0_avx2() { return *cold_simd::q8_avx2()->q8_0; }
-const Tiles& nvfp4_avxvnni() { return *cold_simd::q8_avxvnni()->nvfp4; }
-const Tiles& q8_0_avxvnni() { return *cold_simd::q8_avxvnni()->q8_0; }
-const Tiles& nvfp4_avx512() { return *cold_simd::q8_avx512()->nvfp4; }
-const Tiles& q8_0_avx512() { return *cold_simd::q8_avx512()->q8_0; }
-const Tiles& nvfp4_avx512_vnni() { return *cold_simd::q8_avx512_vnni()->nvfp4; }
-const Tiles& q8_0_avx512_vnni() { return *cold_simd::q8_avx512_vnni()->q8_0; }
-#endif
-
-// The single-row dot is a table's first entry.
-template <GetTiles T>
-float single_row(const uint8_t* row, const ColdQ8* x, int cols) {
-  float out;
-  T()[0](row, &x, cols, &out);
-  return out;
-}
-
-// The input rows (up to kMaxTile at a time) that share each weight row's decode: every row's sum is its single-row bits.
-// Past one tile the weight rows go in L2-sized strips, so each tile after the first reads them from L2, not DRAM.
-template <GetTiles T>
-void project_tiles(const uint8_t* weights, size_t stride, int begin, int end, const ActRows& x, float* out,
-                   size_t ld_out) {
-  const Tiles& tiles = T();
-  const int strip = x.n_rows > kMaxTile ? cold_simd::l2_strip_rows(stride) : std::max(1, end - begin);
-  const ColdQ8* in[kMaxTile];
-  for (int j0 = begin; j0 < end; j0 += strip) {
-    const int j1 = std::min(end, j0 + strip);
-    for (int r = 0; r < x.n_rows; r += kMaxTile) {
-      const int n = std::min(kMaxTile, x.n_rows - r);
-      for (int i = 0; i < n; ++i) in[i] = x.quant + size_t(x.slots[r + i] / x.divisor) * size_t(x.cols / 32);
-      const cold_simd::Tile tile = tiles[size_t(n - 1)];
-      for (int j = j0; j < j1; ++j) {
-        float sums[kMaxTile];
-        tile(weights + size_t(j) * stride, in, x.cols, sums);
-        for (int i = 0; i < n; ++i) out[size_t(r + i) * ld_out + size_t(j - begin)] = x.gain * sums[i];
-      }
-    }
-  }
-}
-
-template <GetTiles T>
-QuantDot pick(ExpertKernel* shared) {
-  if (shared) *shared = project_tiles<T>;
-  return single_row<T>;
 }
 
 bool split_type(int dtype, int cols) {
@@ -319,27 +255,11 @@ float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int c
   return dtype == FLYX_DT_GGML_NVFP4 ? nvfp4_q8_0_scalar(row, x, cols) : q8_0_q8_0_scalar(row, x, cols);
 }
 
-QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared, bool vnni) {
-  if (shared) *shared = nullptr;
+QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, bool vnni) {
   const bool nv = dtype == FLYX_DT_GGML_NVFP4;
   if (!(nv && cols % 64 == 0) && !(dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0)) return nullptr;
-#ifdef FLYX_COLD_X86
-  // As simd_set chooses; a set's function is called only once the CPU has its instructions.
-  const ColdCpu& cpu = cold_cpu();
-  if (limit >= CpuIsa::avx512 && cpu.avx512) {
-    if (cpu.vnni && vnni && cold_simd::q8_avx512_vnni())
-      return nv ? pick<nvfp4_avx512_vnni>(shared) : pick<q8_0_avx512_vnni>(shared);
-    return nv ? pick<nvfp4_avx512>(shared) : pick<q8_0_avx512>(shared);
-  }
-  if (limit >= CpuIsa::avx2 && cpu.avx2) {
-    if (cpu.avx_vnni && vnni && cold_simd::q8_avxvnni())
-      return nv ? pick<nvfp4_avxvnni>(shared) : pick<q8_0_avxvnni>(shared);
-    return nv ? pick<nvfp4_avx2>(shared) : pick<q8_0_avx2>(shared);
-  }
-#endif
-  (void)limit;
-  (void)vnni;
-  return nv ? pick<nvfp4_scalar>(shared) : pick<q8_0_scalar>(shared);
+  if (const Q8Set* set = simd_set(limit, vnni)) return nv ? set->nvfp4 : set->q8_0;
+  return nv ? nvfp4_q8_0_scalar : q8_0_q8_0_scalar;
 }
 
 bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,

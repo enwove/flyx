@@ -298,7 +298,6 @@ class KvCacheBuilder {
         b_.paged_draft_vqs_off = draft.vqs_off;
         b_.bits = 2;
         b_.words = draft.words;
-        b_.grid = m_->opt.kernels.strata_grid;
       }
     }
     count_slots(b_.row);
@@ -360,9 +359,8 @@ class KvCacheBuilder {
   // The low-bit copy strata attention reads.
   void alloc_copy(bool hosted) {
     b_.bits = s_->kv_bits;
-    b_.grid = m_->opt.kernels.strata_grid;
     b_.words = kv_storage::hosted_copy_words(strata_words(k_.hd, b_.bits), k_.hd, b_.bits,
-                                             m_->opt.strata_compact && b_.vk && hosted && m_->opt.kernels.strata_mma);
+                                             m_->opt.strata_compact && b_.vk && hosted);
     const size_t codes = size_t(strata_positions(s_->cap)) * k_.nkv * b_.words;  // whole tiles (0071)
     if (b_.vk) {  // with a staging: in the pool the stagings share (homes set by pool_finish)
       b_.q_bytes = codes * sizeof(uint32_t);
@@ -506,7 +504,6 @@ class KvCacheBuilder {
     const auto& a = block<AttnBlock>(m_, block<MtpBlock>(m_, m_->drafters.block_of(DrafterKind::kMtp)).attn);
     b_.bits = m_->opt.kernels.mtp_copy;
     b_.words = strata_words(k_.hd, b_.bits);
-    b_.grid = m_->opt.kernels.strata_grid;
     const DemandPlane codes{.stride = size_t(32) * size_t(k_.nkv) * size_t(b_.words) * sizeof(uint32_t),
                             .slots = strata_positions(s_->cap) / 32,
                             .group = 32,

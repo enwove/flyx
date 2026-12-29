@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// cold_dot.cpp's AVX2 kernels: the float-input dots of every cold block type, the IQ dots against ColdQ8 inputs, the
-// NVFP4 split-plane float dot, and the group rounding of the inputs; built for AVX2 with FMA and F16C (cold_simd.h).
+// cold_dot.cpp's AVX2 kernels: the float-input dots of every cold block type, the IQ dots against ColdQ8 inputs,
+// and the group rounding of the inputs; built for AVX2 with FMA and F16C (cold_simd.h).
 #include "backends/cuda/runtime/offload/cold_simd.h"
 
 #ifdef FLYX_COLD_X86
@@ -258,38 +258,6 @@ struct Bf16Eight {
   const uint16_t* data() const { return v; }
 };
 
-template <int M>
-FLYX_DOT_KERNEL void nvfp4_split_f32_rows(const uint8_t* codes, const uint8_t* scales, const float* const* inputs, int cols,
-                          float* result) {
-  const __m256 lut_lo = _mm256_loadu_ps(fp4_codes());
-  const __m256 lut_hi = _mm256_loadu_ps(fp4_codes() + 8);
-  const float* e4m3 = e4m3_signed();
-  const __m128i mask15 = _mm_set1_epi8(15);
-  __m256 acc[M]{};
-  for (int k = 0; k < cols; k += 16) {
-    const __m256 scale = _mm256_set1_ps(e4m3[scales[k / 16]]);
-    for (int j = 0; j < 2; ++j) {
-      uint32_t raw = 0;
-      std::memcpy(&raw, codes + k / 2 + 4 * j, 4);
-      const __m128i b4 = _mm_cvtsi32_si128(int(raw));
-      const __m128i lo = _mm_and_si128(b4, mask15);
-      const __m128i hi = _mm_and_si128(_mm_srli_epi16(b4, 4), mask15);
-      const __m256i c8 = _mm256_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
-      const __m256 w = _mm256_blendv_ps(_mm256_permutevar8x32_ps(lut_lo, c8), _mm256_permutevar8x32_ps(lut_hi, c8),
-                                        _mm256_castsi256_ps(_mm256_slli_epi32(c8, 28)));
-      const __m256 ws = _mm256_mul_ps(w, scale);
-      for (int r = 0; r < M; ++r) acc[r] = _mm256_fmadd_ps(ws, _mm256_loadu_ps(inputs[r] + k + 8 * j), acc[r]);
-    }
-  }
-  for (int r = 0; r < M; ++r) {
-    alignas(32) float lanes[8];
-    _mm256_store_ps(lanes, acc[r]);
-    float sum = 0.f;
-    for (float v : lanes) sum += v;
-    result[r] = sum;
-  }
-}
-
 }  // namespace
 
 void round_groups_avx2(const float* input, ColdQ8* bytes, int cols) { round_groups(input, bytes, cols); }
@@ -300,16 +268,16 @@ FloatKernels float_avx2(int dtype) {
 #define FLYX_DOT(T, B, N)                                                                                              \
   case T:                                                                                                              \
     k.one = vector_dot<T, B, N>;                                                                                       \
-    k.rows[0] = vector_dot_rows<T, B, N, 2>;                                                                           \
-    k.rows[1] = vector_dot_rows<T, B, N, 4>;                                                                           \
-    k.rows[2] = vector_dot_rows<T, B, N, 8>;                                                                           \
-    k.shared = project_shared<float, vector_dot_rows<T, B, N, 2>, vector_dot_rows<T, B, N, 4>,                         \
-                              vector_dot_rows<T, B, N, 8>>;                                                            \
     break
     FLYX_DOT(FLYX_DT_BF16, Bf16Eight, 8);
     FLYX_DOT(FLYX_DT_GGML_Q2_K, block_q2_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q3_K, block_q3_K, 256);
-    FLYX_DOT(FLYX_DT_GGML_Q4_K, block_q4_K, 256);
+    case FLYX_DT_GGML_Q4_K:
+      k.one = vector_dot<FLYX_DT_GGML_Q4_K, block_q4_K, 256>;
+      k.rows[0] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 2>;
+      k.rows[1] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 4>;
+      k.rows[2] = vector_dot_rows<FLYX_DT_GGML_Q4_K, block_q4_K, 256, 8>;
+      break;
     FLYX_DOT(FLYX_DT_GGML_Q5_K, block_q5_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q6_K, block_q6_K, 256);
     FLYX_DOT(FLYX_DT_GGML_Q8_0, block_q8_0, 32);
@@ -339,7 +307,6 @@ QuantKernels iq_avx2(int dtype) {
     k.rows[0] = iq_dot_rows<T, B, 2>;                                                                                  \
     k.rows[1] = iq_dot_rows<T, B, 4>;                                                                                  \
     k.rows[2] = iq_dot_rows<T, B, 8>;                                                                                  \
-    k.shared = project_shared<ColdQ8, iq_dot_rows<T, B, 2>, iq_dot_rows<T, B, 4>, iq_dot_rows<T, B, 8>>;               \
     break
     FLYX_IQ(FLYX_DT_GGML_IQ1_S, block_iq1_s);
     FLYX_IQ(FLYX_DT_GGML_IQ2_XXS, block_iq2_xxs);
@@ -350,15 +317,6 @@ QuantKernels iq_avx2(int dtype) {
     default:
       break;
   }
-  return k;
-}
-
-SplitF32Kernels nvfp4_split_f32_avx2() {
-  SplitF32Kernels k;
-  k.rows[0] = nvfp4_split_f32_rows<1>;
-  k.rows[1] = nvfp4_split_f32_rows<2>;
-  k.rows[2] = nvfp4_split_f32_rows<4>;
-  k.rows[3] = nvfp4_split_f32_rows<8>;
   return k;
 }
 
