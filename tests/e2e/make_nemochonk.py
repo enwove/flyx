@@ -3,7 +3,7 @@
 (python/reference/flyx_ref/nemochonk.py), and copies of the nano flavour's files, each changed in one way a load
 checks.  No GPU, no network.
 
-    python tests/e2e/make_nemochonk.py OUT_DIR
+    python tests/e2e/make_nemochonk.py OUT_DIR|--digest
 
 Two flavours, both with the real models' per-head sizes (GDP keys of 128, values of 64, 3 updates a token, a conv of
 4 taps; attention heads of 256 over one K/V head; indexer heads of 128), a hidden size of 256, 512 tokens and an
@@ -966,4 +966,7 @@ def main(out: Path):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    if sys.argv[1:] == ["--digest"]:
+        print(made_from())
+    else:
+        main(Path(sys.argv[1]))

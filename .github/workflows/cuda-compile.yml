@@ -69,8 +69,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
+      # A pull request can read main's downloads, but a copy it saves is invisible to other pull requests.
+      - name: Restore pip downloads
+        id: pip
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pip
           key: pip-cuda-${{ runner.os }}-py312-${{ hashFiles('.github/workflows/cuda-compile.yml') }}
@@ -86,6 +88,13 @@ jobs:
           ln -sfn libcudart.so.13 "$CU/lib/libcudart.so"   # CMake looks for the unversioned name
           echo "CUDACXX=$CU/bin/nvcc" >> "$GITHUB_ENV"
 
+      - name: Save pip downloads
+        if: github.ref == 'refs/heads/main' && steps.pip.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ steps.pip.outputs.cache-primary-key }}
+
       - name: Compile (dev preset, FLYX_CUDA_ARCHS=120-real)
         run: |
           ccache --zero-stats
@@ -95,8 +104,11 @@ jobs:
         if: always()
         run: ccache --show-stats --verbose
 
+      # Refresh the shared snapshot on main. Only save a private one if the PR had to start from scratch.
       - name: Save compiler cache
-        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
+        if: >-
+          !cancelled() && steps.ccache.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || !steps.ccache.outputs.cache-matched-key)
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache

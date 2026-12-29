@@ -30,8 +30,6 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ninja-build ccache
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
 
-      # A commit's compiles are kept under its own key; a new commit starts from the latest one saved (its pull
-      # request's last push, else main's last merge), and ccache compiles only the files that differ.
       - name: Restore compiler cache
         id: ccache
         uses: actions/cache/restore@v4
@@ -46,8 +44,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
+      # A pull request can read main's downloads, but a copy it saves is invisible to other pull requests.
+      - name: Restore pip downloads
+        id: pip
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pip
           key: pip-${{ runner.os }}-py312-${{ hashFiles('tests/requirements.txt') }}
@@ -61,27 +61,48 @@ jobs:
           python -m pip install -U pip
           python -m pip install -r tests/requirements.txt
 
+      - name: Save pip downloads
+        if: github.ref == 'refs/heads/main' && steps.pip.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ steps.pip.outputs.cache-primary-key }}
+
       - name: Check layering, numerics tables, and docs
         run: |
           python tools/check_layering.py
           python tools/check_numerics.py
           python tools/check_docs.py
 
-      # The tests' fixtures take most of this job to make (make_assets) and change only with what make_tiny.py makes
-      # them from: the Python reference, the converter, the chat templates and the packages installed above.  Its own
-      # digest of those names the cache, and its stamp in the directory still decides on every run whether anything
-      # is made again, so a cache it does not match is made over, never trusted.
-      - name: Digest of what the test fixtures are made from
+      # Keep the two directories independent. CTest runs both generators even on hits, so their stamps
+      # and output checks still decide what must be rebuilt.
+      - name: Digest test fixture inputs
         id: fixtures
-        run: echo "core=$(python tests/e2e/make_tiny.py --digest --group core)" >> "$GITHUB_OUTPUT"
+        run: |
+          core=$(python tests/e2e/make_tiny.py --digest --group core)
+          nemo=$(python tests/e2e/make_nemochonk.py --digest)
+          echo "core=$core" >> "$GITHUB_OUTPUT"
+          echo "nemo=$nemo" >> "$GITHUB_OUTPUT"
 
-      - name: Cache test fixtures
+      - name: Cache core and GGUF fixtures
         uses: actions/cache@v4
         with:
           path: ~/flyx-build-cpu/assets
-          key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
+          key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}-${{ hashFiles('tests/core/modelfile/*.py', 'tests/requirements.txt') }}
+          restore-keys: |
+            fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
+
+      - name: Cache NemoChonk fixtures
+        uses: actions/cache@v4
+        with:
+          path: ~/flyx-build-cpu/nemochonk
+          key: fixtures-nemochonk-${{ runner.os }}-${{ steps.fixtures.outputs.nemo }}
 
       - name: Build and test (cpu preset)
+        # CTest runs several generators at once. Avoid spinning on the runner's few cores between small products.
+        env:
+          OMP_WAIT_POLICY: PASSIVE
+          OPENBLAS_NUM_THREADS: 1
         run: |
           ccache --zero-stats
           bash tools/ci/cpu.sh
@@ -90,10 +111,11 @@ jobs:
         if: always()
         run: ccache --show-stats --verbose
 
-      # Saved whether or not the tests passed: the compiles are as good either way, and a pull request's next push
-      # starts from them.
+      # Refresh the shared snapshot on main. Only save a private one if the PR had to start from scratch.
       - name: Save compiler cache
-        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
+        if: >-
+          !cancelled() && steps.ccache.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || !steps.ccache.outputs.cache-matched-key)
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
