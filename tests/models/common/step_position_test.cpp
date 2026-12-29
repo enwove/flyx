@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Every step the generic manifest builder emits (models/common/model_tree_builder.cpp) states the absolute KV position
+// Every step the generic manifest builder emits (models/common/tree_steps.cpp) states the absolute KV position
 // of its first row and its phase, from the same StepContext its KV spans are cut from (OFFLOAD_REFACTOR R3):
 //   * fresh and 64K-continuation prompts of two chunks x two 4096-row slices: [0, 4096, 8192, 12288] and
 //     [65536, 69632, 73728, 77824], on every visit of a slice alike (no per-layer accumulation);

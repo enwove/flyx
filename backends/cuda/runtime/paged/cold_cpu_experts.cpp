@@ -18,7 +18,7 @@ int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds)
   if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
   if (planes.q && planes.s)
     return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
-  return 0;
+  return planes.w ? kColdBf16Rows : 0;
 }
 
 namespace {
@@ -130,6 +130,13 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     fit.why = "its gate|up dtype or hidden width has no CPU dot";
     return fit;
   }
+  const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn, rounds);
+  // A round's bf16 rows run together, and in the kernels whose sums the pool leaves (takes_hybrid, hybrid_land_down).
+  const bool bf16 = gu_dt == kColdBf16Rows;
+  if (bf16 && (dn_dt != kColdBf16Rows || moe.down_b || moe.latent > 0)) {
+    fit.why = "its bf16 gate|up runs beside a down of another format, down biases or latent experts";
+    return fit;
+  }
   int up_dt = 0;
   if (moe.separate_gate_up) {
     if (!lo.separate || lo.gu_template.N != moe.inter || lo.up_template.N != moe.inter) {
@@ -140,12 +147,13 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     up_dt = cold_cpu_mat_dtype(lo.up_template, up, rounds);
     const int up_align = cold_split_block_align(up_dt);
     if (!cold_split_dot_type(up_dt) || up_align <= 0 || (moe.hidden % up_align) != 0 ||
-        cold_split_f32_input(up_dt) != cold_split_f32_input(gu_dt)) {
+        !cold_hybrid_same_inputs(gu_dt, up_dt)) {
       fit.why = "its separate up dtype has no matching CPU dot";
       return fit;
     }
-    // Paged separate rounds run through ExpertGroupTable Q8 dp4a kernels (sep_table): refuse float32-input vec mode.
-    if (cold_split_f32_input(gu_dt)) {
+    // Paged separate rounds of blocks run through ExpertGroupTable Q8 dp4a kernels (sep_table): refuse float32-input
+    // vec mode.
+    if (cold_split_f32_input(gu_dt) && !bf16) {
       fit.why = "its separate gate and up require 8-bit round staging";
       return fit;
     }
@@ -161,27 +169,26 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
       } else {
         scratch->need_q8 = true;
       }
-      if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_Q4_K) {
+      if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_Q4_K && dt != kColdBf16Rows) {
         scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
       }
     };
+    scratch->bf16 |= bf16;
     scratch->max_K = std::max(scratch->max_K, moe.hidden);
     track_gu(gu_dt);
     if (moe.separate_gate_up) track_gu(up_dt);
   }
-  const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn, rounds);
+  // (a down of 8-bit blocks, NVFP4 under the q8 rounds or bf16 rows, as cold_cpu_mat_dtype names them)
   const int dn_align = cold_split_block_align(dn_dt);
-  const bool dn_nvfp4 = !dn.blk_data && dn.q && dn.s && rounds == kNvfp4RoundsQ8;
-  if (!moe.down_b && !cold_split_f32_input(gu_dt) && (!moe.separate_gate_up || up_dt == gu_dt) &&
-      gu_N == 2 * moe.inter && moe.inter > 0 && cold_hybrid_down_type(dn_dt) &&
-      (dn_nvfp4 || (dn.blk_data && lo.dn_template.blk.q8)) && dn_align > 0 && (moe.inter % dn_align) == 0 &&
+  if (!moe.down_b && (!moe.separate_gate_up || up_dt == gu_dt) && gu_N == 2 * moe.inter && moe.inter > 0 &&
+      cold_hybrid_whole_pair(gu_dt, dn_dt) && dn_align > 0 && (moe.inter % dn_align) == 0 &&
       moe.inter <= kColdSplitMaxK) {
     fit.whole = true;
     if (max_N) *max_N = std::max(*max_N, lo.dn_template.N);
     if (scratch) {
       scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
       if (dn_dt == FLYX_DT_GGML_Q4_K) scratch->need_down_q4k = true;
-      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4 && dn_dt != FLYX_DT_GGML_Q4_K) {
+      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4 && dn_dt != FLYX_DT_GGML_Q4_K && !bf16) {
         scratch->worker_K = std::max(scratch->worker_K, moe.inter);
       }
     }
@@ -302,7 +309,7 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
   auto mat_bit_exact = [rounds](const ExpertMat& mat, ExpertMatPlanes planes) -> bool {
     if (planes.blk_data)
       return mat.blk.q8 && (mat.blk.dtype == FLYX_DT_GGML_Q8_0 || mat.blk.dtype == FLYX_DT_GGML_Q4_K);
-    return planes.q && planes.s && rounds == kNvfp4RoundsQ8;
+    return planes.w || (planes.q && planes.s && rounds == kNvfp4RoundsQ8);
   };
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
   if (!base_act || moe.act.bias || moe.down_b) return false;

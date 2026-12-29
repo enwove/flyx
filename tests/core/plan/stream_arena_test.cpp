@@ -644,7 +644,7 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
 }
 
 // The planner packs promoted (pinned) blocks by the union of their address ranges: it merges touching and
-// overlapping ranges before its first fit.  A replica of that first fit (stream_arena.cpp,
+// overlapping ranges before its first fit.  A replica of that first fit (interval_fit.h,
 // lowest_free_aligned_offset) shows the merge never moves a placement, whatever the alignment.
 using Interval = std::pair<uint64_t, uint64_t>;
 
