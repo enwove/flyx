@@ -222,7 +222,7 @@ void test_typed_ports_and_valid_bytes() {
         "a linear window its prompt's passes share from 300 reads [45, 450) and writes the step's [400, 450)");
 
   // RecurrentState (ShortConv): the backend window is FLYX_ROUND_SLOTS rounds of (conv - 1) frames
-  // (ShortConvBuf::win, state.cpp), and paged binding requires the object to hold exactly that.
+  // (ShortConvBuf::win, session_state.cpp), and paged binding requires the object to hold exactly that.
   RecurrentState sc{2 * 1024 + 2 * 2304, 4, FLYX_DT_F32};
   check(sc.capacity_bytes(req) == 3ull * 3 * 6656 * 4,
         "ShortConv state = FLYX_ROUND_SLOTS * (conv - 1) * channels * 4 = 239,616 B");

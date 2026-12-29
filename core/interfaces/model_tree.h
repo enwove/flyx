@@ -386,7 +386,7 @@ class RecurrentState {
   uint64_t capacity_bytes(const ManifestRequest&) const {
     if (channels <= 0 || conv_taps <= 1) return 0;
     // The backend's ShortConv window is FLYX_ROUND_SLOTS rounds of (conv-1) frames (ShortConvBuf::win,
-    // backends/cuda/runtime/state.cpp), and paged binding requires the object to hold exactly that.
+    // backends/cuda/runtime/session_state.cpp), and paged binding requires the object to hold exactly that.
     const uint64_t elems = uint64_t(FLYX_ROUND_SLOTS) * uint64_t(conv_taps - 1) * uint64_t(channels);
     return op_sizing::dense_tensor_bytes(elems, dtype);
   }

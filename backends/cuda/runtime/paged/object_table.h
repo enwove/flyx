@@ -16,6 +16,7 @@
 #include "backends/cuda/runtime/paged/host_span_pool.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/pinned_opener.h"
 #include "backends/cuda/runtime/working_set.h"
 
 #include <cstddef>
@@ -255,18 +256,14 @@ class ObjectTable {
   void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
-  struct PinnedAccessRange {
-    size_t first_g = 0;
-    size_t end_g = 0;
-  };
   // Batch-allocate host spans in PinnedPool or PageablePool (all weights & transient scratch share one VA per tier,
   // collapsing per-object cuMemSetAccess / VirtualAlloc calls into one per contiguous run).
   // When `out_deferred_access` is non-null (pinned tier only), skips vmm::access() and appends newly mapped granule
   // runs so the caller can run apply_pinned_arena_access() concurrently with disk I/O before writing.
   void ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
                                  VmmStats* stats = nullptr,
-                                 std::vector<PinnedAccessRange>* out_deferred_access = nullptr);
-  void apply_pinned_arena_access(const PinnedAccessRange& range, VmmStats* stats = nullptr);
+                                 std::vector<GranuleRange>* out_deferred_access = nullptr);
+  void apply_pinned_arena_access(const GranuleRange& range, VmmStats* stats = nullptr);
 
   // Re-tier an object's host backing (with its currently valid ranges) cleanly between HostTier::pinned and
   // HostTier::pageable. Allocates destination backing before releasing the old backing so OOM leaves state untouched.
@@ -447,13 +444,13 @@ class ObjectTable {
   }
   void ensure_span_arena_initialized(HostTier tier, size_t min_bytes);
   void ensure_span_granules_backed(HostSpanArena& arena, const std::vector<HostSpan>& spans, VmmStats* stats);
-  void flush_pending_pinned_access(VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred);
+  void flush_pending_pinned_access(VmmStats* stats, std::vector<GranuleRange>* out_deferred);
   size_t reclaim_interior_free_granules(HostSpanArena& arena, size_t need_bytes, VmmStats* stats) noexcept;
   HostSpan alloc_host_span_one(size_t want_bytes, HostTier tier, HostSpanLifetime lifetime, uint32_t tag,
-                               VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred = nullptr);
+                               VmmStats* stats, std::vector<GranuleRange>* out_deferred = nullptr);
   std::vector<HostSpan> alloc_host_span_batch(const std::vector<HostSpanRequest>& reqs, HostTier tier,
                                               VmmStats* stats,
-                                              std::vector<PinnedAccessRange>* out_deferred = nullptr);
+                                              std::vector<GranuleRange>* out_deferred = nullptr);
   void free_host_span(HostTier tier, const HostSpan& span) noexcept;
   void release_all_host_span_arenas() noexcept;
 

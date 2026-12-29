@@ -4,8 +4,11 @@
 //   blocks.h the model as blocks and the state table
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
-//   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
-//   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
+//   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
+//                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
+//   runtime/prompt_pass.cpp  prefill passes
+//   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
@@ -408,7 +411,7 @@ struct BackendOptions {
   // >1: drafter verify round rows).  Priced by expert_path=auto from measured per-row-count rates.
   int round_rows = 1;
   bool strata_compact = false;  // pack the two shared words into the 24 private words of a hosted 256d 3-bit copy
-  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / state.cpp):
+  // Hybrid WDDM pinned + pageable host K/V overflow for Strata sessions (tiers.cpp / kv_tier_plan.cpp):
   //   auto: keep low-bit copies and as many K/V layers as fit in WDDM pinned budget, spill remaining K/V layers to
   //         ordinary pageable RAM (0 bytes WDDM non-local); no-op on Linux unless pinned_host_mb is set.
   //   on:   place all tiered Strata K/V layers in pageable RAM (testing).
@@ -2301,7 +2304,7 @@ struct flyx_seq {
   };
   Tiered tiered_alloc(size_t positions, size_t row, int role, int parity, int scale_floats, bool pageable = false,
                       int ring_tail = 0, bool even_dev = false, int cache_dev_pos = -1);
-  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/state.cpp).
+  // Hybrid WDDM pinned + pageable host K/V overflow (runtime/tiers.cpp, runtime/kv_tier_plan.h).
   uint64_t pinned_budget = UINT64_MAX;  // sampled once per seq_size / seq_new_in so dry-run & real build agree
   size_t page_spill_vram = 0;           // extra VRAM headroom reserved in seq_size() for WDDM spill
   size_t page_spill_host = 0;           // extra host memory headroom reserved in seq_size() for WDDM spill
@@ -2754,7 +2757,7 @@ struct Pass {
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
   int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes
-  // A layer-major pass's multimodal rows (runner.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
+  // A layer-major pass's multimodal rows (prompt_pass.cpp): sub-pass j's embeds are [embed_lo[j], embed_lo[j + 1]) of
   // embeds, their rows (embed_rows) counted from the sub-pass's first row; null where the pass has none.
   const int* embed_lo = nullptr;
   // forward() of a layer-major pass on a session with pageable K/V ran its sub-passes one after the other and moved
@@ -2796,8 +2799,8 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
 // decide it: paged experts in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for
-// every bank (moe_pass_mmq_weights).  A pass on a decode layout stages the pageable groups its rows route to into
-// those tables alone (MoeRun::paged_experts).
+// every bank (moe_pass_mmq_weights) or rows of bf16.  A pass on a decode layout stages the pageable groups its rows
+// route to into those tables alone (MoeRun::paged_experts).
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:
@@ -3126,6 +3129,10 @@ bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share)
 // runtime/sleep.cpp: sleeps about `us` microseconds (on Windows a high-resolution timer: at least ~0.5 ms)
 void sleep_us(int64_t us);
 
+// runtime/prompt_pass.cpp
+int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
+int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
+
 // runtime/runner.cpp
 // A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
@@ -3148,8 +3155,6 @@ bool same_target(const flyx_plan* a, const flyx_plan* b);
 void sync_stream(flyx_seq* s);
 void set_params(flyx_seq* s, int position, int anchor, int round);
 void reset_state(flyx_seq* s, int anchor);
-int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
-int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
 int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);

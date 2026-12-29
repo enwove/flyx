@@ -510,6 +510,8 @@ struct KeptDecodeRent {
 // as the rounds do, or a stage too small for its routed groups).
 std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanRequest& req, int rows);
 
+struct PrefillAnswer;  // prefill_layout.h
+
 class UnifiedPlanner {
  public:
   // Solve (or hit cache for) the canonical steady-state 2D decode layout at `post_ctx`.
@@ -767,6 +769,10 @@ class UnifiedPlanner {
     std::shared_ptr<const BoundPool> pool;
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
+  WideCacheKey wide_key(const PlanRequest& req, int rows, int64_t post_ctx, uint64_t home_hash);
+  // The stored plan that answers `req` (counted as a hit or a miss), and the keeping of a new one.
+  std::optional<UnifiedPlan> serve_wide(const WideCacheKey& key, const PlanRequest& req);
+  void store_wide(const WideCacheKey& key, const PlanRequest& req, const PrefillAnswer& answer);
 
   struct DecodeLayoutCacheEntry {
     std::shared_ptr<const UnifiedPlan> plan;
