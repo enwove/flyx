@@ -2685,7 +2685,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
         ops::attend(&qall[(size_t(ctx + r) * nh + h) * hd], Kr.data(), Vr.data(), ctx + r + 1, nkv, hd, h / G, scale,
                     &exact[(size_t(r) * nh + h) * hd]);
     expect("strata, every pair refined: the cache's attention " + tag, down(dout, exact.size()), exact, 6e-3);
-    // The MTP layer's (runtime/state.cpp: mtp.copy): a row a draft step, its recent pairs refined and no others (here
+    // The MTP layer's (kv_cache_alloc.cpp: mtp copy): a row a draft step, its recent pairs refined and no others (here
     // every pair is a recent one), in kMtpStrataSlices and kMtpStrataSplits.
     StrataScratch mtp;
     setup(mtp, 1, 1);

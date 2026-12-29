@@ -1772,27 +1772,38 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
 // GEMMs read them:
 // the tiny Qwen3 (attention and a SwiGLU MLP, every matrix Q8_0; and with an MLP narrower than the attention's output,
 // whose activation rows lie wider apart than its width), the tiny Qwen3.5 quantized (gated delta nets, gated
-// attention), Gemma 4 dense and with experts, gpt-oss (Q8_0 attention with biases; with float32 experts, which stay
-// resident, before it: their weighted sum's norm for its in-projection, MoeRun::resident_down's then_norm), Nemotron-H
-// and Muse Glimmer.
+// attention), Gemma 4 dense and with experts, gpt-oss (Q8_0 attention with biases; its experts on MXFP8 inputs, which
+// no group holds, so that they stay resident: their weighted sum's norm for that attention's in-projection,
+// MoeRun::resident_down's then_norm; and float32 experts, as rows of bf16 in groups), Nemotron-H and Muse Glimmer.
 void q8_fusion(const std::string& dir, const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
-  for (const char* stem : {"quant_Q8_0", "quant_Q8_0_narrow_mlp", "tiny_q8", "tiny_gemma4", "tiny_gemma4_moe",
-                           "tiny_gpt_oss", "tiny_gpt_oss_f32_experts", "tiny_nemotron_h", "tiny_muse_glimmer"}) {
-    const std::string path = dir + "/" + stem + ".gguf";
+  struct File {
+    std::string stem, activations = {};
+  };
+  for (const auto& [file, activations] :
+       {File{"quant_Q8_0"}, File{"quant_Q8_0_narrow_mlp"}, File{"tiny_q8"}, File{"tiny_gemma4"},
+        File{"tiny_gemma4_moe"}, File{"tiny_gpt_oss"}, File{"tiny_gpt_oss", "mxfp8"}, File{"tiny_gpt_oss_f32_experts"},
+        File{"tiny_nemotron_h"}, File{"tiny_muse_glimmer"}}) {
+    const std::string path = dir + "/" + file + ".gguf";
+    const std::string stem = file + (activations.empty() ? "" : ", " + activations + " inputs");
     std::string why;
-    auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2"}, &why);
-    auto unfused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2,fusion=0"});
-    check(fused && unfused, std::string(stem) + ": loads (" + why + ")");
+    auto fused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2",
+                                        .activations = activations}, &why);
+    if (!fused && activations == "mxfp8") {  // sm_120 alone
+      std::printf("  skip %s: %s\n", stem.c_str(), why.c_str());
+      continue;
+    }
+    auto unfused = engine(path, backend, {.prefill_chunk = 1024, .max_ctx = 1024, .options = "i8_row=2,fusion=0",
+                                          .activations = activations});
+    check(fused && unfused, stem + ": loads (" + why + ")");
     if (!fused || !unfused) continue;
     const auto want = last_row_logits(*unfused, prompt, 0), got = last_row_logits(*fused, prompt, 0);
     size_t differ = got.size() == want.size() ? 0 : want.size();
     for (size_t i = 0; i < want.size() && got.size() == want.size(); ++i)
       differ += std::memcmp(&got[i], &want[i], 4) != 0;
-    check(!want.empty() && differ == 0, std::string(stem) + ": a pass of 700 rows, the last row's logits fusion=0's " +
-                                            "bits (" + std::to_string(differ) + " of " + std::to_string(want.size()) +
-                                            " differ)");
+    check(!want.empty() && differ == 0, stem + ": a pass of 700 rows, the last row's logits fusion=0's bits (" +
+                                            std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
   }
 }
 

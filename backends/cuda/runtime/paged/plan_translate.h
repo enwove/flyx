@@ -53,13 +53,15 @@ struct PlanInput {
   flyx_res_vmm_cost* out_vmm_cost = nullptr;
   uint32_t* out_active_classes_mask = nullptr;
   uint8_t* out_object_host_tier = nullptr;
+
+  bool prefills() const { return phase == 0u; }
+  bool decodes() const { return phase == 1u; }
+  bool loads() const { return phase == 2u || phase == 3u; }  // no pass runs on it: it places or reserves
 };
 
 struct TranslatedPlan {
   int pull_ahead = 1;
-  bool is_load_va_phase = false;
   bool simulate_pools = false;
-  bool keep_resident_holds = false;
   // The plan names no weight (StayingWeights): their bindings, holds and contents stay as they are.
   bool weights_stay = false;
   bool ws_active = false;
@@ -87,10 +89,6 @@ struct TranslatedPlan {
   std::unordered_set<int> host_read_tids;
   std::unordered_set<int> decode_streamed_tids;  // phase 1: dense_weights kept streamed (decode dense ring)
   std::vector<int> host_read_kv_tids;
-  std::unordered_set<int> session_resident;
-  std::unordered_set<int> first_pack_cands;
-  std::unordered_map<int, PagedRuntime::PoolSlot> first_pack_slots;
-  std::unordered_set<int> dual_copy_tids;
   std::unordered_set<int> clobbered_tids;  // phase 0: the objects whose decode slots core lists as overwritten
 
   bool next_shared_pool_enabled = false;
@@ -101,7 +99,6 @@ struct TranslatedPlan {
   size_t next_decode_pool_end = 0;
   size_t next_prefill_pool_end = 0;
   size_t next_prefill_pool_reach = 0;  // PagedRuntime::prefill_pool_reach_bytes_ after this plan
-  bool pool_shrunk_for_fixed = false;
 
   std::vector<PagedRuntime::PoolSlot> prev_pool_bindings;
   std::unordered_map<int, PagedRuntime::PoolSlot> prev_pool_by_tid;
@@ -140,9 +137,11 @@ inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_
 PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op);
 PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op);
 
-// Validate headers/objects/steps/slots/clobbers, register objects in ObjectTable, translate StepLists,
-// detect high-zone survivors, and perform O(1) peak checks + write-back metadata scan.  With `stay`, `plan` is the
-// plan without the weights that stay where they are: the checks count them as the whole plan's would.
+// Checks the plan, registers its objects in the table, and works out what its publish needs: the step lists, what stays
+// on the device, the pool's next layout, the device and host memory the pass takes, and the weights of the other phase
+// that survive it.  Refuses a malformed plan (std::invalid_argument, std::out_of_range, std::logic_error) and one past
+// the device's limit (OutOfDeviceMemory).  With `stay`, `plan` is the plan without the weights that stay where they
+// are: the checks count them as the whole plan's would.
 TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling,
                               const StayingWeights* stay = nullptr);
 

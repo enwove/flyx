@@ -4926,6 +4926,92 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
 }
 
+// A bind that throws after it listed copies from pageable memory, which are queued last: the weights it listed are not
+// on the device, so the next publish copies them.  (They used to stay marked as there, and were read as they lay.)
+// `pooled`: the weights lie in slots of the shared pool, else on addresses of their own.
+void failed_bind_forgets_unqueued_copies(bool pooled) {
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+
+  constexpr int kPinned = 0, kPageable = 1, kNoCopy = 2, kWeights = 3;  // the third fails the bind
+  ResourceManifest m;
+  std::vector<int> oids;
+  for (int i = 0; i < kWeights; ++i) {
+    ResourceObject o;
+    o.name = "w" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = g;
+    oids.push_back(m.add_object(o));
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.visit = s.physical_layer = i;
+    s.rows = 1;
+    s.uses.push_back({oids.back(), 0, g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+  m.visits = kWeights;
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  for (const int oid : oids) wp.keep[size_t(oid)] = flyx::plan::Keep::resident;
+  const auto wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::decode;
+  req.rows = req.pass_rows = 1;
+  flyx::plan::PoolLayoutRequest lreq;
+  lreq.objects = oids;
+  lreq.fixed_va.assign(m.objects.size(), pooled ? 0 : 1);
+  const auto layout = flyx::plan::build_pool_layout(m, lreq);
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr, &layout);
+  place_flat(rt, flat);
+
+  std::vector<int> tids;
+  for (const int oid : oids) tids.push_back(rt.find_object_by_key(m.objects[size_t(oid)].key));
+  const auto give_host_copy = [&](int i) {
+    rt.objects().ensure_host_backing(tids[size_t(i)], g, i == kPageable ? HostTier::pageable : HostTier::pinned);
+    std::memset(rt.objects().get(tids[size_t(i)]).host_ptr(), 0xC0 + i, g);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, g);
+  };
+  give_host_copy(kPinned);
+  give_host_copy(kPageable);
+  std::vector<uint8_t*> bound(kWeights, nullptr);
+  std::vector<PagedDenseTestBinding> dense;
+  for (int i = 0; i < kWeights; ++i) {
+    PagedDenseTestBinding d;
+    d.tid = tids[size_t(i)];
+    d.kind = int(ObjectKind::dense_weights);
+    d.layer_index = i;
+    d.packed_bytes = g;
+    d.target_ptr = &bound[size_t(i)];
+    d.gpu_accessible = i != kPageable;
+    dense.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, dense, {});
+
+  publish_flat(rt, flat);
+  EXPECT(rt.objects().get(tids[kPageable]).is_pool_resident() == pooled);
+  CK(cudaMemset(const_cast<uint8_t*>(rt.resident_device_ptr(tids[kPageable])), 0xEE, g));
+  EXPECT(throws_type<std::logic_error>([&] { bind_paged_weights(&bm); }));
+  EXPECT(rt.is_runtime_populated(tids[kPinned], g));  // its copy was queued before the bind failed
+  EXPECT(!rt.is_runtime_populated(tids[kPageable], g));
+
+  give_host_copy(kNoCopy);
+  publish_flat(rt, flat);
+  bind_paged_weights(&bm);
+  for (int i = 0; i < kWeights; ++i) {
+    EXPECT(rt.is_runtime_populated(tids[size_t(i)], g));
+    EXPECT(read_device_u32(rt.resident_device_ptr(tids[size_t(i)])) == 0x01010101u * uint32_t(0xC0 + i));
+  }
+}
+
+void test_failed_bind_forgets_unqueued_copies() {
+  failed_bind_forgets_unqueued_copies(/*pooled=*/false);
+  failed_bind_forgets_unqueued_copies(/*pooled=*/true);
+}
+
 // M1: Unified PageablePool + 256B-packed Pinned/Pageable host arenas (zero 2 MiB rounding waste on G=1 experts,
 // coalesced multi-granule VMM H2D pull, immediate granule return on release, and atomic pinned <-> pageable retier).
 void test_m1_pageable_pool_and_packed_tier_arenas() {
@@ -13929,6 +14015,7 @@ int main() {
   run("test_tail_decode_preload_aborted_pass", test_tail_decode_preload_aborted_pass);
   run("test_shared_phase_pool_zero_vmm_and_high_zone_preserve",
       test_shared_phase_pool_zero_vmm_and_high_zone_preserve);
+  run("test_failed_bind_forgets_unqueued_copies", test_failed_bind_forgets_unqueued_copies);
   run("test_m1_pageable_pool_and_packed_tier_arenas", test_m1_pageable_pool_and_packed_tier_arenas);
   run("test_m1_pageable_kv_writeback_stage_pull_and_reload", test_m1_pageable_kv_writeback_stage_pull_and_reload);
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);

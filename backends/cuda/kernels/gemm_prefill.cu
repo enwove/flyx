@@ -17,6 +17,7 @@
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/moe_bf16_expert.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -189,6 +190,7 @@ struct TcGroup {
   const int* n_tasks = nullptr;
   const int* pairs = nullptr;
   const float* rs = nullptr;  // [n_experts] (null: 1)
+  ExpertGroupTable gt;        // with a base: each expert's weights and scale in its group's object, W and rs unread
   int top_k = 1;
   int down = 0;  // A's rows: the pairs' (down projection), else their tokens'
 };
@@ -218,11 +220,10 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
   const int m0 = GRP ? 0 : blockIdx.x * BM, n0 = blockIdx.y * BN;
   const int ktiles = (K + BK - 1) / BK;
   __shared__ int g_row[GRP ? BM : 1], g_out[GRP ? BM : 1];  // GRP: the task's rows of A, and of y
-  int expert = 0;
+  float expert_scale = 1.f;
   if constexpr (GRP) {
     if (int(blockIdx.x) >= *grp.n_tasks) return;
     const MoeTask tk = grp.tasks[blockIdx.x];
-    expert = tk.expert;
     M = tk.nb;
     for (int i = tid; i < BM; i += THREADS) {
       const int pid = i < M ? grp.pairs[tk.p0 + i] : 0;
@@ -230,7 +231,8 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
       g_row[i] = grp.down ? pid : pid / grp.top_k;
     }
     __syncthreads();
-    W += size_t(expert) * N * K;
+    const Bf16Expert ex = bf16_expert(grp.gt, W, grp.rs, tk.expert, N, K);
+    W = ex.w, expert_scale = ex.scale;
   }
   const bf16* msg = nullptr;  // LOOP: the plane of K's second half
   if constexpr (LOOP) {  // (by constant index, selected: an index known only at run time makes every thread copy the
@@ -407,9 +409,7 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
           if (r < M && c < N) {
             float v = acc[mi][ni][e];
             if (FP4) v *= RS[c];
-            if constexpr (GRP) {
-              if (grp.rs) v *= grp.rs[expert];
-            }
+            if constexpr (GRP) v *= expert_scale;
             float* dst = y + size_t(GRP ? g_out[r] : r) * ldy + c;
             *dst = accumulate ? *dst + v : v;
           }
@@ -531,7 +531,7 @@ void launch_moe_bf16_pass(const bf16* xa, const bf16* W, int N, int K, float* ou
 bool moe_bf16_pass_takes(int K) { return K > 0 && K % 32 == 0; }
 
 void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
-                   int top_k, float* out, int ld_out, const Launch& L) {
+                   int top_k, float* out, int ld_out, const Launch& L, const ExpertGroupTable* gt) {
   // By default 64 x 128 tiles in k-tiles of 64 (7) where the GPU's table says moe_bf16_k64, else in 2 stages of 32
   // (0).  26B-A4B's experts in passes of 100 to 8192 rows (cuda_bench moe_prefill bf16, gate|up and down), 7 in 0's
   // time: 0.65-0.83 on the RTX PRO 6000 and 0.74-0.81 on the L40S, whose tables say it; on the H100 SXM 0.92-0.97 up
@@ -545,6 +545,7 @@ void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int 
   grp.n_tasks = sc.n_tasks;
   grp.pairs = sc.pairs;
   grp.rs = W.rs;
+  if (gt) grp.gt = *gt;
   grp.top_k = top_k;
   grp.down = is_down ? 1 : 0;
   tc_dispatch<false>(cfg, K, [&](auto c) {

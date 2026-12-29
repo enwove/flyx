@@ -151,6 +151,8 @@ class PagedRuntime {
   void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
   bool is_runtime_populated(int tid, size_t bytes) const;
   void mark_runtime_populated(int tid, size_t bytes);
+  // Takes both marks back: the device does not hold the object's bytes after all.
+  void forget_contents(int tid) noexcept;
   std::vector<PoolSlot> high_zone_decode_pool_weights() const;
   std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
@@ -329,7 +331,7 @@ class PagedRuntime {
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
-  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t, const StayingWeights*);
+  friend class PlanTranslator;
   friend class PhaseSwitch;
   bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
                               bool allow_expert_gather);
