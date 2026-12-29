@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The time one decode round of `rows` rows takes through the target model's layers at a context, priced over a
-// solved decode placement with the physics UnifiedPlanner's steady decode pricing uses (solve_decode_layout):
+// solved decode placement with the physics of the decode layout's own price (decode_round_price.cpp):
 //   * each step's work from the step work model (ExactStepWorkModel: a native indexer's sparse K/V read, sliding
 //     windows), priced on the GPU by HardwareSpeeds::price_step_compute_ms;
 //   * routed experts by their measured heat (ExpertHeatTable), else the model's prior, else uniform: a group whose
