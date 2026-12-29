@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 152u
+#define FLYX_BACKEND_ABI_VERSION 153u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1989,10 +1989,9 @@ typedef struct flyx_expert_cache_stats {
 
 /* expert_cache_layers: a MoE layer whose decode rounds may replace the experts a plan keeps on the device. */
 typedef struct flyx_expert_cache_layer {
-  int32_t layer;          /* physical layer: its expert groups' flyx_res_object::owner_index */
-  int32_t most_slots;     /* the most of its residents rounds may replace (INT32_MAX: no bound but the plan's) */
-  int32_t fixed_percent;  /* the percent of its residents, the hottest, that no round replaces */
-  int32_t live;           /* 1: the bound decode plan gives it the cache */
+  int32_t layer;       /* physical layer: its expert groups' flyx_res_object::owner_index */
+  int32_t most_slots;  /* the most of its residents rounds may replace (INT32_MAX: no bound but the plan's) */
+  int32_t live;        /* 1: the bound decode plan gives it the cache */
 } flyx_expert_cache_layer;
 
 typedef struct flyx_backend_api {
@@ -2288,7 +2287,7 @@ typedef struct flyx_backend_api {
    * those whose experts are an object each, of one size, read through tables its rounds can rewrite, with no adapter,
    * and whose options leave a slot for each expert a token routes to.  A decode plan gives such a layer the cache where
    * every expert it leaves off the device is read in place by the GPU from pinned memory and its residents with a
-   * pinned host copy, less fixed_percent of them and at most most_slots, are at least the experts a token routes to.
+   * pinned host copy, at most most_slots of them, are at least the experts a token routes to.
    * At most `capacity` into `layers` (NULL with 0); *n: the count of every such layer, which may exceed capacity.
    * Known once the experts are packed (before: none).  Does not wait for rounds.  0, negative on error. */
   int (*expert_cache_layers)(flyx_bmodel* m, flyx_expert_cache_layer* layers, uint32_t capacity, uint32_t* n);

@@ -10652,12 +10652,15 @@ void test_expert_cache_beside_forks() {
 }
 
 // A slot's expert must be there to read again once another took its place: a resident whose host copy goes when it
-// moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.
+// moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.  Of more
+// residents than expert_cache_mb leaves slots, the hottest keep their places.
 void test_expert_cache_seeds_no_single_copy() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
-  flyx_bmodel bm;
+  BackendOptions options;
+  options.expert_cache_mb = 1024;  // (slots for every expert here)
+  flyx_bmodel bm(options);
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
   const size_t g = rt.device_pool().granule();
@@ -10746,6 +10749,13 @@ void test_expert_cache_seeds_no_single_copy() {
   rt.mark_dual_copy_host(tid[1]);
   EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
   EXPECT(cache.layers[0].slot_tid.size() == 2 && expert_cache_slot_holds(st, 0, 1));
+  // One slot in expert_cache_mb (an expert as large as all of it): expert 0, the hotter by the last seeding's order,
+  // keeps its place, and 1 is the slot.
+  retire_expert_cache(st);
+  cache.layers[0].tables.bytes = size_t(1024) << 20;
+  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
+  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[1]});
+  EXPECT(!expert_cache_slot_holds(st, 0, 0) && expert_cache_slot_holds(st, 0, 1));
   retire_expert_cache(st);
   cache.host = nullptr;
   bm.paged_weights.reset();

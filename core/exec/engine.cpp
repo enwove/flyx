@@ -605,7 +605,7 @@ void Engine::refresh_expert_cache_layers() {
   expert_cache_layers_.clear();
   if (!expert_cache_) return;
   for (const flyx_expert_cache_layer& l : exec::expert_cache_layers(*api_, bm_))
-    expert_cache_layers_.push_back({l.layer, l.most_slots, l.fixed_percent});
+    expert_cache_layers_.push_back({l.layer, l.most_slots});
   expert_cache_ = !expert_cache_layers_.empty();
 }
 

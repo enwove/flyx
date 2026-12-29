@@ -523,11 +523,10 @@ bool round_wide_takes(const std::string& key, const std::string& val, int rows, 
   return true;
 }
 
-OptionSpec whole_opt(const char* name, int BackendOptions::*field, int max_val = INT_MAX) {
+OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
   return {name,
-          [field, max_val](const std::string& key, const std::string& value, BackendOptions* options,
-                           std::string* error) {
-            return parse_whole_in(key, value, 0, max_val, &(options->*field), error);
+          [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
+            return parse_whole_in(key, value, 0, INT_MAX, &(options->*field), error);
           },
           [name, field](const BackendOptions& options, const BackendOptions& defaults) {
             return options.*field == defaults.*field ? std::string{} : std::string(name) + "=" + std::to_string(options.*field);
@@ -615,8 +614,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
        }},
-      whole_opt("expert_cache_static", &BackendOptions::expert_cache_static, 100),  // a percentage
-      whole_opt("expert_cache_prior", &BackendOptions::expert_cache_prior),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
