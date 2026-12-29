@@ -4248,7 +4248,7 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (b.kind != FLYX_BLOCK_ATTN || b.attn.kv < 0 || b.attn.kv >= desc->n_states) continue;
-    // (a DSA layer's K/V stays on the device: state.cpp's qsa_shape)
+    // (a DSA layer's K/V stays on the device: kv_cache_rules.cpp's qsa_shape)
     if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_QSA && b.attn.group_size > 0 &&
         b.attn.token_budget > 0)
       qsa_kv[size_t(b.attn.kv)] = 1;

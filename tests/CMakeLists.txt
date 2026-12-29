@@ -503,6 +503,9 @@ flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)
+# Which K/V layers of a session leave pinned host memory for pageable: against every choice of the spread (pure CPU).
+flyx_add_unit_test(spill_split_test backends/cuda/runtime/spill_split_test.cpp)
+flyx_register_test(spill_split spill_split_test)
 # Where a paged weight's bytes are once a plan binds it: resident, host, the pool's high zone (a decode-only part a
 # prefill leaves unread there, with no host copy), or refused as lost (pure CPU).
 flyx_add_unit_test(weight_home_test backends/cuda/runtime/paged/weight_home_test.cpp)

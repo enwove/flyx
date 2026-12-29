@@ -739,7 +739,7 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
   const bool exact = backend != "cuda";
   const auto rounded = exact ? nullptr : load(set, options(set, backend, fused, Mode::kMtpRounded));
   // A context past 8 of mtp_window's windows (256 positions, windows of 16): the MTP layer's DSA attention keeps its
-  // cache whole (state.cpp mtp_part), its selection reading any position, so its rounds are the default load's.
+  // cache whole (kv_cache_rules.h mtp_part), its selection reading any position, so its rounds are the default load's.
   std::unique_ptr<Engine> windowed;
   if (!exact) {
     EngineOptions o = options(set, backend, fused, Mode::kMtp);

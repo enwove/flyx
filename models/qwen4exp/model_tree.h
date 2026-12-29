@@ -8,7 +8,7 @@
 //
 // Where each attention visit's K/V lives is the bound session's K/V geometry (ManifestRequest::kv_geometry: its caches'
 // kv_cap, rows_cap and wide_rows, and each target cache's home as the backend placed it), read per target cache: the
-// ABI 90 cache ordinal (flyx_seq_layout's per-cache arrays, CUDA alloc_state's target_ord_of), the place of the layer's
+// ABI 90 cache ordinal (flyx_seq_layout's per-cache arrays, CUDA KvTierPlan::target_ord), the place of the layer's
 // K/V state among the description's non-draft K/V states, never the mixer's place (GDN layers count there).  One
 // session may mix homes.  A paged cache's K/V is two kv_exact objects of kv_cap slots; the session's own arena (a
 // session that does not own the paged K/V) and a hosted QSA cache are no object.  A missing geometry, one of another
@@ -69,7 +69,7 @@ struct TrunkLayer {
   int index_heads = 0, index_dim = 0, index_group = 0, index_budget = 0, index_state = -1;
   int mixer_in = 0;  // rows of the mixer's input projections (q|k|v, or qkv|z|b|a)
   // The mixer's place among the description's mixers in block order (ATTN or REL_ATTN on a non-draft K/V, GDN): the
-  // visit a paged K/V plane is bound to (CUDA alloc_state's kv_visit).  -1 when the block is not counted.
+  // visit a paged K/V plane is bound to (CUDA target_kv_visits).  -1 when the block is not counted.
   int mixer_ordinal = -1;
   // GDN.
   int gdn_nk = 0, gdn_nv = 0, gdn_dk = 0, gdn_dv = 0, gdn_conv = 0, gdn_state = -1;
