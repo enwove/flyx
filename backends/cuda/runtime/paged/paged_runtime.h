@@ -329,7 +329,7 @@ class PagedRuntime {
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
-  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t, const StayingWeights*);
+  friend class PlanTranslator;
   friend class PhaseSwitch;
   bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
                               bool allow_expert_gather);
