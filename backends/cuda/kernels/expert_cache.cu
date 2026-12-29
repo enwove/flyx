@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
-#include "backends/cuda/kernels/common/launch.h"
+#include "flyx/cold_split.h"
 
 namespace flyx::cuda {
 namespace {
@@ -31,20 +31,21 @@ struct Parts {
 __device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
                                              int pairs, uint32_t* miss, int misses) {
   __shared__ int s_id[kHybridPublishPairs], s_rows[kHybridPublishPairs];  // rows: 0 where the pair is no candidate
-  __shared__ int s_take;
+  __shared__ int s_take, s_jobs[kHybridMaxJobs];
+  const bool automatic = split.policy.gpu_read_ns != 0;
   static_assert(kHybridPublishPairs <= kPlanThreads);
   const int p = threadIdx.x;
   for (int e = p; e < t.experts; e += kPlanThreads) split.handed[e] = 0;
   if (p == 0) {
     // A round can miss more experts than the last entry of the hybrid workers' take table.
-    int take = min(kHybridMaxJobs, (misses * split.share_milli + 500) / 1000);
+    int take = min(kHybridMaxJobs, automatic ? max(0, misses - 1) : (misses * split.share_milli + 500) / 1000);
     // The ticket is in host memory. Read it only when there is CPU work.
     if (take > 0 && (split.box->ticket & ~kHybridRefused) != split.visit->gen) take = 0;
     s_take = take;
   }
   if (p < pairs) s_id[p] = ids[p];
   __syncthreads();
-  const int take = s_take;
+  int take = s_take;
   if (!take) return;
   int rows = 0;
   if (p < pairs) {
@@ -61,14 +62,22 @@ __device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const E
     s_rows[p] = rows;
   }
   __syncthreads();
+  int rank = take;
   if (rows) {
-    int rank = 0;
+    rank = 0;
     for (int q = 0; q < pairs; ++q) rank += s_rows[q] && (s_rows[q] < rows || (s_rows[q] == rows && q < p));
-    if (rank < take) {
-      const int e = s_id[p];
-      split.handed[e] = 1;
-      atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
-    }
+    if (automatic && rank < take) s_jobs[rank] = rows;
+  }
+  if (automatic) {
+    const int jobs = __syncthreads_count(rank < take);
+    if (p == 0) s_take = cold_split::choose_cache(split.policy, split.rows, misses, s_jobs, jobs);
+    __syncthreads();
+    take = s_take;
+  }
+  if (rank < take) {
+    const int e = s_id[p];
+    split.handed[e] = 1;
+    atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
   }
   __syncthreads();
 }

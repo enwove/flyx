@@ -10,6 +10,7 @@
 #include "core/plan/prefill_pricer.h"
 #include "core/plan/request_walk.h"
 #include "core/plan/walk_projection.h"
+#include "flyx/cold_split.h"
 
 #include <algorithm>
 #include <cstring>
@@ -634,6 +635,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
     ckey.speeds_valid = sp.valid();
     ckey.cpu_backend = sp.is_cpu_backend;
     ckey.cpu_cold_bit_exact = sp.cpu_cold_bit_exact_with_gpu;
+    ckey.cache_split_measured = sp.cache_split_measured;
     ckey.cold_worker_threads = sp.cold_worker_threads;
     ckey.speeds_version = req.speeds ? sp.version : 0;
     ckey.speeds_vmm_granule = sp_vmm.granule_bytes;

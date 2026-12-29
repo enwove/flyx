@@ -41,7 +41,7 @@ void detach_cpu_session(flyx_bmodel* m, const flyx_seq* sequence) {
 }
 
 void report_split_misses(flyx_seq* s) {
-  if (!s || !s->m || !s->m->verbose || !s->own.hybrid_box || !s->own.hybrid_visit || !paged::cache_split_asked(s->m))
+  if (!s || !s->m || !s->m->verbose || !s->own.hybrid_box || !s->own.hybrid_visit || !s->m->paged_cache_split_decode)
     return;
   HybridVisit v{};
   CK(cudaStreamSynchronize(s->st));

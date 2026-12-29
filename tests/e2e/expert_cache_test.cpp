@@ -45,7 +45,10 @@ struct Model {
   bool mtp;     // it has an MTP layer
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
-  bool loop_bits = true;  // the per-group loop (moe_tables=0) gives the table kernels' bits
+  bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
+  // Its MoE blocks run on latent rows: a cache's copies beside the block's projections, and with expert_hybrid=1 part
+  // of the cache's misses the CPU's (expert_cache_cpu_share).
+  bool latent = false;
   // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
   // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
   // they did.
@@ -58,7 +61,8 @@ long routed_ahead(const std::string& log) { return test::reported_before(log, " 
 
 // Whether a case's rounds leave the CPU part of their cache's misses.
 bool splits(const Model& m, const std::string& backend_options) {
-  return m.latent && backend_options.find("expert_hybrid=1") != std::string::npos;
+  return m.latent && backend_options.find("expert_hybrid=1") != std::string::npos &&
+         backend_options.find("expert_cache_cpu_share=0") == std::string::npos;
 }
 bool answers_late(const std::string& backend_options) {
   return backend_options.find("expert_hybrid_wait_us=0") != std::string::npos;
@@ -70,15 +74,21 @@ bool answers_late(const std::string& backend_options) {
 struct RoundsLog {
   RoundsLog(const Model& m, const std::string& backend_options, const char* part)
       : ahead(m.routes_ahead), split(splits(m, backend_options)), late(answers_late(backend_options)),
-        all_misses(split && backend_options.find("expert_cache_cpu_share=1000") != std::string::npos) {
+        all_misses(split && backend_options.find("expert_cache_cpu_share=1000") != std::string::npos),
+        gpu_only(m.latent && (backend_options == "expert_hybrid=0" || backend_options == "expert_path=mapped" ||
+                              backend_options == "expert_hybrid=1,expert_cache_cpu_share=0")) {
     if (reported())
       log = std::make_unique<StderrCapture>(std::filesystem::temp_directory_path() /
                                             ("expert_cache_test_rounds_" + m.name + "_" + part + ".log"));
   }
-  bool reported() const { return ahead || split; }
+  bool reported() const { return ahead || split || gpu_only; }
   void check_ran(const std::string& what) {
     if (!reported()) return;
     const std::string said = log->finish();
+    if (gpu_only)
+      check(said.find("experts taken by the CPU") == std::string::npos &&
+                said.find("automatic CPU split of cache misses") == std::string::npos,
+            what + ": GPU-only override");
     if (ahead) {
       const long n = routed_ahead(said);
       check(n > 0, what + ": its rounds routed their latent experts ahead of the mixer (" + std::to_string(n) +
@@ -94,7 +104,7 @@ struct RoundsLog {
                 " late or refused), the link " + std::to_string(copied));
     }
   }
-  bool ahead, split, late, all_misses;
+  bool ahead, split, late, all_misses, gpu_only;
   std::unique_ptr<StderrCapture> log;
 };
 
@@ -522,6 +532,9 @@ void model_cases(const Model& m, const char* only) {
   if (only) cases = {{only, Case::kEither}};
   else if (m.routes_ahead) cases.erase(cases.begin() + 5, cases.end());  // plain, graphs=0, fusion=0 and pdl
   if (!only && m.latent) {
+    cases.push_back({"expert_hybrid=0", Case::kCache});
+    cases.push_back({"expert_path=mapped", Case::kCache});
+    cases.push_back({"expert_hybrid=1,expert_cache_cpu_share=0", Case::kCache});
     // The CPU computes part of each layer's missing experts, or every one it may; answers no round waits for, which
     // the GPU computes itself (and the next visit leaves the CPU nothing where the last is still unanswered).
     for (const Case& c : {Case{"expert_hybrid=1", Case::kCache}, Case{"expert_hybrid=1,graphs=0", Case::kCache},
@@ -565,8 +578,9 @@ void model_cases(const Model& m, const char* only) {
     check(same_replies(got, want), what + ": the replies of every expert on the device");
     if (c.options.empty()) graphed(m, what, "");
     if (c.layers == Case::kCache)
-      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0,
-            what + ": rounds replaced experts (" + counted(s) + ")");
+      check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)) && s.hits > 0 && s.route_reads > 0 &&
+                s.pinned == 0,
+            what + ": rounds served cache misses (" + counted(s) + ")");
     else if (c.layers == Case::kNone)
       check(s.layers == 0 && s.fills == 0 && s.route_reads == 0,
             what + ": no round replaced an expert (" + counted(s) + ")");
@@ -653,12 +667,12 @@ int main(int argc, char** argv) {
   try {
     const std::vector<Model> models = {
         {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, true, {}},  // 256 experts, 8 a token, blocks of 8 bits
-        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, true, false, false},  // 64, 4 a token, mma
-        {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true, true},
-        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true, true},
+        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, false, false},  // 64, 4 a token, mma
+        {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true},
+        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true},
         // Experts held as rows of bf16 that the CPU leaves to the GPU: GELU ones, and biased ones.
-        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, true, false},
-        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, true, false},
+        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, false},
+        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, false},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
          false, true, true},

@@ -1024,11 +1024,52 @@ void expert_cache_round(MoeRig& rig) {
   rig.req.work.allow_host_compute = true;
 }
 
-// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): at first every layer
-// gets the same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the
-// device holds already stay, whichever layers' they are; no layer computes its misses on the CPU; a layer the backend
-// does not name is planned as a fixed set; a layer whose host copies the GPU cannot read keeps the planner's own split,
-// and where no layer takes the cache the layout is the one without it.
+void test_cache_split_policy() {
+  const MoeShape sh = expert_cache_moe();
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.req.state.expert_cache = true;
+  rig.req.estimate_step_work = [&](const ResourceManifest& m, int s, int, int64_t ctx) {
+    auto w = estimate_manifest_step_work(m, s, ctx);
+    if (m.steps[size_t(s)].physical_layer >= 0) {
+      w.moe_top_k = sh.top_k;
+      w.moe_hidden = 2048;
+      w.moe_flops_per_route = 4.0 * 2048 * 1024;
+    }
+    return w;
+  };
+  auto& hw = rig.hw;
+  hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT |
+                                                 FLYX_COLD_CAP_GPU_MAPPED);
+  hw.cold_layer_caps.front() = FLYX_COLD_CAP_GPU_MAPPED;
+  hw.cold_worker_threads = 4;
+  hw.ddr_contention_curve = {{4, 19.0e6, 100.0e6}};
+  auto solve = [&] {
+    UnifiedPlanner planner;
+    const auto p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+    check(p.ok && p.host_compute_keys.empty(), "cache split: keep every object GPU-readable");
+    return p.walk_plan.cold_splits;
+  };
+  check(hw.plans_no_cpu_work() && !hw.cold_cpu_auto_eligible(1), "cache split: no direct CPU placement");
+  check(solve().empty(), "cache split: no assumed compute rate");
+  hw.cache_split_measured = true;
+  const auto policies = solve();
+  check(policies.size() == size_t(sh.layers) && !policies.front().gpu_read_ns &&
+            std::all_of(policies.begin() + 1, policies.end(), [](const auto& p) { return p.shared_cpu_ns > 0; }),
+        "cache split: policies only for exact cached layers");
+  rig.req.work.allow_host_compute = false;
+  check(solve().empty(), "cache split: hybrid disabled");
+  rig.req.work.allow_host_compute = true;
+  hw.ddr_contention_curve.clear();
+  check(solve().empty(), "cache split: no measured concurrent reads");
+}
+
+// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): every layer gets the
+// same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
+// already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
+// leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
+// read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
 void test_expert_cache_layout() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -3337,7 +3378,8 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_expert_cache_layout();
-  test_expert_cache_pinned_budget();
+  test_cache_split_policy();
+  test_expert_cache_slot_copies();
   test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();

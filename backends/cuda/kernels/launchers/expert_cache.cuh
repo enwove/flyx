@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
+#include "flyx/backend_types.h"
 
 namespace flyx::cuda {
 
@@ -107,6 +108,8 @@ struct ExpertCacheSplit {
   HybridVisit* visit = nullptr;
   uint8_t* handed = nullptr;
   int share_milli = 0;
+  flyx_cold_split policy{};  // nonzero gpu_read_ns replaces the fixed share with a price per routed histogram
+  int rows = 0;
 };
 void expert_cache_plan_split(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids, int pairs,
                              cudaStream_t st);

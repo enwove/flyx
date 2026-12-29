@@ -492,7 +492,7 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
 // these layers' cold experts stay the GPU's in every plan.  Adds what they need of the scratch as that does.
 bool cache_split_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch,
                      int* max_K, int* max_N);
-// Whether the options ask for that split (expert_hybrid with expert_cache_cpu_share, and copies beside the rounds),
+// Whether the options allow that split (automatic or explicit hybrid, with copies beside the rounds),
 // and whether layer `li`'s rounds then make it: never the drafter's own layer.
 bool cache_split_asked(const flyx_bmodel* m);
 bool layer_splits_misses(const flyx_bmodel* m, const PagedWeightsState& st, size_t li);

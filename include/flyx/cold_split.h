@@ -62,6 +62,31 @@ FLYX_SPLIT_HD inline int choose(const flyx_cold_split& p, int rows, int hot, int
   }
   return winner;
 }
+
+// The cache starts copying before CPU work is published. Count only those copies as overlap,
+// never the later GEMMs. Even at the GPU's solo rate the remaining fills must hide the CPU's
+// wake, shared reads, routed arithmetic and return. A lone miss therefore always warms the cache.
+// A null histogram prices the best case for decode, one pair for each distinct missing expert.
+FLYX_SPLIT_HD inline int choose_cache(flyx_cold_split p, int rows, int misses, const int* job_rows, int limit) {
+  if (!p.gpu_read_ns || !p.cpu_read_ns || !p.cpu_route_ns || !p.shared_cpu_ns || !p.shared_gpu_ns || rows <= 0)
+    return 0;
+  p.gpu_route_ns = 0;
+  int winner = 0, pairs = 0;
+  uint64_t best = uint64_t(misses) * p.gpu_read_ns;
+  for (int k = 1; k <= limit && k < misses; ++k) {
+    pairs += job_rows ? job_rows[k - 1] : 1;
+    const int inputs = pairs < rows ? pairs : rows;
+    const uint64_t cpu = uint64_t(p.wake_ns) + p.serial_ns + uint64_t(inputs) * p.row_transfer_ns +
+                         longer(uint64_t(k) * p.shared_cpu_ns, uint64_t(pairs) * p.cpu_route_ns);
+    if (cpu > uint64_t(misses - k) * p.gpu_read_ns) break;
+    const uint64_t t = cost(p, rows, 0, 0, misses, pairs, k, pairs);
+    if (t < best) {
+      best = t;
+      winner = k;
+    }
+  }
+  return winner;
+}
 #undef FLYX_SPLIT_HD
 
 }  // namespace flyx::cold_split

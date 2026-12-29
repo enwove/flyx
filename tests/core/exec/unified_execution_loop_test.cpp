@@ -1532,6 +1532,7 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   if (g_mock_probe->plan_facts_ret != 0) return g_mock_probe->plan_facts_ret;
   *out = {};
   out->cpu_gpu_order = g_mock_probe->pf_cpu_gpu_order;
+  out->cold_worker_threads = 8;
   out->exact_situ = g_mock_probe->pf_exact_situ;
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
@@ -1694,11 +1695,16 @@ void test_p1_single_probe_audit() {
   {
     const auto sp_both = probe_hardware(req);
     CHECK(sp_both.cpu_cold_bit_exact_with_gpu);
+    CHECK(sp_both.cache_split_measured);
+    st.pf_link_mapped = 0.0;
+    CHECK(!probe_hardware(req).cache_split_measured);
+    st.pf_link_mapped = 53.0e9;
   }
   st.pf_exact_situ = 0;
   {
     const auto sp_order_only = probe_hardware(req);
     CHECK(!sp_order_only.cpu_cold_bit_exact_with_gpu);
+    CHECK(!sp_order_only.cache_split_measured);
   }
   st.pf_cpu_gpu_order = 0;
   st.pf_exact_situ = 1;

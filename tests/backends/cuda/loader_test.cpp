@@ -36,7 +36,6 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
-#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -5887,6 +5886,19 @@ void env_aliases() {
     std::string err;
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
   }
+  // Only automatic placement with no explicit share may price a cache handoff.
+  for (const auto& [text, want] : {std::pair{"expert_path=auto", true}, std::pair{"expert_path=mapped", false},
+                                   std::pair{"expert_path=hybrid", false}, std::pair{"expert_hybrid=0", false},
+                                   std::pair{"expert_hybrid=1", false}, std::pair{"expert_hybrid=2", false},
+                                   std::pair{"expert_cache_cpu_share=0", false},
+                                   std::pair{"expert_cache_cpu_share=500", false},
+                                   std::pair{"expert_cache_mb=0", false}, std::pair{"moe_tables=0", false}}) {
+    BackendOptions o;
+    std::string err;
+    require(parse_options(text, &o, &err), text);
+    const flyx_bmodel m(o);
+    require(paged::cache_split_auto(&m) == want, text);
+  }
   // expert_cache_cpu_share: thousandths.
   for (const auto& [text, want] : {std::pair{"expert_cache_cpu_share=0", 0}, std::pair{"expert_cache_cpu_share=1000", 1000},
                                    std::pair{"expert_cache_cpu_share=1001", -1},
@@ -7032,6 +7044,11 @@ void nvfp4_experts_and_rates_keys() {
             "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
     require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
             "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
+    const auto mx = expert_path_rates_key_for_test(pool64, 256, 512);
+    require(mx && mx != expert_path_rates_key_for_test(pool64, 256) &&
+                mx != expert_path_rates_key_for_test(pool64, 256, 768) &&
+                mx != expert_path_rates_key_for_test(pool64, 512, 256),
+            "MXFP4 cache worker rates are separate from NVFP4 and keyed on both projections");
   }
 }
 

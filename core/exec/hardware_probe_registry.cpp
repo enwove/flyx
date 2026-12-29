@@ -292,8 +292,158 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req) {
   if (!probed_stage) out.stage_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.5;
   if (!(out.decode_copy_bytes_per_ms > 0.0)) out.decode_copy_bytes_per_ms = out.stage_bytes_per_ms;
 
-  read_backend_facts(*req.api, req.bmodel, &out);
-  if (!(out.host_read_bytes_per_ms > 0.0)) out.host_read_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.95;
+  StaticHardwareProfileV4 static_hw{};
+  const bool cache_hit = load_static_hw_profile_v4(cache_path, &static_hw);
+  if (cached) *cached = cache_hit;
+  if (cache_hit) {
+    out.pcie_h2d_bytes_per_ms = static_hw.pcie_h2d_bytes_per_ms;
+    out.pcie_d2h_bytes_per_ms = static_hw.pcie_d2h_bytes_per_ms;
+    out.gpu_hbm_bytes_per_ms = static_hw.gpu_hbm_bytes_per_ms;
+    out.stage_bytes_per_ms = static_hw.stage_bytes_per_ms;
+    out.decode_copy_bytes_per_ms = static_hw.decode_copy_bytes_per_ms;
+    out.host_pin_alloc_bytes_per_ms = static_hw.host_pin_alloc_bytes_per_ms;
+    probed_h2d = probed_d2h = probed_hbm = probed_stage = true;  // an earlier load's measurement of this machine
+  } else {
+    // Pinned H2D & D2H ceiling once (32 MiB x 3 reps).
+    if (req.api->startup_measure_pcie) {
+      constexpr uint64_t kPcieBytes = 32ull << 20;
+      flyx_startup_point_result pm{};
+      if (req.api->startup_measure_pcie(/*direction=h2d*/ 0, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out.pcie_h2d_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+        probed_h2d = true;
+      }
+      pm = {};
+      if (req.api->startup_measure_pcie(/*direction=d2h*/ 1, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out.pcie_d2h_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+        probed_d2h = true;
+      }
+
+      // The device's memory rate from one D2D copy (reads one buffer, writes the other), sized by hbm_probe_bytes past
+      // any last-level cache.  No ceiling: a reading the event timer resolves is the rate.
+      const uint64_t hbm_bytes = hbm_probe_bytes(dev, have_dev);
+      pm = {};
+      if (hbm_bytes > 0 &&
+          req.api->startup_measure_pcie(/*direction=d2d*/ 2, /*pinned=*/1, hbm_bytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms >= kHbmProbeResolvedLaunches * out.gpu_launch_overhead_ms) {
+        out.gpu_hbm_bytes_per_ms = std::max(2.0 * double(hbm_bytes) / pm.min_ms, kHbmFloorBytesPerMs);
+        probed_hbm = true;
+      }
+    }
+    if (!(out.pcie_h2d_bytes_per_ms > 0.0) && req.api->link_rate) {
+      double lr = 0.0;
+      if (req.api->link_rate(&lr) == 0 && lr > 0.0) {
+        out.pcie_h2d_bytes_per_ms = lr;
+        probed_h2d = true;
+      }
+    }
+    if (!(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = 24.0e6;
+    if (!(out.pcie_d2h_bytes_per_ms > 0.0)) out.pcie_d2h_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.9;
+
+    // 1-thread staging (scaled by 2/3 under concurrent DMA) and MT copy-back once.
+    const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
+    // The same two pinned buffers time pinned allocation: the second (the driver warm) first, else the first.
+    double alloc_free_solo_ms = 0.0, alloc_free_mt_ms = 0.0;
+    const double solo_stage = measure_cpu_stage_rate(req.api, 1, &alloc_free_solo_ms);
+    out.stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
+    probed_stage = solo_stage > 0.0;
+    out.decode_copy_bytes_per_ms = measure_cpu_stage_rate(req.api, mt_threads, &alloc_free_mt_ms);
+    const double alloc_free_ms = alloc_free_mt_ms > 0.0 ? alloc_free_mt_ms : alloc_free_solo_ms;
+    out.host_pin_alloc_bytes_per_ms = (alloc_free_ms > 0.0) ? double(kStageProbeBytes) / alloc_free_ms : 0.0;
+    if (!(out.stage_bytes_per_ms > 0.0)) out.stage_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.5;
+    if (!(out.decode_copy_bytes_per_ms > 0.0)) out.decode_copy_bytes_per_ms = out.stage_bytes_per_ms;
+
+    if (!cache_path.empty() && solo_stage > 0.0 && out.gpu_hbm_bytes_per_ms > 0.0) {
+      save_static_hw_profile_v4(cache_path, {out.pcie_h2d_bytes_per_ms, out.pcie_d2h_bytes_per_ms,
+                                             out.gpu_hbm_bytes_per_ms, out.stage_bytes_per_ms,
+                                             out.decode_copy_bytes_per_ms, out.host_pin_alloc_bytes_per_ms});
+    }
+  }
+
+  // Mapped host_read, active-rounds CPU cold BW + FLOP/s, gather break-even, and shared DDR contention envelope from
+  // the backend in one single ABI query (0 duplicate micro-benches).
+  if (req.api->plan_facts && req.bmodel) {
+    flyx_plan_facts pf{};
+    if (req.api->plan_facts(req.bmodel, &pf) == 0) {
+      // Mapped zero-copy read rate: one canonical value written to both host_read_bytes_per_ms and
+      // pcie_mapped_bytes_per_ms.  Prefer the calibrated PCIe mapped probe (link_mapped, preserved without an
+      // artificial 0.95*link floor so slow mapped reads are never hidden), else unmeasured fallback at 0.95 * link (or
+      // 0.95 * pcie_h2d below).  The dense layers' in-place read is its own rate (host_read_measured: the round GEMV's
+      // many rows over mapped pages at once, not one coalesced stream).
+      if (pf.host_read_measured > 0.0) out.dense_host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
+      double mapped_bpms = 0.0;
+      if (pf.link_mapped > 0.0) {
+        mapped_bpms = pf.link_mapped / 1000.0;
+        probed_host_read = true;
+      } else if (pf.link > 0.0) {
+        mapped_bpms = (pf.link * 0.95) / 1000.0;
+      }
+      if (mapped_bpms > 0.0) {
+        out.host_read_bytes_per_ms = mapped_bpms;
+        out.pcie_mapped_bytes_per_ms = mapped_bpms;
+      }
+
+      // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
+      // never std::max across other rounds' kernels!
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 2) ? pf.rounds : -1;
+      // Gate 4 (docs/design/numerics.md): backend sets pf.cpu_gpu_order=true only when every MoE layer's CPU
+      // split-plane kernel matches GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP), paired with exact SiTU/SwiGLU.
+      out.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order && pf.exact_situ);
+      const double active_hyb_dot = (rounds_idx >= 0) ? pf.hybrid_dot[rounds_idx] : 0.0;
+      const double active_cpu_flops = (rounds_idx >= 0) ? pf.cpu_cold_flops[rounds_idx] : 0.0;
+      const double all_cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);
+      probed_cpu_cold = active_hyb_dot > 0.0 || all_cpu_dot > 0.0;
+      if (active_hyb_dot > 0.0) {
+        out.cpu_cold_bytes_per_ms = active_hyb_dot / 1000.0;
+      } else if (all_cpu_dot > 0.0) {
+        const double thread_scale =
+            (pf.hybrid_threads > 0 && pf.cpu_threads > pf.hybrid_threads)
+                ? std::clamp(std::sqrt(double(pf.hybrid_threads) / double(pf.cpu_threads)), 0.5, 1.0)
+                : 1.0;
+        out.cpu_cold_bytes_per_ms = (all_cpu_dot / 1000.0) * thread_scale;
+      }
+      if (active_cpu_flops > 0.0) {
+        out.cpu_cold_flops_per_ms = active_cpu_flops / 1000.0;
+      }
+      out.dense_cpu_widths = plan::dense_cpu_widths_of(pf);
+      out.dense_cpu_repack_bytes_per_ms = std::max(0.0, pf.dense_cpu_repack / 1000.0);
+      if (pf.gather_overhead_ms > 0.0) out.gather_overhead_ms = pf.gather_overhead_ms;
+      if (pf.gather_save_per_cold_ms > 0.0) out.gather_save_per_cold_ms = pf.gather_save_per_cold_ms;
+      out.cold_worker_threads = pf.cold_worker_threads;
+      // A fallback bandwidth can price a plan but cannot justify starting CPU work on a cache miss.
+      out.cache_split_measured = out.cpu_cold_bit_exact_with_gpu && pf.link_mapped > 0.0 &&
+                                 active_hyb_dot > 0.0 && active_cpu_flops > 0.0 && pf.cold_worker_threads > 0;
+      if (pf.n_ddr > 0) {
+        const int n = std::min<int>(pf.n_ddr, FLYX_MAX_DDR_POINTS);
+        out.ddr_contention_curve.reserve(size_t(n));
+        double max_ddr_cpu_read = 0.0;
+        for (int i = 0; i < n; ++i) {
+          if (pf.ddr[i].gpu_read > 0.0 || pf.ddr[i].cpu_read > 0.0) {
+            const double gpu_bpms = pf.ddr[i].gpu_read / 1000.0;
+            const double cpu_bpms = pf.ddr[i].cpu_read / 1000.0;
+            out.ddr_contention_curve.push_back({pf.ddr[i].cpu_threads, gpu_bpms, cpu_bpms});
+            if (pf.ddr[i].cpu_threads > 0 && cpu_bpms > max_ddr_cpu_read) {
+              max_ddr_cpu_read = cpu_bpms;
+            }
+          }
+        }
+        // Cap solo hybrid_dot by the measured concurrent DDR streaming ceiling so large L3 caches (e.g. 96 MiB
+        // 3D V-Cache) or solo-CPU runs cannot overstate real DRAM streaming bandwidth during concurrent GPU execution.
+        if (max_ddr_cpu_read > 0.0 && out.cpu_cold_bytes_per_ms > max_ddr_cpu_read) {
+          out.cpu_cold_bytes_per_ms = max_ddr_cpu_read;
+        }
+      }
+      if (pf.link > 0.0 && !(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = pf.link / 1000.0;
+    }
+  }
+  if (!(out.host_read_bytes_per_ms > 0.0)) {
+    const double fallback_mapped = out.pcie_h2d_bytes_per_ms * 0.95;
+    out.host_read_bytes_per_ms = fallback_mapped;
+    out.pcie_mapped_bytes_per_ms = fallback_mapped;
+  } else if (!(out.pcie_mapped_bytes_per_ms > 0.0)) {
+    out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+  }
   if (!(out.cpu_cold_bytes_per_ms > 0.0)) out.cpu_cold_bytes_per_ms = out.decode_copy_bytes_per_ms * 0.65;
   // Conservative arithmetic-intensity fallback for CPU FLOP/ms when backend did not supply multi-row FLOP probe.
   if (!(out.cpu_cold_flops_per_ms > 0.0)) out.cpu_cold_flops_per_ms = out.cpu_cold_bytes_per_ms * 4.0;

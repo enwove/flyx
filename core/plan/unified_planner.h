@@ -617,6 +617,7 @@ class UnifiedPlanner {
     bool speeds_valid = false;
     bool cpu_backend = false;
     bool cpu_cold_bit_exact = false;
+    bool cache_split_measured = false;
     int cold_worker_threads = 0;
     uint64_t speeds_version = 0;
     std::array<int32_t, kRateCount> rates{};

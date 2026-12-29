@@ -175,7 +175,7 @@ path's NVFP4 dot in ggml's order, the hybrid's fast NVFP4 gate|up under the q8 r
 and on the CPU, under either `moe_situ`: `limit tanh(v / limit)` with that header's `tanh`, then the square; a v at or
 below 0 gives +0 and a NaN stays one.
 
-**Gateless MXFP4 experts on the CPU.** With `expert_hybrid` set to 1 or 2, a latent layer can send some of its
+**Gateless MXFP4 experts on the CPU.** With automatic placement or `expert_hybrid` set to 1 or 2, a latent layer can send some of its
 [decode cache misses](weight-offload.md#decode-expert-cache) to `HybridPool` (`cold_split_q8_project`, `cold_relu2`).
 The workers do the operations of a round's kernels (`k_moe_blocks_q8_dp4a`, or for rounds of more than 16 rows the
 tensor core and wide tiles, which sum alike; then `k_swiglu_moe_q8`'s relu2) in their order, so the results are theirs

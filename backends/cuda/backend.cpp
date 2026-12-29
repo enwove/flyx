@@ -607,7 +607,15 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_gather", &BackendOptions::expert_gather),
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
       flag_opt("pass_gather", &BackendOptions::pass_gather),
-      flag_opt("expert_cache", &BackendOptions::expert_cache),
+      {"expert_cache_mb",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (val == "auto" || val == "-1") return o->expert_cache_mb = -1, true;
+         return parse_whole_val(key, val, &o->expert_cache_mb, err);
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
+       }},
+      whole_opt("expert_cache_cpu_share", &BackendOptions::expert_cache_cpu_share, 1000),  // thousandths
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -2215,7 +2223,8 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
       drain_model_weight_streams(m);
     }
     try {
-      paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->n_cold_splits, "place_weights");
+      paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->cold_splits,
+                                      layout->n_cold_splits, "place_weights");
     } catch (const std::exception& e) {
       return fail_exception(e, "place_weights: ");
     }
@@ -2302,7 +2311,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     if (m->batch) m->batch->drain_seq_sides();
     try {
-      paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
+      paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->cold_splits, plan->n_cold_splits, op);
     } catch (const std::exception& e) {
       const int rc = fail_exception(e, std::string(op) + ": ");
       return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;

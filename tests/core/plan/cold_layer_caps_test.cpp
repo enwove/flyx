@@ -266,6 +266,17 @@ void test_routed_split() {
   auto missing = p;
   missing.shared_gpu_ns = 0;
   check(cold_split::choose(missing, 1, 0, 0, 8, 8, spread, 8) == 0, "no speculative concurrency without a sample");
+  check(cold_split::choose_cache(p, 1, 8, spread, 8) == 3, "cache: hide three CPU experts behind five copies");
+  check(cold_split::choose_cache(p, 1, 8, nullptr, 8) == 3, "cache: planner's distinct misses match one row");
+  check(cold_split::choose_cache(p, 1, 1, spread, 1) == 0, "cache: fill the only miss");
+  check(cold_split::choose_cache(p, 4, 4, heavy, 4) == 0, "cache: repeated routes outlast the fills");
+  check(cold_split::choose_cache(p, 4, 4, skewed, 4) == 1, "cache: hand off only a light prefix");
+  check(cold_split::choose_cache(missing, 1, 8, spread, 8) == 0, "cache: no shared DDR rate");
+  missing = p;
+  missing.cpu_route_ns = 0;
+  check(cold_split::choose_cache(missing, 1, 8, spread, 8) == 0, "cache: unmeasured arithmetic");
+  missing.cpu_route_ns = 1000;
+  check(cold_split::choose_cache(missing, 1, 8, spread, 8) == 0, "cache: slow CPU");
   HardwareSpeeds sp = cpu_favoured_speeds();
   sp.cold_worker_threads = 4;
   sp.ddr_contention_curve = {{1, 1e6, 25e6}, {4, 1.5e6, 40e6}};

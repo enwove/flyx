@@ -282,6 +282,52 @@ double measure_exact(const uint8_t* plane, size_t plane_bytes, int threads, CpuI
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
+// A cold MXFP4 expert reads two equally large planes of weights. Time the actual tiled worker
+// calls in each direction, including the intermediate activation, with signed up inputs and
+// nonnegative down inputs. A single-row stream measures DRAM, an eight-row tile the compute rate.
+double measure_mxfp4(uint8_t* plane, size_t bytes, int threads, CpuIsa isa, int K, int I, int rows) {
+  constexpr int tile = 32, batch = 8;
+  auto seconds_per_weight = [&](int width, bool up) {
+    const size_t payload = size_t(width) / 2, scale = size_t(width) / 16;
+    const size_t tiles = bytes / (tile * (payload + scale));
+    const size_t work = rows == 1 ? tiles : 128;
+    if (!tiles) return 0.0;
+    uint8_t* scales = plane + tiles * tile * payload;
+    // Random scale bits can be NaNs or denormals. Use a finite power of two for every group.
+    const uint16_t unit = 0x3f00;
+    for (size_t j = 0; j < tiles * tile * scale; j += 2) std::memcpy(scales + j, &unit, 2);
+    std::vector<float> input(width);
+    std::vector<ColdQ8> x(size_t(rows) * (width / 32));
+    const ColdQ8* in[batch];
+    int out_rows[batch];
+    for (int i = 0; i < rows; ++i) {
+      for (int k = 0; k < width; ++k) input[k] = float((k + i) % 13 - (up ? 6 : 0)) / 16.f;
+      ColdQ8* q = x.data() + size_t(i) * (width / 32);
+      prepare_cold_q8(input.data(), q, width, isa);
+      in[i] = q;
+      out_rows[i] = i;
+    }
+    const double t = best_pass(threads, work, [&](size_t first, size_t last) {
+      float out[tile * batch], act[tile * batch];
+      ColdQ8 q[batch];
+      for (size_t j = first; j < last; ++j) {
+        const size_t b = (rows == 1 ? j : first % tiles) * tile;
+        cold_split_q8_project(FLYX_DT_GGML_MXFP4, plane + b * payload, payload, scales + b * scale, scale, 0, tile,
+                              width, in, out_rows, rows, 1.f, out, tile, isa);
+        if (up) {
+          cold_relu2(out, rows * tile, 1.f, act, isa);
+          prepare_cold_q8(act, q, rows * tile, isa);
+        }
+      }
+    });
+    return t / (double(work) * tile * width);
+  };
+  const double up = seconds_per_weight(K, true), down = seconds_per_weight(I, false);
+  if (!(up > 0 && down > 0)) return 0;
+  const double per_weight = (up + down) * 0.5;
+  return (rows == 1 ? 18.0 / 32 : 2.0 * rows) / per_weight / 1e9;
+}
+
 // Solo GPU mapped-page read rate (`link_mapped`, GB/s) over mapped host memory.
 double measure_link_mapped() {
   double best = 0;
@@ -418,13 +464,14 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the path rates depend on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
-std::string path_rates_machine(const BackendOptions& o, int K) {
+// What the rates cache depends on: hardware, driver, thread counts, ISA limits and both projection widths.
+std::string path_rates_machine(const BackendOptions& o, int K, int inter) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
   char part[128];
   std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|K%d", cpu_path_threads(o), effective_hybrid_threads(o),
                 o.expert_simd, int(o.expert_cpu_kernels), int(hybrid_isa(o)), K);
+  if (inter) return s + part + "|mxfp4-1-I" + std::to_string(inter);
   return s + part;
 }
 
@@ -463,8 +510,9 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
   return true;
 }
 
-// Sets `complete` where every rate was read (rates_complete_for).
-PathRates measure_rates(const BackendOptions& o, int K, bool* complete) {
+PathRates measure_rates(const BackendOptions& o, int K, int inter, bool* complete,
+                        std::optional<bool> known_can_map = std::nullopt) {
+  if (complete) *complete = false;
   PathRates r;
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
@@ -497,11 +545,18 @@ PathRates measure_rates(const BackendOptions& o, int K, bool* complete) {
   };
   const size_t plane_bytes = plane.size();
   safe_probe([&] {
-    r.cpu_ggml = measure_cpu_path(plane.data(), plane_bytes, r.cpu_threads, isa, o.expert_cpu_kernels, K);
+    r.cpu_ggml = measure_cpu_path(plane.data(), plane_bytes, r.cpu_threads, isa, o.expert_cpu_kernels, probe_k(K));
+    r.cpu_gpu = 0;
   });
   safe_probe([&] {
-    r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), K);
-    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), K);
+    const CpuIsa simd = hybrid_isa(o);
+    if (inter) {
+      r.exact_q8 = measure_mxfp4(plane.data(), plane_bytes, r.hybrid_threads, simd, K, inter, 1);
+      r.exact_q8_gflops = measure_mxfp4(plane.data(), plane_bytes, r.hybrid_threads, simd, K, inter, 8);
+    } else {
+      r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, simd, K);
+      r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, simd, K);
+    }
   });
   safe_probe([&] { r.link_mapped = measure_link_mapped(); });
   *complete = rates_complete_for(r, can_map);
@@ -525,14 +580,31 @@ void expert_path_probe_cap_error_for_test(int cuda_error) {
   g_probe_cap_error.store(cuda_error, std::memory_order_release);
 }
 
-uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k) {
-  const std::string machine = path_rates_machine(o, probe_k(expert_k));
+uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k, int inter) {
+  const std::string machine = path_rates_machine(o, inter ? expert_k : probe_k(expert_k), inter);
   return machine.empty() ? 0 : expert_path_key(machine);
 }
 
-PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k) {
-  const int K = probe_k(expert_k);
-  const std::string machine = path_rates_machine(o, K);
+PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k, int inter) {
+  static std::mutex mu;
+  static std::vector<std::pair<uint64_t, PathRates>> kept;
+  const auto valid = [](int n) { return n > 0 && n <= kColdSplitMaxK && n % 32 == 0; };
+  if (inter && (!valid(expert_k) || !valid(inter))) return {};
+  const int K = inter ? expert_k : probe_k(expert_k);
+  const std::string machine = path_rates_machine(o, K, inter);
+  if (machine.empty()) {
+    bool complete = false;
+    PathRates r = measure_rates(o, K, inter, &complete);
+    if (source) *source = "measured";
+    return r;
+  }
+  const uint64_t key = expert_path_key(machine);
+  std::lock_guard lock(mu);
+  for (const auto& [k, r] : kept)
+    if (k == key) {
+      if (source) *source = "kept";
+      return r;
+    }
   PathRates r;
   const auto measure = [&] {
     bool complete = false;
@@ -550,10 +622,16 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source, int ex
     best = interfaces::best_rates(machine_rate_readings(o.expert_path_cache, "expert-path", machine,
                                                         std::size(kKeptPathRates), measure, source));
   }
-  // An incomplete probe's rates serve this look alone, and only where no reading was kept.
-  for (size_t i = 0; i < best.size(); ++i) r.*kKeptPathRates[i] = best[i];
-  r.cpu_threads = cpu_path_threads(o);
-  r.hybrid_threads = effective_hybrid_threads(o);
+  bool complete = cached;
+  if (!cached) {
+    r = measure_rates(o, K, inter, &complete, can_map);
+    if (!file.empty() && complete) {
+      const std::string encoded = encode_path_rates(key, r);
+      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
+    }
+  }
+  if (source) *source = cached ? "cached" : "measured";
+  if (complete) kept.emplace_back(key, r);
   return r;
 }
 

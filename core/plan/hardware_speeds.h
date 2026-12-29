@@ -234,6 +234,7 @@ class HardwareSpeeds final {
   double dense_host_read_bytes_per_ms = 0.0;
   double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
   double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
+  bool cache_split_measured = false;        // Active rates measured for these cache misses, never generic fallback rates.
   // The dense MLP kernel the CPU runs, by round width (dense_cpu_widths_of); empty: unmeasured.
   std::vector<CpuWidthRate> dense_cpu_widths;
   // The bytes of an MLP's weights laid out for that kernel per ms when a layout puts it on the CPU

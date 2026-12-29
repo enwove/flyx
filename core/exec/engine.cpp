@@ -2416,10 +2416,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (unified_manifest_load_) {
-    // Paged plans choose CPU work per expert group, independently of the legacy open-time split.
-    if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
-        interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
-      open_text += ",expert_path=mapped,expert_hybrid=0";
+    // Leave omitted expert options unset. The planner can use measured CPU work on cache misses,
+    // while an explicit mapped path or expert_hybrid=0 must keep them on the GPU.
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
     if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
       open_text += ",qsa_rows_cap=0";

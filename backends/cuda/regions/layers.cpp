@@ -4861,7 +4861,7 @@ static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* m
   const int K = f.expert_in();
   auto ok = [&](const ExpertMat& g) {
     if (g.bf16_rows()) return moe_round_bf16(g, ps.rows, f.top_k, msc);
-    return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
+    return moe_round_q8(g, ps.rows, f.top_k, K, msc, ps.v.L);
   };
   if (!ok(f.gate_up)) return false;
   if (!f.separate_gate_up) return true;
@@ -4889,9 +4889,9 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
 
-// Rings the CPU for this visit (x: the experts' float32 inputs [rows][hidden]; ids: the gate|up GEMM's; copies:
+// Rings the CPU for this visit (x: the experts' float32 inputs [rows][K]; ids: the gate|up GEMM's; copies:
 // gather_plan's, or null) and returns the ids the GPU's gate|up GEMM takes, the CPU's pairs -1; with copies, also the
-// copy slots without the CPU's experts.
+// copy slots without the CPU's experts. A cache split takes all the experts selected by the plan.
 static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, const int* ids,
                               const int* copies, const int** gate_copies, bool with_down = false) {
   // SwiGLU or SiTU, or gateless experts whole: hybrid CPU workers support only these activations.
@@ -5052,8 +5052,9 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
 // gate|up (reading untouched gate|up inputs from box->x()/dx(), or bf16 experts' from x, hybrid_ring's) -> stage_q8
 // (none for bf16 experts, whose down reads the float32 activations) -> down on GPU when late.
 static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x) {
-  // SwiGLU or SiTU alone: start_hybrid takes no layer of another activation (mapped_experts.cpp)
-  if (!moe_act_base(f.act))
+  // A gateless expert's late up rows go to moe_act raw. Their Q8 staging applies squared ReLU.
+  const bool gateless = f.gateless();
+  if (!moe_act_base(f.act) && !gateless)
     throw std::logic_error("hybrid_land_down: an activation the hybrid's finish does not apply");
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
@@ -5061,7 +5062,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
   hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, ps.s->m->opt.expert_hybrid_wait_us, rv.L.st);
   const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
   const bool float_act = f.down.bf16_rows();
-  // Late-only gate|up + exact SiTU into moe_act using the round's untouched gate|up inputs.
+  // Late-only gate|up into moe_act using the round's untouched gate|up inputs.
   {
     const int dtype = hybrid_dtype(g);
     const HybridMailbox& box = *rv.b.hybrid_box;
@@ -5088,7 +5089,8 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     hybrid_finish(a, dtype, !gateless, pairs, rv.L.st);
   }
   if (!float_act)
-    hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st, moe_q8_mins(d));
+    hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st, moe_q8_mins(d),
+                         gateless, gateless ? moe_relu2_limit(f.act) : 0.f);
   {
     const int down_dtype = hybrid_dtype(d);
     HybridFinish a;
@@ -5643,8 +5645,10 @@ void MoeRun::route_experts(const float* r_rows) {
   if (cache_beside) {
     const bool splits = splits_misses();
     ExpertCacheSplit split;
-    if (splits)
-      split = {rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed, s->m->opt.expert_cache_cpu_share};
+    if (splits) {
+      const int share = s->m->opt.expert_cache_cpu_share;
+      split = {rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed, share < 0 ? 500 : share, f.paged_split, R};
+    }
     expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
                         s->gather_side.join, cache_first, s->gather_gate, splits ? &split : nullptr);
   }
@@ -6058,8 +6062,8 @@ void MoeRun::hybrid_experts() {
   bool activated = false;
   if (!f.separate_gate_up && bf16) {
     activated = fuse_act;
-    grouped = moe_bank_gate_up(x.in, Hx, gate, gpu_ids, R, K, I, Hx, f.act, fuse_act, gu_out, gu_ld, msc, L,
-                               /*q8_ready=*/false, nullptr, every, nullptr, nullptr, &gt_gu);
+    grouped = moe_bank_gate_up(x.in, Hx, gate, gpu_ids, R, K, I, Hx, f.act, fuse_act, gate_up_out(R, fuse_act),
+                               gu_ld, msc, L, /*q8_ready=*/false, nullptr, every, nullptr, nullptr, &gt_gu);
   } else if (!f.separate_gate_up) {
     activated = fuse_act;
     grouped = moe_bank_gate_up_grouped(x.in, Hx, gate, gt_gu, gpu_ids, R, K, I, Hx, f.act, fuse_act,
@@ -6103,7 +6107,7 @@ void MoeRun::hybrid_experts() {
 const int* MoeRun::hand_misses() {
   const Slice x = slice(0, R);
   moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  return hybrid_ring(ps, f, *msc, x.idx, nullptr, nullptr, /*with_down=*/true);
+  return hybrid_ring(ps, f, *msc, x.in, x.idx, nullptr, nullptr, /*with_down=*/true);
 }
 
 // The GPU's experts of such a round, then the CPU's down rows beside theirs, or those the GPU computes itself from the
@@ -6119,7 +6123,7 @@ void MoeRun::split_experts(const int* gpu_ids) {
   if (cache_first) CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));  // the down planes' copies (paged_experts)
   moe_bank_down_grouped(act, I, f.down, gt_dn, gpu_ids, x.w, R, K, Hx, I, x.out, Hx, /*accumulate=*/false, msc, L,
                         nullptr, grouped, {every, /*defer_reduce=*/true}, /*q8_ready=*/true);
-  hybrid_land_down(ps, f, *msc);
+  hybrid_land_down(ps, f, *msc, x.in);
   moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
 }
 
@@ -6372,7 +6376,7 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   // Else each on its own, sharing the staged inputs, and the grouped tasks from gate to up to down.
   MoeStaged staged = MoeStaged::none;
   const auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool is_up) {
-    float* half = rv.b.moe_gu + (is_up ? I : 0);
+    float* half = raw_rows(rows) + (is_up ? I : 0);
     if (sep_table(w, rows) || (has_table && w.bf16_rows())) {
       const bool q8_ready = staged_before() && moe_round_q8(w, rows, K, Hx, msc, L);
       a.grouped = moe_bank_gate_up(x.in, Hx, w, x.idx, rows, K, I, Hx, f.act, false, half, 2 * I, msc, L, q8_ready,
