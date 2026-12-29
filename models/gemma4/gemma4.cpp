@@ -163,7 +163,7 @@ Config read_gguf_config(const ModelFile& file) {
     c.moe_inter = m.count("expert_feed_forward_length");
   }
   c.layers = gguf_layers(m, layers, file.tensor("rope_freqs.weight"), "Gemma 4");
-  const std::vector<int> inter = per_layer(m, "feed_forward_length", layers, "Gemma 4");
+  const std::vector<int> inter = m.counts("feed_forward_length", layers, 1, kMaxWidth);
   for (int i = 0; i < layers; ++i) {
     Layer& l = c.layers[size_t(i)];
     l.inter = inter[size_t(i)];

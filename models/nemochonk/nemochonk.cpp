@@ -394,7 +394,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     if (c_.dense(i) || c_.moe(i)) {
       const int read_ffn = read_block(p + "hc_ffn_read.weight", p + "ffn_norm.weight", "");
       ffn = c_.moe(i) ? moe_block(p, /*mtp=*/false, /*from_side=*/true)
-                      : mlp_block(p + "ffn_up.weight", p + "ffn_down.weight", int(c_.ff[size_t(i)]), "");
+                      : mlp_block(p + "ffn_up.weight", p + "ffn_down.weight", c_.ff[size_t(i)], "");
       const int write_ffn = write_block(p + "hc_ffn_write.weight", p + "hc_ffn_mix.weight");
       if (c_.moe(i)) beside_experts(ffn, p, /*mtp=*/false);
       extras.insert(extras.end(), {read_ffn, write_ffn});
