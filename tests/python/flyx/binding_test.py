@@ -247,12 +247,17 @@ def check_workload_fields():
 
     lib.flyx_load.side_effect, lib.flyx_generate.side_effect, lib.flyx_score.side_effect = load, generate, score
     with patch.object(flyx, "_load_lib", return_value=lib):
+        with TestCase().assertRaisesRegex(flyx.FlyxError, "^workload must be auto, chat, agent or batch$"):
+            flyx.Engine("fixture", workload="chat\x00bad")
         flyx.Engine("fixture", workload="batch", first_output_weight=3).close()
         engine = flyx.Engine("fixture")
     assert seen == [(b"batch", 3.0), (None, None)], seen
     session = engine.session()
     messages = [{"role": "user", "content": "hi"}]
     seen.clear()
+    for weight in (True, False):
+        with TestCase().assertRaisesRegex(flyx.FlyxError, "^first_output_weight must be a number from 0 to 1e6$"):
+            session.generate(text="hello", first_output_weight=weight)
     session.generate(text="hello")
     session.generate(text="hello", on_text=lambda _text: None)
     session.chat(messages, workload="agent", first_output_weight=2.5)

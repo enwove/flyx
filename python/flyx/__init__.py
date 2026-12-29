@@ -87,10 +87,14 @@ class _Req(C.Structure):
 
 def _workload_choice(target, workload, first_output_weight, keep):
     """A load's or a request's choice of what a reply's time is worth, on its struct; None leaves a field unset.  The
-    library checks both and refuses a bad one in the server's words."""
+    library checks both. Refuse values ctypes would silently turn into valid ones before the library sees them."""
     if workload is not None:
+        if not isinstance(workload, str) or "\x00" in workload:
+            raise FlyxError("workload must be auto, chat, agent or batch")
         target.workload = workload.encode()
     if first_output_weight is not None:
+        if isinstance(first_output_weight, bool):
+            raise FlyxError("first_output_weight must be a number from 0 to 1e6")
         weight = C.c_double(first_output_weight)
         keep.append(weight)
         target.first_output_weight = C.pointer(weight)
