@@ -942,7 +942,8 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
       return paths->clear(), *err = r.id + ": " + f.path + " is not in the cache, and the Hub is not reached", false;
     const PartialBlob partial(blob, f.size);
     if (!check_allow(to_path(from_path(blob) + ".flyx-lock")) || !check_allow(fs::path(blob).concat(".flyx-adopt")) ||
-        !check_allow(fs::path(blob).concat(".flyx-copy")) || !check_allow(partial.data) || !check_allow(partial.map))
+        !check_allow(fs::path(blob).concat(".flyx-copy")) || !check_allow(fs::path(blob).concat(".flyx-link")) ||
+        !check_allow(partial.data) || !check_allow(partial.map))
       return false;
     missing.push_back({&f, blob});
   }

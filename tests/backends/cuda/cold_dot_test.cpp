@@ -178,9 +178,14 @@ int main() {
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_NVFP4, 256) == 16 &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_Q6_K) &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_MXFP4) &&
-                      !cuda::cold_split_dot_type(FLYX_DT_BF16) && cuda::cold_split_f32_input(FLYX_DT_NVFP4) &&
-                      cuda::kColdSplitMaxK == 32768,
+                      cuda::cold_split_f32_input(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
                   "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
+      test::check(cuda::cold_split_dot_type(cuda::kColdBf16Rows) && cuda::cold_split_f32_input(cuda::kColdBf16Rows) &&
+                      cuda::cold_row_payload_bytes(cuda::kColdBf16Rows, 256) == 512 &&
+                      cuda::cold_row_scale_bytes(cuda::kColdBf16Rows, 256) == 0 &&
+                      !cuda::cold_split_dot_type(FLYX_DT_BF16),
+                  "bf16 rows: a hybrid type of float32 inputs, two bytes a weight and no scales plane; its number not "
+                  "FLYX_DT_BF16's, 0, a visit's \"none\"");
     }
 
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): the q8exact
@@ -1580,7 +1585,7 @@ int main() {
 
       uint32_t gen = 0;
       // Mode 1: all 7 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS, FLYX_DT_NVFP4)
-      // and unsupported dtypes (Q6_K, MXFP4, BF16) + work_kind != 0 are refused cleanly.
+      // and unsupported dtypes (Q6_K, MXFP4) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
       for (int ok_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS,
                         FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_NVFP4}) {
         constexpr int N = 128;
@@ -1649,7 +1654,7 @@ int main() {
         const uint32_t ticket = run_visit(box, gen);
         test::check(ticket == gen, "HybridPool mode 2 whole-expert accepts down dtype " + std::to_string(dn_dt));
       }
-      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_MXFP4, FLYX_DT_BF16}) {
+      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_MXFP4}) {
         constexpr int N = 512;
         const auto [p, s] = make_weights(bad_dt, N, K);
         box->dtype = bad_dt;

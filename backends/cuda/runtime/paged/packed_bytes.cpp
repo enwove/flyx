@@ -10,7 +10,8 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-// What an object takes: at least so much (an expert group), or exactly so much (any other; 0: nothing known).
+// What an object takes: at least so much (a group of quantized experts), or exactly so much (any other; 0: nothing
+// known).
 void raise_bytes(flyx_res_object& fo, uint64_t packed) {
   if (packed > fo.bytes) fo.bytes = packed;
   if (fo.bytes > fo.max_bytes) fo.max_bytes = fo.bytes;
@@ -19,6 +20,11 @@ void set_exact_bytes(flyx_res_object& fo, uint64_t packed) {
   if (packed == 0) return;
   fo.bytes = packed;
   fo.max_bytes = packed;
+}
+// Experts laid as rows of bf16 may come from wider values (F32): their group takes its packed bytes, not the file's.
+void set_group_bytes(flyx_res_object& fo, const PagedGroupLayout& lo, uint64_t packed) {
+  if (lo.gu_planes.w || lo.up_planes.w || lo.dn_planes.w) set_exact_bytes(fo, packed);
+  else raise_bytes(fo, packed);
 }
 
 bool of_layer(const flyx_res_object& fo) { return fo.owner_kind == 1; }
@@ -61,7 +67,7 @@ void probe_loaded(const flyx_bmodel* m, std::vector<flyx_res_object>& objects) {
   for (flyx_res_object& fo : objects) {
     if (static_cast<ObjectClass>(fo.kind) == ObjectClass::expert_group) {
       const ExpertGroupEntry* const g = of_layer(fo) ? loaded_group(m, fo) : nullptr;
-      if (g) raise_bytes(fo, g->packed_bytes);
+      if (g) set_group_bytes(fo, g->layout, g->packed_bytes);
     } else if (const DenseObject* const obj = loaded_object(m, fo)) {
       // Report slab_bytes (falling back to packed_bytes for synthetic fixtures) rather than packed_bytes:
       // WeightLoader::round_weight over-bounds measure_only to float32 while materialization may pack bf16
@@ -101,11 +107,11 @@ class SlabMeasure {
     }
   }
 
-  std::optional<uint64_t> group(const flyx_res_object& fo) const {
+  std::optional<PagedGroupLayout> group(const flyx_res_object& fo) const {
     if (!of_layer(fo) || fo.owner_index < 0 || fo.expert_count <= 0) return std::nullopt;
     const auto it = sk_.expert_layers.find(fo.owner_index);
     if (it == sk_.expert_layers.end()) return std::nullopt;
-    return paged_group_layout(*it->second, int(fo.expert_count)).group_bytes;
+    return paged_group_layout(*it->second, int(fo.expert_count));
   }
 
  private:
@@ -176,7 +182,7 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
   SlabMeasure measure(m);
   for (flyx_res_object& fo : *objects) {
     if (static_cast<ObjectClass>(fo.kind) == ObjectClass::expert_group) {
-      if (const auto bytes = measure.group(fo)) raise_bytes(fo, *bytes);
+      if (const auto lo = measure.group(fo)) set_group_bytes(fo, *lo, lo->group_bytes);
     } else {
       set_exact_bytes(fo, measure.dense(fo));
     }

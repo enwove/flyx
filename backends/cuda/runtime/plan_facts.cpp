@@ -22,12 +22,14 @@
 
 namespace flyx::cuda {
 namespace {
-void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4) {
+void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4, bool* has_bf16) {
   auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
     if (planes.blk_data) {
       if (mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q4_K) *has_q4k = true;
     } else if (planes.q && planes.s) {
       *has_nvfp4 = true;
+    } else if (planes.w) {
+      *has_bf16 = true;
     }
   };
   if (moe.described_experts) {
@@ -141,13 +143,14 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     bool any_moe = false;
     bool has_q4k_moe = false;
     bool has_nvfp4_moe = false;
+    bool has_bf16_moe = false;
     int expert_k = 0;  // the first target MoE block's hidden size: the K of its cold experts' gate|up dots
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
       if (non_target_blk[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
       if (!any_moe) expert_k = moe.hidden;
       any_moe = true;
-      scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe);
+      scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe, &has_bf16_moe);
       if (all_moe_bit_exact && !paged::moe_cold_cpu_bit_exact(moe, out->rounds)) {
         all_moe_bit_exact = false;
       }
@@ -185,6 +188,14 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       const Q4KPanelRates qr = cached_q4k_panel_rates(m->opt);
       if (qr.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = qr.bw_gbs * 1e9;
       if (qr.gflops > 0.0) out->cpu_cold_flops[out->rounds] = qr.gflops * 1e9;
+    }
+    // The same for experts held as bf16 rows (cold_bf16.cpp's kernel), beside NVFP4 ones only in rounds that leave
+    // those to the GPU; Q4_K ones beside them are priced for both.
+    if (has_bf16_moe && !has_q4k_moe && out->rounds >= 0 && out->rounds < 3 &&
+        (!has_nvfp4_moe || out->rounds == kNvfp4RoundsMma)) {
+      const Q4KPanelRates br = cached_cold_bf16_rates(m->opt);
+      if (br.bw_gbs > 0.0) out->hybrid_dot[out->rounds] = br.bw_gbs * 1e9;
+      if (br.gflops > 0.0) out->cpu_cold_flops[out->rounds] = br.gflops * 1e9;
     }
     double pg_r1_ovh = 0.0, pg_r1_save = 0.0, pg_m_ovh = 0.0, pg_m_save = 0.0;
     if (paged::read_paged_gather_probe(m, &pg_r1_ovh, &pg_r1_save, &pg_m_ovh, &pg_m_save)) {

@@ -1523,10 +1523,10 @@ bool PhaseSwitch::rollback_failed_reserve(bool swaps_begun, const std::vector<St
 }
 
 void PhaseSwitch::reserve_and_evict() {
-  if (tp_.is_load_va_phase && plan_.stream_arena_bytes > 0 && rt_.table_.stream_arena_mapped_bytes() == 0) {
+  if (plan_.loads() && plan_.stream_arena_bytes > 0 && rt_.table_.stream_arena_mapped_bytes() == 0) {
     rt_.table_.reserve_stream_arena_va(size_t(plan_.stream_arena_bytes));
   }
-  if (tp_.keep_resident_holds) return;
+  if (plan_.loads()) return;
 
   ReservePlan rp(rt_.table_.size());
   prepare_reserve_plan(rp);
@@ -1661,12 +1661,12 @@ void PhaseSwitch::commit_bindings() {
   rt_.plan_order_ = plan_.order;
   rt_.plan_phase_ = plan_.phase;
   rt_.workspace_in_arena_ =
-      (!tp_.is_load_va_phase && tp_.ws_active && tp_.saw_ws_in_arena && !tp_.saw_ws_outside_arena &&
+      (!plan_.loads() && tp_.ws_active && tp_.saw_ws_in_arena && !tp_.saw_ws_outside_arena &&
        rt_.workspace_id_ >= 0 && tp_.arena_end > 0);
-  rt_.carried_prefill_bytes_ = (!tp_.is_load_va_phase && plan_.phase == 0u) ? tp_.carried_bytes : 0;
+  rt_.carried_prefill_bytes_ = tp_.carried_bytes;
   rt_.has_plan_ = true;
   rt_.active_session_ = plan_.session_id;
-  if (!tp_.keep_resident_holds) {
+  if (!plan_.loads()) {
     const auto prev_fixed_draft_bytes = fixed_draft_bytes_by_tid(rt_.table_, rt_.fixed_resident_holds_);
     const auto prev_host_read_tids = std::move(rt_.host_read_tids_);
     rt_.host_read_tids_ = std::move(tp_.host_read_tids);
@@ -2089,7 +2089,7 @@ void PhaseSwitch::issue_post_commit_copies() {
     if (wc_bytes > sat_sub(live_pinned_ceiling_, total_live_pinned(rt_))) release_stage_ring_timed();
   }
   try {
-    if (!tp_.keep_resident_holds) upload_resident_and_retier_weights();
+    if (!plan_.loads()) upload_resident_and_retier_weights();
     const size_t live_weight_pinned = rt_.table_.weight_pinned_host_bytes();
     const size_t tight_pool_cap = size_stage_ring_and_host_pool(live_weight_pinned);
     prepare_host_read_kv();

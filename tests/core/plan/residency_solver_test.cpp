@@ -447,6 +447,53 @@ void test_pinned_tier_shrinks_stage_ring() {
   verify_json_roundtrip_and_fit(m, res, in.budgets, "stage_ring_shrink");
 }
 
+// Six layers, each streaming its weights and its K/V.  With the K/V in pageable memory the plan is one byte over the
+// pinned budget, so weights have to follow it there: no more of them than that, and the K/V stays where it is (pinned
+// again, its bytes were paid for with every weight).
+void test_spilled_kv_stays_pageable_beside_split_weights() {
+  constexpr int kLayers = 6;
+  ResourceManifest m;
+  std::vector<int> weights, kv;
+  std::vector<double> compute;
+  for (int i = 0; i < kLayers; ++i) {
+    weights.push_back(add_obj(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 1024));
+    kv.push_back(add_obj(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, i, 512, 0, true));
+    m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10,
+                                {{weights.back(), 0, 1024, Access::read}, {kv.back(), 0, 512, Access::read_write, 512}}));
+    compute.push_back(20.0);
+  }
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::layer_by_layer, 16};
+  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m)).arena_peak_bytes;  // nothing stays on the device
+  in.budgets.ram_bytes = 1 << 20;
+  in.speeds.step_compute_ms = compute;
+  in.speeds.pcie_h2d_bytes_per_ms = 50.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 50.0;
+  in.speeds.stage_bytes_per_ms = 25.0;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.held_granule_bytes = 1;
+
+  const auto count_pageable = [](const ResidencySolverResult& r, const std::vector<int>& ids) {
+    return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.walk_plan.host_pageable[size_t(id)] != 0; });
+  };
+  in.budgets.pinned_bytes = plan::solve_prefill_residency(in).pinned_peak_bytes - 1;
+  const auto kv_spilled = plan::solve_prefill_residency(in);
+  check(kv_spilled.ok && count_pageable(kv_spilled, kv) == kLayers && count_pageable(kv_spilled, weights) == 0,
+        "one byte short of all pinned: the K/V alone moves to pageable memory (" + kv_spilled.error + ")");
+
+  in.budgets.pinned_bytes = kv_spilled.pinned_peak_bytes - 1;
+  const auto both = plan::solve_prefill_residency(in);
+  const auto moved = count_pageable(both, weights);
+  check(both.ok && count_pageable(both, kv) == kLayers,
+        "one byte short of that: the K/V stays pageable, " + std::to_string(count_pageable(both, kv)) + " of " +
+            std::to_string(kLayers) + " (" + both.error + ")");
+  check(both.ok && moved >= 1 && moved < kLayers,
+        "the weights that close the shortfall move, not every one: " + std::to_string(moved));
+  verify_json_roundtrip_and_fit(m, both, in.budgets, "spilled K/V beside split weights");
+}
+
 // The previous prompt's ring (1024 B, everything staged) is held: the solver keeps it and places the pinned weights
 // around it, rather than pinning the embed to shrink the ring to 512 B (which a backend at its pinned ceiling can only
 // do by freeing the ring and page-locking a new one, every prompt).  The kept ring is not priced as an allocation.
@@ -1698,6 +1745,7 @@ int main(int argc, char** argv) {
   test_exact_solver_and_json_roundtrip();
   test_r1_decode_and_fixed_tier_are_not_exchangeable();
   test_pinned_tier_shrinks_stage_ring();
+  test_spilled_kv_stays_pageable_beside_split_weights();
   test_held_stage_ring_is_kept();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
