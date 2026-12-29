@@ -32,6 +32,9 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 #include "tests/common/ranged_hub.h"
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using flyx::hub::Sha256;
@@ -1651,6 +1654,58 @@ bool fetch_q4(const std::string& cache, std::string* path, std::string* err) {
   return true;
 }
 
+#if defined(_WIN32)
+// place() gives an entry its name once: a name made and deleted on the way (a link this user may not make) is one a
+// scanner can keep from every step after it, and the fetch fails with "Access is denied".
+void placed_once(const fs::path& tmp) {
+  const fs::path blob = tmp / "blobs" / "id", snap = tmp / "snapshots";
+  fs::create_directories(blob.parent_path());
+  fs::create_directories(snap);
+  std::ofstream(blob, std::ios::binary) << "weights";
+  const HANDLE dir =
+      CreateFileW(snap.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
+  OVERLAPPED io{};
+  io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  alignas(DWORD) char events[4096];
+  // Asked before place(): Windows keeps what happens from here on.
+  const auto ask = [&] {
+    return ReadDirectoryChangesW(dir, events, sizeof events, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME, nullptr, &io, nullptr);
+  };
+  bool watched = dir != INVALID_HANDLE_VALUE && io.hEvent && ask();
+  std::string err;
+  const bool made = flyx::hub::detail::place(blob, snap / "entry", &err);
+  std::ofstream(snap / "end") << "";
+  int named = 0, deleted = 0;
+  for (bool end = false; watched && !end;) {
+    DWORD size = 0;
+    watched = WaitForSingleObject(io.hEvent, 10000) == WAIT_OBJECT_0 && GetOverlappedResult(dir, &io, &size, FALSE) && size;
+    for (DWORD at = 0; watched;) {
+      const auto& e = *reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(events + at);
+      const std::wstring name(e.FileName, e.FileNameLength / sizeof(wchar_t));
+      if (name == L"end") end = true;
+      if (name == L"entry") ++(e.Action == FILE_ACTION_REMOVED ? deleted : named);
+      if (!e.NextEntryOffset) break;
+      at += e.NextEntryOffset;
+    }
+    if (watched && !end) watched = ask();
+  }
+  if (dir != INVALID_HANDLE_VALUE) {
+    CancelIo(dir);
+    CloseHandle(dir);
+  }
+  if (io.hEvent) CloseHandle(io.hEvent);
+  check(made && flyx::hub::detail::has_size(snap / "entry", 7), "an entry placed (" + err + ")");
+  check(watched && named == 1 && deleted == 0,
+        "an entry's name made once, never deleted on the way (made " + std::to_string(named) + ", deleted " +
+            std::to_string(deleted) + ")");
+  std::error_code ec;  // (a scanner may still hold the name)
+  check(!fs::exists(fs::path(blob).concat(".flyx-link"), ec), "nothing left of the link asked for beside the blob");
+  if (fs::is_symlink(snap / "entry", ec))
+    std::printf("note: links can be made here: not the case of a user without the right\n");
+}
+#endif
+
 void fetching(const fs::path& tmp) {
   FakeHub hub;
   set_env("HF_ENDPOINT", "http://127.0.0.1:" + std::to_string(hub.port));
@@ -2279,6 +2334,9 @@ int main(int argc, char** argv) {
   aliased_cache(tmp.path / "aliased");
   unicode_aliased_cache(tmp.path / "unicode-aliased");
   fetch_room(tmp.path / "room");
+#if defined(_WIN32)
+  placed_once(tmp.path / "placed");
+#endif
   if (!flyx::test::http_client()) {
     std::printf("skip: no libcurl here, fetching not tested\n");
     return flyx::test::failures ? flyx::test::finish("hub_test") : 77;
