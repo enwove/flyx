@@ -4912,6 +4912,32 @@ void pass_gather_layer_rule() {
     require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
             "a paged layer with bf16 experts: its prompt passes read the tables and copy none");
   }
+  // What else reads the tables and copies nothing: a gate and an up matrix of their own, and NVFP4 experts.
+  const MoeBlock rows_bf16 = f;
+  for (ExpertMat* w : {&f.gate_up, &f.up, &f.down}) {
+    *w = {};
+    w->blk.data = payload;
+    w->blk.dtype = FLYX_DT_GGML_Q4_K;
+    w->blk.q8 = true;
+  }
+  f.separate_gate_up = true;
+  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
+          "a paged layer with separate gate and up matrices: its prompt passes read the tables and copy none");
+  static const float bias[1] = {};
+  f.act.bias = bias;
+  require(!paged_pass_reads_tables(&m, f), "not with biased activations, whose GEMMs run an expert at a time");
+  f.act.bias = nullptr;
+  f.separate_gate_up = false;
+  f.up = {};
+  for (ExpertMat* w : {&f.gate_up, &f.down}) {
+    *w = {};
+    w->q = payload;
+  }
+  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
+          "a paged layer of NVFP4 experts: its prompt passes read the tables and copy none");
+  f.inter = 200;
+  require(!paged_pass_reads_tables(&m, f), "not where a matrix's inputs are no multiple of the grouped kernel's 64");
+  f = rows_bf16;
   BackendOptions no_tables;
   no_tables.kernels.moe_tables = 0;
   flyx_bmodel apart(no_tables);

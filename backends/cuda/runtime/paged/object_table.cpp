@@ -789,7 +789,7 @@ void ObjectTable::set_key(int id, uint64_t key) {
   if (key != 0) key_index_[key] = id;
 }
 
-void ObjectTable::exchange_contents(int a, int b) {
+void ObjectTable::exchange_names(int a, int b) {
   if (a == b) return;
   ObjectRecord &x = change(a), &y = change(b);  // (each counts in weight_changes())
   if (x.kind != y.kind || x.owner_kind != y.owner_kind || x.va_bytes != y.va_bytes ||
@@ -797,10 +797,6 @@ void ObjectTable::exchange_contents(int a, int b) {
     throw std::logic_error("paged ObjectTable: exchange of unlike objects " + x.name + " and " + y.name);
   if (x.is_dirty() || y.is_dirty() || x.is_arena_bound() || y.is_arena_bound())
     throw std::logic_error("paged ObjectTable: exchange of objects in use: " + x.name + " and " + y.name);
-  // One of them has just lost its device bytes to the other, and either may be read from the host next.
-  for (const ObjectRecord* r : {&x, &y})
-    if (!r->host_span_ptr || !r->host_range_valid(0, r->logical_bytes))
-      throw std::logic_error("paged ObjectTable: exchange of an object without its host copy: " + r->name);
   auto owner = [](const ObjectRecord& r) { return OwnerKey{r.kind, r.owner_kind, r.owner_index, r.part}; };
   const auto xk = key_index_.find(x.key), yk = key_index_.find(y.key);
   const auto xo = owner_index_.find(owner(x)), yo = owner_index_.find(owner(y));
@@ -810,15 +806,25 @@ void ObjectTable::exchange_contents(int a, int b) {
   std::swap(x.expert_first, y.expert_first);
   std::swap(x.expert_count, y.expert_count);
   std::swap(x.key, y.key);
-  std::swap(x.host_tier, y.host_tier);
-  std::swap(x.planned_host_tier, y.planned_host_tier);
-  std::swap(x.host_span, y.host_span);
-  std::swap(x.host_span_ptr, y.host_span_ptr);
-  std::swap(x.host_span_base, y.host_span_base);
   if (xk != key_index_.end() && xk->second == a) xk->second = b;
   if (yk != key_index_.end() && yk != xk && yk->second == b) yk->second = a;
   if (xo != owner_index_.end() && xo->second == a) xo->second = b;
   if (yo != owner_index_.end() && yo != xo && yo->second == b) yo->second = a;
+}
+
+void ObjectTable::exchange_host_places(int a, int b) {
+  if (a == b) return;
+  ObjectRecord &x = change(a), &y = change(b);
+  for (const ObjectRecord* r : {&x, &y})
+    if (r->has_host_backing() && !r->is_host_span_backed())
+      throw std::logic_error("paged ObjectTable: exchange of a host copy outside the pool: " + r->name);
+  if (x.kind != y.kind || x.logical_bytes != y.logical_bytes)
+    throw std::logic_error("paged ObjectTable: exchange of unlike host places: " + x.name + " and " + y.name);
+  std::swap(x.host_tier, y.host_tier);
+  std::swap(x.host_span, y.host_span);
+  std::swap(x.host_span_ptr, y.host_span_ptr);
+  std::swap(x.host_span_base, y.host_span_base);
+  std::swap(x.host_valid, y.host_valid);
 }
 
 int ObjectTable::find_by_key(uint64_t key) const noexcept {

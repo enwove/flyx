@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode expert cache (launchers/expert_cache.cuh): its device tables held to a host model of the policy plan
-// by plan, and the bytes every expert's base points at to the expert's own (its times: cuda_bench expert_cache).
+// by plan, and the bytes at every expert's places to the expert's own (its times: cuda_bench expert_cache).
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +19,7 @@ struct CacheModel {
   uint32_t tick = 0;
   uint64_t pinned = 0, hits = 0, fills = 0, mapped = 0;
   std::vector<int> slot_expert, expert_slot;
+  std::vector<int> place;  // expert e's host place (-1: it is on the device alone)
   std::vector<uint32_t> used, bonus;
 
   void plan(const std::vector<int>& ids) {
@@ -49,7 +50,10 @@ struct CacheModel {
         ++mapped;
         continue;
       }
-      if (const int out = slot_expert[size_t(victim)]; out >= 0) expert_slot[size_t(out)] = kExpertCacheHost;
+      if (const int out = slot_expert[size_t(victim)]; out >= 0) {
+        expert_slot[size_t(out)] = kExpertCacheHost;
+        if (place[size_t(out)] < 0) std::swap(place[size_t(out)], place[size_t(e)]);
+      }
       slot_expert[size_t(victim)] = e;
       expert_slot[size_t(e)] = victim;
       used[size_t(victim)] = tick;
@@ -58,22 +62,25 @@ struct CacheModel {
   }
 };
 
-// A layer's cache as the backend lays it out: `slots` slots, `pinned` experts at device addresses of their own, the
-// others' copies in pinned host memory.
+// A layer's cache as the backend lays it out: `slots` slots, `pinned` experts at device addresses of their own, and in
+// pinned host memory the others and the copies of all but `alone` of the experts the slots hold.
 struct CacheRig {
   ExpertCacheTables t{};
   CacheModel model;
   int experts, slots, fixed;
   size_t bytes;
+  std::vector<uint32_t> own;  // every expert's bytes
   uint8_t *host = nullptr, *host_dev = nullptr, *pool = nullptr;
   std::vector<uint8_t*> bases;
 
   // held: the experts the slots hold from the start (the backend's: a layer's residents); the rest are empty.
-  CacheRig(int E, int S, int P, size_t B, int held) : experts(E), slots(S), fixed(P), bytes(B) {
+  CacheRig(int E, int S, int P, size_t B, int held, int alone)
+      : experts(E), slots(S), fixed(P), bytes(B), own(size_t(E) * B / 4) {
     CK(cudaHostAlloc(&host, size_t(E) * B, cudaHostAllocMapped));
     CK(cudaHostGetDevicePointer(&host_dev, host, 0));
     std::uniform_int_distribution<uint32_t> word;
-    for (size_t i = 0; i < size_t(E) * B / 4; ++i) reinterpret_cast<uint32_t*>(host)[i] = word(rng);
+    for (uint32_t& w : own) w = word(rng);
+    std::memset(host, 0, size_t(E) * B);
     pool = dev<uint8_t>(size_t(S + P) * B);
     model.experts = E;
     model.slots = S;
@@ -84,15 +91,22 @@ struct CacheRig {
     std::vector<int> order(static_cast<size_t>(E));
     std::iota(order.begin(), order.end(), 0);
     std::shuffle(order.begin(), order.end(), rng);
+    model.place.assign(size_t(E), -1);
+    for (int i = alone; i < E; ++i) model.place[size_t(order[size_t(i)])] = i - alone;
     bases.assign(size_t(E), nullptr);
     std::vector<uint8_t*> hosts(static_cast<size_t>(E)), slot_base(static_cast<size_t>(E), nullptr);
     std::vector<uint8_t> resident(static_cast<size_t>(E), 0);
-    for (int e = 0; e < E; ++e) bases[size_t(e)] = hosts[size_t(e)] = host_dev + size_t(e) * B;
+    for (int e = 0; e < E; ++e) {
+      const int at = model.place[size_t(e)];
+      if (at < 0) continue;
+      std::memcpy(host + size_t(at) * B, of(e), B);
+      bases[size_t(e)] = hosts[size_t(e)] = host_dev + size_t(at) * B;
+    }
     for (int s = 0; s < S; ++s) slot_base[size_t(s)] = pool + size_t(s) * B;
     for (int i = 0; i < held + P; ++i) {
       const int e = order[size_t(i)];
       uint8_t* at = pool + size_t(i < held ? i : S + i - held) * B;
-      CK(cuda_copy(at, host + size_t(e) * B, B, cudaMemcpyHostToDevice));
+      CK(cuda_copy(at, of(e), B, cudaMemcpyHostToDevice));
       bases[size_t(e)] = at;
       resident[size_t(e)] = 1;
       model.expert_slot[size_t(e)] = i < held ? i : kExpertCachePinned;
@@ -135,6 +149,8 @@ struct CacheRig {
     cudaFreeHost(host);
   }
 
+  const uint8_t* of(int e) const { return reinterpret_cast<const uint8_t*>(own.data()) + size_t(e) * bytes; }
+
   template <class T>
   std::vector<T> read(const T* p, size_t n) const {
     std::vector<T> v(n);
@@ -143,7 +159,7 @@ struct CacheRig {
   }
 
   // The device's tables against the model's, and every expert's base: an expert's slot or fixed address or its host
-  // copy; `contents`: the bytes there too.  An empty string, or the first difference.
+  // place; `contents`: the bytes there and at the host places too.  An empty string, or the first difference.
   std::string differs(bool contents) const {
     CK(cudaDeviceSynchronize());
     const auto head = read(t.head, 1)[0];
@@ -152,6 +168,7 @@ struct CacheRig {
     const auto es = read(t.expert_slot, size_t(experts));
     const auto res = read(t.resident, size_t(experts));
     const auto base = read(t.bases, size_t(experts));
+    const auto hosts = read(t.hosts, size_t(experts));
     if (head.slots != slots || head.tick != model.tick) return "slots or tick";
     if (head.pinned != model.pinned || head.hits != model.hits || head.fills != model.fills ||
         head.mapped != model.mapped)
@@ -168,14 +185,17 @@ struct CacheRig {
       const int s = model.expert_slot[size_t(e)];
       if (es[size_t(e)] != s) return "expert " + std::to_string(e) + "'s slot";
       if (res[size_t(e)] != (s != kExpertCacheHost)) return "expert " + std::to_string(e) + "'s resident flag";
-      const uint8_t* want = s >= 0 ? pool + size_t(s) * bytes
-                            : s == kExpertCachePinned ? bases[size_t(e)] : host_dev + size_t(e) * bytes;
+      const int at = model.place[size_t(e)];
+      const uint8_t* const place = at < 0 ? nullptr : host_dev + size_t(at) * bytes;
+      if (hosts[size_t(e)] != place) return "expert " + std::to_string(e) + "'s host place";
+      const uint8_t* want = s >= 0 ? pool + size_t(s) * bytes : s == kExpertCachePinned ? bases[size_t(e)] : place;
       if (base[size_t(e)] != want) return "expert " + std::to_string(e) + "'s base";
       if (!contents) continue;
-      if (s == kExpertCacheHost) continue;  // (its base is the copy the others are held to)
+      if (place && std::memcmp(host + size_t(at) * bytes, of(e), bytes) != 0)
+        return "expert " + std::to_string(e) + "'s bytes in host memory";
+      if (s == kExpertCacheHost) continue;
       CK(cuda_copy(got.data(), want, bytes, cudaMemcpyDeviceToHost));
-      if (std::memcmp(got.data(), host + size_t(e) * bytes, bytes) != 0)
-        return "expert " + std::to_string(e) + "'s bytes";
+      if (std::memcmp(got.data(), of(e), bytes) != 0) return "expert " + std::to_string(e) + "'s bytes";
     }
     return "";
   }
@@ -196,10 +216,10 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
   return ids;
 }
 
-void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int rows, int top_k, int plans, bool bonus,
-                 bool graph) {
-  seed("expert_cache", E, S, P, held, int(B), rows, top_k, int(bonus), int(graph));
-  CacheRig rig(E, S, P, B, held);
+void cache_trace(const char* what, int E, int S, int P, int held, int alone, size_t B, int rows, int top_k, int plans,
+                 bool bonus, bool graph) {
+  seed("expert_cache", E, S, P, held, alone, int(B), rows, top_k, int(bonus), int(graph));
+  CacheRig rig(E, S, P, B, held, alone);
   if (bonus) {
     std::uniform_int_distribution<uint32_t> d(0, 12);
     for (auto& b : rig.model.bonus) b = d(rng);
@@ -256,14 +276,16 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
 
 void test_expert_cache() {
   std::printf("expert cache\n");
-  cache_trace("a round of one row", 128, 40, 0, 40, 4096, 1, 8, 200, false, false);
-  cache_trace("... from a captured graph", 128, 40, 0, 40, 4096, 1, 8, 200, false, true);
-  cache_trace("512 experts, 16 rows", 512, 260, 0, 260, 2064, 16, 10, 60, false, true);
-  cache_trace("... some fixed, slots empty at first", 512, 200, 57, 120, 4112, 4, 10, 60, false, false);
-  cache_trace("... priors", 512, 100, 0, 100, 1040, 4, 10, 60, true, false);
-  cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 1024, 64, 16, 24, false, true);
-  cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false, false);
-  cache_trace("33 experts, one slot", 33, 1, 0, 0, 16, 1, 4, 40, false, false);
+  cache_trace("a round of one row", 128, 40, 0, 40, 0, 4096, 1, 8, 200, false, false);
+  cache_trace("... from a captured graph", 128, 40, 0, 40, 0, 4096, 1, 8, 200, false, true);
+  cache_trace("... experts on the device alone", 128, 40, 0, 40, 40, 4096, 1, 8, 200, false, false);
+  cache_trace("... from a captured graph", 128, 40, 0, 40, 40, 4096, 1, 8, 200, false, true);
+  cache_trace("512 experts, 16 rows, half of them alone", 512, 260, 0, 260, 130, 2064, 16, 10, 60, false, true);
+  cache_trace("... some fixed, slots empty at first", 512, 200, 57, 120, 60, 4112, 4, 10, 60, false, false);
+  cache_trace("... priors", 512, 100, 0, 100, 100, 1040, 4, 10, 60, true, false);
+  cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 700, 1024, 64, 16, 24, false, true);
+  cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 6, 4096, 8, 8, 60, false, false);
+  cache_trace("33 experts, one slot", 33, 1, 0, 0, 0, 16, 1, 4, 40, false, false);
 }
 
 }  // namespace flyx::optest

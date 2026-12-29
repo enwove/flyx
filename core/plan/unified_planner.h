@@ -177,8 +177,9 @@ struct RuntimeStateSnapshot {
   // tests' way to run the streamed rounds on models the device holds whole).
   bool decode_stream_all = false;
   // Decode rounds may replace a layer's resident experts by the ones they route to (flyx_expert_cache_stats::enabled),
-  // where every expert of the layer is an object of its own with its host copy pinned.  A decode layout then gives such
-  // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
+  // where every expert of the layer is an object of its own, pinned in host memory or on the device alone.  A decode
+  // layout then gives such layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold
+  // experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
   // With expert_cache, the layers the backend can give it and the room its options leave each
@@ -450,8 +451,10 @@ bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
 // stage, key sets and layout hash are the target's; its layers and round prices stay `from`'s, every weight being
-// where `from` put it.  Refused (ok false, error) where a weight is in one manifest and not the other, `from` names a
-// weight in its session's scope, or carries a decode dense ring.  Pure: the caller checks the walk against its budgets.
+// where `from` put it, or where the rounds since took it: an expert that changed places with another of its layer has
+// that one's decision (state.prev_decode_resident_keys: the residents as they are).  Refused (ok false, error) where a
+// weight is in one manifest and not the other, `from` names a weight in its session's scope, or carries a decode dense
+// ring.  Pure: the caller checks the walk against its budgets.
 UnifiedPlan decode_layout_for_session(const UnifiedPlan& from,
                                       std::shared_ptr<const interfaces::ResourceManifest> target,
                                       const interfaces::ManifestRequest& target_req, const RuntimeStateSnapshot& state);

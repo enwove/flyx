@@ -60,7 +60,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
-  m->paged_pageable_pass_unread = false;
+  m->paged_pass_unread = false;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = 0;
   hold_pageable_stage(m, st, 0);
@@ -312,7 +312,7 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
-  m->paged_pageable_pass_unread = pub.decode() && cold.pass_unread;
+  m->paged_pass_unread = pub.decode() && cold.pass_unread;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = pub.decode() ? cold.stage_bytes : 0;
   if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
@@ -667,7 +667,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
-  m->paged_pageable_pass_unread = false;
+  m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
   m->paged_streamed_dense_decode = false;
   m->paged_any_cpu_dense_decode = false;

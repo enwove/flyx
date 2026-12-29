@@ -103,25 +103,30 @@ bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows
 // blocks as the block kernels' (moe_grouped_blocks_takes: gateless experts'), whose passes a gather and a shared
 // expert's sum take, on moe_mxfp4_q8_pass too.  bf16: rows of bf16, which moe_bank_gate_up and moe_bank_down over all
 // the experts read through the table in every pass and round, whatever the shape and scratch, on moe_gate_up's and
-// moe_down's kernels (the same bits; a bank of them runs others in a pass, moe_bf16_pass taking none).
-enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks, bf16 };
+// moe_down's kernels (the same bits; a bank of them runs others in a pass, moe_bf16_pass taking none).  wide: 8-bit
+// inputs in a round of more rows than the dp4a kernels take, on the block kernels moe_gate_up and moe_down run there,
+// biases too.
+enum class GroupedMoe { none, dp4a, mxfp4, nvfp4, blocks, bf16, wide };
+// Whether a round of more than FLYX_MAX_ROWS rows runs these experts' block kernels on 8-bit inputs, which read the
+// table whatever the format (an NVFP4 matrix as their view).
+bool moe_wide_round_takes(const ExpertMat& w, int rows, int top_k, const MoeScratch* sc, const Launch& L);
 inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
                                      const Launch& L, bool biased, bool mxfp4 = false) {
   if (moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::dp4a;
   if (!mxfp4 && moe_grouped_mxfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::mxfp4;
   if (w.bf16_rows()) return GroupedMoe::bf16;
-  if (biased) return GroupedMoe::none;
-  if (moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
-  if (moe_grouped_blocks_takes(w, rows, top_k, K, sc, L, mxfp4)) return GroupedMoe::blocks;
-  return GroupedMoe::none;
+  if (!biased && moe_grouped_nvfp4_takes(w, rows, top_k, K, sc, L)) return GroupedMoe::nvfp4;
+  if (!biased && moe_grouped_blocks_takes(w, rows, top_k, K, sc, L, mxfp4)) return GroupedMoe::blocks;
+  return moe_wide_round_takes(w, rows, top_k, sc, L) ? GroupedMoe::wide : GroupedMoe::none;
 }
 
 // Whether a gate or up stored apart reads its groups through their table: on the packed 8-bit block kernels alone, an
-// NVFP4 matrix as their view in rounds of 8-bit inputs.
+// NVFP4 matrix as their view in rounds of 8-bit inputs, and MXFP4 blocks in wide ones.
 inline bool moe_separate_table_takes(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
                                      const Launch& L) {
-  return (!w.packed() && w.q) ? moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)
-                              : moe_grouped_blocks_takes(w, rows, top_k, K, sc, L);
+  return (!w.packed() && w.q ? moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)
+                             : moe_grouped_blocks_takes(w, rows, top_k, K, sc, L)) ||
+         moe_wide_round_takes(w, rows, top_k, sc, L);
 }
 
 // moe_prefetch for NVFP4 experts in paged groups: the planes `planes` names (moe_prefetch's bits) of the n best-scored

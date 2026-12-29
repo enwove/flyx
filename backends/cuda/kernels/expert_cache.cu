@@ -99,7 +99,14 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
     for (int i = tid; i < fills; i += kPlanThreads) {
       const int slot = s_victim[i], e = s_list[i];
       const int32_t out = t.slot_expert[slot];
+      const uint8_t* const src = t.hosts[e];
+      uint8_t* back = nullptr;
       if (out >= 0) {
+        if (!t.hosts[out]) {
+          back = const_cast<uint8_t*>(src);
+          t.hosts[out] = src;
+          t.hosts[e] = nullptr;
+        }
         t.bases[out] = t.hosts[out];
         t.resident[out] = 0;
         t.expert_slot[out] = kExpertCacheHost;
@@ -109,7 +116,7 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
       t.expert_slot[e] = slot;
       t.bases[e] = t.slot_base[slot];
       t.resident[e] = 1;
-      t.copy[i] = {t.hosts[e], t.slot_base[slot]};
+      t.copy[i] = {src, t.slot_base[slot], back};
     }
   }
   if (tid == 0) {
@@ -130,27 +137,33 @@ constexpr int kFillThreads = 256;
 constexpr int kFillAhead = 4;  // chunks a block has on the bus at once
 
 // The copies' bytes in chunks of 16 a thread, dealt round the blocks across all the copies, so that one expert's copy
-// is spread as wide as several: `units` of 16 bytes an expert from its unit `first`.
+// is spread as wide as several: `units` of 16 bytes an expert from its unit `first`.  Each unit is one thread's: it has
+// read both of a swap's places before it writes either.
 __global__ void __launch_bounds__(kFillThreads)
     k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint32_t first, uint32_t units) {
   const int n = *copies;
   if (n <= 0) return;
   const uint32_t chunks = (units + kFillThreads - 1) / kFillThreads, total = uint32_t(n) * chunks;
   for (uint32_t c = blockIdx.x; c < total; c += kFillAhead * gridDim.x) {
-    uint4 v[kFillAhead];
-    uint4* dst[kFillAhead];
+    uint4 in[kFillAhead], out[kFillAhead];
+    uint4 *dst[kFillAhead], *back[kFillAhead];
 #pragma unroll
     for (int a = 0; a < kFillAhead; ++a) {
       const uint32_t at = c + a * gridDim.x, item = at / chunks, unit = (at - item * chunks) * kFillThreads + threadIdx.x;
-      dst[a] = nullptr;
+      dst[a] = back[a] = nullptr;
       if (at >= total || unit >= units) continue;
       const ExpertCacheCopy e = copy[item];
-      v[a] = reinterpret_cast<const uint4*>(e.src)[first + unit];
+      in[a] = reinterpret_cast<const uint4*>(e.src)[first + unit];
       dst[a] = reinterpret_cast<uint4*>(e.dst) + first + unit;
+      if (!e.back) continue;
+      out[a] = *dst[a];
+      back[a] = reinterpret_cast<uint4*>(e.back) + first + unit;
     }
 #pragma unroll
-    for (int a = 0; a < kFillAhead; ++a)
-      if (dst[a]) *dst[a] = v[a];
+    for (int a = 0; a < kFillAhead; ++a) {
+      if (dst[a]) *dst[a] = in[a];
+      if (back[a]) *back[a] = out[a];
+    }
   }
 }
 

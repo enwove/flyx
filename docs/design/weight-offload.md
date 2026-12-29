@@ -372,10 +372,10 @@ rows every session keeps room for (`WorkBatch::bound_pass_rows`, the width the l
 bound pass grows to stays inside what the plan was admitted with. That stage is device memory the decode layout's
 resident experts, and the decode expert cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of
 `round_rows × top_k`, charged in the plan's device need (`walk_device_need`) like the rounds' own. A layer whose
-prompt GEMMs do not all read the group tables (`paged_pass_reads_tables`: gate and up stored apart, expert biases or
-adapters, a GEMM other than the prompt MMQ kernel's) has no table to stage into: `seq_limits` reports a `bound_rows`
-of 0 under a layout keeping pageable experts there, and a pass that reaches pageable experts any other way fails
-rather than read the placeholders.
+prompt GEMMs do not all read the group tables (`paged_pass_reads_tables`: with adapters, expert biases, NVFP4 inputs
+that are no multiple of 64, or where MXFP4 passes take 16-bit inputs) has no table to stage into: `seq_limits` reports
+a `bound_rows` of 0 under a layout keeping pageable experts there, and a pass that reaches pageable experts any other
+way fails rather than read the placeholders.
 
 The room is the session's own: every sequence keeps it in its memory, counted in its bytes
 (`flyx_seq_layout::bound_pass_rows`), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
@@ -483,21 +483,25 @@ prompt displaced, then the decode layout again).
 
 Where a decode layout leaves some of a layer's experts in pinned host memory, the experts it keeps on the
 device are a cache: a round that routes to a cold expert copies it over the one its layer used longest ago, and
-the layer's GEMMs read it from the device. The output is that of full residency bit for bit, since the device
-and the host hold the same bytes of every expert. The cache takes no memory of its own. Its slots are the pool
-bytes the plan gave the layer's resident experts, so the device budget and the prompt passes see what they see
-without it.
+the layer's GEMMs read it from the device. The output is that of full residency bit for bit, since every expert's
+bytes are its own wherever they lie. The cache takes no memory of its own. Its slots are the pool bytes the plan gave
+the layer's resident experts, and an expert that leaves the device with no copy in host memory takes the place there
+of the one that came in: a layer's experts need one home each, on the device or in host memory. So the device budget,
+the host budget and the prompt passes see what they see without it.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one
-size, when every expert has a pinned host copy the GPU reads in place, when its rounds read the experts through
-the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels, `BF16` rows), when
-it has at least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
-a host copy keeps its place. Other layers run as [routed experts](#routed-experts) do.
+size, when the GPU reads every expert it keeps off the device in place in pinned memory, when its rounds read the
+experts through the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels, `BF16`
+rows; not with `moe_tables=0`), when it has at least as many slots as a row routes to, and when no adapter is on its
+experts. Every GEMM of such a layer reads that table, a wide lookup round's too (`GroupedMoe::wide`), since no address
+an expert had when the layout was bound is still its own. Other layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the layer's
 slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
 rewrites the address table. `expert_cache_fill` then copies the missing experts from mapped host memory, one launch
-for all of them. In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
+for all of them; where the expert that leaves a slot has no host copy, the same launch writes its bytes to the place
+the new one is read from, 16 bytes at a time, each read on both sides before it is written on either (the bus carries
+both directions at once). In a round of a latent block (NemoChonk's) the plan runs right after the router and the copies run
 on a second stream (16 blocks: **Why these defaults**, below) beside the block's
 `latent_down` and the MLP beside its experts, which read none of
 what they write. A block that routes from its layer's side rows, on a router that reads them as they are
@@ -515,20 +519,26 @@ Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are r
 session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
 
 **Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
-for the rounds and brings its object table to what the slots hold: two experts that changed places swap names, keys
-and host copies, and keep their addresses (`ObjectTable::exchange_contents`). The core learns the same exchanges
-(`flyx_backend_api::expert_cache_moves`), so the next layout is priced from what the device holds. A decode round's
+for the rounds and brings its object table to what the slots and the host places hold: two experts that changed places
+swap names and keys, and keep their addresses (`ObjectTable::exchange_names`), then each host place goes to the expert
+the device's table says it holds (`exchange_host_places`). The core learns the same exchanges
+(`flyx_backend_api::expert_cache_moves`), an expert's host tier with them, so the next layout is priced from what the
+device holds. A decode round's
 layout is first solved from the bound layout's own facts, as without the cache: where that gives the bound layout,
 the round runs on it, and neither waits for the rounds in flight nor publishes (a server's rounds solve their layout
-each round). Only a layout to publish learns the exchanges first. A layout solved from older names is still correct,
-and copies the experts it names back in.
+each round). Only a layout to publish learns the exchanges first, a new session's too, which joins the bound layout
+for its first prompt: it takes that layout with each expert that changed places in the other's
+(`decode_layout_for_session`), so its publish moves no expert. A layout solved from older names is still correct, and
+copies the experts it names back in.
 
 **The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
 bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
 (`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` and `expert_cache_static` leave each;
 before, every layer whose experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the
-fixed split, and the others share the rest. It keeps the experts the device holds, so a new reply waits for no
-copies but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
+fixed split, and so does one whose cold experts the pinned budget does not hold; the others share the rest. An expert
+on the device alone does not count against its layer whatever host tier the load gave it: it has no host copy, and
+takes a pinned place when it leaves. The layout keeps the experts the device holds, so a new reply waits for no copies
+but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
 of the learned decode expert profile (the `expert_profile` backend option,
 [server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
 reply's first rounds give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every

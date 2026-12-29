@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode expert cache's host side (docs/design/weight-offload.md, "Decode expert cache").  Its slots are the
-// decode plan's resident experts that keep a pinned host copy: while decode rounds run, a routed expert in host memory
-// takes the place of the one its layer used longest ago (kernels/launchers/expert_cache.cuh), in the pool bytes the
-// plan already gave the layer.  Between two plans the runtime's object table is brought to what the slots hold
+// decode plan's resident experts: while decode rounds run, a routed expert in host memory changes places with the one
+// its layer used longest ago (kernels/launchers/expert_cache.cuh), in the pool bytes the plan already gave the layer.
+// Between two plans the runtime's object table is brought to what the slots and the host places hold
 // (sync_expert_cache), and the core is told which experts changed places (flyx_backend_api::expert_cache_moves).
 #pragma once
 
@@ -34,6 +34,7 @@ struct ExpertCacheLayer {
 struct ExpertCacheState {
   uint8_t* device = nullptr;    // flyx_bmodel::alloc's: every layer's image, then their copy lists
   uint8_t* host = nullptr;      // the images' page-locked mirror
+  const uint8_t** places = nullptr;  // page-locked: the experts' host places a sync reads, kExpertCacheExperts a layer
   size_t image_bytes = 0;
   std::vector<ExpertCacheLayer> layers;  // by PagedWeightsState::expert_layers
   int live_layers = 0;
@@ -58,13 +59,13 @@ struct ExpertCacheState {
 void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 
 // Whether the decode plan being bound runs layer `li` with the cache, and its tables' contents where it does: written
-// to the mirror, uploaded with the others by upload_expert_cache.  `bases`, `hosts`: the layer's experts' addresses
-// under the plan; `cold`: every expert off the device is read in place from pinned memory by the GPU.
+// to the mirror, uploaded with the others by upload_expert_cache.  `bases`: the layer's experts' addresses under the
+// plan; `cold`: every expert off the device is read in place from pinned memory by the GPU.
 bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<const uint8_t*>& hosts,
-                             const std::vector<uint8_t>& resident, bool cold);
-// Whether layer `li` is live and expert `e` had a slot when it was seeded (its address may be another by now).
-bool expert_cache_slot_holds(const PagedWeightsState& st, size_t li, int e);
+                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
+                             bool cold);
+// Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
+bool expert_cache_live(const PagedWeightsState& st, size_t li);
 // The live layers' images to the device on the critical lane (the caller synchronizes it).  True if any was written.
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 // No layer is live: where a plan's bind starts (a decode plan's then seeds its layers), and where it throws.

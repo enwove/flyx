@@ -5363,7 +5363,11 @@ struct MoeRun {
   void nvfp4_down(const Slice& x, const Activations& a);
   bool act16_pass(int rows) const;
   bool next_takes_sum() const;
+  // The groups at their own addresses, a launch each: never a cached layer's, whose rounds move experts by its table.
   const auto& direct_groups() const {
+    if (f.paged_cache)
+      throw std::logic_error("paged expert_group: a round or pass of a cached layer on kernels that do not read the "
+                             "group tables");
     if (ps.direct_expert_epoch)
       *ps.direct_expert_epoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
     return f.paged_groups;
@@ -6163,6 +6167,7 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       break;
     }
     case GroupedMoe::bf16:
+    case GroupedMoe::wide:
     case GroupedMoe::mxfp4:
       if (fuse_act && gu_by == GroupedMoe::mxfp4 && dn_by == GroupedMoe::mxfp4) {
         if (moe_mxfp4_bf16_act_staged(gate, x.rows, L) && moe_mxfp4_bf16_act_staged(down, x.rows, L))
@@ -6334,6 +6339,7 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
       down_waits_first = shared_sum_deferred;  // its sum deferred: no weighted sum launched after it
       return;
     case GroupedMoe::bf16:
+    case GroupedMoe::wide:
     case GroupedMoe::mxfp4:
       moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc, L, a.act_bf16, a.grouped,
                     {BankRange{}, /*defer_reduce=*/false}, f.down_b, false, &gt_dn, a.act8);

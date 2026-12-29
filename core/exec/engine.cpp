@@ -3136,12 +3136,6 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);
   request.state.weights_on_disk = weights_on_disk;
-  // The experts the placement packed into the GPU's pool stay there by the planner's swap hysteresis, instead of a
-  // load-time retire and copy between the two layouts.
-  if (auto& resident = request.state.prev_decode_resident_keys; !weights_on_disk && resident.empty()) {
-    resident.insert(load.placement.dual_copy_keys.begin(), load.placement.dual_copy_keys.end());
-    resident.insert(load.placement.single_copy_keys.begin(), load.placement.single_copy_keys.end());
-  }
   const double solve_at = os::now_ms();
   plan::UnifiedPlan decode = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
   layout_solve_ms_ = os::now_ms() - solve_at;
@@ -3349,6 +3343,11 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
   session_pinned_keys_ = std::move(placement.pinned);
   plan_allocator_.seed_host_pageable_keys(placement.pageable,
                                           unified_manifest_load_ && placement.single_copy_experts);
+  // The experts the placement packed into the GPU's pool stay there by the planner's swap hysteresis, instead of a
+  // load-time retire and copy between the two layouts.
+  plan::KeySet placed = placement.dual_copy_keys;
+  placed.insert(placement.single_copy_keys.begin(), placement.single_copy_keys.end());
+  plan_allocator_.seed_last_decode_keys(placed);
   if (unified_manifest_load_) {
     plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &report.object_bytes);
     plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &report.object_bytes);

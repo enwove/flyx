@@ -3,9 +3,9 @@
 // keep only a few experts of a layer on the device (EngineOptions::decode_experts), their rounds replacing them by the
 // experts they route to.  Every token, every row of logits and every saved state is the one the model gives with all
 // of its experts on the device: in replies, continued and edited conversations, sessions taking turns round by round,
-// rounds of several sessions at once, rewinds, checkpoints, lookup and MTP rounds, with and without graphs and fused
-// layers, with each expert read at its own address, and beside residents without a host copy.  The backend's counters
-// say that the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
+// rounds of several sessions at once, rewinds, checkpoints, lookup rounds (wide ones too) and MTP rounds, with and
+// without graphs and fused layers, and with residents whose only copy is the device's.  The backend's counters say that
+// the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
 // (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
 // rounds run from their graph, and so do an MTP reply's with the cache live.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
@@ -28,6 +28,7 @@
 #include "tests/common/placement_plan.h"
 #include "tests/common/shared_rounds.h"
 #include "tests/common/stderr_capture.h"
+#include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -448,6 +449,31 @@ void graphed(const Model& m, const std::string& what, bool mtp = false) {
   if (ahead) ahead->check_ran(what + ", a reply's rounds from their graph");
 }
 
+// Wide lookup rounds (wide=1: up to FLYX_MAX_WIDE_ROWS rows, which may route to more experts than a layer has slots):
+// plain decoding's tokens, from the experts the slots hold and those in host memory.
+void wide_rounds(const Model& m, Engine& whole, const std::string& what) {
+  const auto p = prompt_of(20, 26, 7);
+  auto alone = std::make_unique<Session>(&whole);
+  std::string err;
+  require(alone->init(&err), err);
+  const auto ref = reply(*alone, request(p, 230, false));
+  EngineOptions o = options("wide=1", m.experts);
+  o.lookup = o.lookup_given = true;
+  auto e = load(m, o, what);
+  int position = 0;
+  int32_t next = 0;
+  auto s = test::prompted_session(e.get(), p, test::greedy_params(), what, &position, &next);
+  require(next == ref[0], what + ": the prompt's first token");
+  const auto before = stats_of(*e);
+  const test::WideWalk walk = test::wide_lookup_walk(*e, *s, p, ref);
+  const auto after = stats_of(*e);
+  check(walk.launched && walk.same && walk.rounds >= 4 && walk.longest > FLYX_MAX_ROWS && walk.cut > 0,
+        what + ": " + std::to_string(walk.rounds) + " wide lookup rounds, " + std::to_string(walk.longest) +
+            " drafts accepted at most, " + std::to_string(walk.cut) + " cut: plain decoding's tokens");
+  check(after.layers > 0 && after.hits > before.hits && after.fills + after.mapped > before.fills + before.mapped,
+        what + ": they found experts in slots and in host memory (" + counted(after) + ")");
+}
+
 struct Case {
   std::string options;
   enum { kCache, kNone, kEither } layers;  // whether its decode layout's layers have a cache
@@ -463,9 +489,8 @@ void model_cases(const Model& m, const char* only) {
                                    {"expert_cache_static=34", Case::kCache},  // one or two of them never replaced
                                    {"expert_cache_prior=4", Case::kCache},
                                    {"expert_cache_mb=0", Case::kNone},
-                                   // Rounds no table kernel takes: each expert at its own address, a slot's through
-                                   // its host copy (the slot may hold another by then).
-                                   {"moe_tables=0", Case::kCache},
+                                   // Rounds that read each expert at an address of its own: no layer has a cache.
+                                   {"moe_tables=0", Case::kNone},
                                    // A latent block's copies in line, before its experts.
                                    {"expert_overlap=0", Case::kCache},
                                    // The CPU computes the cold experts it has kernels for; the others are cached.
@@ -483,6 +508,7 @@ void model_cases(const Model& m, const char* only) {
     check(together > 0 || !m.shares_rounds,
           what + ": " + std::to_string(together) + " of them with their rows together");
     served(m, m.name + ", " + std::to_string(m.experts) + " experts a layer, a server's requests");
+    wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
     if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits) ||
@@ -516,24 +542,26 @@ void model_cases(const Model& m, const char* only) {
     if (ahead) ahead->check_ran(what);
   }
   if (!only && !m.routes_ahead) {
-    // A load whose plan leaves two experts of each layer on the device without a host copy (single-copy residents):
-    // no round may replace one, for it could not be read again, and a layer that takes the cache finds them in place.
+    // A load whose plan leaves each layer's residents no host copy: a round that replaces one puts its bytes in the
+    // host place of the expert that comes in.
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, single-copy residents";
     EngineOptions o = options("", m.experts);
     using Json = test::PlacementPlan::Json;
+    Json parts = Json::array();
+    for (int e = 0; e < m.experts; ++e) parts.push_back(e);
     const test::PlacementPlan plan(o.prefill_chunk,
                                    Json::array({{{"kind", "expert_group"}, {"keep", "host_read"}},
                                                 {{"kind", "expert_group"},
                                                  {"keep", "resident"},
-                                                 {"parts", {0, 1}},
+                                                 {"parts", parts},
                                                  {"ownership", "single_copy"}}}),
                                    1);
     o.resource_plan_file = plan.path();
     auto e = load(m, o, what);
     check(same_replies(conversations(*e), want), what + ": the replies of every expert on the device");
     const auto s = stats_of(*e);
-    check(s.layers == 0 || s.pinned > 0,
-          what + ": a layer that takes the cache finds its single-copy residents in place (" + counted(s) + ")");
+    check(s.layers > 0 && s.fills > 0 && s.pinned == 0, what + ": rounds replaced experts (" + counted(s) + ")");
+    turns(*whole, *e, 0, what);
   }
   // Drafted rounds: lookup's and the MTP layer's (whose experts are a layer of their own).
   for (const bool mtp : {false, true}) {

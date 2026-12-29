@@ -331,8 +331,9 @@ bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, c
   plan::PlanRequest preq = bound_request(work);
   if (decode_layout_bound(work) && ctx_.planner->bound_decode_pass(preq)) return true;
   if (!first_round || !first_round->is_decode_round || first_round->session_id != work.session_id) return false;
-  // The walk follows the host-tier facts the allocator binds a decode plan with; the layouts the published one serves
-  // name the weights it holds.
+  // The walk follows the host-tier facts the allocator binds a decode plan with, and the experts the rounds left on the
+  // device; the layouts the published one serves name the weights it holds.
+  (void)learn_expert_moves();
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/true);
   ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
   ctx_.allocator->active_decode_layout_hashes(&preq.state.bound_layout_hashes);

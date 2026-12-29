@@ -3568,21 +3568,27 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
 }
 
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f) {
-  const PagedExpertLayer* dl = f.described_experts.get();
-  if (!m || !dl) return false;
   // Adapters are a load's (bind's moe_lora): their layer's GEMMs run without the tables (MoeRun).
-  if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b || f.lora) return false;
-  // gpt-oss's passes run GroupedMoe::mxfp4, which no gather takes.
-  if (m->need.moe_mxfp4) return false;
-  // The prompt MMQ kernel, the 8-bit MXFP4 pass kernel with its bits, or bf16 experts' kernels.
+  if (!m || !f.described_experts || f.lora || !m->opt.kernels.moe_tables) return false;
   const KernelOptions& o = m->opt.kernels;
-  const auto reads = [&](const ExpertMat& w) { return moe_pass_mmq_weights(w, o) || w.bf16_rows(); };
-  return o.moe_tables && reads(f.gate_up) && reads(f.down);
+  const bool biased = f.act.bias || f.down_b;
+  // moe_grouped_kernel's choices past the dp4a rounds' (sep_table's where gate and up lie apart).
+  const auto reads = [&](const ExpertMat& w, int K) {
+    if (w.bf16_rows()) return true;
+    if (!w.packed()) return w.q && !biased && !o.moe_vec && K % 64 == 0;
+    if (!moe_pass_mmq_weights(w, o)) return false;
+    if (w.blk.dtype != FLYX_DT_GGML_MXFP4 || f.gateless()) return !biased;
+    return m->need.moe_mxfp4_q8_passes && !f.separate_gate_up && K % 32 == 0;
+  };
+  return reads(f.gate_up, f.expert_in()) && reads(f.down, f.inter) &&
+         (!f.separate_gate_up || reads(f.up, f.expert_in()));
 }
 
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f) {
   if (!m || !m->opt.pass_gather || !paged::has_paged_weights(m) || !paged_pass_reads_tables(m, f)) return false;
   if (f.n_experts <= 0 || f.n_experts > kPassGatherExperts) return false;
+  // One gate|up matrix without biases, and not gpt-oss's passes (GroupedMoe::mxfp4), which no gather takes.
+  if (f.separate_gate_up || f.act.bias || f.down_b || m->need.moe_mxfp4) return false;
   // GEMMs that take a bank of copies with the bits of all the experts (a bank of bf16 rows runs other kernels).
   if (!moe_pass_mmq_weights(f.gate_up, m->opt.kernels) || !moe_pass_mmq_weights(f.down, m->opt.kernels)) return false;
   // Its down pairs in float32 (moe_pairs16_view).

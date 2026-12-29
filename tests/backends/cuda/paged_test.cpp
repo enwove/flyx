@@ -10280,10 +10280,12 @@ void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   rt.clear();
 }
 
-// Two experts whose bytes a round exchanged on the device (ObjectTable::exchange_contents): keys, owners and host copies
-// follow the bytes, addresses stay, so a plan with the new names moves nothing and one with the old names (an older
-// layout) brings the named experts back.  Objects of different sorts or with bytes only the device holds are refused.
-void test_exchange_contents_between_decode_plans() {
+// Two experts whose bytes a round exchanged (ObjectTable::exchange_names, ::exchange_host_places): keys and owners
+// follow the bytes, device addresses stay, so a plan with the new names moves nothing and one with the old names (an
+// older layout) brings the named experts back.  An expert with a host copy leaves the device for that copy's place; one
+// on the device alone for the place of the expert that came in.  Objects of different sorts or with device writes the
+// host copy lacks are refused.
+void test_exchange_experts_between_decode_plans() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
@@ -10376,11 +10378,12 @@ void test_exchange_contents_between_decode_plans() {
   const int t0 = tid_of(ex[0]), t2 = tid_of(ex[2]);
   EXPECT(device_holds(t0, ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
 
-  // A round copies expert 2 over expert 0.
+  // A round copies expert 2 over expert 0, which has its host copy.
   const uint8_t* slot = rt.resident_device_ptr(t0);
   CK(cudaMemcpy(const_cast<uint8_t*>(slot), rt.objects().get(t2).host_ptr(), g, cudaMemcpyHostToDevice));
   const uint64_t changes = rt.objects().weight_changes();
-  rt.objects().exchange_contents(t0, t2);
+  rt.objects().exchange_names(t0, t2);
+  rt.objects().exchange_host_places(t0, t2);
   EXPECT(rt.objects().weight_changes() > changes);  // (a publish that found the weights settled looks again)
   EXPECT(tid_of(ex[2]) == t0 && tid_of(ex[0]) == t2);
   EXPECT(rt.objects().find_by_owner(ObjectClass::expert_group, int(OwnerKind::layer), 3, 2) == t0);
@@ -10398,13 +10401,31 @@ void test_exchange_contents_between_decode_plans() {
   EXPECT(device_holds(tid_of(ex[0]), ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
   for (int e = 0; e < kExperts; ++e) EXPECT(host_holds(tid_of(ex[e]), ex[e]));
 
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(dense)); }));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_names(tid_of(ex[0]), tid_of(dense)); }));
   rt.objects().mark_dirty_range(tid_of(ex[0]), 0, g);
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_names(tid_of(ex[0]), tid_of(ex[3])); }));
   rt.objects().mark_dirty(tid_of(ex[0]), false);
-  rt.objects().clear_host_valid_range(tid_of(ex[3]), 0, g);
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
   EXPECT(host_holds(tid_of(ex[0]), ex[0]) && host_holds(tid_of(ex[3]), ex[3]));  // (a refusal changes nothing)
+
+  // Expert 1 on the device alone: a round puts 3 in its slot and 1 in 3's host place.
+  const int t1 = tid_of(ex[1]), t3 = tid_of(ex[3]);
+  rt.objects().release_host_backing(t1);
+  EXPECT(!rt.objects().get(t1).has_host_backing());
+  uint8_t* const place = rt.objects().get(t3).host_ptr();
+  CK(cudaMemcpy(const_cast<uint8_t*>(rt.resident_device_ptr(t1)), want[ex[3]].data(), g, cudaMemcpyHostToDevice));
+  std::memcpy(place, want[ex[1]].data(), g);
+  rt.objects().exchange_names(t1, t3);
+  EXPECT(tid_of(ex[3]) == t1 && tid_of(ex[1]) == t3 && rt.objects().get(t3).host_ptr() == place);
+  EXPECT(!rt.objects().get(t1).has_host_backing() && host_holds(t3, ex[1]) && device_holds(t1, ex[3]));
+  EXPECT(bind(decode_plan(0, 3)) == 0 && device_holds(t1, ex[3]));
+
+  // A host place changes hands with what is valid there, also with an object that has none.
+  rt.objects().exchange_host_places(t1, t3);
+  EXPECT(rt.objects().get(t1).host_ptr() == place && rt.objects().get(t1).host_range_valid(0, g));
+  EXPECT(!rt.objects().get(t3).has_host_backing() && !rt.objects().get(t3).host_range_valid(0, g));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_host_places(t1, tid_of(dense)); }));
+  rt.objects().exchange_host_places(t3, t1);
+  EXPECT(rt.objects().get(t3).host_ptr() == place && host_holds(t3, ex[1]));
   rt.clear();
 }
 
@@ -10651,9 +10672,10 @@ void test_expert_cache_beside_forks() {
   (void)cudaGetLastError();
 }
 
-// A slot's expert must be there to read again once another took its place: a resident whose host copy goes when it
-// moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.
-void test_expert_cache_seeds_no_single_copy() {
+// Every resident of a layer the cache seeds is a slot, also one whose only host copy goes with the bind: the expert a
+// round moves out takes the host place of the one that comes in.  A copy the GPU cannot read in host memory has no such
+// place, and the layer no cache: a cold expert's, or one kept beside a resident.
+void test_expert_cache_seeds_single_copies() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
@@ -10732,20 +10754,30 @@ void test_expert_cache_seeds_no_single_copy() {
   cache.layers[0].tables.head = &head;
   cache.layers[0].tables.bytes = g;
   cache.layers[0].prompt_seen.assign(kExperts, 0);
-  std::vector<const uint8_t*> hosts(kExperts);
-  for (int e = 0; e < kExperts; ++e) hosts[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
+  std::vector<const uint8_t*> bases(kExperts);
+  for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
   const std::vector<uint8_t> resident = {1, 1, 0, 0};
+  auto seeds = [&](bool cold) {
+    retire_expert_cache(st);
+    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold);
+    EXPECT(live == expert_cache_live(st, 0) && cache.live_layers == int(live));
+    return live;
+  };
 
-  // Experts 0 and 1 on the device, 1's host copy released once it moves: 0 alone is a slot.
+  // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
+  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  EXPECT(!seeds(false));
   rt.objects().set_release_host_on_move(tid[1], true);
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[0]});
-  EXPECT(expert_cache_slot_holds(st, 0, 0) && !expert_cache_slot_holds(st, 0, 1));
-  // Its pinned mirror kept: both are.
-  retire_expert_cache(st);
-  rt.mark_dual_copy_host(tid[1]);
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid.size() == 2 && expert_cache_slot_holds(st, 0, 1));
+  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  rt.objects().release_host_backing(tid[1]);
+  EXPECT(seeds(true) && cache.layers[0].slot_tid.size() == 2);
+  // Half of 0's copy valid; then half of the cold expert 2's.
+  for (const int e : {0, 2}) {
+    rt.objects().clear_host_valid_range(tid[e], 0, g / 2);
+    EXPECT(!seeds(true));
+    rt.objects().add_host_valid_range(tid[e], 0, g / 2);
+    EXPECT(seeds(true));
+  }
   retire_expert_cache(st);
   cache.host = nullptr;
   bm.paged_weights.reset();
@@ -14077,12 +14109,12 @@ int main() {
   run("test_dflash2_codebooks_bind_tells_their_place", test_dflash2_codebooks_bind_tells_their_place);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
-  run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
+  run("test_exchange_experts_between_decode_plans", test_exchange_experts_between_decode_plans);
   run("test_decode_moves_keep_dual_copy_weights", test_decode_moves_keep_dual_copy_weights);
   run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
   run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
   run("test_expert_cache_beside_forks", test_expert_cache_beside_forks);
-  run("test_expert_cache_seeds_no_single_copy", test_expert_cache_seeds_no_single_copy);
+  run("test_expert_cache_seeds_single_copies", test_expert_cache_seeds_single_copies);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_settled_weights_stay_as_the_whole_publish_leaves_them",
       test_settled_weights_stay_as_the_whole_publish_leaves_them);

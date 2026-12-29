@@ -165,7 +165,6 @@ struct DecodeDraft {
   double indexed_kv_worth_ms = 0.0;  // what the room K/V indexing would free saves a round as weights
   std::vector<HeldWeight> held;      // the weights the search placed on the device
   std::map<int, int> caches;         // the layers with an expert cache, and the experts a row routes to there
-  std::vector<int> slot_copies;      // residents with a host copy because their layer's cache replaces them
   bool any_streamed = false;         // a dense weight comes through the decode dense ring
   bool any_dense_cpu = false;        // a dense layer's MLP runs on the CPU
   std::unordered_map<int, DenseOffloadObject> cpu_dense;  // those layers' objects

@@ -106,87 +106,34 @@ void unpin_unprofitable_kv(const DecodeTask& t, const KvPins& pins, DecodeDraft*
   make_kv_pageable(t, visits, d);
 }
 
-// Whether resident `id` is a slot rounds may replace.  Before the host tiers are fixed (the load's plan) the pack
-// decides which residents keep a copy, and every one counts.
-bool is_slot(const DecodeTask& t, const DecodeDraft& d, int id) {
-  return !t.state().host_tiers_fixed ||
-         (d.walk.ownership[size_t(id)] == OwnershipPolicy::keep_host_for_streaming && d.pinned(id));
-}
-
-// A cached layer's residents are its slots only with a pinned host copy, and its cold experts must stay where the GPU
-// reads them in place (the backend seeds a layer on those alone, paged/expert_cache.cpp).  Once the host tiers are
-// fixed, the cached layers take that pinned room first, the ones needing the least first, as far as the budget holds it
-// beside what cannot spill to pageable memory (every layer where nothing caps pinned memory: a budget of 0).  Returns
-// the layers that got it, whose cold experts the spill leaves pinned; one left out has no slots, and
-// confirm_expert_caches drops it.
-std::unordered_set<int> pin_slot_copies(const DecodeTask& t, DecodeDraft* d) {
-  std::unordered_set<int> served;
-  if (!t.state().host_tiers_fixed || d->caches.empty() || t.state().single_copy_experts) return served;
+// A cached layer's cold experts must stay where the GPU reads them in place (the backend seeds a layer on those alone,
+// paged/expert_cache.cpp).  Once the host tiers are fixed, the cached layers take that pinned room first, the ones
+// needing the least first, as far as the budget holds it beside what cannot spill to pageable memory (every layer
+// where nothing caps pinned memory: a budget of 0).  Returns the layers that got it, whose cold experts the spill
+// leaves pinned; confirm_expert_caches drops one left out that lost any.
+std::unordered_set<int> layers_kept_pinned(const DecodeTask& t, const DecodeDraft& d) {
+  std::unordered_set<int> kept;
+  if (!t.state().host_tiers_fixed || d.caches.empty()) return kept;
   const uint64_t granule = host_granule(t);
-  const WalkResult base = t.walk(d->walk);
-  uint64_t spillable = 0;  // the cold experts' pinned copies, which the spill may move to pageable memory
-  for (const ResourceObject& o : t.manifest().objects)
-    if (o.kind == ObjectKind::expert_group && d->host_read(o.id) && d->pinned(o.id))
-      spillable += HostTierAllocator::round_up_granule(o.bytes, granule);
-  struct Need {
-    int layer = -1;
-    uint64_t copies = 0, cold = 0;
-    std::vector<int> ids;  // the residents that take a copy
-  };
-  std::vector<Need> needs;
-  for (const auto& [layer, top_k] : d->caches) {
-    const auto experts = t.facts.experts.find(layer);
-    if (experts == t.facts.experts.end()) continue;
-    Need need;
-    need.layer = layer;
-    bool cold_in_place = true;
-    for (int id : experts->second) {
-      const uint64_t bytes = HostTierAllocator::round_up_granule(t.object(id).bytes, granule);
-      if (!d->resident(id)) {
-        cold_in_place = cold_in_place && d->location(id) == ObjectLocation::host_read && d->pinned(id);
-        need.cold += bytes;
-        continue;
-      }
-      const uint64_t key = object_key_of(t.object(id));
-      if (t.session_resident(t.object(id)) || t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
-      need.copies += bytes;
-      need.ids.push_back(id);
-    }
-    if (cold_in_place) needs.push_back(std::move(need));
+  std::map<int, uint64_t> cold;  // by layer: the pinned copies the spill may move to pageable memory
+  uint64_t spillable = 0;
+  for (const ResourceObject& o : t.manifest().objects) {
+    if (o.kind != ObjectKind::expert_group || !d.host_read(o.id) || !d.pinned(o.id)) continue;
+    const uint64_t bytes = HostTierAllocator::round_up_granule(o.bytes, granule);
+    cold[o.owner.index] += bytes;
+    spillable += bytes;
   }
-  std::sort(needs.begin(), needs.end(), [](const Need& a, const Need& b) {
-    return a.copies + a.cold != b.copies + b.cold ? a.copies + a.cold < b.copies + b.cold : a.layer < b.layer;
-  });
+  std::vector<std::pair<uint64_t, int>> needs;
+  for (const auto& [layer, top_k] : d.caches) needs.emplace_back(cold[layer], layer);
+  std::sort(needs.begin(), needs.end());
+  const WalkResult base = t.walk(d.walk);
   uint64_t pinned = base.host_peak_bytes > spillable ? base.host_peak_bytes - spillable : 0;
-  uint64_t ram = base.host_peak_bytes + base.pageable_bytes;
-  if (d->walk.moves_off_device_in_other_phase.size() != t.objects())
-    d->walk.moves_off_device_in_other_phase.assign(t.objects(), 0);
-  for (const Need& need : needs) {
-    if (!base.valid || !t.budgets.pinned_cap().holds(pinned + need.copies + need.cold) ||
-        (t.budgets.ram_bytes != 0 && ram + need.copies > t.budgets.ram_bytes))
-      break;
-    pinned += need.copies + need.cold;
-    ram += need.copies;
-    served.insert(need.layer);
-    for (int id : need.ids) {
-      d->walk.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
-      d->walk.moves_off_device_in_other_phase[size_t(id)] = 1;
-      d->set_host_tier(id, false);
-      d->slot_copies.push_back(id);
-    }
+  for (const auto& [bytes, layer] : needs) {
+    if (!base.valid || !t.budgets.pinned_cap().holds(pinned + bytes)) break;
+    pinned += bytes;
+    kept.insert(layer);
   }
-  return served;
-}
-
-template <class Which>
-void drop_slot_copies(DecodeDraft* d, const Which& which) {
-  std::erase_if(d->slot_copies, [&](int id) {
-    if (!which(id)) return false;
-    d->walk.ownership[size_t(id)] = OwnershipPolicy::single_copy;
-    d->walk.moves_off_device_in_other_phase[size_t(id)] = 0;
-    if (d->resident(id)) d->walk.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
-    return true;
-  });
+  return kept;
 }
 
 // What a round reads of each expert group in place, by the manifest's steps, scaled by its routes over a uniform part.
@@ -275,23 +222,19 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
   make_kv_pageable(t, spilled_kv, d);
 }
 
-// Whether the backend keeps a cache on `layer` as the layout now is: enough residents rounds may replace, and every
-// cold expert read in place from pinned memory.
+// Whether the backend keeps a cache on `layer` as the layout now is: enough residents, and every cold expert read in
+// place from pinned memory.
 bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k) {
   const RuntimeStateSnapshot::ExpertCacheLayer* bounds = t.problem.cache_bounds(layer);
   const auto experts = t.facts.experts.find(layer);
   if (!bounds || experts == t.facts.experts.end()) return false;
-  int64_t residents = 0, replaceable = 0;  // (a session's own residents keep no host copy: no slot's)
+  int64_t residents = 0;
   for (int id : experts->second) {
-    if (!d.resident(id)) {
-      if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
-      continue;
-    }
-    ++residents;
-    if (!t.session_resident(t.object(id)) && is_slot(t, d, id)) ++replaceable;
+    if (d.resident(id)) ++residents;
+    else if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
   }
-  const int64_t slots = std::min<int64_t>(
-      std::max<int64_t>(0, replaceable - residents * bounds->fixed_percent / 100), bounds->most_slots);
+  const int64_t slots =
+      std::min<int64_t>(residents - residents * bounds->fixed_percent / 100, bounds->most_slots);
   return residents < int64_t(experts->second.size()) && slots >= int64_t(top_k);
 }
 
@@ -302,17 +245,13 @@ void place_host_copies(const DecodeTask& t, DecodeDraft* d) {
   default_tiers(t, d);
   unpin_unprofitable_kv(t, pins, d);
   if (streams_every_dense_layer(t)) stream_every_dense_layer(t, d);
-  const std::unordered_set<int> served = pin_slot_copies(t, d);
-  spill_past_pinned_budget(t, pins, served, d);
+  spill_past_pinned_budget(t, pins, layers_kept_pinned(t, *d), d);
 }
 
 // The stages since the residency may have taken a cached layer's residents or moved a cold expert to where the GPU does
-// not read it in place, or the slots' copies may not fit the pinned budget after all.  Such a layer is planned without
-// the cache: its misses are priced as any layer's, and its residents keep no copy for the cache's sake.
+// not read it in place.  Such a layer is planned without the cache: its misses are priced as any layer's.
 void confirm_expert_caches(const DecodeTask& t, DecodeDraft* d) {
-  if (!d->slot_copies.empty() && !pinned_fits(t, t.walk(d->walk))) drop_slot_copies(d, [](int) { return true; });
   std::erase_if(d->caches, [&](const auto& c) { return !keeps_cache(t, *d, c.first, c.second); });
-  drop_slot_copies(d, [&](int id) { return !d->resident(id) || d->caches.count(t.object(id).owner.index) == 0; });
 }
 
 // Where host memory holds every weight beside decode's other host state (32K to 256K contexts), the residents the next

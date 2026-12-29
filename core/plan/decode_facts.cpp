@@ -35,8 +35,9 @@ bool names_object(const ResourceManifest& m, const interfaces::StepUse& u) {
 }
 
 // Whether rounds may replace `layer`'s residents (the experts `ids`) by the experts they route to: the backend names
-// the layer (or, before it packed the experts, any), and every expert is an object of its own, all of one size, with
-// its host copy in pinned memory.
+// the layer (or, before it packed the experts, any), and every expert is an object of its own, all of one size, in
+// pinned memory or on the device alone (from where it takes the pinned place of the expert that replaces it: the tier
+// the load gave its key is that of a copy it does not have).
 bool takes_expert_cache(const DecodeProblem& p, const ResourceManifest& m, int layer, const std::vector<int>& ids) {
   const RuntimeStateSnapshot& st = p.req.state;
   if (!st.expert_cache || p.req.work.force_host_compute || st.pageable_weights_only || ids.size() < 2 ||
@@ -45,7 +46,9 @@ bool takes_expert_cache(const DecodeProblem& p, const ResourceManifest& m, int l
   const uint64_t bytes = m.objects[size_t(ids.front())].bytes;
   return std::all_of(ids.begin(), ids.end(), [&](int id) {
     const ResourceObject& o = m.objects[size_t(id)];
-    return o.expert_count <= 1 && o.bytes == bytes && !st.pageable_weight(object_key_of(o));
+    const uint64_t key = object_key_of(o);
+    const bool on_device_alone = st.single_copy_experts && st.prev_decode_resident_keys.contains(key);
+    return o.expert_count <= 1 && o.bytes == bytes && (on_device_alone || !st.pageable_weight(key));
   });
 }
 

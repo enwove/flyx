@@ -1262,9 +1262,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::SlabSink* slab_sink = nullptr;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
-  // True when such a group lies in a layer whose prompt GEMMs do not all read the group tables
-  // (paged_pass_reads_tables): a pass on that layout could not stage it, and seq_limits takes no prompt there.
-  bool paged_pageable_pass_unread = false;
+  // True when such a group, or the decode expert cache, is in a layer whose prompt GEMMs do not all read the group
+  // tables (paged_pass_reads_tables): a pass on that layout could not find its experts, and seq_limits takes no prompt
+  // there.
+  bool paged_pass_unread = false;
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
   // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
@@ -2798,9 +2799,9 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 // down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
-// decide it: paged experts in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for
-// every bank (moe_pass_mmq_weights) or rows of bf16.  A pass on a decode layout stages the pageable groups its rows
-// route to into those tables alone (MoeRun::paged_experts).
+// decide it: paged experts without adapters, whose GEMMs are the prompt MMQ kernel's (moe_pass_mmq_weights) or
+// NVFP4's without biases, the MXFP4 pass kernel's, or bf16 rows'.  A pass on a decode layout finds the experts its
+// rounds moved, and stages the pageable groups its rows route to, in those tables alone (MoeRun::paged_experts).
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:

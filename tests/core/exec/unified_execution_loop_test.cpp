@@ -4794,6 +4794,48 @@ void test_new_session_joins_bound_decode_layout() {
   CHECK(rig.mock_bm.set_plan_calls == publishes + 1 && !rig.allocator.has_active_decode_session(3));
 }
 
+// The same after rounds that exchanged experts (flyx_backend_api::expert_cache_moves): the join learns them first and
+// holds the experts the device holds, so that its publish moves none back.
+void test_new_session_joins_exchanged_experts() {
+  BoundDecodeRig rig;
+  rig.allow_host_compute = true;
+  rig.mock_api.expert_cache_moves = mock_expert_cache_moves;
+  rig.mock_api.expert_cache_layers = mock_expert_cache_layers;
+  rig.mock_bm.cache_layers = 3;
+  rig.state = [](RuntimeStateSnapshot* st) { st->expert_cache = true; };
+  UnifiedExecutionLoop loop1, loop2;
+  rig.bind(loop1, 1, 16384);
+  rig.bind(loop2, 2, 16384);
+  CHECK(loop1.prepare_step(rig.work(0, 600, false)).ok);
+  CHECK(loop1.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.expert_cache_live());
+
+  plan::KeySet held = rig.allocator.last_decode_resident_keys();
+  for (int layer = 0; layer < 3 && rig.mock_bm.moves.empty(); ++layer) {
+    std::optional<uint64_t> on, off;
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      (held.count(k) ? on : off) = k;
+    }
+    if (on && off) rig.mock_bm.moves = {{*on, *off}};
+  }
+  CHECK(rig.mock_bm.moves.size() == 1);
+  if (rig.mock_bm.moves.empty()) return;
+  held.erase(rig.mock_bm.moves[0].out_key);
+  held.insert(rig.mock_bm.moves[0].in_key);
+
+  WorkBatch prompt = rig.work(0, 40, false), first = rig.work(40, 1, true);
+  prompt.session_id = first.session_id = 2;
+  CHECK(loop2.prompt_on_bound_decode(prompt, &first) && loop2.bound_layout_joins() == 1);
+  CHECK(rig.mock_bm.moves.empty());
+  const plan::KeySet& now = rig.allocator.last_decode_resident_keys();
+  for (int layer = 0; layer < 3; ++layer)
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      CHECK(now.count(k) == held.count(k));
+    }
+  CHECK(rig.allocator.has_active_decode_session(1) && rig.allocator.has_active_decode_session(2));
+}
+
 // A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
 // CPU computes, dense layers streamed through the decode dense ring.  The prompt solves its own layout instead.  The
 // allocator says which of them carries a ring (PlanAllocator::decode_ring: a reply's rounds one at a time until its
@@ -5214,6 +5256,7 @@ int main() {
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   test_prompt_on_bound_decode_keeps_layout();
   test_wide_prompt_on_bound_decode_within_its_room();
+  test_new_session_joins_exchanged_experts();
   test_new_session_joins_bound_decode_layout();
   test_prompt_off_decode_layouts_a_pass_cannot_read();
   test_prompt_on_pageable_decode_layout_priced();

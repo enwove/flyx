@@ -1180,6 +1180,27 @@ void test_expert_cache_layout() {
         "expert cache: a layer without pinned host copies keeps its split (" + std::to_string(beside) + " of " +
             std::to_string(alone) + "), the others share");
 
+  // An expert on the device alone has no host copy, whatever tier the load gave its key: its layer takes the cache.  A
+  // resident with a pageable copy bars it.
+  rig.req.state.fixed_host_pageable_keys.clear();
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group && cached.resident_keys.count(o.key))
+      rig.req.state.fixed_host_pageable_keys.insert(o.key);
+  rig.req.state.prev_decode_resident_keys = traded(cached);  // (what came in took the tier of what went out)
+  for (const auto& o : cached.manifest->objects)
+    if (o.kind == ObjectKind::expert_group && rig.req.state.prev_decode_resident_keys.count(o.key) !=
+                                                  cached.resident_keys.count(o.key)) {
+      if (!rig.req.state.fixed_host_pageable_keys.erase(o.key)) rig.req.state.fixed_host_pageable_keys.insert(o.key);
+    }
+  rig.req.state.single_copy_experts = true;
+  const UnifiedPlan single = solve(planner);
+  check(single.expert_cache_layers == every_layer &&
+            single.resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: residents on the device alone take it, and stay");
+  rig.req.state.single_copy_experts = false;
+  check(solve(planner).expert_cache_layers.empty(), "expert cache: residents with pageable copies do not");
+  rig.req.state.prev_decode_resident_keys.clear();
+
   // No layer takes the cache (here every layer's host copies are pageable): the layout is the one without it, the
   // experts the device holds priced as a fixed set's residents, which go for hotter experts.
   for (const auto& o : cached.manifest->objects)
@@ -1195,12 +1216,13 @@ void test_expert_cache_layout() {
 }
 
 // A layer is planned as the cache's only where the backend seeds one (paged/expert_cache.cpp): its cold experts read in
-// place from pinned pages, fewer residents than experts, and at least a round's worth of them keeping a pinned host copy
-// to read again once another expert took their place.  Once the host tiers are fixed, the cached layers' residents keep
-// those copies where the pinned budget holds them beside the cold experts it keeps pinned (all of them where nothing
-// caps pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In the load's plan (tiers not fixed), a layer the tier solve
-// left a pageable cold expert has no cache either: its pinned ones go to the CPU.
-void test_expert_cache_slot_copies() {
+// place from pinned pages, and fewer residents than experts but at least a round's worth.  A resident needs no host copy
+// for it: the expert a round moves out takes the host place of the one that comes in.  Once the host tiers are fixed,
+// the cached layers keep their cold experts pinned as far as the budget holds them (all of them where nothing caps
+// pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In
+// the load's plan (tiers not fixed), a layer the tier solve left a pageable cold expert has no cache either: its pinned
+// ones go to the CPU.
+void test_expert_cache_pinned_budget() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
   expert_cache_round(rig);
@@ -1208,7 +1230,7 @@ void test_expert_cache_slot_copies() {
   rig.req.state.expert_cache = true;
   rig.req.state.decode_experts = sh.top_k + 3;  // (few residents: a fixed set's misses go to the CPU here)
   struct Layer {
-    int residents = 0, copies = 0, cold = 0, cold_pinned = 0, cpu = 0;
+    int residents = 0, cold = 0, cold_pinned = 0, cpu = 0;
     bool cold_in_place() const { return cold_pinned == cold && cpu == 0; }
   };
   UnifiedPlanner planner;
@@ -1216,7 +1238,7 @@ void test_expert_cache_slot_copies() {
   auto layers = [&](uint64_t pinned_bytes) {
     rig.req.state.budgets.pinned_bytes = pinned_bytes;
     const UnifiedPlan p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
-    check(p.ok, "slot copies: plan ok: " + p.error);
+    check(p.ok, "pinned cache: plan ok: " + p.error);
     named = p.expert_cache_layers;
     std::vector<Layer> out(size_t(sh.layers));
     const WalkPlan& wp = p.walk_plan;
@@ -1230,7 +1252,6 @@ void test_expert_cache_slot_copies() {
                               : !(id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
       if (wp.keep[id] == Keep::resident) {
         ++l.residents;
-        l.copies += pinned && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming;
       } else {
         ++l.cold;
         l.cold_pinned += pinned && wp.keep[id] == Keep::host_read;
@@ -1250,22 +1271,22 @@ void test_expert_cache_slot_copies() {
     for (size_t i = 0; i < planned_layers.size(); ++i) {
       const Layer& l = planned_layers[i];
       const bool planned = l.cold_in_place();
-      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.copies >= sh.top_k;
+      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.residents >= sh.top_k;
       cached += planned;
       seeded += seeds;
       agree += planned == seeds;
       if (seeds) seeding.push_back(int(i));
     }
-    check(named == seeding, "slot copies: the plan names the layers the backend seeds (pinned " +
+    check(named == seeding, "pinned cache: the plan names the layers the backend seeds (pinned " +
                                 std::to_string(pinned_mib) + " MiB)");
-    std::printf("  slot copies, pinned %" PRIu64 " MiB: %d layers cached, %d seeded\n", pinned_mib, cached, seeded);
-    check(agree == sh.layers, "slot copies: the planner's cached layers are the ones the backend seeds (pinned " +
+    std::printf("  pinned cache, %" PRIu64 " MiB: %d layers cached, %d seeded\n", pinned_mib, cached, seeded);
+    check(agree == sh.layers, "pinned cache: the planner's cached layers are the ones the backend seeds (pinned " +
                                   std::to_string(pinned_mib) + " MiB)");
-    if (pinned_mib == 10240) check(cached == sh.layers, "slot copies: a pinned budget that holds every copy");
-    if (pinned_mib == 0) check(cached == sh.layers, "slot copies: no cap on pinned memory (budget 0) holds every copy");
+    if (pinned_mib == 10240) check(cached == sh.layers, "pinned cache: a budget that holds every cold expert");
+    if (pinned_mib == 0) check(cached == sh.layers, "pinned cache: no cap on pinned memory (budget 0) holds every one");
     partly += cached > 0 && cached < sh.layers;
   }
-  check(partly > 0, "slot copies: a pinned budget that holds some layers' copies caches those");
+  check(partly > 0, "pinned cache: a budget that holds some layers' cold experts caches those");
 
   // The load's plan: a layer whose cold experts the tier solve spilled in part to pageable memory has no cache, and the
   // CPU computes its pinned ones where it beats the bus.
@@ -1276,9 +1297,9 @@ void test_expert_cache_slot_copies() {
     ++spilled;
     on_cpu += l.cpu > 0;
   }
-  std::printf("  slot copies, the load's plan: %d layers with pageable cold experts, %d of them on the CPU\n", spilled,
+  std::printf("  pinned cache, the load's plan: %d layers with pageable cold experts, %d of them on the CPU\n", spilled,
               on_cpu);
-  check(spilled > 0 && on_cpu > 0, "slot copies: a layer the tier solve left pageable cold experts has no cache");
+  check(spilled > 0 && on_cpu > 0, "pinned cache: a layer the tier solve left pageable cold experts has no cache");
 }
 
 // The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first: a layer it
@@ -2262,7 +2283,8 @@ bool kv_on_device(const UnifiedPlan& p) {
 // The requests a settled layout answers only as the solve would, or leaves to it: each against a planner without one.
 // A decode layout walked again for another session (decode_layout_for_session): every weight where the layout put
 // it, the session's own objects placed as the layout placed the first session's, the walk the session's own (a
-// quarter of the context: smaller K/V).  Walked for its own session, it is the layout itself.  Refused where the
+// quarter of the context: smaller K/V).  Walked for its own session, it is the layout itself.  After rounds that
+// exchanged a layer's experts, the weights are where those left them.  Refused where the
 // manifests do not list the same objects, a weight is in the session's scope, or the layout carries a decode dense
 // ring.
 void test_decode_layout_for_session() {
@@ -2339,6 +2361,37 @@ void test_decode_layout_for_session() {
             itself.walk_result.held_peak_bytes == from.walk_result.held_peak_bytes &&
             itself.walk_result.pageable_stage_bytes == from.walk_result.pageable_stage_bytes,
         "join walk: walked for its own session it is the layout itself");
+
+  // The rounds since exchanged an expert of each layer: the walk holds what the device holds.  A layer with more
+  // residents than the layout gave it keeps the layout's.
+  auto held = state;
+  held.prev_decode_resident_keys = from.resident_keys;
+  std::map<int, std::pair<uint64_t, uint64_t>> pair_of;  // by layer: a resident, a cold expert
+  for (const auto& o : from.manifest->objects)
+    if (o.kind == ObjectKind::expert_group)
+      (from.resident_keys.contains(object_key_of(o)) ? pair_of[o.owner.index].first : pair_of[o.owner.index].second) =
+          object_key_of(o);
+  KeySet expected = joined.resident_keys;
+  int exchanged = 0;
+  for (const auto& [layer, pair] : pair_of) {
+    if (!pair.first || !pair.second) continue;
+    held.prev_decode_resident_keys.insert(pair.second);
+    if (layer == 2) continue;  // (one more, none less)
+    held.prev_decode_resident_keys.erase(pair.first);
+    expected.erase(pair.first);
+    expected.insert(pair.second);
+    ++exchanged;
+  }
+  const UnifiedPlan followed = decode_layout_for_session(from, other.manifest, other.manifest_req, held);
+  check(exchanged > 1 && followed.ok && followed.resident_keys == expected &&
+            followed.held_peak_bytes == joined.held_peak_bytes,
+        "join walk: a layer's experts are those the rounds left on the device");
+  bool located = followed.ok;
+  for (const auto& o : other.manifest->objects)
+    if (located && o.kind == ObjectKind::expert_group)
+      located = (followed.object_locations[size_t(o.id)] == interfaces::ObjectLocation::resident) ==
+                expected.contains(object_key_of(o));
+  check(located, "join walk: and so are their places");
 
   auto fewer = std::make_shared<ResourceManifest>(*other.manifest);
   fewer->objects.pop_back();
@@ -3251,7 +3304,7 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_expert_cache_layout();
-  test_expert_cache_slot_copies();
+  test_expert_cache_pinned_budget();
   test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();

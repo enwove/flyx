@@ -315,6 +315,46 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
   return h;
 }
 
+namespace {
+
+// Rounds exchange the experts of a layer with an expert cache one for one: each takes the decisions of the one it
+// changed places with, so that the device keeps what it holds now (`on_device`).  A layer whose residents are not as
+// many as the plan gives it did not change so, and keeps the plan's.
+void follow_expert_exchanges(const ResourceManifest& m, const KeySet& on_device, WalkPlan* wp,
+                             std::vector<interfaces::ObjectLocation>* locations) {
+  struct Moved {
+    std::vector<int> out, in;
+  };
+  std::map<int, Moved> layers;
+  for (const ResourceObject& o : m.objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    const bool planned = wp->keep[size_t(o.id)] == Keep::resident;
+    if (planned == on_device.contains(object_key_of(o))) continue;
+    Moved& moved = layers[o.owner.index];
+    (planned ? moved.out : moved.in).push_back(o.id);
+  }
+  const auto exchange = [](auto* decisions, size_t a, size_t b) {
+    if (std::max(a, b) < decisions->size()) std::swap((*decisions)[a], (*decisions)[b]);
+  };
+  for (const auto& [layer, moved] : layers) {
+    if (moved.out.size() != moved.in.size()) continue;
+    for (size_t i = 0; i < moved.out.size(); ++i) {
+      const size_t a = size_t(moved.out[i]), b = size_t(moved.in[i]);
+      exchange(&wp->keep, a, b);
+      exchange(&wp->hold_between_uses, a, b);
+      exchange(&wp->host_pageable, a, b);
+      exchange(&wp->host_file_backed, a, b);
+      exchange(&wp->moves_off_device_in_other_phase, a, b);
+      exchange(&wp->compute_target, a, b);
+      exchange(&wp->ownership, a, b);
+      exchange(&wp->host_tier, a, b);
+      exchange(locations, a, b);
+    }
+  }
+}
+
+}  // namespace
+
 UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<const ResourceManifest> target,
                                       const ManifestRequest& target_req, const RuntimeStateSnapshot& state) {
   UnifiedPlan out;
@@ -329,9 +369,12 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   ResourceManifest source = *from.manifest;
   if (rebind_session_objects(&source, target_req.session_id)) return refused("a weight in its session's scope");
   const ProjectionIndexMap map = build_projection_index_map(&source, *target);
+  WalkPlan held = from.walk_plan;
+  std::vector<interfaces::ObjectLocation> locations = from.object_locations;
+  follow_expert_exchanges(source, state.prev_decode_resident_keys, &held, &locations);
   WalkSource src;
   src.phase = 1;
-  src.walk_plan = &from.walk_plan;
+  src.walk_plan = &held;
   src.manifest = &source;
   src.layout_hash = from.layout_hash;
   src.shape = from.shape;
@@ -358,11 +401,11 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   out.manifest = std::move(target);
   out.manifest_req = target_req;
   out.held_peak_bytes = walk_held_vram(wr);
-  // Each object where `from` put the object of its key (every target object has one: none missing).
+  // Each object where the object of its key is (every target object has one: none missing).
   out.object_locations.assign(m.objects.size(), interfaces::ObjectLocation::streamed);
   for (size_t t = 0; t < m.objects.size(); ++t) {
     const size_t s = map.same_keys ? t : size_t(map.from[t]);
-    if (s < from.object_locations.size()) out.object_locations[t] = from.object_locations[s];
+    if (s < locations.size()) out.object_locations[t] = locations[s];
   }
   out.walk_plan = std::move(wp);
   out.walk_result = std::move(wr);

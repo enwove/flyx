@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode expert cache (expert_cache.cu): a round's routed experts found in a layer's device slots, or brought
 // there from pinned host memory, ahead of the layer's expert GEMMs, which read every expert through the layer's base
-// table.
+// table.  An expert that leaves the device without a host copy takes the host place of the one that comes in: every
+// expert has one home, and a layer's host places hold the experts its slots do not.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -27,9 +28,12 @@ struct ExpertCacheHead {
   uint64_t pinned = 0, hits = 0, fills = 0, mapped = 0;
 };
 
+// An expert's bytes from its host copy at `src` to the slot at `dst`; `back`: where the slot's own bytes go first (the
+// place at `src`), the expert that leaves it having no other copy (null: it has one).
 struct ExpertCacheCopy {
   const uint8_t* src = nullptr;
   uint8_t* dst = nullptr;
+  uint8_t* back = nullptr;
 };
 
 // A layer's cache on the device.  The addresses do not change while the model is open, so a captured round graph
@@ -44,21 +48,21 @@ struct ExpertCacheTables {
   int32_t* copies = nullptr;            // the last plan's copies, and the list of them [experts]
   ExpertCacheCopy* copy = nullptr;
   const uint8_t** bases = nullptr;      // [experts]: the layer's base table, what its GEMMs read (ExpertGroupTable)
-  const uint8_t* const* hosts = nullptr;  // [experts]: the experts' pinned host copies
+  const uint8_t** hosts = nullptr;      // [experts]: the experts' pinned host copies (null: on the device alone)
   uint8_t* resident = nullptr;          // [experts]: 1 where bases[e] is device memory
   int experts = 0;
   size_t bytes = 0;                     // an expert's bytes, a multiple of 16
 };
 
 // Gives every expert of `ids` [pairs] that lies in host memory a slot: the slots whose expert was routed to longest ago
-// (slot_used + expert_bonus, the lower slot on a tie), never one this plan's own ids need.  Rewrites bases, resident
-// and the slot tables, and lists the copies expert_cache_fill makes.  An expert past the slots stays in host memory,
-// where its base goes on pointing: the GEMMs read the same bytes either way.
+// (slot_used + expert_bonus, the lower slot on a tie), never one this plan's own ids need.  Rewrites bases, resident,
+// hosts and the slot tables, and lists the copies expert_cache_fill makes.  An expert past the slots stays in host
+// memory, where its base goes on pointing: the GEMMs read the same bytes either way.
 void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st);
 
-// The last plan's copies, read by the shaders from mapped host memory, in one launch of `blocks` blocks
-// (0: kExpertCacheFillBlocks); none: every block leaves at once.  Bytes [lo, hi) of every expert copied (hi 0: up to
-// its last), both multiples of 16.
+// The last plan's copies, read (and, with a copy's `back`, written) by the shaders in mapped host memory, in one launch
+// of `blocks` blocks (0: kExpertCacheFillBlocks); none: every block leaves at once.  Bytes [lo, hi) of every expert
+// copied (hi 0: up to its last), both multiples of 16.
 constexpr int kExpertCacheFillBlocks = 128;
 // Copies made beside other work on the device (a latent block's mixer and projections), in fewer blocks than a fill
 // alone: docs/design/weight-offload.md's "Why these defaults" has what 16 rests on.

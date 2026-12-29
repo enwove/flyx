@@ -25,7 +25,8 @@ class LayerBinding {
 
   void bind(bool seed_cache) {
     for (size_t gi = 0; gi < el_.groups.size(); ++gi) bind_group(gi);
-    if (seed_cache) take_cached_slots();
+    // (from then on only the layer's tables say where an expert is)
+    if (seed_cache) cached_ = seed_expert_cache_layer(pub_.m, pub_.st, index_, bases_, on_device_, cold_in_place_);
     el_.resident_experts = resident_experts_;
     el_.baseline_bases = bases_;
     size_stage();
@@ -101,21 +102,6 @@ class LayerBinding {
     for (int e = ge.first_expert; e < end; ++e) mask[size_t(e)] = 1;
   }
 
-  // The layer's part of the decode expert cache.  A slot's expert may be another one by the next round: only the
-  // layer's tables say where an expert is, and a launch on a group's own address (moe_layer's banks) reads the host
-  // copy, which stays.
-  void take_cached_slots() {
-    cached_ = seed_expert_cache_layer(pub_.m, pub_.st, index_, bases_, hosts_, on_device_, cold_in_place_);
-    for (size_t gi = 0; cached_ && gi < groups_.size(); ++gi) {
-      if (!expert_cache_slot_holds(pub_.st, index_, int(gi))) continue;
-      const ExpertGroupEntry& ge = el_.groups[gi];
-      PagedExpertGroup& pg = groups_[gi];
-      pg.resident = false;
-      pg.host_read = true;
-      bind_paged_group_mats(pg, ge.layout, ge.host_ptr, ge.count);
-    }
-  }
-
   // The stage holds the largest layer's pageable groups that the widest round may route to.
   void size_stage() {
     if (pageable_slabs_.empty()) return;
@@ -141,13 +127,14 @@ class LayerBinding {
     if (on_cpu) cold_.any_cpu = true;
     if (pub_.decode()) take_split(moe, on_cpu);
 
-    // A pass stages a pageable group into the layer's tables alone.
-    const bool pageable_read = !any_pageable_ || paged_pass_reads_tables(pub_.m, moe);
-    if (!all_resident_ && !pageable_read) cold_.pass_unread = true;
+    // A pass stages a pageable group into the layer's tables alone, and finds a cached layer's experts there.
+    const bool tables_only = any_pageable_ || cached_;
+    const bool pass_reads = !tables_only || paged_pass_reads_tables(pub_.m, moe);
+    if (!all_resident_ && !pass_reads) cold_.pass_unread = true;
     pub_.set(moe.paged_all_resident, all_resident_);
     pub_.set(moe.paged_cold_experts,
              all_resident_ ? 0 : std::max(0, el_.n_experts - resident_experts_ - streamed_experts_));
-    pub_.set(moe.paged_cold_pass_readable, !all_resident_ && cold_pass_readable_ && pageable_read);
+    pub_.set(moe.paged_cold_pass_readable, !all_resident_ && cold_pass_readable_ && pass_reads);
     pub_.set(moe.paged_any_cpu_compute, on_cpu);
     pub_.set(moe.paged_any_pageable_cold, any_pageable_);
     if (ColdWorkExecutor* const dispatch = pub_.m->cpu_dispatch()) take_policy(*dispatch, moe, on_cpu);

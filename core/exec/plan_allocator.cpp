@@ -491,6 +491,17 @@ uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const n
   return last_decode_resident_keys_.hash();
 }
 
+namespace {
+// Puts `b` where `a` alone is in the set, and the other way round.  Returns whether the set changed.
+bool exchange_keys(plan::KeySet* set, uint64_t a, uint64_t b) {
+  const bool has_a = set->count(a) != 0;
+  if (has_a == (set->count(b) != 0)) return false;
+  set->erase(has_a ? a : b);
+  set->insert(has_a ? b : a);
+  return true;
+}
+}  // namespace
+
 bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) {
   if (n == 0 || (active_valid_ && active_phase_ != 1)) return false;
   // Each of these is shared with the plans bound on it (CompiledEntry): changed in copies, never in place.
@@ -498,6 +509,7 @@ bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) 
   std::shared_ptr<plan::ActiveWeightLayout> weights =
       active_weights_ ? std::make_shared<plan::ActiveWeightLayout>(*active_weights_) : nullptr;
   plan::KeySet residents = last_decode_resident_keys_;
+  bool tiers_changed = false;
   for (size_t i = 0; i < n; ++i) {
     const uint64_t a = moves[i].out_key, b = moves[i].in_key;
     if (pool)
@@ -517,9 +529,17 @@ bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) 
       if (ea) map[b] = *ea;
       if (eb) map[a] = *eb;
     }
-    const bool had_a = residents.erase(a) > 0, had_b = residents.erase(b) > 0;
-    if (had_a) residents.insert(b);
-    if (had_b) residents.insert(a);
+    exchange_keys(&residents, a, b);
+    // An expert takes the host place, and so the tier, of the one it changed places with.
+    for (plan::KeySet* keys : {&session_pinned_keys_, &host_pageable_keys_}) tiers_changed |= exchange_keys(keys, a, b);
+  }
+  if (tiers_changed) {
+    // The next layout is compiled from the tiers as they are now; the bound ones stay bound, whoever is in their slots.
+    const uint64_t bound = inputs_version_;
+    mark_inputs_changed();
+    for (ActiveEntry& e : active_decode_keys_)
+      if (e.key.inputs_version == bound) e.key.inputs_version = inputs_version_;
+    if (active_.key.inputs_version == bound) active_.key.inputs_version = inputs_version_;
   }
   if (pool) pool->seal();
   // Two residents that exchange slots leave the residents as they were, not the slots: the next layout is solved from

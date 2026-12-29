@@ -5435,6 +5435,14 @@ bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int 
   return true;
 }
 
+bool moe_wide_round_takes(const ExpertMat& w, int rows, int top_k, const MoeScratch* sc, const Launch& L) {
+  if (!L.round_rows || rows <= FLYX_MAX_ROWS) return false;
+  const bool q8 = w.packed() ? w.blk.q8 && !w.blk.mxfp8 && !w.blk.bf16
+                             : w.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8;
+  return q8 && sc && sc->tasks && sc->pairs && sc->q8_a && sc->down_buf && w.n_experts <= sc->max_experts &&
+         top_k <= sc->max_top_k;
+}
+
 bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                              const Launch& L) {
   if (rows <= 0 || !W_meta.packed() || W_meta.blk.dtype != FLYX_DT_GGML_MXFP4) return false;

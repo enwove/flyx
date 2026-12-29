@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Wide lookup rounds (the backend option wide=1: up to FLYX_MAX_WIDE_ROWS rows) held to plain decoding's tokens: the
-// walk golden_test.cpp and gguf_test.cpp take them on (wide_lookup_walk).
+// walk golden_test.cpp, gguf_test.cpp and expert_cache_test.cpp take them on (wide_lookup_walk).
 #pragma once
 
 #include <algorithm>
@@ -11,6 +11,7 @@
 #include "core/exec/engine.h"
 #include "core/session/session.h"
 #include "flyx/backend_abi.h"
+#include "tests/common/shared_rounds.h"
 
 namespace flyx::test {
 
@@ -36,7 +37,8 @@ struct WideWalk {
 // decoding's tokens after the prompt): round after round the plans of 31, 47 and 63 drafts in turn, each given plain
 // decoding's own continuation, so that every row is accepted, and every fourth round one draft wrong past the first
 // 16 rows, so that the round is cut there.  It goes on while the tokens are plain decoding's and ref holds a round.
-inline WideWalk wide_lookup_walk(const Engine& wide, Session& s, const std::vector<int32_t>& prompt,
+// Each round goes out under the session's decode home.
+inline WideWalk wide_lookup_walk(Engine& wide, Session& s, const std::vector<int32_t>& prompt,
                                  const std::vector<int32_t>& ref) {
   const std::vector<size_t> ks = wide_lookup_plans(wide);
   WideWalk walk;
@@ -57,6 +59,7 @@ inline WideWalk wide_lookup_walk(const Engine& wide, Session& s, const std::vect
     g.n_drafts = w;
     g.drafts_at = static_cast<int32_t>(prompt.size() + walk.at);
     flyx_round_result r{};
+    const DecodeHome home(&wide, s, "a wide lookup round");
     if (wide.api()->launch(wide.lookup_plan(k), s.seq(), &g) != 0 || wide.api()->read(s.seq(), &r) != 0) {
       walk.launched = false;
       break;
