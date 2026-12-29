@@ -44,11 +44,10 @@ another build's (`--base-bin`): its steps `kl`, `chunked`, `mtp`, `precision`, `
 `compare`, which run by default, and `flash` for NemoChonk Flash, chosen with `--steps`. A step without the inputs it
 needs is reported as not run. Its docstring gives each step's commands and bars; it prints one table.
 
-CI runs on hosted runners without a GPU: every pull request the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`), and
-the CUDA build, compiled and not run (`cuda-compile`), when it touches its paths; every night the CPU tests on Windows
-and the CUDA build; and a published release's
-assets on seven Linux distributions and Windows. The GPU suite (`tools/ci/gpu.sh`) runs on a maintainer's machine:
-there is no GPU runner. See [tools/ci/README.md](../tools/ci/README.md).
+Every pull request and push to `main` runs the `cpu` preset on Ubuntu (`tools/ci/cpu.sh`). Changes matching
+the CUDA workflow's paths also compile the CUDA build. Every night CI runs the CPU tests on Windows and compiles
+CUDA on Ubuntu. Release checks cover seven Linux distributions and Windows. Hosted runners have no GPU, so the
+GPU suite (`tools/ci/gpu.sh`) runs on a maintainer's machine. See [tools/ci/README.md](../tools/ci/README.md).
 
 ---
 
@@ -115,6 +114,7 @@ so that tests can set up their fixtures in parallel and CI can cache them separa
 | `pixtral_oracle/` | `pixtral_oracle.py` | Private to the oracle test |
 
 Generators with stamps rebuild when an input changes or an expected file is missing, including after a CI cache hit.
+The [CI cache groups](../tools/ci/README.md#caches) separate models with independent stamps even within `core/`.
 
 **The GPU's slots.** Every test preset runs 8 tests at once and hands the GPU tests out over
 `tests/gpu_resources.json`: one GPU of 8 slots, a slot a test, the same as `-j 8` alone gave them. CPU tests take no
