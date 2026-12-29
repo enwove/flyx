@@ -16,28 +16,8 @@ jobs:
   cpu:
     name: CPU build & tests (Ubuntu)
     runs-on: ubuntu-latest
-    env:
-      # CMakeLists.txt compiles through ccache when it is installed.  The precompiled headers need the pch and time
-      # sloppiness (ccache cannot see into them otherwise and compiles every file using one), and a header just made
-      # by the build is fine to cache here: nothing edits the tree while it compiles.
-      CCACHE_MAXSIZE: 500M
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build ccache
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
-
-      - name: Restore compiler cache
-        id: ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -77,27 +57,13 @@ jobs:
       - uses: ./.github/actions/cache-test-fixtures
 
       - name: Build and test (cpu preset)
-        # CTest runs several generators at once. Avoid spinning on the runner's few cores between small products.
+        uses: ./.github/actions/compile
+        with:
+          tier: cpu
+        # Avoid spinning on the runner's few cores between small products in parallel fixture generators.
         env:
           OMP_WAIT_POLICY: PASSIVE
           OPENBLAS_NUM_THREADS: 1
-        run: |
-          ccache --zero-stats
-          bash tools/ci/cpu.sh
-
-      - name: Compiler cache statistics
-        if: always()
-        run: ccache --show-stats --verbose
-
-      # Refresh the shared snapshot on main. Only save a private one if the PR had to start from scratch.
-      - name: Save compiler cache
-        if: >-
-          !cancelled() && steps.ccache.outputs.cache-hit != 'true' &&
-          (github.ref == 'refs/heads/main' || !steps.ccache.outputs.cache-matched-key)
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Upload test results (JUnit)
         if: always()
