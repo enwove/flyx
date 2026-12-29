@@ -2031,7 +2031,7 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, kv
   const size_t ncode = size_t(strata_positions(cap)) * nkv * stored_words;
   uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
   __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
-  KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words, 0};
+  KvRef kv{dK, dV, dKs, dVs, dkq, dvq, dkqs, dvqs, bits, stored_words};
   kv.fmt = fmt;
   float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, offset, 1e-6f, theta, rot, nh, nkv, hd, total,
@@ -2714,7 +2714,7 @@ void strata_select_chunks_case() {
   const size_t np = attention_partial_floats(rows, nh, hd, slots);
   float* part = dev<float>(np);
   DevParams* P = params(ctx);
-  const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+  const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words};
 
   auto run_cfg = [&](int lse_stride, int per_chunk, StrataSel how, bool expect_direct, int* out_chunks = nullptr) {
     StrataScratch x{};
@@ -2854,7 +2854,7 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
   __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
   const KvRef kv{dev<uint8_t>(nv), dev<uint8_t>(nv), dev<float>(size_t(cap) * nkv), dev<float>(size_t(cap) * nkv),
-                 dkq, dvq, dkqs, dvqs, bits, words, 0};
+                 dkq, dvq, dkqs, dvqs, bits, words};
   float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
   attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
             params(0), kPosPosition, false, dq, kv, 0);
@@ -2929,7 +2929,7 @@ void strata_g16_unpacked_case() {
       kv16 *dK = dev<kv16>(nv), *dV = dev<kv16>(nv);
       uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
       __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
-      const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+      const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words};
       float *dqkv = up(qkv), *dqn = up(qn), *dkn = up(kn), *dq = dev<float>(size_t(total) * nh * hd);
       DevParams* P0 = params(0);
       attn_prep(dqkv, ld, 0, 2 * nh * hd, 2 * nh * hd + nkv * hd, dqn, dkn, 1.0f, 1e-6f, 1e7, rot, nh, nkv, hd, total,
@@ -5649,8 +5649,8 @@ void test_attn_prep_pdl_and_nvfp4() {
     CK(cudaMemset(dkqs_1, 0x5a, grid_wr_bytes));
     CK(cudaMemset(dvqs_1, 0x5a, grid_wr_bytes));
     DevParams* P = params(0);
-    KvRef kv_b{dK_b, dV_b, nullptr, nullptr, dkq_b, dvq_b, dkqs_b, dvqs_b, bits, words, 0};
-    KvRef kv_1{dK_1, dV_1, nullptr, nullptr, dkq_1, dvq_1, dkqs_1, dvqs_1, bits, words, 0};
+    KvRef kv_b{dK_b, dV_b, nullptr, nullptr, dkq_b, dvq_b, dkqs_b, dvqs_b, bits, words};
+    KvRef kv_1{dK_1, dV_1, nullptr, nullptr, dkq_1, dvq_1, dkqs_1, dvqs_1, bits, words};
     attn_prep(dqkv, ld, 0, nh * hd, (nh + nkv) * hd, nullptr, nullptr, 0.f, kEps, kTheta, 0, nh, nkv, hd, rows, P,
               kPosPosition, false, dq_b, kv_b, L_off.st, 0, nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr,
               &L_off);

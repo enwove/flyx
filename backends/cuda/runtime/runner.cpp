@@ -3585,13 +3585,11 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
         }
         if (s->kv_method == FLYX_KV_STRATA && (b.paged_draft_id >= 0 || b.rebuild_private_draft)) {
           mix(0x53545232ull);  // derived 2-bit codes, identical for the slot owner and private sessions
-          mix(uint64_t(m->opt.kernels.strata_grid));
         }
         if (saved_copy(b)) {  // the strata copy, saved with the cache: its format too
           mix(uint64_t(b.bits));
           mix(uint64_t(strata_words(k.hd, b.bits)));
-          mix(uint64_t(b.grid));
-          mix(71);  // strata copy layout version
+          mix(72);  // strata copy layout version
         }
         break;
       }

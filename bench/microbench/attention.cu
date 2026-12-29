@@ -504,7 +504,7 @@ KvRef strata_bench_cache(Buffers& mem, int nkv, int cap, int bits) {
   k_fill_words<<<1024, 256>>>(vq, pos_copy * words, 8u);
   const std::vector<__half2> scales(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
   __half2 *kqs = mem.copy(scales), *vqs = mem.copy(scales);
-  return KvRef{K, V, ks, vs, kq, vq, kqs, vqs, bits, words, 0};
+  return KvRef{K, V, ks, vs, kq, vq, kqs, vqs, bits, words};
 }
 
 // Strata attention of one round over a long context: `cuda_bench strata NH NKV CTX ROWS BITS` (by

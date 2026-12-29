@@ -97,7 +97,6 @@ struct KernelOptions {
                               // memory (a power of two; 0: none)
   int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
                               // (-1: none given)
-  int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
   bool strata_cta2 = true;    // a 2-bit copy's scan of rows over two warps' columns or more on the CTA-packed kernel
                               // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
@@ -274,7 +273,7 @@ struct KernelOptions {
                                    // pass with a far key takes them, whatever this says.  The backend: the GPU's own
                                    // table's (gemm_tuning_attn_far) unless option attn_far_pairs says
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, at head dim 128 a low-bit copy of
-                                   // up to 16 words on either grid): a warp a (row, head), no barriers
+                                   // up to 16 words): a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM

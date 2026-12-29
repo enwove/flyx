@@ -6297,7 +6297,6 @@ void test_m4_4_sparse_kv_fetcher_bit_exact() {
   ref_kv.vqs = d_vqs_ref;
   ref_kv.bits = kBits;
   ref_kv.words = kWords;
-  ref_kv.grid = 1;
   flyx::cuda::materialize_strata_from_kv(ref_kv, kNkv, kHd, 0, kPosEnd, st, /*src_base=*/0);
 
   HostTransferEngine xfer;

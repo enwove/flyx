@@ -179,8 +179,8 @@ inline void destroy_side(SideStream& s) {
 //                         measurement: override k_attention_rows_mma launch bounds and copy stages for FP8 and NVFP4
 //                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
-//                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8,
-//                         sc_cluster=4, attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
+//                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, sc_cluster=4,
+//                         attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
 //                         are no default's, and a release build refuses them: backend.cpp, with_candidates)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
 //                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
@@ -241,8 +241,8 @@ inline void destroy_side(SideStream& s) {
 //   strata_denom=N strata attention refines one pair of positions in N a row (default 16 with
 //                         a 2-bit copy, 64 with more; 0: none, the copy alone), at least strata_least=N pairs (32),
 //                         plus the last strata_recent=N positions, and at most strata_most=N pairs (256; 0: no
-//                         bound); strata_grid=normal: measurement; strata_cta2=0: a 2-bit
-//                         copy's scan a warp each, not on the CTA-packed kernel (same bits)
+//                         bound); strata_cta2=0: a 2-bit copy's scan a warp each, not on the CTA-packed
+//                         kernel (same bits)
 //   strata_from=N         --kv-method auto: read the copy from position N on (outranks the switch the engine
 //                         sets in each layout and the open's)
 //   strata_profile=auto|off|nocache  the core's per-machine disk cache under FLYX_STRATA_PROFILE_DIR (plan_cache:

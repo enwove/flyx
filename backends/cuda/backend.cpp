@@ -392,14 +392,13 @@ OptionSpec bool_choice_opt(const char* name, bool BackendOptions::*ptr, const ch
   };
 }
 
-template <class T>
-OptionSpec kernel_bool_choice_opt(const char* name, T KernelOptions::*ptr, const char* on_name,
+OptionSpec kernel_bool_choice_opt(const char* name, bool KernelOptions::*ptr, const char* on_name,
                                   const char* off_name) {
   return {
       name,
       [ptr, on_name, off_name](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
         if (!check_choice(key, val, {on_name, off_name}, err)) return false;
-        o->kernels.*ptr = static_cast<T>(val == on_name);
+        o->kernels.*ptr = val == on_name;
         return true;
       },
       [name, ptr, on_name, off_name](const BackendOptions& o, const BackendOptions& def) -> std::string {
@@ -959,7 +958,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
-      kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
