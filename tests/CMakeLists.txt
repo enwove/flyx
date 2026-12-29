@@ -14,8 +14,8 @@
 #   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
-#   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
-#                        from a GGUF drafter file, drafter files that are refused
+#   models/drafters/     the drafters the architectures share: their published configs; DFlash2's config, the dense
+#                        targets that take one from a GGUF drafter file, drafter files that are refused
 #   models/vision/       Mistral's image preprocessing against OpenCV's resize and mistral_common; Pixtral's tower
 #                        from an mmproj's header
 #   core/exec/           telemetry (what the server reports to monitors), the request pipeline, a reply's text,
@@ -547,6 +547,9 @@ flyx_register_test(fence_program fence_program_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
+# Block drafters' published configs as the engine reads them, and what it refuses of one.
+flyx_add_unit_test(drafter_configs_test models/drafters/directory_test.cpp)
+flyx_register_test(drafter_configs drafter_configs_test)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
