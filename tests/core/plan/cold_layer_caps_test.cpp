@@ -116,7 +116,6 @@ HardwareSpeeds cpu_favoured_speeds() {
   sp.stage_bytes_per_ms = 2.0e6;
   sp.decode_copy_bytes_per_ms = 2.0e6;
   sp.host_read_bytes_per_ms = 2.0e6;
-  sp.pcie_mapped_bytes_per_ms = 2.0e6;
   sp.cpu_cold_bytes_per_ms = 500.0e6;
   sp.cpu_cold_flops_per_ms = 5.0e12;
   sp.gpu_hbm_bytes_per_ms = 600.0e6;

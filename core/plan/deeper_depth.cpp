@@ -159,7 +159,7 @@ class RingReplay {
     Step& step = steps_[s];
     step.compute_ms = kernel;
     if (walked.host_read_bytes > 0) {
-      const double mapped = rate_or(speeds.pcie_mapped_bytes_per_ms, h2d_rate_);
+      const double mapped = rate_or(speeds.host_read_bytes_per_ms, h2d_rate_);
       step.compute_ms += double(walked.host_read_bytes) / in_place_read_rate(walked, speeds, s, mapped);
     }
     if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes[s] > 0) {

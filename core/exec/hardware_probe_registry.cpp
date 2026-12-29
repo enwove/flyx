@@ -246,7 +246,6 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req) {
     out.stage_bytes_per_ms = 50.0e6;
     out.decode_copy_bytes_per_ms = 50.0e6;
     out.host_read_bytes_per_ms = 50.0e6;
-    out.pcie_mapped_bytes_per_ms = 50.0e6;
     out.cpu_cold_bytes_per_ms = 25.0e6;
     out.cpu_cold_flops_per_ms = 5.0e7;
     out.gpu_hbm_bytes_per_ms = 50.0e6;
@@ -295,7 +294,6 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req) {
 
   read_backend_facts(*req.api, req.bmodel, &out);
   if (!(out.host_read_bytes_per_ms > 0.0)) out.host_read_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.95;
-  out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
   if (!(out.cpu_cold_bytes_per_ms > 0.0)) out.cpu_cold_bytes_per_ms = out.decode_copy_bytes_per_ms * 0.65;
   // Conservative arithmetic-intensity fallback for CPU FLOP/ms when backend did not supply multi-row FLOP probe.
   if (!(out.cpu_cold_flops_per_ms > 0.0)) out.cpu_cold_flops_per_ms = out.cpu_cold_bytes_per_ms * 4.0;
@@ -374,14 +372,14 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req) {
   out.version_anchor_compute = out.gpu_compute_flops_per_ms;
 
   const double elapsed_ms = os::now_ms() - t_start;
-  log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f / mapped %.1f GB/s, "
+  log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f GB/s, "
             "stage %.1f / mt %.1f GB/s, host_read %.1f (dense %.1f) / cpu_cold %.1f GB/s %.0f GFLOP/s, "
             "HBM %.0f GB/s, compute %.1f TFLOP/s, ddr_pts=%zu)",
             elapsed_ms, measured ? "probed" : "cached", out.pcie_h2d_bytes_per_ms / 1e6,
-            out.pcie_d2h_bytes_per_ms / 1e6, out.pcie_mapped_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6,
-            out.decode_copy_bytes_per_ms / 1e6, out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6,
-            out.cpu_cold_bytes_per_ms / 1e6, out.cpu_cold_flops_per_ms / 1e6,
-            out.gpu_hbm_bytes_per_ms / 1e6, out.gpu_compute_flops_per_ms / 1e9, out.ddr_contention_curve.size());
+            out.pcie_d2h_bytes_per_ms / 1e6, out.stage_bytes_per_ms / 1e6, out.decode_copy_bytes_per_ms / 1e6,
+            out.host_read_bytes_per_ms / 1e6, out.dense_host_read_bytes_per_ms / 1e6, out.cpu_cold_bytes_per_ms / 1e6,
+            out.cpu_cold_flops_per_ms / 1e6, out.gpu_hbm_bytes_per_ms / 1e6, out.gpu_compute_flops_per_ms / 1e9,
+            out.ddr_contention_curve.size());
   return out;
 }
 

@@ -281,9 +281,8 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
   *stage_holds = decode_pageable_stage_bytes(m, d.walk_plan, rounds) <= d.walk_result.pageable_stage_bytes;
   if (!req.speeds || !req.speeds->valid()) return {};
   const HardwareSpeeds& sp = *req.speeds;
-  const double rate = sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms : sp.stage_bytes_per_ms;
-  return price_bound_pass_stage(groups, rows, rate, 2.0 * sp.gpu_launch_overhead_ms, req.publish_overhead_ms,
-                                publishes);
+  return price_bound_pass_stage(groups, rows, sp.copy_back_bytes_per_ms(), 2.0 * sp.gpu_launch_overhead_ms,
+                                req.publish_overhead_ms, publishes);
 }
 
 }  // namespace
@@ -581,7 +580,6 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
         versioned_rate(sp.gpu_compute_flops_per_ms, sp.version_anchor_compute),
         sp.decode_copy_bytes_per_ms,
         sp.host_read_bytes_per_ms,
-        sp.pcie_mapped_bytes_per_ms,
         sp.cpu_cold_bytes_per_ms,
         sp.cpu_cold_flops_per_ms,
         sp.gpu_attn_flops_per_ms,
@@ -1271,11 +1269,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
   }
 
   const double hbm_rate = std::max(speeds.gpu_hbm_bytes_per_ms, 1.0);
-  const double host_rate =
-      speeds.host_read_bytes_per_ms > 0.0
-          ? speeds.host_read_bytes_per_ms
-          : (speeds.pcie_mapped_bytes_per_ms > 0.0 ? speeds.pcie_mapped_bytes_per_ms
-                                                   : std::max(speeds.pcie_h2d_bytes_per_ms, 1.0));
+  const double host_rate = std::max(speeds.mapped_read_bytes_per_ms(), 1.0);
   const double base_per_byte_save = std::max(0.0, 1.0 / host_rate - 1.0 / hbm_rate);
 
   uint64_t h2d_pinned_b = 0;

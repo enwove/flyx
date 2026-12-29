@@ -622,7 +622,7 @@ class UnifiedPlanner {
     // never re-solves decode layout.  rates: one log-scale bucket per rate (filled in solve_decode_layout), each its own
     // slot, the calibrated ones read at their value at the last version bump.  Tables (GEMM anchors, DDR contention
     // curve, cold layer caps, dense CPU widths) are not hashed per round: they change only with a version bump.
-    static constexpr size_t kRateCount = 21;
+    static constexpr size_t kRateCount = 20;
     bool has_speeds = false;
     bool speeds_valid = false;
     bool cpu_backend = false;

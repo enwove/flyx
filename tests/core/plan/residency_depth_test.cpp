@@ -80,7 +80,7 @@ PrefillStepSpeeds speeds(const std::vector<double>& compute_ms, double link_mib_
   sp.pcie_d2h_bytes_per_ms = rate;
   sp.stage_bytes_per_ms = rate;
   sp.host_ddr_bytes_per_ms = 0.0;  // no shared host-DDR cap
-  sp.pcie_mapped_bytes_per_ms = 0.0;
+  sp.host_read_bytes_per_ms = 0.0;
   return sp;
 }
 

@@ -1628,7 +1628,6 @@ void test_p1_single_probe_audit() {
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
   // The mapped read is link_mapped's; host_read_measured (a dense layer's round GEMV over mapped pages) is its own.
-  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.host_read_bytes_per_ms - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.dense_host_read_bytes_per_ms - 51.0e6) < 1.0);
@@ -1645,13 +1644,11 @@ void test_p1_single_probe_audit() {
     st.pf_link_mapped = 20.0e9;  // deliberately slower than 0.95 * 52 GB/s
     const auto sp_slow = probe_hardware(req);
     CHECK(std::fabs(sp_slow.host_read_bytes_per_ms - 20.0e6) < 1.0);
-    CHECK(std::fabs(sp_slow.pcie_mapped_bytes_per_ms - 20.0e6) < 1.0);
     CHECK(std::fabs(sp_slow.mapped_read_bytes_per_ms() - 20.0e6) < 1.0);
 
     st.pf_link_mapped = 0.0;
     const auto sp_link_fb = probe_hardware(req);
     CHECK(std::fabs(sp_link_fb.host_read_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
-    CHECK(std::fabs(sp_link_fb.pcie_mapped_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
 
     st.pf_host_read_measured = 51.0e9;
     st.pf_link_mapped = 53.0e9;
@@ -1700,7 +1697,6 @@ void test_p1_single_probe_audit() {
     const auto sp_no_pf = probe_hardware(req_no_pf);
     CHECK(!sp_no_pf.cpu_cold_bit_exact_with_gpu);
     CHECK(std::fabs(sp_no_pf.host_read_bytes_per_ms - sp_no_pf.pcie_h2d_bytes_per_ms * 0.95) < 1.0);
-    CHECK(std::fabs(sp_no_pf.pcie_mapped_bytes_per_ms - sp_no_pf.host_read_bytes_per_ms) < 1.0);
   }
   st.plan_facts_ret = -1;
   {
@@ -2590,7 +2586,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
   HardwareSpeeds pcie5{};
   pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
-  pcie5.pcie_mapped_bytes_per_ms = 55.0e6;
   pcie5.host_read_bytes_per_ms = 55.0e6;
   pcie5.cpu_cold_bytes_per_ms = 67.0e6;
   pcie5.cpu_cold_flops_per_ms = 224.0e6;
@@ -2618,7 +2613,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
   HardwareSpeeds pcie3 = pcie5;
   pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
-  pcie3.pcie_mapped_bytes_per_ms = 11.0e6;
   pcie3.host_read_bytes_per_ms = 11.0e6;
   pcie3.cpu_cold_bytes_per_ms = 50.0e6;
   pcie3.gather_overhead_ms = 0.0;
@@ -2648,7 +2642,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
 
   // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
   HardwareSpeeds gather_sp = pcie5;
-  gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
   gather_sp.host_read_bytes_per_ms = 32.0e6;
   gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
   gather_sp.gather_overhead_ms = 0.090;
@@ -2760,7 +2753,6 @@ void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
   //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
   HardwareSpeeds sp{};
   sp.pcie_h2d_bytes_per_ms = 54.0e6;
-  sp.pcie_mapped_bytes_per_ms = 18.0e6;
   sp.host_read_bytes_per_ms = 18.0e6;
   sp.gpu_hbm_bytes_per_ms = 750.0e6;
   sp.gpu_compute_flops_per_ms = 120.0e9;
@@ -4383,9 +4375,8 @@ void test_r6_home_key_reads_rates_through_version_band() {
   double HardwareSpeeds::*const probe_rates[] = {
       &HardwareSpeeds::pcie_h2d_bytes_per_ms,    &HardwareSpeeds::pcie_d2h_bytes_per_ms,
       &HardwareSpeeds::stage_bytes_per_ms,       &HardwareSpeeds::decode_copy_bytes_per_ms,
-      &HardwareSpeeds::host_read_bytes_per_ms,   &HardwareSpeeds::pcie_mapped_bytes_per_ms,
-      &HardwareSpeeds::cpu_cold_bytes_per_ms,    &HardwareSpeeds::gpu_hbm_bytes_per_ms,
-      &HardwareSpeeds::gather_overhead_ms,
+      &HardwareSpeeds::host_read_bytes_per_ms,   &HardwareSpeeds::cpu_cold_bytes_per_ms,
+      &HardwareSpeeds::gpu_hbm_bytes_per_ms,     &HardwareSpeeds::gather_overhead_ms,
   };
   for (double HardwareSpeeds::*rate : probe_rates) {
     const double before = speeds.*rate;

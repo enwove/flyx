@@ -78,8 +78,7 @@ HardwareSpeeds clean_hw() {
   HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 8.0 * kMiB;
   hs.pcie_d2h_bytes_per_ms = 8.0 * kMiB;
-  hs.pcie_mapped_bytes_per_ms = 4.0 * kMiB;
-  hs.host_read_bytes_per_ms = 0.0;
+  hs.host_read_bytes_per_ms = 4.0 * kMiB;
   hs.stage_bytes_per_ms = 2.0 * kMiB;
   hs.decode_copy_bytes_per_ms = 2.0 * kMiB;
   hs.gpu_hbm_bytes_per_ms = 64.0 * kMiB;
@@ -570,7 +569,7 @@ void test_contended_read_then_the_lighter_kernel() {
   // both end at 2.0 (R2's sharing, unchanged). Step 0's kernel then runs without its weight bytes (0.01 ms of launch
   // against 0.135 before): 2.01; step 1 (0.135 ms, its weight from device memory) ends at 2.145.
   HardwareSpeeds hs = clean_hw();
-  hs.pcie_mapped_bytes_per_ms = 8.0 * kMiB;
+  hs.host_read_bytes_per_ms = 8.0 * kMiB;
   Case c;
   const int a = c.add(ObjectKind::dense_weights, MiB(8), Keep::host_read);
   const int b = c.add(ObjectKind::dense_weights, MiB(8), Keep::streamed);
@@ -623,7 +622,7 @@ void test_random_manifests() {
     }
     HardwareSpeeds hs = clean_hw();
     hs.gpu_hbm_bytes_per_ms = uni(4.0, 128.0) * kMiB;
-    hs.pcie_mapped_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 16.0) * kMiB;
+    hs.host_read_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 16.0) * kMiB;
     hs.gpu_compute_flops_per_ms = uni(1e8, 1e11);
     hs.gemm_anchors.clear();
     PrefillStepSpeeds sp;
@@ -674,7 +673,7 @@ void test_random_manifests() {
           ++bad_bounds;
         }
         // The read still takes at least its bytes at the mapped rate (capped), the kernel follows it.
-        const double r_map = sp.pcie_mapped_bytes_per_ms > 0.0 ? sp.pcie_mapped_bytes_per_ms : sp.pcie_h2d_bytes_per_ms;
+        const double r_map = sp.host_read_bytes_per_ms > 0.0 ? sp.host_read_bytes_per_ms : sp.pcie_h2d_bytes_per_ms;
         const double own = k + double(wr.steps[s].host_read_bytes) / (cap > 0.0 ? std::min(r_map, cap) : r_map);
         if (st.compute_ms + eps < own) ++bad_bounds;
       }
@@ -683,7 +682,7 @@ void test_random_manifests() {
       for (const StepWalk& sw : wr.steps) {
         for (const Piece& x : sw.pull_for_next) h2d_b += double(x.bytes);
       }
-      const double r_map = sp.pcie_mapped_bytes_per_ms > 0.0 ? sp.pcie_mapped_bytes_per_ms : sp.pcie_h2d_bytes_per_ms;
+      const double r_map = sp.host_read_bytes_per_ms > 0.0 ? sp.host_read_bytes_per_ms : sp.pcie_h2d_bytes_per_ms;
       const double link_rate = std::max(sp.pcie_h2d_bytes_per_ms, r_map);
       if (t.pass_ms + eps < (h2d_b + double(wr.host_read_total)) / link_rate) ++bad_link;
     }

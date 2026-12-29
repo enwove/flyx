@@ -131,8 +131,7 @@ Rates round_rates(const HardwareSpeeds& sp, int rows, bool pageable_experts) {
   if (pageable_experts) {
     // The copy shares host DDR with the staging of the pageable experts: equal parts until one of the two has its own
     // rate, the rest to the other.
-    const double stage =
-        std::max(sp.stage_bytes_per_ms > 0.0 ? sp.stage_bytes_per_ms : sp.decode_copy_bytes_per_ms, 0.0) * 1e3;
+    const double stage = sp.staging_bytes_per_ms() * 1e3;
     const double ddr = std::max({sp.effective_host_ddr_bytes_per_ms() * 1e3, r.mapped, sp.cpu_cold_bytes_per_ms * 1e3});
     const double both = std::min(r.copy, stage);
     r.copy = both + std::min(r.copy - both, ddr - both * 2.0);

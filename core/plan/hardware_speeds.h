@@ -228,8 +228,7 @@ class HardwareSpeeds final {
   double pcie_d2h_bytes_per_ms = 0.0;       // device -> pinned host DMA rate
   double stage_bytes_per_ms = 0.0;          // CPU pageable -> pinned staging rate (single/pipeline copy thread)
   double decode_copy_bytes_per_ms = 0.0;    // CPU multi-thread pageable -> pinned copy-back rate
-  double host_read_bytes_per_ms = 0.0;      // GPU direct in-place read of pinned host memory (host_read)
-  double pcie_mapped_bytes_per_ms = 0.0;    // GPU zero-copy kernel mapped-host read rate (link_mapped)
+  double host_read_bytes_per_ms = 0.0;      // a kernel's read of pinned host memory in place (link_mapped)
   // A round's GEMV reading a dense layer in place where its weights lie in host memory (host_read_measured), which
   // can be well below a coalesced stream's rate; 0: unmeasured, mapped_read_bytes_per_ms prices dense reads too.
   double dense_host_read_bytes_per_ms = 0.0;
@@ -360,11 +359,15 @@ class HardwareSpeeds final {
   PrefillStepSpeeds::StepParts step_compute_parts(const StepWorkEstimate& work, int rows) const;
 
   // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and the decode placement search:
-  // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
+  // host_read_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   // Each is a single-path rate (one kernel reading mapped host memory with nothing else running), never a joint bound
   // of reads and copies together; a joint bound comes only from one window that measured them at once
   // (ddr_contention_curve / effective_host_ddr_bytes_per_ms).
   double mapped_read_bytes_per_ms() const;
+  // Pageable memory into the pinned ring: on the copy thread beside the GPU's work, and with several threads where
+  // nothing runs.  Each at the other's rate where it has none of its own, else at the conservative default.
+  double staging_bytes_per_ms() const;
+  double copy_back_bytes_per_ms() const;
 
   // Price in-place PCIe host_read latency for `read_in_place_bytes` at mapped_read_bytes_per_ms.
   double price_host_read_ms(uint64_t read_in_place_bytes) const;

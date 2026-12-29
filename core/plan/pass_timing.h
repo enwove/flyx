@@ -30,10 +30,10 @@ struct PrefillStepSpeeds {
   // memory with nothing else on the link (HardwareSpeeds::mapped_read_bytes_per_ms, the rate price_host_read_ms
   // uses), never a joint bound. 0/negative/non-finite = pcie_h2d_bytes_per_ms. price_walk_pass runs these reads on the
   // host-to-device link beside the H2D pulls, capped together at the faster of the two single-path rates.
-  double pcie_mapped_bytes_per_ms = 0.0;
+  double host_read_bytes_per_ms = 0.0;
   // Per step, the rate of its in-place reads of expert groups (StepWalk::host_read_expert_bytes) where it is not
-  // pcie_mapped_bytes_per_ms: a prompt pass's expert GEMM reading them in place
-  // (HardwareSpeeds::pass_expert_read_bytes_per_ms).  Empty, or one per step; 0 at a step: pcie_mapped_bytes_per_ms.
+  // host_read_bytes_per_ms: a prompt pass's expert GEMM reading them in place
+  // (HardwareSpeeds::pass_expert_read_bytes_per_ms).  Empty, or one per step; 0 at a step: host_read_bytes_per_ms.
   std::vector<double> pass_expert_read_bytes_per_ms;
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
   double host_pin_alloc_bytes_per_ms = 0.0;  // HardwareSpeeds::host_pin_alloc_bytes_per_ms (0 = unmeasured)
@@ -170,7 +170,7 @@ struct DecodeTransitionContext {
 //     no bytes and moves nothing: it is not modeled);
 //   - GPU compute stream starts step s at max(prev_comp_end + step_vmm_ms, pull_end[issuer(s)]) where
 //     issuer(s) = (s < pull_ahead) ? -1 : (s - pull_ahead), reads step s's Keep::host_read bytes in place first
-//     (pcie_mapped_bytes_per_ms alone), then its hosted caches' fetch (speeds.hosted_read_bytes, at
+//     (host_read_bytes_per_ms alone), then its hosted caches' fetch (speeds.hosted_read_bytes, at
 //     hosted_read_bytes_per_ms), then runs its compute; the in-place reads share the host-to-device link with the H2D
 //     pulls (a D2H write-back runs the other direction).  Uncontended, a step's compute is its kernel time plus each
 //     read's bytes / rate, the additive price verbatim; otherwise its kernel follows the last read's end.

@@ -280,7 +280,7 @@ Lanes lanes(std::vector<double> compute, double mapped_rate = 1000.0) {
   l.sp.pcie_h2d_bytes_per_ms = 1000.0;
   l.sp.pcie_d2h_bytes_per_ms = 1000.0;
   l.sp.stage_bytes_per_ms = 1000.0;
-  l.sp.pcie_mapped_bytes_per_ms = mapped_rate;
+  l.sp.host_read_bytes_per_ms = mapped_rate;
   return l;
 }
 

@@ -164,11 +164,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   };
   const double hbm_rate = std::max(sp.gpu_hbm_bytes_per_ms, 1.0);
   const double gemm_rate = std::max(sp.effective_flops_per_ms(r), 1.0);
-  const double stage_rate =
-      sp.stage_bytes_per_ms > 0.0
-          ? sp.stage_bytes_per_ms
-          : (sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms
-                                               : HardwareSpeeds::conservative_defaults().stage_bytes_per_ms);
+  const double stage_rate = sp.staging_bytes_per_ms();
 
   // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round captures segmented CUDA
   // graphs across ring-acquire and eager CPU-MLP cuts (paying per-segment launch overhead unless pageable cold-expert

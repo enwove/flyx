@@ -41,13 +41,9 @@ std::map<int, std::vector<int>> strata_kv(const DecodeTask& t) {
 class RoundReads {
  public:
   explicit RoundReads(const DecodeTask& t) : t_(t), sp_(t.problem.rates), dense_rates_(DenseRates::of(sp_)) {
-    const double mapped = std::max(sp_.host_read_bytes_per_ms > 0.0     ? sp_.host_read_bytes_per_ms
-                                   : sp_.pcie_mapped_bytes_per_ms > 0.0 ? sp_.pcie_mapped_bytes_per_ms
-                                                                        : sp_.pcie_h2d_bytes_per_ms,
-                                   1.0);
     const double hbm = std::max(sp_.gpu_hbm_bytes_per_ms, 1.0);
-    save_per_byte = std::max(0.0, 1.0 / mapped - 1.0 / hbm);
     search_save_per_byte = 1.0 / std::max(sp_.mapped_read_bytes_per_ms(), 1.0) - 1.0 / hbm;
+    save_per_byte = std::max(0.0, search_save_per_byte);
     // The output head has no path off the device but its read in place, which a round's GEMV reads at the backend's
     // measured dense rate where it gave one (the rate price_layout_round charges it at).
     head_save_per_byte = save_per_byte;

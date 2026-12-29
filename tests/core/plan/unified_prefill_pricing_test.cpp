@@ -1302,7 +1302,7 @@ void test_prefill_policy_depth_domains() {
   fsp.pcie_d2h_bytes_per_ms = double(kMiB);
   fsp.stage_bytes_per_ms = double(kMiB);
   fsp.host_ddr_bytes_per_ms = 0.0;
-  fsp.pcie_mapped_bytes_per_ms = 0.0;
+  fsp.host_read_bytes_per_ms = 0.0;
   struct FlipRow {
     int depth = 0;
     int mask = -1;  // bit 0: A resident, bit 1: B resident
@@ -1396,7 +1396,7 @@ void test_prefill_policy_depth_domains() {
   psp.pcie_d2h_bytes_per_ms = double(kMiB);
   psp.stage_bytes_per_ms = double(kMiB);
   psp.host_ddr_bytes_per_ms = 0.0;
-  psp.pcie_mapped_bytes_per_ms = 0.0;
+  psp.host_read_bytes_per_ms = 0.0;
   struct PageRow {
     bool valid = false;
     bool fit = false;
@@ -2140,7 +2140,6 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
 
   HardwareSpeeds hw = test_speeds();
   hw.host_read_bytes_per_ms = double(50 * kMiB);
-  hw.pcie_mapped_bytes_per_ms = double(50 * kMiB);
   hw.pcie_h2d_bytes_per_ms = double(50 * kMiB);
   hw.pcie_d2h_bytes_per_ms = double(50 * kMiB);
   hw.gpu_hbm_bytes_per_ms = double(800 * kMiB);
@@ -2198,10 +2197,8 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
         "native KV in-place bytes are priced for the layout's bucket at either entry position");
   const double sparse_ms = hw.price_host_read_ms(4 * 256 * kPlaneRow);
   hw.host_read_bytes_per_ms *= 2;
-  hw.pcie_mapped_bytes_per_ms *= 2;
   const auto faster = planner.solve_decode_layout(req, 1, /*use_cache=*/false);
   hw.host_read_bytes_per_ms /= 2;
-  hw.pcie_mapped_bytes_per_ms /= 2;
   check(faster.ok && near(first.exec_ms - faster.exec_ms, sparse_ms / 2),
         "doubling mapped bandwidth halves the cost of four sparse reads, independent of KV capacity");
 

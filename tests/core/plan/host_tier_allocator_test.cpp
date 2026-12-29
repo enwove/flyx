@@ -550,7 +550,6 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   speeds.pcie_h2d_bytes_per_ms = 50.0e6;
   speeds.pcie_d2h_bytes_per_ms = 50.0e6;
   speeds.host_read_bytes_per_ms = 25.0e6;
-  speeds.pcie_mapped_bytes_per_ms = 25.0e6;
   speeds.stage_bytes_per_ms = 18.0e6;
   speeds.decode_copy_bytes_per_ms = 22.0e6;
   speeds.gpu_hbm_bytes_per_ms = 800.0e6;
@@ -699,14 +698,14 @@ LinkPass link_pass(const std::vector<LinkStep>& steps, double kernel_ms, int pul
   p.sp.pcie_h2d_bytes_per_ms = h2d * kMiB;
   p.sp.pcie_d2h_bytes_per_ms = h2d * kMiB;
   p.sp.stage_bytes_per_ms = 3.0 * kMiB;
-  p.sp.pcie_mapped_bytes_per_ms = mapped * kMiB;
+  p.sp.host_read_bytes_per_ms = mapped * kMiB;
   return p;
 }
 
 PassTiming link_price(const LinkPass& p, double ddr_mib = 0.0, double mapped = -2.0) {
   PrefillStepSpeeds sp = p.sp;
   sp.host_ddr_bytes_per_ms = ddr_mib * kMiB;
-  if (mapped != -2.0) sp.pcie_mapped_bytes_per_ms = mapped;
+  if (mapped != -2.0) sp.host_read_bytes_per_ms = mapped;
   return price_walk_pass(p.m, p.wp, p.wr, sp);
 }
 
@@ -922,9 +921,9 @@ void test_host_read_non_finite_and_causality() {
     sp.pcie_h2d_bytes_per_ms = uni(1.0, 30.0) * kMiB;
     sp.pcie_d2h_bytes_per_ms = uni(1.0, 30.0) * kMiB;
     sp.stage_bytes_per_ms = uni(0.5, 20.0) * kMiB;
-    sp.pcie_mapped_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 30.0) * kMiB;
+    sp.host_read_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 30.0) * kMiB;
     const double r_h2d = sp.pcie_h2d_bytes_per_ms;
-    const double r_map = sp.pcie_mapped_bytes_per_ms > 0.0 ? sp.pcie_mapped_bytes_per_ms : r_h2d;
+    const double r_map = sp.host_read_bytes_per_ms > 0.0 ? sp.host_read_bytes_per_ms : r_h2d;
     const double link = std::max(r_h2d, r_map);
     double stage_b = 0.0, h2d_b = 0.0, d2h_b = 0.0;
     for (const Piece& x : wr.stage_before_first) stage_b += double(x.bytes);
@@ -981,15 +980,11 @@ void test_no_host_read_ignores_the_mapped_rate() {
 
 void test_mapped_rate_has_one_source() {
   // price_host_read_ms, mapped_read_bytes_per_ms and build_step_speeds_from_hardware read one canonical rate:
-  // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
+  // host_read_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 40.0e6;
-  hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
   CHECK(hs.mapped_read_bytes_per_ms() == 38.0e6);
-  hs.pcie_mapped_bytes_per_ms = 25.0e6;
-  CHECK(hs.mapped_read_bytes_per_ms() == 25.0e6);
-  CHECK(hs.price_host_read_ms(50'000'000) == 50'000'000.0 / 25.0e6);
   hs.host_read_bytes_per_ms = 30.0e6;
   CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
   CHECK(hs.price_host_read_ms(60'000'000) == 60'000'000.0 / 30.0e6);
@@ -1012,10 +1007,9 @@ void test_mapped_rate_has_one_source() {
   m.steps.push_back(st);
   PrefillStepSpeeds sp;
   CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp));
-  CHECK(sp.pcie_mapped_bytes_per_ms == 30.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
-  hs.pcie_mapped_bytes_per_ms = 0.0;
+  CHECK(sp.host_read_bytes_per_ms == 30.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
   hs.host_read_bytes_per_ms = 0.0;
-  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 38.0e6);
+  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.host_read_bytes_per_ms == 38.0e6);
 }
 
 void test_stage_waits_for_prior_write_back_of_same_object() {
@@ -1286,7 +1280,6 @@ void test_decode_pageable_expert_stage() {
   speeds.pcie_h2d_bytes_per_ms = 50.0e6;
   speeds.pcie_d2h_bytes_per_ms = 50.0e6;
   speeds.host_read_bytes_per_ms = 25.0e6;
-  speeds.pcie_mapped_bytes_per_ms = 25.0e6;
   speeds.stage_bytes_per_ms = 18.0e6;
   speeds.decode_copy_bytes_per_ms = 22.0e6;
   speeds.gpu_hbm_bytes_per_ms = 800.0e6;

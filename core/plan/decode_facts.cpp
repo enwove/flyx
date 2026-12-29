@@ -24,12 +24,6 @@ const HardwareSpeeds& default_rates() {
   return kDefaults;
 }
 
-double stage_rate(const HardwareSpeeds* speeds) {
-  if (speeds && speeds->stage_bytes_per_ms > 0.0) return speeds->stage_bytes_per_ms;
-  if (speeds && speeds->decode_copy_bytes_per_ms > 0.0) return speeds->decode_copy_bytes_per_ms;
-  return default_rates().stage_bytes_per_ms;
-}
-
 bool names_object(const ResourceManifest& m, const interfaces::StepUse& u) {
   return u.object >= 0 && size_t(u.object) < m.objects.size();
 }
@@ -64,7 +58,7 @@ DecodeProblem::DecodeProblem(const PlanRequest& request, int64_t post_ctx)
       indexer(req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{})),
       selected_tokens(indexer.expected_selected_tokens(context)),
       rates(req.speeds && req.speeds->valid() ? *req.speeds : default_rates()),
-      stage_bytes_per_ms(stage_rate(req.speeds)),
+      stage_bytes_per_ms((req.speeds ? *req.speeds : default_rates()).staging_bytes_per_ms()),
       cpu_backend(req.speeds && req.speeds->is_cpu_backend),
       unlimited_device(budgets.device_bytes == 0 || cpu_backend) {}
 
@@ -193,10 +187,8 @@ void DecodeFacts::rank_experts() {
   const KeySet& before = st.prev_decode_resident_keys;
   const HardwareSpeeds& sp = problem_.rates;
   const double h2d = std::max(sp.pcie_h2d_bytes_per_ms, 1.0);
-  const double pageable_copy =
-      std::max(sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms : sp.stage_bytes_per_ms, 1.0);
-  const double cold_read =
-      std::max({sp.cpu_cold_bytes_per_ms, sp.host_read_bytes_per_ms, sp.pcie_mapped_bytes_per_ms, h2d, 1.0});
+  const double pageable_copy = std::max(sp.copy_back_bytes_per_ms(), 1.0);
+  const double cold_read = std::max({sp.cpu_cold_bytes_per_ms, sp.host_read_bytes_per_ms, h2d});
   const auto score = [&](const ResourceObject& o) {
     double s = share[size_t(o.id)];
     if (before.empty() || before.count(object_key_of(o)) == 0) return s;

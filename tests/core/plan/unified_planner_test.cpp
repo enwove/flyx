@@ -179,7 +179,6 @@ HardwareSpeeds moe_speeds() {
   s.stage_bytes_per_ms = 12.0e6;
   s.decode_copy_bytes_per_ms = 18.0e6;
   s.host_read_bytes_per_ms = 20.0e6;
-  s.pcie_mapped_bytes_per_ms = 20.0e6;
   s.gpu_hbm_bytes_per_ms = 800.0e6;
   s.gpu_compute_flops_per_ms = 150.0e9;
   s.gemm_anchors = {ComputeAnchor{1, 2.0e9}, ComputeAnchor{64, 60.0e9}, ComputeAnchor{512, 140.0e9}};
@@ -719,7 +718,7 @@ void test_walk_digest() {
     sp.pcie_h2d_bytes_per_ms = 25.0e6;
     sp.pcie_d2h_bytes_per_ms = rng.pct(50) ? 20.0e6 : 0.0;
     sp.stage_bytes_per_ms = 12.0e6;
-    sp.pcie_mapped_bytes_per_ms = rng.pct(50) ? 18.0e6 : 0.0;
+    sp.host_read_bytes_per_ms = rng.pct(50) ? 18.0e6 : 0.0;
     sp.host_ddr_bytes_per_ms = rng.pct(30) ? 30.0e6 : 0.0;
     std::vector<uint8_t> decode_resident(c.m.objects.size());
     for (auto& x : decode_resident) x = rng.pct(40) ? 1 : 0;
@@ -907,8 +906,7 @@ void test_long_prompt_layer_major() {
   MoeShape sh;
   MoeRig rig(sh);
   for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
-                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
-                       &rig.hw.pcie_mapped_bytes_per_ms})
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms})
     *rate *= 0.1;
   rig.req.state.max_prefill_rows = kKernel;
   rig.req.work.max_ctx = kRows + 4096;
@@ -947,8 +945,7 @@ void test_layer_major_winner_against_pass_major() {
   MoeShape sh;
   MoeRig rig(sh);
   for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
-                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
-                       &rig.hw.pcie_mapped_bytes_per_ms})
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms})
     *rate *= 0.1;
   const auto plan_with = [&](double step_flops, std::vector<ShapeCandidateSummary>* trace) {
     PlanRequest req = rig.req;
@@ -2525,7 +2522,6 @@ void test_shared_pool_repack_beats_stay_home() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 50.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
 
   UnifiedPlanner planner;
@@ -2605,7 +2601,6 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 35.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 35.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
   rig.hw.gpu_compute_flops_per_ms = 120.0e9;
 
@@ -2674,7 +2669,6 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     fast_map.pcie_h2d_bytes_per_ms = 5.0e6;
     fast_map.pcie_d2h_bytes_per_ms = 5.0e6;
     fast_map.host_read_bytes_per_ms = 200.0e6;
-    fast_map.pcie_mapped_bytes_per_ms = 200.0e6;
     UnifiedPlanner fast_map_planner;
     PlanRequest pr = dr;
     pr.speeds = &fast_map;
@@ -2789,7 +2783,6 @@ void test_stay_home_prices_the_backends_cold_reads() {
   rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
   rig.hw.host_read_bytes_per_ms = 24.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
   rig.hw.gpu_compute_flops_per_ms = 300.0e9;
 
@@ -2840,7 +2833,7 @@ void test_stay_home_prices_the_backends_cold_reads() {
   const auto [n_hr, n_st] = expert_keeps(in_place);
   check(n_st > 0 && n_hr == 0, "stay-home cold reads: in-place passes at no measured rate stream them (hr=" +
                                    std::to_string(n_hr) + ", st=" + std::to_string(n_st) + ")");
-  in_place.pass_host_read_bytes_per_ms = in_place.pcie_mapped_bytes_per_ms;
+  in_place.pass_host_read_bytes_per_ms = in_place.host_read_bytes_per_ms;
   const auto [m_hr, m_st] = expert_keeps(in_place);
   check(m_hr > 0 && m_st == 0, "stay-home cold reads: in-place passes at a measured rate read them in place (hr=" +
                                    std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
@@ -2864,7 +2857,6 @@ void test_stay_home_bills_the_measured_touch() {
   rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
   rig.hw.host_read_bytes_per_ms = 24.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
   rig.hw.gpu_compute_flops_per_ms = 300.0e9;
   rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
@@ -2979,7 +2971,6 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 50.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
 
   UnifiedPlanner planner;

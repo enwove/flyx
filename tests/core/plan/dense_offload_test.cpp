@@ -74,7 +74,6 @@ HardwareSpeeds machine(double h2d_gbs, double mapped_gbs, double cpu_gbs, double
   s.pcie_h2d_bytes_per_ms = h2d_gbs * 1e6;
   s.pcie_d2h_bytes_per_ms = h2d_gbs * 1e6;
   s.host_read_bytes_per_ms = mapped_gbs * 1e6;
-  s.pcie_mapped_bytes_per_ms = mapped_gbs * 1e6;
   s.stage_bytes_per_ms = 12.0e6;
   s.decode_copy_bytes_per_ms = 18.0e6;
   s.gpu_hbm_bytes_per_ms = 600.0e6;
