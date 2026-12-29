@@ -2575,6 +2575,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     t.attn = kMtpAttn;
     t.mlp = kMtpMoe;
     m.blocks = {e, target, h, a, x, f, t};
+    m.drafter_blocks = {0, 0, 0, 1, 1, 1, 1};
     const RowNeeds n = row_needs(&m);
     require(n.q8_drafter && !n.q8_target && n.load_q8,
             "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
@@ -5149,6 +5150,7 @@ void prefill_floor_staging() {
       layer.w_down = q8_lin(1024);
     }
     m.blocks = {mlp, ds, layer};
+    m.drafter_blocks = {0, 1, 1};
     m.need = row_needs(&m);
     if (file_q8_only) m.need.q8 = false;  // what the generic sizing of a float target sees
   };
