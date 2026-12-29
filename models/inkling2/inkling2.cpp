@@ -678,7 +678,7 @@ void Inkling2::ensure_model_tree() const {
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
       spec.head_lora_rank =
-          interfaces::adapter_sizing::align4(interfaces::adapter_sizing::out_rank(d, d.blocks[head_].head.lora));
+          interfaces::adapter_sizing::align4(interfaces::adapter_sizing::uploaded_rank(d, d.blocks[head_].head.lora));
       // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);

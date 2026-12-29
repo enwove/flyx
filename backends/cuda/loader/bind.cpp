@@ -322,22 +322,8 @@ Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n) {
 
 namespace {
 
-// The inputs, outputs and adapter list of an attention block: q, k, v, [gate if FLYX_GATE_SEPARATE], o.
-int attn_adapters_spec(const flyx_attn_block& b, flyx_lora l[5], int in[5], int out[5]) {
-  return interfaces::adapter_sizing::attn_loras(b, l, in, out);
-}
-// A gated delta net's qkv, z, b, a and out (its adapters': none beside updates > 1, abi_checks.h).
-void gdn_dims(const flyx_gdn_block& b, int in[5], int out[5]) {
-  const int v = b.nv * b.dv, C = flyx_gdn_channels(&b);
-  const int i[5] = {b.hidden, b.hidden, b.hidden, b.hidden, v}, o[5] = {C, v, b.nv, b.nv, b.hidden};
-  std::copy(i, i + 5, in);
-  std::copy(o, o + 5, out);
-}
-void mlp_dims(const flyx_mlp_block& b, int in[3], int out[3]) {
-  const int i[3] = {b.hidden, b.hidden, b.inter}, o[3] = {b.inter, b.inter, b.hidden};
-  std::copy(i, i + 3, in);
-  std::copy(o, o + 3, out);
-}
+using interfaces::adapter_sizing::BlockLinears;
+using interfaces::adapter_sizing::linears;
 
 // Where an adapter's rows are not its linear's weight's (backend_abi.h lora_gate, lora_head_order): per linear, the
 // stored row of each of its b's uploaded rows (empty: the same), and of each of the last linear's a's columns.
@@ -350,8 +336,8 @@ struct AdapterOrder {
 // n - 1 linears that read the block's input stacked, the last one's a, then each active b, each active linear padded
 // individually to a multiple of 8; rank-0 linears are omitted (empty AdapterPiece, 0 bytes).  None on any linear:
 // nothing.
-std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const flyx_lora* l, int n, const int* in,
-                                         const int* out, const AdapterOrder& order = {}) {
+std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const BlockLinears& x, const AdapterOrder& order = {}) {
+  const auto& [n, l, in, out] = x;
   if (!any_lora(l, n)) return {};
   auto part = [&](int i, bool a) {
     AdapterPiece p;
@@ -393,8 +379,8 @@ struct PackedBlockPieces {
   PackedCarvePiece b4[6], b8[6];
 };
 
-PackedBlockPieces block_adapters_packed(const WeightLoader& L, const flyx_lora* l, int n, const int* in, const int* out,
-                                        const AdapterOrder& order = {}) {
+PackedBlockPieces block_adapters_packed(const WeightLoader& L, const BlockLinears& x, const AdapterOrder& order = {}) {
+  const auto& [n, l, in, out] = x;
   PackedBlockPieces p;
   if (!any_lora(l, n)) return p;
   for (int i = 0; i < n; ++i) {
@@ -631,8 +617,8 @@ struct AdapterCarve {
 
 // A target block's own adapters (ABI 43 dense BF16, or ABI 146 packed 4-bit + optional 8-bit anchor): each adapted
 // linear with its own rank and finite float32 scale, rank-0 linears omitted; carved from `carve`.
-Adapters block_lora(WeightLoader& L, const flyx_lora* l, int n, const int* in, const int* out, AdapterCarve& carve,
-                    const AdapterOrder& order = {}) {
+Adapters block_lora(WeightLoader& L, const BlockLinears& x, AdapterCarve& carve, const AdapterOrder& order = {}) {
+  const auto& [n, l, in, out] = x;
   Adapters a = shape_adapters_impl([&](int w) { return L.t(w); }, l, n);
   if (!a) return a;
   if (a.packed) {
@@ -659,7 +645,7 @@ Adapters block_lora(WeightLoader& L, const flyx_lora* l, int n, const int* in, c
                    ": packed LoRA 8-bit anchor weights mismatch [rank8, in] / [rank8, out] or byte width");
       }
     }
-    const PackedBlockPieces pieces = block_adapters_packed(L, l, n, in, out, order);
+    const PackedBlockPieces pieces = block_adapters_packed(L, x, order);
     auto take_plane = [&](const PackedCarvePiece& p4, const PackedCarvePiece& p8) -> PackedPlane {
       const auto [q4, s4] = carve.take_packed(L, p4);
       const auto [q8, s8] = carve.take_packed(L, p8);
@@ -682,25 +668,11 @@ Adapters block_lora(WeightLoader& L, const flyx_lora* l, int n, const int* in, c
                ta->shape[1] == in[i] && tb->shape[0] == out[i] && tb->shape[1] == stored,
            std::string(ta->name) + ": an adapter that is not bf16, f16 or f32 [rank, in] and [out, rank] of its linear");
   }
-  const auto pieces = block_adapters(L, l, n, in, out, order);
+  const auto pieces = block_adapters(L, x, order);
   a.a_in = carve.take(L, pieces[0]);
   a.a_out = carve.take(L, pieces[1]);
   for (int i = 0; i < n; ++i) a.b[i] = carve.take(L, pieces[size_t(2 + i)]);
   return a;
-}
-
-// A relative attention's adapters (ABI 92) in the order they are uploaded (RelLora: q, gate and rel, which read the q
-// input, then k, v and o), and their linears' inputs and outputs.
-std::array<flyx_lora, kRelLoras> rel_lora_order(const flyx_rel_attn_block& b) {
-  const flyx_lora* l = b.lora;
-  return {l[FLYX_REL_LIN_Q], l[FLYX_REL_LIN_GATE], l[FLYX_REL_LIN_REL], l[FLYX_REL_LIN_K], l[FLYX_REL_LIN_V],
-          l[FLYX_REL_LIN_O]};
-}
-void rel_dims(const flyx_rel_attn_block& b, int in[kRelLoras], int out[kRelLoras]) {
-  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim, H = b.hidden;
-  const int i[kRelLoras] = {H, H, H, H, H, q}, o[kRelLoras] = {q, q, b.n_heads * b.d_rel, kv, kv, H};
-  std::copy(i, i + kRelLoras, in);
-  std::copy(o, o + kRelLoras, out);
 }
 
 // A sparse MoE's routed experts' adapters (ABI 92) as uploaded, each active linear padded individually to a multiple
@@ -870,16 +842,14 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   expect(separate || (b.gate_lora.rank == 0 && b.gate_lora.rank8 == 0),
          "an attention block's gate_lora requires FLYX_GATE_SEPARATE");
   expect(!separate || b.gate_w >= 0, "an attention block's gate weight of its own missing");
-  flyx_lora attn_l[5];
-  int attn_in[5], attn_out[5];
-  const int attn_n = attn_adapters_spec(b, attn_l, attn_in, attn_out);
+  const BlockLinears adapted = linears(b);
   int rows = 0;
   expect(!a.v_from_k || (b.v < 0 && b.v_b < 0 && b.lora[FLYX_LIN_V].rank <= 0 && b.lora[FLYX_LIN_V].rank8 == 0 &&
                          b.lora[FLYX_LIN_K].rank <= 0 && b.lora[FLYX_LIN_K].rank8 == 0),
          "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
   a.kv_shared = b.kv_shared != 0;
   expect(!a.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !a.v_from_k && b.q_b < 0 &&
-                          !a.gate && b.sinks < 0 && !any_lora(attn_l, attn_n)),
+                          !a.gate && b.sinks < 0 && !any_lora(adapted.lora, adapted.n)),
          "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
   // q|k|v (q alone where the block reads another's K/V, q|k where v is k's projection), a gate weight of its own after
   // k|v (FLYX_GATE_SEPARATE: keeping q|k|v contiguous so shared-quant q/k/v merge into one BlockMat run)
@@ -973,7 +943,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   expect(!fused_gate || (b.lora[FLYX_LIN_Q].rank <= 0 && b.lora[FLYX_LIN_Q].rank8 == 0) ||
              b.lora_gate == FLYX_GATE_AFTER_Q || b.lora_gate == FLYX_GATE_PER_HEAD,
          "an adapter on a gated attention's q whose gate rows' layout the block does not say");
-  a.lora = block_lora(L, attn_l, attn_n, attn_in, attn_out, carve, attn_adapter_order(b));
+  a.lora = block_lora(L, adapted, carve, attn_adapter_order(b));
   // An adapter's GEMM reads its input as the linear's bf16 or NVFP4 GEMM does (three bf16 parts, or prefill's bf16
   // rows); beside GGML block weights, whose kernels stage theirs in 8 bits or binary16 pairs, the generic producers'
   // float32 rows (regions/layers.cpp attn_layer).  Its q adapter covers the gate's rows too, uploaded as the weight's.
@@ -1065,9 +1035,7 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
          "GDN block and its state differ in shape");
   expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
          "GDN adapters in an unknown head order");
-  int in[5], out[5];
-  gdn_dims(b, in, out);
-  g.lora = block_lora(L, b.lora, 5, in, out, carve, gdn_adapter_order(b));
+  g.lora = block_lora(L, linears(b), carve, gdn_adapter_order(b));
   return g;
 }
 
@@ -1118,9 +1086,7 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
   expect(f.takes_lora() || !any_lora(b.lora, 3),
          "adapters on an MLP block of another activation, an out scale, a per-layer stage or a body");
-  int in[3], out[3];
-  mlp_dims(b, in, out);
-  f.lora = block_lora(L, b.lora, 3, in, out, carve);
+  f.lora = block_lora(L, linears(b), carve);
   return f;
 }
 
@@ -1434,9 +1400,7 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   }
   a.kv = state_of(sm.kv, b.kv, "K/V");
   a.sconv = state_of(sm.sconv, b.sconv, "ShortConv");
-  int in[kRelLoras], out[kRelLoras];
-  rel_dims(b, in, out);
-  a.lora = block_lora(L, rel_lora_order(b).data(), kRelLoras, in, out, carve);
+  a.lora = block_lora(L, linears(b), carve);
   return a;
 }
 
@@ -2464,8 +2428,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       } else {
         h.w = L.mat(b.head.w);
       }
-      const int in = b.head.hidden, out = b.head.vocab;
-      h.lora = block_lora(L, &b.head.lora, 1, &in, &out, carve);
+      h.lora = block_lora(L, linears(b.head), carve);
       return Block{std::move(h)};
     }
     case FLYX_BLOCK_PER_LAYER_INPUT: {
@@ -3190,43 +3153,28 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
 
   // Allocate AdapterCarve if any block has LoRA adapters.
   auto carve_sp = std::make_shared<AdapterCarve>();
-  auto size_block_lora = [&](const flyx_lora* l, int n, const int* in, const int* out, const AdapterOrder& order = {}) {
-    if (!any_lora(l, n)) return;
-    if (interfaces::adapter_sizing::block_is_packed(sd, l, n)) {
-      const PackedBlockPieces pp = block_adapters_packed(L, l, n, in, out, order);
-      carve_sp->size_packed(L, pp.a_in4);
-      carve_sp->size_packed(L, pp.a_in8);
-      carve_sp->size_packed(L, pp.a_out4);
-      carve_sp->size_packed(L, pp.a_out8);
-      for (int j = 0; j < n; ++j) {
-        carve_sp->size_packed(L, pp.b4[j]);
-        carve_sp->size_packed(L, pp.b8[j]);
-      }
-    } else {
-      for (const auto& p : block_adapters(L, l, n, in, out, order)) carve_sp->size(p);
-    }
-  };
   for (int i = 0; i < sd.n_blocks; ++i) {
     const flyx_block& b = sd.blocks[i];
-    int in[kRelLoras], out[kRelLoras];
-    if (b.kind == FLYX_BLOCK_ATTN) {
-      flyx_lora attn_l[5];
-      const int attn_n = attn_adapters_spec(b.attn, attn_l, in, out);
-      size_block_lora(attn_l, attn_n, in, out, attn_adapter_order(b.attn));
-    }
-    if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), size_block_lora(b.mlp.lora, 3, in, out);
-    if (b.kind == FLYX_BLOCK_GDN)
-      gdn_dims(b.gdn, in, out), size_block_lora(b.gdn.lora, 5, in, out, gdn_adapter_order(b.gdn));
-    if (b.kind == FLYX_BLOCK_REL_ATTN)
-      rel_dims(b.rel_attn, in, out), size_block_lora(rel_lora_order(b.rel_attn).data(), kRelLoras, in, out);
+    const BlockLinears x = linears(b);
+    if (!any_lora(x.lora, x.n)) continue;
+    const bool packed = interfaces::adapter_sizing::block_is_packed(sd, x.lora, x.n);
     if (b.kind == FLYX_BLOCK_MOE) {
-      expect(!interfaces::adapter_sizing::block_is_packed(sd, b.moe.lora, 3),
-             "packed LoRA adapters are not supported on sparse MoE expert blocks");
+      expect(!packed, "packed LoRA adapters are not supported on sparse MoE expert blocks");
       for (const auto& p : moe_adapters(b.moe)) carve_sp->size(p);
+      continue;
     }
-    if (b.kind == FLYX_BLOCK_HEAD) {
-      in[0] = b.head.hidden, out[0] = b.head.vocab;
-      size_block_lora(&b.head.lora, 1, in, out);
+    const AdapterOrder order = b.kind == FLYX_BLOCK_ATTN  ? attn_adapter_order(b.attn)
+                               : b.kind == FLYX_BLOCK_GDN ? gdn_adapter_order(b.gdn)
+                                                          : AdapterOrder{};
+    if (!packed) {
+      for (const auto& p : block_adapters(L, x, order)) carve_sp->size(p);
+      continue;
+    }
+    const PackedBlockPieces pp = block_adapters_packed(L, x, order);
+    for (const PackedCarvePiece* p : {&pp.a_in4, &pp.a_in8, &pp.a_out4, &pp.a_out8}) carve_sp->size_packed(L, *p);
+    for (int j = 0; j < x.n; ++j) {
+      carve_sp->size_packed(L, pp.b4[j]);
+      carve_sp->size_packed(L, pp.b8[j]);
     }
   }
   if (carve_sp->left) {

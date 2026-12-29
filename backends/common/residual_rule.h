@@ -20,7 +20,7 @@ namespace flyx::backends {
 //   - relative attention, experts, hyper-connections and PLE, whose rows stay float32.
 // The rows embedded are the table's as they are (no scale, no norm); a table in GGML blocks decodes to float32.
 inline bool residual_in_bf16(const flyx_model_desc& d) {
-  using abi_checks::any_adapter;
+  using abi_checks::has_adapters;
   const std::vector<char> drafter = interfaces::drafter_layer_blocks(d);
   int adds = 0;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -37,17 +37,17 @@ inline bool residual_in_bf16(const flyx_model_desc& d) {
         continue;
       case FLYX_BLOCK_GDN:
         out = b.gdn.out;
-        plain = !any_adapter(b.gdn.lora, FLYX_GDN_LINS) && b.gdn.updates <= 1 && !b.gdn.gate_first &&
+        plain = !has_adapters(b.gdn.lora, FLYX_GDN_LINS) && b.gdn.updates <= 1 && !b.gdn.gate_first &&
                 !b.gdn.out_norm_heads;
         break;
       case FLYX_BLOCK_ATTN:
         out = b.attn.o;
-        plain = !any_adapter(b.attn.lora, 4) && !any_adapter(&b.attn.gate_lora, 1) && !b.attn.has_indexer &&
+        plain = !has_adapters(b.attn.lora, 4) && !has_adapters(&b.attn.gate_lora, 1) && !b.attn.has_indexer &&
                 !b.attn.has_post_norm;
         break;
       case FLYX_BLOCK_MLP:
         out = b.mlp.down;
-        plain = !any_adapter(b.mlp.lora, 3) && !b.mlp.body_only && b.mlp.act == FLYX_MOE_SWIGLU &&
+        plain = !has_adapters(b.mlp.lora, 3) && !b.mlp.body_only && b.mlp.act == FLYX_MOE_SWIGLU &&
                 !b.mlp.has_post_norm && !b.mlp.has_out_scale && !b.mlp.has_per_layer;
         break;
       case FLYX_BLOCK_REL_ATTN:

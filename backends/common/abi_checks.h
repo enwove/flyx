@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/target_blocks.h"
 #include "flyx/backend_abi.h"
 
@@ -186,12 +187,7 @@ inline bool act_f32_reader(const flyx_model_desc& d, int w) {
 
 // ---- the rules over a description --------------------------------------------------------------------------------
 
-// Whether any of a block's first n adapters has a rank.
-inline bool any_adapter(const flyx_lora* l, int n) {
-  for (int i = 0; i < n; ++i)
-    if (l[i].rank > 0 || l[i].rank8 > 0) return true;
-  return false;
-}
+using interfaces::adapter_sizing::has_adapters;
 
 // The rules of a target's HC READ and WRITE (backend_abi.h flyx_hc_block): the first refusal, empty where the
 // description keeps them.  The target's blocks are those of no drafter (an MTP's layer and HC blocks, a kv-shared
@@ -294,7 +290,7 @@ inline std::string gated_delta_product_refusal(const flyx_model_desc& d) {
       return refusal(kGdnSsm);
     if (g.updates > 1) {  // a key head for each value head, no adapters, a SiLU gate
       if (g.nk != g.nv) return refusal(kGdnUpdatesHeads);
-      if (any_adapter(g.lora, FLYX_GDN_LINS)) return refusal(kGdnUpdatesAdapters);
+      if (has_adapters(g.lora, FLYX_GDN_LINS)) return refusal(kGdnUpdatesAdapters);
       if (g.out_gate_act != 0) return refusal(kGdnUpdatesSigmoid);
     }
     if (g.state >= 0 && g.state < d.n_states && d.states[g.state].kind == FLYX_STATE_GDN &&
@@ -329,7 +325,7 @@ inline const char* index_mode_rule(const flyx_attn_block& b) {
   if (b.sinks >= 0) return kDsaSinks;
   if (b.window != 0) return kDsaWindow;
   if (b.kv_shared) return kDsaKvShared;
-  if (any_adapter(b.lora, 4) || b.gate_lora.rank > 0 || b.gate_lora.rank8 > 0) return kDsaAdapters;
+  if (has_adapters(b.lora, 4) || has_adapters(&b.gate_lora, 1)) return kDsaAdapters;
   if (b.index_q_norm.w >= 0 || b.index_k_norm.w >= 0) return kDsaIndexNorms;
   return nullptr;
 }
@@ -346,7 +342,7 @@ inline const char* relu2_mlp_rule(const flyx_mlp_block& f) {
   if (!relu2_limit(f.act_limit)) return kRelu2Limit;
   if (f.gate >= 0) return kRelu2Gate;
   if (f.up < 0 || f.down < 0) return kRelu2Weights;
-  if (f.has_post_norm || f.has_out_scale || f.has_per_layer || any_adapter(f.lora, 3)) return kRelu2MlpStages;
+  if (f.has_post_norm || f.has_out_scale || f.has_per_layer || has_adapters(f.lora, 3)) return kRelu2MlpStages;
   return nullptr;
 }
 
@@ -388,7 +384,7 @@ inline const char* moe_experts_rule(const flyx_model_desc& d, int i) {
   if (e.act == FLYX_MOE_RELU2) {
     if (!relu2_limit(e.act_limit)) return kRelu2Limit;
     if (e.gate >= 0 || e.up >= 0 || e.gate_b >= 0 || e.up_b >= 0 || e.down_b >= 0 || e.situ_beta != 0.f ||
-        e.situ_linear_beta != 0.f || any_adapter(e.lora, 3) || (e.has_shared && e.shared_gate >= 0))
+        e.situ_linear_beta != 0.f || has_adapters(e.lora, 3) || (e.has_shared && e.shared_gate >= 0))
       return kRelu2Experts;
     if (e.gate_up < 0 || e.down < 0) return kRelu2Weights;
   }
