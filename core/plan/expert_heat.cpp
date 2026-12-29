@@ -310,7 +310,7 @@ void ExpertHeatTable::set_layer_prior(int phys_layer, std::span<const double> pr
   const bool source_changed = ls.empirical_prior != empirical_decode;
   ls.empirical_prior = empirical_decode;
   normalize_probs(ls.prior, raw);
-  if (ls.has_prior) any_signal_ = true;
+  if (ls.has_prior || ls.empirical_prior) any_signal_ = true;
   recompute_base(ls);
   if (recompute_blended(ls) > 1e-6 || source_changed) ++version_;
 }
@@ -476,7 +476,9 @@ double ExpertHeatTable::expert_share(int phys_layer, int expert_id, int fallback
 bool ExpertHeatTable::has_signal(int phys_layer) const {
   auto it = layers_.find(phys_layer);
   if (it == layers_.end()) return false;
-  return it->second.has_prior || it->second.decode_hits > 0 || it->second.prompt_hits > 0;
+  // A uniform measured profile still overrides a nonuniform prior in the manifest.
+  const auto& ls = it->second;
+  return ls.has_prior || ls.empirical_prior || ls.decode_hits > 0 || ls.prompt_hits > 0;
 }
 
 ExpertHeatTable::LayerStats ExpertHeatTable::layer_stats(int phys_layer) const {

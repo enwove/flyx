@@ -113,13 +113,37 @@ std::unordered_set<int> layers_kept_pinned(const DecodeTask& t, const DecodeDraf
   std::unordered_set<int> kept;
   if (!t.state().host_tiers_fixed || d.caches.empty()) return kept;
   const uint64_t granule = host_granule(t);
-  std::map<int, uint64_t> cold;  // by layer: the pinned copies the spill may move to pageable memory
-  uint64_t spillable = 0;
-  for (const ResourceObject& o : t.manifest().objects) {
-    if (o.kind != ObjectKind::expert_group || !d.host_read(o.id) || !d.pinned(o.id)) continue;
-    const uint64_t bytes = HostTierAllocator::round_up_granule(o.bytes, granule);
-    cold[o.owner.index] += bytes;
-    spillable += bytes;
+  const WalkResult base = t.walk(d->walk);
+  uint64_t spillable = 0;  // the cold experts' pinned copies, which the spill may move to pageable memory
+  for (const ResourceObject& o : t.manifest().objects)
+    if (o.kind == ObjectKind::expert_group && d->host_read(o.id) && d->pinned(o.id))
+      spillable += HostTierAllocator::round_up_granule(o.bytes, granule);
+  struct Need {
+    int layer = -1;
+    uint64_t copies = 0, cold = 0;
+    std::vector<int> ids;  // the residents that take a copy
+  };
+  std::vector<Need> needs;
+  for (const auto& [layer, top_k] : d->caches) {
+    const auto experts = t.facts.experts.find(layer);
+    if (experts == t.facts.experts.end()) continue;
+    Need need;
+    need.layer = layer;
+    bool cold_in_place = true;
+    for (int id : experts->second) {
+      const uint64_t bytes = HostTierAllocator::round_up_granule(t.object(id).bytes, granule);
+      if (!d->resident(id)) {
+        cold_in_place = cold_in_place && d->location(id) == ObjectLocation::host_read && d->pinned(id);
+        need.cold += bytes;
+        continue;
+      }
+      const uint64_t key = object_key_of(t.object(id));
+      if (t.session_resident(t.object(id)) || t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
+      need.copies += bytes;
+      need.ids.push_back(id);
+    }
+    // Reserving copies for a fully resident layer can crowd a partial layer out of pinned memory.
+    if (cold_in_place && need.cold) needs.push_back(std::move(need));
   }
   std::vector<std::pair<uint64_t, int>> needs;
   for (const auto& [layer, top_k] : d.caches) needs.emplace_back(cold[layer], layer);
