@@ -74,29 +74,7 @@ jobs:
           python tools/check_numerics.py
           python tools/check_docs.py
 
-      # Keep the two directories independent. CTest runs both generators even on hits, so their stamps
-      # and output checks still decide what must be rebuilt.
-      - name: Digest test fixture inputs
-        id: fixtures
-        run: |
-          core=$(python tests/e2e/make_tiny.py --digest --group core)
-          nemo=$(python tests/e2e/make_nemochonk.py --digest)
-          echo "core=$core" >> "$GITHUB_OUTPUT"
-          echo "nemo=$nemo" >> "$GITHUB_OUTPUT"
-
-      - name: Cache core and GGUF fixtures
-        uses: actions/cache@v4
-        with:
-          path: ~/flyx-build-cpu/assets
-          key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}-${{ hashFiles('tests/core/modelfile/*.py', 'tests/requirements.txt') }}
-          restore-keys: |
-            fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
-
-      - name: Cache NemoChonk fixtures
-        uses: actions/cache@v4
-        with:
-          path: ~/flyx-build-cpu/nemochonk
-          key: fixtures-nemochonk-${{ runner.os }}-${{ steps.fixtures.outputs.nemo }}
+      - uses: ./.github/actions/cache-test-fixtures
 
       - name: Build and test (cpu preset)
         # CTest runs several generators at once. Avoid spinning on the runner's few cores between small products.

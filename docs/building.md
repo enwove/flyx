@@ -110,7 +110,7 @@ powershell -ExecutionPolicy Bypass -File packaging\package_windows.ps1 -Assets D
   - `dist\flyx-<version>-windows-x86_64-cuda13.zip` (`bin\flyx.exe`, `bin\flyx-ui.exe`, `lib\flyx.dll`, `lib\flyx.lib`, `lib\flyx\`, `include\`, `python\`; both executables link the CRT statically with zero external runtime DLL dependencies beyond Windows + NVIDIA driver; note Windows uses `flyx.exe serve`, with no `flyx-server.exe`).
   - `dist\flyx-<version>-py3-none-win_amd64.whl` (self-contained ctypes Python wheel with the same DLLs bundled inside, no PyTorch required).
   - With `-Exe`: `dist\flyx-<version>-windows-x86_64-cuda13.exe` (single-file portable executable with both `cuda` and `cpu_ref` backends and the built-in native CPUI console `flyx-ui` statically linked in — zero file extraction and zero external DLLs; double-clicking launches `flyx serve` and opens the native console automatically).
-- Pass `-BuildDir DIR` for a custom build directory; `-Assets DIR` points to `tiny.flyx` from a test build to smoke-test both the unpacked ZIP (`cpu_ref`, `cuda`, HTTP server) and the wheel in an isolated virtual environment.
+- Pass `-BuildDir DIR` for a custom build directory; `-Assets DIR` points to the directory holding `tiny.flyx` (`<build>/assets/core`) to smoke-test both the unpacked ZIP (`cpu_ref`, `cuda`, HTTP server) and the wheel in an isolated virtual environment.
 - Windows executables embed `core/os/utf8.manifest` (UTF-8 active code page); CUDA 13.1+ MSVC `/Zc:preprocessor` flags are handled automatically by `CMakeLists.txt`.
 
 Native Windows development build (in PowerShell, dot-source `tools\windows\vsenv.ps1` to configure Visual Studio 2022 or newer, Ninja, CMake, `nvcc`, and `~\.venvs\flyx` / `~\.venvs\flyx-win`):

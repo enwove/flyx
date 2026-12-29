@@ -26,8 +26,8 @@ against two implementations that are not ours, outside ctest because they need o
 runs with `-I`), and its published files by a driver that needs a GPU, llama.cpp and the files:
 
 ```sh
-python -I tests/e2e/nemochonk_external.py --llama-cpp ~/llama.cpp/build/bin ~/flyx-build/nemochonk   # libllama, ctypes
-python -I tests/e2e/nemochonk_external.py --automodel ~/Automodel ~/flyx-build/nemochonk             # NeMo Automodel
+python -I tests/e2e/nemochonk_external.py --llama-cpp ~/llama.cpp/build/bin ~/flyx-build/assets/nemochonk   # libllama, ctypes
+python -I tests/e2e/nemochonk_external.py --automodel ~/Automodel ~/flyx-build/assets/nemochonk             # NeMo Automodel
 python tests/e2e/check_nemochonk.py --bin ~/flyx-build/bin --llama ~/llama.cpp/build/bin --work ~/nemochonk-checks \
     --model Nano-MXFP4.gguf --mtp mtp-Nano-MXFP4.gguf --texts T1.txt T2.txt ...
 ```
@@ -103,8 +103,18 @@ measurement options and for shapes no released model has ([building.md](building
 reported as skipped, whatever else it printed (its output says so). The gates in `AGENTS.md` are a `dev` build's, which
 skips none of them.
 
-The fixtures `make_assets` makes (`make_tiny.py --group core`) carry a digest and stamp in the assets directory
-(`.inputs-core`): they are made again only when what they are made from changed.
+CTest keeps generated model fixtures under `<build>/assets/`. Give each independent generator its own directory
+so that tests can set up their fixtures in parallel and CI can cache them separately.
+
+| Directory | Producer | Reuse |
+|---|---|---|
+| `core/` | `make_assets` followed by `make_gguf_assets`, which reads the tiny models in place | `.inputs-core` and the individual GGUF generators' stamps |
+| `nemochonk/` | `make_nemochonk` | `nemochonk.stamp` |
+| `qwen4exp/` | `make_qwen4exp` | Generated on each run |
+| `inkling2/` | `inkling2_test`, with a directory per backend or variant | Other tests share the `cpu_ref/` fixture |
+| `pixtral_oracle/` | `pixtral_oracle.py` | Private to the oracle test |
+
+Generators with stamps rebuild when an input changes or an expected file is missing, including after a CI cache hit.
 
 **The GPU's slots.** Every test preset runs 8 tests at once and hands the GPU tests out over
 `tests/gpu_resources.json`: one GPU of 8 slots, a slot a test, the same as `-j 8` alone gave them. CPU tests take no

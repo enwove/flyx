@@ -60,6 +60,13 @@
 # The labels it cannot infer are at this file's end.
 # Labels are only ever appended (set_property(TEST ... APPEND PROPERTY LABELS ...)): one set elsewhere stays.
 
+# Each independent generator owns a directory under assets. make_gguf_assets extends make_assets in place.
+set(asset_root ${CMAKE_BINARY_DIR}/assets)
+set(ASSETS ${asset_root}/core)
+set(inkling2_assets ${asset_root}/inkling2)
+set(nemochonk_assets ${asset_root}/nemochonk)
+set(qwen4exp_assets ${asset_root}/qwen4exp)
+
 # The variables the test presets clear: test-base's environment in CMakePresets.json (the engine's and server's
 # settings of core/os/env.h, PYTHONOPTIMIZE), read from there so that a run without a preset clears the same ones.
 function(flyx_test_cleared_env out)
@@ -394,7 +401,6 @@ add_dependencies(cpu_ref_wide_residual_test flyx-cpu_ref)
 add_test(NAME cpu_ref_wide_residual COMMAND cpu_ref_wide_residual_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
-set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)
 add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_qwen4exp.py ${qwen4exp_assets})
 set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
@@ -402,7 +408,6 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 # The tiny NemoChonk (Mistral 5) flavours in llama.cpp's GGUF layout (F32 with the MTP layer inside, BF16 and
 # ggml-org's MXFP4 with an mtp-*.gguf beside, a Pixtral mmproj each) and their goldens from the float64 reference (the
 # image's rows from transformers).
-set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
 # Minutes of numpy on one core (more on a busy machine: TIMEOUT) where its stamp is not its inputs' digest: golden, as
@@ -573,10 +578,10 @@ endif()
 flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
-flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
+flyx_register_test(inkling2_cpu_ref inkling2_test ${inkling2_assets}/cpu_ref cpu_ref)
 set_tests_properties(inkling2_cpu_ref PROPERTIES FIXTURES_SETUP inkling2_models)
 flyx_add_py_test(inkling2_vision_reference ${CMAKE_CURRENT_SOURCE_DIR}/e2e/inkling2_vision.py
-                 ARGS ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref FIXTURES inkling2_models)
+                 ARGS ${inkling2_assets}/cpu_ref FIXTURES inkling2_models)
 
 flyx_add_unit_test(sampling_defaults_test apps/common/sampling_defaults_test.cpp flyx_app_support)
 flyx_register_test(sampling_defaults sampling_defaults_test)
@@ -659,7 +664,6 @@ target_link_libraries(capi_test PRIVATE flyx_core)
 # Tiny random model (BF16 and an NVFP4 copy) + golden outputs from the Python
 # reference (needs torch, transformers, tokenizers, safetensors).  Generated
 # once per build tree.
-set(ASSETS ${CMAKE_BINARY_DIR}/assets)
 add_test(NAME make_assets
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS} --group core)
 set_tests_properties(make_assets PROPERTIES FIXTURES_SETUP assets)
@@ -810,10 +814,10 @@ add_test(NAME peft_dir COMMAND peft_dir_test)
 add_test(NAME flag_numbers COMMAND numbers_test)
 # The DSpark drafter published beside a model, taken by default: beside a GGUF on disk, and in its repository (a
 # Hugging Face cache read offline).
-flyx_register_test(model_source model_source_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref)
+flyx_register_test(model_source model_source_test ${inkling2_assets}/cpu_ref)
 set_tests_properties(model_source PROPERTIES FIXTURES_REQUIRED inkling2_models)
 flyx_add_py_test(auto_dspark_fetch ${CMAKE_CURRENT_SOURCE_DIR}/apps/common/auto_dspark_fetch.py
-                 ARGS $<TARGET_FILE:flyx-cli> ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref FIXTURES inkling2_models
+                 ARGS $<TARGET_FILE:flyx-cli> ${inkling2_assets}/cpu_ref FIXTURES inkling2_models
                  SKIP_RETURN_CODE 77 TIMEOUT 90)
 add_test(NAME known_drafters COMMAND known_drafters_test)
 set_tests_properties(known_drafters PROPERTIES ENVIRONMENT "HF_HUB_OFFLINE=1")  # no network
@@ -997,7 +1001,7 @@ set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:visi
 add_test(NAME pixtral_vision COMMAND pixtral_vision_test)
 set_tests_properties(pixtral_vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:pixtral_vision_test>")
 flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.py
-                 ARGS $<TARGET_FILE:pixtral_vision_test> ${CMAKE_BINARY_DIR}/pixtral_oracle)
+                 ARGS $<TARGET_FILE:pixtral_vision_test> ${asset_root}/pixtral_oracle)
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
@@ -1035,7 +1039,7 @@ flyx_add_py_test(bench_per_request_width_cli ${CMAKE_SOURCE_DIR}/tests/apps/flyx
 # The same where a chat without thinking carries a reply grammar (the tiny Inkling-2 model inkling2_cpu_ref writes):
 # every prompt of the set keeps its grammar until it runs, and its reply is held to it.
 flyx_add_py_test(bench_prompts_grammar ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_grammar_test.py
-                 ARGS $<TARGET_FILE:flyx-cli> ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                 ARGS $<TARGET_FILE:flyx-cli> ${inkling2_assets}/cpu_ref/tiny_inkling2_bf16.gguf
                  FIXTURES inkling2_models)
 # Two builds' flyx bench --prompts records of one command: the same answers and rounds over the prompts both hold, and
 # what fails (bench/ab/same_runs.py; records made up, no model).
@@ -1140,7 +1144,7 @@ add_test(NAME abi_trace COMMAND abi_trace_test ${ASSETS})
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
 # Unified request splits, placement and token parity on the tiny Inkling-2 MoE model.
 add_test(NAME request_plans
-         COMMAND elastic_load_test --plans ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
+         COMMAND elastic_load_test --plans ${inkling2_assets}/cpu_ref/tiny_inkling2_bf16.gguf)
 set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
 # Real dense and sparse models at two explicit prefill widths, including partial final passes.
 add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
@@ -1376,7 +1380,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
-                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
+                     ${inkling2_assets}/cpu_ref/tiny_inkling2_bf16.gguf)
   set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models" SKIP_RETURN_CODE 77
                        RUN_SERIAL TRUE)
   set_property(TEST cuda_seq_claim APPEND PROPERTY LABELS gpu_serial)
@@ -1403,7 +1407,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_shared_faults_test backends/cuda/shared_faults_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_shared_faults_test PRIVATE flyx_cuda_host flyx_core)
-  flyx_register_test(cuda_shared_faults_rel cuda_shared_faults_test rel ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref)
+  flyx_register_test(cuda_shared_faults_rel cuda_shared_faults_test rel ${inkling2_assets}/cpu_ref)
   set_tests_properties(cuda_shared_faults_rel PROPERTIES FIXTURES_REQUIRED inkling2_models)
   flyx_register_test(cuda_shared_faults_hc cuda_shared_faults_test hc ${qwen4exp_assets})
   set_tests_properties(cuda_shared_faults_hc PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
@@ -1412,7 +1416,7 @@ if(TARGET flyx-cuda)
   # The low-bit copies AUTO's switch prices against what CUDA sessions of the tiny Qwen3.5, Inkling-2 and Qwen4Exp take.
   add_dependencies(strata_copy_bytes_test flyx-cuda)
   flyx_register_test(strata_copy_bytes_cuda strata_copy_bytes_test cuda ${ASSETS}/tiny.flyx
-                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
+                     ${inkling2_assets}/cpu_ref/tiny_inkling2_bf16.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
@@ -1533,20 +1537,20 @@ if(TARGET flyx-cuda)
   # FLYX_BACKEND_OPTIONS: their float64 loads take none of CUDA's options.
   foreach(section IN ITEMS core strata extended layer_major experts_fused experts_mapped wide)
     flyx_register_test(inkling2_cuda_${section} inkling2_test
-                       ${CMAKE_BINARY_DIR}/inkling2_assets/cuda/${section} cuda --section ${section})
+                       ${inkling2_assets}/cuda/${section} cuda --section ${section})
     set_tests_properties(inkling2_cuda_${section} PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=1)
   endforeach()
-  flyx_register_test(inkling2_cuda_no_pdl inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_no_pdl cuda)
+  flyx_register_test(inkling2_cuda_no_pdl inkling2_test ${inkling2_assets}/cuda_no_pdl cuda)
   set_tests_properties(inkling2_cuda_no_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=0)
   # inkling2_test's --wide-rounds: one sequence's lookup rounds of a wide round's rows (17 to 64) on the fused layers
   # and the generic ones (test_wide_rounds), then the same with each part of an adapter, and four sequences of three
   # DSpark drafts with it (test_lora_wide_rounds): a run of its own beside the runs above, which quick does not take
   # (inkling2_cuda_wide is the whole run's section of that name).
-  flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide_rounds cuda
+  flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${inkling2_assets}/cuda_wide_rounds cuda
                      --wide-rounds)
   # inkling2_test's --q8-fusion: Q8_0 attention projections in a prompt pass of 700 rows, which the per-row INT8 GEMM
   # takes under i8_row=2, over binary16 and FP8 K/V caches, the last row's logits fusion=0's (Gate 2; test_q8_fusion)
-  flyx_register_test(inkling2_cuda_q8_fusion inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_q8_fusion cuda
+  flyx_register_test(inkling2_cuda_q8_fusion inkling2_test ${inkling2_assets}/cuda_q8_fusion cuda
                      --q8-fusion)
 
   add_test(NAME scheduler_cuda COMMAND scheduler_test ${ASSETS}/tiny.flyx cuda)
