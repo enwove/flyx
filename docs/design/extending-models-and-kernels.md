@@ -38,7 +38,7 @@ Use `models::common::ModelTreeBuilder` ([models/common/model_tree_builder.h](../
 
 ### Step 2: Emit the `ResourceManifest`
 
-Call `models::common::generate_tree_manifest(tree, request, options, hooks)`:
+Call `models::common::generate_tree_manifest(tree, request, options, hooks)`. It adds the tree's objects ([models/common/tree_objects.cpp](../../models/common/tree_objects.cpp)), then writes the steps that use them in execution order ([models/common/tree_steps.cpp](../../models/common/tree_steps.cpp)):
 
 - **Standard decoder models (dense or MoE with linear residual chains)**: pass `hooks = nullptr`. `generate_tree_manifest` handles tree unfolding, expert grouping, K/V + FP8 scale + `kv_draft` span slicing, and layer-visit step emission automatically.
 - **Architectures with custom cross-layer edges** (such as Inkling-2's AttnRes residual bank, looped core passes, or pending post-convolution carry): supply a small `models::common::ManifestHooks` struct. See [models/inkling2/model_tree.cpp](../../models/inkling2/model_tree.cpp) for the complete reference implementation.

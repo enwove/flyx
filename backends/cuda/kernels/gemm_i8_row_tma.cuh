@@ -64,6 +64,13 @@ bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, i
 // group a row.  K a multiple of 4, x 16-byte aligned, out 4-byte aligned; out must not overlap x.  32 to 256
 // threads a row by K.
 bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scale, cudaStream_t st);
+// rmsnorm's rows, and swiglu's of a gated activation (no RELU2, not exact), straight to per-row INT8: the bytes of
+// i8_row_quant_f32 on the float32 rows those write, which these keep in registers.  out [rows][n], 4-byte aligned; x, w
+// and gu 16-byte aligned, n, I, ldx and ld multiples of 4, n <= 8,192, I <= 16,384.  false (nothing launched): a shape
+// or alignment not taken, or this build has no sm_120a kernels.
+bool rmsnorm_row_i8(const float* x, int ldx, const float* w, float offset, float eps, int rows, int n, int8_t* out,
+                    float* row_scale, const Launch& L);
+bool swiglu_row_i8(const float* gu, int ld, int I, int rows, int act, int8_t* out, float* row_scale, const Launch& L);
 
 // ---- the GEMM ----
 // y [M][ldy] (= or +=) a_row_scale[m] w_row_scale[n] sum_k A[m][k] W[n][k]: the sum exact in int32 (K <= 131,008:

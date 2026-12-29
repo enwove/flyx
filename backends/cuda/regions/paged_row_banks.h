@@ -95,7 +95,7 @@ void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slic
 // The feature taps a prefill pass writes and its drafter's context reads, when they are paged (ObjectTable
 // feature_tap objects): the chunk's objects (manifest part chunk * taps + t, in the program's tap order) and the pass's
 // rows they hold, [start, pass_rows).  A drafter whose context keeps only a ring of a pass's last rows (a
-// sliding-window DFlash2: models/common/model_tree_builder.cpp sizes its taps by that ring) has taps of that many rows,
+// sliding-window DFlash2: models/common/tree_objects.cpp sizes its taps by that ring) has taps of that many rows,
 // so the rows before `start` are never tapped and their sub-passes run no context: the ring would hold none of them.
 // Under a published plan (plan_chunk >= 0) the taps hold what the plan's manifest declared for them (logical bytes);
 // without one, as many of the pass's last rows as their reserved VA holds.  Refuses (std::logic_error) taps holding

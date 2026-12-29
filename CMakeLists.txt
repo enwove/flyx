@@ -240,7 +240,11 @@ add_library(flyx_core STATIC
   core/plan/flat_plan.cpp
   core/plan/pool_layout.cpp
   core/plan/walk_projection.cpp
+  core/plan/arena_blocks.cpp
+  core/plan/arena_packer.cpp
+  core/plan/arena_promotion.cpp
   core/plan/stream_arena.cpp
+  core/plan/stream_arena_check.cpp
   core/plan/expert_heat.cpp
   core/plan/prompt_touch.cpp
   core/plan/unified_planner.cpp
@@ -249,6 +253,24 @@ add_library(flyx_core STATIC
   core/plan/prefill_pricing.cpp
   core/plan/file_fit.cpp
   core/plan/decode_placement.cpp
+  core/plan/request_walk.cpp
+  core/plan/decode_facts.cpp
+  core/plan/decode_residency.cpp
+  core/plan/decode_host_copies.cpp
+  core/plan/decode_dense_paths.cpp
+  core/plan/decode_cold_experts.cpp
+  core/plan/decode_round_price.cpp
+  core/plan/decode_layout.cpp
+  core/plan/decode_search.cpp
+  core/plan/move_in_source.cpp
+  core/plan/plan_contents.cpp
+  core/plan/prefill_pricer.cpp
+  core/plan/prefill_by_hand.cpp
+  core/plan/prefill_home_pool.cpp
+  core/plan/prefill_stay_home.cpp
+  core/plan/prefill_shapes.cpp
+  core/plan/prefill_search.cpp
+  core/plan/prefill_layout.cpp
   core/plan/auto_config.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
@@ -296,14 +318,22 @@ flyx_for_size(flyx_core FAST
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
   core/plan/walk_device.cpp core/plan/flat_plan.cpp
   core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/stream_arena.cpp core/plan/unified_planner.cpp
+  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
+  core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
+  core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
+  core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
+  core/plan/decode_round_price.cpp core/plan/decode_layout.cpp core/plan/decode_search.cpp
+  core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
+  core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
+  core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp
   core/exec/plan_allocator.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
 add_library(flyx_models OBJECT models/model.cpp
-            models/common/model_tree_builder.cpp
+            models/common/model_tree_builder.cpp models/common/tree_manifest.cpp
+            models/common/tree_objects.cpp models/common/tree_steps.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
@@ -376,7 +406,9 @@ add_library(flyx_cli_objects OBJECT
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/score.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
-    apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
+    apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp apps/flyx-server/library_routes.cpp
+    apps/flyx-server/hub_routes.cpp apps/flyx-server/desktop_routes.cpp apps/flyx-server/model_library.cpp
+    apps/flyx-server/table_parts.cpp
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp)
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
@@ -414,12 +446,14 @@ endif()
 # unit tests (cold_dot_test, cuda_op_test), and microbenchmarks (cuda_bench). Built once instead of
 # up to 4x across targets (and usable in CPU-only builds without CUDA).
 set(FLYX_COLD_AVX2_SOURCES
+    backends/cuda/runtime/offload/cold_bf16_avx2.cpp
     backends/cuda/runtime/offload/cold_dot_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
     backends/cuda/runtime/offload/q4k_panel_avx2.cpp
     backends/cuda/runtime/offload/q4k_panel_avxvnni.cpp)
 set(FLYX_COLD_AVX512_SOURCES
+    backends/cuda/runtime/offload/cold_bf16_avx512.cpp
     backends/cuda/runtime/offload/cold_dot_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512.cpp
     backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp
@@ -438,6 +472,7 @@ foreach(src IN LISTS FLYX_COLD_AVX512_SOURCES)
   endif()
 endforeach()
 add_library(flyx_cuda_cold_cpu STATIC
+    backends/cuda/runtime/offload/cold_bf16.cpp
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/q4k_panel.cpp
@@ -465,6 +500,9 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86_64)$")
   set(FLYX_COLD_X86 ON)
 endif()
 set(FLYX_COLD_Q8_SOURCES
+    backends/cuda/runtime/offload/cold_bf16.cpp
+    backends/cuda/runtime/offload/cold_bf16_avx2.cpp
+    backends/cuda/runtime/offload/cold_bf16_avx512.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
     backends/cuda/runtime/offload/cold_q8_avx2.cpp
     backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
