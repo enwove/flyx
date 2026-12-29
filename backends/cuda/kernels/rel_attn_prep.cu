@@ -458,40 +458,23 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   for (int j = 0; j < 4; ++j) xrk[j] = __fmul_rn(fk[j], inv_s), xrv[j] = __fmul_rn(fv[j], inv_s);
 
   const int top = (1 << kv.bits) - 1;
-  float lok, stepk, lov, stepv;
-  if (kv.grid) {
-    const float mk = __fdiv_rn(prep_quarter_sum(xrk), 128.f);
-    const float mv = __fdiv_rn(prep_quarter_sum(xrv), 128.f);
-    float vk[4], vv[4];
+  float kmax = -INFINITY, knmax = -INFINITY, vmax = -INFINITY, vnmax = -INFINITY;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float ek = __fsub_rn(xrk[j], mk), ev = __fsub_rn(xrv[j], mv);
-      vk[j] = __fmul_rn(ek, ek), vv[j] = __fmul_rn(ev, ev);
-    }
-    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = __fmul_rn(c, sqrtf(__fdiv_rn(prep_quarter_sum(vk), 128.f)));
-    stepv = __fmul_rn(c, sqrtf(__fdiv_rn(prep_quarter_sum(vv), 128.f)));
-    lok = __fsub_rn(mk, __fmul_rn(float((top + 1) / 2), stepk));
-    lov = __fsub_rn(mv, __fmul_rn(float((top + 1) / 2), stepv));
-  } else {
-    float kmax = -INFINITY, knmax = -INFINITY, vmax = -INFINITY, vnmax = -INFINITY;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      kmax = fmaxf(kmax, xrk[j]), knmax = fmaxf(knmax, -xrk[j]);
-      vmax = fmaxf(vmax, xrv[j]), vnmax = fmaxf(vnmax, -xrv[j]);
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, o));
-      knmax = fmaxf(knmax, __shfl_xor_sync(0xffffffffu, knmax, o));
-      vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
-      vnmax = fmaxf(vnmax, __shfl_xor_sync(0xffffffffu, vnmax, o));
-    }
-    lok = -knmax;
-    stepk = __fdiv_rn(__fsub_rn(kmax, lok), float(top + 1));
-    lov = -vnmax;
-    stepv = __fdiv_rn(__fsub_rn(vmax, lov), float(top + 1));
+  for (int j = 0; j < 4; ++j) {
+    kmax = fmaxf(kmax, xrk[j]), knmax = fmaxf(knmax, -xrk[j]);
+    vmax = fmaxf(vmax, xrv[j]), vnmax = fmaxf(vnmax, -xrv[j]);
   }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, o));
+    knmax = fmaxf(knmax, __shfl_xor_sync(0xffffffffu, knmax, o));
+    vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+    vnmax = fmaxf(vnmax, __shfl_xor_sync(0xffffffffu, vnmax, o));
+  }
+  float lok = -knmax;
+  float stepk = __fdiv_rn(__fsub_rn(kmax, lok), float(top + 1));
+  float lov = -vnmax;
+  float stepv = __fdiv_rn(__fsub_rn(vmax, lov), float(top + 1));
   const __half2 gridk = __floats2half2_rn(lok, stepk);
   const __half2 gridv = __floats2half2_rn(lov, stepv);
   lok = __low2float(gridk);

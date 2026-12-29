@@ -7,7 +7,7 @@
 // sequentially with zero gather instructions and zero horizontal reductions.
 //
 // The kernels give the GPU's bits (cuda_exact, 0 ULP against FQ4_K's round kernels, k_round_blocks_q8 and its mma,
-// cols, split and warps forms): per-32 Q8 activation quantization (k_stage_q8_round_fast, ops::round_q8_group), 32
+// cols, split and warps forms): per-32 Q8 activation quantization (k_stage_q8_round, ops::round_q8_group), 32
 // stream lanes (group u in lane u % 32) and the warp's balanced xor-tree reduction.
 #pragma once
 
@@ -37,7 +37,7 @@ struct alignas(64) Q4KPanelSB {
 };
 static_assert(sizeof(Q4KPanelSB) == 2368, "Q4KPanelSB must stay 37 x 64-byte cache lines");
 
-// Per-32 activation groups covering one 256-weight super-block, matching CUDA k_stage_q8_round_fast bit for bit:
+// Per-32 activation groups covering one 256-weight super-block, matching CUDA k_stage_q8_round bit for bit:
 // d[g] = amax / 127.f, q[g] = clamp(nearbyint(x / d[g]), -127, 127),
 // ds_sum[g] = (d[g] * float(sum(q[g][0..15]))) + (d[g] * float(sum(q[g][16..31]))).
 struct alignas(64) Q8CudaSB {

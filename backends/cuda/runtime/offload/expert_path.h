@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Machine-rate probing, caching, and option resolution for MoE cold-expert offload (weight-offload.md): the PCIe link,
 // solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid split-plane NVFP4 gate|up bandwidth and L2
-// compute ceilings (vec and q8 rounds).  A complete probe's rates are kept in process memory and on disk, keyed by the
-// GPU, its PCI slot and driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
+// compute ceiling (q8 rounds).  A complete probe's rates are kept in process memory and on disk, keyed by the GPU, its
+// PCI slot and driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
 #pragma once
 
 #include <cstdint>
@@ -28,9 +28,9 @@ struct PathRates {
   double link = 0;          // pinned host memory to the device (GB/s)
   double link_mapped = 0;   // solo GPU mapped-page read rate (GB/s)
   double cpu_ggml = 0;      // the CPU path's NVFP4 dot in ggml's order
-  double exact_vec = 0, exact_q8 = 0;  // the hybrid's fast NVFP4 gate|up under the vector and the q8 rounds
-  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for vec and q8 rounds.
-  double exact_vec_gflops = 0, exact_q8_gflops = 0;
+  double exact_q8 = 0;      // the hybrid's fast NVFP4 gate|up under the q8 rounds
+  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for the q8 rounds.
+  double exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
 };
 

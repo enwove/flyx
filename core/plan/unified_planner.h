@@ -181,13 +181,12 @@ struct RuntimeStateSnapshot {
   // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
-  // With expert_cache, the layers the backend can give it and the room its options leave each
+  // With expert_cache, the layers the backend can give it and the slots its options leave each
   // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
   // not packed yet).
   struct ExpertCacheLayer {
     int layer = -1;                                     // physical
     int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
-    int fixed_percent = 0;                              // the part of its residents, the hottest, that keeps its place
     bool operator==(const ExpertCacheLayer&) const = default;
   };
   std::vector<ExpertCacheLayer> expert_cache_layers;

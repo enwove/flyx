@@ -1588,7 +1588,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
   // stored in native planes. Their first call may be inside adaptive graph capture, where
   // the table upload is forbidden. Deferred projections have no data pointers until publish.
-  const bool q8_rounds = nvfp4_rounds_of(L.model()->opt.kernels) == kNvfp4RoundsQ8;
+  const bool q8_rounds = L.model()->opt.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8;
   if (q8_rounds && (deferred ? deferred->gate_up.layout.format == ExpertLayout::nvfp4 ||
                                  deferred->down.layout.format == ExpertLayout::nvfp4
                            : f.gate_up.q || f.down.q))
@@ -3940,7 +3940,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   shape_blocks(m, sk);
 
   // Initialize GGML block lookup tables before any graph capture if needed.
-  if (m->opt.packed_blocks || nvfp4_rounds_of(m->opt.kernels) == kNvfp4RoundsQ8) blocks_init();
+  if (m->opt.packed_blocks || m->opt.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8) blocks_init();
 
   // Assign disjoint per-row tap offsets (pack_dense.cpp assigns them again after it binds the paged drafters).
   assign_feature_taps(m->blocks, m->hidden);

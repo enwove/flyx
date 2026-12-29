@@ -160,11 +160,11 @@ std::vector<double> measure_profile(const flyx_backend_api& api, const flyx_devi
   return rates;
 }
 
-// The cold experts' read rate of the CPU kernel the model's rounds run (pf.rounds: vec's and q8's are never mixed),
+// The cold experts' read rate of the CPU kernel the model's rounds run (pf.rounds: another kernel's is never taken),
 // where the backend has it, else the whole CPU path's over the threads the hybrid takes.  Never above what the CPU was
 // measured to read of the DDR beside the GPU (`ddr`): a large L3 (96 MiB of 3D V-Cache) overstates the kernel alone.
 double cold_read_rate(const flyx_plan_facts& pf, const std::vector<plan::DdrContentionPoint>& ddr) {
-  double rate = pf.rounds >= 0 && pf.rounds < 3 ? pf.hybrid_dot[pf.rounds] / 1000.0 : 0.0;
+  double rate = pf.rounds >= 0 && pf.rounds < 2 ? pf.hybrid_dot[pf.rounds] / 1000.0 : 0.0;
   if (!(rate > 0.0)) {
     rate = std::max(pf.cpu_dot[0], pf.cpu_dot[1]) / 1000.0;
     if (pf.hybrid_threads > 0 && pf.cpu_threads > pf.hybrid_threads)
@@ -222,7 +222,7 @@ void read_backend_facts(const flyx_backend_api& api, flyx_bmodel* bm, plan::Hard
     take(out.ddr_contention_curve, std::move(curve));
   }
   measured(plan::SpeedParam::cpu_cold, out.cpu_cold_bytes_per_ms, cold_read_rate(pf, out.ddr_contention_curve));
-  if (pf.rounds >= 0 && pf.rounds < 3 && pf.cpu_cold_flops[pf.rounds] > 0.0)
+  if (pf.rounds >= 0 && pf.rounds < 2 && pf.cpu_cold_flops[pf.rounds] > 0.0)
     take(out.cpu_cold_flops_per_ms, pf.cpu_cold_flops[pf.rounds] / 1000.0);
   take(out.dense_cpu_widths, plan::dense_cpu_widths_of(pf));
   take(out.dense_cpu_repack_bytes_per_ms, std::max(0.0, pf.dense_cpu_repack / 1000.0));

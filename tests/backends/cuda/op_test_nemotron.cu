@@ -3,6 +3,7 @@
 // with no gate (FLYX_MOE_RELU2) and the shared expert beside them.
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -506,7 +507,7 @@ void test_relu2_nvfp4(int R, int H, int I) {
   CK(cuda_copy(d_e, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
   const MoeAct act{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
   MoeScratch msc = moe_scratch(R, top_k, E, H, I);
-  msc.a4_bytes = std::max(moe_a4_bytes(R, H), moe_a4_bytes(M, I));
+  msc.a4_bytes = std::max(moe_a4_fast_bytes(R, H, kMoeA4Terms), moe_a4_fast_bytes(M, I, kMoeA4Terms));
   msc.a4 = moe_w4a4_supported() ? dev<uint8_t>(msc.a4_bytes) : nullptr;
   for (const bool fp4 : {false, true}) {
     if (fp4 && !msc.a4) continue;

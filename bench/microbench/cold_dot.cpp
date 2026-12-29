@@ -3,13 +3,14 @@
 #include "backends/cuda/runtime/row_pool.h"
 #include "ops/dtype/ref.h"
 
-#include <array>
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <numeric>
 #include <random>
 #include <string_view>
+#include <vector>
 
 namespace flyx::bench {
 namespace {
@@ -37,8 +38,8 @@ int cold_dot_bench(int argc, char** argv) {
   std::vector<ColdQ8> q(input.size() / 32), g(input.size() / 32);
   prepare_cold_q8(input.data(), q.data(), int(input.size()));
   quantize_ggml_q8_0(input.data(), g.data(), int(input.size()));
-  std::array<int, 32> ids;
-  std::iota(ids.begin(), ids.end(), 0);
+  std::vector<int> out_rows(static_cast<size_t>(count));
+  std::iota(out_rows.begin(), out_rows.end(), 0);
   struct Type {
     int dtype;
     const char* name;
@@ -106,7 +107,7 @@ int cold_dot_bench(int argc, char** argv) {
       auto pass = [&](size_t bank) {
         const auto* w = reinterpret_cast<const uint8_t*>(weights.data()) + bank * expert;
         pool.run(rows, [&](size_t first, size_t last) {
-          cold_bf16_project(w, stride, int(first), int(last), cols, in_rows.data(), ids.data(), count, 1.f,
+          cold_bf16_project(w, stride, int(first), int(last), cols, in_rows.data(), out_rows.data(), count, 1.f,
                             output.data(), size_t(rows), type.isa);
         });
       };
@@ -137,11 +138,7 @@ int cold_dot_bench(int argc, char** argv) {
         std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);
       }
       std::vector<const ColdQ8*> qptrs(static_cast<size_t>(count));
-      std::vector<int> out_rows(static_cast<size_t>(count));
-      for (int r = 0; r < count; ++r) {
-        qptrs[size_t(r)] = q.data() + size_t(r) * size_t(cols / 32);
-        out_rows[size_t(r)] = r;
-      }
+      for (int r = 0; r < count; ++r) qptrs[size_t(r)] = q.data() + size_t(r) * size_t(cols / 32);
       auto pass = [&](size_t bank) {
         const auto* p = payload.data() + bank * p_expert;
         const auto* s = scales.data() + bank * s_expert;
@@ -168,19 +165,14 @@ int cold_dot_bench(int argc, char** argv) {
       if (type.dtype == FLYX_DT_GGML_NVFP4) std::fill_n(weights.data() + j, 4, uint8_t(0x38));
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
-    ExpertKernel shared = nullptr;
-    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared, type.vnni) : cold_q8_kernel(type.dtype, type.isa, &shared);
+    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, type.vnni)
+                                : cold_q8_kernel(type.dtype, type.isa);
     if (type.ggml && !qdot) continue;
-    const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
+    const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa);
     const ColdQ8* quant = type.ggml ? g.data() : q.data();
-    ActRows x{ids.data(), count, 1, cols, type.dtype, input.data(), quant, 1.f, fdot, qdot};
     auto pass = [&](size_t bank) {
       auto* w = weights.data() + bank * expert;
       pool.run(rows, [&](size_t first, size_t last) {
-        if (shared && count > 1) {
-          shared(w, stride, int(first), int(last), x, output.data() + first, rows);
-          return;
-        }
         for (int r = 0; r < count; ++r)
           for (size_t j = first; j < last; ++j) {
             const auto* row = w + j * stride;

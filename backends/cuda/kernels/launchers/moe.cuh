@@ -143,7 +143,7 @@ struct MoeScratch {
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
   int group_rows = 0;
   // The inputs of NVFP4 experts with NVFP4 inputs (moe_nvfp4=2): a group's rows as moe_quant_a4 leaves them
-  // (moe_a4_bytes of them; null: none, those passes take bf16 inputs).
+  // (moe_a4_fast_bytes of them; null: none, those passes take bf16 inputs).
   uint8_t* a4 = nullptr;
   size_t a4_bytes = 0;
 };
@@ -157,12 +157,10 @@ constexpr int kMoeA4Rows = 64;
 constexpr int kMoeA4RowsWide = 128;
 // Whether this build has the kernels and the device runs them (compute capability 12.0).
 bool moe_w4a4_supported();
-// The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
-// [kMoeA4Terms][rows][K/16] (each part at a 256-byte boundary), the rows' 1 / g [rows].
-size_t moe_a4_bytes(int rows, int K);
-// float32 rows x [rows][ldx] -> those planes: the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and
-// e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a
-// multiple of 64 up to kMoeA4MaxK, x and ldx on boundaries of four values; anything else throws.
+// float32 rows x [rows][ldx] -> planes of kMoeA4Terms terms (laid out as moe_a4_fast_bytes, moe_prefill_fast.cuh, sizes
+// them): the row scale g = 6 * 448 / max|x|, per 16 values an e4m3 scale and e2m1 codes (quantize_rows_nvfp4's
+// rounding, bit for bit), then the same of the rest x g - c s in float32.  K > 0 a multiple of 64 up to kMoeA4MaxK, x
+// and ldx on boundaries of four values; anything else throws.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
 // the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
@@ -286,16 +284,14 @@ const char* moe_down_half_name(int cfg);
 bool moe_down_half_compiled(int dtype, int c, int rows = 2);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
-// (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
-// options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
+// (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM on the
+// tensor cores (kNvfp4RoundsMma) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
-// The kernels NVFP4 experts take in a call of `rows` rows (kNvfp4Rounds*): option moe_vec's vector kernels at every
-// width; else KernelOptions::moe_nvfp4_rounds for a round's rows (Launch::round_rows) and a pass of 16 rows or fewer
-// (Launch::pass_rows where the caller names it, else the call's rows), so plain decoding, verification and the passes
-// that compute as rounds share one order (numerics classes R and K); a longer prompt pass the tensor cores.
-// moe_nvfp4_vec: whether that is the vector kernels, whose order a CPU can reproduce.
+// The kernels NVFP4 experts take in a call of `rows` rows (kNvfp4Rounds*): KernelOptions::moe_nvfp4_rounds for a
+// round's rows (Launch::round_rows) and a pass of 16 rows or fewer (Launch::pass_rows where the caller names it, else
+// the call's rows), so plain decoding, verification and the passes that compute as rounds share one order (numerics
+// classes R and K); a longer prompt pass the tensor cores.
 int moe_nvfp4_rounds_kind(const Launch& L, int rows);
-bool moe_nvfp4_vec(const Launch& L, int rows);
 // Whether a call of `rows` rows over W computes the activation as situ_exact.h does: option moe_situ=exact, W's rounds
 // on 8-bit inputs (GGML blocks, NVFP4 under moe_nvfp4_rounds=q8) or W held as bf16 rows, in a round
 // (Launch::round_rows) or a pass of 16 rows or fewer, the rows the CPU path computes too; situ_rows takes it for the
@@ -510,9 +506,9 @@ struct HybridPublish {
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K
-  const float* xf = nullptr;        // bf16 rows, NVFP4 vector rounds: the round's float32 inputs [rows][K] instead
-  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_NVFP4: 3D NVFP4 experts)
-  // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: ::q and ::s) and an expert's bytes of each.
+  const float* xf = nullptr;        // bf16 rows: the round's float32 inputs [rows][K] instead
+  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_GGML_NVFP4: 3D NVFP4 experts)
+  // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: nvfp4_q8_view's) and an expert's bytes of each.
   const uint8_t* payload = nullptr;
   const void* scales = nullptr;
   size_t expert_payload = 0, expert_scales = 0;
@@ -575,12 +571,11 @@ struct HybridFinish {
   const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;
-  const float* xf = nullptr;     // bf16 rows, NVFP4: the round's float32 inputs [rows][K]
+  const float* xf = nullptr;     // bf16 rows: the round's float32 inputs [rows][K]
   bool pair_rows = false;        // xf holds a row a pair (a bf16 down's activations), not one a round row
-  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4: ::q, ::s,
-                                 // ::rs; bf16 rows: ::w, ::rs)
+  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4:
+                                 // nvfp4_q8_view's; bf16 rows: ::w, ::rs)
   const uint16_t* D = nullptr;
-  const uint8_t* S = nullptr;    // NVFP4: the e4m3 scales
   const float* RS = nullptr;
   const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8 / bf16)
   const uint16_t* D_up = nullptr;
@@ -597,8 +592,7 @@ struct HybridFinish {
   ExpertGroupTable gt{};
   ExpertGroupTable gt_up{};
 };
-// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type); NVFP4
-// takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
+// pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type).
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when
 // visit->late != 0.

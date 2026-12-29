@@ -2903,7 +2903,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         must_throw([&] { qsa_flush(bad, cached, params(at), 1, 0, 0); }) &&
         must_throw([&] { qsa_prepare(bad, selected[0], 0, 1, 1, cached, params(at), nullptr, 0); }) &&
         must_throw([&] { qsa_sync(bad, cached, at, at + 1, 0); }) &&
-        must_throw([&] { qsa_stage_round(bad, cached, cached, c.sink, c.sink + 4, true, 0); }) &&
+        must_throw([&] { qsa_stage_round(bad, cached, cached, c.sink, c.sink + 4, 0); }) &&
         must_throw([&] { qsa_encode(bad, cached, nullptr, nullptr, c.sink, c.sink + 4, 0); }) &&
         must_throw([&] { qsa_stage_decode(bad, cached, nullptr, nullptr, 0, 4, false, 0); }) &&
         must_throw([&] {
@@ -2922,7 +2922,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     return;
   }
   // qsa_host_store (query-relative exact window: p < sink || p >= q - W exact, sink <= p < q - W store-rounded):
-  // 1) Fetch rounding error bounds across sym4, q4_0, k8v4, nvfp4 while leaving exact ring and host_k/v untouched.
+  // 1) Fetch rounding error bounds across q4_0 and k8v4 while leaving the exact ring untouched.
   auto hadamard = [](std::vector<double> v) {
     for (size_t s = 1; s < v.size(); s <<= 1)
       for (size_t i = 0; i < v.size(); ++i)
@@ -2933,7 +2933,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     for (double& x : v) x /= std::sqrt(double(v.size()));
     return v;
   };
-  const char* store_names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+  const char* store_names[] = {"exact", "q4_0", "k8v4"};
   auto read_slot_bytes = [&](const KvRef& ref, int slot, std::vector<uint8_t>& kb, std::vector<uint8_t>& vb,
                              std::vector<float>& ks, std::vector<float>& vs) {
     CK(cuda_copy(kb.data(), static_cast<const uint8_t*>(ref.k) + size_t(slot) * row, row, cudaMemcpyDeviceToHost));
@@ -2974,7 +2974,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     *out_k = pk;
     *out_v = pv;
   };
-  for (int mode : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
+  for (int mode : {kQsaStoreQ4_0, kQsaStoreK8V4}) {
     constexpr int W_f = 12;
     const int base_f = base0 + 20;  // 3020 (group 755); test groups before base_f (host) and >= base_f (ring)
     const int R_f = 20;             // base_f + R_f = 3040; last q = 3039, win_lo = 3027 -> group 755 [3020..3023] < win_lo
@@ -2987,68 +2987,65 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     c.host_v_row = qsa_host_v_row(mode, nkv, hd, fmt);
     c.exact_window = W_f;
     void *pk_k = nullptr, *pk_v = nullptr;
-    bool pack_ok = true;
-    if (c.packed_host()) {
-      make_packed_host(mode, &pk_k, &pk_v);
-      c.host_k = pk_k;
-      c.host_v = pk_v;
-      // Verify packed qsa_flush matches qsa_encode bit-for-bit on [base_f, base_f + R_f), and qsa_encode +
-      // qsa_stage_decode matches qsa_stage_round bit-for-bit.
-      std::vector<uint8_t> ref_pk_k(size_t(R_f) * size_t(c.host_k_row)),
-          ref_pk_v(size_t(R_f) * size_t(c.host_v_row));
-      std::memcpy(ref_pk_k.data(), static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row),
-                  ref_pk_k.size());
-      std::memcpy(ref_pk_v.data(), static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row),
-                  ref_pk_v.size());
-      std::memset(static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), 0, ref_pk_k.size());
-      std::memset(static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row), 0, ref_pk_v.size());
-      CK(cuda_copy(&c.ctl->host_hi, &base_f, sizeof base_f, cudaMemcpyHostToDevice));
-      qsa_flush(c, cached, params(base_f), R_f, 0, 0);
-      CK(cudaDeviceSynchronize());
-      pack_ok = pack_ok &&
-                std::memcmp(static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), ref_pk_k.data(),
-                            ref_pk_k.size()) == 0 &&
-                std::memcmp(static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row), ref_pk_v.data(),
-                            ref_pk_v.size()) == 0;
-      // qsa_encode + qsa_stage_decode vs qsa_stage_round on [base_f, base_f + R_f).
-      const int stg_n = base_f + R_f - c.sink;
-      KvRef stg_a{}, stg_b{};
-      stg_a.k = dev<uint8_t>(size_t(stg_n) * row);
-      stg_a.v = dev<uint8_t>(size_t(stg_n) * row);
-      stg_b.k = dev<uint8_t>(size_t(stg_n) * row);
-      stg_b.v = dev<uint8_t>(size_t(stg_n) * row);
-      if (fp8) {
-        stg_a.ks = dev<float>(size_t(stg_n) * nkv);
-        stg_a.vs = dev<float>(size_t(stg_n) * nkv);
-        stg_b.ks = dev<float>(size_t(stg_n) * nkv);
-        stg_b.vs = dev<float>(size_t(stg_n) * nkv);
-        CK(cuda_copy(stg_a.ks + size_t(base_f - c.sink) * nkv, kscale.data() + size_t(base_f) * nkv,
-                     size_t(R_f) * nkv * 4, cudaMemcpyHostToDevice));
-        CK(cuda_copy(stg_a.vs + size_t(base_f - c.sink) * nkv, vscale.data() + size_t(base_f) * nkv,
-                     size_t(R_f) * nkv * 4, cudaMemcpyHostToDevice));
-      }
-      const bool native_k = mode == kQsaStoreK8V4 && fp8;
-      void* enc_k = native_k ? nullptr : dev<uint8_t>(size_t(R_f) * size_t(c.host_k_row));
-      void* enc_v = dev<uint8_t>(size_t(R_f) * size_t(c.host_v_row));
-      if (native_k)
-        CK(cuda_copy(static_cast<uint8_t*>(stg_a.k) + size_t(base_f - c.sink) * row,
-                     static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), size_t(R_f) * row,
-                     cudaMemcpyHostToDevice));
-      qsa_encode(c, cached, enc_k, enc_v, base_f, base_f + R_f, 0);
-      qsa_stage_decode(c, stg_a, enc_k, enc_v, base_f - c.sink, R_f, native_k, 0);
-      qsa_stage_round(c, stg_b, cached, base_f, base_f + R_f, true, 0);
-      CK(cudaDeviceSynchronize());
-      std::vector<uint8_t> ak(size_t(R_f) * row), av(size_t(R_f) * row), bk(size_t(R_f) * row), bv(size_t(R_f) * row);
-      CK(cuda_copy(ak.data(), static_cast<uint8_t*>(stg_a.k) + size_t(base_f - c.sink) * row, ak.size(),
-                   cudaMemcpyDeviceToHost));
-      CK(cuda_copy(av.data(), static_cast<uint8_t*>(stg_a.v) + size_t(base_f - c.sink) * row, av.size(),
-                   cudaMemcpyDeviceToHost));
-      CK(cuda_copy(bk.data(), static_cast<uint8_t*>(stg_b.k) + size_t(base_f - c.sink) * row, bk.size(),
-                   cudaMemcpyDeviceToHost));
-      CK(cuda_copy(bv.data(), static_cast<uint8_t*>(stg_b.v) + size_t(base_f - c.sink) * row, bv.size(),
-                   cudaMemcpyDeviceToHost));
-      pack_ok = pack_ok && ak == bk && av == bv;
+    make_packed_host(mode, &pk_k, &pk_v);
+    c.host_k = pk_k;
+    c.host_v = pk_v;
+    // Verify packed qsa_flush matches qsa_encode bit-for-bit on [base_f, base_f + R_f), and qsa_encode +
+    // qsa_stage_decode matches qsa_stage_round bit-for-bit.
+    std::vector<uint8_t> ref_pk_k(size_t(R_f) * size_t(c.host_k_row)),
+        ref_pk_v(size_t(R_f) * size_t(c.host_v_row));
+    std::memcpy(ref_pk_k.data(), static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row),
+                ref_pk_k.size());
+    std::memcpy(ref_pk_v.data(), static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row),
+                ref_pk_v.size());
+    std::memset(static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), 0, ref_pk_k.size());
+    std::memset(static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row), 0, ref_pk_v.size());
+    CK(cuda_copy(&c.ctl->host_hi, &base_f, sizeof base_f, cudaMemcpyHostToDevice));
+    qsa_flush(c, cached, params(base_f), R_f, 0, 0);
+    CK(cudaDeviceSynchronize());
+    bool pack_ok =
+        std::memcmp(static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), ref_pk_k.data(),
+                    ref_pk_k.size()) == 0 &&
+        std::memcmp(static_cast<uint8_t*>(pk_v) + size_t(base_f) * size_t(c.host_v_row), ref_pk_v.data(),
+                    ref_pk_v.size()) == 0;
+    // qsa_encode + qsa_stage_decode vs qsa_stage_round on [base_f, base_f + R_f).
+    const int stg_n = base_f + R_f - c.sink;
+    KvRef stg_a{}, stg_b{};
+    stg_a.k = dev<uint8_t>(size_t(stg_n) * row);
+    stg_a.v = dev<uint8_t>(size_t(stg_n) * row);
+    stg_b.k = dev<uint8_t>(size_t(stg_n) * row);
+    stg_b.v = dev<uint8_t>(size_t(stg_n) * row);
+    if (fp8) {
+      stg_a.ks = dev<float>(size_t(stg_n) * nkv);
+      stg_a.vs = dev<float>(size_t(stg_n) * nkv);
+      stg_b.ks = dev<float>(size_t(stg_n) * nkv);
+      stg_b.vs = dev<float>(size_t(stg_n) * nkv);
+      CK(cuda_copy(stg_a.ks + size_t(base_f - c.sink) * nkv, kscale.data() + size_t(base_f) * nkv,
+                   size_t(R_f) * nkv * 4, cudaMemcpyHostToDevice));
+      CK(cuda_copy(stg_a.vs + size_t(base_f - c.sink) * nkv, vscale.data() + size_t(base_f) * nkv,
+                   size_t(R_f) * nkv * 4, cudaMemcpyHostToDevice));
     }
+    const bool native_k = mode == kQsaStoreK8V4 && fp8;
+    void* enc_k = native_k ? nullptr : dev<uint8_t>(size_t(R_f) * size_t(c.host_k_row));
+    void* enc_v = dev<uint8_t>(size_t(R_f) * size_t(c.host_v_row));
+    if (native_k)
+      CK(cuda_copy(static_cast<uint8_t*>(stg_a.k) + size_t(base_f - c.sink) * row,
+                   static_cast<uint8_t*>(pk_k) + size_t(base_f) * size_t(c.host_k_row), size_t(R_f) * row,
+                   cudaMemcpyHostToDevice));
+    qsa_encode(c, cached, enc_k, enc_v, base_f, base_f + R_f, 0);
+    qsa_stage_decode(c, stg_a, enc_k, enc_v, base_f - c.sink, R_f, native_k, 0);
+    qsa_stage_round(c, stg_b, cached, base_f, base_f + R_f, 0);
+    CK(cudaDeviceSynchronize());
+    std::vector<uint8_t> ak(size_t(R_f) * row), av(size_t(R_f) * row), bk(size_t(R_f) * row), bv(size_t(R_f) * row);
+    CK(cuda_copy(ak.data(), static_cast<uint8_t*>(stg_a.k) + size_t(base_f - c.sink) * row, ak.size(),
+                 cudaMemcpyDeviceToHost));
+    CK(cuda_copy(av.data(), static_cast<uint8_t*>(stg_a.v) + size_t(base_f - c.sink) * row, av.size(),
+                 cudaMemcpyDeviceToHost));
+    CK(cuda_copy(bk.data(), static_cast<uint8_t*>(stg_b.k) + size_t(base_f - c.sink) * row, bk.size(),
+                 cudaMemcpyDeviceToHost));
+    CK(cuda_copy(bv.data(), static_cast<uint8_t*>(stg_b.v) + size_t(base_f - c.sink) * row, bv.size(),
+                 cudaMemcpyDeviceToHost));
+    pack_ok = pack_ok && ak == bk && av == bv;
     // Select keep groups for the last row (r = R_f - 1, q = base_f + R_f - 1): include group 754 (< base_f, host) and
     // group 755 (>= base_f, ring), both strictly in [sink, q - W_f).
     std::vector<int> sel_f(keep);
@@ -3071,18 +3068,11 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         const KvRef& src_ref = m >= 0 ? cached : c.spill;
         const int cell = m >= 0 ? m + off : -2 - m + off;
         read_slot_bytes(src_ref, cell, got_k, got_v, got_ks, got_vs);
-        // Exact ring (and exact host_k/v when emulated) must remain bit-exact untouched.
+        // The exact ring must remain bit-exact untouched.
         read_slot_bytes(cached, cached.slot_of(p), ring_k, ring_v, ring_ks, ring_vs);
         rounded = rounded &&
                   std::memcmp(ring_k.data(), kbytes.data() + size_t(p) * row, row) == 0 &&
                   std::memcmp(ring_v.data(), vbytes.data() + size_t(p) * row, row) == 0;
-        if (!c.packed_host()) {
-          rounded = rounded &&
-                    std::memcmp(static_cast<const uint8_t*>(c.host_k) + size_t(p) * row,
-                                kbytes.data() + size_t(p) * row, row) == 0 &&
-                    std::memcmp(static_cast<const uint8_t*>(c.host_v) + size_t(p) * row,
-                                vbytes.data() + size_t(p) * row, row) == 0;
-        }
         for (int part_i = 0; part_i < 2; ++part_i)
           for (int h = 0; h < nkv; ++h) {
             const uint8_t* src = (part_i ? vbytes : kbytes).data() + size_t(p) * row + size_t(h) * hd * elem;
@@ -3110,41 +3100,23 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
               own += e * e, err += (y[j] - x[j]) * (y[j] - x[j]);
               changed = changed || y[j] != x[j];
             }
-            if (mode == kQsaStoreSym4) {
-              for (int b = 0; b < hd / 32; ++b) {
-                double amax = 0;
-                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32 + j]));
-                const double q_step = amax / 7;
-                for (int j = 0; j < 32; ++j) {
-                  const double d = std::fabs(x[b * 32 + j] - y[b * 32 + j]);
-                  const double own_j = fp8 ? std::fabs(y[b * 32 + j]) / 16 + scale / 512
-                                           : std::fabs(y[b * 32 + j]) * std::ldexp(1.0, -10);
-                  rounded = rounded && d <= q_step * 0.501 + own_j;
-                }
-              }
-              continue;
-            }
-            const bool q4 = mode == kQsaStoreQ4_0 || (mode == kQsaStoreK8V4 && part_i);
-            const bool turn = q4 || (mode == kQsaStoreNvfp4 && !part_i);
-            const std::vector<double> tx = turn ? hadamard(x) : x;
-            const int block = q4 ? 32 : mode == kQsaStoreK8V4 ? 64 : 16;
+            const bool q4 = mode == kQsaStoreQ4_0 || part_i;
+            const std::vector<double> tx = q4 ? hadamard(x) : x;
+            const int block = q4 ? 32 : 64;
             for (int b = 0; b < hd / block; ++b) {
               double amax = 0;
               for (int j = 0; j < block; ++j) amax = std::max(amax, std::fabs(tx[size_t(b * block + j)]));
-              const double most = q4 ? amax / 16 * 1.002 : mode == kQsaStoreK8V4 ? amax / 254 * 1.002
-                                                           : std::max(amax, 6.0 / 512) / 6 * 1.07 + amax / 16;
+              const double most = amax / (q4 ? 16 : 254) * 1.002;
               bound += block * most * most;
             }
             rounded = rounded && std::sqrt(err) <= std::sqrt(bound) + std::sqrt(own) + 1e-9;
           }
       }
     }
-    if (pk_k) {
-      CK(cudaFreeHost(pk_k));
-      CK(cudaFreeHost(pk_v));
-      c.host_k = host_k_exact;
-      c.host_v = host_v_exact;
-    }
+    CK(cudaFreeHost(pk_k));
+    CK(cudaFreeHost(pk_v));
+    c.host_k = host_k_exact;
+    c.host_v = host_v_exact;
     c.host_k_row = int(row);
     c.host_v_row = int(row);
     rounded = rounded && changed;
@@ -3511,7 +3483,7 @@ void test_qsa_store_bits() {
         }
         if (native_k) CK(cuda_copy(dec.k, kv.k, kb.size(), cudaMemcpyDeviceToDevice));  // K DMA'd as it is
         qsa_stage_decode(c, dec, enc_k, enc_v, 0, N, native_k, 0);
-        qsa_stage_round(c, rnd, kv, 0, N, true, 0);
+        qsa_stage_round(c, rnd, kv, 0, N, 0);
         CK(cudaDeviceSynchronize());
         std::vector<uint8_t> got_k(native_k ? 0 : size_t(N) * c.host_k_row), got_v(size_t(N) * c.host_v_row);
         if (!native_k) CK(cuda_copy(got_k.data(), enc_k, got_k.size(), cudaMemcpyDeviceToHost));
@@ -7607,8 +7579,9 @@ void test_hc_prefill_tma_mix() {
 
   // bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 vectorized k_hc_row16v + wide_copy,
   // hc_widen_bf16, gemm_q8_0_tma_hc_mix_wide16 with STAGE_Q8 both writing x and skipping dead x) vs float64.
-  for (const int H : {128, 2048}) {
-    const int streams = 4, rank = 256, W = streams * H, rows = 65;
+  for (const auto& [H, rank] : {std::pair{128, 256}, {128, 512}, {2048, 256}, {2048, 512}}) {
+    const int streams = 4, W = streams * H, rows = 65;
+    const std::string tag = "hc wide16 H=" + std::to_string(H) + " rank=" + std::to_string(rank);
     seed("hc wide16 prefill fast", streams, H, rank, rows);
     const size_t sc_bytes = scratch_bytes(rows, std::max(W, rank), true);
     auto* sc_mem = dev<uint8_t>(sc_bytes);
@@ -7641,7 +7614,7 @@ void test_hc_prefill_tma_mix() {
     const std::vector<float> wcopy_f = raw(d_wcopy, size_t(rows) * W);
     const std::vector<float> widen_f = raw(d_widen, size_t(rows) * W);
     check_flag(same(wcopy_f, widen_f, size_t(rows) * W),
-               "hc wide16 H=" + std::to_string(H) + " k_hc_row16v wide_copy == hc_widen_bf16 (bit-identical)");
+               tag + " k_hc_row16v wide_copy == hc_widen_bf16 (bit-identical)");
 
     blocks_stage(d_act, rank, rank, rows, L, true);
     const bool took1 = gemm_q8_0_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_pay, d_usc, d_w16, d_nw, float(offset), d_inv,
@@ -7661,9 +7634,36 @@ void test_hc_prefill_tma_mix() {
     CK(cuda_copy(qref.data(), sc.q8, qref.size(), cudaMemcpyDeviceToHost));
     CK(cuda_copy(sref.data(), sc.q8_scale, sref.size() * 4, cudaMemcpyDeviceToHost));
     check_flag(took1 && took2 && qa == qb && std::memcmp(sa.data(), sb.data(), sa.size() * 4) == 0,
-               "hc wide16 H=" + std::to_string(H) + " STAGE_Q8 dead-x skip == writing x (bit-identical)");
+               tag + " STAGE_Q8 dead-x skip == writing x (bit-identical)");
     check_flag(qa == qref && std::memcmp(sa.data(), sref.data(), sa.size() * 4) == 0,
-               "hc wide16 H=" + std::to_string(H) + " STAGE_Q8 == blocks_stage(x) (bit-identical)");
+               tag + " STAGE_Q8 == blocks_stage(x) (bit-identical)");
+
+    // Gate 2: the norm, the up projection's GEMM and hc_rows with the same sigmoid, each on its own, give x's bits at
+    // every runs, x's rows staged in 8 bits beside it (one run) or not.
+    {
+      auto* d_norm = dev<float>(size_t(rows) * W);
+      auto* d_proj = dev<float>(size_t(rows) * W);
+      hc_scatter_rmsnorm_bf16(nullptr, nullptr, d_w16, d_nw, float(offset), float(eps), d_norm, rows, streams, H, L);
+      blocks_stage(d_act, rank, rank, rows, L, true);
+      for (int runs = 1; runs <= rank / 256; ++runs) {
+        bool took = gemm_q8_0_tma(sc.q8, sc.q8_scale, d_pay, d_usc, W, rank, d_proj, W, rows, false, runs, 0);
+        hc_rows(FLYX_HC_MIX, d_x, nullptr, d_norm, nullptr, d_proj, rows, streams, H, 0, nullptr, true);
+        const std::vector<float> want = raw(d_x, size_t(rows) * H);
+        bool equal = true;
+        for (const bool stage : {false, true}) {
+          if (stage && runs > 1) continue;
+          CK(cudaMemset(d_x, 0xFF, size_t(rows) * H * sizeof(float)));
+          took = gemm_q8_0_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_pay, d_usc, d_w16, d_nw, float(offset), d_inv, d_x,
+                                             rows, streams, H, rank, runs, 0, stage ? d_q8_a : nullptr,
+                                             stage ? d_q8_sa : nullptr) &&
+                 took;
+          equal = equal && same(raw(d_x, size_t(rows) * H), want, size_t(rows) * H);
+        }
+        check_flag(took && equal,
+                   tag + " runs=" + std::to_string(runs) + " == gemm_q8_0_tma + hc_rows(fast_mix) (bit-identical)");
+      }
+      for (float* p : {d_norm, d_proj}) CK(cudaFree(p));
+    }
 
     // Gate 1 float64 check on the rounded wide16 streams and 8-bit act/weight inputs.
     blocks_stage(d_act, rank, rank, rows, L, true);
@@ -7688,7 +7688,7 @@ void test_hc_prefill_tma_mix() {
           mix[size_t(r) * H + i] += norm[i] * ops::sigmoid(g) / streams;
         }
       }
-    expect("hc wide16 H=" + std::to_string(H) + " mix vs float64", got_x, mix, 2e-4);
+    expect(tag + " mix vs float64", got_x, mix, 2e-4);
     for (void* p : {static_cast<void*>(sc_mem), static_cast<void*>(d_upb), static_cast<void*>(d_pay),
                     static_cast<void*>(d_usc), static_cast<void*>(d_x0), static_cast<void*>(d_xs),
                     static_cast<void*>(d_inj), static_cast<void*>(d_nw), static_cast<void*>(d_act),
@@ -7977,6 +7977,13 @@ void test_hc_prefill_tma_mix() {
                  "gemm_i8_row_tma_hc_mix_wide16: dead x, the same q8_out on either form of W");
       check_flag(m5 && same(xa, xc) && same(xa, xd),
                  "gemm_i8_row_tma_hc_mix_wide16: no q8_out, the same x on either form of W");
+      // Gate 2: the q8w GEMM and hc_rows with the same sigmoid, each on its own.
+      float *d_proj = dev<float>(size_t(rows) * W), *d_xu = dev<float>(size_t(rows) * H);
+      const bool m6 =
+          gemm_i8_row_tma_q8w(d_ta, d_tas, d_uppay, d_upsc, W, rank, d_proj, nullptr, W, rows, false, {}, 0);
+      hc_rows(FLYX_HC_MIX, d_xu, nullptr, d_norm, nullptr, d_proj, rows, streams, H, 0, nullptr, true);
+      check_flag(m6 && same(xa, raw(d_xu, size_t(rows) * H)),
+                 "gemm_i8_row_tma_hc_mix_wide16 == gemm_i8_row_tma_q8w + hc_rows(fast_mix) (bit-identical)");
       blocks_stage(d_xa, H, H, rows, L, true);
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> qx(size_t(rows) * H);
@@ -8013,7 +8020,8 @@ void test_hc_prefill_tma_mix() {
                       static_cast<void*>(d_tws), static_cast<void*>(d_qs1), static_cast<void*>(d_qs2),
                       static_cast<void*>(d_qs3), static_cast<void*>(d_qo4), static_cast<void*>(d_qs4),
                       static_cast<void*>(d_mw), static_cast<void*>(d_mws), static_cast<void*>(d_xa),
-                      static_cast<void*>(d_xb), static_cast<void*>(d_xc), static_cast<void*>(d_xd)})
+                      static_cast<void*>(d_xb), static_cast<void*>(d_xc), static_cast<void*>(d_xd),
+                      static_cast<void*>(d_proj), static_cast<void*>(d_xu)})
         CK(cudaFree(p));
     }
 

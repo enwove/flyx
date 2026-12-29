@@ -261,7 +261,7 @@ class HardwareSpeeds final {
   // True when the device is a CPU-only reference backend (cpu_ref).
   bool is_cpu_backend = false;
   // Gate 4 contract: true iff the active CPU cold-expert kernel produces bit-identical results to the GPU kernel
-  // (e.g., NVFP4 vec rounds or cpu_ref; false on NVFP4 q8 rounds where CPU uses ggml AVX sum order vs GPU dp4a warp
+  // (e.g., cpu_ref; false on NVFP4 q8 rounds where CPU uses ggml AVX sum order vs GPU dp4a warp
   // order, per docs/design/numerics.md). Defaults false (no evidence): auto host_compute selection requires this
   // to hold so Plain == Speculative, so only backend evidence setting it true may enable automatic CPU.
   bool cpu_cold_bit_exact_with_gpu = false;

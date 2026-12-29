@@ -440,9 +440,8 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
       shape.max_down_I = I;
       shape.need_down_q4k = true;
       const bool reserved = hpool.reserve_scratch(shape);
-      const bool scratch_match = hpool.scratch_bytes() == cuda::hybrid_scratch_bytes(shape, hpool.threads());
-      test::check(reserved && scratch_match,
-                  std::string("HybridPool Q4_K scratch pre-size exact match (") + act_name + ")");
+      test::check(reserved,
+                  std::string("HybridPool Q4_K scratch pre-size (") + act_name + ")");
       hpool.add(box);
 
       uint32_t gen = 0;

@@ -1717,7 +1717,7 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
     max_nkv = std::max(max_nkv, k.nkv);
     if (k.scaled()) stage_fmt = k.fmt;
     const int mode = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fmt);
-    if (qsa_store_packed(mode)) {
+    if (mode != kQsaStoreExact) {
       any_packed = true;
       if (!(mode == kQsaStoreK8V4 && k.fp8()))
         max_enc_k_row = std::max(max_enc_k_row, qsa_host_k_row(mode, k.nkv, k.hd, k.fmt));
@@ -2723,7 +2723,7 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       // (ensure_checkpoint_slot then refuses the checkpoint) or count one kept on the device.
       const int dp = paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
       const int v_idx = ckpt_kv_visit.of(i, ord_i);
-      if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
+      if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && mode != kQsaStoreExact) {
         const size_t rows = size_t(qs.keep * qs.group);
         add(size_mul(rows, kv_row_bytes(k)), 2);
         if (k.scaled()) add(size_mul(size_mul(rows, size_t(k.nkv)), sizeof(float)), 2);
