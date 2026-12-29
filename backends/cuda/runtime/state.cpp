@@ -127,7 +127,10 @@ bool mxfp4_block(const MoeBlock& f) {
 // the device or cold, not by where they are: the estimate's shapes (shape_experts: no bytes, every expert) and the
 // bound model then size one stage.
 bool stage_pass_block(const MoeBlock& f) {
-  if (described_layer(f)) return mxfp4_pass_block(f);  // group packing excludes bf16 rows
+  if (const auto* l = described_layer(f)) {
+    auto bf16 = [](const PagedExpertProjection& p) { return p.layout.format == ExpertLayout::bf16_rows; };
+    return mxfp4_pass_block(f) || bf16(l->gate_up) || bf16(l->down) || (l->separate && bf16(l->up));
+  }
   auto bf16 = [](const ExpertMat& w) { return w.n_experts > 0 && !w.packed() && !w.q; };
   return mxfp4_pass_block(f) || bf16(f.gate_up) || bf16(f.down) || bf16(f.up);
 }

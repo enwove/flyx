@@ -225,9 +225,8 @@ def write_wide(out: Path):
 
 
 def write_float_experts(out: Path):
-    """tiny_gpt_oss_f32_experts.gguf: write's sizes with its experts in float32, which no expert page holds (only
-    NVFP4 and GGML blocks pack), beside Q8_0 attention: a pass's experts the resident ones, their weighted sum's norm
-    for the next attention's in-projection (gguf_test's q8_fusion).  No reference."""
+    """tiny_gpt_oss_f32_experts.gguf: write's sizes with its experts in float32, held as rows of bf16, beside Q8_0
+    attention (gguf_test's q8_fusion).  No reference."""
     write_unreferenced(out, "gpt_oss_f32_experts", 20261226, H, E, INTER, None)
 
 
