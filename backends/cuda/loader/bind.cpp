@@ -62,8 +62,8 @@ void expect(bool ok, const std::string& what) {
 }
 
 // The page reads a PLE store off the device keeps in flight (PackedRows::Options::io_depth): ple_io_depth=N at most N,
-// for measurement; else, through read_batch, 0 (the default pool: a long prompt's batch read by every reader at once, a
-// decode round of at most kBatchPages pages waking one); else every page one decode round's rows can miss read at once.
+// for measurement; else, through read_batch, 0 (the default pool, a batch waking as many of its readers as its pages
+// are worth); else every page one decode round's rows can miss read at once.
 size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, bool has_read_batch, const BackendOptions& opt) {
   if (opt.ple_io_depth > 0) return size_t(opt.ple_io_depth);
   if (has_read_batch) return 0;
@@ -78,8 +78,8 @@ backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t s
   backends::PackedRows::Options io;
   io.io_depth = ple_io_depth(ple, stride, has_read_batch, opt);
   if (has_read_batch && opt.ple_io_depth <= 0) {
-    // Parallel PrefetchVirtualMemory + mapped page copies scale to ~8 readers on NVMe; small decode rounds still
-    // wake only one reader per kBatchPages pages.
+    // Parallel PrefetchVirtualMemory + mapped page copies scale to ~8 readers on NVMe; a decode round's few pages wake
+    // one per kWakePages of them.
     io.io_threads = std::clamp<size_t>(std::thread::hardware_concurrency(), 4, 8);
   }
   if (io.io_depth > 0) io.io_threads = std::min(io.io_threads, io.io_depth);

@@ -23,13 +23,12 @@ struct Pass;
 struct PleBlock;
 
 // Rows a PLE staging slot holds: a prefill pass's rows go to the device this many at a time through a session's two
-// slots, the host gathering one while the other copies and decodes; a round's rows fit in the first slot.  Heuristic:
-// 512 rows of a 16-head, 72-byte-row table are 576 KiB a slot, a copy long enough to hide its launch, small enough
-// that two slots on the host and two on the device stay a fixed few MiB a session.
+// slots, the host gathering one while the other copies and decodes.  Heuristic: 512 rows of a 16-head, 72-byte-row
+// table are 576 KiB a slot, a copy long enough to hide its launch, small enough that two slots on the host and two on
+// the device stay a fixed few MiB a session.
 constexpr int kPleStageRows = 512;
 // The most rows a round fetches: its own rows, a wide round's included.
 constexpr int kPleRoundRows = FLYX_MAX_WIDE_ROWS;
-static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first slot");
 
 // The rows of the PLE blocks whose n-gram table is off the device (PleBlock::store: host memory or the model file), for
 // one session (flyx_seq::ple_prefetch).  Every buffer it stages through is the session's (flyx_seq::alloc and
@@ -48,20 +47,21 @@ static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first
 //
 // A round (begin_round at the embedding, materialize_round at the block, end_pass at the pass's end) hashes its rows on
 // the device and reads them on a side stream through host functions, a capture of the round included: the read runs
-// beside the layers before the block, the round's stream waits for the rows only at the block.
+// beside the layers before the block, the round's stream waits for the rows only at the block.  Its few KiB go through
+// page-locked memory the device writes the ids to and decodes the rows from in place: a copy each way would cost the
+// round two more waits of the host and the device for one another than its bytes take.
 //
 // An adaptive round's graph (adaptive_graph.cpp), whose device picks the rows it verifies, reads them in its root, not
 // in a verify branch (a conditional body holds no host function): after its drafting and stop decision, hash_widest
-// hashes the widest branch's rows; fetch_decided, a branch of the root beside the target's nodes before the first PLE
-// block, copies the ids to the host, reads the decided branch's rows there and copies them to the device; that
-// branch's PLE blocks decode them (decode_preloaded).
+// hashes the widest branch's rows and tells the host the branch decided; fetch_decided, a branch of the root beside the
+// target's nodes before the first PLE block, reads that branch's rows; its PLE blocks decode them (decode_preloaded).
 //
 // Completion rules (the same as HostTransferEngine's staging): a read-ahead batch is handed to a pass only when its
 // range, tokens and n-gram history match the pass's (matches_range), and a pass waits only for the slices its rows lie
 // in; a batch dropped (a changed prompt, end_prefill, a new session) first waits for its reads in flight; a batch
 // whose read failed is dropped at once, never handed to a later pass or request; a staging slot's host side is
-// written again only after every DMA that read it has completed (slot.copied for a pass's copies, the side stream for
-// a round's).
+// written again only after every DMA that read it has completed (slot.copied); a round's rows are written only after
+// the round before it has decoded its own (its ids are hashed on the stream that decodes them).
 class PlePrefetcher {
  public:
   PlePrefetcher() = default;
@@ -132,14 +132,13 @@ class PlePrefetcher {
   // table read asynchronously on st so row 0's I/O overlaps the drafting branch; fetch_decided collects it alongside
   // rows 1 .. decided - 1.
   void prefetch_anchor(const Pass& ps, cudaStream_t st);
-  // An adaptive round's graph: the ids of its first `rows` rows (ps.v.b.tokens built) of every lane, on ps.v.L.st.
-  void hash_widest(const Pass& ps, int rows);
-  // Queued on st, in a capture of the round graph's root: the decided branch (*bucket_dev, an index of p's
-  // checkpoints, as stop_decide wrote it) and the ids of `rows` rows (or rows 1..rows-1 when anchor_prefetched) to the
-  // host, the branch's checkpoint + 1 rows of every lane read there into its first slot (a host function), and `rows`
-  // rows of the slot to the device.  A read that fails sets the session's latch and leaves the slot as it was.
-  void fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st,
-                     bool anchor_prefetched = false);
+  // An adaptive round's graph: the ids of its first `rows` rows (ps.v.b.tokens built) of every lane and the decided
+  // branch (*bucket_dev, an index of the plan's checkpoints, as stop_decide wrote it) to the host, on ps.v.L.st.
+  void hash_widest(const Pass& ps, int rows, const int32_t* bucket_dev);
+  // Queued on st after hash_widest, in a capture of the round graph's root: the decided branch's checkpoint + 1 rows of
+  // every lane read by a host function (row 0's collected from prefetch_anchor's read where anchor_prefetched).  A read
+  // that fails sets the session's latch and leaves the rows as they were.
+  void fetch_decided(const flyx_plan* p, cudaStream_t st, bool anchor_prefetched = false);
   // The rows fetch_decided read for block b into ps.v.b.ple_embed (ps.rows of them): kernels only.
   void decode_preloaded(const Pass& ps, const PleBlock& b);
 
@@ -181,7 +180,7 @@ class PlePrefetcher {
   };
 
  private:
-  struct Slot {
+  struct Slot {  // a prefill pass's staging
     uint8_t* host = nullptr;    // kPleStageRows rows of packed rows, page-locked
     uint8_t* device = nullptr;  // the same on the device
     cudaEvent_t copied = nullptr;  // the copy from `host` has been made (the host may write it again)
@@ -213,9 +212,8 @@ class PlePrefetcher {
     int heads = 0;
     size_t stride = 0;
     Slot slots[2];
-    int32_t* round_ids = nullptr;      // kPleRoundRows rows of ids, page-locked: the round's, copied from the device
-    int32_t* round_ids_dev = nullptr;  // the round's ids as the device hashes them
-    cudaEvent_t ready = nullptr;       // recorded on the side stream after the round's rows are on the device
+    int32_t* round_ids = nullptr;       // kPleRoundRows rows of ids, page-locked: the round's, as the device hashes them
+    uint8_t* round_packed = nullptr;    // the packed rows read for them, page-locked: the device decodes them there
     backends::PackedRows::AsyncBatch pending;  // the round's read, issued and collected by host functions
     std::vector<Op> ops;               // ops[R]: a round of R rows
     bool round_open = false;
@@ -251,8 +249,6 @@ class PlePrefetcher {
   // Waits for the slices of `p` up to the one row end - 1 lies in. False (the session's latch set, `p` dropped so no
   // later pass can take its rows) when a read failed.
   bool ensure_collected(Lane& lane, PassRows& p, int64_t end) noexcept;
-  // Before the host writes a staging slot for a pass: the side stream's round copies (which read slot 0) are done.
-  void wait_side_idle();
   void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, PassRows& seg, int32_t pos, int count,
                       int dst_row_off, int& slot_cursor);
 
@@ -260,13 +256,12 @@ class PlePrefetcher {
   // fetch_decided's ops, one a lane and checkpoint list (a recapture finds its own): the graphs captured with them keep
   // their addresses, so they stay until release.
   std::deque<DecidedOp> decided_ops_;
-  int32_t* decided_bucket_ = nullptr;  // page-locked: the decided branch, copied from the device
+  int32_t* decided_bucket_ = nullptr;  // page-locked: the decided branch, as hash_widest wrote it
   flyx_seq* s_ = nullptr;
   std::atomic<bool>* failed_ = nullptr;
   bool allocated_ = false;
   cudaStream_t side_ = nullptr;
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
-  bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
   Stats stats_;
   int32_t widest_pass_ = 0;   // the widest pass begin_prefill took since end_prefill (prefetch_prompt's rule)
   uint64_t generation_ = 0;   // the last read's Offer::generation

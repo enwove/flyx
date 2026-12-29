@@ -19,10 +19,11 @@ namespace ggml {
 namespace {
 
 __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, const DevParams* p,
-                          const TreeRows* tree) {
+                          const TreeRows* tree, const int* decided, int* decided_host) {
   pdl_wait();
   pdl_trigger();
   const int r = blockIdx.y, head = blockIdx.x * blockDim.x + threadIdx.x, heads = (b.ngram - 1) * b.heads_per_order;
+  if (decided && r == 0 && head == 0) *decided_host = *decided;
   if (head >= heads) return;
   const int depth = tree_depth(tree, r), width = b.streams * b.hidden, hist = (b.taps - 1) * b.dilation;
   const float* old = w.win + size_t(slot_of(p, kSlotCur)) * w.w_stride;
@@ -235,12 +236,12 @@ __global__ void compact_replay(PleWindow w, int channels, const DevParams* p, co
 }  // namespace
 
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st, const Launch* L) {
+              const TreeRows* tree, cudaStream_t st, const Launch* L, const int* decided, int* decided_host) {
   if (!tokens && rows != 1) throw std::logic_error("ple_hash: null tokens requires rows == 1");
   const int heads = (b.ngram - 1) * b.heads_per_order;
   if (rows <= 0 || heads <= 0) return;
   launch_dependent_if(L && pdl_on(*L), hash_rows, dim3((heads + 31) / 32, rows), dim3(32), 0, -1, st, b, w, tokens,
-                      ids, p, tree);
+                      ids, p, tree, decided, decided_host);
 }
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
                 cudaStream_t st, float scale, const Launch* L) {

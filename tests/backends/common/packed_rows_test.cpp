@@ -851,9 +851,9 @@ void batched_reads(const std::filesystem::path& path) {
   }
 }
 
-// The default pool through read_batch (io_depth 0, four readers of kBatchPages pages): a batch of at most kBatchPages
-// pages (a decode round's) is one read_batch call by one reader, a larger one (a long prompt's) splits evenly over as
-// many readers as its kBatchPages-page chunks, all reading at once.  The gate holds each call until as many are reading
+// The default pool through read_batch (io_depth 0, four readers): a batch of at most kWakePages pages (a round of one or
+// two rows) is one read_batch call by one reader, a larger one splits evenly over as many readers as its kWakePages-page
+// chunks, all reading at once.  The gate holds each call until as many are reading
 // as the batch should have at once, or every call of the batch has started: no check waits on a clock.
 void batch_readers_split(const std::filesystem::path& path) {
   constexpr size_t kOffset = 137, kStride = 170;
@@ -921,9 +921,9 @@ void batch_readers_split(const std::filesystem::path& path) {
   PackedRows store(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: four readers of kUnitPages pages
   check(store.stats().readers == 4 && store.worker_pool_pages() == 4 * PackedRows::kUnitPages,
         "the default read_batch pool keeps four readers");
-  for (const int32_t end : {int32_t(40), int32_t(4000), kRows}) {
+  for (const int32_t end : {int32_t(40), int32_t(1100), int32_t(4000), kRows}) {
     const size_t n_pages = pages_of(0, end);
-    const size_t wake = std::min<size_t>(4, (n_pages + PackedRows::kBatchPages - 1) / PackedRows::kBatchPages);
+    const size_t wake = std::min<size_t>(4, (n_pages + PackedRows::kWakePages - 1) / PackedRows::kWakePages);
     const size_t chunk = (n_pages + wake - 1) / wake;
     const size_t calls = (n_pages + chunk - 1) / chunk;
     gate.expect(int(calls), int(calls));
@@ -937,10 +937,10 @@ void batch_readers_split(const std::filesystem::path& path) {
     check(!gate.timed_out && gate.calls == int(calls) && gate.most == int(calls),
           "the batch is " + std::to_string(calls) + " read_batch calls, read at once" + at + ": " +
               std::to_string(gate.calls) + " calls, " + std::to_string(gate.most) + " at once");
-    if (n_pages <= PackedRows::kBatchPages)
-      check(gate.calls == 1, "a batch of at most kBatchPages pages wakes one reader" + at);
+    if (n_pages <= PackedRows::kWakePages)
+      check(gate.calls == 1, "a batch of at most kWakePages pages wakes one reader" + at);
     else
-      check(gate.calls > 1 && gate.most > 1, "a batch past kBatchPages pages splits over readers" + at);
+      check(gate.calls > 1 && gate.most > 1, "a batch past kWakePages pages splits over readers" + at);
   }
 }
 

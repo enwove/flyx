@@ -156,7 +156,7 @@ size_t first_offloaded_ple(const flyx_plan* p) {
 // The verify branches, after the drafting's last nodes (prev): branch j verifies checkpoint j, the one decided.
 //   No PLE rows off the device: IF(h_ver[j]) { the target's pass; the ring }.
 //   With them (split: the first such PLE block's node): in the root, the round's tokens and its widest branch's ids;
-//   then, side by side, the fetch (the decided branch's rows to the host and the device: fetch_decided) and
+//   then, side by side, the fetch (the decided branch's rows to the host: fetch_decided) and
 //   IF(h_ver[j]) { the pass's nodes before the split }; once both are done, IF(h_tail[j]) { the rest; the ring }.
 //   A split at the target's first node has no head: IF(h_ver[j]) { the pass; the ring } after the fetch.
 bool capture_verify_branches(Graph& g, const RoundPass& r, const std::vector<cudaGraphConditionalHandle>& h_ver,
@@ -189,12 +189,12 @@ bool capture_verify_branches(Graph& g, const RoundPass& r, const std::vector<cud
   Nodes fork;
   if (!g.capture_into(g.root, prev, [&] {
         build_rows(s->P, s->drafts, -1, r.ps.v.b.tokens, widest, s->st);
-        s->ple_prefetch.hash_widest(r.ps, widest);
+        s->ple_prefetch.hash_widest(r.ps, widest, &s->stop_state->verify_bucket);
       }, &fork))
     return false;
   Nodes join;
   if (!g.capture_into(g.root, fork, [&] {
-        s->ple_prefetch.fetch_decided(p, &s->stop_state->verify_bucket, widest, s->st, anchor_prefetched);
+        s->ple_prefetch.fetch_decided(p, s->st, anchor_prefetched);
       }, &join))
     return false;
   const bool has_head = split > target_start(p);

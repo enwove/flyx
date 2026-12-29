@@ -3570,6 +3570,19 @@ void test_ple() {
   ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
   int hits[R * 2];
   CK(cuda_copy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
+  {  // The ids straight into page-locked memory, and the round's decided branch with them.
+    int* host = nullptr;
+    CK(cudaHostAlloc(&host, (R * 2 + 1) * sizeof(int), cudaHostAllocMapped));
+    std::fill_n(host, R * 2 + 1, -1);
+    const int branch = 5;
+    ple_hash(b, w, tokens, host, R, p, nullptr, 0, nullptr, upload_values(&branch, 1), host + R * 2);
+    CK(cudaDeviceSynchronize());
+    if (std::memcmp(host, hits, sizeof hits) || host[R * 2] != branch) {
+      ++g_fail;
+      std::printf("  FAIL ple_hash into host memory\n");
+    }
+    CK(cudaFreeHost(host));
+  }
   {  // Row 0 anchor-only hash (tokens == nullptr) must match tokens[0] bit-for-bit, with history too.
     DevParams dp{};
     dp.position = 2;

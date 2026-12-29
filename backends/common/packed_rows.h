@@ -39,7 +39,7 @@ struct PackedRowsOptions {
   // Page reads a batch may have in flight at once, the pool growing to the readers that takes (one a page, or one a
   // kBatchPages of them with read_batch), so that a miss costs one read's latency, not one per io_threads of them;
   // 0: io_threads readers (with read_batch io_threads x kBatchPages pages, a batch still waking one reader per
-  // kBatchPages of its pages).  PackedRows::max_readers_for gives the pool it takes.
+  // kWakePages of its pages).  PackedRows::max_readers_for gives the pool it takes.
   size_t io_depth = 0;
   // Opt-in only (default off so idle servers never defeat NVMe APST sleep or poll network storage).
   bool keepalive = false;
@@ -59,8 +59,12 @@ class PackedRows {
   static constexpr int kWays = 8;
   static constexpr size_t kPageSize = 4096;
   // Pages one reader keeps in flight through read_batch: the depth of DirectFile::read_pages_batch's window on
-  // Windows (its IOCP keeps 256 reads in flight) and the threshold for waking additional batch readers.
+  // Windows (its IOCP keeps 256 reads in flight).
   static constexpr size_t kBatchPages = 256;
+  // Pages a batch wakes a batch reader for.  A thread takes about as long to submit this many reads as the device to
+  // answer one, so past them a second thread's submissions pay for its wake: 112 random pages of a file on an NVMe SSD
+  // (Windows 11, Ryzen 7 9800X3D) in 1.37 ms from one thread, 1.07 from two, 1.03 from four; 48 in 0.86, 0.72, 0.66.
+  static constexpr size_t kWakePages = 32;
   // Pages one batch reader claims per work unit: 4x kBatchPages so read_pages_batch's sliding window stays full
   // across 1024 pages (4x fewer drain-to-0 pipeline bubbles) while PrefetchVirtualMemory batches wider ranges.
   static constexpr size_t kUnitPages = 1024;
@@ -80,8 +84,7 @@ class PackedRows {
   using Options = PackedRowsOptions;
 
   // The readers a disk store's pool may grow to: none at io_threads 0; through read_batch one per kBatchPages of
-  // io_depth's pages, at most io_threads (io_depth 0: io_threads, so a long prompt's batch is read by them all at once
-  // while a decode round of at most kBatchPages pages wakes one); else one a page, io_depth of them, io_threads at
+  // io_depth's pages, at most io_threads (io_depth 0: io_threads); else one a page, io_depth of them, io_threads at
   // least.  bind.cpp counts the pool's pages at load from it (pool_pages_for).
   static size_t max_readers_for(bool has_read_batch, const Options& opts) {
     if (opts.io_threads == 0) return 0;
@@ -333,7 +336,7 @@ class PackedRows {
   }
   // Page buffers the reader pool may come to hold: chunk_pages_ for each of its max_readers_.
   size_t worker_pool_pages() const { return max_readers_ * chunk_pages_; }
-  // Pages one reader reads at once: kUnitPages through read_batch (woken at kBatchPages), else 1.
+  // Pages one reader reads at once at most: kUnitPages through read_batch, else 1.
   size_t pages_per_reader() const { return chunk_pages_; }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
@@ -593,7 +596,7 @@ class PackedRows {
     state->part_done = std::make_unique<std::atomic<size_t>[]>(parts);
     for (size_t s = 0; s < parts; ++s) state->part_done[s].store(0, std::memory_order_relaxed);
 
-    // One reader woken per chunk of pages (one page, or kBatchPages through read_batch), not every idle reader: a pool
+    // One reader woken per chunk of pages (one page, or kWakePages through read_batch), not every idle reader: a pool
     // grown for a prompt's batches would otherwise wake whole for each decode round's few pages, on the cores the CPU
     // expert path runs on.  A reader still busy takes the queue's next chunk before it waits again, so a wake that
     // finds no reader waiting loses no page.  The pool grows before the batch is queued, and the batch is queued only
@@ -601,7 +604,7 @@ class PackedRows {
     // holds no handle to wait for.  A batch read through read_batch splits evenly over the readers it wakes (each
     // part of a sliced batch does, the parts in turn).
     const size_t n_pages = state->pages.size();
-    const size_t wake_pages = table_.read_batch ? kBatchPages : 1;
+    const size_t wake_pages = table_.read_batch ? kWakePages : 1;
     size_t wake = 0;
     {
       std::lock_guard<std::mutex> lk(queue_mu_);

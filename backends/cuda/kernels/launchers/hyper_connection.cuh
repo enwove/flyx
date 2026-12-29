@@ -16,8 +16,11 @@ struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;
 };
+// ids: rows of them, on the device or in page-locked host memory.  decided (on the device): copied to *decided_host
+// (page-locked) with them.
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr);
+              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr, const int* decided = nullptr,
+              int* decided_host = nullptr);
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
                 cudaStream_t st, float scale = 1.f, const Launch* L = nullptr);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y,
