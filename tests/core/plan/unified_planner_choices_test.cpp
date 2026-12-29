@@ -2015,7 +2015,7 @@ struct Random {
   }
 };
 
-// Each layout's `mix` at its prices, times how far off the entered one's were, times how much further off its own were
+// Each layout's `mix` at its prices, times how far off the reference's were, times how much further off its own were
 // on the rounds both timed, each count of sessions weighed by the fewer milliseconds priced: either for the kind of
 // round, 32 more of which, as priced in the layout, went as those of both kinds.
 std::vector<double> ByRule::rates(const std::vector<PreparedLayout>& layouts, const LayoutRounds& r,
@@ -2025,12 +2025,21 @@ std::vector<double> ByRule::rates(const std::vector<PreparedLayout>& layouts, co
     double ratio() const { return below > 0.0 ? above / below : 1.0; }
     double with(const Sum& all, double ms) const { return (above + ms * all.ratio()) / (below + ms); }
   };
-  const size_t here = size_t(times.here);
-  std::vector<double> rates;
-  for (size_t i = 0; i < layouts.size(); ++i) {
-    const auto price = [&](size_t l, const DecodedMix& m) {
-      return rounds_ms(r, layouts[l].together, m, layouts[l].round.sessions);
-    };
+  const auto price = [&](size_t l, const DecodedMix& m) {
+    return rounds_ms(r, layouts[l].together, m, layouts[l].round.sessions);
+  };
+  // Reconstruct the overlap of each unordered pair from the history of individual observations.
+  std::vector<double> shared(layouts.size());
+  for (size_t i = 0; i < layouts.size(); ++i)
+    for (size_t j = 0; j < i; ++j) {
+      double pair = 0.0;
+      for (const auto& [kind, notes] : times.notes[i])
+        pair += std::min(price(i, times.known(i, kind)), price(j, times.known(j, kind)));
+      shared[i] += pair;
+      shared[j] += pair;
+    }
+  const size_t ref = size_t(std::max_element(shared.begin(), shared.end()) - shared.begin());
+  const auto estimate = [&](size_t here, size_t i) {
     Sum own[3], more[3];  // by kind, and of both
     for (const auto& [kind, notes] : times.notes[here]) {
       const DecodedMix entered = times.known(here, kind), other = times.known(i, kind);
@@ -2050,8 +2059,13 @@ std::vector<double> ByRule::rates(const std::vector<PreparedLayout>& layouts, co
         ms += all_ms * own[k].with(own[2], 32.0 * price(here, mix[k]) / n) * more[k].with(more[2], 32.0 * all_ms / n);
       tokens += mix[k].tokens;
     }
-    rates.push_back(ms > 0.0 ? tokens / ms : 0.0);
-  }
+    return ms > 0.0 ? tokens / ms : 0.0;
+  };
+  const size_t current = size_t(times.here);
+  const double base = estimate(ref, current);
+  const double scale = base > 0.0 && !times.notes[current].empty() ? estimate(current, current) / base : 1.0;
+  std::vector<double> rates;
+  for (size_t i = 0; i < layouts.size(); ++i) rates.push_back(scale * estimate(ref, i));
   return rates;
 }
 

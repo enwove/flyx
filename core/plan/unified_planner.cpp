@@ -2052,20 +2052,20 @@ double kind_factor(Off kind, const Off& all, double round_ms) {
 // ranking, independent of which layout is entered. Favor the most shared evidence, in the same units as kind_factor.
 using TimedPrices = std::map<TimedKind, Off>;
 size_t timing_reference(const std::vector<TimedPrices>& off) {
-  size_t best = 0;
-  double most = -1.0;
+  std::vector<double> shared(off.size());
   for (size_t i = 0; i < off.size(); ++i) {
-    double shared = 0.0;
-    for (const auto& [key, t] : off[i]) {
-      for (size_t j = 0; j < off.size(); ++j) {
-        if (i == j) continue;
+    for (size_t j = 0; j < i; ++j) {
+      // Sum each pair once. Adding the same evidence in different orders can break an exact tie.
+      double common = 0.0;
+      for (const auto& [key, t] : off[i]) {
         const auto other = off[j].find(key);
-        if (other != off[j].end()) shared += std::min(t.priced_ms, other->second.priced_ms);
+        if (other != off[j].end()) common += std::min(t.priced_ms, other->second.priced_ms);
       }
+      shared[i] += common;
+      shared[j] += common;
     }
-    if (shared > most) best = i, most = shared;
   }
-  return best;
+  return size_t(std::max_element(shared.begin(), shared.end()) - shared.begin());
 }
 
 // The tokens a millisecond each layout decodes `mix` at. Compare like rounds with the reference, then put the
