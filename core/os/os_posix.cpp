@@ -529,24 +529,9 @@ HostMemory platform_host_memory() {
   // NVIDIA driver's reclaimable pool appear in /proc/meminfo's KReclaimable - SReclaimable (NR_KERNEL_MISC_RECLAIMABLE)
   // while remaining charged to cgroup v2's `kernel` counter.
   const HostKernelMisc host_km = parse_meminfo_kernel_misc(meminfo);
-  const CgroupMemory cg = cgroup_memory(kernel_text("/proc/self/cgroup"), kernel_text, host_km);
-  m.cgroup_v2 = cg.v2;
-  m.cgroup_limit = cg.limit;
-  m.cgroup_available = cg.available;
-  m.cgroup_non_file_available = cg.non_file_available;
-  m.cgroup_pinnable_available = cg.pinnable_available;
-  m.cgroup_current = cg.current;
-  m.cgroup_anon = cg.anon;
-  m.cgroup_shmem = cg.shmem;
-  m.cgroup_kernel = cg.kernel;
-  m.cgroup_slab_reclaimable = cg.slab_reclaimable;
-  m.cgroup_kernel_reclaimable = cg.kernel_reclaimable;
-  m.cgroup_file_mapped = cg.file_mapped;
-  m.cgroup_active_file = cg.active_file;
-  m.cgroup_inactive_file = cg.inactive_file;
-  m.cgroup_swap_limit = cg.swap_limit;
-  m.total = std::min(m.total, cg.limit);
-  m.available = std::min(m.available, cg.available);
+  m.cgroup = cgroup_memory(kernel_text("/proc/self/cgroup"), kernel_text, host_km);
+  m.total = std::min(m.total, m.cgroup.limit);
+  m.available = std::min(m.available, m.cgroup.available);
 #endif
   return m;
 }
