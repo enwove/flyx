@@ -302,8 +302,10 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   // key head's value heads side by side), which the blocks say for the backend to read as it reads the weights.
   const CompanionLora peft = find_lora(file,
                                        {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down",
-                                        "gdn.qkv", "gdn.z", "gdn.b", "gdn.a", "gdn.out"},
+                                        "gdn.qkv", "gdn.z", "gdn.b", "gdn.a", "gdn.out", "head"},
                                        c.layers);
+  // The output projection alone takes the adapter, even when it reads the embedding table.
+  if (peft) T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab, c.hidden);
   const int H = c.hidden, qw = c.n_heads * c.head_dim, kvw = c.n_kv * c.head_dim, vw = c.nv * c.dv;
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
