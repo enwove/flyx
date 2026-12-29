@@ -725,9 +725,8 @@ struct RowNeeds {
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)
   bool moe_pass = false;
-  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
-  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
-  // (wide=auto)
+  // every projection of the target NVFP4: its 1..16-row GEMMs read their inputs' high plane alone (a round set's planes
+  // gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once (wide=auto)
   bool fp4 = false;
   // any linear layer (target or drafter) NVFP4: a round set's scratch reserves the split TMA GEMM's partial sums
   // (Scratch::fp4_parts = gemm_tuning_nvfp4_split_floats(tuning)) so split = 1 rules dispatch on hybrid, MoE, and
@@ -1299,6 +1298,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
+  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind.cpp drafter_blocks).  The
+  // embedding and head a drafter shares are the target's.
+  std::vector<char> drafter_blocks;
+  bool of_drafter(size_t block) const { return block < drafter_blocks.size() && drafter_blocks[block]; }
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
   // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide

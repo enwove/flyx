@@ -177,46 +177,6 @@ int decode_once_first_width(const flyx_bmodel* m) {
   return from == INT_MAX ? INT_MAX : std::max(from, FLYX_MAX_ROWS + 1);
 }
 
-// The MLP beside the experts of an MTP layer's MoE (MoeBlock::mlp), which that MoE runs on the same rows in the
-// MTP's draft step: a block of the layer (core/interfaces/target_blocks.h mtp_beside_mlp, of the bound blocks).  -1
-// where the layer's FFN is an MLP, or an MoE without one.
-int mtp_beside_mlp(const flyx_bmodel* m, const MtpBlock& t) {
-  const auto* e = t.mlp >= 0 && size_t(t.mlp) < m->blocks.size() ? std::get_if<MoeBlock>(&m->blocks[size_t(t.mlp)])
-                                                                  : nullptr;
-  return e ? e->mlp : -1;
-}
-
-}  // namespace
-
-// The blocks a drafter binds (loader/bind.cpp drafter_blocks' Pass 2, read from the bound blocks): an MTP layer's
-// own block, attention, MLP or MoE (and the MLP beside its experts) and hyper-connection mixes; a kv-shared MTP block
-// and its layers; DFlash2's, DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads
-// are the target's.
-std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
-  std::vector<char> out(m->blocks.size(), 0);
-  auto mark = [&](int j) {
-    if (j >= 0 && size_t(j) < out.size()) out[size_t(j)] = 1;
-  };
-  for (size_t i = 0; i < m->blocks.size(); ++i) {
-    const Block& blk = m->blocks[i];
-    if (const auto* t = std::get_if<MtpBlock>(&blk)) {
-      for (int j : {int(i), t->attn, t->mlp, mtp_beside_mlp(m, *t)}) mark(j);
-      if (t->has_hc)
-        for (int j : {t->hc_attn, t->hc_ffn, t->hc_head}) mark(j);
-    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
-      mark(int(i));
-      for (int j = 0; j < 2 * g->layers; ++j) mark(g->first_layer + j);
-    } else if (std::holds_alternative<DFlashBlock>(blk) || std::holds_alternative<DFlashLayer>(blk) ||
-               std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<DSparkLayer>(blk) ||
-               std::holds_alternative<Eagle4Block>(blk)) {
-      mark(int(i));
-    }
-  }
-  return out;
-}
-
-namespace {
-
 // Whether a linear of the block, or the head it is, takes its inputs in 8 bits.
 bool takes_q8(const Block& blk) {
   const auto* h = std::get_if<HeadBlock>(&blk);
@@ -246,7 +206,6 @@ bool experts_take_q8(const Block& blk) {
 }  // namespace
 
 std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
-  const std::vector<char> drafter = drafter_owned_blocks(m);
   std::vector<PassRingCache> out;
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
     const KvSpec& k = m->states.kv[i];
@@ -258,7 +217,7 @@ std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
       const Block& blk = m->blocks[bi];
       if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv) {
         // A drafter's step (Gemma 4's assistant) reads the session's ring after the pass, as it would have been.
-        if (drafter[bi]) continue;
+        if (m->of_drafter(bi)) continue;
         other = other || a->window <= 0 || a->index_state >= 0;
         read = true;
         c.window = std::max<int64_t>(c.window, a->window);
@@ -299,10 +258,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     if (r_in > 0 && in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_in, in, 1));
     if (r_out > 0 && last_in > 0) n.lora_part = std::max(n.lora_part, lora_down_part_floats(r_out, last_in, 1));
   };
-  const std::vector<char> drafter = drafter_owned_blocks(m);
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
     const Block& blk = m->blocks[bi];
-    cur_drafter = drafter[bi] != 0;
+    cur_drafter = m->of_drafter(bi);
     if (const auto* p = std::get_if<PleBlock>(&blk)) {
       const int W = p->dims.streams * p->dims.hidden, Z = p->heads() * p->dims.row_width;
       n.ple_embed = std::max(n.ple_embed, Z);
@@ -470,12 +428,6 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
   n.moe_mxfp4_q8_passes = n.moe_mxfp4 || (gateless_mxfp4 && !gated_mxfp4);
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
-  std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
-  for (const Block& b : m->blocks)
-    if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
-        if (j >= 0) mtp_parts[size_t(j)] = true;
-    }
   const auto planes = [](const Lin& l) { return l.q != nullptr; };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
@@ -483,7 +435,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     n.fp4_lin = n.fp4_lin || any_lin(b, planes);
     if (const auto* e = std::get_if<MoeBlock>(&b))
       n.moe_shared_fp4 = n.moe_shared_fp4 || planes(e->shared_gu) || planes(e->shared_down);
-    if (mtp_parts[i]) continue;
+    if (m->of_drafter(i)) continue;
     if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && planes(g->w_in) && planes(g->w_out);
     else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && planes(a->w_in) && planes(a->w_out);
     else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && planes(f->w_gu) && planes(f->w_down);
@@ -1217,13 +1169,8 @@ namespace {
 // step runs the HC EXPAND, the head's output_hc's COLLAPSE (an MTP drafter's COLLAPSE runs in its draft, not in a
 // step).
 bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
-  std::vector<char> drafter(m->blocks.size(), 0);
-  for (const Block& blk : m->blocks)
-    if (const auto* t = std::get_if<MtpBlock>(&blk);
-        t && t->has_hc && t->hc_head >= 0 && size_t(t->hc_head) < drafter.size())
-      drafter[size_t(t->hc_head)] = 1;
   for (size_t i = 0; i < m->blocks.size(); ++i)
-    if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !drafter[i]) return true;
+    if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !m->of_drafter(i)) return true;
   return false;
 }
 

@@ -39,6 +39,7 @@
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/target_blocks.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -615,23 +616,7 @@ void Engine::rebuild_dense_cpu_fits() {
   const flyx_model_desc& d = model_->desc();
   if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
 
-  std::vector<uint8_t> non_target(size_t(d.n_blocks), 0);
-  auto mark = [&](int bi) {
-    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
-  };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.mlp);
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
-        mark(b.kv_shared_mtp.first_layer + 2 * l);
-        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
-      }
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
+  const std::vector<char> beside = interfaces::blocks_beside_target_layers(d);
 
   std::vector<int32_t> run_blocks;
   if (!prefill_nodes_.empty()) {
@@ -672,7 +657,7 @@ void Engine::rebuild_dense_cpu_fits() {
       cur_phys = it->second;
       continue;
     }
-    if (blk.kind != FLYX_BLOCK_MLP || non_target[size_t(bi)]) continue;
+    if (blk.kind != FLYX_BLOCK_MLP || beside[size_t(bi)]) continue;
     int p = cur_phys;
     if (p < 0) {
       auto [it, ins] = opener_to_phys.emplace(bi, next_phys);

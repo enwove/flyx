@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "core/interfaces/target_blocks.h"
 
 namespace flyx::cuda {
 namespace {
@@ -199,26 +200,10 @@ bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_bloc
 bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
   if (packed_blocks && !*packed_blocks) return false;
-  std::vector<char> non_target(size_t(d.n_blocks), 0);
-  auto mark = [&](int bi) {
-    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
-  };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.mlp);
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
-        mark(b.kv_shared_mtp.first_layer + 2 * l);
-        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
-      }
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
+  const std::vector<char> beside = interfaces::blocks_beside_target_layers(d);
   bool any_q4k_mlp = false;
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (non_target[size_t(i)]) continue;
+    if (beside[size_t(i)]) continue;
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_MOE) return false;
     if (b.kind != FLYX_BLOCK_MLP) continue;

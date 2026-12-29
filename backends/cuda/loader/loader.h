@@ -105,7 +105,6 @@ struct SkeletonData {
   std::vector<flyx_block> blocks;
   std::vector<flyx_state> states;
   flyx_model_desc desc{};
-  std::vector<char> is_draft;
   std::vector<std::vector<int>> phys_wls;
   int embed_wl = -1;
   int head_wl = -1;
@@ -382,7 +381,7 @@ class WeightLoader {
 // measure-only carving.  When `skip_selector_codebooks` is true on a FLYX_BLOCK_DFLASH2 block, sel_pred/sel_succ are
 // left unbound so they can live in their own paged drafter_weights slab (bind_dflash2_codebooks).
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
-                        const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
+                        const DraftQuants& dq, DraftQuant hc_dq,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
                         const PleBlock* existing_ple, bool skip_selector_codebooks = false);

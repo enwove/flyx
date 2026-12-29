@@ -2307,6 +2307,33 @@ void variable_rank_adapters_sizing() {
     require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
   }
 
+  // The bf16 layers of Gemma 4's MTP drafter leave a target of NVFP4 planes one (RowNeeds::fp4: its wide rounds and its
+  // narrow rounds' planes).
+  {
+    uint8_t planes = 0;
+    bf16 dense{};
+    flyx_bmodel m;
+    m.hidden = 256;
+    auto layer = [&](auto hold) {
+      AttnBlock a;
+      a.hidden = 256, a.nh = a.nkv = 4, a.hd = 64;
+      hold(a.w_in), hold(a.w_out);
+      MlpBlock f;
+      f.hidden = 256, f.inter = 512;
+      hold(f.w_gu), hold(f.w_down);
+      m.blocks.push_back(a), m.blocks.push_back(f);
+    };
+    layer([&](Lin& l) { l.q = &planes; });
+    layer([&](Lin& l) { l.w = &dense; });
+    KvSharedMtpBlock g;
+    g.first_layer = 2, g.layers = 1;
+    m.blocks.push_back(g);
+    m.drafter_blocks = {0, 0, 1, 1, 1};
+    require(row_needs(&m).fp4, "row_needs: an NVFP4 target beside a drafter of bf16 layers is all NVFP4");
+    m.drafter_blocks = {0, 0, 0, 0, 1};
+    require(!row_needs(&m).fp4, "row_needs: a bf16 layer of the target's is not");
+  }
+
   // row_needs parity with adapter_sizing + op_sizing on heterogeneous blocks (down-only MLP + asymmetric MoE).
   {
     flyx_bmodel m;
@@ -2676,16 +2703,16 @@ void mtp_moe_beside_mlp_is_drafter() {
     } closer{bm};
     require(bm->skeleton != nullptr, "the load keeps its skeleton until the first plan");
     const SkeletonData& sk = *bm->skeleton;
-    require(sk.is_draft.at(kBeside),
+    require(bm->drafter_blocks.at(kBeside),
             "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
     require(sk.block_is_paged.at(kBeside),
             "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
     if (!mxfp4)
-      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
+      require(bm->drafter_blocks.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
                   sk.drafter_expert_layer < 0 && sk.drafter_expert_block < 0,
               "an MTP layer's Q5_K experts are the drafter's too (its layer part, whole), never a layer of experts");
     else
-      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
+      require(bm->drafter_blocks.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
                   sk.drafter_expert_layer == int(sk.phys_wls.size()) && sk.expert_layers.size() == 1 &&
                   sk.expert_layers.count(sk.drafter_expert_layer) == 1,
               "an MTP layer's MXFP4 experts are the drafter's expert layer, the one past the target's");
@@ -5346,7 +5373,7 @@ void native_nvfp4_head() {
     SlabSink sink{};
     sink.measure_only = true;
     m.slab_sink = &sink;
-    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr,
+    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, nullptr, nullptr,
                                 -1, nullptr);
     m.slab_sink = nullptr;
     *bytes = sink.cursor;
@@ -5499,7 +5526,7 @@ void separate_gate_qkv_packing() {
     SlabSink sink{};
     sink.measure_only = true;
     m.slab_sink = &sink;
-    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr, -1,
+    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, nullptr, nullptr, -1,
                                     nullptr);
     m.slab_sink = nullptr;
     return std::get<AttnBlock>(bound);

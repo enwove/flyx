@@ -84,8 +84,8 @@ void DensePacker::bind(const DenseItem& it, int bi, uint8_t* slab, bool gpu, Den
   Block& block = m_->blocks[size_t(bi)];
   const PleBlock* const ple = kind == FLYX_BLOCK_PLE ? std::get_if<PleBlock>(&block) : nullptr;
   const TiedEmbed tied = kind == FLYX_BLOCK_HEAD ? tied_embed(bi) : TiedEmbed{};
-  block = bind_single_block(load_.loader, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, sk_.is_draft[size_t(bi)] != 0, described,
-                            tied.block, tied.weight, ple, has_split_codebooks(sd_, bi));
+  block = bind_single_block(load_.loader, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, described, tied.block, tied.weight, ple,
+                            has_split_codebooks(sd_, bi));
   load_.access.gpu[bi] = gpu;
   if (kind == FLYX_BLOCK_EMBED) {
     embed_of_weight_.emplace(sd_.blocks[bi].embed.table, bi);
@@ -201,9 +201,8 @@ void DensePacker::bind_objectless_head() {
     if (bi < 0 || bi >= sd_.n_blocks || !sk_.block_is_paged[size_t(bi)]) continue;
     if (sd_.blocks[bi].kind != FLYX_BLOCK_HEAD) continue;
     const TiedEmbed tied = tied_embed(bi);
-    m_->blocks[size_t(bi)] =
-        bind_single_block(load_.loader, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, sk_.is_draft[size_t(bi)] != 0, nullptr,
-                          tied.block, tied.weight, nullptr);
+    m_->blocks[size_t(bi)] = bind_single_block(load_.loader, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, nullptr, tied.block,
+                                               tied.weight, nullptr);
     if (tied.block_index >= 0) load_.access.tied_embed[bi] = tied.block_index;
     load_.access.gpu[bi] = embed_gpu_;
     attach_to_embed(bi);

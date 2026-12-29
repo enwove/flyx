@@ -2396,12 +2396,13 @@ static bool head_weight_alone(const flyx_model_desc& d, int head, int w) {
 }
 
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
-                        const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
+                        const DraftQuants& dq, DraftQuant hc_dq,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
                         const PleBlock* existing_ple, bool skip_selector_codebooks) {
   flyx_bmodel* m = L.model();
   const flyx_block& b = d.blocks[block_index];
+  const bool is_draft = m->of_drafter(size_t(block_index));
   AdapterCarve dummy_carve;
   AdapterCarve& carve = (m->skeleton && m->skeleton->adapter_carve)
                             ? *static_cast<AdapterCarve*>(m->skeleton->adapter_carve.get())
@@ -2973,7 +2974,7 @@ static void bind_unplaced(flyx_bmodel* m, const SkeletonData& sk) {
       continue;  // binding them reads the file: bind_skeleton does, once
     const auto experts = paged_experts.find(i);
     Block& block = m->blocks[size_t(i)];
-    block = bind_single_block(L, d, i, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(i)] != 0,
+    block = bind_single_block(L, d, i, sk.sm, sk.dq, sk.hc_dq,
                               experts == paged_experts.end() ? nullptr : experts->second, nullptr, -1, nullptr);
     if (const DrafterTraits* drafter = drafter_of(block)) m->drafters.set(drafter->kind, i);
     if (const auto* hc = std::get_if<HcBlock>(&block))
@@ -3012,12 +3013,12 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
 
   const flyx_model_desc& sd = sk.desc;
   sk.sm = bind_states(m, sd);
-  sk.is_draft = drafter_blocks(sd);
-  const StackForm tq = target_quant(sd, sk.is_draft, m->opt.packed_blocks);
+  m->drafter_blocks = drafter_blocks(sd);
+  const StackForm tq = target_quant(sd, m->drafter_blocks, m->opt.packed_blocks);
   sk.dq = resolve_draft_quant(sd, m->opt.draft_weights, tq);
   sk.hc_dq = resolve_hc_quant(m->opt, tq);
 
-  m->weight_layers = weight_layers(sd, sk.is_draft);
+  m->weight_layers = weight_layers(sd, m->drafter_blocks);
   std::vector<int> dense_wl;
   for (size_t i = 0; i < m->weight_layers.size(); ++i) {
     if (m->weight_layers[i].kind == WeightLayerKind::embed) sk.embed_wl = int(i);
@@ -3154,11 +3155,9 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
     }
   }
   for (int i = 0; i < sd.n_blocks; ++i) {
-    const int k = sd.blocks[i].kind;
-    if ((sk.is_draft[size_t(i)] || k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_KV_SHARED_MTP || is_block_drafter_kind(k)) &&
-        !sk.block_is_paged[size_t(i)]) {
+    if (m->of_drafter(size_t(i)) && !sk.block_is_paged[size_t(i)]) {
       throw std::logic_error("bind_skeleton: drafter block " + std::to_string(i) + " (kind " +
-                             std::to_string(k) +
+                             std::to_string(sd.blocks[i].kind) +
                              ") is not covered by paged drafter_weights (all drafters must be objectified)");
     }
   }
@@ -3304,8 +3303,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   // 2. The blocks no paged object holds: the vision encoder's, per-layer inputs, MoE blocks whose experts do not pack.
   for (int i = 0; i < sd.n_blocks; ++i) {
     if (sk.block_is_paged[size_t(i)]) continue;
-    m->blocks[size_t(i)] = bind_single_block(L, sd, i, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(i)] != 0, nullptr,
-                                             nullptr, -1, nullptr);
+    m->blocks[size_t(i)] = bind_single_block(L, sd, i, sk.sm, sk.dq, sk.hc_dq, nullptr, nullptr, -1, nullptr);
     L.trim_read();
   }
 
