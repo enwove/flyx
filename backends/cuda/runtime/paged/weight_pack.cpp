@@ -931,6 +931,11 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     fo.bytes = packed;
     fo.max_bytes = packed;
   };
+  // Experts laid as rows of bf16 may come from wider values (F32): their group takes its packed bytes, not the file's.
+  auto set_group_bytes = [&](flyx_res_object& fo, const PagedGroupLayout& lo, uint64_t packed) {
+    if (lo.gu_planes.w || lo.up_planes.w || lo.dn_planes.w) set_exact_bytes(fo, packed);
+    else raise_bytes(fo, packed);
+  };
   if (m->paged_weights && m->paged_weights->migrated) {
     const PagedWeightsState& st = *m->paged_weights;
     // Report slab_bytes (falling back to packed_bytes for synthetic fixtures) rather than packed_bytes:
@@ -963,7 +968,7 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
           const auto& el = st.expert_layers[it->second];
           for (const auto& g : el.groups) {
             if (g.first_expert == int(fo.expert_first) && g.count == int(fo.expert_count)) {
-              raise_bytes(fo, g.packed_bytes);
+              set_group_bytes(fo, g.layout, g.packed_bytes);
               break;
             }
           }
@@ -1049,7 +1054,8 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
       } else if (kind == ObjectClass::expert_group && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                  fo.expert_count > 0) {
         if (auto it = sk.expert_layers.find(fo.owner_index); it != sk.expert_layers.end()) {
-          raise_bytes(fo, paged_group_layout(*it->second, int(fo.expert_count)).group_bytes);
+          const PagedGroupLayout lo = paged_group_layout(*it->second, int(fo.expert_count));
+          set_group_bytes(fo, lo, lo.group_bytes);
         }
       }
     }

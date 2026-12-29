@@ -196,6 +196,18 @@ For mixed placements, the CPU can take eligible pinned groups while the GPU proc
 groups and groups staged from pageable RAM. Only the GPU address table receives staging pointers.
 A session unregisters its mailbox before freeing its buffers.
 
+**Experts held as bf16 rows** (a `BF16` or `F32` file's, or any block type but NVFP4 with `blocks=bf16`; SwiGLU or
+SiTU, no biases, no latent experts) are computed on the CPU by a kernel of their own
+(`runtime/offload/cold_bf16.cpp`). It takes the round's float32 inputs through the mailbox and does the round
+kernels' arithmetic: 32 sums, value k in sum (k / 8) mod 32 by one fused multiply-add after another in ascending k,
+then the warp's tree over them, then the expert's gain. AVX2, AVX-512 and the scalar form give those bits. A whole
+expert goes on with `situ_exact.h`'s activation and its down on the float32 values, with nothing rounded between. The
+round's GPU kernels take the same activation (`moe_situ=exact`, such a file's default: `bf16_expert_file`), so an
+expert's rows are the same bits on either side, and automatic routing takes the layer as it does `Q8_0`'s and
+`Q4_K`'s. The planner prices the work with rates measured once a machine (`measure_cold_bf16_rates`: the rows' GB/s
+from DRAM with one input row, the GFLOP/s with eight). A layer whose gate, up and down are not all held so, or with
+an adapter, stays on the GPU.
+
 **Automatic paged decode.** The planner assigns device and host tiers before it prices CPU work.
 Pageable expert groups pay for a staged transfer of the whole group when hit, even when several
 verification rows hit it. They keep their GPU compute cost. A layer with no eligible pinned
@@ -478,8 +490,8 @@ without it.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one
 size, when every expert has a pinned host copy the GPU reads in place, when its rounds read the experts through
-the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels), when it has at
-least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
+the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels, `BF16` rows), when
+it has at least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
 a host copy keeps its place. Other layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the layer's

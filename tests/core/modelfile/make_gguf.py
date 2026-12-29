@@ -394,6 +394,8 @@ def quant_cases(out):
 def quant_models(out):
     """A tiny Qwen3 per block type: every matrix random blocks of the type, and
     the same model with the weights `gguf.quants` decodes them to as float32.
+    quant_Q8_0_narrow_mlp: Q8_0 blocks with an MLP narrower than the attention's output, so that the CUDA backend's
+    activation rows lie wider apart than the MLP writes them (gguf_test.cpp q8_fusion).
     """
     with Reader(str(out / "tiny_qwen3.flyx")) as base:
         config = dict(base.header["config"], hidden=256, inter=256, layers=1, n_heads=8, n_kv=2,
@@ -405,15 +407,18 @@ def quant_models(out):
                 "target.L0.attn.v": (64, 256), "target.L0.attn.o": (256, 256),
                 "target.L0.mlp.gate": (256, 256), "target.L0.mlp.up": (256, 256),
                 "target.L0.mlp.down": (256, 256)}
+        narrow = dict(dims, **{"target.L0.mlp.gate": (128, 256), "target.L0.mlp.up": (128, 256),
+                               "target.L0.mlp.down": (256, 128)})
         rng = np.random.default_rng(83041)
-        for kind in QUANTS:
+        for kind, stem, inter, shapes in [(k, f"quant_{k}", 256, dims) for k in QUANTS] + [
+                ("Q8_0", "quant_Q8_0_narrow_mlp", 128, narrow)]:
             typ = getattr(gguf.GGMLQuantizationType, kind)
             block, size = gguf.GGML_QUANT_SIZES[typ]
             oracle = Writer()
             oracle.meta = {k: v for k, v in base.header.items() if k not in {"tensors", "blobs"}}
-            oracle.meta["config"] = config
+            oracle.meta["config"] = dict(config, inter=inter)
             quant = {}
-            for name, shape in dims.items():
+            for name, shape in shapes.items():
                 if len(shape) == 1:
                     a = np.ones(shape, np.float32)
                 else:
@@ -424,9 +429,9 @@ def quant_models(out):
                 oracle.add_tensor(name, "f32", shape, np.ascontiguousarray(a))
             for name in base.header["blobs"]:
                 oracle.add_blob(name, base.blob(name))
-            path = out / f"quant_{kind}.flyx"
+            path = out / f"{stem}.flyx"
             oracle.write(str(path))
-            export(path, out / "hf_qwen3", out / f"quant_{kind}.gguf", quant=quant)
+            export(path, out / "hf_qwen3", out / f"{stem}.gguf", quant=quant)
     # golden_test's prompts for these files (golden_test ASSET_DIR cuda quant quant_<type>.gguf): the reference has no
     # model of GGML blocks, so each file is held to its own plain decoding, its tree rounds of more than 16 rows
     # included (a round's block GEMMs and its head 16 rows at a time; tiny_qwen3_gguf.gguf is float32, read as bf16).
