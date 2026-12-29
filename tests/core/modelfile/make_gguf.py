@@ -46,6 +46,7 @@ sys.path.insert(0, str(ROOT / "python" / "convert"))
 from flyx_convert.fileformat import Reader, Writer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from fixture_nvfp4 import nvfp4_blocks  # noqa: E402
 import gemma4_tokenizer  # noqa: E402
 import tekken_tokenizer  # noqa: E402
 import tiny_gemma4  # noqa: E402
@@ -74,22 +75,6 @@ def set_scales(data, name, scales):
         return
     for j, at in enumerate(SCALES_AT.get(name, [0])):
         data[:, at:at + 2] = bits[:, j % bits.shape[1]].astype("<u2").view(np.uint8).reshape(-1, 2)
-
-
-def nvfp4_blocks(a):
-    """GGML NVFP4 blocks of a [rows, K] float32 matrix (K % 64 == 0), which gguf.quants decodes but does not write:
-    per 16 values an unsigned e4m3 scale of about their largest / 6 (its value as GGML reads it, halved, times the
-    table's doubled codes), each value the nearest e2m1 code; in a group the low nibbles hold values 0..7."""
-    q = gguf.quants.NVFP4
-    x = np.ascontiguousarray(a, np.float32).reshape(-1, 4, 16)
-    d = q.fp32_to_ue4m3((np.abs(x).max(axis=2) / 6).astype(np.float32)).astype(np.uint8)
-    step = q.ue4m3_to_fp32(d).astype(np.float32)[..., None] * 2  # what a code of magnitude 1 is worth
-    v = np.where(step > 0, x / np.where(step > 0, step, 1), 0)
-    grid = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], np.float32)
-    mag = np.abs(np.abs(v)[..., None] - grid).argmin(axis=-1)
-    code = (mag | np.where((v < 0) & (mag > 0), 8, 0)).astype(np.uint8)
-    qs = (code[..., :8] | (code[..., 8:] << 4)).astype(np.uint8)
-    return np.concatenate([d, qs.reshape(-1, 32)], axis=1).reshape(a.shape[0], -1)
 
 
 F8_E4M3 = 43  # GGML's FP8 E4M3 (ggml.h), which this gguf package does not know: written as I8, then retyped
@@ -754,7 +739,8 @@ def cache_groups(out):
     # pick up every model even with the exclusions below.
     core = subprocess.check_output([sys.executable, ROOT / "tests/e2e/make_tiny.py", "--digest", "--group", "core"],
                                    text=True).strip()
-    core_paths = [f"{out}/*"]
+    # The GGUF exports from the tiny models are always rewritten. Only the Tekken tokenizer has a stamp here.
+    core_paths = [f"{out}/*", f"!{out}/*.gguf", f"{out}/tekken_tok.gguf"]
     groups = {}
     for model in (tiny_gemma4, tiny_gpt_oss, tiny_nemotron_h, tiny_muse_glimmer):
         name = model.__name__.removeprefix("tiny_")
@@ -801,32 +787,9 @@ def main(out):
     tier_mixes(out)
     explicit_head_dim(out)
     dflash2_ggufs(out)
-    tiny_gpt_oss.write(out)
-    tiny_gpt_oss.write(out, quant=False, stem="gpt_oss_f32")
-    tiny_gpt_oss.write(out, stem="gpt_oss_hd64", hd=64)
-    tiny_gpt_oss.write_wide(out)
-    tiny_gpt_oss.write_float_experts(out)
-    # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
-    # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
-    # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round
-    # apart from a round's (own_through_passes)
-    golden = json.loads((out / "golden_gpt_oss_hd64.json").read_text(encoding="utf-8"))
-    cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
-    (out / "golden_gpt_oss_plain.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True,
-                                                               "own_through_passes": False, "cases": cases}),
-                                                   encoding="utf-8")
-    tiny_gemma4.write(out)
-    tiny_gemma4.write(out, quant=False, stem="gemma4_f32")
-    tiny_gemma4.write(out, quant=False, stem="gemma4_hd512_f32", hd512=True)
-    tiny_gemma4.write(out, stem="gemma4_hd512", hd512=True)  # with its assistant: the head width real ones draft at
-    tiny_gemma4.write(out, stem="gemma4_moe", moe=True)
-    tiny_gemma4.write(out, stem="gemma4_moe_hd512", moe=True, hd512=True)
-    tiny_gemma4.write(out, quant=False, stem="gemma4_moe_f32", moe=True)
-    tiny_gemma4.write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=nvfp4_blocks)
-    tiny_gemma4.write(out, stem="gemma4_e", e=True)
-    tiny_nemotron_h.write(out)
-    tiny_nemotron_h.write(out, quant=False, stem="nemotron_h_f32")
-    tiny_nemotron_h.write(out, stem="nemotron_h_nvfp4", nvfp4=nvfp4_blocks)
+    tiny_gpt_oss.write_all(out)
+    tiny_gemma4.write_all(out)
+    tiny_nemotron_h.write_all(out)
     gemma4_tokenizer.write(out)
     tiny_muse_glimmer.write(out)
     m = tiny_muse_glimmer

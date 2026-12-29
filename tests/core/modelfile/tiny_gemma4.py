@@ -74,8 +74,9 @@ import gguf
 import numpy as np
 
 from fixture_common import ROOT, byte_tokens, inputs_digest, quantized
+from fixture_nvfp4 import nvfp4_blocks, quantize_nvfp4
 
-CONVERT, E2E = ROOT / "python" / "convert", ROOT / "tests" / "e2e"
+CONVERT = ROOT / "python" / "convert"
 H, NH, INTER, WINDOW, VOCAB = 64, 4, 96, 8, 512
 SLIDING = [True, True, False, True, True, False]
 NKV_SWA, HD_SWA, NKV_FULL, HD_FULL, ROTARY = 2, 32, 1, 64, 0.25
@@ -93,12 +94,10 @@ QK_LO, QK_HI = 0.6, 0.8  # q and k norm weights (see put below)
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script; fixture_common.py (byte_tokens, quantized);
-    make_gguf.py (nvfp4_blocks, the nvfp4 writer make_gguf.main passes) and tests/e2e/make_tiny.py (quantize_nvfp4,
-    write_nvfp4's); python/convert (the .flyx files, write_hf's split); the packages that make them."""
+    """Hash the generator, shared fixture writers, converter and packages that produce these files."""
     here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "tokenizers", "safetensors", "gguf", "numpy"),
-                         files=(here / "fixture_common.py", here / "make_gguf.py", E2E / "make_tiny.py"),
+                         files=(here / "fixture_common.py", here / "fixture_nvfp4.py"),
                          dirs=(CONVERT,))
 
 
@@ -133,12 +132,10 @@ def write_hf(out: Path, cfg, sd, tokens, merges, specials):
 
 
 def write_nvfp4(src: Path, dst: Path):
-    """src with its MLPs' linears in ModelOpt's NVFP4 (tests/e2e/make_tiny.py's quantize_nvfp4), the attention's left
+    """src with its MLPs' linears in ModelOpt's NVFP4, the attention's left
     as they are and named in the config's ignore list, as NVIDIA's Gemma 4 checkpoints."""
     import shutil
     from safetensors.torch import load_file, save_file
-    sys.path.insert(0, str(E2E))
-    from make_tiny import quantize_nvfp4  # noqa: E402
     dst.mkdir(parents=True, exist_ok=True)
     shutil.copy(src / "tokenizer.json", dst / "tokenizer.json")
     cfg = json.loads((src / "config.json").read_text(encoding="utf-8"))
@@ -159,15 +156,27 @@ def write_nvfp4(src: Path, dst: Path):
     save_file({k: t.contiguous() for k, t in out.items()}, str(dst / "model.safetensors"))
 
 
-def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False, nvfp4=None, e: bool = False,
+def write_all(out: Path):
+    write(out)
+    write(out, quant=False, stem="gemma4_f32")
+    write(out, quant=False, stem="gemma4_hd512_f32", hd512=True)
+    write(out, stem="gemma4_hd512", hd512=True)  # with its assistant: the head width real ones draft at
+    write(out, stem="gemma4_moe", moe=True)
+    write(out, stem="gemma4_moe_hd512", moe=True, hd512=True)
+    write(out, quant=False, stem="gemma4_moe_f32", moe=True)
+    write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=True)
+    write(out, stem="gemma4_e", e=True)
+
+
+def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False, nvfp4: bool = False, e: bool = False,
           hd512: bool = False):
     """quant False: every tensor float32 (no input rounding anywhere); moe: experts beside every MLP; nvfp4: those
-    experts in GGML's NVFP4, through this writer of its blocks (make_gguf.py's nvfp4_blocks).  Skipped where the files
-    are there, made from the same inputs (their stamp).  e: E2B's and E4B's layers (per-layer inputs, shared K/V).
+    experts in GGML's NVFP4.  Skipped where the files are there, made from the same inputs (their stamp).
+    e: E2B's and E4B's layers (per-layer inputs, shared K/V).
     hd512: global heads of 512 (every real Gemma 4's) without E2B's and E4B's layers."""
     with_assistant = quant and not moe  # the dense Q8 models': an assistant, the MLPs in NVFP4 (but E2B's and E4B's)
     # the HF directory and its .flyx file: theirs, and the float32 experts' (python/convert's MoE rules)
-    with_flyx = with_assistant or (moe and not quant and nvfp4 is None)
+    with_flyx = with_assistant or (moe and not quant and not nvfp4)
     stamp = out / f"tiny_{stem}.stamp"
     digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     assistant_dir = out / f"tiny_{stem}_assistant"
@@ -189,6 +198,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     torch.manual_seed(20261128)
     rng = np.random.default_rng(20261128)
     layers = len(SLIDING)
+    expert_width = 64 if nvfp4 else MOE_INTER  # NVFP4 blocks have 64 columns.
     cfg = Gemma4TextConfig(
         vocab_size=VOCAB, hidden_size=H, intermediate_size=INTER, num_hidden_layers=layers, num_attention_heads=NH,
         num_key_value_heads=NKV_SWA, head_dim=HD_SWA, global_head_dim=hd_full, num_global_key_value_heads=NKV_FULL,
@@ -201,7 +211,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
         use_double_wide_mlp=e, enable_moe_block=moe, tie_word_embeddings=True, max_position_embeddings=131072,
         pad_token_id=0, eos_token_id=1, bos_token_id=2,
         **({"num_experts": N_EXPERTS, "top_k_experts": TOP_K,
-            "moe_intermediate_size": MOE_INTER if nvfp4 is None else 64} if moe else {}))
+            "moe_intermediate_size": expert_width} if moe else {}))
     cfg._attn_implementation = "eager"
     cfg._experts_implementation = "eager"  # each expert's own products (the grouped ones take no float64)
     model = Gemma4ForCausalLM(cfg).eval()
@@ -231,7 +241,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
         they hold, without fold."""
         E_, K = a.shape[0], a.shape[2]
         s = (np.abs(a).reshape(E_, -1).max(axis=1) / (6 * 448) * rng.uniform(1.0, 4.0, size=E_)).astype(np.float32)
-        blocks = nvfp4(np.ascontiguousarray((a / s[:, None, None]).reshape(-1, K), np.float32))
+        blocks = nvfp4_blocks(np.ascontiguousarray((a / s[:, None, None]).reshape(-1, K), np.float32))
         nv = gguf.GGMLQuantizationType.NVFP4
         tensors.append((name + ".weight", blocks.reshape(a.shape[0], a.shape[1], -1), nv))
         tensors.append((name + ".scale", (s * fold).astype(np.float32), None))
@@ -280,7 +290,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
             put(b + "proj.weight", rnd((H, P), 1 / np.sqrt(P)), Q8, p + "per_layer_projection.weight")
             put(b + "post_norm.weight", 1 + rnd((H,), 0.1), None, p + "post_per_layer_input_norm.weight")
         if moe:  # the experts beside the MLP, and the norms around both (llama.cpp's names)
-            E, MI = N_EXPERTS, MOE_INTER if nvfp4 is None else 64  # NVFP4 blocks: 64 columns
+            E, MI = N_EXPERTS, expert_width
             put(b + "post_ffw_norm_1.weight", 1 + rnd((H,), 0.1), None, p + "post_feedforward_layernorm_1.weight")
             put(b + "pre_ffw_norm_2.weight", 1 + rnd((H,), 0.1), None, p + "pre_feedforward_layernorm_2.weight")
             put(b + "post_ffw_norm_2.weight", 1 + rnd((H,), 0.1), None, p + "post_feedforward_layernorm_2.weight")
@@ -290,7 +300,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
             put(b + "ffn_gate_inp.scale", rng.uniform(0.8, 1.2, size=(H,)).astype(np.float32), None,
                 p + "router.scale")
             per_expert = rng.uniform(0.5, 1.5, size=(E,)).astype(np.float32)
-            if nvfp4 is None:
+            if not nvfp4:
                 put(b + "ffn_down_exps.scale", per_expert, None, p + "router.per_expert_scale")
                 put(b + "ffn_gate_up_exps.weight", rnd((E, 2 * MI, H), 1 / np.sqrt(H)), Q8,
                     p + "experts.gate_up_proj")
@@ -322,7 +332,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     if moe:
         w.add_uint32(a + "expert_count", N_EXPERTS)
         w.add_uint32(a + "expert_used_count", TOP_K)
-        w.add_uint32(a + "expert_feed_forward_length", MOE_INTER if nvfp4 is None else 64)
+        w.add_uint32(a + "expert_feed_forward_length", expert_width)
     w.add_uint32(a + "attention.head_count", NH)
     w.add_array(a + "attention.head_count_kv", [NKV_SWA if s else nkv_full for s in SLIDING])
     w.add_float32(a + "rope.freq_base", THETA)

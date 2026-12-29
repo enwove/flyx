@@ -47,6 +47,23 @@ def made_from() -> str:
                          files=(Path(__file__).resolve().parent / "fixture_common.py",))
 
 
+def write_all(out: Path):
+    write(out)
+    write(out, quant=False, stem="gpt_oss_f32")
+    write(out, stem="gpt_oss_hd64", hd=64)
+    write_wide(out)
+    write_float_experts(out)
+    # golden_test's prompts for tiny_gpt_oss_hd64.gguf (golden_test ASSET_DIR cuda gpt_oss_plain ...): its default 8-bit
+    # inputs round more coarsely than transformers' cases' margins absorb, so the file is held to its own plain
+    # decoding, its tree rounds of more than 16 rows included; not after a prompt's long pass, whose kernels round
+    # apart from a round's (own_through_passes)
+    golden = json.loads((out / "golden_gpt_oss_hd64.json").read_text(encoding="utf-8"))
+    cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
+    (out / "golden_gpt_oss_plain.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True,
+                                                               "own_through_passes": False, "cases": cases}),
+                                                   encoding="utf-8")
+
+
 def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
     """quant False: every tensor float32 (no input rounding anywhere); hd: the heads' dimension.  Skipped where the
     files are there, made from the same inputs (their stamp)."""

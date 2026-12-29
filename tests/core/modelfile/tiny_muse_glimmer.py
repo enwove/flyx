@@ -60,7 +60,7 @@ MIN_MARGIN, NEW_TOKENS, CASES = 0.15, 12, 8
 def made_from() -> str:
     """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized), the chat
     template and the packages that make them."""
-    return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
+    return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy", "safetensors"),
                          files=(Path(__file__).resolve().parent / "fixture_common.py", TEMPLATE))
 
 

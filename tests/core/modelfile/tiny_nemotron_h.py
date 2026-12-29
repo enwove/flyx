@@ -36,6 +36,7 @@ import gguf
 import numpy as np
 
 from fixture_common import byte_tokens, inputs_digest, quantized
+from fixture_nvfp4 import nvfp4_blocks
 
 WIDTHS = (64, 96, 160)  # the hidden size, an expert's and the shared one's
 NH, NKV, HD, E, TOP_K, VOCAB = 4, 2, 32, 8, 2, 512
@@ -50,15 +51,21 @@ MIN_MARGIN, MIN_ROUTER_GAP, NEW_TOKENS, CASES = 0.15, 0.002, 12, 8
 
 def made_from() -> str:
     """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized),
-    make_gguf.py (nvfp4_blocks) and the packages that make them."""
+    fixture_nvfp4.py (nvfp4_blocks) and the packages that make them."""
+    here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
-                         files=tuple(Path(__file__).resolve().parent / n for n in ("fixture_common.py", "make_gguf.py")))
+                         files=(here / "fixture_common.py", here / "fixture_nvfp4.py"))
 
 
-def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4=None):
-    """quant False: every tensor float32 (no input rounding anywhere).  nvfp4: the writer of GGML's NVFP4 blocks
-    (make_gguf.py's nvfp4_blocks), for the file in them.  Skipped where the files are there, made from the same inputs
-    (their stamp)."""
+def write_all(out: Path):
+    write(out)
+    write(out, quant=False, stem="nemotron_h_f32")
+    write(out, stem="nemotron_h_nvfp4", nvfp4=True)
+
+
+def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4: bool = False):
+    """quant False: every tensor float32 (no input rounding anywhere).  nvfp4: experts in GGML's NVFP4.
+    Skipped where the files are there, made from the same inputs (their stamp)."""
     H, INTER, SHARED = NVFP4_WIDTHS if nvfp4 else WIDTHS
     stamp = out / f"tiny_{stem}.stamp"
     digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
@@ -109,7 +116,7 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4=None):
         stack = a if a.ndim == 3 else a[None]
         s = (np.abs(stack).reshape(len(stack), -1).max(axis=1) / (6 * 448) *
              rng.uniform(1.0, 4.0, size=len(stack))).astype(np.float32)
-        blocks = nvfp4(np.ascontiguousarray((stack / s[:, None, None]).reshape(-1, a.shape[-1]), np.float32))
+        blocks = nvfp4_blocks(np.ascontiguousarray((stack / s[:, None, None]).reshape(-1, a.shape[-1]), np.float32))
         nv = gguf.GGMLQuantizationType.NVFP4
         tensors.append((name, blocks.reshape(*a.shape[:-1], -1), nv))
         tensors.append((name.removesuffix(".weight") + ".scale", s, None))
@@ -286,7 +293,4 @@ def gguf_file(path: Path, tensors, widths) -> dict:
 
 if __name__ == "__main__":
     import sys
-    write(Path(sys.argv[1]))
-    write(Path(sys.argv[1]), quant=False, stem="nemotron_h_f32")
-    from make_gguf import nvfp4_blocks
-    write(Path(sys.argv[1]), stem="nemotron_h_nvfp4", nvfp4=nvfp4_blocks)
+    write_all(Path(sys.argv[1]))

@@ -15,7 +15,8 @@ from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python" / "reference"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core" / "modelfile"))
 from flyx_ref.qwen4exp import logits as reference_logits, plain_logits, q8_inputs
-from make_gguf import F8_E4M3, _retype, e4m3_codes, nvfp4_blocks
+from fixture_nvfp4 import nvfp4_blocks
+from make_gguf import F8_E4M3, _retype, e4m3_codes
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,

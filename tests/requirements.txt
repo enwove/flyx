@@ -6,22 +6,20 @@
 #   python -m pip install -r tests/requirements.txt
 #
 # The original pins come from CI run 45775573054 at 069e8d8 (Python 3.12, Ubuntu). Pinning versions keeps new
-# package releases from changing the tests' numbers or which fixtures CI's cache holds.  make_tiny.py's
-# digest names torch, transformers, tokenizers, safetensors and jinja2 by version: changing one of those pins makes
-# every fixture again (the cache is named by that digest).  The fixtures are made on the CPU, so torch is the CPU
-# build from PyTorch's index (macOS has only the plain build there); tests/e2e/check_real_model.py, outside ctest,
-# runs transformers on the GPU only with a CUDA build of torch.  These versions need Python 3.12 or newer.
+# package releases from changing the tests' numbers. Each fixture generator includes the versions it uses in
+# its input digest so a changed pin invalidates the corresponding caches. The fixtures are made on the CPU, so
+# torch is the CPU build from PyTorch's index (macOS has only the plain build there). Outside ctest,
+# tests/e2e/check_real_model.py runs transformers on the GPU only with a CUDA build of torch.
+# These versions need Python 3.12 or newer.
 --extra-index-url https://download.pytorch.org/whl/cpu
 
-# In make_tiny.py's digest
+# Used directly by the tests and the converter
 torch==2.15.0+cpu; sys_platform != "darwin"
 torch==2.15.0; sys_platform == "darwin"
 transformers==5.24.1
 tokenizers==0.23.3
 safetensors==0.8.0
 jinja2==3.1.6
-
-# Used directly by the tests and the converter
 gguf==0.19.0
 pillow==13.0.0
 regex==2026.11.25

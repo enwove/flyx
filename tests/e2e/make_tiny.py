@@ -47,8 +47,8 @@ beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
 
 One group, core (its outputs OUTPUTS["core"], made by make_assets), with its digest and stamp: it is made again only
-when what it is made from changed (its digest in OUT_DIR/.inputs-core): this script, the reference and the converter,
-the chat cases and their templates, the versions of the packages that build them.
+when what it is made from changed (its digest in OUT_DIR/.inputs-core): this script, its reference and
+fixture imports, the converter, the chat cases and their templates and the versions of the packages that build them.
 """
 from __future__ import annotations
 
@@ -61,6 +61,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
+MODELFILE = os.path.join(ROOT, "tests", "core", "modelfile")
 STAMP = ".inputs-"  # + the group
 GROUPS = ("core",)
 OUTPUTS = {
@@ -92,8 +93,8 @@ def inputs_digest(group: str) -> str:
     from importlib import metadata
     from modulefinder import ModuleFinder
     h = hashlib.sha256()
-    # Follow this script's imports under python/reference without loading torch or hashing standalone models.
-    finder = ModuleFinder(path=[os.path.join(ROOT, "python", "reference")])
+    # Follow the reference and fixture imports without loading torch or hashing standalone models.
+    finder = ModuleFinder(path=[os.path.join(ROOT, "python", "reference"), MODELFILE])
     finder.run_script(os.path.abspath(__file__))
     files = sorted(m.__file__ for m in finder.modules.values() if m.__file__)
     files.append(os.path.join(ROOT, "tests", "core", "render", "chat_cases.py"))
@@ -105,7 +106,7 @@ def inputs_digest(group: str) -> str:
         h.update(os.path.relpath(f, ROOT).replace(os.sep, "/").encode() + b"\0")
         with open(f, "rb") as fh:
             h.update(fh.read())
-    for pkg in ("torch", "transformers", "tokenizers", "safetensors", "jinja2"):
+    for pkg in ("torch", "transformers", "tokenizers", "safetensors", "jinja2", "numpy"):
         h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
     return h.hexdigest()
 
@@ -133,8 +134,7 @@ def arguments(argv: list) -> tuple:
 
 if __name__ == "__main__":
     ARG_OUT, ARG_GROUPS = arguments(sys.argv[1:])
-    # --digest: what the assets are made from, for a cache of OUT_DIR to be kept under (.github/workflows/ci.yml): a
-    # group's, or each group's joined by '-'.
+    # The CI cache uses the same digests as the local stamps.
     if ARG_OUT == "--digest":
         print("-".join(inputs_digest(g) for g in ARG_GROUPS))
         sys.exit(0)
@@ -148,7 +148,9 @@ import torch  # noqa: E402
 
 sys.path.insert(0, os.path.join(ROOT, "python", "reference"))
 sys.path.insert(0, os.path.join(ROOT, "python", "convert"))
+sys.path.insert(0, MODELFILE)
 
+from fixture_nvfp4 import quantize_nvfp4  # noqa: E402
 from flyx_convert import convert, convert_draft  # noqa: E402
 from flyx_convert.fileformat import Reader  # noqa: E402
 from flyx_convert.tokenizer_export import MINICPM5_NUMBERS, MINICPM5_SPLIT, QWEN35_SPLIT  # noqa: E402
@@ -391,25 +393,9 @@ def make_target(out_dir: str, vocab: int, gen, gdn_heads=(2, 4), gdn_dims=(16, 1
     return cfg
 
 
-_E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64)
 _LINEAR = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "linear_attn.in_proj_qkv",
            "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a", "linear_attn.out_proj",
            "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
-
-
-def quantize_nvfp4(w: torch.Tensor):
-    """ModelOpt-style NVFP4: per-tensor scale2 = amax / (6 * 448); per 16 values an e4m3 scale; e2m1 values."""
-    w = w.to(torch.float64)
-    N, K = w.shape
-    s2 = w.abs().max().clamp(min=1e-12) / (6.0 * 448.0)
-    blocks = w.view(N, K // 16, 16)
-    sb = (blocks.abs().amax(-1) / 6.0 / s2).clamp(max=448.0).to(torch.float8_e4m3fn)
-    sbv = sb.to(torch.float64).clamp(min=2.0 ** -9)
-    x = blocks / (sbv[..., None] * s2)
-    idx = (x.abs()[..., None] - _E2M1).abs().argmin(-1)              # nearest magnitude
-    code = (idx | ((x < 0) & (idx > 0)).to(torch.long) * 8).view(N, K)
-    packed = (code[:, 0::2] | (code[:, 1::2] << 4)).to(torch.uint8)
-    return packed, sb, torch.tensor(float(s2), dtype=torch.float32)
 
 
 def make_nvfp4_dir(src: str, dst: str):
