@@ -308,7 +308,7 @@ void WeightLoader::clear_dense_cache() {
 }
 
 void WeightLoader::copy_to_dst(void* dst, const void* src, size_t bytes) {
-  if (bytes == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  if (bytes == 0 || measuring()) return;
   if (m_->slab_sink && !m_->slab_sink->device) {
     std::memcpy(dst, src, bytes);
     return;
@@ -558,7 +558,7 @@ void WeightLoader::upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* ds
 }
 
 void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
-  if (bytes == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  if (bytes == 0 || measuring()) return;
   if (m_->slab_sink && !m_->slab_sink->device) {
     copy_host_from_file(dst, src, bytes, /*use_reads=*/bytes >= (size_t(1) << 20));
     return;
@@ -588,7 +588,7 @@ void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
 void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) {
   const auto* v = t(w);
   const size_t n = numel(v);
-  if (n == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  if (n == 0 || measuring()) return;
   host = host || (m_->slab_sink && !m_->slab_sink->device);
   const size_t bytes = n * sizeof(uint16_t);
   const double g = scale_of(w);
@@ -756,7 +756,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
         blocks_init();
         auto* payload = m_->alloc<uint8_t>(n * size_t(K0));
         auto* scales = m_->alloc<uint16_t>(n * size_t(K0) / 32);
-        if (!(m_->slab_sink && m_->slab_sink->measure_only))
+        if (!measuring())
           quantize_rows(run, run_orders, DraftQuant::kQ8, payload, scales, nullptr, nullptr, nullptr);
         L.blk.push_back(BlockMat{payload, scales, FLYX_DT_GGML_Q8_0, int(n), q8});
       }
@@ -790,7 +790,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   L.q = m_->alloc<uint8_t>(rows * K / 2);
   L.s = m_->alloc<uint8_t>(rows * K / 16);
   L.rs = m_->alloc<float>(rows);
-  if (m_->slab_sink && m_->slab_sink->measure_only) {
+  if (measuring()) {
     if (rows_out) *rows_out = int(rows);
     if (!any_order) dense_.lins[ws] = L;
     return L;
@@ -1145,7 +1145,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
   if (!E) return experts_[ws] = em;
 
   const bool slab = m_->slab_sink != nullptr;
-  const bool measure_only = slab && m_->slab_sink->measure_only;
+  const bool measure_only = measuring();
   const bool host_slab = slab && !m_->slab_sink->device;
 
   // Optional per-expert F32 scale tensor (present on GGML NVFP4 and on requantized MoE experts in Unsloth GGUFs).
@@ -1296,7 +1296,7 @@ Lin WeightLoader::pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out,
   L.q = m_->alloc<uint8_t>(rows * K / 2);
   L.s = m_->alloc<uint8_t>(rows * K / 16);
   L.rs = m_->alloc<float>(rows);
-  if (m_->slab_sink && m_->slab_sink->measure_only) return L;
+  if (measuring()) return L;
   const bool to_host = (m_->slab_sink && !m_->slab_sink->device);
 
   // Stream each tensor in bounded row chunks (~16 MiB float32 staging) directly into NVFP4 without
@@ -1455,7 +1455,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     L.blk = {BlockMat{q8_payload, q8_scales, FLYX_DT_GGML_Q8_0, int(rows), true}};
   }
 
-  if (!(m_->slab_sink && m_->slab_sink->measure_only))
+  if (!measuring())
     quantize_rows(ws, orders, q, q8_payload, q8_scales, L.q, L.s, L.rs);
   if (rows_out) *rows_out = int(rows);
   return L;
@@ -1463,7 +1463,7 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
 
 void WeightLoader::quantize_rows(const std::vector<int>& ws, const std::vector<RowOrder>& orders, DraftQuant q,
                                  uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs) {
-  if (m_->slab_sink && m_->slab_sink->measure_only) return;
+  if (measuring()) return;
   const bool to_host = (m_->slab_sink && !m_->slab_sink->device);
   const size_t K = size_t(t(ws[0])->shape[1]);
   const size_t row_bytes = quant_row_bytes(K, t(ws[0])->name);
@@ -1558,7 +1558,7 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
   const auto* v = t(w);
   if (v->ndim != 2) throw std::runtime_error(std::string(v->name) + ": not a matrix");
   const size_t n = numel(v);
-  if (m_->slab_sink && m_->slab_sink->measure_only) {
+  if (measuring()) {
     // Upper bound without reading tensor data (round_weight stores float32 unless all values are exact bf16).
     RoundWeight weight;
     weight.f32 = m_->alloc<float>(n);
@@ -1603,12 +1603,12 @@ Lin WeightLoader::lin_f32(int w) {
 
 float* WeightLoader::vec(int w) {
   if (auto it = dense_.vecs.find(w); it != dense_.vecs.end()) return it->second;
-  if (m_->slab_sink && m_->slab_sink->measure_only) return dense_.vecs[w] = m_->alloc<float>(numel(t(w)));
+  if (measuring()) return dense_.vecs[w] = m_->alloc<float>(numel(t(w)));
   return dense_.vecs[w] = put(host_f32(w));
 }
 
 float* WeightLoader::vecs(const std::vector<int>& ws) {
-  if (m_->slab_sink && m_->slab_sink->measure_only) {
+  if (measuring()) {
     size_t total = 0;
     for (int w : ws) total += numel(t(w));
     return m_->alloc<float>(total);
@@ -2055,7 +2055,7 @@ void LoadStaging::ensure_quant_staging(size_t min_bytes) {
 void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host,
                              bool* planes_finite) {
   const auto* v = t(w);
-  if (m_->slab_sink && m_->slab_sink->measure_only) return;
+  if (measuring()) return;
   const BlockLayout l = blocks_layout(v->dtype);
   const size_t rows = size_t(v->shape[0]), per_row = size_t(v->shape[1]) / size_t(l.values);
   const size_t row_bytes = per_row * size_t(l.stride), row_scales = per_row * size_t(l.scales);

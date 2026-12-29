@@ -23,28 +23,11 @@
 namespace flyx::cuda {
 namespace {
 void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4, bool* has_bf16) {
-  auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
-    if (planes.blk_data) {
-      if (mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q4_K) *has_q4k = true;
-    } else if (planes.q && planes.s) {
-      *has_nvfp4 = true;
-    } else if (planes.w) {
-      *has_bf16 = true;
-    }
-  };
-  if (moe.described_experts) {
-    const PagedExpertLayer& dl = *moe.described_experts;
-    auto check_p = [&](const PagedExpertProjection& p) {
-      check_mat(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout));
-    };
-    check_p(dl.gate_up);
-    check_p(dl.down);
-    if (moe.separate_gate_up && dl.separate) check_p(dl.up);
-    return;
+  for (const ExpertMatFormat& w : expert_formats(moe)) {
+    if (w.planes.blk_data) *has_q4k |= w.mat.blk.q8 && w.mat.blk.dtype == FLYX_DT_GGML_Q4_K;
+    else if (w.planes.q) *has_nvfp4 = true;
+    else if (w.planes.w) *has_bf16 = true;
   }
-  check_mat(moe.gate_up, ExpertMatPlanes::of(moe.gate_up));
-  check_mat(moe.down, ExpertMatPlanes::of(moe.down));
-  if (moe.separate_gate_up) check_mat(moe.up, ExpertMatPlanes::of(moe.up));
 }
 }  // namespace
 

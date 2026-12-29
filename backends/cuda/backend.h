@@ -1297,7 +1297,6 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  int head_block = -1;                 // the head they read
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
   // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide

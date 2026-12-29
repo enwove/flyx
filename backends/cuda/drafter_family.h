@@ -3,7 +3,7 @@
 // step through their layer, the step's output the next step's input (regions/layers.cpp mtp_draft, eagle4_draft,
 // kv_shared_mtp_draft); block drafters (DFlash2, DSpark, DSpine) draft a block of rows in one pass over their layers
 // (draft_block, dspark_draft, dspine_block).  ModelDrafters is the model's table of their head blocks
-// (flyx_bmodel::drafters, filled by loader/bind.cpp shape_blocks), SeqDrafterState a sequence's scratch for them
+// (flyx_bmodel::drafters, filled by loader/bind.cpp bind_unplaced), SeqDrafterState a sequence's scratch for them
 // (flyx_seq::drafter, sized by runtime/state.cpp build_seq).
 #pragma once
 

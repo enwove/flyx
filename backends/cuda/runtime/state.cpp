@@ -13,6 +13,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
@@ -91,41 +92,26 @@ bool shrink_seq_demand_buffers(flyx_seq* s, int64_t active_pos) {
 }
 
 namespace {
-// A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
-// matrix: stacked at load, or fused in the file) and down packed MXFP4 blocks.
-// Before the first group bind, a missing address is not a format. Use the same projection
-// descriptions the loader will pack. The usual path (including shape-only estimates) is unchanged.
-const PagedExpertLayer* described_layer(const MoeBlock& f) {
-  return f.described_experts.get();
-}
-
+// A MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one matrix:
+// stacked at load, or fused in the file) and down packed MXFP4 blocks.
 bool mxfp4_pass_block(const MoeBlock& f) {
-  if (const auto* l = described_layer(f))
-    return f.act.kind == FLYX_MOE_SWIGLU_OAI && !l->separate &&
-           l->gate_up.dtype == FLYX_DT_GGML_MXFP4 && l->down.dtype == FLYX_DT_GGML_MXFP4;
-  auto mxfp4 = [](const ExpertMat& w) { return w.packed() && w.blk.dtype == FLYX_DT_GGML_MXFP4; };
-  return f.act.kind == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up && mxfp4(f.gate_up) && mxfp4(f.down);
+  const std::vector<ExpertMatFormat> mats = expert_formats(f);
+  return f.act.kind == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up &&
+         std::all_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4); });
 }
 // Whether any of a MoE block's experts are packed MXFP4 blocks.
 bool mxfp4_block(const MoeBlock& f) {
-  if (const auto* l = described_layer(f))
-    return l->gate_up.dtype == FLYX_DT_GGML_MXFP4 || l->down.dtype == FLYX_DT_GGML_MXFP4 ||
-           (l->separate && l->up.dtype == FLYX_DT_GGML_MXFP4);
-  auto mxfp4 = [](const ExpertMat& w) { return w.packed() && w.blk.dtype == FLYX_DT_GGML_MXFP4; };
-  return mxfp4(f.gate_up) || mxfp4(f.up) || mxfp4(f.down);
+  const std::vector<ExpertMatFormat> mats = expert_formats(f);
+  return std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4); });
 }
 // A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
 // MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
 // the 8-bit views alone (MoeScratch::q8_capacity) and NVFP4 experts keep chunks of 256.  By the experts' format, on
-// the device or cold, not by where they are: the estimate's shapes (shape_experts: no bytes, every expert) and the
-// bound model then size one stage.
+// the device or cold, not by where they are: a session's estimate and the bound model then size one stage.
 bool stage_pass_block(const MoeBlock& f) {
-  if (const auto* l = described_layer(f)) {
-    auto bf16 = [](const PagedExpertProjection& p) { return p.layout.format == ExpertLayout::bf16_rows; };
-    return mxfp4_pass_block(f) || bf16(l->gate_up) || bf16(l->down) || (l->separate && bf16(l->up));
-  }
-  auto bf16 = [](const ExpertMat& w) { return w.n_experts > 0 && !w.packed() && !w.q; };
-  return mxfp4_pass_block(f) || bf16(f.gate_up) || bf16(f.down) || bf16(f.up);
+  const std::vector<ExpertMatFormat> mats = expert_formats(f);
+  return mxfp4_pass_block(f) ||
+         std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.planes.w; });
 }
 
 // Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
@@ -405,8 +391,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       if (r->window == 0) n.kv_dyn = std::max(n.kv_dyn, r->nkv * r->conv);
       n.max_loop_rank = std::max(n.max_loop_rank, r->loop_rank);
       if (r->res_push && r->loop_rank == 0) ++pass0_pushes;
-      // (a skeleton's shaped block has no projections bound to tell by, and the group's room and the ahead stream
-      // are settled here, once, before materialize_from_disk binds them: asked for every such block)
+      // (the group's room and the ahead stream are settled here, once: asked for every such block, grouped or not)
       n.round_q8 = std::max(n.round_q8, size_t(kRoundGroupInputs) * FLYX_MAX_ROWS * size_t(r->hidden));
       const int r_in =
           std::max({r->lora.rank[0] + r->lora.rank[1] + r->lora.rank[2], r->lora.rank[3], r->lora.rank[4]});
@@ -426,22 +411,17 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
-      const auto* described = described_layer(*e);
-      const bool has_nvfp4 = described ? described->gate_up.layout.format == ExpertLayout::nvfp4 ||
-                                             described->down.layout.format == ExpertLayout::nvfp4 ||
-                                             (described->separate && described->up.layout.format == ExpertLayout::nvfp4)
-                                       : e->gate_up.q || e->down.q || e->up.q;
-      n.moe_nvfp4 |= has_nvfp4;
-      n.moe_bf16 |= e->gate_up.blk.bf16 || e->up.blk.bf16 || e->down.blk.bf16;
-      if (m->opt.kernels.moe_mmq) {
-        auto mmq = [described](const ExpertMat& w) {
-          return (described || w.packed()) && w.blk.q8 && moe_mmq_type(w.blk.dtype);
-        };
-        if (mmq(e->gate_up) || mmq(e->up))
-          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->expert_in()));
-        if (mmq(e->down))
-          n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
+      const std::vector<ExpertMatFormat> mats = expert_formats(*e);  // gate|up or gate, down, up apart
+      bool has_nvfp4 = false;
+      for (size_t k = 0; k < mats.size(); ++k) {
+        const ExpertMatFormat& w = mats[k];
+        has_nvfp4 |= w.planes.q;
+        n.moe_bf16 |= w.mat.blk.bf16;
+        if (m->opt.kernels.moe_mmq && w.planes.blk_data && w.mat.blk.q8 && moe_mmq_type(w.mat.blk.dtype))
+          n.moe_mmq_inputs = std::max(
+              n.moe_mmq_inputs, k == 1 ? size_mul(size_t(e->top_k), size_t(e->inter)) : size_t(e->expert_in()));
       }
+      n.moe_nvfp4 |= has_nvfp4;
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
       if (mxfp4_block(*e)) (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
       if (has_nvfp4) nvfp4_moe = true;

@@ -306,38 +306,17 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
 }
 
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
-  auto mat_bit_exact = [rounds](const ExpertMat& mat, ExpertMatPlanes planes) -> bool {
-    if (planes.blk_data)
-      return mat.blk.q8 && (mat.blk.dtype == FLYX_DT_GGML_Q8_0 || mat.blk.dtype == FLYX_DT_GGML_Q4_K);
-    return planes.w || (planes.q && planes.s && rounds == kNvfp4RoundsQ8);
+  const auto exact = [rounds](const ExpertMatFormat& w) {
+    if (w.planes.blk_data)
+      return w.mat.blk.q8 && (w.mat.blk.dtype == FLYX_DT_GGML_Q8_0 || w.mat.blk.dtype == FLYX_DT_GGML_Q4_K);
+    return w.planes.w || (w.planes.q && w.planes.s && rounds == kNvfp4RoundsQ8);
   };
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
   if (!base_act || moe.act.bias || moe.down_b) return false;
-  if (moe.described_experts) {
-    const PagedExpertLayer& dl = *moe.described_experts;
-    auto proj_exact = [&](const PagedExpertProjection& p) -> bool {
-      return mat_bit_exact(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout));
-    };
-    if (!proj_exact(dl.gate_up) || !proj_exact(dl.down)) return false;
-    if (moe.separate_gate_up) {
-      if (!dl.separate || !proj_exact(dl.up)) return false;
-      // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
-      if (dl.gate_up.layout.format != dl.up.layout.format ||
-          (dl.gate_up.layout.format == ExpertLayout::ggml_blocks && dl.gate_up.dtype != dl.up.dtype))
-        return false;
-    }
-    return true;
-  }
-  if (!mat_bit_exact(moe.gate_up, ExpertMatPlanes::of(moe.gate_up)) ||
-      !mat_bit_exact(moe.down, ExpertMatPlanes::of(moe.down)))
-    return false;
-  if (moe.separate_gate_up) {
-    if (!mat_bit_exact(moe.up, ExpertMatPlanes::of(moe.up))) return false;
-    if (moe.gate_up.packed() != moe.up.packed() ||
-        (moe.gate_up.packed() && moe.gate_up.blk.dtype != moe.up.blk.dtype))
-      return false;
-  }
-  return true;
+  const std::vector<ExpertMatFormat> mats = expert_formats(moe);
+  if (!std::all_of(mats.begin(), mats.end(), exact)) return false;
+  // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
+  return !moe.separate_gate_up || (mats.size() == 3 && mats[0].same_kernel(mats[2]));
 }
 
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {

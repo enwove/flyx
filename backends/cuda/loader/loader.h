@@ -87,6 +87,16 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
 Adapters shape_adapters(const flyx_lora* l, int n);
 Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n);
 
+// WeightLoader binds into `sink` while this lives (null: into allocations of its own).
+struct SlabSinkGuard {
+  flyx_bmodel* model;
+  SlabSink* prev;
+  SlabSinkGuard(flyx_bmodel* m, SlabSink* s) noexcept : model(m), prev(m->slab_sink) { m->slab_sink = s; }
+  ~SlabSinkGuard() noexcept { model->slab_sink = prev; }
+  SlabSinkGuard(const SlabSinkGuard&) = delete;
+  SlabSinkGuard& operator=(const SlabSinkGuard&) = delete;
+};
+
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
 // disk into their final ObjectTable slabs (then freed immediately).
 struct SkeletonData {
@@ -96,7 +106,6 @@ struct SkeletonData {
   std::vector<flyx_state> states;
   flyx_model_desc desc{};
   std::vector<char> is_draft;
-  std::vector<char> is_mtp;
   std::vector<std::vector<int>> phys_wls;
   int embed_wl = -1;
   int head_wl = -1;
@@ -168,6 +177,8 @@ class WeightLoader {
   WeightLoader& operator=(const WeightLoader&) = delete;
 
   flyx_bmodel* model() const { return m_; }
+  // Whether the weights bound go to a sink that only counts: no bytes to read, convert or copy for them.
+  bool measuring() const { return m_->slab_sink && m_->slab_sink->measure_only; }
   const LoadTimes& times() const { return times_; }
 
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the

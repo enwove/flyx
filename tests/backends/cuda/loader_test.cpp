@@ -33,7 +33,10 @@
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -1590,6 +1593,7 @@ void target_kv_fp8_unsupported_shape() {
   blk.attn.theta = 10000.0, blk.attn.body_only = 1;
   blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
   blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.q_b = blk.attn.k_b = blk.attn.v_b = blk.attn.o_b = blk.attn.sinks = -1;
   blk.attn.kv = 0;
   flyx_model_desc desc{};
   desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
@@ -1644,6 +1648,7 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   blk.attn.theta = 10000.0, blk.attn.body_only = 1;
   blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
   blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.q_b = blk.attn.k_b = blk.attn.v_b = blk.attn.o_b = blk.attn.sinks = -1;
   blk.attn.kv = 0;
   flyx_model_desc desc{};
   desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
@@ -2671,7 +2676,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     } closer{bm};
     require(bm->skeleton != nullptr, "the load keeps its skeleton until the first plan");
     const SkeletonData& sk = *bm->skeleton;
-    require(sk.is_draft.at(kBeside) && sk.is_mtp.at(kBeside),
+    require(sk.is_draft.at(kBeside),
             "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
     require(sk.block_is_paged.at(kBeside),
             "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
@@ -4250,6 +4255,8 @@ void moe_stage_views() {
         w.blk.data = payload;
         w.blk.dtype = FLYX_DT_GGML_Q8_0;
         w.blk.q8 = true;
+      } else {
+        w.w = reinterpret_cast<const bf16*>(payload);
       }
       return w;
     };
@@ -4283,6 +4290,73 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
   for (const auto& [gate, down] : {std::pair{true, true}, {false, false}, {true, false}, {false, true}})
     require(bytes(gate, down, 1024, true) == bytes(gate, down, 1024), "a paged layer's experts: the same stage");
+}
+
+// What a load and its planner ask of a MoE layer's experts by their format (the rounds an expert cache serves, the
+// layers the CPU computes bit for bit, a sequence's MoE needs) is the same before the layer's groups have an address,
+// when its description alone tells of them, as once they are bound.
+void expert_format_without_address() {
+  alignas(8) static const uint8_t bytes[16] = {};
+  struct Format {
+    const char* name;
+    ExpertLayout::Format format;
+    int dtype, activations;
+  };
+  const Format formats[] = {{"NVFP4", ExpertLayout::nvfp4, FLYX_DT_NVFP4, FLYX_ACT_BF16},
+                            {"Q4_K", ExpertLayout::ggml_blocks, FLYX_DT_GGML_Q4_K, FLYX_ACT_Q8},
+                            {"Q8_0", ExpertLayout::ggml_blocks, FLYX_DT_GGML_Q8_0, FLYX_ACT_Q8},
+                            {"MXFP4 on bf16 inputs", ExpertLayout::ggml_blocks, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16},
+                            {"MXFP4 on MXFP8 inputs", ExpertLayout::ggml_blocks, FLYX_DT_GGML_MXFP4, FLYX_ACT_MXFP8},
+                            {"bf16", ExpertLayout::bf16_rows, FLYX_DT_BF16, FLYX_ACT_BF16}};
+  for (const Format& gate : formats)
+    for (const Format& down : formats)
+      for (const auto& [act, separate] : {std::pair{FLYX_MOE_SWIGLU, false}, {FLYX_MOE_SWIGLU, true},
+                                          {FLYX_MOE_SWIGLU_OAI, false}, {FLYX_MOE_RELU2, false}}) {
+        MoeBlock unplaced;
+        unplaced.hidden = 64;
+        unplaced.inter = 128;
+        unplaced.n_experts = 8;
+        unplaced.top_k = 2;
+        unplaced.act.kind = act;
+        unplaced.separate_gate_up = separate;
+        MoeBlock placed = unplaced;
+        auto layer = std::make_shared<PagedExpertLayer>();
+        layer->separate = separate;
+        const auto lay = [](const Format& f, int rows, PagedExpertProjection& p, ExpertMat& bare, ExpertMat& bound) {
+          p.layout.format = f.format;
+          p.layout.expert_scales = f.format == ExpertLayout::nvfp4 ? 8 : 0;
+          p.dtype = f.dtype;
+          p.activations = f.activations;
+          p.experts = 8;
+          p.rows = rows;
+          bare = expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows);
+          bound = expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows,
+                                {bytes, bytes, bytes, reinterpret_cast<const float*>(bytes)});
+        };
+        const int inter = placed.inter, hidden = placed.hidden;
+        lay(gate, separate || act == FLYX_MOE_RELU2 ? inter : 2 * inter, layer->gate_up, unplaced.gate_up,
+            placed.gate_up);
+        if (separate) lay(gate, inter, layer->up, unplaced.up, placed.up);
+        lay(down, hidden, layer->down, unplaced.down, placed.down);
+        unplaced.described_experts = std::move(layer);
+        const auto answers = [](const MoeBlock& f) {
+          flyx_bmodel m;
+          m.hidden = 64;
+          m.blocks = {f};
+          m.need = row_needs(&m);
+          flyx_expert_cache_stats cache{};
+          paged::read_expert_cache_stats(&m, &cache);
+          return std::tuple(cache.enabled, paged::moe_cold_cpu_bit_exact(f, kNvfp4RoundsQ8), m.need.moe_nvfp4,
+                            m.need.moe_bf16, m.need.moe_mxfp4, m.need.moe_mxfp4_q8_passes, m.need.moe_mmq_inputs,
+                            prefill_rows_bytes(&m, 1024));
+        };
+        require(answers(unplaced) == answers(placed),
+                (std::string(gate.name) + " and " + down.name + " experts, activation " + std::to_string(act) +
+                 (separate ? ", gate and up apart" : "") + ": the same answers before they have an address")
+                    .c_str());
+        if (gate.format == ExpertLayout::nvfp4 && down.format == ExpertLayout::nvfp4 && act == FLYX_MOE_SWIGLU)
+          require(std::get<0>(answers(unplaced)), "NVFP4 experts without an address: an expert cache serves their rounds");
+      }
 }
 
 // NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
@@ -8489,6 +8563,7 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     round_rules_own();
     mxfp4_pass_needs();
+    expert_format_without_address();
     moe_stage_views();
     latent_mxfp4_stage_bounded();
     generic_prefill_moe_overlay();

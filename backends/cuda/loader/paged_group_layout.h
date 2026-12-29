@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/loader/loader.h"
@@ -72,6 +73,32 @@ inline ExpertMat expert_mat_at(const ExpertLayout& layout, int dtype, int activa
   }
   if (p.rs) em.rs = at.rs;
   return em;
+}
+
+// An expert matrix and the planes it has: `mat` alone does not say them where it has no address yet.
+struct ExpertMatFormat {
+  ExpertMat mat;
+  ExpertMatPlanes planes;
+  bool blocks(int dtype) const { return planes.blk_data && mat.blk.dtype == dtype; }
+  bool same_kernel(const ExpertMatFormat& o) const {
+    return planes.blk_data == o.planes.blk_data && planes.q == o.planes.q && planes.w == o.planes.w &&
+           (!planes.blk_data || mat.blk.dtype == o.mat.blk.dtype);
+  }
+};
+// A MoE block's expert matrices: gate|up (or the gate stored apart), down, and the up stored apart.  A paged layer's
+// are read off its description: its block's have no address until a plan binds its groups, and a missing address is no
+// format.  What a load asks of the experts' format before their weights are placed is asked of these.
+inline std::vector<ExpertMatFormat> expert_formats(const MoeBlock& moe) {
+  std::vector<ExpertMatFormat> out;
+  if (const PagedExpertLayer* const l = moe.described_experts.get()) {
+    for (const PagedExpertProjection* p : {&l->gate_up, &l->down, l->separate ? &l->up : nullptr})
+      if (p) out.push_back({expert_mat_at(p->layout, p->dtype, p->activations, p->experts, p->rows),
+                            expert_mat_planes(p->layout)});
+    return out;
+  }
+  for (const ExpertMat* w : {&moe.gate_up, &moe.down, moe.separate_gate_up ? &moe.up : nullptr})
+    if (w) out.push_back({*w, ExpertMatPlanes::of(*w)});
+  return out;
 }
 
 namespace detail {
