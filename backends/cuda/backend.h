@@ -851,8 +851,8 @@ struct PlanGraph {
   uint64_t rounds = 0;    // the rounds sessions ran of it, each alone (plan_ran)
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room (make_room: unless no
-// round launches it again): that round runs without a graph instead, and the session tries no other capture for
-// kGraphRecent rounds (rounds of kinds that alternate never take each other's place, round after round).
+// round launches it again): that round runs without a graph instead, and capture waits until enough room could be freed
+// without evicting any graph launched in those rounds.
 constexpr unsigned long long kGraphRecent = 8;
 
 // Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone

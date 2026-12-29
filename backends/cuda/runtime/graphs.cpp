@@ -5,6 +5,7 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -659,14 +660,41 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
   return true;
 }
 
+// A failed capture can try again when enough of the protected graphs could have aged out.
+// This only schedules an attempt. make_room rechecks the last use and completion of every launch.
+unsigned long long retry_round(const flyx_seq& s, size_t bytes, const BatchRounds* batches) {
+  const size_t room = active_graph_keep(s);
+  if (bytes > room) return s.seq_no + kGraphRecent;
+  std::array<size_t, kGraphRecent + 1> released{};
+  const auto count = [&](unsigned long long used, size_t held) {
+    const auto expires = used + kGraphRecent;
+    const auto wait = expires > s.seq_no ? expires - s.seq_no : 1;
+    released[std::min(wait, kGraphRecent)] += held;
+  };
+  for (const auto& [key, graph] : s.graph) count(graph.used, graph.bytes);
+  if (batches)
+    for (const auto& [key, graph] : batches->graphs)
+      for (int j = 0; j < key.n; ++j)
+        if (key.seqs[j].seq == uintptr_t(&s)) count(graph.ran[j], graph.share);
+  const size_t held = s.graph_held;
+  size_t available = room - bytes;
+  for (unsigned long long wait = 1; wait < kGraphRecent; ++wait) {
+    available += released[wait];
+    if (available >= held) return s.seq_no + wait;
+  }
+  return s.seq_no + kGraphRecent;
+}
+
 }  // namespace
 
 bool make_graph_room(flyx_seq* s, size_t bytes) {
   if (s->graph_held + bytes <= active_graph_keep(*s)) return true;
   BatchRounds* B = s->m->batch.get();
-  if (!B) return make_room(s, bytes, nullptr);
-  std::lock_guard<std::mutex> lock(B->mu);
-  return make_room(s, bytes, B);
+  std::unique_lock<std::mutex> lock;
+  if (B) lock = std::unique_lock<std::mutex>(B->mu);
+  if (make_room(s, bytes, B)) return true;
+  s->graph_retry = retry_round(*s, bytes, B);
+  return false;
 }
 
 void drop_round_graphs(flyx_bmodel* m, uint32_t kinds) {

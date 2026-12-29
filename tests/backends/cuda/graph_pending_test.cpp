@@ -630,6 +630,39 @@ void dense_ring_headroom() {
   s.graph_held = full_keep.own;
   require(!make_graph_room(&s, 1),
           "dense_ring_headroom: make_graph_room refuses to spill past parts.own into lent batch memory");
+  // Two recent graphs fill the room. One can give way after two rounds, both after five.
+  s.seq_no = s.read_no = 20;
+  auto& older = s.graph[{&flat_plain, 0}];
+  auto& newer = s.graph[{&flat_wide, 0}];
+  older.bytes = full_keep.own / 2;
+  newer.bytes = full_keep.own - older.bytes;
+  older.used = s.seq_no + 2 - kGraphRecent;
+  newer.used = s.seq_no + 5 - kGraphRecent;
+  older.gather_gen = newer.gather_gen = m.paged ? m.opened_epoch.load() : 0;
+  require(!make_graph_room(&s, older.bytes) && s.graph_retry == 22 && s.graph.size() == 2,
+          "a capture can retry when the first protected graph ages out");
+  require(!make_graph_room(&s, older.bytes + 1) && s.graph_retry == 25 && s.graph.size() == 2,
+          "a capture needing both graphs waits for both");
+  s.seq_no = s.read_no = 22;
+  require(make_graph_room(&s, older.bytes) && s.graph.size() == 1 && s.graph_held == newer.bytes,
+          "only the expired graph gives up its room at retry");
+  m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
+  BatchKey key;
+  key.n = 2;
+  key.seqs[1].seq = uintptr_t(&s);
+  auto& batch = m.batch->graphs[key];
+  batch.gather_gen = newer.gather_gen;
+  batch.ran[1] = s.seq_no + 1 - kGraphRecent;
+  batch.share = full_keep.total() - newer.bytes;
+  s.graph_held += batch.share;
+  require(!make_graph_room(&s, batch.share) && s.graph_retry == 23,
+          "a shared graph ages by this session's launches and frees only its share");
+  require(!make_graph_room(&s, batch.share + 1) && s.graph_retry == 25,
+          "a shared graph's share alone cannot cover a larger capture");
+  m.batch->graphs.clear();
+  s.graph.clear();
+  s.seq_no = s.read_no = s.graph_retry = 0;
+  s.graph_held = full_keep.own;
   m.capturing_graphs = FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH;
   require(make_graph_room(&s, 1),
           "dense_ring_headroom: make_graph_room allows using batch share when BATCH bit is set");
