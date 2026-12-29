@@ -50,17 +50,14 @@ inline void check_deferred_group_offsets(const PagedExpertLayer& layer, int coun
                            " experts): the group's layout differs from the layer description's");
 }
 
-// Refuses a layer the packer cannot write into groups: a projection of bf16 rows (expert_into packs NVFP4 and GGML
-// blocks alone) or with E8M0 exponent planes (which a group does not carry).
+// Refuses a layer the packer cannot write into groups: a projection with E8M0 exponent planes (which a group does not
+// carry).
 inline void check_deferred_layer_packs(const PagedExpertLayer& layer, const std::string& name) {
   const PagedExpertProjection* parts[3] = {&layer.gate_up, layer.separate ? &layer.up : nullptr, &layer.down};
   for (const PagedExpertProjection* p : parts) {
     if (!p) continue;
     if (p->weights.empty())
       throw std::logic_error("paged bind_weights: deferred experts of '" + name + "' name no weight");
-    if (p->layout.format == ExpertLayout::bf16_rows)
-      throw std::logic_error("paged bind_weights: deferred experts of '" + name +
-                             "' are bf16 rows, which only a load into planes of their own takes");
     if (p->layout.e8_row || p->shape.e8)
       throw std::logic_error("paged bind_weights: deferred experts of '" + name +
                              "' carry E8M0 exponent planes, which expert_group objects do not hold");

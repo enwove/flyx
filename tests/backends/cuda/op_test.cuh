@@ -646,6 +646,7 @@ void test_moe_separate_gate_up();  // op_test_separate.cu
 void test_dspark();
 void test_gpt_oss();
 void test_gemma4();
+void test_bf16_experts_paged();
 void test_nemotron_h();
 void test_prefill_shapes();  // op_test_prefill_shapes.cu
 

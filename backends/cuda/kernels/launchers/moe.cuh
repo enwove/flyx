@@ -77,6 +77,7 @@ struct ExpertMat {
   const float* rs = nullptr;  // [n_experts] per-expert F32 scale
   BlockMat blk{};             // packed GGML blocks, rows = n_experts * N
   bool packed() const { return blk.data != nullptr; }
+  bool bf16_rows() const { return w && !q && !packed(); }
 };
 struct MoeTask {
   int expert;  // expert index in [0, n_experts)
@@ -423,11 +424,12 @@ int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts);
 // configuration of kMoeBf16PassConfigs (those of kTcConfigs with block tiles of 64 rows; KernelOptions::moe_tc, by
 // default 7, 64 x 128 in k-tiles of 64, where the GPU's table says moe_bf16_k64, else 0, 64 x 128 in 2 stages of
 // 32).  moe_bf16_pass_takes: whether they take rows of K values (their 16-byte loads); other widths keep the
-// CUDA-core kernels.
+// CUDA-core kernels.  gt: each expert's weights and scale read through its group's table in place of W's (W then gives
+// the shape), the same bits.
 constexpr int kMoeBf16PassRows = 64;
 bool moe_bf16_pass_takes(int K);
 void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
-                   int top_k, float* out, int ld_out, const Launch& L);
+                   int top_k, float* out, int ld_out, const Launch& L, const ExpertGroupTable* gt = nullptr);
 // Weighted down-projection: out[r, n] (=|+=) sum_{k=0..top_k-1} ew[r, k] * (down_{eidx[r, k]}(act[r * top_k + k])[n]
 // + bias[eidx[r, k], n]) (bias [E, H], null: none).
 // act_bf16 (with moe_round_bf16_down): its input [rows*top_k, K] in bf16 already, read in place of act.

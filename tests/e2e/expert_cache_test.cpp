@@ -44,7 +44,7 @@ struct Model {
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
   bool cpu = true;      // expert_hybrid=1 loads (squared-ReLU experts have no CPU path)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
-  bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
+  bool loop_bits = true;  // the per-group loop (moe_tables=0) gives the table kernels' bits
   bool latent = false;    // its MoE blocks run on latent rows (a cache's copies beside the block's projections)
   // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
   // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
@@ -578,6 +578,9 @@ int main(int argc, char** argv) {
         {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, true, false, false},  // 64, 4 a token, mma
         {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true, true},
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true, true},
+        // Experts held as rows of bf16, which the CPU has no kernel for: GELU ones, and biased ones.
+        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, true, false},
+        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, true, false},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
          false, false, true, true},

@@ -1474,7 +1474,8 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_host.cpp backends/cuda/op_test_regions.cpp
                  backends/cuda/op_test_nemochonk_wr.cu backends/cuda/op_test_nemochonk_gdp.cu
                  backends/cuda/op_test_nemochonk_dsa.cu backends/cuda/op_test_nemochonk_moe.cu
-                 backends/cuda/op_test_expert_cache.cu $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+                 backends/cuda/op_test_expert_cache.cu backends/cuda/op_test_bf16_experts.cu
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)

@@ -5369,9 +5369,12 @@ struct MoeRun {
   // kernels take it (gu_by); a separately stored gate and up each run GEMMs of their own (sep_table), and down's
   // grouped kernels take it either way (dn_by).  Expert biases (gpt-oss's) are the layer's experts', read by their
   // ids: the grouped dp4a and MXFP4 GEMMs alone take them, over all the experts at once (never a gather's copies, a
-  // hybrid's rounds or a bank, whose ids are slots), the others' layers run the per-group loop.
+  // hybrid's rounds or a bank, whose ids are slots), the others' layers run the per-group loop.  BF16 experts read
+  // the table beside biases and adapters too (has_table, GroupedMoe::bf16): their per-group loop runs other kernels in
+  // a pass.
   const bool biased = f.act.bias || f.down_b;
-  const bool tables = !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0 && opts(L).moe_tables;
+  const bool has_table = f.paged_group_bases_dev && f.paged_group_experts > 0 && opts(L).moe_tables;
+  const bool tables = has_table && !f.lora;
   const ExpertGroupTable gt_gu = group_table(f, f.gate_up, f.paged_gu), gt_up = group_table(f, f.up, f.paged_up),
                          gt_dn = group_table(f, f.down, f.paged_dn);
   GroupedMoe gu_by = GroupedMoe::none, dn_by = GroupedMoe::none;
@@ -5878,11 +5881,14 @@ void MoeRun::paged_experts() {
     expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
     expert_cache_fill(*f.paged_cache, st);
   }
-  if (tables) {
+  const auto grouped_kernel = [&](const ExpertMat& w, int columns) {
+    if (!has_table) return GroupedMoe::none;
     // (gateless experts' MXFP4 blocks as the block kernels', so that every pass of a gateless layer reads the table)
-    if (!f.separate_gate_up) gu_by = moe_grouped_kernel(f.gate_up, R, K, Hx, msc, L, biased, gateless);
-    dn_by = moe_grouped_kernel(f.down, R, K, I, msc, L, biased, gateless);
-  }
+    const GroupedMoe by = moe_grouped_kernel(w, R, K, columns, msc, L, biased, gateless);
+    return tables || by == GroupedMoe::bf16 ? by : GroupedMoe::none;
+  };
+  if (!f.separate_gate_up) gu_by = grouped_kernel(f.gate_up, Hx);
+  dn_by = grouped_kernel(f.down, I);
   const bool share_sum_dest_ok =
       (zero_copy_body && !moe_sum_adds(f)) ||
       (!f.body_only && !f.post_conv && !f.out_norm.w && moe_sum_adds(f) && down_out == rv.b.x);
@@ -6134,8 +6140,9 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
                                            all_dp4a() ? route_pregrouped : 0);
       break;
     }
+    case GroupedMoe::bf16:
     case GroupedMoe::mxfp4:
-      if (fuse_act && dn_by == GroupedMoe::mxfp4) {
+      if (fuse_act && gu_by == GroupedMoe::mxfp4 && dn_by == GroupedMoe::mxfp4) {
         if (moe_mxfp4_bf16_act_staged(gate, x.rows, L) && moe_mxfp4_bf16_act_staged(down, x.rows, L))
           a.act_bf16 = act_as_bf16();
         else
@@ -6273,7 +6280,7 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   MoeStaged staged = MoeStaged::none;
   const auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool is_up) {
     float* half = rv.b.moe_gu + (is_up ? I : 0);
-    if (sep_table(w, rows)) {
+    if (sep_table(w, rows) || (has_table && w.bf16_rows())) {
       const bool q8_ready = staged_before() && moe_round_q8(w, rows, K, Hx, msc, L);
       a.grouped = moe_bank_gate_up(x.in, Hx, w, x.idx, rows, K, I, Hx, f.act, false, half, 2 * I, msc, L, q8_ready,
                                    nullptr, BankRange{-1, 0, &staged}, nullptr, nullptr, &gt, nullptr, a.grouped);
@@ -6304,6 +6311,7 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
                             L, nullptr, a.grouped, {BankRange{}, shared_sum_deferred}, a.q8_ready, f.down_b);
       down_waits_first = shared_sum_deferred;  // its sum deferred: no weighted sum launched after it
       return;
+    case GroupedMoe::bf16:
     case GroupedMoe::mxfp4:
       moe_bank_down(rv.b.moe_act, I, down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, adds, msc, L, a.act_bf16, a.grouped,
                     {BankRange{}, /*defer_reduce=*/false}, f.down_b, false, &gt_dn, a.act8);
