@@ -5527,6 +5527,29 @@ void test_attn_prep_pdl_and_nvfp4() {
                                   (use_bias ? " +bias" : "") + " (pdl==off, f64, nv_pack)";
           verdict(bit_exact && q_f64_ok && nv_v_exact, tag);
 
+          // MTP context writes K/V at start - 1 with the full projection's offsets and no Q output.
+          hp.start = ctx + 1;
+          CK(cuda_copy(dP_src, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+          CK(cudaMemset(dK_pdl, 0xA5, kv_bytes));
+          CK(cudaMemset(dV_pdl, 0xA5, kv_bytes));
+          if (scaled) {
+            CK(cudaMemset(dKs_pdl, 0xA5, sc_elems * sizeof(float)));
+            CK(cudaMemset(dVs_pdl, 0xA5, sc_elems * sizeof(float)));
+          }
+          attn_prep(dqkv_src, ld, q_off, k_off, v_off, dqn, dkn, kOffset, kEps, kTheta, rot, 0, nkv, hd, rows,
+                    dP_src, kPosStart, true, nullptr, kv_pdl, L_off.st, -1, nullptr, 0, MRoPE{}, dbias, nullptr, 0.f,
+                    nullptr, &L_off);
+          CK(cuda_copy(hK_pdl.data(), dK_pdl, kv_bytes, cudaMemcpyDeviceToHost));
+          CK(cuda_copy(hV_pdl.data(), dV_pdl, kv_bytes, cudaMemcpyDeviceToHost));
+          bool kv_exact = hK_off == hK_pdl && hV_off == hV_pdl;
+          if (scaled) {
+            CK(cuda_copy(hKs_pdl.data(), dKs_pdl, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cuda_copy(hVs_pdl.data(), dVs_pdl, sc_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            kv_exact &= same_bytes(hKs_off.data(), hKs_pdl.data(), sc_elems * sizeof(float)) &&
+                        same_bytes(hVs_off.data(), hVs_pdl.data(), sc_elems * sizeof(float));
+          }
+          verdict(kv_exact, "MTP K/V only vs full prep " + tag);
+
           for (void* p : std::initializer_list<void*>{dqkv_src, dqkv_live, dqn, dkn, dbias, dq_off, dq_pdl, dK_off,
                                                       dV_off, dK_pdl, dV_pdl, dKs_off, dVs_off, dKs_pdl, dVs_pdl,
                                                       dP_src, dP_live})

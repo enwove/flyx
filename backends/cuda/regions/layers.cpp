@@ -1438,8 +1438,10 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   }
   auto prep_chunk = [&](int r0, int cnt, const DevParams* P) {
     const int32_t* mpos = ps.mtp_pos_3d ? ps.mtp_pos_3d + size_t(r0) * 3 : nullptr;
+    // Context consumes only K/V. Keep the projection offsets and the wide pass's prep dispatch unchanged.
+    const int prep_nh = fused && cnt <= FLYX_MAX_ROWS ? 0 : nh;
     attn_prep(rv.b.proj + size_t(r0) * rv.ld_proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w,
-              a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, cnt, P, sel, ps.round,
+              a.q_norm.offset, a.q_norm.eps, a.theta, a.rot, prep_nh, nkv, hd, cnt, P, sel, ps.round,
               rv.b.qbuf + size_t(r0) * nh * hd, kv.ref(), st, -1, nullptr, 0, a.mrope(mpos), nullptr, nullptr, 0.f,
               nullptr, &L);
   };
