@@ -40,7 +40,6 @@ ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
   const RuntimeStateSnapshot& st = req.state;
   ResidencySolverInput in;
   in.shape.rows = t_.rows;
-  in.budgets = st.budgets;
   in.min_shape_rows = min_rows;
   in.max_shape_rows = max_rows;
   in.candidate_pull_ahead = {1};
@@ -48,20 +47,11 @@ ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
   in.certify_small_domain = !t_.automatic();
   in.plan_name = "unified-" + std::to_string(t_.rows);
   in.model_name = req.model_name;
-  in.stream_arena_kind_mask = st.active_classes_mask;
-  in.include_lent_in_arena = st.include_lent_in_arena;
-  in.stage_ring_floor_bytes = st.stage_ring_floor_bytes;
-  in.held_granule_bytes = held_granule_of(st);
-  in.pack_resident_weights_in_pool = true;
   in.decode_held_peak_bytes = t_.home.held_peak_bytes;
   in.single_copy_experts = st.single_copy_experts;
   in.budget_for_shape = t_.budget_callback;
 
-  // Every candidate pays its move from the bound layout before it is compared, and objects that come from different
-  // places are kept in classes of their own.
-  in.price_move_in = true;
   in.build_move_in_source_mask = [this](const ResourceManifest& m) { return t_.moves.codes(m); };
-  in.build_move_in_outside = [this](const ResourceManifest& m) { return t_.moves.outside(m); };
 
   // A shape's manifest, prices and rates do not change with the depths tried on it.
   in.shared_manifest = [this](const HandPlanShape& shape) { return inputs(shape).manifest; };
@@ -156,8 +146,7 @@ void PrefillSearch::solve_in_order(ResidencySolverInput& in, const std::vector<H
 }
 
 bool PrefillSearch::may_weigh() const {
-  return t_.automatic() && best_.ok && !truncated_ && won_ != SIZE_MAX && best_.prefill_quote &&
-         best_.prefill_quote->feasible;
+  return t_.automatic() && best_.ok && !truncated_ && won_ != SIZE_MAX;
 }
 
 // Quotes the first shape after the winner that `fits` takes, and keeps the better of the two.
@@ -168,8 +157,7 @@ void PrefillSearch::weigh_first_after(ResidencySolverInput& in, const std::vecto
   if (it == shapes.end() || out_of_walks()) return;
   in.candidate_shapes = {*it};
   ResidencySolverResult other = run(in, walks_left());
-  if (other.ok && !other.budget_exhausted && other.prefill_quote && other.prefill_quote->feasible &&
-      better_keys(other.prefill_quote->keys, best_.prefill_quote->keys))
+  if (other.ok && !other.budget_exhausted && better_keys(other.prefill_quote->keys, best_.prefill_quote->keys))
     best_ = std::move(other);
 }
 
@@ -202,7 +190,7 @@ void PrefillSearch::weigh_deeper_pulls(ResidencySolverInput& in) {
   in.candidate_stage_ahead = {deeper->stage_ahead};
   ResidencySolverResult deep = run(in, walks_);
   probe_ = {deeper->pull_ahead, deeper->stage_ahead, deep.walks_evaluated, deep.budget_exhausted, false};
-  if (!deep.ok || !deep.prefill_quote || !deep.prefill_quote->feasible) return;
+  if (!deep.ok) return;
   probe_.won = deep.prefill_quote->pass_ms <= best_.prefill_quote->pass_ms &&
                better_keys(deep.prefill_quote->keys, best_.prefill_quote->keys);
   if (probe_.won) best_ = std::move(deep);
@@ -226,13 +214,6 @@ ResidencySolverResult PrefillSearch::solve(const std::vector<HandPlanShape>& sha
   if (may_weigh() && layer_major(best_.hand_plan.shape))
     weigh_first_after(in, shapes, [&](const HandPlanShape& shape) { return !layer_major(shape); });
 
-  // A winner is priced by its quote over the work's passes, never by its one walk: without one it is refused.
-  if (best_.ok && (!best_.prefill_quote || !best_.prefill_quote->feasible)) {
-    best_.ok = false;
-    best_.fail_kind = ResidencyFailKind::other;
-    best_.error = "UnifiedPlanner::plan: the solved plan has no feasible quote over its passes";
-    best_.exact = false;
-  }
   weigh_deeper_pulls(in);
   return std::move(best_);
 }

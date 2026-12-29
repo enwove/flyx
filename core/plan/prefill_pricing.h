@@ -90,8 +90,9 @@ struct PrefillPricingInputs {
   const KeySet* decode_resident_keys = nullptr;
   std::optional<uint64_t> decode_placement_session;
   uint64_t decode_held_peak_bytes = 0;
-  // The move from the bound layout (ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
-  // and build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.
+  // The move from the bound layout: where each object's copy is (ResidencySolverInput::move_in_source), which objects
+  // never move, and what the layout holds outside the manifest (MoveInSource::outside), each read once on the first
+  // pass's manifest.  move_in_source unset: no move priced.
   OtherPhaseMaskFn move_in_source;
   OtherPhaseMaskFn must_be_resident;
   std::function<MoveInCost(const interfaces::ResourceManifest&)> move_in_outside;
@@ -250,9 +251,6 @@ struct PrefillQuoteKeys {
 // a before b: total_ms first (ties within 1e-9 ms), then traffic, private RAM, held VRAM, pinned peak.  Both must be
 // feasible; feasibility is the caller's gate.
 bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b);
-// The keys of one walked and priced pass (a single-walk candidate's: timing.total_ms and timing.move_in as the solver
-// set them), so a one-walk candidate and a quote compare by the same rule.
-PrefillQuoteKeys keys_of(const PassTiming& timing, const WalkResult& walk);
 
 // One pass of a quote.
 struct PrefillPassPrice {
@@ -332,8 +330,7 @@ struct PrefillQuote {
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
   // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's serially placed
-  // hosted fetch (0 without one: then the sum is a one-pass candidate's keys_of to the bit).  A fetch placed on the
-  // last pass's steps is inside its ttft already.
+  // hosted fetch (0 without one).  A fetch placed on the last pass's steps is inside its ttft already.
   PrefillQuoteKeys keys;
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked

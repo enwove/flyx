@@ -20,8 +20,8 @@ using PricingPtr = std::shared_ptr<const PrefillPricing>;
 
 const char* const kSolver = "solve_prefill_residency: ";
 
-// input.build_prefill_pricing for one shape.  nullptr, a throw or a pricing that is not ok() refuses the shape with
-// `why`, never a fallback to the one-walk rule.
+// input.build_prefill_pricing for one shape.  None, nullptr, a throw or a pricing that is not ok() refuses the shape
+// with `why`.
 PricingPtr build_pricing(const ResidencySolverInput& input, const HandPlanShape& shape, const ResourceManifest& m,
                          std::string* why) {
   PricingPtr pricing;
@@ -44,16 +44,11 @@ PricingPtr build_pricing(const ResidencySolverInput& input, const HandPlanShape&
   return pricing;
 }
 
-// What solved shapes are compared by: the quote's keys, else the one walk's.
-PrefillQuoteKeys result_keys(const ResidencySolverResult& r) {
-  return r.prefill_quote ? r.prefill_quote->keys : keys_of(r.timing, r.walk_result);
-}
-
 // input.shape over input.manifest.
 ResidencySolverResult solve_given_shape(const ResidencySolverInput& input, PrefillWalkBudget* budget) {
   PricingPtr pricing;
   // A null or refused manifest is the search's to refuse, before the callback sees it.
-  if (input.build_prefill_pricing && input.manifest && input.manifest->refusal.empty()) {
+  if (input.manifest && input.manifest->refusal.empty()) {
     std::string why;
     pricing = build_pricing(input, input.shape, *input.manifest, &why);
     if (!pricing) {
@@ -73,15 +68,14 @@ int rows_at_once(const HandPlanShape& shape) {
   return sliced ? std::min(shape.sub_rows, pass) : pass;
 }
 
-// `input` for one shape of a joint search: its own manifest, budgets, speeds and masks, and no callbacks.  Everything
-// else is the caller's.
+// `input` for one shape of a joint search: its own manifest, speeds and masks, and no callbacks.  Everything else is
+// the caller's.
 ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPlanShape& shape,
-                                 const ResourceManifest& m, const PrefillBudgets& budgets, PrefillStepSpeeds speeds) {
+                                 const ResourceManifest& m, PrefillStepSpeeds speeds) {
   const auto mask = [&](const OtherPhaseMaskFn& get) { return get ? get(m) : std::vector<uint8_t>{}; };
   ResidencySolverInput sub = input;
   sub.manifest = &m;
   sub.shape = shape;
-  sub.budgets = budgets;
   sub.speeds = std::move(speeds);
   sub.moves_off_device_in_other_phase = mask(input.build_other_phase_mask);
   sub.pinned_in_other_phase = mask(input.build_pinned_in_other_phase_mask);
@@ -89,7 +83,6 @@ ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPl
   sub.fixed_host_pageable = mask(input.build_fixed_host_pageable_mask);
   sub.must_be_resident = mask(input.build_must_be_resident_mask);
   sub.move_in_source = mask(input.build_move_in_source_mask);
-  if (input.build_move_in_outside) sub.move_in_outside = input.build_move_in_outside(m);
   sub.build_manifest = {};
   sub.shared_manifest = {};
   sub.build_speeds = {};
@@ -99,7 +92,6 @@ ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPl
   sub.build_fixed_host_pageable_mask = {};
   sub.build_must_be_resident_mask = {};
   sub.build_move_in_source_mask = {};
-  sub.build_move_in_outside = {};
   sub.budget_for_shape = {};
   sub.build_prefill_pricing = {};
   sub.candidate_shapes.clear();
@@ -116,7 +108,7 @@ ShapeCandidateSummary summarize(const HandPlanShape& shape, const ResidencySolve
     s.error = r.error;
     return s;
   }
-  const PrefillQuote* quote = r.prefill_quote.get();
+  const PrefillQuote& quote = *r.prefill_quote;
   s.feasible = true;
   s.total_ms = r.timing.total_ms;
   s.pass_ms = r.timing.pass_ms;
@@ -131,10 +123,10 @@ ShapeCandidateSummary summarize(const HandPlanShape& shape, const ResidencySolve
   s.resident_weight_bytes = r.resident_weight_bytes;
   s.resident_weight_objects = r.resident_weight_objects;
   s.pinned_peak_bytes = r.pinned_peak_bytes;
-  s.pageable_bytes = quote ? quote->pageable_bytes : r.walk_result.pageable_bytes;
+  s.pageable_bytes = quote.pageable_bytes;
   s.private_host_ram_bytes = r.private_host_ram_bytes;
-  s.h2d_total_bytes = quote ? quote->h2d_bytes : r.walk_result.h2d_total;
-  s.d2h_total_bytes = quote ? quote->d2h_bytes : r.walk_result.d2h_total;
+  s.h2d_total_bytes = quote.h2d_bytes;
+  s.d2h_total_bytes = quote.d2h_bytes;
   s.stage_bytes_total = r.timing.stage_bytes_total;
   s.pull_ahead = r.walk_plan.pull_ahead;
   s.stage_ahead = r.walk_plan.stage_ahead;
@@ -200,10 +192,8 @@ class JointSearch {
       if (last_error_.empty()) last_error_ = why;  // a solved shape's refusal says more
       return skip(shape, why, ResidencyFailKind::other);
     }
-    // The callback's nullopt makes this shape unavailable; input.budgets never stands in for it.
-    const std::optional<PrefillBudgets> budgets =
-        input_.budget_for_shape ? input_.budget_for_shape(shape) : std::optional<PrefillBudgets>(input_.budgets);
-    if (!budgets) {
+    // Asked before anything is built for the shape: the pricing would refuse it too.
+    if (input_.budget_for_shape && !input_.budget_for_shape(shape)) {
       if (last_error_.empty()) last_error_ = "no budget for this shape";
       return skip(shape, "no budget for this shape", ResidencyFailKind::other);
     }
@@ -221,19 +211,17 @@ class JointSearch {
     if (!input_.build_speeds(*manifest, shape, &speeds, &why)) {
       return refuse(why.empty() ? "speed extraction failed" : why, ResidencyFailKind::none);
     }
-    const ResidencySolverInput sub = shape_input(input_, shape, *manifest, *budgets, std::move(speeds));
-    PricingPtr pricing;  // lent the manifest, so it goes when this shape is solved
-    if (input_.build_prefill_pricing) {
-      pricing = build_pricing(input_, shape, *manifest, &why);
-      if (!pricing) return refuse(why, ResidencyFailKind::other);
-    }
+    const ResidencySolverInput sub = shape_input(input_, shape, *manifest, std::move(speeds));
+    // Lent the manifest, so it goes when this shape is solved.
+    const PricingPtr pricing = build_pricing(input_, shape, *manifest, &why);
+    if (!pricing) return refuse(why, ResidencyFailKind::other);
 
     ResidencySolverResult r = search_shape(sub, pricing.get(), &budget_);
     walks_ += r.walks_evaluated;
     every_shape_exact_ = every_shape_exact_ && r.exact;
     summaries_.push_back(summarize(shape, r));
     if (!r.ok) last_error_ = r.error;
-    else if (!best_.ok || better_keys(result_keys(r), result_keys(best_))) best_ = std::move(r);
+    else if (!best_.ok || better_keys(r.prefill_quote->keys, best_.prefill_quote->keys)) best_ = std::move(r);
   }
 
   void report_failure() {

@@ -440,7 +440,13 @@ void test_single_pass_equals_one_walk() {
   t.move_in.ms = price_move_in_ms(t.move_in, sp);
   t.total_ms += t.move_in.ms;
   const bool fits = check_hand_plan_fit(wr, m, PrefillBudgets{}, nullptr);
-  const PrefillQuoteKeys old = keys_of(t, wr);
+  PrefillQuoteKeys old;
+  old.total_ms = t.total_ms;
+  old.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
+                      t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
+  old.private_ram_bytes = wr.host_peak_bytes + wr.private_pageable_bytes;
+  old.held_vram_bytes = walk_held_vram(wr);
+  old.pinned_peak_bytes = wr.host_peak_bytes;
 
   for (int reuse = 0; reuse < 3; ++reuse) {
     WalkOptions other = opt;

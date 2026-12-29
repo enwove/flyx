@@ -220,8 +220,8 @@ class Allocator {
     const ResidencySolverInput& in = p_.input;
     const double bytes = double(w.bytes);
     const uint8_t source = in.move_in_source.empty() ? kMoveInUnknown : in.move_in_source[w.id];
-    const bool loads = in.price_move_in && (source == kMoveInNoDeviceCopy || source == kMoveInUnknown);
-    const bool retires = in.price_move_in && source == kMoveInDeviceOnly;
+    const bool loads = source == kMoveInNoDeviceCopy || source == kMoveInUnknown;
+    const bool retires = source == kMoveInDeviceOnly;
     const double d2h = in.speeds.pcie_d2h_bytes_per_ms > 0 ? in.speeds.pcie_d2h_bytes_per_ms : link_;
     const PassTiming& t = floor_.timing;
     const bool returns = !in.decode_resident_in_other_phase.empty() && in.decode_resident_in_other_phase[w.id] &&

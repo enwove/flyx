@@ -209,17 +209,6 @@ bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b) {
   return a.pinned_peak_bytes < b.pinned_peak_bytes;
 }
 
-PrefillQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
-  PrefillQuoteKeys k;
-  k.total_ms = t.total_ms;
-  k.traffic_bytes = w.h2d_total + w.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
-                    t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
-  k.private_ram_bytes = private_ram_of(w);
-  k.held_vram_bytes = walk_held_vram(w);
-  k.pinned_peak_bytes = w.host_peak_bytes;
-  return k;
-}
-
 PrefillPricing::PrefillPricing(const PrefillPricingInputs& in) {
   try {
     build(in);
@@ -468,7 +457,7 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
       stage = PassQuote::Stage::move_in;
       r.move_in = count_move_in(m, r.proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                 move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
-      r.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
+      r.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);
       r.move_in.ms = price_move_in_ms(r.move_in, pf.basis->speeds);
     }
   } catch (...) {

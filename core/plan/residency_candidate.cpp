@@ -38,7 +38,7 @@ class Candidate {
     place();
     EvaluatedPlan out = with_fixed_tiers(fixed_tiers);
     // A repair the budget cut short must not let the caller read the complete plan before it as the whole evaluation.
-    if (pricer_.budget && pricer_.budget->exhausted) out.budget_truncated = true;
+    if (pricer_.budget.exhausted) out.budget_truncated = true;
     return out;
   }
 
@@ -146,18 +146,14 @@ class Candidate {
   EvaluatedPlan price(const WalkPlan& plan) const {
     EvaluatedPlan ev;
     ev.plan = plan;
-    if (pricer_.budget && !pricer_.budget->take()) {
+    if (!pricer_.budget.take()) {
       ev.budget_truncated = true;
       return ev;
     }
     ev.walk = walk(index_, plan, pricer_.options);
-    if (ev.walk.valid && pricer_.source_timing) ev.timing = time_walk(plan, ev.walk);
-    if (pricer_.pricing) {
-      if (ev.walk.valid) quote_passes(&ev);
-      return ev;
-    }
-    ev.feasible = ev.walk.valid && ev.timing.valid && check_hand_plan_fit(ev.walk, m_, input_.budgets, nullptr);
-    ev.measure = measure_walk(ev.walk, ev.timing, input_.budgets);
+    if (!ev.walk.valid) return ev;
+    if (pricer_.source_timing) ev.timing = time_walk(plan, ev.walk);
+    quote_passes(&ev);
     return ev;
   }
 
@@ -167,18 +163,8 @@ class Candidate {
     decode.decode_held_peak_bytes = input_.decode_held_peak_bytes;
     decode.held_granule_bytes = pricer_.options.held_granule_bytes;
     decode.pack_resident_weights_in_pool = pricer_.options.pack_resident_weights_in_pool;
-    PassTiming t = price_walk_pass(m_, plan, walked, input_.speeds,
-                                   input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
-    // The move from the bound layout, before anything compares the candidate.  A pricing quotes its own.
-    if (t.valid && input_.price_move_in && !pricer_.pricing) {
-      t.move_in = count_move_in(m_, plan, input_.move_in_source, input_.must_be_resident, input_.move_in_outside,
-                                move_in_granule_bytes(input_.speeds.vmm, input_.held_granule_bytes),
-                                input_.pack_resident_weights_in_pool);
-      t.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(walked);
-      t.move_in.ms = price_move_in_ms(t.move_in, input_.speeds);
-      t.total_ms += t.move_in.ms;
-    }
-    return t;
+    return price_walk_pass(m_, plan, walked, input_.speeds,
+                           input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
   }
 
   // Every pass of the work, before anything compares the candidate.  A one-pass split whose manifest is this one
@@ -192,7 +178,7 @@ class Candidate {
     source.shape = input_.shape;
     PrefillQuote quote;
     try {
-      quote = pricer_.pricing->quote(source, &ev->walk, &pricer_.options, pricer_.budget);
+      quote = pricer_.pricing.quote(source, &ev->walk, &pricer_.options, &pricer_.budget);
     } catch (const std::exception& e) {
       quote = PrefillQuote{};
       quote.fail_kind = ResidencyFailKind::other;
@@ -200,7 +186,7 @@ class Candidate {
     }
     if (quote.budget_exhausted) ev->budget_truncated = true;
     quote.first = PrefillFirstPass{};
-    ev->measure = measure_quote(quote, *pricer_.pricing);
+    ev->measure = measure_quote(quote, pricer_.pricing);
     ev->feasible = quote.feasible;
     ev->quote = std::make_shared<const PrefillQuote>(std::move(quote));
   }
