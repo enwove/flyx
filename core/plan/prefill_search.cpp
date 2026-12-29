@@ -55,7 +55,6 @@ ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
   in.stage_ring_floor_bytes = st.stage_ring_floor_bytes;
   in.held_granule_bytes = held_granule_of(st);
   in.pack_resident_weights_in_pool = true;
-  in.emit_hand_plan_json = false;
   in.decode_held_peak_bytes = t_.home.held_peak_bytes;
   in.single_copy_experts = st.single_copy_experts;
   in.budget_for_shape = t_.budget_callback;

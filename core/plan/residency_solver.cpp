@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
-#include <sstream>
 #include <utility>
 
 #include "core/plan/prefill_pricing.h"
@@ -50,29 +49,6 @@ PrefillQuoteKeys result_keys(const ResidencySolverResult& r) {
   return r.prefill_quote ? r.prefill_quote->keys : keys_of(r.timing, r.walk_result);
 }
 
-// Writes the solved plan as a plan file (hand_plan, plan_json).  export_hand_plan reads the text back once: a decision
-// no file can state, or text that reads back as another plan, fails the solve instead of exporting a file whose
-// meaning differs from it.
-void write_hand_plan(const ResourceManifest& m, const ResidencySolverInput& input, ResidencySolverResult* out) {
-  const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
-  std::ostringstream text;
-  text << "Solved by " << out->search_method << ": held VRAM " << mib(out->held_vram_bytes) << " MiB, pinned peak "
-       << mib(out->pinned_peak_bytes) << " MiB, private host RAM " << mib(out->private_host_ram_bytes)
-       << " MiB, priced pass " << out->timing.pass_ms << " ms, decode_copy " << out->timing.decode_copy_back_ms
-       << " ms, kv_reload " << out->timing.kv_reload_ms << " ms, trans_vmm " << out->timing.transition_vmm_ms
-       << " ms, TTFT " << out->timing.ttft_ms << " ms";
-  const HandPlanShape shape = out->hand_plan.shape;
-  std::string why;
-  if (export_hand_plan(m, out->walk_plan, shape, input.plan_name, input.model_name, text.str(), &out->hand_plan,
-                       &out->plan_json, &why)) {
-    return;
-  }
-  out->ok = false;
-  out->fail_kind = ResidencyFailKind::other;
-  out->error = std::string(kSolver) + "the solved plan cannot be written as a plan file: " + why;
-  out->plan_json.clear();
-}
-
 // input.shape over input.manifest.
 ResidencySolverResult solve_given_shape(const ResidencySolverInput& input, PrefillWalkBudget* budget) {
   PricingPtr pricing;
@@ -87,9 +63,7 @@ ResidencySolverResult solve_given_shape(const ResidencySolverInput& input, Prefi
       return refused;
     }
   }
-  ResidencySolverResult out = search_shape(input, pricing.get(), budget);
-  if (out.ok && input.emit_hand_plan_json) write_hand_plan(*input.manifest, input, &out);
-  return out;
+  return search_shape(input, pricing.get(), budget);
 }
 
 // The rows a pass of this shape runs at once.
@@ -129,7 +103,6 @@ ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPl
   sub.budget_for_shape = {};
   sub.build_prefill_pricing = {};
   sub.candidate_shapes.clear();
-  sub.emit_hand_plan_json = false;  // the winner's plan file is written once, after the search
   return sub;
 }
 
@@ -194,12 +167,7 @@ class JointSearch {
     best_.walks_evaluated = walks_;
     best_.budget_exhausted = budget_.exhausted;
     best_.exact = every_shape_exact_ && !budget_.exhausted;
-    if (!best_.ok) {
-      report_failure();
-    } else if (input_.emit_hand_plan_json) {
-      // Its shape's manifest again: the build is deterministic, and the read-back refuses any other.
-      write_hand_plan(*manifest_for(best_.hand_plan.shape), input_, &best_);
-    }
+    if (!best_.ok) report_failure();
     best_.evaluated_shapes = std::move(summaries_);
     return std::move(best_);
   }

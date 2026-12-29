@@ -205,7 +205,6 @@ ResidencySolverInput solver_input(const Fixture& f, const HardwareSpeeds& hw, co
   in.price_move_in = true;
   in.move_in_source = from_nothing(m);
   in.fixed_host_pageable = all_pinned(m);
-  in.emit_hand_plan_json = false;
   return in;
 }
 
@@ -325,7 +324,6 @@ ResidencySolverInput joint_input(const Fixture& f, const HardwareSpeeds& hw, Man
   in.candidate_stage_ahead = {1};
   in.include_lent_in_arena = true;
   in.pack_resident_weights_in_pool = true;
-  in.emit_hand_plan_json = false;
   return in;
 }
 
@@ -568,7 +566,6 @@ void test_shapes_compare_by_quotes() {
   in.candidate_stage_ahead = {1};
   in.include_lent_in_arena = true;
   in.pack_resident_weights_in_pool = true;
-  in.emit_hand_plan_json = false;
 
   PricingFactory fac{f, &hw, 0, 4096};
   in.build_prefill_pricing = fac.callback();
@@ -624,7 +621,6 @@ void test_bad_callbacks_refuse() {
   joint.candidate_stage_ahead = {1};
   joint.include_lent_in_arena = true;
   joint.pack_resident_weights_in_pool = true;
-  joint.emit_hand_plan_json = false;
   PricingFactory fac{f, &hw, 0, 4096};
   fac.fault = PricingFactory::Fault::thrown;
   fac.faulty = [](const HandPlanShape& s) { return s.pass_rows == 2048; };
@@ -655,7 +651,6 @@ void test_joint_failure_claims() {
   joint.build_fixed_host_pageable_mask = all_pinned;
   joint.candidate_pull_ahead = {1};
   joint.candidate_stage_ahead = {1};
-  joint.emit_hand_plan_json = false;
   PricingFactory every_shape{f, &hw, 0, 4096};
   every_shape.budgets = tiny;
   joint.build_prefill_pricing = every_shape.callback();
@@ -1022,7 +1017,6 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
     in.candidate_stage_ahead = {1};
     in.include_lent_in_arena = true;
     in.pack_resident_weights_in_pool = true;
-    in.emit_hand_plan_json = false;
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
@@ -1099,10 +1093,9 @@ void test_refused_manifests_no_walk_no_publish() {
     ResourceManifest m = pass_manifest(f, 0, 2048);
     m.refusal = "backend refused rows=2048: boom";
     ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact && r.walks_evaluated == 0 &&
-              !r.prefill_quote && r.plan_json.empty(),
+              !r.prefill_quote && r.walk_plan.keep.empty(),
           "refused with data: refused before any walk, and nothing is published");
     check(contains(r.error, "manifest refused: backend refused rows=2048: boom"),
           "refused with data: the reason is kept verbatim");
@@ -1116,10 +1109,9 @@ void test_refused_manifests_no_walk_no_publish() {
     in.budgets = generous();
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact && r.walks_evaluated == 0 &&
-              r.plan_json.empty(),
+              r.walk_plan.keep.empty(),
           "only-refusal empty: refused before any walk, and nothing is published");
     check(contains(r.error, "manifest refused: backend refused rows=2048: boom") &&
               !contains(r.error, "has no steps"),
@@ -1131,9 +1123,8 @@ void test_refused_manifests_no_walk_no_publish() {
     ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
     PricingFactory fac{f, &hw, 0, 2048};
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
-    check(!r.ok && fac.calls == 0 && r.walks_evaluated == 0 && r.plan_json.empty(),
+    check(!r.ok && fac.calls == 0 && r.walks_evaluated == 0 && r.walk_plan.keep.empty(),
           "refused with data and a pricing callback: the pricing is never asked and nothing walks");
   }
   {
@@ -1148,10 +1139,9 @@ void test_refused_manifests_no_walk_no_publish() {
     };
     ResidencySolverInput in = solver_input(f, hw, m, plan5000, generous());
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(fac.calls == 1 && !r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact &&
-              r.walks_evaluated == 0 && !r.prefill_quote && r.plan_json.empty(),
+              r.walks_evaluated == 0 && !r.prefill_quote && r.walk_plan.keep.empty(),
           "narrow-tail pricing refused: no walk, no quote, no published plan");
     check(contains(r.error, "prefill pricing") && contains(r.error, "pass 1 [4096, 5000)") &&
               contains(r.error, "manifest refused: backend refused the narrow tail rows=904"),
@@ -1231,9 +1221,8 @@ void test_joint_refused_shapes() {
         shape4096, shapes);
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
-    check(!r.ok && !r.exact && r.walks_evaluated == 0 && fac.calls == 0 && r.plan_json.empty(),
+    check(!r.ok && !r.exact && r.walks_evaluated == 0 && fac.calls == 0 && r.walk_plan.keep.empty(),
           "all refused: no pricing, no walk, no published plan");
     check(contains(r.error, "not a proof") && !contains(r.error, "no candidate shape fits budgets") &&
               contains(r.error, "shape 4096 refused empty"),

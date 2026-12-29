@@ -38,6 +38,7 @@
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/hand_plan_export.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/prefill_pricing.h"

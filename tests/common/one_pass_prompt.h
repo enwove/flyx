@@ -164,7 +164,6 @@ inline plan::ResidencySolverResult solve_one_pass(const OnePassPrompt& prompt) {
   using detail::Mask;
   plan::ResidencySolverInput in = prompt;
   in.price_move_in = true;
-  in.emit_hand_plan_json = false;
   if (!in.build_prefill_pricing) {
     in.build_prefill_pricing = [&](const plan::HandPlanShape& shape, const interfaces::ResourceManifest& m) {
       return price_as_one_pass(prompt, shape, m);

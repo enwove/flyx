@@ -36,7 +36,6 @@
 #include "core/plan/candidate_shapes.h"
 #include "core/plan/deeper_depth.h"
 #include "core/plan/hand_plan.h"
-#include "core/plan/hand_plan_export.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/move_in.h"
 #include "core/plan/pass_timing.h"
@@ -156,7 +155,7 @@ struct ResidencySolverInput {
   // When true (default), per-object row_result hold_between_uses (hold on GPU vs spill to host and re-pull) is a
   // solver decision variable competing for held VRAM alongside resident weights and shape.
   bool optimize_row_result_hold = true;
-  // Informational metadata stamped into the emitted HandPlan JSON.
+  // Informational metadata of the result's hand_plan.
   std::string plan_name = "solved-prefill";
   std::string model_name;
   // Mask passed to WalkOptions::stream_arena_kind_mask (~0u = all kinds).
@@ -167,8 +166,6 @@ struct ResidencySolverInput {
   uint64_t stage_ring_floor_bytes = 0;
   // Passed to WalkOptions::pack_resident_weights_in_pool (true when backend packs resident weights 256B-aligned).
   bool pack_resident_weights_in_pool = false;
-  // When false, skips building HandPlan rules / JSON text (UnifiedPlanner consumes walk_plan/walk_result directly).
-  bool emit_hand_plan_json = true;
   // Granule size passed to WalkOptions::held_granule_bytes (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
   // Optional: the work's passes under one solved shape (prefill_pricing.h), asked once per solved shape (input.shape
@@ -207,8 +204,7 @@ struct ResidencySolverResult {
   // that none was found, never that none fits.  False for an unlimited solve, and when the final candidate exactly
   // spends the budget with the traversal otherwise complete.
   bool budget_exhausted = false;
-  HandPlan hand_plan;
-  std::string plan_json;
+  HandPlan hand_plan;  // its name, model, shape and depths; no rules (export_hand_plan states walk_plan as a file)
   WalkPlan walk_plan;
   WalkResult walk_result;
   PassTiming timing;

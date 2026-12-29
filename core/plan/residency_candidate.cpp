@@ -370,7 +370,6 @@ class Candidate {
 
   void demote(WalkPlan* plan, size_t id) const {
     plan->host_pageable[id] = 1;
-    if (input_.emit_hand_plan_json) return;  // a plan file states no per-object tier
     if (plan->host_tier.empty()) plan->host_tier.assign(m_.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
     plan->host_tier[id] = int8_t(FLYX_RES_HOST_PAGEABLE);
   }
