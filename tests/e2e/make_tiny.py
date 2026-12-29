@@ -90,9 +90,14 @@ OUTPUTS = {
 def inputs_digest(group: str) -> str:
     """What a group's assets are made from (the module docstring)."""
     from importlib import metadata
+    from modulefinder import ModuleFinder
     h = hashlib.sha256()
-    files = [os.path.abspath(__file__), os.path.join(ROOT, "tests", "core", "render", "chat_cases.py")]
-    for sub in (("python", "reference"), ("python", "convert"), ("tests", "core", "render", "templates")):
+    # Follow this script's imports under python/reference without loading torch or hashing standalone models.
+    finder = ModuleFinder(path=[os.path.join(ROOT, "python", "reference")])
+    finder.run_script(os.path.abspath(__file__))
+    files = sorted(m.__file__ for m in finder.modules.values() if m.__file__)
+    files.append(os.path.join(ROOT, "tests", "core", "render", "chat_cases.py"))
+    for sub in (("python", "convert"), ("tests", "core", "render", "templates")):
         for d, dirs, names in os.walk(os.path.join(ROOT, *sub)):
             dirs[:] = sorted(x for x in dirs if x != "__pycache__")
             files += [os.path.join(d, n) for n in sorted(names)]

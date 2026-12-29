@@ -9,18 +9,37 @@ runs:
       id: fixtures
       shell: bash
       run: |
-        core=$(python tests/e2e/make_tiny.py --digest --group core)
+        groups=$(python tests/core/modelfile/make_gguf.py --cache-groups '~/flyx-build-cpu/assets/core')
         nemo=$(python tests/e2e/make_nemochonk.py --digest)
-        echo "core=$core" >> "$GITHUB_OUTPUT"
+        echo "groups=$groups" >> "$GITHUB_OUTPUT"
         echo "nemo=$nemo" >> "$GITHUB_OUTPUT"
 
-    - name: Cache core and GGUF fixtures
-      uses: actions/cache@v4
+    - uses: actions/cache@v4
       with:
-        path: ~/flyx-build-cpu/assets/core
-        key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}-${{ hashFiles('tests/core/modelfile/*.py', 'tests/requirements.txt') }}
-        restore-keys: |
-          fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).core.paths }}
+        key: fixtures-core-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).core.digest }}-${{ fromJSON(steps.fixtures.outputs.groups).core.tokenizer }}
+        restore-keys: fixtures-core-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).core.digest }}-
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).gemma4.paths }}
+        key: fixtures-gemma4-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.digest }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.tokenizer }}
+        restore-keys: fixtures-gemma4-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.digest }}-
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).gpt_oss.paths }}
+        key: fixtures-gpt_oss-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gpt_oss.digest }}
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).nemotron_h.paths }}
+        key: fixtures-nemotron_h-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).nemotron_h.digest }}
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).muse_glimmer.paths }}
+        key: fixtures-muse_glimmer-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).muse_glimmer.digest }}
 
     - name: Cache NemoChonk fixtures
       uses: actions/cache@v4

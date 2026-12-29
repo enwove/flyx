@@ -2,6 +2,7 @@
 """GGUF test fixtures, written with the upstream `gguf` package (a test dependency only).
 
     python tests/core/modelfile/make_gguf.py ASSET_DIR      (after tests/e2e/make_tiny.py)
+    python tests/core/modelfile/make_gguf.py --cache-groups ASSET_DIR
 
 * the tiny models of make_tiny.py as GGUF files, laid out as llama.cpp's
   converter lays Qwen3.5 out (norm weights 1 + w, a head's gate rows after its
@@ -34,6 +35,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import subprocess
 import sys
 
 import gguf
@@ -746,6 +748,28 @@ def dflash2_ggufs(out: Path):
                         pattern=[i % 2 == 0 for i in range(sliding)])
 
 
+def cache_groups(out):
+    """Partition the shared asset directory for actions/cache, using the generators' own stamp digests."""
+    # Use the CLI so make_tiny can skip importing torch. Include children only: archiving their parent would
+    # pick up every model even with the exclusions below.
+    core = subprocess.check_output([sys.executable, ROOT / "tests/e2e/make_tiny.py", "--digest", "--group", "core"],
+                                   text=True).strip()
+    core_paths = [f"{out}/*"]
+    groups = {}
+    for model in (tiny_gemma4, tiny_gpt_oss, tiny_nemotron_h, tiny_muse_glimmer):
+        name = model.__name__.removeprefix("tiny_")
+        paths = [f"{out}/*{name}*"]
+        if model is tiny_muse_glimmer:
+            paths.append(f"{out}/peft_muse_*")
+        groups[name] = {"digest": model.made_from(), "paths": "\n".join(paths)}
+        core_paths.extend("!" + path for path in paths)
+    groups["core"] = {"digest": core, "paths": "\n".join(core_paths)}
+    # A change to just a tokenizer can still restore the model by its digest.
+    groups["core"]["tokenizer"] = tekken_tokenizer.made_from()
+    groups["gemma4"]["tokenizer"] = gemma4_tokenizer.made_from()
+    return groups
+
+
 def main(out):
     out = Path(out)
     export(out / "tiny.flyx", out / "hf_target", out / "tiny_gguf.gguf")
@@ -812,4 +836,9 @@ def main(out):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--cache-groups":
+        print(json.dumps(cache_groups(sys.argv[2]), separators=(",", ":")))
+    elif len(sys.argv) == 2 and sys.argv[1] != "--cache-groups":
+        main(sys.argv[1])
+    else:
+        sys.exit("usage: make_gguf.py [--cache-groups] ASSET_DIR")
