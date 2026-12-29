@@ -185,8 +185,5 @@ with tempfile.TemporaryDirectory() as tmp:
     check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096
           and json.loads(r.stdout)["ctx_wanted"] == 16777216,
           "a missing training length uses the hardware budget up to the supported limit", r.stderr[:200])
-    r = flyx("bench", MODEL, "--backend", "cpu_ref", "--strict", "-n", "8", "--json")
-    check(r.returncode == 2 and "unknown option --strict" in r.stderr,
-          "bench rejects the retired elastic loading switch", (r.returncode, r.stderr[:200]))
 
 sys.exit(finish("bench_prompts_test"))

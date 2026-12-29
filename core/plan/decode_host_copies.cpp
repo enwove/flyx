@@ -233,8 +233,7 @@ bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k
     if (d.resident(id)) ++residents;
     else if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
   }
-  const int64_t slots =
-      std::min<int64_t>(residents - residents * bounds->fixed_percent / 100, bounds->most_slots);
+  const int64_t slots = std::min<int64_t>(residents, bounds->most_slots);
   return residents < int64_t(experts->second.size()) && slots >= int64_t(top_k);
 }
 

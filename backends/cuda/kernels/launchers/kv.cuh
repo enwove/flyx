@@ -63,15 +63,13 @@ struct KvRef {
   // The low-bit copy strata attention reads (null: none): every position's K and V rotated by the
   // normalized Walsh-Hadamard transform and quantized uniformly to `bits` bits per position and head, `words` 32-bit
   // words of codes each, laid out as StrataLayout says, and its (lo, step) in binary16
-  // ([cap][nkv]; the codes chosen on that grid): a code c stands for lo + (c + 1/2) step.
+  // ([cap][nkv]; the codes chosen on that grid, from the head's smallest to its largest value): a code c stands for
+  // lo + (c + 1/2) step.
   uint32_t* kq = nullptr;
   uint32_t* vq = nullptr;
   __half2* kqs = nullptr;
   __half2* vqs = nullptr;
   int bits = 0, words = 0;
-  // The copy's grid: 0 from the head's smallest to its largest value; 1 a step fitted to a normal distribution of
-  // the head's mean and deviation (the rotated values are near one), the codes clamped at its ends.
-  int grid = 0;
   // Pairs of positions in host memory strata attention re-read lately, kept on the device (null:
   // none): per KV head 2^hot_bits slots, a pair q in slot hot_slot(q); a slot's tag the pair it holds (-1: none), its
   // bytes [K, V][2 positions][row_bytes(1, hd, fmt)] (FP8/NVFP4 scaled caches and pageable layers), hot_claim the

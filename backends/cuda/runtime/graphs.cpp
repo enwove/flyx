@@ -433,7 +433,7 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     // A copy in host memory through the copy ring, a chunk of the scan's splits at a time: past the first chunk
     // another scan and another copy of the positions written since its DMA; each chunk's stage kernel where no DMA
     // copies it (stage_dma=0); and, staged ahead, each chunk's two branches between the stage stream and the
-    // attention's (its DMA's to its scan, its scan's to the next DMA into its buffer).  Its DMA's copy nodes, from
+    // attention's (its DMA's to its scan, its scan's to the next DMA into its positions).  Its DMA's copy nodes, from
     // host memory, take nothing (graph_size: host_copy).
     const size_t hosted = size_t(std::clamp(s.copy_host, 0, std::max(0, s.copies)));
     const size_t chunks = size_t(std::max(1, s.copy_chunks_cap));

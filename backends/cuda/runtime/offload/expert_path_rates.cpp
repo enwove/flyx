@@ -230,48 +230,31 @@ double measure_cpu_path(const uint8_t* plane, size_t plane_bytes, int threads, C
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
-// Fast (< 5 ms) multi-row L2-resident CPU compute ceiling probe in GFLOP/s for NVFP4 cold-expert kernels.
-// Keeps a small 64-row weight slice hot in L2 cache while sweeping 8 activation rows per weight row so the
+// Fast (< 5 ms) multi-row L2-resident CPU compute ceiling probe in GFLOP/s for the q8 rounds' NVFP4 cold-expert
+// kernel.  Keeps a small 64-row weight slice hot in L2 cache while sweeping 8 activation rows per weight row so the
 // measurement isolates pure SIMD dot compute throughput (not DDR5 bandwidth) for multi-row roofline pricing.
-double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int dtype, int K) {
-  if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
+double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int K) {
   constexpr size_t kSliceRows = 64;
   constexpr int kBatch = 8;
   constexpr size_t kWorkItems = 4096;
   const size_t p_row = size_t(K) / 2, s_row = size_t(K) / 16;
   const uint8_t* payload = plane;
   const uint8_t* scales = plane + kSliceRows * p_row;
-  std::vector<float> xs(size_t(kBatch) * K, 1.f);
-  for (int b = 0; b < kBatch; ++b) {
-    for (size_t k = 0; k < size_t(K); ++k) xs[size_t(b) * K + k] = 0.5f + 0.05f * float((b + k) & 7u);
-  }
   const size_t q8_stride = K / 32;
-  std::vector<ColdQ8> xqs;
-  if (dtype == FLYX_DT_GGML_NVFP4) {
-    xqs.resize(size_t(kBatch) * q8_stride);
-    for (int b = 0; b < kBatch; ++b) {
-      prepare_cold_q8(xs.data() + size_t(b) * K, xqs.data() + size_t(b) * q8_stride, K, isa);
-    }
+  std::vector<float> x(K);
+  std::vector<ColdQ8> xqs(size_t(kBatch) * q8_stride);
+  for (int b = 0; b < kBatch; ++b) {
+    for (size_t k = 0; k < size_t(K); ++k) x[k] = 0.5f + 0.05f * float((b + k) & 7u);
+    prepare_cold_q8(x.data(), xqs.data() + size_t(b) * q8_stride, K, isa);
   }
   std::atomic<float> sink{0};
   const double s = best_pass(threads, kWorkItems, [&](size_t first, size_t last) {
-    thread_local std::vector<uint8_t> tmp;
-    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(K))
-      tmp.resize(cold_split_scratch_bytes(K));
     float sum = 0.f;
     for (size_t it = first; it < last; ++it) {
       const size_t r = it & (kSliceRows - 1);
-      const uint8_t* pw = payload + r * p_row;
-      const uint8_t* sw = scales + r * s_row;
-      if (dtype == FLYX_DT_GGML_NVFP4) {
-        for (int b = 0; b < kBatch; ++b) {
-          sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, pw, sw, xqs.data() + size_t(b) * q8_stride, K, isa);
-        }
-      } else {
-        for (int b = 0; b < kBatch; ++b) {
-          sum += cold_split_f32_dot(dtype, pw, sw, xs.data() + size_t(b) * K, K, tmp.data(), isa);
-        }
-      }
+      for (int b = 0; b < kBatch; ++b)
+        sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row,
+                                 xqs.data() + size_t(b) * q8_stride, K, isa);
     }
     sink.store(sum, std::memory_order_relaxed);
   });
@@ -279,32 +262,21 @@ double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int d
   return s > 0 ? total_flops / s / 1e9 : 0;
 }
 
-// The hybrid's actual NVFP4 gate|up dot over split planes: float32 vector SIMD (cold_split_f32_dot) for FLYX_DT_NVFP4,
-// and int8 ColdQ8 SIMD (cold_split_q8_dot on prepare_cold_q8 inputs) for FLYX_DT_GGML_NVFP4 (q8 rounds).
-double measure_exact(const uint8_t* plane, size_t plane_bytes, int threads, CpuIsa isa, int dtype, int K) {
-  if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
+// The hybrid's actual NVFP4 gate|up dot over split planes: int8 ColdQ8 SIMD (cold_split_q8_dot on prepare_cold_q8
+// inputs; q8 rounds).
+double measure_exact(const uint8_t* plane, size_t plane_bytes, int threads, CpuIsa isa, int K) {
   const size_t p_row = size_t(K) / 2, s_row = size_t(K) / 16, row = p_row + s_row,
                rows = plane_bytes / row;
   const uint8_t* payload = plane;
   const uint8_t* scales = plane + rows * p_row;
   const std::vector<float> x(K, 1.f);
-  std::vector<ColdQ8> xq;
-  if (dtype == FLYX_DT_GGML_NVFP4) {
-    xq.resize(K / 32);
-    prepare_cold_q8(x.data(), xq.data(), K, isa);
-  }
+  std::vector<ColdQ8> xq(K / 32);
+  prepare_cold_q8(x.data(), xq.data(), K, isa);
   std::atomic<float> sink{0};
   const double s = best_pass(threads, rows, [&](size_t first, size_t last) {
-    thread_local std::vector<uint8_t> tmp;
-    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(K))
-      tmp.resize(cold_split_scratch_bytes(K));
     float sum = 0;
-    for (size_t r = first; r < last; ++r) {
-      if (dtype == FLYX_DT_GGML_NVFP4)
-        sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row, xq.data(), K, isa);
-      else
-        sum += cold_split_f32_dot(dtype, payload + r * p_row, scales + r * s_row, x.data(), K, tmp.data(), isa);
-    }
+    for (size_t r = first; r < last; ++r)
+      sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, payload + r * p_row, scales + r * s_row, xq.data(), K, isa);
     sink.store(sum, std::memory_order_relaxed);
   });
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
@@ -446,7 +418,7 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the v7 rates cache depends on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
+// What the rates cache depends on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
 std::string path_rates_machine(const BackendOptions& o, int K) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
@@ -482,10 +454,9 @@ std::optional<bool> query_can_map_host_memory() {
 bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
   if (!can_map.has_value()) return false;
   const bool mapped_expected = *can_map;
-  // The removed GPU-order CPU rate (`cpu_gpu`) stays 0 and is not required; both q8 and vec hybrid rates are measured
-  // and required so the planner prices either round mode consistently.
-  return r.link > 0 && r.cpu_ggml > 0 && r.exact_vec > 0 && r.exact_q8 > 0 && r.exact_vec_gflops > 0 &&
-         r.exact_q8_gflops > 0 && (!mapped_expected || r.link_mapped > 0);
+  // The GPU-order CPU rate (`cpu_gpu`) is 0 and not required.
+  return r.link > 0 && r.cpu_ggml > 0 && r.exact_q8 > 0 && r.exact_q8_gflops > 0 &&
+         (!mapped_expected || r.link_mapped > 0);
 }
 
 PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
@@ -527,10 +498,8 @@ PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
     r.cpu_gpu = 0;
   });
   safe_probe([&] {
-    r.exact_vec = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4, K);
-    r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4, K);
-    r.exact_vec_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4, K);
-    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4, K);
+    r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), K);
+    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), K);
   });
   safe_probe([&] { r.link_mapped = measure_link_mapped(); });
   if (complete) *complete = rates_complete_for(r, can_map);
@@ -657,7 +626,7 @@ Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** s
   return cached_kernel_rates(o, dense_cpu_mlp_threads(o), "mlp2", measure_dense_cpu_mlp_rates, source);
 }
 
-static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
+static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 1, "nvfp4_decode_for's rounds (expert_path.cpp)");
 
 // Whether every target MoE block's experts are gateless (up, relu^2, down); skips draft-only MTP MoE blocks
 // identically to nvfp4_expert_file (Gate 4: loading a drafter must not change target prefill arithmetic).
@@ -701,8 +670,7 @@ static bool bf16_expert_file(const flyx_model_desc& d, bool packed_blocks) {
 
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why) {
   if (why) why->clear();
-  // moe_vec (FLYX_MOE_VEC) names the vector rounds as moe_nvfp4_rounds=vec does.
-  const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
+  const bool rounds_given = o->nvfp4_rounds_given;
   const bool file = nvfp4_expert_file(d);
   const bool dense_q4k = !file && dense_q4k_file(d, o->packed_blocks);
   const bool bf16_experts = !file && bf16_expert_file(d, o->packed_blocks);
@@ -710,9 +678,9 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   // FP4 inputs for a down whose K ends inside a 128-value stage: gateless experts' (Nemotron-3-Nano's 1,856) keep the
   // output close to exact inputs'; Gemma 4 26B-A4B's (704, GELU) moved it twice as far and gained 4% (numerics.md).
   o->kernels.moe_a4_half = file && gateless_experts(d);
-  const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? nvfp4_rounds_of(o->kernels) : -1,
+  const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? o->kernels.moe_nvfp4_rounds : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1);
-  if (!o->kernels.moe_vec) o->kernels.moe_nvfp4_rounds = c.rounds;
+  o->kernels.moe_nvfp4_rounds = c.rounds;
   const bool exact = c.exact_situ || (!o->moe_situ_given && (dense_q4k || bf16_experts));
   o->kernels.moe_situ = exact ? kSituExact : kSituFast;
   if (!why) return;
@@ -723,16 +691,14 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
     }
     return;
   }
-  const char* rounds[] = {"mma", "vec", "q8"};
   // q8exact: the auto bundle on an NVFP4 expert file (q8 rounds, exact SiTU). Unlike the old q8x it carries no
   // placement-invariance promise: the CPU path uses its own arithmetic (Gate 4: KL close, not bits).
   const bool q8exact =
       c.rounds == kNvfp4RoundsQ8 && c.exact_situ && nvfp4_expert_file(d, o->packed_blocks);
   *why = std::string(q8exact ? "q8exact" : "not q8exact") +
-         " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + rounds[std::clamp(c.rounds, 0, 2)] +
+         " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + (c.rounds == kNvfp4RoundsQ8 ? "q8" : "mma") +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
-         (o->moe_situ_given ? " (given)" : "") + ", expert_cpu_order=ggml (the GPU order was removed)" +
-         (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
+         (o->moe_situ_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
 }
 
 void resolve_expert_path(BackendOptions* o, std::string* why) {

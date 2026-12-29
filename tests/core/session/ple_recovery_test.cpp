@@ -100,15 +100,7 @@ void queued_failure() {
 }
 
 void budget_boundaries() {
-  constexpr uint64_t gib = 1ull << 30, mib = 1ull << 20;
-  for (uint64_t total : {8 * gib, 80 * gib}) {
-    const uint64_t weights = total / 2;
-    const uint64_t required = weights + std::max(384 * mib, total / 40) + cuda::min_runtime(weights) + 8192 * 131072ull;
-    check(cuda::ple_fits_gpu(required, total, weights, 131072, 8192), "GPU fits weights, both reserves and full K/V");
-    check(!cuda::ple_fits_gpu(required - 1, total, weights, 131072, 8192), "one byte short falls back");
-  }
-  check(!cuda::ple_fits_gpu(UINT64_MAX, UINT64_MAX, 1, UINT64_MAX, 2), "oversized K/V does not wrap");
-
+  constexpr uint64_t mib = 1ull << 20;
   // Off the GPU: a whole table on the host only where it fits the host room and the pinned memory the plan's pinned
   // pages leave.  The owner's 16 GB card and 32 GB desktop with Qwen4-35B-A3B UD-IQ4_XS: an 11.52 GB table, 6.63 GB of
   // pinned expert pages, Windows' page-locked budget 15.92 GB less its reserve; 12.4 GB of host room left.

@@ -20,7 +20,7 @@ size_t aligned(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 struct Image {
   ExpertCacheHead* head = nullptr;
   int32_t *slot_expert = nullptr, *expert_slot = nullptr;
-  uint32_t *slot_used = nullptr, *expert_bonus = nullptr;
+  uint32_t* slot_used = nullptr;
   uint8_t** slot_base = nullptr;
   size_t bytes = 0;
 };
@@ -38,7 +38,6 @@ Image image_of(uint8_t* base, int experts) {
   take(im.slot_expert, E);
   take(im.expert_slot, E);
   take(im.slot_used, E);
-  take(im.expert_bonus, E);
   take(im.slot_base, E);
   im.bytes = at;
   return im;
@@ -59,13 +58,13 @@ bool swappable(const ExpertLayer& el) {
 }
 
 // Whether decode rounds read this matrix's experts (inputs of K) through the layer's group tables (moe_layer): the
-// blocks' rounds on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's but the vector kernels', and bf16 rows' rounds.  Any
-// other round reads each group at its own address (paged_groups), where a cached layer's experts are not.
+// blocks' rounds on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's, and bf16 rows' rounds.  Any other round reads each
+// group at its own address (paged_groups), where a cached layer's experts are not.
 bool rounds_read_tables(const ExpertMat& w, int K, bool biased, const Launch& round) {
   if (w.bf16_rows()) return true;
   if (!w.packed()) {
-    const int kind = w.q ? moe_nvfp4_rounds_kind(round, 1) : kNvfp4RoundsVec;
-    return kind == kNvfp4RoundsQ8 ? K % 32 == 0 : kind == kNvfp4RoundsMma && !biased && K % 64 == 0;
+    if (!w.q) return false;
+    return moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8 ? K % 32 == 0 : !biased && K % 64 == 0;
   }
   if (w.blk.mxfp8) return false;
   return w.blk.bf16 ? w.blk.dtype == FLYX_DT_GGML_MXFP4 : w.blk.q8;
@@ -96,15 +95,9 @@ int64_t most_slots(const flyx_bmodel* m, const ExpertCacheState& c, const Expert
   return std::min<int64_t>(INT32_MAX, (int64_t(m->opt.expert_cache_mb) << 20) / cached_layers / int64_t(l.tables.bytes));
 }
 
-// The slots the options leave a layer with `residents` experts on the device: all of them but expert_cache_static's
-// part, the hottest, which keeps its place, within most_slots.
-int64_t slots_left(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, int64_t residents) {
-  return std::min(residents - residents * m->opt.expert_cache_static / 100, most_slots(m, c, l));
-}
-
-// Whether the options leave a layer top-k slots at the most residents it can have (all of its experts but one).
+// Whether expert_cache_mb leaves a layer top-k slots at the most residents it can have (all of its experts but one).
 bool slots_can_serve(const flyx_bmodel* m, const ExpertCacheState& c, const ExpertCacheLayer& l, const ExpertLayer& el) {
-  return slots_left(m, c, l, int64_t(el.n_experts) - 1) >= std::max(1, el.top_k);
+  return std::min(int64_t(el.n_experts) - 1, most_slots(m, c, l)) >= std::max(1, el.top_k);
 }
 
 }  // namespace
@@ -142,7 +135,6 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
     l.tables.slot_used = im.slot_used;
     l.tables.slot_base = im.slot_base;
     l.tables.expert_slot = im.expert_slot;
-    l.tables.expert_bonus = im.expert_bonus;
     l.tables.copies = reinterpret_cast<int32_t*>(list);
     l.tables.copy = reinterpret_cast<ExpertCacheCopy*>(list + aligned(sizeof(int32_t)));
     list += copy_list_bytes(el.n_experts);
@@ -177,7 +169,7 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     cold &= alone || (rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes));
     if (resident[size_t(e)]) order.push_back(e);
   }
-  const int64_t slots = slots_left(m, c, l, int64_t(order.size()));
+  const int64_t slots = std::min(int64_t(order.size()), most_slots(m, c, l));
   if (!cold || int(order.size()) >= E || slots < std::max(1, el.top_k) || !layer_takes_cache(m, el)) {
     *im.head = {};  // (no order to keep: the next plan with a cache starts from the prompt's routes)
     return false;
@@ -217,12 +209,6 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     im.slot_expert[e] = -1;
     im.slot_used[e] = 0;
     im.slot_base[e] = nullptr;
-    im.expert_bonus[e] = 0;
-  }
-  if (prior && m->opt.expert_cache_prior > 0) {
-    const double top = *std::max_element(el.prior_scores.begin(), el.prior_scores.end());
-    for (int e = 0; top > 0 && e < E; ++e)
-      im.expert_bonus[e] = uint32_t(double(m->opt.expert_cache_prior) * el.prior_scores[size_t(e)] / top);
   }
   for (int s = 0; s < int(slots); ++s) {
     const int e = order[order.size() - size_t(slots) + size_t(s)];  // hottest first
@@ -382,7 +368,7 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
     const ExpertLayer& el = st.expert_layers[li];
     if (!l.tables.head || !layer_takes_cache(m, el) || !slots_can_serve(m, c, l, el)) continue;
     if (*n < capacity)
-      out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), m->opt.expert_cache_static, l.live ? 1 : 0};
+      out[*n] = {el.physical_layer, int32_t(most_slots(m, c, l)), l.live ? 1 : 0};
     ++*n;
   }
 }

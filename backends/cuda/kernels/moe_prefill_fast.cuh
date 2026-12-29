@@ -18,7 +18,7 @@ namespace flyx::cuda {
 // 1.5 bmax / 6) inside e4m3, and a value is reconstructed as code * scale / gs.
 inline constexpr float kNvfp4RowRange46 = 6.f * 256.f;
 // Bytes of a `terms`-term plane buffer: codes [terms][rows][K/2], scales [terms][rows][K/16], each plane group at a
-// 256-byte boundary, then inv [rows] = 1 / gs.  moe_a4_bytes(rows, K) is terms == kMoeA4Terms.
+// 256-byte boundary, then inv [rows] = 1 / gs.
 inline size_t moe_a4_fast_bytes(int rows, int K, int terms) {
   const size_t codes = size_t(terms) * rows * (K / 2), scales = size_t(terms) * rows * (K / 16);
   return (codes + 255) / 256 * 256 + (scales + 255) / 256 * 256 + size_t(rows) * sizeof(float);

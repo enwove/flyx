@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +16,6 @@
 #include <string_view>
 #include <vector>
 
-#include "backends/common/snapshot_format.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
@@ -1343,8 +1341,7 @@ void check_expert_load_reads(const Engine& e, const std::string& what) {
                             std::to_string(r.untaken_bytes) + " bytes, never taken)");
 }
 
-// Pack experts at publish (the only packer; the retired expert_pack option is unknown) and compare the tokens of the
-// core's reads with the mapping's.
+// Pack experts at publish and compare the tokens of the core's reads with the mapping's.
 void test_expert_publish(const std::string& dir) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
@@ -1363,16 +1360,6 @@ void test_expert_publish(const std::string& dir) {
       greedy = fresh_generate(e, make_text_req(prompt, 24, false));
       sampled = fresh_generate(e, make_text_req(prompt, 24, true));
       require(!greedy.empty() && !sampled.empty(), stem + ": both requests generated tokens");
-    }
-    {
-      Engine e;
-      EngineOptions opt;
-      opt.backend = "cuda";
-      opt.backend_options = "expert_profile=0,expert_pack=publish";
-      opt.max_ctx = 128;
-      std::string err;
-      require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("unknown option") != std::string::npos,
-              stem + ": the retired expert_pack option is unknown: " + err);
     }
     // ABI 114: the core's reads of the file (EngineOptions::load_reads = 1, every range from the disk) kept from the
     // open that deferred the experts to the publish that packs them, the open's and the packing's reads one record:
@@ -2334,18 +2321,18 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   }
   {
     auto rounded = opt, exact = opt;
-    rounded.backend_options += ",qsa_host=1,qsa_host_store=sym4,index_prec=fp32";
+    rounded.backend_options += ",qsa_host=1,qsa_host_store=q4_0,index_prec=fp32";
     exact.backend_options += ",qsa_host=1,qsa_host_store=exact,index_prec=fp32";
     rounded.kv_method = exact.kv_method = "exact";
     const std::string fixture = dir + "/qwen4_qsa_snapshot.gguf";
-    Engine emulated, unrounded;
-    load_or_throw(emulated, fixture, rounded, "QSA snapshot: emulated rounding");
+    Engine packed, unrounded;
+    load_or_throw(packed, fixture, rounded, "QSA snapshot: packed host store");
     load_or_throw(unrounded, fixture, exact, "QSA snapshot: exact host store");
-    Session from(&emulated), to(&unrounded);
+    Session from(&packed), to(&unrounded);
     std::string err;
     require(from.init(&err) && to.init(&err), err);
-    run_generate(emulated, from, make_text_req(prompt, 1, false));
-    const auto* api = emulated.api();
+    run_generate(packed, from, make_text_req(prompt, 1, false));
+    const auto* api = packed.api();
     const int at = api->checkpoint(from.seq(), 0);
     uint64_t bytes = 0;
     require(at > 0 && api->snapshot_bytes(from.seq(), 0, 0, &bytes) == 0, api->last_error());
@@ -2354,25 +2341,17 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     const flyx_host_pieces pieces{&data, 1, 0, std::max<uint64_t>(4096, bytes)};
     require(api->snapshot_save(from.seq(), 0, 0, &pieces, bytes) == at, api->last_error());
     check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
-          "an exact hosted QSA sequence refuses a snapshot from an emulated rounded store");
+          "an exact hosted QSA sequence refuses a snapshot from a packed store");
 
-    Session same(&emulated);
+    Session same(&packed);
     require(same.init(&err) && api->snapshot_load(same.seq(), &pieces, bytes, 0) == at,
-            "the sym4 snapshot loads with the same exact window");
+            "the q4_0 snapshot loads with the same exact window");
     Engine wide_window;
     load_or_throw(wide_window, dir + "/qwen4_qsa_window24.gguf", rounded, "QSA: 24-position exact window");
     Session destination(&wide_window);
     require(destination.init(&err), err);
     check(api->snapshot_load(destination.seq(), &pieces, bytes, 0) < 0,
-          "sym4 snapshots with exact windows of 8 and 24 are incompatible");
-
-    // f9098dec used the same binary16 payload for sym4 and exact. Its layout hash for this fixture omitted
-    // both store tags. The final mix records the position to which exact attention applied.
-    uint64_t legacy = 0x4a3fdddb731445d6ull;
-    flyx::backends::fnv1a64_mix(&legacy, (0x5357ull << 48) | uint64_t(at));
-    std::memcpy(blob.data() + offsetof(flyx::backends::SnapshotHeader, layout), &legacy, sizeof legacy);
-    check(api->snapshot_load(to.seq(), &pieces, bytes, 0) < 0,
-          "an exact hosted QSA sequence refuses an untagged legacy sym4 snapshot");
+          "q4_0 snapshots with exact windows of 8 and 24 are incompatible");
 
     const flyx_seq_layout at_sink{12, INT32_MAX, FLYX_KV_READ_ALL};
     auto host_at_sink = [&](const char* options) {
@@ -2380,7 +2359,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
       sizing.max_ctx = at_sink.max_ctx;
       sizing.options = options;
       flyx_bmodel* model = nullptr;
-      require(api->open(&emulated.model().desc(), &sizing, &model) == 0, api->last_error());
+      require(api->open(&packed.model().desc(), &sizing, &model) == 0, api->last_error());
       const std::unique_ptr<flyx_bmodel, decltype(api->close)> cleanup(model, api->close);
       flyx_seq_size size{};
       require(api->seq_size(model, &at_sink, &size) == 0, api->last_error());
@@ -2971,8 +2950,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
 
   // Hosted-QSA prefill in passes of more than 16 rows (R=17, 24) past (keep + 1) * group - 1 on a model with Q8-input
   // attn_output (qwen4_35b_q8.gguf) and qsa_stage=0 (and qsa_stage=1).  Must not throw from kQsaCacheTile=8 tiling,
-  // must match fusion=0 (with hc_wide16=0 so HC stream dtype matches unfused), and with default hc_wide16 must match
-  // qsa_host=0 bit-for-bit.
+  // must match fusion=0 on float32 streams (hc_wide16=0), and on bf16 ones (the default) must match qsa_host=0
+  // bit-for-bit.
   if (fused) {
     const std::string q8_model = dir + "/qwen4_35b_q8.gguf";
     for (int stage_flag : {0, 1}) {
@@ -3772,18 +3751,18 @@ std::vector<int32_t> byte_prompt(int n, int first, int step) { return seeded_pro
 
 // Gate 2 on a hyper-connection's Q8_0 GEMMs (numerics.md F): one prompt pass of 700 rows on the tiny Qwen4 of HC rank
 // 256 with every matrix as Q8_0 blocks (qwen4_hc256_q8: hc_layer's prefill kernels, pass_up) gives its last row's
-// logits bit for bit with fusion=0, on float32 streams (hc_wide16=0: the bf16 streams are a fused pass's alone).  Under
-// i8_row=2 the per-row INT8 GEMM takes every Q8_0 GEMM's float32 rows (the file's are narrower than the default's
-// rule), which fusion=0's GEMMs read.
+// logits bit for bit with fusion=0, on bf16 streams and on float32 ones (hc_wide16=0).  By default the per-row INT8
+// GEMM takes the hyper-connection's own projections on bf16 streams alone; under i8_row=2 every Q8_0 GEMM's float32
+// rows (the file's are narrower than the default's rule), which fusion=0's GEMMs read.
 void test_hc_q8_fusion(const std::string& dir) {
   const std::vector<int32_t> prompt = byte_prompt(700, 3, 7);
-  auto last_logits = [&](bool fused) {
+  auto last_logits = [&](bool fused, const std::string& how) {
     EngineOptions opt = base_opts("cuda", fused);
     opt.max_ctx = 1024;
     opt.prefill_chunk = 1024;
-    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + "i8_row=2,hc_wide16=0";
+    opt.backend_options += std::string(opt.backend_options.empty() ? "" : ",") + how;
     Engine e;
-    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, std::string("qwen4_hc256_q8") + (fused ? "" : ", fusion=0"));
+    load_or_throw(e, dir + "/qwen4_hc256_q8.gguf", opt, "qwen4_hc256_q8, " + how + (fused ? "" : ", fusion=0"));
     require(e.prefill_chunk() == 1024, "the pass of 700 rows is one");
     Session s(&e);
     std::string err;
@@ -3797,16 +3776,19 @@ void test_hc_q8_fusion(const std::string& dir) {
     require(e.api()->logits(s.seq(), 0, z.data()) == 0, e.api()->last_error());
     return z;
   };
-  const auto want = last_logits(false), got = last_logits(true);
-  size_t differ = 0;
-  for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
-  check(differ == 0, "qwen4_hc256_q8: a pass of 700 rows, the last row's logits fusion=0's bits (" +
-                         std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+  for (const std::string how : {"i8_row=1,hc_wide16=1", "i8_row=2,hc_wide16=1", "i8_row=1,hc_wide16=0",
+                                "i8_row=2,hc_wide16=0"}) {
+    const auto want = last_logits(false, how), got = last_logits(true, how);
+    size_t differ = 0;
+    for (size_t i = 0; i < want.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
+    check(differ == 0, "qwen4_hc256_q8, " + how + ": a pass of 700 rows, the last row's logits fusion=0's bits (" +
+                           std::to_string(differ) + " of " + std::to_string(want.size()) + " differ)");
+  }
 }
 
-// Class K on a hyper-connection's per-row INT8 GEMMs (numerics.md K): on the same file and bf16 streams (the fused
-// pass's, hc_layer's per-row INT8 down and up projections of rank 256 by default), a prompt's last row gets the same
-// logits bit for bit whichever passes of more than 16 rows prefill it: one pass of 700 rows, 32 then 668, 384 then
+// Class K on a hyper-connection's per-row INT8 GEMMs (numerics.md K): on the same file and bf16 streams
+// (hc_layer's per-row INT8 down and up projections of rank 256 by default), a prompt's last row gets the same logits
+// bit for bit whichever passes of more than 16 rows prefill it: one pass of 700 rows, 32 then 668, 384 then
 // 316, 672 then 28.  The last of these is the one whose own kernels make the last row's logits (a first pass's rows
 // reach them through the attention and the delta nets' states alone), on a scratch of 1,152 bytes a row with no room
 // for a projection's W in per-row form.  Under i8_row=2 too.
@@ -4343,7 +4325,7 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
 // - CUDA hosted QSA NVFP4: qsa_host=0 vs qsa_host=1 (auto, exact, small window, spill slots=2) vs qsa_stage=1 give
 //   bit-identical tokens across 300 decode rounds, byte-for-byte identical cross-placement snapshots (full + delta),
 //   checkpoint restore, rewind, chunk-split invariance (32 vs 64), wide=1 rounds, decode workspace release, and
-//   explicit refusal of non-exact qsa_host_store (q4_0, k8v4, sym4, nvfp4).
+//   explicit refusal of non-exact qsa_host_store (q4_0, k8v4).
 void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fused) {
   auto trace_logits = [&](const std::string& path, const std::string& be, bool is_fused, int kv,
                           const std::vector<int32_t>& prompt, const std::string& extra_opt = "") {
@@ -4451,7 +4433,7 @@ void test_qsa_nvfp4(const std::string& dir, const std::string& backend, bool fus
 
   // Explicit refusal of non-exact qsa_host_store under --kv nvfp4.
   const std::string moe = dir + "/qwen4_moe.gguf";
-  for (const char* bad_store : {"q4_0", "k8v4", "sym4", "nvfp4"}) {
+  for (const char* bad_store : {"q4_0", "k8v4"}) {
     EngineOptions eo = base_opts("cuda", fused);
     eo.kv = FLYX_KV_NVFP4;
     eo.max_ctx = 512;

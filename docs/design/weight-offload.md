@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 152. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 153. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -491,10 +491,10 @@ the host budget and the prompt passes see what they see without it.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one
 size, when the GPU reads every expert it keeps off the device in place in pinned memory, when its rounds read the
-experts through the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels, `BF16`
-rows; not with `moe_tables=0`), when it has at least as many slots as a row routes to, and when no adapter is on its
-experts. Every GEMM of such a layer reads that table, a wide lookup round's too (`GroupedMoe::wide`), since no address
-an expert had when the layout was bound is still its own. Other layers run as [routed experts](#routed-experts) do.
+experts through the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4, `BF16` rows; not with
+`moe_tables=0`), when it has at least as many slots as a row routes to, and when no adapter is on its experts. Every
+GEMM of such a layer reads that table, a wide lookup round's too (`GroupedMoe::wide`), since no address an expert had
+when the layout was bound is still its own. Other layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the layer's
 slots, gives each missing one the slot whose expert was routed to longest ago, never one the round itself needs, and
@@ -513,8 +513,8 @@ go in two parts, the gate|up planes first, so that the gate|up GEMM and its acti
 copy, and the down GEMM waits for those. Both are nodes of the round's captured graph, whose addresses do not
 change; the room kept for the round graphs counts them, and the branches a latent block's copies add (the plan's to
 them, their first part's to the gate|up GEMM, theirs to the next block's) and their second launch, for every MoE
-block whose layer some layout may give the cache (its options leave it the slots), whatever the bound layout leaves its cold
-experts to, also in a graph counted before a layout gave its layer one (at load, say).
+block whose layer some layout may give the cache (`expert_cache_mb` leaves it the slots), whatever the bound layout
+leaves its cold experts to, also in a graph counted before a layout gave its layer one (at load, say).
 Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host memory. Rounds of one
 session or of several at once, and prompt passes, follow one another on the GPU while a cache is live.
 
@@ -533,12 +533,12 @@ copies the experts it names back in.
 
 **The plan.** With the cache on, the planner gives each of these layers the same part of its experts, within the
 bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
-(`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` and `expert_cache_static` leave each;
-before, every layer whose experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the
-fixed split, and so does one whose cold experts the pinned budget does not hold; the others share the rest. An expert
-on the device alone does not count against its layer whatever host tier the load gave it: it has no host copy, and
-takes a pinned place when it leaves. The layout keeps the experts the device holds, so a new reply waits for no copies
-but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
+(`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` leaves each; before, every layer whose
+experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the fixed split, and so does one
+whose cold experts the pinned budget does not hold; the others share the rest. An expert on the device alone does not
+count against its layer whatever host tier the load gave it: it has no host copy, and takes a pinned place when it
+leaves. The layout keeps the experts the device holds, so a new reply waits for no copies but of those the prompt passes
+overwrote. The first layout takes the hottest experts of the prompt's routes,
 of the learned decode expert profile (the `expert_profile` backend option,
 [server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
 reply's first rounds give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every
@@ -548,8 +548,9 @@ a cache: their rounds bring in what they route to. The round prices the load see
 model's priors say which experts its slots will hold: priced on the layout's residents alone, a drafter's wider rounds
 would cost more than plain ones and never run, and the clock corrects only rounds that run.
 
-The backend options `expert_cache_mb`, `expert_cache_static` and `expert_cache_prior`
-([server options](../server.md#execution-fusion-and-profiling)) size the cache and its policy.
+The backend option `expert_cache_mb` ([server options](../server.md#execution-fusion-and-profiling)) bounds the
+experts rounds may replace, over all layers; by default every resident expert with a pinned host copy is a slot. Of a
+layer with more such residents than slots, the hottest keep their places.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts`
 prints the share of the routed experts found on the GPU, those copied and those read in place; with `-v` for each
 prompt too.
@@ -567,12 +568,9 @@ read from host memory). The replies' tokens are the same.
 | gpt-oss-20b MXFP4 (4) | 10 of 32 | 61.3% / 75.9% | 29.8 / 46.8 |
 | Gemma 4 26B-A4B UD-Q4_K_XL (4) | 23 of 128 | 37.3% / 71.0% | 38.6 / 61.5 |
 
-On Gemma 4 26B-A4B, `expert_cache_static=50` (the hottest half of each layer's residents never replaced) found 66.5%
-of the routed experts on the device and decoded 56.6 tok/s; `expert_cache_prior=32` found 71.0% at 61.4 tok/s. So every
-resident is a slot (`expert_cache_static=0`) and the prior has no weight (`expert_cache_prior=0`). A round copied 0.42,
-0.96 and 2.3 experts a layer on the three models.
+A round copied 0.42, 0.96 and 2.3 experts a layer on the three models.
 
-The defaults rest on that table. The cache changes the split as well as the misses: without it the layout gives its
+The default rests on that table. The cache changes the split as well as the misses: without it the layout gives its
 hot layers more of their experts, with it every layer takes an equal share (**The plan**, above); `expert_cache_mb=0`
 turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
 its default, is in [benchmarks §7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).

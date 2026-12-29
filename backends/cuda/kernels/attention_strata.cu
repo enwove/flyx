@@ -7,7 +7,6 @@
 // query heads of a KV head (strata_select), and replaces their contributions with the K/V cache's own values, FP8,
 // NVFP4 or binary16 wherever the cache is (strata_correct: StrataFlux's equation 8).  A row's result depends on its own query
 // and position only, so it is the same bits alone or among a round's rows (rule 4).
-#include <algorithm>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -25,277 +24,24 @@
 namespace flyx::cuda {
 namespace {
 
-// x (n vectors of HD floats in shared memory) <- H x / sqrt(HD), H Sylvester's Hadamard matrix.  Every butterfly
-// adds and subtracts the same operands whatever the block's size, so the scan and the correction rotate a query to
-// the same bits (and attn_prep's rotation, one vector by HD threads, does the same arithmetic).
+// x (HD floats in shared memory) <- H x / sqrt(HD), H Sylvester's Hadamard matrix.  Every butterfly adds and
+// subtracts the same operands whatever the block's size (attn_prep's rotation, one vector by HD threads, does the same
+// arithmetic).
 template <int HD>
-__device__ void fwht(float* x, int n) {
+__device__ void fwht(float* x) {
   for (int len = 1; len < HD; len <<= 1) {
     __syncthreads();
-    for (int i = threadIdx.x; i < n * HD / 2; i += blockDim.x) {
-      const int v = i / (HD / 2), k = i % (HD / 2);
+    for (int k = threadIdx.x; k < HD / 2; k += blockDim.x) {
       const int lo = (k / len) * 2 * len + (k % len);
-      float* p = x + v * HD;
-      const float a = p[lo], b = p[lo + len];
-      p[lo] = a + b;
-      p[lo + len] = a - b;
+      const float a = x[lo], b = x[lo + len];
+      x[lo] = a + b;
+      x[lo + len] = a - b;
     }
   }
   __syncthreads();
   const float s = rsqrtf(float(HD));
-  for (int i = threadIdx.x; i < n * HD; i += blockDim.x) x[i] *= s;
+  for (int i = threadIdx.x; i < HD; i += blockDim.x) x[i] *= s;
   __syncthreads();
-}
-
-// The copy's codes (KvRef::kq) as StrataLayout lays them out. 1 + c / 2^BITS for the code at bit
-// `at` of a word, exactly, without a conversion (int to float runs at an eighth of the rate of a multiply-add on
-// sm_120): the code moved to the top of a float's mantissa.
-template <int BITS>
-__device__ __forceinline__ float code_mant(uint32_t w, int at) {
-  constexpr int TOP = 23 - BITS;
-  const uint32_t x = (at <= TOP ? (w << (TOP - at)) : (w >> (at - TOP))) & (((1u << BITS) - 1u) << TOP);
-  return __uint_as_float(0x3f800000u | x);
-}
-
-template <int BITS>
-__device__ __forceinline__ float code_at(uint32_t w, int at) {
-  return float((w >> at) & ((1u << BITS) - 1u));
-}
-
-// The scan: grid (rows, nkv, splits), block 128 (4 warps; warp w the 32-key tiles t with t % 4 == w, as the grouped
-// kernel).  Partials as k_attention_gqa writes them; and for each pair of positions (2i, 2i + 1) and query head, the
-// log of the pair's exp-scores, binary16, [rows][nh][lse_stride].
-// The 24-word hosted 256d three-bit layout stores the shared codes in bits 15 and 31 of the private words.
-// Each residual scalar has one bit in three private words. The refinement and float32 scans read it by dimension.
-template <bool Key>
-__device__ __forceinline__ uint32_t compact3_code(const uint32_t* tile, int pos, int d) {
-  constexpr StrataLayout L(256, 3);
-  if (d < 240) {
-    int index, shift;
-    if constexpr (Key) L.k_code(pos, d, &index, &shift);
-    else L.v_code(pos, d, &index, &shift);
-    return (tile[index] >> shift) & 7u;
-  }
-  const int group = Key ? ((d >> 1) & 3) : (d & 7);
-  const int first = Key ? 6 * group + 3 * ((d >> 3) - 30) : 3 * group;
-  const int shift = 15 + 16 * (Key ? d & 1 : (d >> 3) & 1);
-  uint32_t code = 0;
-#pragma unroll
-  for (int i = 0; i < 3; ++i) {
-    const int at = Key ? L.k_index(pos, first + i) : L.v_index(pos, first + i);
-    code |= ((tile[at] >> shift) & 1u) << i;
-  }
-  return code;
-}
-
-template <int HD, int BITS, bool Compact = false>
-__global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q, KvRef kv, int nh, int nkv,
-                                                     float scale, const DevParams* P, float* __restrict__ part,
-                                                     int slots, __half* __restrict__ lse, int lse_stride,
-                                                     RelStrata rel = {}, int first_split = 0, int total_splits = 0) {
-  pdl_trigger();
-  // G = nh / nkv query heads a KV head at run time (the measurement scan: one kernel a head dim and copy), up to GM
-  // (strata_supported's); every loop over them unrolled to GM with the heads past G skipped, so a head's arithmetic
-  // and order are those of a kernel compiled for its G.
-  constexpr int GM = HD == 128 ? 16 : (HD == 256 ? 8 : 4);
-  const int G = nh / nkv;
-  constexpr int DPL = HD / 32, VB = 4;
-  constexpr StrataLayout SL(HD, BITS);
-  constexpr int W = SL.kwords();
-  constexpr uint32_t FULL = 0xffffffffu;
-  __shared__ __align__(16) float Qs[GM][HD];
-  __shared__ float s_qsum[GM];
-  __shared__ float s_m[4][GM], s_l[4][GM];
-  __shared__ float s_acc[4][GM][HD];
-  // A grid of some of the splits (a chunk of a copy in host memory, StrataChunks): split `first_split` its first.
-  const int r = blockIdx.x, kvh = blockIdx.y, split = int(blockIdx.z) + first_split;
-  const int splits = total_splits ? total_splits : int(gridDim.z);
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int total = P->position + r + 1;
-  int ks, ke;
-  attn_split_range(total, split, splits, &ks, &ke);
-  for (int i = threadIdx.x; i < G * HD; i += blockDim.x) {
-    const int g = i / HD, d = i - g * HD;
-    Qs[g][d] = q[(size_t(r) * nh + kvh * G + g) * HD + d];
-  }
-  fwht<HD>(&Qs[0][0], G);
-  if (threadIdx.x < G) {
-    float s = 0.f;
-    for (int d = 0; d < HD; ++d) s += Qs[threadIdx.x][d];
-    s_qsum[threadIdx.x] = s;
-  }
-  __syncthreads();
-  float acc[GM][DPL], m[GM], lp[GM];
-#pragma unroll
-  for (int g = 0; g < GM; ++g) {
-    m[g] = -INFINITY;
-    lp[g] = 0.f;
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) acc[g][e] = 0.f;
-  }
-  const size_t words = size_t(kv.words);
-  if (ks < ke) {
-    const int t0 = ks >> 5, t1 = (ke - 1) >> 5;
-    for (int t = t0 + ((warp - t0) & 3); t <= t1; t += 4) {
-      const int j = (t << 5) + lane;
-      const int kn = min(32, ke - (t << 5));
-      float sc[GM];
-      if (j < ke) {
-        const uint32_t* kw = kv.kq + strata_words_at(j, kvh, nkv, int(words));
-        const float2 sl = __half22float2(kv.kqs[size_t(j) * nkv + kvh]);
-        uint32_t wv[W];
-#pragma unroll
-        for (int c = 0; c < W; ++c) wv[c] = !Compact || c < 24 ? __ldg(kw + SL.k_index(j & 15, c)) : 0;
-        // dim d's word among the position's and its code's bit
-        auto kcode = [&](int d) {
-          if constexpr (Compact) if (d >= 240) return code_mant<3>(compact3_code<true>(kw, j & 15, d), 0);
-          int w = 0, s = 0;
-          SL.k_at((d >> 1) & 3, d >> 3, &w, &s);
-          return code_mant<BITS>(wv[w], (d & 1) * 16 + s * BITS);
-        };
-        float dot[GM];
-#pragma unroll
-        for (int g = 0; g < GM; ++g) dot[g] = 0.f;
-#pragma unroll
-        for (int d = 0; d < HD; d += 4) {  // four codes against a float4 of each query (one shared load, not four)
-          const float c0 = kcode(d), c1 = kcode(d + 1), c2 = kcode(d + 2), c3 = kcode(d + 3);
-#pragma unroll
-          for (int g = 0; g < GM; ++g) {
-            if (g >= G) break;
-            const float4 a = *reinterpret_cast<const float4*>(&Qs[g][d]);
-            float s = dot[g];
-            s = __fmaf_rn(a.x, c0, s);
-            s = __fmaf_rn(a.y, c1, s);
-            s = __fmaf_rn(a.z, c2, s);
-            dot[g] = __fmaf_rn(a.w, c3, s);
-          }
-        }
-        // dot = q.(1 + c / 2^BITS): the key lo + (c + 1/2) step is a (1 + c / 2^BITS) + b, a = 2^BITS step.
-        const float a = __fmul_rn(sl.y, float(1 << BITS)), b = __fsub_rn(__fmaf_rn(0.5f, sl.y, sl.x), a);
-        const int dist = P->position + r - j;
-#pragma unroll
-        for (int g = 0; g < GM; ++g) {
-          if (g >= G) break;
-          float s = __fmul_rn(__fmaf_rn(a, dot[g], __fmul_rn(b, s_qsum[g])), scale);
-          if (rel.btab && dist >= 0 && dist < rel.extent)
-            s = __fadd_rn(s, __ldg(rel.btab + (size_t(r) * nh + kvh * G + g) * rel.extent + dist));
-          sc[g] = s;
-        }
-      } else {
-#pragma unroll
-        for (int g = 0; g < GM; ++g) sc[g] = -INFINITY;
-      }
-      // The pair's log-sum-exp per query head, from its even lane.
-      if (lse) {
-#pragma unroll
-        for (int g = 0; g < GM; ++g) {
-          if (g >= G) break;
-          const float o = __shfl_xor_sync(FULL, sc[g], 1);
-          if (!(lane & 1) && j < ke) {
-            const float mx = fmaxf(sc[g], o);
-            const float v = mx == -INFINITY ? -INFINITY : mx + __logf(__expf(sc[g] - mx) + __expf(o - mx));
-            lse[(size_t(r) * nh + kvh * G + g) * lse_stride + (j >> 1)] = __float2half_rn(v);
-          }
-        }
-      }
-      float pj[GM];
-#pragma unroll
-      for (int g = 0; g < GM; ++g) {
-        if (g >= G) break;
-        float mt = sc[g];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(FULL, mt, o));
-        const float mn = fmaxf(m[g], mt);
-        const float corr = mn == m[g] ? 1.f : __expf(m[g] - mn);
-        pj[g] = j < ke ? __expf(sc[g] - mn) : 0.f;
-        lp[g] = __fmaf_rn(lp[g], corr, pj[g]);
-#pragma unroll
-        for (int e = 0; e < DPL; ++e) acc[g][e] = __fmul_rn(acc[g][e], corr);
-        m[g] = mn;
-      }
-      for (int k0 = 0; k0 < kn; k0 += VB) {
-        uint32_t vc[VB][DPL];  // the words of the lane's dims, and their codes' bits
-        int vat[DPL];
-        float2 vs[VB];
-#pragma unroll
-        for (int b = 0; b < VB; ++b) {
-          const int key = (t << 5) + min(k0 + b, kn - 1);
-          const uint32_t* vw = kv.vq + strata_words_at(key, kvh, nkv, int(words));
-#pragma unroll
-          for (int e = 0; e < DPL; ++e) {
-            int index = 0;
-            SL.v_code(key & 15, lane * DPL + e, &index, &vat[e]);
-            if constexpr (Compact) {
-              vc[b][e] = compact3_code<false>(vw, key & 15, lane * DPL + e);
-              vat[e] = 0;
-            } else vc[b][e] = __ldg(vw + index);
-          }
-          vs[b] = __half22float2(kv.vqs[size_t(key) * nkv + kvh]);
-        }
-#pragma unroll
-        for (int b = 0; b < VB; ++b) {
-          if (k0 + b >= kn) break;  // uniform across the warp
-          float vf[DPL];
-          const float va_ = __fmul_rn(vs[b].y, float(1 << BITS)), vb_ = __fsub_rn(__fmaf_rn(0.5f, vs[b].y, vs[b].x), va_);
-#pragma unroll
-          for (int e = 0; e < DPL; ++e) vf[e] = __fmaf_rn(va_, code_mant<BITS>(vc[b][e], vat[e]), vb_);
-#pragma unroll
-          for (int g = 0; g < GM; ++g) {
-            if (g >= G) break;
-            const float p = __shfl_sync(FULL, pj[g], k0 + b);
-#pragma unroll
-            for (int e = 0; e < DPL; ++e) acc[g][e] = __fmaf_rn(p, vf[e], acc[g][e]);
-          }
-        }
-      }
-    }
-  }
-  // The warps' partial sums in order, as the grouped kernel.
-#pragma unroll
-  for (int g = 0; g < GM; ++g) {
-    if (g >= G) break;
-    float l = lp[g];
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(FULL, l, o);
-    if (lane == 0) {
-      s_m[warp][g] = m[g];
-      s_l[warp][g] = l;
-    }
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) s_acc[warp][g][lane * DPL + e] = acc[g][e];
-  }
-  __syncthreads();
-  __shared__ float s_f[4][GM], s_M[GM], s_L[GM];
-  if (threadIdx.x < G) {
-    const int g = threadIdx.x;
-    float M = -INFINITY;
-    for (int w = 0; w < 4; ++w) M = fmaxf(M, s_m[w][g]);
-    float L = 0.f;
-    for (int w = 0; w < 4; ++w) {
-      float f = 0.f;
-      if (M != -INFINITY) {
-        f = __expf(s_m[w][g] - M);
-        L += s_l[w][g] * f;
-      }
-      s_f[w][g] = f;
-    }
-    s_M[g] = M;
-    s_L[g] = L;
-  }
-  __syncthreads();
-  for (int idx = threadIdx.x; idx < G * HD; idx += blockDim.x) {
-    const int g = idx / HD, d = idx - g * HD;
-    const float M = s_M[g];
-    float A = 0.f;
-    if (M != -INFINITY)
-      for (int w = 0; w < 4; ++w) A += s_acc[w][g][d] * s_f[w][g];
-    float* pr = part + ((size_t(r) * nh + kvh * G + g) * slots + split) * (HD + 2);
-    if (d == 0) {
-      pr[0] = M;
-      pr[1] = s_L[g];
-    }
-    pr[2 + d] = A;
-  }
 }
 
 // The rows' query vectors in the copy's basis (fwht), once for the scan and the corrections: grid (rows, nh), block HD.
@@ -305,19 +51,20 @@ __global__ void __launch_bounds__(HD) k_strata_rotate_q(const float* __restrict_
   __shared__ float x[HD];
   const size_t at = (size_t(blockIdx.x) * gridDim.y + blockIdx.y) * HD;
   x[threadIdx.x] = q[at + threadIdx.x];
-  fwht<HD>(x, 1);
+  fwht<HD>(x);
   qr[at + threadIdx.x] = x[threadIdx.x];
 }
 
-// The scan on tensor cores: a warp takes one row, one KV head and one key split on its own, the KV
-// head's query heads in the columns of mma.m16n8k16 (S^T = K Q^T, O^T += V^T P^T, as attention_rows_mma), and loads
-// and decodes the copy's codes for its own fragments (StrataLayout: every load one 128-byte line), with no tile shared
-// through shared memory and no barrier.  The codes go into the MMAs as they lie, the grids' steps and bases applied in
-// float32 outside them: K as 1024 + c 2^(bits sp) (FoldSlots), its query scaled by 2^-(bits sp), the scores
-// step (S - 1024 sum q) + base sum q; V as its exact codes, p times the key's step into the MMA, p times its base a
-// column's sum.  A tile's scores are taken one tile ahead of its softmax, so that their MMAs run while the softmax
-// before them waits on its own chain (FlashAttention-3's overlap within a warp).  A row's result depends on its own
-// query and position only (rule 4).  Also each pair of positions' log-sum-exp per query head.
+// The scan: a warp takes one row, one KV head and one key split on its own, the KV head's query heads in the columns of
+// mma.m16n8k16 (S^T = K Q^T, O^T += V^T P^T, as attention_rows_mma), and loads and decodes the copy's codes for its own
+// fragments (StrataLayout: every load one 128-byte line), with no tile shared through shared memory and no barrier.
+// The codes go into the MMAs as they lie, the grids' steps and bases applied in float32 outside them: K as 1024 + c
+// 2^(bits sp) (FoldSlots), its query scaled by 2^-(bits sp), the scores step (S - 1024 sum q) + base sum q; V as its
+// exact codes, p times the key's step into the MMA, p times its base a column's sum.  A tile's scores are taken one
+// tile ahead of its softmax, so that their MMAs run while the softmax before them waits on its own chain
+// (FlashAttention-3's overlap within a warp).  A row's result depends on its own query and position only (rule 4).
+// Partials as k_attention_gqa writes them; and for each pair of positions (2i, 2i + 1) and query head, the log of the
+// pair's exp-scores, binary16, [rows][nh][lse_stride].
 constexpr int kScanTile = 32;
 constexpr int kScanQueryTop = 14;  // a query vector scaled so that its largest |value| is below 2^14
 constexpr int kScanPTop = 14;      // p times a V step into the MMAs times 2^k, below 2^14 (k chosen a tile)
@@ -956,10 +703,9 @@ template <int HD, int BITS, bool Compact = false>
 __global__ void __launch_bounds__(32)
     k_strata_scan_mma(const float* qr, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
                                 float* __restrict__ part, __half* __restrict__ lse, int lse_stride,
-                                int first_split = 0, int total_splits = 0, RelStrata rel = {}) {
+                                int first_split, int splits, RelStrata rel) {
   pdl_trigger();
   const int split = (int(gridDim.z) - 1 - int(blockIdx.z)) + first_split;
-  const int splits = total_splits ? total_splits : int(gridDim.z);
   const int G = nh / nkv;
   const int kvh = int(blockIdx.y);
   const int lane = int(threadIdx.x), t = lane & 3;
@@ -1031,7 +777,7 @@ template <int HD, int BITS, int W, bool Compact = false>
 __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
     k_strata_scan_mma_cta(const float* qr, KvRef kv, int nh, int nkv, int rows, float scale, const DevParams* P,
                              float* __restrict__ part, __half* __restrict__ lse, int lse_stride,
-                             int first_split = 0, int total_splits = 0, RelStrata rel = {}) {
+                             int first_split, int splits, RelStrata rel) {
   pdl_trigger();
   constexpr StrataLayout L(HD, BITS);
   constexpr int KS = HD / 16, SUB = kScanTile / 16;
@@ -1049,7 +795,6 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
   __shared__ __align__(16) uint2 s_bq[W][BQ_SMEM][32];
 
   const int split = (int(gridDim.z) - 1 - int(blockIdx.z)) + first_split;
-  const int splits = total_splits ? total_splits : int(gridDim.z);
   const int G = nh / nkv;
   const int kvh = int(blockIdx.y);
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
@@ -1467,7 +1212,7 @@ __device__ __forceinline__ int find_cand_chunk(const int* s_off, int chunks, int
 // Direct (true when chunks == 1: writes directly to sel and sel_n, skipping k_strata_select).
 template <int PER, bool Direct>
 __global__ void __launch_bounds__(kSelPartThreads, 2)
-    k_strata_select_part(const float* part, int nh, int nkv, int G, int hd, int slots, int used_cap, const __half* lse,
+    k_strata_select_part(const float* part, int nh, int nkv, int G, int hd, int slots, const __half* lse,
                          int lse_stride, uint32_t* out_key, int* out_idx, int* out_n, int sel_stride,
                          const DevParams* P, StrataSel how, RelStrata rel = {}) {
   pdl_trigger();
@@ -1500,7 +1245,7 @@ __global__ void __launch_bounds__(kSelPartThreads, 2)
     if (tid == 0) out_n[rc] = 0;
     return;
   }
-  const int used = attn_split_used(total, used_cap);
+  const int used = attn_split_used(total, slots);
   const int warp = tid >> 5, lane = tid & 31;
   if (warp < G) {  // 1 warp per query head (kSelPartThreads / 32 = 16 >= G)
     const float* pr = part + (size_t(r) * nh + kvh * G + warp) * slots * (hd + 2);
@@ -2108,7 +1853,7 @@ template <int HD, int G, kv_storage::KvFormat FMT>
 __global__ void __launch_bounds__(32 * kDeltaWarps, delta_min_blocks(HD, G))
     k_strata_delta(const float* __restrict__ q, const float* __restrict__ qr, KvRef kv, int nh, int nkv, float scale,
                    const DevParams* P, const DevParams* P_hot,
-                   const float* __restrict__ part, int slots, int used_cap, const int* __restrict__ sel,
+                   const float* __restrict__ part, int slots, const int* __restrict__ sel,
                    int sel_stride, const int* __restrict__ sel_n, float* __restrict__ delta, RelStrata rel = {},
                    PageBounce pb = {}, StrataRefine rf = {}) {
   pdl_trigger();
@@ -2133,7 +1878,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, delta_min_blocks(HD, G))
   __shared__ float s_M[G], s_dl[NW][G];
   const int r = blockIdx.x, kvh = blockIdx.y, slice = blockIdx.z, slices = gridDim.z;
   const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
-  const int total = P->position + r + 1, used = attn_split_used(total, used_cap);
+  const int total = P->position + r + 1, used = attn_split_used(total, slots);
 
   // Warp-parallel M-only reduction across splits (0 __expf, bit-identical to head_mass's M).
   for (int g = warp; g < G; g += NW) {
@@ -2449,7 +2194,7 @@ __global__ void __launch_bounds__(32 * kDeltaWarps, delta_min_blocks(HD, G))
 // into registers.  The loads overlap; the operations and their order are the bits'.
 template <int HD>
 __global__ void __launch_bounds__(HD)
-    k_strata_finish(int nh, int nkv, const DevParams* P, const float* __restrict__ part, int slots, int used_cap,
+    k_strata_finish(int nh, int nkv, const DevParams* P, const float* __restrict__ part, int slots,
                     const float* __restrict__ delta, int slices, const float* gate, int ld_gate, Out out, int ld_out,
                     int from, RelStrata rel = {}) {
   constexpr int kStaged = 128, kFinishAhead = 32;
@@ -2462,7 +2207,7 @@ __global__ void __launch_bounds__(HD)
   __shared__ float s_L;
   const int r = blockIdx.x, h = blockIdx.y, G = nh / nkv, kvh = h / G, g = h - kvh * G, d = threadIdx.x;
   if (P->position + r < from) return;  // exact attention's row
-  const int total = P->position + r + 1, used = attn_split_used(total, used_cap);
+  const int total = P->position + r + 1, used = attn_split_used(total, slots);
   const size_t slice_floats = size_t(G) * (2 * HD + 1);
   const float* dr = delta + (size_t(r) * nkv + kvh) * slices * slice_floats + size_t(g) * (2 * HD + 1);
   const float* pr = part + (size_t(r) * nh + h) * slots * (HD + 2);
@@ -2535,7 +2280,7 @@ __global__ void __launch_bounds__(HD)
     }
   }
   sA[d] = A;
-  fwht<HD>(sA, 1);  // back from the rotated basis (also synchronizes s_L before the divide)
+  fwht<HD>(sA);  // back from the rotated basis (also synchronizes s_L before the divide)
   float o = s_L > 0.f ? (sA[d] + f) / s_L : 0.f;
   if (gate) o *= sigm(gate[size_t(r) * ld_gate + h * HD + d]);
   put(out, size_t(r) * ld_out + h * HD + d, size_t(r) * nh * HD + h * HD + d, o);
@@ -2577,17 +2322,9 @@ void launch_strata_rotate_q(int hd, const float* q, float* qr, int rows, int nh,
 
 // G-independent scan launch (instantiated only per unique (HD, BITS, Compact), decoupled from the 17 (HD, G) pairs).
 template <int HD, int BITS, bool Compact = false>
-void launch_strata_scan_range_impl(const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G,
-                                   int rows, float scale, const DevParams* P, float* partial, int slots,
-                                   cudaStream_t st, bool cores, RelStrata rel, bool cta2, int first_split, int count,
-                                   int total_splits) {
-  if constexpr (FLYX_TUNE_CANDIDATES) {  // option strata_scan=cores, which a release build refuses
-    if (cores) {
-      k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, count), 128, 0, st>>>(
-          q, kv, nh, nkv, scale, P, partial, slots, sc.lse, sc.lse_stride, rel, first_split, total_splits);
-      return;
-    }
-  }
+void launch_strata_scan_range_impl(const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G, int rows,
+                                   float scale, const DevParams* P, float* partial, cudaStream_t st, RelStrata rel,
+                                   bool cta2, int first_split, int count, int splits) {
   const int total_warps = (rows * G + 7) / 8;
   // The CTA-packed scan stages each tile once for its warps' columns (rows x query heads, 8 a warp): the same
   // per-column arithmetic, key order and partials as a warp each.  2 bits: the head dims the models have (128,
@@ -2599,7 +2336,7 @@ void launch_strata_scan_range_impl(const float* q, const KvRef& kv, const Strata
         prefer_shared_scan_mma_cta<HD, BITS, W, Compact>();
         const int bx = (total_warps + W - 1) / W;
         k_strata_scan_mma_cta<HD, BITS, W, Compact><<<dim3(bx, nkv, count), 32 * W, 0, st>>>(
-            sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, total_splits, rel);
+            sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, splits, rel);
       };
       if (total_warps == 2) run_packed(std::integral_constant<int, 2>{});
       else if (total_warps == 3 || total_warps % 3 == 0) run_packed(std::integral_constant<int, 3>{});
@@ -2608,57 +2345,57 @@ void launch_strata_scan_range_impl(const float* q, const KvRef& kv, const Strata
     }
   }
   k_strata_scan_mma<HD, BITS, Compact><<<dim3(total_warps, nkv, count), 32, 0, st>>>(
-      sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, total_splits, rel);
+      sc.qr, kv, nh, nkv, rows, scale, P, partial, sc.lse, sc.lse_stride, first_split, splits, rel);
 }
 
 template <int HD>
-void launch_strata_scan_hd(const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G, int rows,
-                           float scale, const DevParams* P, float* partial, int slots, cudaStream_t st, bool cores,
-                           RelStrata rel, bool cta2, int first_split, int count, int total_splits) {
+void launch_strata_scan_hd(const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G, int rows, float scale,
+                           const DevParams* P, float* partial, cudaStream_t st, RelStrata rel, bool cta2,
+                           int first_split, int count, int splits) {
   switch (kv.bits) {
     case 2:
-      launch_strata_scan_range_impl<HD, 2>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                           first_split, count, total_splits);
+      launch_strata_scan_range_impl<HD, 2>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                           count, splits);
       return;
     case 3:
       if constexpr (HD == 256) {
         if (kv.words == 24) {
-          launch_strata_scan_range_impl<HD, 3, true>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores,
-                                                     rel, cta2, first_split, count, total_splits);
+          launch_strata_scan_range_impl<HD, 3, true>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2,
+                                                     first_split, count, splits);
           return;
         }
       }
-      launch_strata_scan_range_impl<HD, 3>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                           first_split, count, total_splits);
+      launch_strata_scan_range_impl<HD, 3>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                           count, splits);
       return;
     case 4:
-      launch_strata_scan_range_impl<HD, 4>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                           first_split, count, total_splits);
+      launch_strata_scan_range_impl<HD, 4>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                           count, splits);
       return;
   }
 }
 
-void launch_strata_scan_range(int hd, const float* q, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G,
-                              int rows, float scale, const DevParams* P, float* partial, int slots, cudaStream_t st,
-                              bool cores, RelStrata rel, bool cta2, int first_split, int count, int total_splits) {
+void launch_strata_scan_range(int hd, const KvRef& kv, const StrataScratch& sc, int nh, int nkv, int G, int rows,
+                              float scale, const DevParams* P, float* partial, cudaStream_t st, RelStrata rel,
+                              bool cta2, int first_split, int count, int splits) {
   switch (hd) {
 #if FLYX_TUNE_CANDIDATES
     case 32:
-      launch_strata_scan_hd<32>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                first_split, count, total_splits);
+      launch_strata_scan_hd<32>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                count, splits);
       return;
     case 64:
-      launch_strata_scan_hd<64>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                first_split, count, total_splits);
+      launch_strata_scan_hd<64>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                count, splits);
       return;
 #endif
     case 128:
-      launch_strata_scan_hd<128>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                 first_split, count, total_splits);
+      launch_strata_scan_hd<128>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                 count, splits);
       return;
     case 256:
-      launch_strata_scan_hd<256>(q, kv, sc, nh, nkv, G, rows, scale, P, partial, slots, st, cores, rel, cta2,
-                                 first_split, count, total_splits);
+      launch_strata_scan_hd<256>(kv, sc, nh, nkv, G, rows, scale, P, partial, st, rel, cta2, first_split,
+                                 count, splits);
       return;
   }
 }
@@ -2666,25 +2403,25 @@ void launch_strata_scan_range(int hd, const float* q, const KvRef& kv, const Str
 template <int HD, int G>
 void launch_strata_delta_pair(const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows,
                               float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
-                              int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
+                              cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
   const dim3 dg(rows, nkv, sc.slices);
   switch (kv.format()) {
     case kv_storage::KvFormat::nvfp4:
       prefer_shared_delta<HD, G, kv_storage::KvFormat::nvfp4>();
       k_strata_delta<HD, G, kv_storage::KvFormat::nvfp4><<<dg, 32 * kDeltaWarps, 0, st>>>(
-          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
           rel, pb, rf);
       return;
     case kv_storage::KvFormat::fp8:
       prefer_shared_delta<HD, G, kv_storage::KvFormat::fp8>();
       k_strata_delta<HD, G, kv_storage::KvFormat::fp8><<<dg, 32 * kDeltaWarps, 0, st>>>(
-          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
           rel, pb, rf);
       return;
     default:
       prefer_shared_delta<HD, G, kv_storage::KvFormat::binary16>();
       k_strata_delta<HD, G, kv_storage::KvFormat::binary16><<<dg, 32 * kDeltaWarps, 0, st>>>(
-          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, splits, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
+          q, sc.qr, kv, nh, nkv, scale, P, P_hot, partial, slots, sc.sel, sc.sel_stride, sc.sel_n, sc.delta,
           rel, pb, rf);
       return;
   }
@@ -2692,10 +2429,10 @@ void launch_strata_delta_pair(const float* q, KvRef kv, const StrataScratch& sc,
 
 void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataScratch& sc, int nh, int nkv, int rows,
                          float scale, const DevParams* P, const DevParams* P_hot, const float* partial, int slots,
-                         int splits, cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
+                         cudaStream_t st, RelStrata rel, PageBounce pb, StrataRefine rf) {
 #define FLYX_STRATA_DELTA(HD_, G_)                                                                                \
   if (hd == HD_ && g == G_) {                                                                                     \
-    launch_strata_delta_pair<HD_, G_>(q, kv, sc, nh, nkv, rows, scale, P, P_hot, partial, slots, splits, st, rel, \
+    launch_strata_delta_pair<HD_, G_>(q, kv, sc, nh, nkv, rows, scale, P, P_hot, partial, slots, st, rel,         \
                                       pb, rf);                                                                    \
     return;                                                                                                       \
   }
@@ -2712,45 +2449,45 @@ void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataSc
 
 template <bool Direct>
 void launch_strata_select_part(int max_pairs_per_chunk, const float* part, int nh, int nkv, int G, int hd, int slots,
-                               int splits, const __half* lse, int lse_stride, uint32_t* out_key, int* out_idx,
+                               const __half* lse, int lse_stride, uint32_t* out_key, int* out_idx,
                                int* out_n, int sel_stride, int rows, int chunks, const DevParams* P, StrataSel how,
                                RelStrata rel, cudaStream_t st) {
   const dim3 grid(rows, nkv, Direct ? 1 : chunks);
   if (max_pairs_per_chunk <= 4 * kSelPartThreads) {
     k_strata_select_part<4, Direct><<<grid, kSelPartThreads, 0, st>>>(
-        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+        part, nh, nkv, G, hd, slots, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
   } else if (max_pairs_per_chunk <= 8 * kSelPartThreads) {
     k_strata_select_part<8, Direct><<<grid, kSelPartThreads, 0, st>>>(
-        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+        part, nh, nkv, G, hd, slots, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
   } else if (max_pairs_per_chunk <= 16 * kSelPartThreads) {
     k_strata_select_part<16, Direct><<<grid, kSelPartThreads, 0, st>>>(
-        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+        part, nh, nkv, G, hd, slots, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
   } else {
     k_strata_select_part<32, Direct><<<grid, kSelPartThreads, 0, st>>>(
-        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+        part, nh, nkv, G, hd, slots, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
   }
 }
 
 void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P, const float* partial, int slots,
-                          int splits, const float* delta, int slices, const float* gate, int ld_gate, Out o, int ld_out,
+                          const float* delta, int slices, const float* gate, int ld_gate, Out o, int ld_out,
                           int from, RelStrata rel, cudaStream_t st) {
   switch (hd) {
 #if FLYX_TUNE_CANDIDATES
     case 32:
-      k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
+      k_strata_finish<32><<<dim3(rows, nh), 32, 0, st>>>(nh, nkv, P, partial, slots, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
       return;
     case 64:
-      k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices, gate,
+      k_strata_finish<64><<<dim3(rows, nh), 64, 0, st>>>(nh, nkv, P, partial, slots, delta, slices, gate,
                                                          ld_gate, o, ld_out, from, rel);
       return;
 #endif
     case 128:
-      k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices,
+      k_strata_finish<128><<<dim3(rows, nh), 128, 0, st>>>(nh, nkv, P, partial, slots, delta, slices,
                                                            gate, ld_gate, o, ld_out, from, rel);
       return;
     case 256:
-      k_strata_finish<256><<<dim3(rows, nh), 256, 0, st>>>(nh, nkv, P, partial, slots, splits, delta, slices,
+      k_strata_finish<256><<<dim3(rows, nh), 256, 0, st>>>(nh, nkv, P, partial, slots, delta, slices,
                                                            gate, ld_gate, o, ld_out, from, rel);
       return;
   }
@@ -2785,7 +2522,7 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
   const DevParams* hot_P = P_hot ? P_hot : P;
   const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
   const int g = nh / nkv;
-  const bool cores = FLYX_TUNE_CANDIDATES && !opts(L).strata_mma, cta2 = opts(L).strata_cta2;
+  const bool cta2 = opts(L).strata_cta2;
   const cudaStream_t st = L.st;
 
   launch_strata_rotate_q(hd, q, sc.qr, rows, nh, st);
@@ -2793,17 +2530,16 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
     const cudaError_t status = cudaStreamWaitEvent(st, second_ready, 0);
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
   };
-  if (second_ready && (cores || slots < 2)) {
+  // The scan's key splits are the partials' slots: one alone cannot start before the whole copy is there.
+  if (second_ready && slots < 2) {
     wait_for_copy();
     second_ready = nullptr;
   }
-  int splits;
   StrataRefine rf;
   if (chunks && chunks->n > 0) {
     // A copy in host memory a chunk of splits at a time (StrataChunks): each chunk's grid keeps its splits' keys and
     // their partials' slots, as the grid of the whole copy does.  The last chunk's buffer is given back after the
     // pairs refined, which read the positions it holds there.
-    splits = strata_scan_splits(slots, !cores);
     const StrataChunks::View& last = chunks->view[chunks->n - 1];
     rf = {last.kq, last.vq, last.kqs, last.vqs, chunks->lo[chunks->n - 1]};
     for (int c = 0; c < chunks->n; ++c) {
@@ -2815,28 +2551,19 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
       v.kqs = chunks->view[c].kqs;
       v.vqs = chunks->view[c].vqs;
       if (n > 0)
-        launch_strata_scan_range(hd, q, v, sc, nh, nkv, g, rows, scale, P, partial, slots, st, cores, rel, cta2, s0, n,
-                                 splits);
+        launch_strata_scan_range(hd, v, sc, nh, nkv, g, rows, scale, P, partial, st, rel, cta2, s0, n, slots);
       if (c + 1 < chunks->n) chunks->after(c);
     }
-  } else if (cores) {  // the float32 scan (measurement): 64 splits measured slower than 32 (3.03 against 2.70 ms a step)
-    splits = std::min(slots, kAttnCoresSplits);
-    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, true, rel, cta2, 0, splits,
-                             0);
   } else if (second_ready) {
     // Each block keeps the original split, key order and partial output slot. The first grid can read its
     // complete key ranges while DMA fills the remaining codes and grids.
-    splits = slots;
-    const int first = splits / 2;
-    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, 0, first,
-                             splits);
+    const int first = slots / 2;
+    launch_strata_scan_range(hd, kv, sc, nh, nkv, g, rows, scale, P, partial, st, rel, cta2, 0, first, slots);
     wait_for_copy();
-    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, first,
-                             splits - first, splits);
+    launch_strata_scan_range(hd, kv, sc, nh, nkv, g, rows, scale, P, partial, st, rel, cta2, first, slots - first,
+                             slots);
   } else {
-    splits = slots;  // the partials' stride is the grid's splits
-    launch_strata_scan_range(hd, q, kv, sc, nh, nkv, g, rows, scale, P, partial, slots, st, false, rel, cta2, 0,
-                             splits, 0);
+    launch_strata_scan_range(hd, kv, sc, nh, nkv, g, rows, scale, P, partial, st, rel, cta2, 0, slots, slots);
   }
   if (sc.lse) {
     if (sc.chunks < 1 || sc.chunks > kStrataSelChunks)
@@ -2845,11 +2572,11 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
     if (max_pairs_per_chunk > kStrataSelChunk)
       throw std::runtime_error("flyx-cuda: strata selection chunk exceeds kStrataSelChunk");
     if (sc.chunks == 1) {
-      launch_strata_select_part<true>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+      launch_strata_select_part<true>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, sc.lse,
                                       sc.lse_stride, nullptr, sc.sel, sc.sel_n, sc.sel_stride, rows, 1, P, sc.how, rel,
                                       st);
     } else {
-      launch_strata_select_part<false>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+      launch_strata_select_part<false>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, sc.lse,
                                        sc.lse_stride, sc.cand_key, sc.cand, sc.cand_n, sc.sel_stride, rows, sc.chunks,
                                        P, sc.how, rel, st);
       k_strata_select<<<dim3(rows, nkv), kSelThreads, 0, st>>>(nkv, sc.cand_key, sc.cand, sc.cand_n, sc.chunks, sc.sel,
@@ -2879,9 +2606,9 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
     k_strata_claim<<<dim3(rows, nkv), 256, 0, st>>>(kv, nkv, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
     k_strata_fill<<<dim3(rows, nkv, kStrataSlices), 256, 0, st>>>(kv, nkv, hd, sc.sel, sc.sel_stride, sc.sel_n, hot_P);
   }
-  launch_strata_delta(hd, g, q, kv, sc, nh, nkv, rows, scale, P, hot_P, partial, slots, splits, st, rel, pb, rf);
+  launch_strata_delta(hd, g, q, kv, sc, nh, nkv, rows, scale, P, hot_P, partial, slots, st, rel, pb, rf);
   if (chunks && chunks->n > 0) chunks->after(chunks->n - 1);  // the pairs refined: the last chunk's buffer free
-  launch_strata_finish(hd, nh, nkv, rows, P, partial, slots, splits, sc.delta, sc.slices, gate, ld_gate, o, ld_out,
+  launch_strata_finish(hd, nh, nkv, rows, P, partial, slots, sc.delta, sc.slices, gate, ld_gate, o, ld_out,
                        from, rel, st);
 }
 

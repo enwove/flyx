@@ -6297,7 +6297,6 @@ void test_m4_4_sparse_kv_fetcher_bit_exact() {
   ref_kv.vqs = d_vqs_ref;
   ref_kv.bits = kBits;
   ref_kv.words = kWords;
-  ref_kv.grid = 1;
   flyx::cuda::materialize_strata_from_kv(ref_kv, kNkv, kHd, 0, kPosEnd, st, /*src_base=*/0);
 
   HostTransferEngine xfer;
@@ -10625,12 +10624,10 @@ void test_expert_cache_turn_beside_a_capture() {
   cache.dirty = false;
 }
 
-// Rounds of latent blocks whose cache copies run beside their projections (expert_cache_beside, as moe_layer's): a
-// graph captured over n of them has 2n - 1 branches, and 3n - 1 where the copies come in two parts (the gate|up
-// GEMM waiting for the first, the down GEMM for the rest), within the kExpertCacheBesideForks a block that the round
-// graphs' room counts (graph_keep).  Captured only: the tables point at scratch, and the graph is never launched.
+// Each plan forks to the copies and the projections. With split copies the first part also forks to the gate|up
+// GEMM and the remaining copies. CUDA can omit the edge from one block's last copy to the next block's first copy:
+// the join on the main stream and the next plan already order them. Capture only, as the tables point at scratch.
 void test_expert_cache_beside_forks() {
-  constexpr int kBlocks = 6;
   uint8_t* scratch = nullptr;
   CK(cudaMalloc(&scratch, 4096));
   ExpertCacheTables t;
@@ -10647,10 +10644,10 @@ void test_expert_cache_beside_forks() {
   CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
   CK(cudaEventCreateWithFlags(&first_join, cudaEventDisableTiming));
-  for (const size_t first : {size_t(0), t.bytes / 2}) {
+  auto check = [&](size_t blocks, size_t first) {
     cudaGraph_t graph = nullptr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    for (int b = 0; b < kBlocks; ++b) {
+    for (size_t b = 0; b < blocks; ++b) {
       expert_cache_beside(t, ids, 2, st, side, fork, join, first, first ? first_join : nullptr);
       CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
       CK(cudaStreamWaitEvent(st, first ? first_join : join, 0));
@@ -10660,8 +10657,15 @@ void test_expert_cache_beside_forks() {
     }
     CK(cudaStreamEndCapture(st, &graph));
     const GraphSize size = graph_size(graph, graph_prices(120));
-    EXPECT(size.forks == (first ? 3 : 2) * kBlocks - 1 && size.forks <= kBlocks * kExpertCacheBesideForks);
+    const size_t required = (first ? 2 : 1) * blocks;
+    EXPECT(size.kernels == (first ? 3 : 2) * blocks && size.sets == 3 * blocks);
+    EXPECT(size.forks >= required && size.forks <= required + blocks - 1);
+    EXPECT(size.forks <= blocks * kExpertCacheBesideForks);
     (void)cudaGraphDestroy(graph);
+  };
+  for (size_t blocks : {1u, 6u}) {
+    check(blocks, 0);
+    check(blocks, t.bytes / 2);
   }
   (void)cudaEventDestroy(fork);
   (void)cudaEventDestroy(join);
@@ -10674,12 +10678,15 @@ void test_expert_cache_beside_forks() {
 
 // Every resident of a layer the cache seeds is a slot, also one whose only host copy goes with the bind: the expert a
 // round moves out takes the host place of the one that comes in.  A copy the GPU cannot read in host memory has no such
-// place, and the layer no cache: a cold expert's, or one kept beside a resident.
+// place, and the layer no cache: a cold expert's, or one kept beside a resident.  Of more residents than
+// expert_cache_mb leaves slots, the hottest keep their places.
 void test_expert_cache_seeds_single_copies() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
-  flyx_bmodel bm;
+  BackendOptions options;
+  options.expert_cache_mb = 1024;  // (slots for every expert here)
+  flyx_bmodel bm(options);
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
   const size_t g = rt.device_pool().granule();
@@ -10778,6 +10785,12 @@ void test_expert_cache_seeds_single_copies() {
     rt.objects().add_host_valid_range(tid[e], 0, g / 2);
     EXPECT(seeds(true));
   }
+  // One slot in expert_cache_mb (an expert as large as all of it): expert 0, the hotter by the last seeding's order,
+  // keeps its place, and 1 is the slot.
+  retire_expert_cache(st);
+  cache.layers[0].tables.bytes = size_t(1024) << 20;
+  EXPECT(seed_expert_cache_layer(&bm, st, 0, bases, resident, /*cold=*/true));
+  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[1]});
   retire_expert_cache(st);
   cache.host = nullptr;
   bm.paged_weights.reset();
