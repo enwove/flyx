@@ -8,7 +8,8 @@ from transformers itself.
     python tests/e2e/make_tiny.py --digest [--group core]
 
 Outputs in OUT_DIR: hf_target/, hf_draft/, tiny.flyx, golden.json, peft_qwen35/ and golden_qwen35_lora.json (a LoRA
-adapter for it as Hugging Face PEFT saves one: make_qwen35_peft), tokenizer_cases.json, chat_cases.json, hf_qwen3/, tiny_qwen3.flyx,
+adapter for it as Hugging Face PEFT saves one: make_qwen35_peft), peft_qwen35_head/, peft_qwen35_head_zero/ and their
+golden tokens (adapters on its head alone: make_qwen35_head_peft), tokenizer_cases.json, chat_cases.json, hf_qwen3/, tiny_qwen3.flyx,
 golden_qwen3.json, peft_qwen3/ and golden_qwen3_lora.json (a LoRA adapter for it as Hugging Face PEFT
 saves one, on some of its linears and layers: make_qwen3_peft), hf_llama/, tiny_llama.flyx, golden_llama.json (a Llama
 without q/k norms, MiniCPM5's layers, with golden outputs from
@@ -75,6 +76,9 @@ OUTPUTS = {
              "golden_dspine_nvfp4.json", "tiny_dspine8.flyx", "golden_dspine8.json", "golden_qwen3_dspine.json",
              "peft_qwen3/adapter_config.json", "peft_qwen3/adapter_model.safetensors", "golden_qwen3_lora.json",
              "peft_qwen35/adapter_config.json", "peft_qwen35/adapter_model.safetensors", "golden_qwen35_lora.json",
+             "peft_qwen35_head/adapter_config.json", "peft_qwen35_head/adapter_model.safetensors",
+             "golden_qwen35_head_lora.json", "peft_qwen35_head_zero/adapter_config.json",
+             "peft_qwen35_head_zero/adapter_model.safetensors", "golden_qwen35_head_zero_lora.json",
              "tiny_dflash.flyx", "golden_dflash.json", "tiny_draft_dflash.flyx", "tiny_qwen3_dflash.flyx",
              "tiny_dflash8.flyx", "golden_dflash8.json", "tiny_eagle4.flyx", "golden_eagle4.json",
              "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
@@ -335,6 +339,11 @@ def write_golden_hf(hf_dir: str, out_json: str, prompts, n=48, min_margin=0.02, 
     if lora:
         tensors, scale = lora
         with torch.no_grad():
+            if "head.lora_a" in tensors:
+                # A tied embedding is still read unmodified on input.
+                head = model.get_output_embeddings()
+                delta = tensors["head.lora_b"].double() @ tensors["head.lora_a"].double()
+                head.weight = torch.nn.Parameter(head.weight + scale * delta, requires_grad=False)
             for l, layer in enumerate(model.model.layers):
                 for name, (blk, proj) in _HF_LINEARS.items():
                     if f"L{l}.{name}.lora_a" not in tensors:  # a PEFT adapter's linears: some of them
@@ -939,9 +948,12 @@ def make_core(out: str):
     in_processes(goldens)
     # Held against golden.json (the adapter changes every case's tokens): after the goldens above.  Its own generator.
     n35 = make_qwen35_peft(out, tdir, prompts)
+    n35h = make_qwen35_head_peft(out, tdir, prompts)
     print(f"wrote {out}: tiny.flyx, tiny_nvfp4.flyx, golden.json, golden_nvfp4.json ({len(prompts)} prompts), "
           f"tokenizer_cases.json ({len(cases)}), chat_cases.json ({n_chat}), tiny_qwen3.flyx, "
           f"peft_qwen35/, golden_qwen35_lora.json ({n35} prompts), "
+          f"peft_qwen35_head/, golden_qwen35_head_lora.json ({n35h} prompts), "
+          f"peft_qwen35_head_zero/, golden_qwen35_head_zero_lora.json, "
           f"golden_qwen3.json ({n3} prompts), peft_qwen3/, golden_qwen3_lora.json ({n3l} prompts), tiny_llama.flyx, golden_llama.json ({nl} prompts), "
           f"tokenizer_cases_minicpm5.json ({len(lcases)}), "
           f"tiny_gdn128.flyx, golden_gdn128.json, tiny_draft.flyx, tiny_block8.flyx, tiny_block7.flyx, "
@@ -1068,7 +1080,7 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
 def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
     """A LoRA adapter for the tiny Qwen3.5 as Hugging Face PEFT saves one (peft_qwen35/; the engine's --lora): rank 8,
     lora_alpha 16, on its attention layers' q (each head's q and gate rows, Hugging Face's layout), v and o, its GDN
-    layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down, float32 values that bf16
+    layers' qkv, z, a and out (none on b: zeros beside them), every MLP's gate and down and the output head, float32 values that bf16
     holds; tiny.flyx keeps a head's q rows before its gate rows and a key head's value heads together, tiny_gguf.gguf
     each head's gate after its q and the value heads tiled, so the backends' reordering of the adapter's rows to the
     weights' is held on both.  Its golden tokens from transformers in float64 with it merged (golden_qwen35_lora.json),
@@ -1094,11 +1106,48 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
             p = f"base_model.model.model.layers.{l}.{blk}.{proj}"
             saved[p + ".lora_A.weight"], saved[p + ".lora_B.weight"] = a, b
             tensors[f"L{l}.{name}.lora_a"], tensors[f"L{l}.{name}.lora_b"] = a, b
+    a = (torch.randn(rank, H, generator=gen) / math.sqrt(H)).to(torch.bfloat16).float()
+    b = (torch.randn(cfg.vocab_size, rank, generator=gen) * 0.3 / math.sqrt(rank)).to(torch.bfloat16).float()
+    saved["base_model.model.lm_head.lora_A.weight"], saved["base_model.model.lm_head.lora_B.weight"] = a, b
+    tensors["head.lora_a"], tensors["head.lora_b"] = a, b
     peft_cfg = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": alpha, "use_rslora": False,
                 "bias": "none", "target_modules": ["q_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
-                                                   "in_proj_a", "out_proj", "gate_proj", "down_proj"]}
+                                                   "in_proj_a", "out_proj", "gate_proj", "down_proj", "lm_head"]}
     return _save_and_check_peft(out, tdir, "peft_qwen35", saved, tensors, peft_cfg,
                                 "golden_qwen35_lora.json", "golden.json", prompts, alpha / rank, min_margin=0.05)
+
+
+def make_qwen35_head_peft(out: str, tdir: str, prompts) -> int:
+    """LoRA adapters on lm_head alone for the tiny Qwen3.5, whose head is its embedding table (tie_word_embeddings), as
+    Hugging Face PEFT saves them.  peft_qwen35_head/: rank 1, its golden tokens from transformers in float64 with the
+    delta on the logits alone, the embeddings as they were (golden_qwen35_head_lora.json); they change every case's.
+    peft_qwen35_head_zero/: rank and alpha 1, both factors zero, which must leave the plain model's tokens
+    (golden_qwen35_head_zero_lora.json).  Returns the prompts kept.  Its own generator: nothing above changes."""
+    from safetensors.torch import save_file
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(tdir)
+    cfg = getattr(cfg, "text_config", cfg)
+    if not cfg.tie_word_embeddings:
+        raise RuntimeError("the tiny Qwen3.5's head is not tied to its embeddings")
+    H, V = cfg.hidden_size, cfg.vocab_size
+    gen = torch.Generator().manual_seed(36)
+    a = (torch.randn(1, H, generator=gen) / math.sqrt(H)).to(torch.bfloat16).float()
+    b = torch.randn(V, 1, generator=gen).to(torch.bfloat16).float()
+    name = "base_model.model.lm_head"
+
+    def config(alpha):
+        return {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": 1, "lora_alpha": alpha, "use_rslora": False,
+                "bias": "none", "target_modules": ["lm_head"]}
+    kept = _save_and_check_peft(out, tdir, "peft_qwen35_head", {name + ".lora_A.weight": a, name + ".lora_B.weight": b},
+                                {"head.lora_a": a, "head.lora_b": b}, config(2), "golden_qwen35_head_lora.json",
+                                "golden.json", prompts, 2.0, min_margin=0.05)
+    zero = os.path.join(out, "peft_qwen35_head_zero")
+    os.makedirs(zero, exist_ok=True)
+    save_file({name + ".lora_A.weight": torch.zeros_like(a), name + ".lora_B.weight": torch.zeros_like(b)},
+              os.path.join(zero, "adapter_model.safetensors"))
+    json.dump(config(1), open(os.path.join(zero, "adapter_config.json"), "w", encoding="utf-8"), indent=1)
+    write_golden_hf(tdir, os.path.join(out, "golden_qwen35_head_zero_lora.json"), prompts, min_margin=0.05)
+    return kept
 
 
 def usable_cpus() -> int:

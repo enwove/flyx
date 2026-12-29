@@ -1063,7 +1063,7 @@ void nemochonk_shaped_layers() {
 
   // Layer-major (plan.cpp forward_layer_major; it refuses NemoChonk's MTP, so no context): each span over the
   // sub-passes in turn.  The head's span holds the head's READ and the last row's head alone, so both run on the last
-  // sub-pass alone (span_skips_collapse_before_last, as model_tree_builder.cpp's head step of the last slice).
+  // sub-pass alone (span_skips_collapse_before_last, as tree_steps.cpp's head step of the last slice).
   {
     const Nemo q = nemochonk(false);
     const WeightLayers wl = block_weight_layers(q.p.blocks);

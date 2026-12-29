@@ -1356,10 +1356,10 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // found no layout in, and those whose layout the backend's enter_decode refused.  With the experts mapped an expert an
 // object (groups of 1) and rounds that keep a few of a layer's experts on the device (decode_experts: 6 of Nano's 16,
 // 8 of Flash's 24, as expert_cache_test's; the budgets' layouts alone may leave a layer fewer than a round routes to),
-// every layout's rounds leave experts off the device, and the BF16 and MXFP4 sets' layers (MXFP4 experts, which rounds
-// read through the layer's group tables) take the decode expert cache: its rounds copy the cold experts they route to
-// over resident ones, and give the same bits, and so do the same placements with the cache off (expert_cache_mb=0),
-// whose rounds copy none.  The F32 sets' rounds read each expert at its own address: no layer of theirs takes it.
+// every layout's rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows
+// of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
+// experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
+// (expert_cache_mb=0), whose rounds copy none.
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1456,9 +1456,9 @@ void test_offload(const FileSet& set) {
                     "weights not)%s\n",
                     what.c_str(), homes.c_str());
         if (r.few) {
-          // The layers the backend names for the cache (expert_cache_layers): with it on, the BF16 and MXFP4 sets'
-          // MoE layers, none of the F32 sets'; off, none.  The rounds since the load (expert_cache_stats waits for
-          // them): where layers take it, experts copied into its slots; elsewhere, none found or copied.
+          // The layers the backend names for the cache (expert_cache_layers): with it on, the MoE layers; off, none.
+          // The rounds since the load (expert_cache_stats waits for them): where layers take it, experts copied into
+          // its slots; elsewhere, none found or copied.
           uint32_t named = 0;
           require(e->api()->expert_cache_layers &&
                       e->api()->expert_cache_layers(e->bmodel(), nullptr, 0, &named) == 0,
@@ -1470,8 +1470,7 @@ void test_offload(const FileSet& set) {
           std::printf("%s: %u layers take the decode expert cache; it found %llu experts and copied %llu\n",
                       what.c_str(), named, static_cast<unsigned long long>(cache.hits),
                       static_cast<unsigned long long>(cache.fills));
-          check((named > 0) == (on && set.name != "F32"),
-                what + ": " + std::to_string(named) + " layers take the cache");
+          check((named > 0) == on, what + ": " + std::to_string(named) + " layers take the cache");
           check(named > 0 ? cache.fills > 0 : cache.hits + cache.fills == 0,
                 what + (named > 0 ? ": its rounds copied cold experts into the cache's slots"
                                   : ": no round found or copied an expert in a cache"));

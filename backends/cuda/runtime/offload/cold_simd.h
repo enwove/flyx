@@ -76,6 +76,11 @@ struct SplitF32Kernels {
   SplitF32 rows[4] = {};  // 1, 2, 4, 8
 };
 
+// A row of bfloat16 weights against up to kMaxTile input rows packed for the set (cold_bf16.cpp); `ahead` is the row
+// read next, fetched meanwhile.
+using Bf16Tile = void (*)(const uint8_t* row, const uint8_t* ahead, const float* const* packed, int cols, float* sums);
+using Bf16Tiles = std::array<Bf16Tile, kMaxTile>;
+
 // The weight rows an L2-sized strip holds: a strip is read from DRAM once and then from L2 for every further tile of
 // input rows (the per-core L2 of current x86 parts is 1 to 2 MiB; half of the smallest leaves room for the inputs).
 inline int l2_strip_rows(size_t row_bytes) {
@@ -106,6 +111,10 @@ QuantKernels iq_avx2(int dtype);       // IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS
 QuantKernels iq_avx512_vnni(int dtype);
 SplitF32Kernels nvfp4_split_f32_avx2();
 SplitF32Kernels nvfp4_split_f32_avx512();
+
+// cold_bf16_avx2.cpp and cold_bf16_avx512.cpp.
+const Bf16Tiles* bf16_avx2();
+const Bf16Tiles* bf16_avx512();
 #endif
 
 }  // namespace flyx::cuda::cold_simd
