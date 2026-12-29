@@ -2204,7 +2204,7 @@ LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, 
 }
 
 LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, double solve_ms, const DecodeWeighing& w,
-                                   const LayoutRounds& rounds, LayoutRental* rental) {
+                                   const LayoutRounds& rounds, SessionRentals* rentals) {
   LayoutChoice c;
   c.from = current;
   c.to = w.together;
@@ -2213,8 +2213,9 @@ LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, doub
   c.other = layout_rate(rounds, quote.measured, recent, w.together);
   c.move_ms = quote.move_ms + solve_ms;
   c.ahead = w.ahead;
-  c.timing = rental->leave(whole_mix(w.mix).tokens, c.rate, c.other, c.move_ms, w.ahead, w.who);
-  c.lost_ms = c.timing == MoveTiming::now ? c.move_ms : rental->lost_ms();
+  LayoutRental& rental = (*rentals)[w.together];
+  c.timing = rental.leave(whole_mix(w.mix).tokens, c.rate, c.other, c.move_ms, w.ahead, w.who);
+  c.lost_ms = c.timing == MoveTiming::now ? c.move_ms : rental.lost_ms();
   return c;
 }
 
@@ -2239,6 +2240,7 @@ void UnifiedPlanner::clear_choices() {
 }
 
 void UnifiedPlanner::enter_layout(int i) {
+  choices_.session_rentals.clear();
   choices_.entered = i;
   decode_round_ = choices_.prepared[size_t(i)].round;
   std::lock_guard<std::mutex> lock(measured_mu_);
@@ -2394,12 +2396,12 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   };
   // On copies: a move that waits for the reply's first output leaves the losses and the times as they were, and gives
   // back what was taken above, beside what was measured since.  The rentals keep only since when it waits.
-  LayoutRental sessions_rental = choices_.sessions_rental;
+  SessionRentals session_rentals = choices_.session_rentals;
   std::vector<LayoutRental> rentals = choices_.rentals;
   LayoutTimes times = choices_.times;
   const auto wait_until_shown = [&] {
     c.once_shown = true;
-    choices_.sessions_rental.keep_wait(sessions_rental);
+    if (c.sessions) choices_.session_rentals[w.together].keep_wait(session_rentals.at(w.together));
     for (size_t i = 0; i < rentals.size(); ++i) choices_.rentals[i].keep_wait(rentals[i]);
     choices_.times.keep_wait(times);
     if (choices_.times.in_trial()) weigh_trial_after(int(kFirstTimesRounds));
@@ -2420,9 +2422,9 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   // The sessions first: a move there prepares the layouts again for them.  None measured (no scheduler counts them: the
   // C API's generations): the layouts stay solved for one.
   if (w.together <= 0 || w.together == choices_.workload.sessions) {
-    sessions_rental.forget();  // the entered layout is the one for them
+    session_rentals.clear();  // the entered layout is the one for them
   } else if (!times.holds_move(-1)) {
-    const MoveTiming timing = weigh_sessions(home, rounds, times, &sessions_rental, &c);
+    const MoveTiming timing = weigh_sessions(home, rounds, times, &session_rentals, &c);
     if (timing == MoveTiming::now) return enter_weighed(), c;
     if (timing == MoveTiming::once_shown) return wait_until_shown();
   }
@@ -2432,7 +2434,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     if (c.drafters->timing == MoveTiming::once_shown) return wait_until_shown();
   }
   enter_weighed();
-  choices_.sessions_rental = sessions_rental;
+  choices_.session_rentals = std::move(session_rentals);
   choices_.rentals = std::move(rentals);
   set_times(std::move(times));
   if (c.drafters && c.drafters->timing == MoveTiming::now) {
@@ -2449,7 +2451,7 @@ bool UnifiedPlanner::weighing_due(const WeighingAt& at) const {
 }
 
 MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
-                                          const LayoutTimes& times, LayoutRental* rental, DecodeHomeChoice* choice) {
+                                          const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice) {
   const int current = choices_.workload.sessions, together = choice->weighing.together;
   const DecodeLayoutRound in = decode_round();
   DecodeLayoutRound measured = in;
@@ -2471,10 +2473,9 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::fun
   const SessionsQuote quote{.current = priced(from),
                             .measured = priced(to),
                             .move_ms = layout_move_ms(from, to, *r.speeds, r.dense_cpu ? *r.dense_cpu : no_fits)};
-  const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rental);
+  const LayoutChoice weighing = weigh_session_layouts(quote, current, decode_solve_ms_, choice->weighing, r, rentals);
   choice->sessions = weighing;
   if (weighing.timing != MoveTiming::now) return weighing.timing;
-  choices_.sessions_rental = *rental;
   choices_.workload.sessions = together;
   // In the terms of the prices installed, by a session's rounds: the chooser's costs were learned beside them.
   const LayoutRoundPrices kept =

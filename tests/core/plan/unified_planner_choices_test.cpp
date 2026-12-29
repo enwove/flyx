@@ -1841,8 +1841,8 @@ void test_session_layouts_weighed() {
                             .move_ms = 200.0};
   const DecodeWeighing w{
       .mix = {drafted_chat()}, .timed = {}, .recent = {drafted_chat()}, .ahead = 64.0, .together = 2};
-  LayoutRental rental;
-  const LayoutChoice c = weigh_session_layouts(quote, 1, kSolveMs, w, load.rounds(), &rental);
+  SessionRentals rentals;
+  const LayoutChoice c = weigh_session_layouts(quote, 1, kSolveMs, w, load.rounds(), &rentals);
   // 127 / (32 x 178.2 / 2) and 127 / (32 x 120 / 2): 7.332 ms a token.
   check(c.timing == MoveTiming::now && c.from == 1 && c.to == 2 && near(c.rate, 0.0445426, 1e-5) &&
             near(c.other, 0.0661458, 1e-5) &&
@@ -1850,12 +1850,35 @@ void test_session_layouts_weighed() {
         "sessions: a pair's chat pays for the layout solved for two");
   SessionsQuote dear = quote;
   dear.move_ms = 5000.0;
-  LayoutRental kept;
-  const LayoutChoice stays = weigh_session_layouts(dear, 1, kSolveMs, w, load.rounds(), &kept);
+  const LayoutChoice stays = weigh_session_layouts(dear, 1, kSolveMs, w, load.rounds(), &rentals);
+  LayoutRental& kept = rentals.at(w.together);
   check(stays.timing == MoveTiming::stay && near(stays.lost_ms, 931.2, 1e-4) && kept.lost_ms() == stays.lost_ms,
         "sessions: a dearer move waits, the loss kept without the tokens ahead");
   kept.forget();
   check(kept.lost_ms() == 0.0, "sessions: forgotten");
+
+  // Each count's layout saves 1 ms a token and costs 100 ms to move to.
+  const auto weigh = [](SessionRentals& losses, int count, double tokens, double weight) {
+    const double n = double(count);
+    const SessionsQuote prices{.current = {.ms = {2.0 * n}}, .measured = {.ms = {n}}, .move_ms = 100.0};
+    const DecodeWeighing by{.mix = {plain_rounds(tokens)}, .recent = {plain_rounds(tokens)}, .together = count,
+                             .who = {.first_output_weight = weight}};
+    return weigh_session_layouts(prices, 1, 0.0, by, LayoutRounds{.plans = {{}}}, &losses);
+  };
+  SessionRentals losses;
+  check(weigh(losses, 2, 90.0, 0.0).lost_ms == 90.0, "sessions: 90 ms lost against the layout for two");
+  const LayoutChoice three = weigh(losses, 3, 11.0, 0.0);
+  check(three.timing == MoveTiming::stay && three.lost_ms == 11.0,
+        "sessions: what was lost against two pays nothing towards three");
+  check(weigh(losses, 2, 10.0, 0.0).timing == MoveTiming::now,
+        "sessions: the next 10 ms against two pays for that move");
+
+  SessionRentals waiting;
+  auto weighed = waiting;
+  check(weigh(weighed, 2, 100.0, 1.0).timing == MoveTiming::once_shown, "sessions: a move to two waits");
+  waiting[2].keep_wait(weighed.at(2));
+  check(weigh(waiting, 3, 211.0, 1.0).timing == MoveTiming::once_shown,
+        "sessions: a wait for two cannot end a wait for three");
 }
 
 // The rules of both weighings written out, with nothing of the planner's.
@@ -2204,10 +2227,10 @@ void test_weighings_by_the_rule() {
     const SessionsQuote quote{.current = random.layout_prices(r),
                               .measured = random.layout_prices(r),
                               .move_ms = random.in(0.0, 4000.0)};
-    LayoutRental sessions_rental;
+    SessionRentals session_rentals;
     double sessions_lost = 0.0;
     for (int step = 0; step < 2; ++step) {
-      const LayoutChoice got = weigh_session_layouts(quote, 1, solve_ms, w, r, &sessions_rental);
+      const LayoutChoice got = weigh_session_layouts(quote, 1, solve_ms, w, r, &session_rentals);
       const double rate = ByRule::rate(r, quote.current, whole_mix(w.recent), w.together);
       const double other = ByRule::rate(r, quote.measured, whole_mix(w.recent), w.together);
       const double move_ms = quote.move_ms + solve_ms;

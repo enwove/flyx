@@ -1153,10 +1153,12 @@ struct SessionsQuote {
   LayoutRoundPrices current, measured;
   double move_ms = 0.0;
 };
-// The layout for `current` sessions against the one for `w.together`, both rated for `w.together` (layout_rate), the
-// rental at the quote's move plus `solve_ms`.
+// The loss and the wait against each count of sessions belong to that count alone, until decoding leaves its layout.
+using SessionRentals = std::map<int, LayoutRental>;
+// The layout for `current` sessions against the one for `w.together`, both rated for `w.together` (layout_rate), that
+// count's rental at the quote's move plus `solve_ms`.
 LayoutChoice weigh_session_layouts(const SessionsQuote& quote, int current, double solve_ms, const DecodeWeighing& w,
-                                   const LayoutRounds& rounds, LayoutRental* rental);
+                                   const LayoutRounds& rounds, SessionRentals* rentals);
 
 // What a decode home gives the weighing (UnifiedPlanner::weigh_decode_layouts).
 struct DecodeHome {
@@ -2367,7 +2369,7 @@ class UnifiedPlanner {
     // count of sessions and one for the next.
     std::array<LayoutTimes::Known, kReplyClasses> known;
     std::vector<LayoutRental> rentals;     // the entered one against each of them (against itself: nothing lost)
-    LayoutRental sessions_rental;          // between the entered one and the one solved for the sessions measured
+    SessionRentals session_rentals;       // the entered layout against each count of sessions measured
   };
   DecodeChoices choices_;
   double decode_solve_ms_ = 0.0;  // what the load's decode solve took: a move solves a layout
@@ -2403,11 +2405,10 @@ class UnifiedPlanner {
   void weigh_trial_after(int rounds);  // rounds from now on; 0: no trial is under way
   // take_decode_layouts, each layout at what `choices_.known` has of its class.
   LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
-  // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on `rental`; now: moved, the
-  // rental kept as the load's and what `times` has of each class's layout known of the new one.  A refused solve weighs
-  // nothing and leaves the rental's loss as it is.
+  // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on their rental; now: moved,
+  // what `times` has of each class's layout known of the new one. A refused solve leaves the rentals as they are.
   MoveTiming weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
-                            const LayoutTimes& times, LayoutRental* rental, DecodeHomeChoice* choice);
+                            const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice);
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
   // manifest_for's manifest without keeping it as the slot's anchor: *kept, already an anchor's; *canonical, whether
