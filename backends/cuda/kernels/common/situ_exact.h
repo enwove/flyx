@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // SiTU (and SwiGLU) as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest even, so a GPU
-// and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the CPU path's experts in
-// the GPU's order (expert_cpu_order=gpu) then agree whichever side computes an expert.  The default (moe_situ=fast)
+// and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the hybrid's
+// CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
 // keeps tanhf and __expf, whose results are the GPU's own.
 //
 // exp: x = k ln2 + r with k the nearest integer of x log2(e) and r by two fused multiply-adds with a two-part ln2;

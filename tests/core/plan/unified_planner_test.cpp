@@ -1140,25 +1140,20 @@ void test_expert_cache_layout() {
       if (o.kind == ObjectKind::expert_group && p.host_compute_keys.count(o.key)) out.insert(o.owner.index);
     return out;
   };
-  const auto bounded = [&](int odd, int most_slots, int fixed_percent) {
+  const auto bounded = [&](int odd, int most_slots) {
     rig.req.state.expert_cache_layers.clear();
     for (int l = 0; l < sh.layers; ++l)
       if (l != odd || most_slots > 0)
-        rig.req.state.expert_cache_layers.push_back(
-            {l, l == odd ? most_slots : 0x7fffffff, l == odd ? fixed_percent : 0});
+        rig.req.state.expert_cache_layers.push_back({l, l == odd ? most_slots : 0x7fffffff});
     const std::set<int> cpu = cpu_layers(solve(planner));
     rig.req.state.expert_cache_layers.clear();
     return cpu;
   };
-  check(bounded(-1, 0, 0).empty(), "expert cache: every layer the backend names takes it");
-  check(bounded(3, 0, 0) == std::set<int>{3}, "expert cache: a layer the backend does not name is a fixed set's");
-  check(bounded(5, sh.top_k - 1, 0) == std::set<int>{5},
+  check(bounded(-1, 0).empty(), "expert cache: every layer the backend names takes it");
+  check(bounded(3, 0) == std::set<int>{3}, "expert cache: a layer the backend does not name is a fixed set's");
+  check(bounded(5, sh.top_k - 1) == std::set<int>{5},
         "expert cache: expert_cache_mb leaving fewer than top_k slots");
-  check(bounded(5, sh.top_k, 0).empty(), "expert cache: expert_cache_mb leaving top_k slots");
-  check(bounded(7, 0x7fffffff, 50) == std::set<int>{7},
-        "expert cache: expert_cache_static leaving fewer than top_k slots (11 residents, 5 fixed)");
-  check(bounded(7, 0x7fffffff, 20).empty(),
-        "expert cache: expert_cache_static leaving top_k slots (11 residents, 2 fixed)");
+  check(bounded(5, sh.top_k).empty(), "expert cache: expert_cache_mb leaving top_k slots");
   rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
   check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
   rig.req.state.decode_experts = -1;

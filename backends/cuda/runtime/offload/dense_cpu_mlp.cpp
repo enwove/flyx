@@ -157,7 +157,7 @@ void dense_cpu_mlp_run(const DenseCpuMlpLayer& layer, const float* x_norm, int l
   const Q8CudaT8* in_t = side_by_side ? scratch.in_t : nullptr;
   const Q8CudaT8* act_t = side_by_side ? scratch.act_t : nullptr;
 
-  // 1. Quantize float32 RMSNorm output [rows, H] -> Q8CudaSB [rows, H/256] matching CUDA k_stage_q8_round_fast.
+  // 1. Quantize float32 RMSNorm output [rows, H] -> Q8CudaSB [rows, H/256] matching CUDA k_stage_q8_round.
   // Stack-allocated pointer tables for decode rounds (rows <= 64) avoid any per-round heap allocation.
   constexpr int kStackRows = 64;
   const Q8CudaSB* in_ptrs_stack[kStackRows];

@@ -14,13 +14,9 @@
 
 namespace flyx::cuda {
 namespace {
-// 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
-// 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
-// 4: visit-level CPU rates at 1 and 4 round rows (with GPU<->Host ticket handoff) and concurrent GPU+CPU hybrid rates.
-// 5: fast cold_dot/cold_q8 split-plane kernels (removed GPU-order CPU rates stay 0) with both q8 and vec hybrid rates.
-// 6: multi-row L2-resident CPU cold-expert compute ceilings (exact_vec_gflops, exact_q8_gflops) for roofline pricing.
-// 7: prune unread CPU-visit (cpu_*_r1/r4) and concurrent hybrid (hybrid_link_*/hybrid_exact_*) probe fields.
-constexpr unsigned kVersion = 7;
+// The version of the rates' method and of their record: a change to either takes the next number, which names another
+// file and refuses a record of any other.
+constexpr unsigned kVersion = 8;
 constexpr const char* kMagic = "flyx expert path rates";
 constexpr unsigned kQ4KCacheVersion = 2;
 constexpr const char* kQ4KMagic = "flyx q4k panel rates";
@@ -236,7 +232,7 @@ bool dense_q4k_file(const flyx_model_desc& d, std::optional<bool> packed_blocks)
 }
 
 Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_given) {
-  constexpr int kMma = 0, kQ8 = 2;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (launchers/options.cuh, not CUDA-free)
+  constexpr int kMma = 0, kQ8 = 1;  // kNvfp4RoundsMma, kNvfp4RoundsQ8 (launchers/options.cuh, not CUDA-free)
   Nvfp4Decode c;
   c.rounds = rounds_given >= 0 ? rounds_given : nvfp4_file ? kQ8 : kMma;
   c.exact_situ = situ_exact_given >= 0 ? situ_exact_given != 0 : nvfp4_file && c.rounds == kQ8;
@@ -267,15 +263,15 @@ std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint
 
 std::string encode_path_rates(uint64_t key, const PathRates& r) {
   if (!rate_valid(r.link) || !rate_valid(r.link_mapped) || !rate_valid(r.cpu_ggml) || !rate_valid(r.cpu_gpu) ||
-      !rate_valid(r.exact_vec) || !rate_valid(r.exact_q8) || !rate_valid(r.exact_vec_gflops) ||
-      !rate_valid(r.exact_q8_gflops) || !threads_valid(r.cpu_threads) || !threads_valid(r.hybrid_threads))
+      !rate_valid(r.exact_q8) || !rate_valid(r.exact_q8_gflops) || !threads_valid(r.cpu_threads) ||
+      !threads_valid(r.hybrid_threads))
     return {};
   char body[512];
   const int nb = std::snprintf(
       body, sizeof(body),
-      "%s %u\nkey %016llx\nrates %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\nflops %.4f %.4f\n",
+      "%s %u\nkey %016llx\nrates %.4f %.4f %d %d\nchoices %.4f %.4f %.4f\nflops %.4f\n",
       kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.link_mapped, r.cpu_threads, r.hybrid_threads,
-      r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8, r.exact_vec_gflops, r.exact_q8_gflops);
+      r.cpu_ggml, r.cpu_gpu, r.exact_q8, r.exact_q8_gflops);
   return seal_record(body, nb, sizeof(body));
 }
 
@@ -293,15 +289,13 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
       !threads_valid(r.hybrid_threads))
     return false;
 
-  // Line 3: "choices <cpu_ggml> <cpu_gpu> <exact_vec> <exact_q8>"
-  if (!split_line_tokens(lines[3], tok, 5) || tok[0] != "choices" || !parse_strict_double(tok[1], &r.cpu_ggml) ||
-      !parse_strict_double(tok[2], &r.cpu_gpu) || !parse_strict_double(tok[3], &r.exact_vec) ||
-      !parse_strict_double(tok[4], &r.exact_q8))
+  // Line 3: "choices <cpu_ggml> <cpu_gpu> <exact_q8>"
+  if (!split_line_tokens(lines[3], tok, 4) || tok[0] != "choices" || !parse_strict_double(tok[1], &r.cpu_ggml) ||
+      !parse_strict_double(tok[2], &r.cpu_gpu) || !parse_strict_double(tok[3], &r.exact_q8))
     return false;
 
-  // Line 4: "flops <exact_vec_gflops> <exact_q8_gflops>"
-  if (!split_line_tokens(lines[4], tok, 3) || tok[0] != "flops" ||
-      !parse_strict_double(tok[1], &r.exact_vec_gflops) || !parse_strict_double(tok[2], &r.exact_q8_gflops))
+  // Line 4: "flops <exact_q8_gflops>"
+  if (!split_line_tokens(lines[4], tok, 2) || tok[0] != "flops" || !parse_strict_double(tok[1], &r.exact_q8_gflops))
     return false;
 
   if (out) *out = r;

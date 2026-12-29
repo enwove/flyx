@@ -13,8 +13,7 @@
 
 namespace flyx::cuda::paged {
 
-bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int act_fp4, bool* out_exact) {
-  if (out_exact) *out_exact = false;
+bool dense_mlp_cpu_fit(const MlpBlock& f) {
   if (f.hidden <= 0 || f.inter <= 0 || (f.hidden % 256) != 0 || (f.inter % 256) != 0) return false;
   if (f.body_only || f.per_layer >= 0 || f.lora || f.act != FLYX_MOE_SWIGLU || !f.norm.w) return false;
   if (f.out_scale && !f.post_norm.w) return false;
@@ -31,12 +30,8 @@ bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int ac
       f.w_gu.blk[0].rows == f.inter && f.w_gu.blk[1].dtype == FLYX_DT_GGML_Q4_K && f.w_gu.blk[1].q8 &&
       f.w_gu.blk[1].rows == f.inter;
   if (!gu_stacked && !gu_separate) return false;
-  if (f.w_down.blk.size() != 1 || f.w_down.blk[0].dtype != FLYX_DT_GGML_Q4_K || !f.w_down.blk[0].q8 ||
-      f.w_down.blk[0].rows != f.hidden) {
-    return false;
-  }
-  if (out_exact) *out_exact = exact_situ && act_group <= 32 && act_fp4 == 0;
-  return true;
+  return f.w_down.blk.size() == 1 && f.w_down.blk[0].dtype == FLYX_DT_GGML_Q4_K && f.w_down.blk[0].q8 &&
+         f.w_down.blk[0].rows == f.hidden;
 }
 
 DenseCpuMlpRuntime::~DenseCpuMlpRuntime() {
