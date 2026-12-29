@@ -43,8 +43,8 @@
 #                        (same_runs.py)
 #   python/reference/    the Python reference vs transformers; NemoChonk's (no transformers model) against itself
 #   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; a
-#                        V-LoRA's export and what is refused of it; a V-LoRA file's tensors are its sources'
-#                        (check_lora_convert.py)
+#                        drafter stored as published; a V-LoRA's export and what is refused of it; a V-LoRA file's
+#                        tensors are its sources' (check_lora_convert.py)
 #
 # Labels (docs/testing.md; the test presets in CMakePresets.json select by them).  Every test has one tier, what it
 # needs and so about what it costs:
@@ -229,6 +229,7 @@ flyx_add_unit_test(merge_test core/tokenizer/merge_test.cpp)
 flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
+add_dependencies(drafter_dir_test flyx-cpu_ref)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
@@ -799,12 +800,13 @@ add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.js
 # write themselves (no model, no Python).
 add_test(NAME bpe_merges COMMAND merge_test ${CMAKE_BINARY_DIR})
 add_test(NAME flyx_reader COMMAND flyx_format_test ${CMAKE_BINARY_DIR})
-# Models named as the Hugging Face Hub names them: fetching from a fake Hub on this machine, and a
-# DFlash2 drafter read from its authors' directory as python/convert writes it.
+# Models named as the Hugging Face Hub names them: fetching from a fake Hub on this machine.
 add_test(NAME hub COMMAND hub_test)
 set_tests_properties(hub PROPERTIES SKIP_RETURN_CODE 77)
 flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concurrent_fetch.py
                  ARGS $<TARGET_FILE:hub_test> SKIP_RETURN_CODE 77 TIMEOUT 90)
+# Every tiny block drafter from its authors' directory, from python/convert's files of it, alone and with its model, and
+# as the engine describes it: one drafter.
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
 add_test(NAME peft_dir COMMAND peft_dir_test)

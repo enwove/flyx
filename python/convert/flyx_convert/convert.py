@@ -3,14 +3,15 @@
 
     python -m flyx_convert --model Qwen3.5-4B/ --draft Qwen3.5-4B-DFlash2/ -o qwen35-4b.flyx
     python -m flyx_convert --draft Qwen3.8-27B-DFlash2/ -o qwen38-27b-dflash2.flyx   # a drafter file
-    python -m flyx_convert --draft Qwen3.8-27B-DSpine-b16/ -o qwen38-27b-dspine.flyx  # a DSpine drafter file
-    python -m flyx_convert --draft Qwen3.8-27B-EAGLE4/ -o qwen38-27b-eagle4.flyx       # an EAGLE-4 drafter file
     python -m flyx_convert --model MiniCPM5-1B/ -o minicpm5-1b.flyx                     # Llama, no drafter
     python -m flyx_convert --model MiniCPM5-1B/ --lora minicpm5-vlora/ -o minicpm5-1b-vlora.flyx  # its V-LoRA
     python -m flyx_convert --model gemma-4-31B-it/ -o gemma-4-31b-it.flyx               # Gemma 4, no drafter
 
-A drafter file holds a drafter (DFlash2, DSpine: dspine.py, or EAGLE-4: eagle4.py) alone: the engine takes
-it beside a model of any format, a GGUF included (--drafter-file).
+A block drafter (DFlash2, DFlash, DSpark, DSpine, EAGLE-4) is stored as its authors publish it: its config.json and
+its tensors under their own names, which the engine reads as it reads the drafter's own directory
+(models/drafters/directory.h).  Nothing here interprets either: what the engine does not run, or a drafter made for
+another model, it refuses when it opens the file.  A drafter file holds one alone: the engine takes it beside a model
+of any format, a GGUF included (--drafter-file).
 
 The target's own adapters (a V-LoRA, lora.py) come from the directory
 python/convert/export_vlora.py writes, for a Llama or a Qwen3 (--lora).
@@ -26,7 +27,7 @@ tokenizer with it: its assistant is read from its own directory beside the
 file (--drafter-file), and a drafter or V-LoRA written into it is refused.
 gpt-oss runs from llama.cpp's GGUF files, which need no conversion.
 
-Weights are copied as stored (BF16 stays BF16).  Tensor names become the
+Weights are copied as stored (BF16 stays BF16).  The model's tensor names become the
 engine's canonical names; the only data change is a row reorder of the
 Qwen3.5 attention query projection so that all query heads come before all
 gate heads.  Unknown tensors are an error, not a silent skip.  The model's
@@ -39,7 +40,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import math
 import os
 import re
 import struct
@@ -47,11 +47,9 @@ import sys
 
 import numpy as np
 
-from .dspine import canonical_dspine_config, check_dspine, dspine_tensors
-from .eagle4 import canonical_eagle4_config, check_eagle4, eagle4_tensors
-from .fileformat import NUMPY, Writer
+from .fileformat import DIRECTORY_CONFIG, NUMPY, Writer
 from .lora import add_lora
-from .rules import ATTN_LAYER_KEYS, DRAFT_LAYER_RULES, DRAFT_SKIP, check_tensors, layer_fields, map_name
+from .rules import ATTN_LAYER_KEYS, check_tensors, map_name
 from .tokenizer_export import export as export_tokenizer
 
 ST_DTYPES = {"BF16": "bf16", "F16": "f16", "F32": "f32", "F64": "f64", "I32": "i32", "I64": "i64", "U8": "u8",
@@ -267,154 +265,6 @@ def arch_of(hf_cfg: dict) -> str:
     raise ValueError(f"model type {t!r} is not supported (qwen3_5, qwen3, llama, gemma4)")
 
 
-# The head's candidates DSpark's Markov walk takes a step (its greedy walk is over the whole vocabulary): a wide pick
-# of the 1-bit draft head's (kWalkMax).  Over 12 prompts each of gsm8k, humaneval, mt-bench and alpaca, Qwen3-8B with
-# DeepSpec's dspark_qwen3_8b_block7 in its own evaluator accepted 6.58 / 5.89 / 3.70 / 3.82 tokens a round over the
-# whole vocabulary, 6.58 / 5.86 / 3.68 / 3.78 over the head's top 1024, 6.57 / 5.82 / 3.62 / 3.73 over its top 256,
-# 6.39 / 5.70 / 3.53 / 3.65 over its top 64 and 6.10 / 5.29 / 3.32 / 3.45 over its top 16.
-DSPARK_CANDIDATES = 1024
-
-
-# The block drafters a config.json names by its architecture, and the kind each converts to (core/modelfile/
-# drafter_dir.cpp's kDrafterArchitectures).
-_DRAFTER_ARCHITECTURES = {"DFlash2DraftModel": "dflash2", "DFlashDraftModel": "dflash", "Qwen3DSparkModel": "dspark",
-                          "DSparkDraftModel": "dspark", "DSpineDraftModel": "dspine",
-                          "LlamaForCausalLMEagle4": "eagle4"}
-
-
-def _drafter_config_kind(sc: dict) -> str:
-    """The block drafter a config.json is: by its architecture, else speculators' type ("dflash2"); "" for none."""
-    for a in sc.get("architectures", []):
-        if a in _DRAFTER_ARCHITECTURES:
-            return _DRAFTER_ARCHITECTURES[a]
-    return "dflash2" if sc.get("speculators_model_type") == "dflash2" else ""
-
-
-def canonical_dspark_config(sc: dict, target: dict | None) -> dict:
-    """A DSpark drafter's config (DeepSpec's "Qwen3DSparkModel" and SpecForge's "DSparkDraftModel", which nests
-    target_layer_ids / mask_token_id inside dflash_config): DFlash2's block drafter without the convolutions
-    (conv_taps 0), every row of the block a draft (draft_from 0: row k predicts the token after the anchor's k-th
-    successor), and a Markov head (markov_w1, markov_w2) in the selector's place with no hidden gate (sel_gate false).
-    Its embedding and head are frozen copies of the target's (the engine uses the target's); its confidence head is
-    left out (the rounds do not use it)."""
-    dc = sc["dflash_config"] if isinstance(sc.get("dflash_config"), dict) else sc
-    field = lambda key: dc[key] if key in dc else sc[key]  # noqa: E731
-    rank = int(field("markov_rank"))
-    if rank <= 0 or str(field("markov_head_type")).lower() != "vanilla":
-        raise ValueError("DSpark: a vanilla Markov head (markov_rank > 0) is supported")
-    ids = [int(i) for i in field("target_layer_ids")]
-    if any(i < 0 for i in ids):
-        raise ValueError("DSpark: a tap of the embedding (target layer -1) is not supported")
-    taps = [i + 1 for i in ids]
-    types = sc.get("layer_types") or ["full_attention"] * sc["num_hidden_layers"]
-    if any(t != "full_attention" for t in types):
-        raise ValueError(f"DSpark layer types {sorted(set(types))}: full attention is supported")
-    if target is not None:
-        if sc["vocab_size"] != target["vocab"] or sc["hidden_size"] != target["hidden"]:
-            raise ValueError("drafter vocabulary or width differs from the target's")
-        if any(not 1 <= t <= target["layers"] for t in taps):
-            raise ValueError(f"drafter taps {taps} outside the target's {target['layers']} layers")
-    return {
-        "kind": "dspark", **layer_fields(sc),
-        "block": field("block_size"), "mask_token": field("mask_token_id"), "taps": taps,
-        "conv_taps": 0, "conv_group": 1, "sel_rank": rank, "sel_topk": min(DSPARK_CANDIDATES, sc["vocab_size"]),
-        "window": 0, "draft_from": 0, "sel_gate": False,
-        "target": {"hidden": sc["hidden_size"], "vocab": sc["vocab_size"],
-                   "layers": target["layers"] if target else sc.get("num_target_layers")},
-    }
-
-
-def canonical_draft_config(sc: dict, target: dict | None) -> dict:
-    """A block drafter's config: a DSpark drafter's (canonical_dspark_config), a DSpine drafter's (dspine.py), or a
-    DFlash2 drafter's, from either way it is published:
-      speculators' ("speculators_model_type": "dflash2"; the layers under "transformer_layer_config";
-        aux_hidden_state_layer_ids: indices into the target's hidden states, 0 the embedding);
-      z-lab's and Inco's ("architectures": ["DFlash2DraftModel"], "dflash_config"; target_layer_ids: the target
-        layers whose outputs it reads, hidden_states[id + 1] in their code; a list that reaches num_target_layers
-        counts the hidden states themselves instead, the last the final norm's output, as Inco's drafter for
-        Inkling-2 does: its reference hands the ids to the capture DSpark's go to, as they are);
-    or a DFlash drafter's (z-lab's "DFlashDraftModel", what DFlash2 grew from; block_size beside its dflash_config):
-    DFlash2's block without convolutions (conv_taps 0) or selector (sel_rank 0, sel_topk 1: each row's draft the
-    head's best).
-    taps: the target's hidden state after that many layers; after all of them, the final norm's output.  softcap,
-    softcap_mode: the selector's soft cap on a candidate's logit (final_logit_softcapping), before it adds the
-    pair's correction or after (selector_softcap_mode).  window: each position attends to the positions less than
-    that far from it, both ways (0: all).  target: the model's canonical config, or None for a drafter file of its
-    own (the engine checks it against the model it is given with; "target" below names what it was made for)."""
-    kind = _drafter_config_kind(sc)
-    if kind == "dspark":
-        return canonical_dspark_config(sc, target)
-    if kind == "dspine":
-        return canonical_dspine_config(sc, target)
-    if kind == "eagle4":
-        return canonical_eagle4_config(sc, target)
-    dflash = kind == "dflash"
-    if "dflash_config" in sc:
-        if kind not in ("dflash2", "dflash"):
-            raise ValueError(f"drafter architectures {sc.get('architectures')!r}: no block drafter flyx reads")
-        dc, tl = sc["dflash_config"], sc
-        for key in ("conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
-            if dflash and key in dc:
-                raise ValueError(f"DFlash drafter: DFlash2's {key}")
-        ids = [int(i) for i in dc["target_layer_ids"]]
-        n_target = sc.get("num_target_layers")
-        hidden_states = isinstance(n_target, int) and not isinstance(n_target, bool) and n_target in ids
-        taps = ids if hidden_states else [i + 1 for i in ids]
-        vocab, target_hidden = tl["vocab_size"], tl["hidden_size"]
-        causal = sc.get("is_causal")  # their attention: None = causal where the layer slides
-    else:
-        if sc.get("speculators_model_type") != "dflash2":
-            raise ValueError(f"drafter type {sc.get('speculators_model_type')!r} is not supported (need dflash2)")
-        if sc.get("sample_from_anchor", False):
-            raise ValueError("sample_from_anchor=True is not supported")
-        dc, tl = sc, sc["transformer_layer_config"]
-        taps = [int(i) for i in sc["aux_hidden_state_layer_ids"]]
-        vocab = sc.get("draft_vocab_size", tl["vocab_size"])
-        target_hidden = sc.get("target_hidden_size") or tl["hidden_size"]
-        causal = False
-    types = tl.get("layer_types") or ["full_attention"] * tl["num_hidden_layers"]
-    if all(t == "full_attention" for t in types):
-        window = 0
-    elif all(t == "sliding_attention" for t in types) and tl.get("sliding_window"):
-        window = int(tl["sliding_window"])
-    else:
-        raise ValueError(f"draft layer types {sorted(set(types))}: all full or all sliding with one window")
-    if causal is None:
-        causal = window > 0
-    if target is not None:
-        if vocab != target["vocab"]:
-            raise ValueError("drafter vocabulary differs from the target's")
-        if target_hidden != target["hidden"]:
-            raise ValueError("drafter target_hidden_size does not match the model")
-        if any(not 1 <= t <= target["layers"] for t in taps):
-            raise ValueError(f"drafter taps {taps} outside the target's {target['layers']} layers")
-    draft = {
-        "kind": kind, **layer_fields(tl),
-        "block": sc["block_size"] if dflash else dc["block_size"], "mask_token": dc["mask_token_id"], "taps": taps,
-        "conv_taps": 0 if dflash else dc.get("conv_kernel_size", 2),
-        "conv_group": 1 if dflash else dc.get("conv_group_size", 16),
-        "sel_rank": 0 if dflash else dc.get("selector_rank", 256),
-        "sel_topk": 1 if dflash else dc.get("selector_top_k", 16),
-        "window": window, "draft_from": 1, "sel_gate": not dflash,
-        # causal (RadixArk's Qwen4-35B-A3B drafter): each row of the block attends to the rows up to its own only
-        "causal": bool(causal),
-        "target": {"hidden": target_hidden, "vocab": vocab,
-                   "layers": target["layers"] if target else sc.get("num_target_layers")},
-    }
-    softcap = dc.get("final_logit_softcapping")
-    if isinstance(softcap, (int, float)) and not isinstance(softcap, bool):
-        if not math.isfinite(softcap) or softcap < 0:
-            raise ValueError("draft final_logit_softcapping out of range")
-        if softcap > 0:
-            draft["softcap"] = float(softcap)
-    mode = dc.get("selector_softcap_mode")
-    if isinstance(mode, str):
-        if mode not in ("before_correction", "after_correction"):
-            raise ValueError(f"unsupported draft selector_softcap_mode: {mode}")
-        draft["softcap_mode"] = mode
-    return draft
-
-
 _T_RULES = [
     (r"embed_tokens\.weight", "embed"),
     (r"norm\.weight", "norm"),
@@ -468,17 +318,6 @@ _G4_MOE_KEYS = ("mlp.post_norm_1", "moe.norm", "moe.post_norm", "moe.router", "m
                 "moe.gate_up", "moe.down")
 _G4_LAYER_KEYS = ("in_norm", "attn.post_norm", "post_norm", "mlp.post_norm", "layer_scalar", "attn.q", "attn.k",
                   "attn.o", "attn.q_norm", "attn.k_norm", "mlp.gate", "mlp.up", "mlp.down")
-_D_RULES = DRAFT_LAYER_RULES + [
-    (r"layers\.(\d+)\.attention_conv\.base_kernel", "L{0}.attn_conv.base"),
-    (r"layers\.(\d+)\.attention_conv\.kernel_projection\.weight", "L{0}.attn_conv.proj"),
-    (r"layers\.(\d+)\.mlp_conv\.base_kernel", "L{0}.mlp_conv.base"),
-    (r"layers\.(\d+)\.mlp_conv\.kernel_projection\.weight", "L{0}.mlp_conv.proj"),
-    (r"candidate_selector\.predecessor_codebook", "sel.pred"),
-    (r"candidate_selector\.successor_codebook", "sel.succ"),
-    (r"candidate_selector\.hidden_projection\.weight", "sel.hid"),
-    (r"markov_head\.markov_w1\.weight", "sel.pred"),    # DSpark: W1[previous token]
-    (r"markov_head\.markov_w2\.weight", "sel.succ"),    # W2: [vocab, rank]
-]
 _MTP_RULES = [
     (r"fc\.weight", "fc"),
     (r"pre_fc_norm_embedding\.weight", "norm_emb"),
@@ -648,8 +487,6 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
         _check_mtp(n_mtp, mtp_seen)
         mtp = {"layers": n_mtp}
 
-    draft = _add_draft(w, draft_dir, cfg, log) if draft_dir else None
-
     tok_path = os.path.join(model_dir, "tokenizer.json")
     tok_info, blobs = export_tokenizer(tok_path)
     for k, v in blobs.items():
@@ -662,7 +499,7 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
     eos = _eos_ids(model_dir, tc, added)
     lora = add_lora(w, lora_dir, cfg, log) if lora_dir else None
     w.meta = {
-        "arch": arch, "config": cfg, "draft": draft, "mtp": mtp, "lora": lora, "quant": quant,
+        "arch": arch, "config": cfg, "mtp": mtp, "lora": lora, "quant": quant,
         "tokenizer": tok_info,
         "generation": _generation(model_dir, eos),
         # The engine reads the template (blob above) and recognises its output
@@ -678,53 +515,48 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
         w.meta["generation"]["sampling"] = sampling
     if lora:  # a reader that dropped the adapters would decode the plain model: format 2, which earlier builds refuse
         w.meta["requires"] = ["lora"]
+    if draft_dir:
+        w.meta["requires"] = w.meta.get("requires", []) + [DIRECTORY_CONFIG]
+        w.bundled.append(_drafter(draft_dir, log))
     w.write(out)
-    log(f"wrote {out}: {len(w.entries)} entries, draft={draft['kind'] if draft else 'none'}, "
+    log(f"wrote {out}: {len(w.entries)} entries, draft={w.meta['source']['draft'] or 'none'}, "
         f"mtp={mtp['layers'] if mtp else 0} layer(s), lora={lora['rank'] if lora else 'none'}, "
         f"weights={quant['format'] if quant else 'as stored'}, eos={eos}")
 
 
-def _add_draft(w: Writer, draft_dir: str, target: dict | None, log) -> dict:
-    """A block drafter's tensors as ``draft.`` names; its canonical config (canonical_draft_config)."""
-    draft = canonical_draft_config(_read_config(os.path.join(draft_dir, "config.json")), target)
-    dseen = set()
-    custom = {"dspine": (dspine_tensors, check_dspine), "eagle4": (eagle4_tensors, check_eagle4)}.get(draft["kind"])
-    if custom is not None:
-        read_tensors, check_fn = custom
-        with SafeTensors(draft_dir) as dst:
-            for canon, dt, arr in read_tensors(dst.names(), dst.read, draft, log):
-                w.add_tensor("draft." + canon, dt, arr.shape, np.ascontiguousarray(arr))
-                dseen.add(canon)
-        check_fn(draft, dseen)
-        return draft
-    with SafeTensors(draft_dir) as dst:
-        for name in dst.names():
-            inner = name[len("model."):] if name.startswith("model.") else name
-            if DRAFT_SKIP.match(inner):
+# The copies of its target's embedding and head a drafter's checkpoint may carry, by its architecture (an EAGLE-4's
+# head is its own).  The engine takes both from the target and reads past them, so they are left out for their size
+# alone (2.5 GB each for a 27B); a drafter of another architecture keeps every tensor.
+_TARGET_COPIES = {a: ("embed_tokens.", "lm_head.", "verifier_lm_head.") for a in (
+    "DFlash2DraftModel", "DFlashDraftModel", "Qwen3DSparkModel", "DSparkDraftModel", "DSpineDraftModel")}
+_TARGET_COPIES["LlamaForCausalLMEagle4"] = ("embed_tokens.",)
+
+
+def _drafter(draft_dir: str, log) -> Writer:
+    """A block drafter as published: its config.json, and its tensors (a sharded one's together) under their own names
+    and as stored, without its _TARGET_COPIES."""
+    w = Writer()
+    config = _read_config(os.path.join(draft_dir, "config.json"))
+    copies = next((_TARGET_COPIES[a] for a in config.get("architectures") or [] if a in _TARGET_COPIES), ())
+    with SafeTensors(draft_dir) as st:
+        for name in st.names():
+            if name.removeprefix("model.").startswith(copies):
                 log(f"draft: ignoring {name} (the engine uses the target's embedding and head)")
                 continue
-            # DFlash: its layers, fc and norms alone (no tensor of DFlash2's convolutions or selector is read)
-            canon = map_name(inner, DRAFT_LAYER_RULES if draft["kind"] == "dflash" else _D_RULES)
-            if canon is None:
-                raise ValueError(f"unknown draft tensor {name!r}")
-            arr, dt = dst.read(name)
-            w.add_tensor("draft." + canon, dt, arr.shape, np.ascontiguousarray(arr))
-            dseen.add(canon)
-    _check_draft(draft, dseen)
-    return draft
+            arr, dt = st.read(name)
+            w.add_tensor(name, dt, arr.shape, np.ascontiguousarray(arr).reshape(-1))
+    w.meta = {"arch": "drafter", "kind": "drafter", DIRECTORY_CONFIG: config,
+              "source": {"draft": os.path.basename(os.path.normpath(draft_dir))}}
+    return w
 
 
 def convert_draft(draft_dir: str, out: str, log=print) -> None:
-    """A drafter (DFlash2, DSpine, EAGLE-4) on its own -> a drafter file: the engine takes it beside a model of any
-    format (--drafter-file), and checks it against that model (the "target" its config names)."""
-    w = Writer()
-    draft = _add_draft(w, draft_dir, None, log)
-    w.meta = {"arch": "drafter", "kind": "drafter", "draft": draft,
-              "source": {"draft": os.path.basename(os.path.normpath(draft_dir))}}
+    """A drafter on its own -> a drafter file: the engine takes it beside a model of any format (--drafter-file), and
+    checks it against that model."""
+    w = _drafter(draft_dir, log)
+    w.meta["requires"] = [DIRECTORY_CONFIG]
     w.write(out)
-    block = f", block {draft['block']}" if "block" in draft else ""
-    log(f"wrote {out}: {len(w.entries)} entries, a {draft['kind']} drafter of {draft['layers']} layer(s){block}, "
-        f"taps {draft['taps']}, window {draft['window'] or 'none'}")
+    log(f"wrote {out}: {len(w.entries)} entries, the drafter {w.meta['source']['draft']}")
 
 
 def _add_linear(w: Writer, st: SafeTensors, name: str, canon: str, cfg: dict, reorder_q: bool = True) -> None:
@@ -805,7 +637,6 @@ def _eos_ids(model_dir: str, tc: dict, added: dict) -> list[int]:
 
 _GDN_LAYER_KEYS = ("in_norm", "post_norm", "gdn.qkv", "gdn.z", "gdn.b", "gdn.a", "gdn.conv", "gdn.A_log",
                    "gdn.dt_bias", "gdn.norm", "gdn.out", "mlp.gate", "mlp.up", "mlp.down")
-_DRAFT_CONV_KEYS = ("attn_conv.base", "attn_conv.proj", "mlp_conv.base", "mlp_conv.proj")
 
 
 
@@ -847,17 +678,6 @@ def _check_mtp(layers, seen):
     for j in range(layers):
         need |= {f"L{j}.{n}" for n in ATTN_LAYER_KEYS}
     check_tensors("MTP", need, seen)
-
-
-def _check_draft(d, seen):
-    # The tensors its config says it has (drafter_dir.cpp's check): convolutions where it has taps of them, the
-    # selector where it has a rank, its hidden gate where it has one (sel_gate).
-    conv, gate = d["conv_taps"] > 0, d["sel_gate"]
-    need = {"fc", "hidden_norm", "norm"} | ({"sel.pred", "sel.succ"} if d["sel_rank"] > 0 else set())
-    need |= {"sel.hid"} if gate else set()
-    for j in range(d["layers"]):
-        need |= {f"L{j}.{n}" for n in ((*ATTN_LAYER_KEYS, *_DRAFT_CONV_KEYS) if conv else ATTN_LAYER_KEYS)}
-    check_tensors("draft", need, seen)
 
 
 def main(argv=None):
