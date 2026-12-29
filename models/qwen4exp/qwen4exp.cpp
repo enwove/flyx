@@ -15,6 +15,7 @@
 
 #include "models/common/expert_prior.h"
 #include "models/common/gdn_block.h"
+#include "models/common/program_model.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
@@ -175,35 +176,15 @@ VisionWeights vision_only_weights(const Tables& T, std::span<const flyx_node> pr
   return out;
 }
 
-class Decoder final : public Model {
+class Decoder final : public common::ProgramModel {
  public:
-  explicit Decoder(const ModelFile& file) : Model(file), meta_(file) {}
+  explicit Decoder(const ModelFile& file) : ProgramModel(file), meta_(file) { tap_opens_head_ = true; }
   const char* load_note() const override {
     if (dense_only_)
       return "qwen4exp GGUF attention.compress_ratios are all zero. Using full dense attention (sparse QSA disabled).";
     return vision_note_.empty() ? nullptr : vision_note_.c_str();
   }
   void build(const ModelFile& file, const ModelOptions& options);
-  std::vector<flyx_node> prefill_program() const override {
-    // The post-norm tap opens the head's step (output_hc's collapse, the tap, the head): a drafter's context
-    // after it keeps that one step whole, as in Inkling-2.  The context reads the taps only.
-    auto p = trunk_;
-    p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-    drafters_reg_.emit_contexts(&p);
-    return p;
-  }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    std::vector<flyx_node> p;
-    if (width > 0)
-      p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
-                        : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
-    p.insert(p.end(), trunk_.begin(), trunk_.end());
-    p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-    p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-    p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-    drafters_reg_.emit_contexts(&p);
-    return p;
-  }
   const interfaces::ModuleNode* model_tree() const override;
   int target_layers() const override { return static_cast<int>(layer_blocks_.size()); }
   interfaces::LayerBlocks layer_blocks(int layer) const override {
@@ -225,6 +206,9 @@ class Decoder final : public Model {
     int hc_ffn_scatter = -1;
   };
   int hc_block(int phase, const std::string& prefix, int rank, double eps);
+  void add_layers(std::vector<flyx_node>* p, bool /*prefill*/) const override {
+    p->insert(p->end(), trunk_.begin(), trunk_.end());
+  }
   flyx_norm input_norm(const std::string& name, double eps);
   std::string ffn_norm_name(const std::string& prefix) const;
   int gdn_block(const std::string& prefix);
@@ -235,15 +219,13 @@ class Decoder final : public Model {
   int ple_block(const std::string& prefix);
   GgufMeta meta_;
   int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
-  int embed_ = -1, head_ = -1;
   bool hc_ = false;  // hyper-connections: streams_ residual streams; else one, a plain pre-norm residual
   bool dense_only_ = false;
   int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
   double eps_ = 0;
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
-  std::vector<flyx_node> trunk_;
+  std::vector<flyx_node> trunk_;  // what runs between the embedding and the head
   std::vector<interfaces::LayerBlocks> layer_blocks_;
-  drafters::DrafterRegistry drafters_reg_;
   bool tree_route_ = false;
   Qwen4Trunk tree_trunk_;
   interfaces::ModuleNode tree_, tree_q8_;
@@ -731,17 +713,9 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   drafters_reg_.scan(file, target, &mtp_hooks, &unclaimed);
 
   vision::Qwen3VlConfig vision_cfg{};
-  for (int i : unclaimed) {
-    const nlohmann::json& ch = file.header().at("companions").at(size_t(i));
-    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
-    if (vision::is_mmproj_header(ch)) {
-      if (!options.vision) continue;
-      if (vision_cfg.enabled) throw std::runtime_error(what + "the model already has a vision encoder");
-      vision::read_qwen3vl_mmproj(ch, i, h_, &vision_cfg, what);
-    } else {
-      throw std::runtime_error(what + "holds no drafter or vision encoder this model takes");
-    }
-  }
+  if (const int i = vision::find_projector(file, unclaimed); i >= 0 && options.vision)
+    vision::read_qwen3vl_mmproj(file.header().at("companions").at(size_t(i)), i, h_, &vision_cfg,
+                                "companion file " + std::to_string(i + 1) + ": ");
 
   std::string err;
   std::vector<Drafter> requested;
@@ -803,7 +777,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   auto run = [this](int block) {
     if (block >= 0) trunk_.push_back({FLYX_NODE_RUN, block, 0, 0});
   };
-  run(embed_);
   run(hc_expand);
   for (int i = 0; i < n; ++i) {
     drafters_reg_.emit_pre_visit_taps(&trunk_, i);
