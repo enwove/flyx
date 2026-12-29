@@ -1095,6 +1095,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
       mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
     }
+    join_experts_leaving(mp);
     copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
     return;
   }
@@ -5156,8 +5157,9 @@ struct MoeRun {
   // parts (expert_cache_beside): the plan right after the router (route_experts), then the planes ahead of the down
   // planes beside what lies between the router and the experts' GEMMs (a latent block's latent_down, and the MLP
   // beside its experts; from the side rows' READ on, the mixer too: routes_ahead), then the down planes beside the
-  // gate|up GEMM and its activation (gather_gate: the first part's end; the gather stream's join: the copies').  The
-  // same kernels in the same order on the cache's tables; the work beside them reads none of what they write.
+  // gate|up GEMM and its activation (gather_gate: the first part's end; the gather stream's join: the copies'), then
+  // the experts that left their slots to host memory, beside whatever follows (ResState::experts_leaving).  The same
+  // kernels in the same order on the cache's tables; the work beside them reads none of what they write.
   const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
   const bool cache_beside =
       cache_runs && ps.round && !ps.batch && s->m->opt.expert_overlap && s->gather_side.st && st == s->st;
@@ -5609,9 +5611,11 @@ void MoeRun::route_experts(const float* r_rows) {
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, nullptr, f.route_histogram + (ps.round ? E : 0), nullptr, st);
-  if (cache_beside)
+  if (cache_beside) {
     expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, f.paged_dn.data_off, st, s->gather_side.st,
-                        s->gather_side.fork, s->gather_gate, s->gather_side.join);
+                        s->gather_side.fork, s->gather_gate, s->gather_side.join, /*aside=*/ps.res != nullptr);
+    if (ps.res) ps.res->experts_leaving = true;
+  }
 }
 
 void MoeRun::place_shared_expert() {
@@ -5881,12 +5885,16 @@ void MoeRun::paged_experts() {
   // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
   // wait (moe_bank_down) starts after that kernel's, so after the copies.  Copies made beside (cache_beside,
   // route_experts): their first part is waited for here, before that kernel, the rest before the down GEMM
-  // (direct_experts).  A pass of more pairs than a plan takes reads the experts where they are.
+  // (direct_experts); they follow an earlier layer's experts on their way to host memory on their own stream, any other
+  // layer's reads there wait for those.  A pass of more pairs than a plan takes reads the experts where they are.
   if (cache_beside) {
     CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-  } else if (cache_runs) {
-    expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
-    expert_cache_fill(*f.paged_cache, st);
+  } else {
+    join_experts_leaving(ps);
+    if (cache_runs) {
+      expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
+      expert_cache_fill(*f.paged_cache, st);
+    }
   }
   const auto grouped_kernel = [&](const ExpertMat& w, int columns) {
     if (!has_table) return GroupedMoe::none;

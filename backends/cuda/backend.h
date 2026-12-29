@@ -2561,6 +2561,8 @@ struct ResState {
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   bool ahead_work = false;           // ... onto ahead_side, likewise
+  bool experts_leaving = false;      // ... onto gather_side (expert_cache_beside's write-backs), likewise, and before a
+                                     // kernel of the pass's stream reads experts in host memory (join_experts_leaving)
   bool fold_work = false;            // ... onto fold_side (a commit's ShortConv windows), likewise
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
@@ -2837,6 +2839,8 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
 void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
+// The pass's stream follows the experts still on their way to host memory (ResState::experts_leaving), if any are.
+void join_experts_leaving(const Pass& ps);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks,
 // Pass::kept_rows), but the last `leave` positions, in the pass's row buffers before its own rows fill them;
 // settle_kept: every such row but the last `leave`, out of a round.  beside: a round's on its side stream

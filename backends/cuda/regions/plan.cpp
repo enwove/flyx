@@ -1542,6 +1542,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (head) before_node(cur, end, kNoNode);  // the pass's state as the loop leaves it before the tail's first node
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  join_experts_leaving(cur);
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
   kept_context_join(ps);
@@ -1855,6 +1856,13 @@ void kept_context_join(const Pass& ps) {
   if (!ps.s->kept_beside) return;
   CK(cudaStreamWaitEvent(ps.v.L.st, ps.v.L.side->join, 0));
   ps.s->kept_beside = false;
+}
+
+void join_experts_leaving(const Pass& ps) {
+  if (!ps.res || !std::exchange(ps.res->experts_leaving, false)) return;
+  const SideStream& side = ps.s->gather_side;
+  CK(cudaEventRecord(side.join, side.st));
+  CK(cudaStreamWaitEvent(ps.v.L.st, side.join, 0));
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {

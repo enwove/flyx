@@ -138,7 +138,8 @@ constexpr int kFillAhead = 4;  // chunks a block has on the bus at once
 // is spread as wide as several: `units` of 16 bytes an expert from its unit `first`.  Each unit is one thread's: it has
 // read both of a swap's places before it writes either.
 __global__ void __launch_bounds__(kFillThreads)
-    k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint32_t first, uint32_t units) {
+    k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint8_t* aside, size_t bytes,
+                        uint32_t first, uint32_t units) {
   const int n = *copies;
   if (n <= 0) return;
   const uint32_t chunks = (units + kFillThreads - 1) / kFillThreads, total = uint32_t(n) * chunks;
@@ -156,7 +157,8 @@ __global__ void __launch_bounds__(kFillThreads)
       dst[a] = reinterpret_cast<uint4*>(e.dst) + first + unit;
       if (!e.back) continue;
       out[a] = *dst[a];
-      back[a] = reinterpret_cast<uint4*>(e.back) + first + unit;
+      uint8_t* const to = aside && item < kExpertCacheAside ? aside + item * bytes : e.back;
+      back[a] = reinterpret_cast<uint4*>(to) + first + unit;
     }
 #pragma unroll
     for (int a = 0; a < kFillAhead; ++a) {
@@ -165,6 +167,22 @@ __global__ void __launch_bounds__(kFillThreads)
     }
   }
   if (wrote_host) host_writes_done();  // host memory a later round's kernels read
+}
+
+// The experts a fill set aside, to their host places.
+__global__ void __launch_bounds__(kFillThreads)
+    k_expert_cache_home(const int32_t* copies, const ExpertCacheCopy* copy, const uint8_t* aside, size_t bytes) {
+  const int n = min(*copies, kExpertCacheAside);
+  if (n <= 0) return;
+  const uint32_t units = uint32_t(bytes / 16), chunks = (units + kFillThreads - 1) / kFillThreads;
+  const uint32_t total = uint32_t(n) * chunks;
+  for (uint32_t at = blockIdx.x; at < total; at += gridDim.x) {
+    const uint32_t item = at / chunks, unit = (at - item * chunks) * kFillThreads + threadIdx.x;
+    uint8_t* const back = copy[item].back;
+    if (back && unit < units)
+      reinterpret_cast<uint4*>(back)[unit] = reinterpret_cast<const uint4*>(aside + item * bytes)[unit];
+  }
+  host_writes_done();  // host memory a later round's kernels read
 }
 
 }  // namespace
@@ -186,18 +204,24 @@ void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cu
   k_expert_cache_plan<<<1, kPlanThreads, ages, st>>>(t, ids, pairs);
 }
 
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, size_t lo, size_t hi) {
+void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, size_t lo, size_t hi, bool aside) {
   if (!t.copies || !t.bytes || t.bytes % 16 || t.bytes / 16 > UINT32_MAX)
     throw std::logic_error("expert_cache_fill: an expert's bytes are no multiple of 16");
   if (!hi) hi = t.bytes;
   if (lo % 16 || hi % 16 || lo >= hi || hi > t.bytes)
     throw std::logic_error("expert_cache_fill: no range of an expert's 16-byte units");
   k_expert_cache_fill<<<blocks > 0 ? blocks : kExpertCacheFillBlocks, kFillThreads, 0, st>>>(
-      t.copies, t.copy, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
+      t.copies, t.copy, aside ? t.aside : nullptr, t.bytes, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
+}
+
+void expert_cache_home(const ExpertCacheTables& t, cudaStream_t st, int blocks) {
+  if (!t.aside) throw std::logic_error("expert_cache_home: no room aside");
+  k_expert_cache_home<<<blocks > 0 ? blocks : kExpertCacheFillBlocks, kFillThreads, 0, st>>>(t.copies, t.copy, t.aside,
+                                                                                            t.bytes);
 }
 
 void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, size_t first, cudaStream_t st,
-                         cudaStream_t side, cudaEvent_t fork, cudaEvent_t first_join, cudaEvent_t join) {
+                         cudaStream_t side, cudaEvent_t fork, cudaEvent_t first_join, cudaEvent_t join, bool aside) {
   const auto ok = [](cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' fork and joins");
   };
@@ -205,10 +229,11 @@ void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, 
   expert_cache_plan(t, ids, pairs, st);
   ok(cudaEventRecord(fork, st));
   ok(cudaStreamWaitEvent(side, fork, 0));
-  expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
+  expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first, aside);
   ok(cudaEventRecord(first_join, side));
-  expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
+  expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes, aside);
   ok(cudaEventRecord(join, side));
+  if (aside) expert_cache_home(t, side, kExpertCacheBesideBlocks);
 }
 
 }  // namespace flyx::cuda

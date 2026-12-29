@@ -18,6 +18,10 @@ constexpr int kExpertCacheExperts = 1024;  // the most experts a cached layer ha
 constexpr int kExpertCachePairs = 1024;    // the most (row, expert) pairs one plan takes
 // The most slots of one cache: a plan holds their ages in shared memory, of which every GPU gives a block 96 KB.
 constexpr int kExpertCacheSlots = 22528;
+// The experts one plan's copies set aside on their way out (ExpertCacheTables::aside); past them, each goes to host
+// memory in the copy that brings its successor.  Heuristic: a decode round copies one or two experts a layer
+// (docs/design/weight-offload.md), and room for 8 is a few MiB.
+constexpr int kExpertCacheAside = 8;
 
 // expert_slot of an expert in host memory: its bytes are the pinned host copy's.
 constexpr int32_t kExpertCacheHost = -1;
@@ -65,6 +69,7 @@ struct ExpertCacheTables {
   int layer = 0, experts = 0;                       // this layer among them, and its experts
   int most_slots = 0;                               // the arrays' length: the experts of every layer of the cache
   size_t bytes = 0;                                 // an expert's bytes, a multiple of 16
+  uint8_t* aside = nullptr;                         // room for kExpertCacheAside experts, one for all layers' plans
 };
 
 // Once, before the first plan, and not inside a graph's capture: the plan's shared memory for kExpertCacheSlots ages.
@@ -85,16 +90,22 @@ constexpr int kExpertCacheFillBlocks = 128;
 // Copies made beside other work on the device (expert_cache_beside), in fewer blocks than a fill alone:
 // docs/design/weight-offload.md's "Why these defaults" has what 16 rests on.
 constexpr int kExpertCacheBesideBlocks = 16;
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0, size_t lo = 0, size_t hi = 0);
+// `aside`: a slot's own bytes go to t.aside, for the first kExpertCacheAside copies, and from there to their place in
+// one launch of expert_cache_home, after every byte's fill and before the next fill that sets experts aside.
+void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0, size_t lo = 0, size_t hi = 0,
+                       bool aside = false);
+void expert_cache_home(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0);
 
 // A round's copies beside its GEMMs: the plan on `st` (its end recorded on `fork`), then the copies on `side`, beside
 // what `st` runs next, in two parts.  The first `first` bytes of every expert (a multiple of 16: its planes ahead of
 // the down planes), then `first_join`, which the block's gate|up GEMM waits for; the rest, beside that GEMM and its
-// activation, then `join`, which the down GEMM waits for.  A graph captured over such rounds gains at most
-// kExpertCacheForks branches a block: the plan's to the copies, the first part's to the gate|up GEMM, and the copies'
-// to what `side` runs next (the next block's copies).
+// activation, then `join`, which the down GEMM waits for.  With `aside`, the experts that leave go to host memory after
+// that, so that none of these GEMMs waits for them (the two directions together are no faster than one alone): whatever
+// next reads experts there follows `side`, as the next copies on it do.  A graph captured over such rounds gains at
+// most kExpertCacheForks branches a block: the plan's to the copies, the first part's to the gate|up GEMM, and the
+// copies' to what `side` runs next (the experts that leave, or the next block's copies).
 constexpr size_t kExpertCacheForks = 3;
 void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, size_t first, cudaStream_t st,
-                         cudaStream_t side, cudaEvent_t fork, cudaEvent_t first_join, cudaEvent_t join);
+                         cudaStream_t side, cudaEvent_t fork, cudaEvent_t first_join, cudaEvent_t join, bool aside);
 
 }  // namespace flyx::cuda

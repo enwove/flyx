@@ -124,6 +124,7 @@ struct CacheRig {
     all.experts = E;
     all.most_slots = experts;
     all.bytes = B;
+    all.aside = put(std::vector<uint8_t>(B * kExpertCacheAside));
     for (int l = 0; l < layers; ++l) {
       all.layer = l;
       all.copies = put(std::vector<int32_t>(1, 0));
@@ -222,14 +223,16 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   int* ids = dev<int>(size_t(pairs) * size_t(layers));
   cudaStream_t st = nullptr;
   CK(cudaStreamCreate(&st));
-  // The copies whole or in two parts, as a round's go beside its GEMMs.
+  // The copies whole, or as a round's go beside its GEMMs: in two parts, the experts that leave set aside and then sent
+  // home.
   const auto launch = [&](int l, int blocks, bool parts) {
     const ExpertCacheTables& t = rig.t[size_t(l)];
     expert_cache_plan(t, ids + l * pairs, pairs, st);
     const size_t part = t.bytes / 32 * 16;
     if (parts && part) {
-      expert_cache_fill(t, st, blocks, 0, part);
-      expert_cache_fill(t, st, blocks, part);
+      expert_cache_fill(t, st, blocks, 0, part, true);
+      expert_cache_fill(t, st, blocks, part, 0, true);
+      expert_cache_home(t, st, blocks);
     } else {
       expert_cache_fill(t, st, blocks);
     }

@@ -128,7 +128,10 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   c.places = m->host_pinned<const uint8_t*>(c.layers.size() * kExpertCacheExperts);
   std::memset(c.host, 0, c.image_bytes);
   CK(create_event_flags(&c.turn, cudaEventDisableTiming));
+  size_t aside = 0;
+  for (const ExpertCache& cache : c.caches) aside = std::max(aside, cache.bytes * kExpertCacheAside);
   uint8_t* const device = m->alloc<uint8_t>(c.image_bytes + lists);
+  uint8_t* const room = m->alloc<uint8_t>(aside);  // (one stream's turn at a time: ExpertCacheTurn)
   uint8_t* list = device + c.image_bytes;
   for (const ExpertCache& cache : c.caches) {
     const Image im = image_of(device + cache.image_at, cache), mirror = image_of(c.host + cache.image_at, cache);
@@ -149,6 +152,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.experts = el.n_experts;
       t.most_slots = cache.most_slots;
       t.bytes = cache.bytes;
+      t.aside = room;
       l.prompt_seen.assign(size_t(el.n_experts), 0);
     }
   }

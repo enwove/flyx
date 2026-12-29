@@ -125,9 +125,10 @@ class ExpertCacheTurn {
 // The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache: the
 // blocks of every layer that takes it, whatever the bound plan leaves its cold experts to, or only those of the layers
 // the bound plan gives one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.  Each
-// launch adds at most kExpertCacheKernels kernels (the plan, the copies' two parts, and the grouping that a routing
-// ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches (expert_cache_beside).
-constexpr size_t kExpertCacheKernels = 4;
+// launch adds at most kExpertCacheKernels kernels (the plan, the copies' two parts, the experts that leave, and the
+// grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches
+// (expert_cache_beside).
+constexpr size_t kExpertCacheKernels = 5;
 size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.

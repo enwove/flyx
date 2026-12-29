@@ -511,13 +511,17 @@ written on either (the bus carries both directions at once). In a round the copi
 **Why these defaults**, below) in two parts: every expert's gate and up planes, which its object holds ahead of its down
 planes, and then those. The gate|up GEMM waits for the first part alone, and it and its activation run while the down
 planes copy; the down GEMM waits for the rest (`expert_overlap=0`: one launch in line, before the experts' first GEMM).
-The plan runs right after the router, so a latent block (NemoChonk's) runs its `latent_down` and the MLP beside its
+None of them waits for the experts that leave: those step aside on the device (`kExpertCacheAside`, room for 8 that all
+layers share; a round's plan that moves more writes the others back in the copy itself) and `expert_cache_home` takes
+them to their host places after the copies, on the same stream, beside whatever the layer and the next one run. What next
+reads experts in host memory waits for that: the next copies as their stream's next work, any other layer's reads and
+the round's end by `join_experts_leaving`. The plan runs right after the router, so a latent block (NemoChonk's) runs its `latent_down` and the MLP beside its
 experts, which read none of what the copies write, beside the first part. A block that routes from its layer's side
 rows, on a router that reads them as they are (`router_f32`) and a routing that writes nothing the mixer reads, launches
 its router, its routing and the plan as soon as those rows are written (the layer's side READ, the MTP layer's side
 norm), so that its copies run beside the layer's mixer too. All are nodes of the round's captured graph, whose addresses
 do not change; the room kept for the round graphs counts them, and the branches they add (the plan's to the copies, the
-first part's to the gate|up GEMM, the copies' to the next block's), for every MoE block whose layer some layout may give
+first part's to the gate|up GEMM, the copies' to the experts that leave), for every MoE block whose layer some layout may give
 the cache, whatever the bound layout leaves its cold experts to, also in a graph counted before a layout gave its layer
 one (at load, say). Experts past the slots, and rounds of more than 1,024 (row, expert) pairs, are read from host
 memory. Rounds of one session or of several at once, and prompt passes, follow one another on the GPU while a cache is
@@ -605,6 +609,14 @@ the rounds drafted from the prompt) after [benchmarks.md](../benchmarks.md)'s 25
 (259,948 prompt tokens) on an RTX 5080 16 GB (driver 620.70.06), each run from the same saved expert profile, with
 `flyx bench MODEL --prompts prompt.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision -v --auto default`:
 36.6 and 36.7 tok/s with 32 blocks, 37.5 and 37.5 with 16, the same reply. Fewer than 16 were not run there.
+
+The experts that leave go last because the two directions together are no faster than one alone: on the RTX 5070 Ti
+above (PCIe 5.0 x16, DDR5-6000), experts of 1.77 MB came in at 47 to 52 GB/s alone and at 25 to 30 when each changed
+places with one that left, and the copy engine did the same (54.9 and 27.9). In rounds of 4 rows of the model above,
+the time in which nothing but copies ran fell from 1.6 ms to 0.9 of about 9. Three runs of each, taken in turn, the same
+replies token for token: the advice decoded at 290.3, 300.0 and 296.1 tok/s with the swap in one copy and at 306.3, 308.0
+and 310.0 with the experts that leave after it; the essay at 279.0 to 284.1 and 285.9 to 288.6; the JSON records (two
+runs) at 667.7 and 698.1, and 697.6 and 702.7.
 
 ## Dense layer streaming
 
