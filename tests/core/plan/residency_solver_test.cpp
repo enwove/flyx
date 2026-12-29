@@ -2,7 +2,7 @@
 // Prefill residency solver (core/plan/residency_solver.h):
 //   1. Exact hand-verified ring overlap pricing (StepExecutor three-timeline model: CPU stage, PCIe copy, GPU compute, VMM).
 //   2. Exact branch-and-bound optimality on small heterogeneous manifests + JSON round-trip bit-exactness.
-//   3. Pinned vs pageable tier optimization including staging-ring shrinkage when pinning oversized pieces.
+//   3. Given host tiers: what leaves pinned memory, and in which order, where the budget cannot hold them.
 //   4. Other-phase host copies (Part 1 physics) and tight-RAM feasibility via GPU residency.
 //   5. Monotonic device-budget sweep (synthetic Inkling layout + real Inkling-2-Mini NVFP4 when FLYX_HAND_PLAN_MODEL set),
 //      asserting monotonic resident_bytes decrease, monotonic makespan non-decrease, hand-plan fit at every feasible
@@ -420,49 +420,9 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
   }
 }
 
-void test_pinned_tier_shrinks_stage_ring() {
-  // Large embed (512 B) + four 256 B layers (aligned to kStreamArenaAlignBytes=256 so 0 alignment slack).
-  // Device budget = exact floor (512 + 256 + 10 = 778 B) -> 0 spare VRAM for any resident weight.
-  // Pinned budget = 1100 B:
-  //   - If all weights are pageable: stage_ring = 2 * 512 = 1024 B (fits, slow staging of 1536 B).
-  //   - If embed (512 B) is pinned and layers are pageable: pinned = 512 + 2 * 256 = 1024 B <= 1100 B
-  //     (shrinks stage_ring from 1024 B to 512 B AND eliminates 512 B of startup embed staging!).
-  ResourceManifest m;
-  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 512);
-  int w[4];
-  for (int i = 0; i < 4; ++i) w[i] = add_obj(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 256);
-  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10, {{emb, 0, 512, Access::read}}));
-  for (int i = 0; i < 4; ++i)
-    m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
-
-  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
-  ResidencySolverInput in;
-  in.manifest = &m;
-  in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  in.budgets.device_bytes = floor_wr.arena_peak_bytes;  // exact floor: 0 spare VRAM for resident weights
-  in.budgets.pinned_bytes = 1100;
-  in.budgets.ram_bytes = 4096;
-  in.speeds.step_compute_ms = {10.0, 20.0, 20.0, 20.0, 20.0};
-  in.speeds.pcie_h2d_bytes_per_ms = 50.0;
-  in.speeds.pcie_d2h_bytes_per_ms = 50.0;
-  in.speeds.stage_bytes_per_ms = 25.0;
-  in.candidate_pull_ahead = {1};
-  in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
-
-  const auto res = plan::solve_prefill_residency(in);
-  check(res.ok, "solver finds pinned-embed + pageable-layers solution under tight pinned budget: " + res.error);
-  check(res.walk_plan.keep[size_t(emb)] == Keep::streamed && res.walk_plan.host_pageable[size_t(emb)] == 0,
-        "oversized embed is kept pinned to shrink stage_ring from 1024 B to 512 B");
-  check(res.walk_result.stage_ring_bytes == 512 && res.pinned_peak_bytes <= 1100,
-        "stage_ring shrank to 512 B and fits within 1100 B pinned budget");
-  verify_json_roundtrip_and_fit(m, res, in.budgets, "stage_ring_shrink");
-}
-
-// Six layers, each streaming its weights and its K/V.  With the K/V in pageable memory the plan is one byte over the
-// pinned budget, so weights have to follow it there: no more of them than that, and the K/V stays where it is (pinned
-// again, its bytes were paid for with every weight).
-void test_spilled_kv_stays_pageable_beside_split_weights() {
+// Six layers, each streaming its weights and its K/V, every host copy pinned.  A pinned budget short of them moves the
+// K/V to pageable memory where that is enough; else weights move and the K/V stays.
+void test_kv_spills_before_weights() {
   constexpr int kLayers = 6;
   ResourceManifest m;
   std::vector<int> weights, kv;
@@ -474,10 +434,9 @@ void test_spilled_kv_stays_pageable_beside_split_weights() {
                                 {{weights.back(), 0, 1024, Access::read}, {kv.back(), 0, 512, Access::read_write, 512}}));
     compute.push_back(20.0);
   }
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m)).arena_peak_bytes;  // nothing stays on the device
   in.budgets.ram_bytes = 1 << 20;
   in.speeds.step_compute_ms = compute;
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
@@ -485,25 +444,26 @@ void test_spilled_kv_stays_pageable_beside_split_weights() {
   in.speeds.stage_bytes_per_ms = 25.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
+  // Nothing stays on the device.
+  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m), plan::pass_walk_options(in.contract)).held_peak_bytes;
 
   const auto count_pageable = [](const ResidencySolverResult& r, const std::vector<int>& ids) {
-    return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.walk_plan.host_pageable[size_t(id)] != 0; });
+    return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.ok && r.walk_plan.host_pageable[size_t(id)]; });
   };
-  in.budgets.pinned_bytes = plan::solve_prefill_residency(in).pinned_peak_bytes - 1;
-  const auto kv_spilled = plan::solve_prefill_residency(in);
+  in.budgets.pinned_bytes = test::solve_one_pass(in).pinned_peak_bytes - 1;
+  const auto kv_spilled = test::solve_one_pass(in);
   check(kv_spilled.ok && count_pageable(kv_spilled, kv) == kLayers && count_pageable(kv_spilled, weights) == 0,
         "one byte short of all pinned: the K/V alone moves to pageable memory (" + kv_spilled.error + ")");
 
+  verify_json_roundtrip_and_fit(m, kv_spilled, in.budgets, "K/V spilled");
+
+  in.certify_small_domain = false;  // a certified search moves no weight the load pinned
   in.budgets.pinned_bytes = kv_spilled.pinned_peak_bytes - 1;
-  const auto both = plan::solve_prefill_residency(in);
-  const auto moved = count_pageable(both, weights);
-  check(both.ok && count_pageable(both, kv) == kLayers,
-        "one byte short of that: the K/V stays pageable, " + std::to_string(count_pageable(both, kv)) + " of " +
-            std::to_string(kLayers) + " (" + both.error + ")");
-  check(both.ok && moved >= 1 && moved < kLayers,
-        "the weights that close the shortfall move, not every one: " + std::to_string(moved));
-  verify_json_roundtrip_and_fit(m, both, in.budgets, "spilled K/V beside split weights");
+  const auto demoted = test::solve_one_pass(in);
+  check(demoted.ok && count_pageable(demoted, kv) == 0 && count_pageable(demoted, weights) > 0 &&
+            demoted.pinned_peak_bytes <= in.budgets.pinned_bytes,
+        "one byte short of that: weights move instead, and the K/V stays pinned (" + demoted.error + ")");
 }
 
 // The previous prompt's ring (1024 B) is held where this one needs 512 B: the plan keeps it, counts it in the pinned
@@ -1724,8 +1684,7 @@ int main(int argc, char** argv) {
   test_ring_overlap_pricing_by_hand();
   test_exact_solver_and_json_roundtrip();
   test_r1_decode_and_fixed_tier_are_not_exchangeable();
-  test_pinned_tier_shrinks_stage_ring();
-  test_spilled_kv_stays_pageable_beside_split_weights();
+  test_kv_spills_before_weights();
   test_held_stage_ring_is_kept();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();

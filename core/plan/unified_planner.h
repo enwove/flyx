@@ -163,7 +163,7 @@ struct RuntimeStateSnapshot {
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
-  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  // Whether the host copy of a weight is pageable; before the load has fixed the tiers, none is.
   bool pageable_weight(uint64_t key) const {
     return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
   }

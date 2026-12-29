@@ -4,10 +4,9 @@
 // Given a manifest, real memory budgets (held VRAM, pinned host RAM, available private host RAM), measured speeds
 // (per-step GPU compute time, measured pinned PCIe H2D/D2H rates, measured CPU pageable->pinned
 // staging rate, optional VMM cost model), and which objects another session phase (e.g. decode layout) moves off the
-// GPU, solves per weight object:
-//   - resident for the pass vs streamed;
-//   - for streamed weights: pinned vs pageable host home;
-//   - ring depth (pull_ahead, stage_ahead).
+// GPU, solves which weight objects stay resident for the pass and which are streamed, and the ring depth (pull_ahead,
+// stage_ahead).  Each weight's host copy keeps the tier the load gave it, unless a pinned budget it cannot meet
+// otherwise moves some to pageable memory.
 //
 // Constraints (walk formulas):
 //   held_vram_bytes        = walk.arena_peak_bytes <= budgets.device_bytes
@@ -102,9 +101,8 @@ struct ResidencySolverInput {
   // Optional per-object flag: 1 if decode keeps the object Keep::resident (weights + visit kv_exact / recurrent_state).
   // Used together with decode_held_peak_bytes to price non-overlappable decode copy-back, KV reload, and transition VMM.
   std::vector<uint8_t> decode_resident_in_other_phase;
-  // Optional per-object flag (non-empty when runtime HostSlabs are already allocated at load phase=2):
-  // 1 if the object's host slab is pageable, 0 if pinned. When set, the solver respects the exact live host slab
-  // tiers (never emitting tier mismatches) and evaluates one exact walk instead of searching host-tier splits.
+  // Required per-object flag: 1 if the host copy the load made of the object is pageable, 0 if pinned (or if it has
+  // none).
   std::vector<uint8_t> fixed_host_pageable;
   // Optional per-object flag: 1 if the object is session-permanent resident on GPU with no host copy
   // (session_resident_no_host); solver must always keep it Keep::resident with 0 host backing.
@@ -122,7 +120,7 @@ struct ResidencySolverInput {
   uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
-  // weight residency, host tier, and ring depth.
+  // weight residency and ring depth.
   ManifestBuilderFn build_manifest;
   // The planner already owns a per-shape manifest. Standalone builders can still return a value.
   std::function<std::shared_ptr<const interfaces::ResourceManifest>(const HandPlanShape&)> shared_manifest;
@@ -229,8 +227,8 @@ struct ResidencySolverResult {
   std::shared_ptr<const PrefillQuote> prefill_quote;
 };
 
-// Solves per-weight-object residency (resident vs streamed), host tier (pinned vs pageable), and ring depth
-// (pull_ahead, stage_ahead). An accepted plan fits all three budgets in every actual pass.
+// Solves per-weight-object residency (resident vs streamed) and ring depth (pull_ahead, stage_ahead). An accepted plan
+// fits all three budgets in every actual pass.
 ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input);
 
 }  // namespace flyx::plan

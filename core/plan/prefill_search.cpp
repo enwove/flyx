@@ -98,12 +98,11 @@ ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
     in.build_decode_resident_mask = [this](const ResourceManifest& m) {
       return build_key_mask(m, t_.home.resident_keys);
     };
-  if (st.weight_tiers_fixed())
-    in.build_fixed_host_pageable_mask = [this](const ResourceManifest& m) {
-      return build_object_mask(m, [this](const ResourceObject& o) {
-        return is_weight_object_kind(o.kind) && t_.req.state.pageable_weight(object_key_of(o));
-      });
-    };
+  in.build_fixed_host_pageable_mask = [this](const ResourceManifest& m) {
+    return build_object_mask(m, [this](const ResourceObject& o) {
+      return is_weight_object_kind(o.kind) && t_.req.state.pageable_weight(object_key_of(o));
+    });
+  };
   if (!st.session_resident_keys.empty())
     in.build_must_be_resident_mask = [this](const ResourceManifest& m) {
       return build_key_mask(m, t_.req.state.session_resident_keys);
@@ -131,14 +130,13 @@ size_t PrefillSearch::walks_left() const {
 }
 
 void PrefillSearch::solve_in_order(ResidencySolverInput& in, const std::vector<HandPlanShape>& shapes) {
-  // Where the host tiers are fixed, only a narrower kernel (a smaller workspace, so more weights on the device) can
-  // need less pinned memory than a shape refused for it; and after two of those the decode layout is what is left.
+  // Only a narrower kernel (a smaller workspace, so more weights on the device) can need less pinned memory than a
+  // shape refused for it; and after two of those the decode layout is what is left.
   constexpr int kNarrowerTries = 2;
-  const bool tiers_fixed = t_.req.state.weight_tiers_fixed();
   int refused_width = INT_MAX, narrower_tries = 0;
   for (size_t i = 0; i < shapes.size(); ++i) {
     const int width = ShapeWidths(shapes[i], t_.rows).kernel;
-    if (t_.automatic() && tiers_fixed && refused_width < INT_MAX) {
+    if (t_.automatic() && refused_width < INT_MAX) {
       if (width >= refused_width) continue;
       if (narrower_tries >= kNarrowerTries) return;
       ++narrower_tries;
@@ -153,7 +151,7 @@ void PrefillSearch::solve_in_order(ResidencySolverInput& in, const std::vector<H
     truncated_ = best_.budget_exhausted;
     if (best_.ok) won_ = i;
     if (best_.ok || truncated_ || !t_.automatic()) return;
-    if (best_.fail_kind == ResidencyFailKind::pinned && tiers_fixed) refused_width = std::min(refused_width, width);
+    if (best_.fail_kind == ResidencyFailKind::pinned) refused_width = std::min(refused_width, width);
   }
 }
 

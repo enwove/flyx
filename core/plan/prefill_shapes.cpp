@@ -61,8 +61,7 @@ void read_objects(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry
       if (t.home.resident_keys.count(key) == 0) g->kv_off_device_bytes += bytes;
     } else if (is_weight_object_kind(o.kind)) {
       g->weight_bytes += o.bytes;
-      // Where the tiers are not fixed yet, what spills to pageable memory follows from the shape (ShapeEstimator).
-      if (t.session_resident(o) || !st.weight_tiers_fixed()) continue;
+      if (t.session_resident(o)) continue;
       (st.pageable_weight(key) ? g->pageable_bytes : g->pinned_bytes) += o.bytes;
     }
   }
@@ -80,8 +79,7 @@ void read_steps(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry* 
       const ResourceObject& o = m.objects[size_t(u.object)];
       if (is_weight_object_kind(o.kind)) {
         weights += u.bytes;
-        if (st.weight_tiers_fixed() && !t.session_resident(o) && st.pageable_weight(object_key_of(o)))
-          pageable += u.bytes;
+        if (!t.session_resident(o) && st.pageable_weight(object_key_of(o))) pageable += u.bytes;
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
         kv += u.bytes;
       }
@@ -158,33 +156,14 @@ class ShapeEstimator {
     const double kept_share = g_.weight_bytes > 0 ? std::clamp(m.kept / weights, 0.0, 1.0) : 1.0;
     m.streamed_share = 1.0 - kept_share;
     m.streamed = weights * m.streamed_share;
-    spill(budgets, &m);
+    m.pageable = std::min(m.streamed, double(g_.pageable_bytes));
+    m.stage_ring = std::min(m.pageable, double(std::max(g_.step_pageable_bytes, g_.step_pair_bytes)));
     return m;
   }
 
-  // Fixed tiers: the pageable weights it streams.  Else what the host copies need past the pinned budget (with single
-  // copies only the streamed weights have one), and what the ring itself takes of that budget.
-  void spill(const PrefillBudgets& budgets, Memory* m) const {
-    const double pair = double(g_.step_pair_bytes);
-    if (t_.req.state.weight_tiers_fixed()) {
-      m->pageable = std::min(m->streamed, double(g_.pageable_bytes));
-      m->stage_ring = m->pageable > 0.0
-                          ? std::min(m->pageable, double(std::max(g_.step_pageable_bytes, g_.step_pair_bytes)))
-                          : 0.0;
-      return;
-    }
-    const double host_copies = t_.req.state.single_copy_experts ? m->streamed : double(g_.weight_bytes);
-    const PinnedCap pinned = budgets.pinned_cap();
-    const double past =
-        pinned.capped() && host_copies > double(pinned.bytes()) ? host_copies - double(pinned.bytes()) : 0.0;
-    m->pageable = past > 0.0 ? std::min(m->streamed, past + std::min(m->streamed, pair)) : 0.0;
-    m->stage_ring = m->pageable > 0.0 ? std::min(m->pageable, pair) : 0.0;
-  }
-
-  // Whether what the host must hold at least fits, where the tiers are fixed: the pinned weights that find no place on
-  // the device (single copies release their backing) and, where pageable ones must stream, a layer of the stage ring.
+  // Whether what the host must hold at least fits: the pinned weights that find no place on the device (single copies
+  // release their backing) and, where pageable ones must stream, a layer of the stage ring.
   void host_fits(const Memory& m, const PrefillBudgets& budgets, ShapeEstimate* e) const {
-    if (!t_.req.state.weight_tiers_fixed()) return;
     const bool streams_pageable = g_.pageable_bytes > 0 && m.kept < double(g_.pageable_bytes);
     const double ring = streams_pageable ? double(g_.step_pageable_bytes) : 0.0;
     const double pinned = std::max(0.0, double(g_.pinned_bytes) - m.kept) + ring;

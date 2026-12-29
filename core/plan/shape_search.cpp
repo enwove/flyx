@@ -44,7 +44,8 @@ std::optional<Refusal> check_input(const ResidencySolverInput& in) {
                      "; object ids must equal their index"};
     }
   }
-  // A mask of the wrong length would silently drop a constraint or merge objects that differ.
+  // A mask of the wrong length would silently drop a constraint or merge objects that differ.  All but the host tiers
+  // may be left out.
   const std::pair<const char*, const std::vector<uint8_t>*> masks[] = {
       {"moves_off_device_in_other_phase", &in.moves_off_device_in_other_phase},
       {"pinned_in_other_phase", &in.pinned_in_other_phase},
@@ -54,7 +55,8 @@ std::optional<Refusal> check_input(const ResidencySolverInput& in) {
       {"move_in_source", &in.move_in_source},
   };
   for (const auto& [name, mask] : masks) {
-    if (!mask->empty() && mask->size() != m.objects.size()) {
+    const bool given = !mask->empty() || mask == &in.fixed_host_pageable;
+    if (given && mask->size() != m.objects.size()) {
       return Refusal{std::string(name) + " size does not match manifest objects"};
     }
   }
@@ -317,10 +319,9 @@ class ShapeSearch {
     Allocation kept = allocate_residency({in_, weights_, uses_, rows_, floor, resident_limit_, passes()}, &choice);
     if (kept.changed) {
       EvaluatedPlan placed = fit_device(evaluate(choice, FixedTiers::demote), std::move(kept.promoted), &choice);
-      if (placed.feasible && better_than_floor(placed, floor, kept.relieved_spill)) floor = std::move(placed);
+      if (placed.feasible && better_than_floor(placed, floor)) floor = std::move(placed);
     }
-    if (!floor.feasible && !in_.fixed_host_pageable.empty() && floor.measure.device_fits &&
-        !floor.measure.pinned_fits) {
+    if (!floor.feasible && floor.measure.device_fits && !floor.measure.pinned_fits) {
       EvaluatedPlan demoted = evaluate(nothing_kept(pull, stage), FixedTiers::demote);
       if (demoted.feasible) floor = std::move(demoted);
     }
@@ -328,11 +329,7 @@ class ShapeSearch {
   }
 
   // The allocation estimates overlap and packing; only the walk knows the arena, the FIFO and the return's cost.
-  bool better_than_floor(const EvaluatedPlan& placed, const EvaluatedPlan& floor, bool relieved_spill) const {
-    if (relieved_spill) {
-      if (placed.measure.pageable_bytes >= floor.measure.pageable_bytes) return false;
-      if (in_.decode_held_peak_bytes && placed.measure.held_vram_bytes > in_.decode_held_peak_bytes) return false;
-    }
+  static bool better_than_floor(const EvaluatedPlan& placed, const EvaluatedPlan& floor) {
     if (!floor.feasible) return true;
     return execution_ms(placed) <= execution_ms(floor) + kMsEps && better_measure(placed.measure, floor.measure);
   }
