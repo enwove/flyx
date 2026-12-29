@@ -78,6 +78,7 @@ runs:
           ccache --show-stats --verbose
           misses=$(ccache --print-stats | awk '$1 == "cache_miss" {print $2}')
           echo "::endgroup::"
+          [[ "$misses" =~ ^[0-9]+$ ]] || { echo "::error::Missing cache_miss count for $module"; exit 1; }
           # Publish changed modules on main. On a PR keep a private snapshot only for a cold module.
           if (( misses > 0 )) && [[ "$GITHUB_REF" == refs/heads/main || -z "${!module}" ]]; then
             echo "$module=true" >> "$GITHUB_OUTPUT"

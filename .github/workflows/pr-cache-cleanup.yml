@@ -28,10 +28,15 @@ jobs:
             PR=$(gh api --paginate "repos/$GH_REPO/actions/caches?per_page=100" --jq '.actions_caches[].ref' |
               sed -nE 's@^refs/pull/([0-9]+)/merge$@\1@p' | sort -u)
           fi
+          status=0
           for number in $PR; do
             [[ "$number" =~ ^[0-9]+$ ]] || exit 1
-            state=$(gh api "repos/$GH_REPO/pulls/$number" --jq .state)
+            if ! state=$(gh api "repos/$GH_REPO/pulls/$number" --jq .state); then
+              status=1
+              continue
+            fi
             if [[ "$state" == closed ]]; then
-              gh cache delete --all --ref "refs/pull/$number/merge" --succeed-on-no-caches
+              gh cache delete --all --ref "refs/pull/$number/merge" --succeed-on-no-caches || status=1
             fi
           done
+          exit "$status"
