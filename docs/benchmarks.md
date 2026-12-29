@@ -316,258 +316,12 @@ It was not measured on an RTX 3090.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 23 s, 163 tok/s | 13 s, 171 tok/s | 158 s, 86 tok/s | - | **13 s, 249 tok/s** |
+| RTX 5090 (32 GB) | 23.73 s, 181.85 tok/s | 13.54 s, 191.95 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
 | RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
-| RTX 5080 (16 GB) | 42 s, 61 tok/s | 24 s, 64 tok/s | 338 s, 36 tok/s | - | **25 s, 98 tok/s** |
+| RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
 
-The RTX 5080's cells are from a machine with 14 CPUs, where the whole request took Basalt 29.8 s. Basalt computes some of
-the experts on the CPU: on the RTX 5080 machine with 24 CPUs it took 26.5 s (24 s, 194 tok/s; two runs).
-
-<details open>
-<summary>Automatic CPU work on cache misses, 29 December — RTX 5090 and RTX 5080</summary>
-
-The table above predates automatic splitting. In `630f7dd4e`, leave the expert options unset to let
-flyx choose on each layer visit. The [decode cache](design/weight-offload.md#decode-expert-cache) gives
-the CPU the experts with the fewest routed rows when the remaining GPU copies can cover their predicted
-cost. Use `--backend-opt expert_hybrid=0` to keep misses on the GPU.
-
-The same build stages the squared ReLU and Q8 inputs in parallel, skips integer dots on pairs of zero
-input groups and omits unused query preparation in small fused MTP context updates. The old build
-(`b51e0c9b1`) already supported a fixed CPU share. Comparing the two builds measures all three changes.
-
-**RTX 5090.** With adaptive drafting, automatic splitting raised median decode speed by 15.6% at
-default and 10.9% at aggressive. The whole request improved by 0.30 s and 0.20 s. At aggressive,
-a fixed quarter had a similar decode rate and finished 0.13 s sooner in the median.
-
-| Level | Build and CPU policy | First token | Decode | Whole request | Misses handed to CPU |
-|---|---|---:|---:|---:|---:|
-| default | previous, GPU | 23.59 s | 157.37 tok/s | 26.81 s | 0% |
-| default | current, automatic | 23.73 s | 181.85 tok/s | 26.51 s | 25.3% |
-| default | current, fixed 25% | 23.72 s | 168.64 tok/s | 26.79 s | 25.8% |
-| aggressive | previous, GPU | 13.58 s | 173.05 tok/s | 16.54 s | 0% |
-| aggressive | current, automatic | 13.54 s | 191.95 tok/s | 16.34 s | 25.3% |
-| aggressive | current, fixed 25% | 13.54 s | 190.62 tok/s | 16.21 s | 26.4% |
-| | Basalt `d9dec2364` | 12.54 s | 268.95 tok/s | 14.45 s | — |
-
-**RTX 5080, with a test-only host memory adjustment.** Both flyx builds used the same measured
-host pool allowance described under **Reproduction** below. On this machine automatic splitting
-raised median decode speed by 62.7% at default and 59.1% at aggressive. The whole request took
-6.20 s and 5.17 s less respectively. The previous default runs ranged from 29.50 to 36.66 tok/s,
-the automatic ones from 50.72 to 55.76 tok/s.
-
-| Level | Build and CPU policy | First token | Decode | Whole request | Misses handed to CPU |
-|---|---|---:|---:|---:|---:|
-| default | previous, GPU | 44.04 s | 33.96 tok/s | 59.12 s | 0% |
-| default | current, automatic | 43.74 s | 55.27 tok/s | 52.92 s | 54.1% |
-| default | current, fixed 25% | 43.75 s | 43.61 tok/s | 55.45 s | 27.1% |
-| aggressive | previous, GPU | 26.10 s | 39.61 tok/s | 39.02 s | 0% |
-| aggressive | current, automatic | 25.66 s | 63.04 tok/s | 33.85 s | 56.6% |
-| aggressive | current, fixed 25% | 32.55 s | 44.53 tok/s | 44.09 s | 27.8% |
-| | Basalt `d9dec2364` | 50.62 s | 35.91 tok/s | 63.86 s | — |
-
-Two effects complicate this comparison. In aggressive mode the fixed-share loads kept 325–326
-weights in a single copy, while the automatic loads kept both copies of every weight. That difference
-in placement also affected the first token. Basalt reported 4.2–4.7% of its lookups served from
-file and 6,551–7,057 experts read into RAM per process. Its speed here includes that file traffic.
-The earlier Threadripper measurements below came from a different host and Basalt revision.
-
-**Same draft decisions.** With `--auto aggressive --width 1 --no-lookup --no-draft-trees`, all six
-RTX 5090 runs took 287 rounds after the first token and accepted the same drafts in each round. On
-the current build, enabling automatic splitting raised decode from 170.32 to 180.98 tok/s (+6.3%).
-Copies per layer per round fell from 1.30 to 1.04. The CPU took 21.3% of the misses. The first run
-of each pair used the GPU alone except in the second pair, which ran automatic first.
-
-With the same fixed-width comparison on the adjusted RTX 5080 builds, all six runs took 285
-rounds with identical draft decisions. Automatic splitting raised decode from 39.73 to 65.15 tok/s
-(+64.0%) and reduced copies per layer per round from 4.90 to 2.37. The CPU took 24,015 experts
-in each run (56.9% of the split layers' misses), with none late or refused. The whole request fell
-from 38.52 s to 33.52 s. Both halves kept both copies of the weights.
-
-**What still takes longer.** At aggressive on the RTX 5090, flyx and Basalt produced 2.63 and 2.62
-tokens per round respectively. A round took 13.58 ms in flyx and 9.05 ms in Basalt. Of the 1.89 s
-whole-request gap, 1.00 s came before the first token. Basalt's [expert tier](https://github.com/jesdga95/basalt/blob/d9dec2364/src/models/mistral5/experts.cpp)
-reported 4,737–4,885 promotions per process. It can compute a host expert while scheduling a separate
-copy for later use. flyx still copied 1.58 experts per layer per round on the current request. This
-comparison does not isolate the cost of waiting for those copies.
-
-**Output checks.** Each machine ran flyx nine times at default and fifteen at aggressive including
-the fixed-width pairs. All used the same 259,948 prompt IDs. Within each machine and level all
-512 generated IDs matched. All 48 flyx and six Basalt runs retrieved the hidden passphrase
-but hit the length limit inside `[THINK]`. These numbers measure the speed of generating reasoning
-tokens. None reached the requested module.
-
-For two short code prompts on the RTX 5090 we also compared plain decoding, GPU-only MTP, MTP with
-a fixed quarter and MTP with automatic splitting. All four produced identical token IDs within each
-of greedy decoding and sampling with seed 7. Each generated 128 tokens per prompt with binary16 K/V,
-the same sampling options and exact K/V settings as the earlier short-prompt check below.
-
-**Reproduction.** Both machines were on Runpod. The RTX 5090 had a 575 W limit, driver 595.112.13,
-an EPYC 7543 with a 12.75-core quota and PCIe 4.0 ×16. The RTX 5080 had a 360 W limit, driver
-620.70.06, an EPYC 7532 with a 13.6-core quota and PCIe 4.0 ×8. The measured mapped reads were
-25.6 and 12.6 GB/s respectively.
-
-The RTX 5080 required a **test-only change to both flyx builds**. After the first load the Linux
-cgroup v1 controller still charged the container for about 34 GB of kernel memory. The unmodified
-budget check refused the next 256K load. A separate probe allocated 24 one-GiB blocks with
-`cuMemCreate` (`CU_MEM_LOCATION_TYPE_HOST`) and held them together with under 1 MiB of additional
-kernel charge. We released them and counted 23 GiB of that reusable pool in the weight budget.
-Immediately after reading `in.ram_available_bytes` in `core/exec/engine.cpp`, the test builds added
-at most 23 GiB to that value, capped by the smaller of the machine's available RAM and the cgroup
-limit, only when `memory.kmem.usage_in_bytes` covered the credit. No inference or cache code changed
-for this measurement. This allowance is specific to the measured pool. The RTX 5090 ran both commits
-as published. The two hosts' results are separate comparisons.
-
-The Linux release builds targeted SM 120 with CUDA 13.5.79. Both levels used
-NemoChonk-Nano-95B-A7B-Preview MXFP4 and its MXFP4 MTP GGUF at `f3fb9c7ea`. Basalt used the
-Mistral-5-Nano-Preview-MXFP4 pack at `3a5683425`, the server command below and the exact 259,948
-input IDs from flyx after a short warm-up per process.
-
-Each column gives the median of three runs. Whole request uses the first-token time plus 512
-divided by decode speed for each run. The share counts CPU handoffs divided by handoffs plus
-copies in the split layers, including late or refused handoffs. The fixed share rounds per visit.
-Restore the same expert profile from one default warm-up and cache the machine probes before
-timing. Start each process with a fresh copy of this cache. Rotate previous, automatic and fixed
-through the three positions at each level.
-
-```sh
-# LEVEL is default or aggressive. Use the previous binary with no extra options.
-# Current automatic takes no extra options either. For the fixed share append
-# --backend-opt expert_hybrid=1 --backend-opt expert_cache_cpu_share=250
-XDG_CACHE_HOME="$CACHE" flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --drafter-file mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --prompts nano.jsonl \
-  -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --auto "$LEVEL" --json "$OUT" -v
-# Fixed-width pairs use the current binary and append --width 1 --no-lookup --no-draft-trees
-# at aggressive. Append --backend-opt expert_hybrid=0 for the GPU-only half.
-```
-
-</details>
-
-<details>
-<summary>RTX 5080 experiment, 29 December — computing missing experts on the CPU</summary>
-
-Of the four shares tried here, 25% gave the fastest decode at both levels. With `--auto aggressive`, it cut
-the whole request by 0.78 s. At the full share, the GPU waited an average of 915 µs per handoff and the
-request took 2.24 s longer than with GPU computation alone. This earlier build kept those experts on the
-GPU unless a CPU share was requested.
-
-On this same machine Basalt took **29.73 s** (24.52 s to the first token, 98.1 tok/s), 2.47 s faster
-than flyx with aggressive settings, adaptive drafting and a 25% CPU share. Basalt (`9ff41db0d`) ran
-three times with the command below, one short warm-up per process and the exact input token IDs from flyx.
-
-All 33 generations (30 flyx, three Basalt) contained the hidden passphrase. Each reached the 512-token
-limit inside `[THINK]`. With [Mistral's template](models.md), `--no-think` requests the lowest reasoning effort.
-The timing includes reasoning tokens. None of these runs reached the requested Python module.
-
-| Setting | CPU share of misses | First token | Decode | Whole request | Mean wait per CPU visit |
-|---|---:|---:|---:|---:|---:|
-| default | 0% | 42.99 s | 61.0 tok/s | 51.38 s | — |
-| default | 25% | 42.02 s | 66.9 tok/s | 49.67 s | 49 µs |
-| default | 50% | 42.06 s | 59.5 tok/s | 50.67 s | 440 µs |
-| default | 100% | 42.04 s | 46.5 tok/s | 53.10 s | 974 µs |
-| aggressive | 0% | 25.10 s | 65.0 tok/s | 32.98 s | — |
-| aggressive | 25% | 25.12 s | 72.1 tok/s | 32.20 s | 61 µs |
-| aggressive | 50% | 25.13 s | 63.8 tok/s | 33.14 s | 442 µs |
-| aggressive | 100% | 25.10 s | 50.6 tok/s | 35.22 s | 915 µs |
-
-Each column gives the median of three runs. The 0% runs use the same experimental build as the other
-rows. Each share is a request, capped at eight experts per layer visit. A busy CPU can take fewer. Within each
-setting, all twelve runs returned the same 512 token IDs for the 259,948-token coding prompt. At the default
-setting, 50% finished sooner than 0% because its first token arrived earlier. Decode itself slowed down.
-
-**Holding drafting fixed.** With adaptive drafting, the aggressive runs went from 1.84 tokens per round at
-0% to 2.30 at 25%. To isolate the effect of moving experts to the CPU, we repeated those two settings with
-`--width 1 --no-lookup --no-draft-trees` added to the command below. All six runs took 285 rounds, accepted
-the same drafts round by round and returned the same 512 tokens as the adaptive aggressive runs.
-
-| CPU share | Experts copied per layer per round | Time per round | Decode | Whole request |
-|---|---:|---:|---:|---:|
-| 0% | 4.93 | 26.83 ms | 66.8 tok/s | 32.60 s |
-| 25% | 3.75 | 24.94 ms | 71.9 tok/s | 32.02 s |
-
-These are medians of three pairs, with the 25% run first in the second pair. The CPU handled 11,069 experts
-in each 25% run. No visit was late or refused. Decode improved by 7.6% at the same width, leaving a 2.29 s
-gap to Basalt on the whole request.
-
-**Where Basalt still saves time.** Back on adaptive drafting, about 0.60 s of the gap came before the
-first token and 1.88 s while generating the next 511. Basalt got about 7% more tokens per round and
-spent about 23% less time per round.
-
-| RTX 5080, same prompt | First token | Next 511 tokens | Rounds after first token | Tokens per round | Time per round |
-|---|---:|---:|---:|---:|---:|
-| flyx aggressive, 25% CPU share | 25.12 s | 7.08 s | 222 | 2.30 | 31.84 ms |
-| Basalt | 24.52 s | 5.21 s | 208 | 2.46 | 24.57 ms |
-
-Each column is a median of three runs. For flyx use `decode_ms` and `rounds` in the prompt record.
-For Basalt use the time from the first token to `DONE` and subtract the first window from the window
-count in `DONE`. The whole-request column above uses the page's 512-token convention. The engines
-generated different continuations, so this breakdown cannot isolate the cost of one kernel.
-
-Both engines used 12 CPU workers. Basalt reported 60.5% cache hits and flyx 66.5%. Their draft windows
-and lookup counts differ. On this host, [Basalt's decode path](https://github.com/jesdga95/basalt/blob/9ff41db0dd90b0ada2606fb22e496ef0754c4b16/src/models/mistral5/experts.cpp)
-computed nonresident experts in RAM and promoted selected experts to the GPU separately. Even at 25%,
-flyx still copied 4.91 experts per layer per round. Simply increasing the CPU share to 50% raised the mean
-wait from 61 to 442 µs and slowed decode. This motivated measuring both the copies and CPU work for the
-automatic choice above.
-
-**Accuracy.** The shared squared ReLU changed some predictions from `3a8114f52`. On code and prose,
-the [eight comparisons](design/numerics.md#mistral-5-nano-with-the-shared-squared-relu)
-against that build's binary16 K/V gave mean KL of 0.00171–0.00590 with binary16 and 0.00206–0.00783 with
-the three aggressive precision options. Top-1 agreement ranged from 96.58% to 98.88%. The longest comparison
-ended at position 244,192, short of the full timing prompt.
-
-On the first two prompts of `bench/prompts/code_short.jsonl`, plain decoding, GPU MTP and MTP with a 25%
-CPU share gave the same 128 tokens per prompt, both greedy and with `--temperature 0.7 --top-p 0.95 --seed 7`.
-All three used `--ctx 8192 --kv 16 --kv-method exact --no-vision --no-think --backend-opt expert_profile=0`.
-The MTP runs used `--drafter mtp --no-draft-trees` and the plain run used `--no-spec`.
-
-The generic HTTP checks on Nano passed 222 cases and failed the same 12 on both `3a8114f52` and the
-new build with a 25% CPU share. They include checks for a reply without reasoning and for visible text
-within short token limits. In the 48-token sampling check, two seeds produced different reasoning but
-neither produced visible text. At 512 tokens both produced an answer.
-
-Runpod RTX 5080, 325 W, driver 580.65.06, Threadripper PRO 5955WX with a CPU quota of 13.6 cores.
-The code in `b865c1576` used CUDA 13.5.79, the Linux release preset for SM 120 and the MXFP4 model and
-MTP file below (GGUF revision `f3fb9c7ea`). One untimed default run seeded the cache.
-Each measured run started with its own copy of that directory. The 0%, 50% and 100% runs
-rotated through the three positions in each group. The 25% runs followed those groups.
-
-```sh
-# LEVEL is default or aggressive. SHARE is 0, 250, 500 or 1000.
-# Copy the warm run's XDG_CACHE_HOME to a fresh CACHE directory before each run.
-XDG_CACHE_HOME="$CACHE" flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --drafter-file mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --prompts nano.jsonl \
-  -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --auto "$LEVEL" \
-  --backend-opt expert_hybrid="$((SHARE > 0))" --backend-opt expert_cache_cpu_share="$SHARE" --json "$OUT" -v
-```
-
-</details>
-
-<details>
-<summary>How much expert traffic did flyx see on the RTX 5080?</summary>
-
-On the same 14-CPU machine, a separate run of each setting with `09f806b28` measured the cache during decode.
-Both runs used the GPU for all expert computation and started with the same saved expert profile. The table above
-keeps the three-run medians. The times below are for the two individual runs.
-
-| Setting | First token | Decode | Whole request | Tokens per round | Experts found on GPU | Experts copied per layer per round |
-|---|---:|---:|---:|---:|---:|---:|
-| `--auto default` | 41.62 s | 61.3 tok/s | 49.98 s | 2.04 | 65.04% | 6.17 |
-| `--auto aggressive` | 24.59 s | 66.0 tok/s | 32.35 s | 2.02 | 67.70% | 5.68 |
-
-Of the 17.63 s saved on the whole request, 17.03 s came before the first token. Even with the larger cache
-in aggressive mode (7,823 MiB against 6,750 MiB), nearly a third of the routed experts were missing from the GPU.
-
-The [coding prompt](#how-these-were-measured) gave 259,948 input tokens. Restore the same expert profile before
-each run. The verbose log reports the cache counts.
-
-```sh
-flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --drafter-file mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --prompts nano.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --auto aggressive --json fnaa1.json -v
-flyx bench NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --drafter-file mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --prompts nano.jsonl -n 512 --ignore-eos --no-think --ctx 262144 --no-vision --auto default --json fnad1.json -v
-```
-
-</details>
+¹ On the RTX 5080, flyx used a test-only RAM allowance and Basalt read experts from disk.
+llama.cpp ran on a different host.
 
 <details>
 <summary>The llama.cpp and Basalt commands</summary>
@@ -595,8 +349,8 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 
 Rented Linux machines with one GPU each, one request at a time, 27 December 2026. For each GPU, flyx, llama.cpp, Basalt
 and SGLang's Gemma 4 on the RTX 4090 and RTX 3090 ran on the one machine below; SGLang's other cells ran on other
-machines of the same GPU, from 21 to 25 December. Mistral 5 Nano's cells, all three engines', are from 28 December, on
-machines of their own, and so is flyx's Qwen4-35B-A3B cell on the RTX 5080, on the RTX 5080 machine of Mistral 5 Nano.
+machines of the same GPU, from 21 to 25 December. Mistral 5 Nano and Qwen4-35B-A3B on the RTX 5080
+ran on 28 December, except for the Nano updates below.
 Every answer was checked for the code hidden in the middle of the prompt.
 
 | GPU | Driver | Power limit | CPU (its container's CPU quota, rounded up) |
@@ -607,11 +361,17 @@ Every answer was checked for the code hidden in the middle of the prompt.
 | RTX 5080 | 580.65.06 | 325 W | AMD EPYC 7663 (24) |
 | RTX 5090, Mistral 5 Nano | 595.112.13 | 575 W | AMD EPYC 7543 (13) |
 | RTX 4090, Mistral 5 Nano | 595.112.13 | 450 W | AMD EPYC 75F3 (14) |
-| RTX 5080, Mistral 5 Nano | 580.65.06 | 325 W | AMD Ryzen Threadripper PRO 5955WX (14) |
+| RTX 5080, Mistral 5 Nano, llama.cpp | 580.65.06 | 325 W | AMD Ryzen Threadripper PRO 5955WX (14) |
+| RTX 5080, Mistral 5 Nano, flyx and Basalt | 620.70.06 | 360 W | AMD EPYC 7532 (14) |
+
+On 29 December we reran Mistral 5 Nano on the RTX 5090 and RTX 5080 with flyx `630f7dd4e`
+and Basalt `d9dec2364` (median of three, 259,948 input tokens, 512 generated).
+Each flyx run restored the same profile from a default warm-up. On the RTX 5080 only,
+flyx counted 23 GiB of reusable kernel memory towards available RAM, capped by host and cgroup limits.
 
 - **flyx**: built as its release package is, with CUDA 13.5.79, from the branch that main took as `0b1d1c253`, before
   its last rebase; Qwen4-35B-A3B on the RTX 5080 from `09f806b28`, the median of six runs, three at each level;
-  Mistral 5 Nano's cells from `a272afc09`, each the median of three runs, as Basalt's there are (llama.cpp's: the mean
+  the remaining Mistral 5 Nano cells from `a272afc09`, each the median of three runs, as Basalt's there are (llama.cpp's: the mean
   of two). The runs named the model's file and its drafter's, except Qwen3.8-27B on the RTX 4090, RTX 3090 and RTX 5080
   and Qwen4-35B-A3B on the RTX 5080, which ran from their model files alone (the files hold their MTP layers).
 - **llama.cpp**: commit `a7309679f`, built with CUDA 13.0.88 for each GPU, with `-t` and `-tb` set to its machine's CPUs
@@ -739,8 +499,8 @@ Basalt v0.10.0 and v0.11.0; Muse Glimmer's on the RTX 5080 with Basalt, on the m
 | | | RTX 5080 | the assistant drafter, `--kv fp8` | `--suffix-draft 0`: 122 s, 49 tok/s |
 | | Muse Glimmer 1.5 30B | RTX 5090 | DFlash2, `--kv int8` | no drafter (`--spec 0`): 56 s, 57 tok/s |
 | | | RTX 5080 | DFlash2 (`--spec 16`), the 3.00-bit pack, `--kv nvfp4 --vram-reserve-mib 300` | the 2.50-bit pack, `--kv int8`: 115 s, 139 tok/s |
-| | Mistral 5 Nano | RTX 5090 | MTP, FP8 K/V (its defaults; `--kv int8` gave the same cell) | no drafter (`--spec 0`): 15 s, 220 tok/s |
-| | | RTX 5080 | MTP, FP8 K/V (its defaults) | `--kv int8`: 30 s, 98 tok/s |
+| | Mistral 5 Nano | RTX 5090 | MTP, FP8 K/V (its defaults) | - |
+| | | RTX 5080 | MTP, FP8 K/V (its defaults) | - |
 
 "All layers on the GPU" is `--fit off -ngl 999 -ngld 999`; elsewhere llama.cpp's own fitting places them. With
 `--moe-cache-fit` it keeps the experts that do not fit in host memory, behind a cache of them on the GPU.
