@@ -34,6 +34,7 @@
 #include "backends/cuda/kernels/launchers/rows.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "backends/cuda/kernels/moe_bf16_expert.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/kernels/norm.cuh"
@@ -3268,7 +3269,8 @@ template <bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_gu_decode(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
                          int N_exp, int I, int K, const int* __restrict__ eidx, int top_k, float situ_beta,
-                         float situ_linear_beta, float* __restrict__ out, int ld_out, MoeAct mact) {
+                         float situ_linear_beta, float* __restrict__ out, int ld_out, MoeAct mact,
+                         ExpertGroupTable gt) {
   static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
   constexpr int CW = kBf16RowCols, NW = FUSE_ACT ? 2 * CW : CW;
@@ -3278,12 +3280,13 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   const int N_work = FUSE_ACT ? I : N_exp;
   const int k_slot = blockIdx.y, r = blockIdx.z;
   const int e = eidx[r * top_k + k_slot];
-  const float rs = RS ? RS[e] : 1.f;
+  const Bf16Expert ex = bf16_expert(gt, W, RS, e, N_exp, K);
+  const float rs = ex.scale;
   const bf16* rows[NW];
 #pragma unroll
   for (int c = 0; c < CW; ++c) {
-    rows[c] = W + (size_t(e) * N_exp + min(col0 + c, N_exp - 1)) * K;
-    if constexpr (FUSE_ACT) rows[CW + c] = W + (size_t(e) * N_exp + min(col0 + c + I, N_exp - 1)) * K;
+    rows[c] = ex.w + size_t(min(col0 + c, N_exp - 1)) * K;
+    if constexpr (FUSE_ACT) rows[CW + c] = ex.w + size_t(min(col0 + c + I, N_exp - 1)) * K;
   }
   float acc[NW][1] = {};
   const int rids[1] = {r};
@@ -3316,7 +3319,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_down_decode(const float* __restrict__ act, int ld_act, const bf16* __restrict__ W,
                            const float* __restrict__ RS, int H, int K, const int* __restrict__ eidx,
                            const float* __restrict__ ew, int top_k, float* __restrict__ out, int ld_out,
-                           int accumulate, const float* __restrict__ bias) {
+                           int accumulate, const float* __restrict__ bias, ExpertGroupTable gt) {
   pdl_trigger();
   constexpr int CW = kBf16RowCols;
   __shared__ __align__(16) float sm[1][kMoeKT];
@@ -3324,12 +3327,16 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   const int col0 = (blockIdx.x * kMoeWarps + warp) * CW;
   const int r = blockIdx.y;
   float total[CW] = {};
+  // The row's experts, found a slot a lane: their reads of the table wait together, not one after another.
+  Bf16Expert found{};
   for (int k_slot = 0; k_slot < top_k; ++k_slot) {
-    const int e = eidx[r * top_k + k_slot];
-    const float rs = RS ? RS[e] : 1.f;
+    if (k_slot % 32 == 0 && k_slot + lane < top_k)
+      found = bf16_expert(gt, W, RS, eidx[r * top_k + k_slot + lane], H, K);
+    const Bf16Expert ex = bf16_expert_of_lane(found, k_slot % 32);
+    const float rs = ex.scale;
     const bf16* rows[CW];
 #pragma unroll
-    for (int c = 0; c < CW; ++c) rows[c] = W + (size_t(e) * H + min(col0 + c, H - 1)) * K;
+    for (int c = 0; c < CW; ++c) rows[c] = ex.w + size_t(min(col0 + c, H - 1)) * K;
     const int rids[1] = {r * top_k + k_slot};
     float acc[CW][1] = {};
     for (int k0 = 0; k0 < K; k0 += kMoeKT) {
@@ -3344,7 +3351,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
       const int col = col0 + c;
       if (col >= H) break;
       float v = warp_tree_sum(acc[c][0]) * rs;
-      if (BIAS && bias) v += bias[size_t(e) * H + col];  // as k_moe_weighted_sum adds it
+      if (BIAS && bias) v += bias[size_t(eidx[r * top_k + k_slot]) * H + col];  // as k_moe_weighted_sum adds it
       if (lane == 0) total[c] = __fmaf_rn(ew[r * top_k + k_slot], v, total[c]);
     }
   }
@@ -3362,7 +3369,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_grouped(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
                        int N_exp, int I_or_H, int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
                        const int* __restrict__ pairs, int top_k, float situ_beta, float situ_linear_beta,
-                       float* __restrict__ out, int ld_out, MoeAct mact) {
+                       float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
   static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
   constexpr int BT = 8, CW = IS_DOWN ? kBf16DownCols : kBf16GuCols, NW = FUSE_ACT ? 2 * CW : CW;
   const int tid_y = int(blockIdx.y);
@@ -3374,12 +3381,13 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col0 = (blockIdx.x * kMoeWarps + warp) * CW;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
-  const float rs = RS ? RS[e] : 1.f;
+  const Bf16Expert ex = bf16_expert(gt, W, RS, e, N_exp, K);
+  const float rs = ex.scale;
   const bf16* rows[NW];
 #pragma unroll
   for (int c = 0; c < CW; ++c) {
-    rows[c] = W + (size_t(e) * N_exp + min(col0 + c, N_exp - 1)) * K;
-    if constexpr (FUSE_ACT) rows[CW + c] = W + (size_t(e) * N_exp + min(col0 + c + I_or_H, N_exp - 1)) * K;
+    rows[c] = ex.w + size_t(min(col0 + c, N_exp - 1)) * K;
+    if constexpr (FUSE_ACT) rows[CW + c] = ex.w + size_t(min(col0 + c + I_or_H, N_exp - 1)) * K;
   }
 
   int rids[BT], pids[BT];
@@ -4639,19 +4647,20 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
   // and biases, Gemma 4's GELU): the bf16 kernels' instances of its own; the others read SiTU's betas
   const bool own = fuse_act && !moe_act_base(mact);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
+  const ExpertGroupTable table = gt ? *gt : ExpertGroupTable{};
   const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
                      top_k <= sc->max_top_k;
   if (!tiled) {
     const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16RowCols), top_k, rows);
     if (own)
       k_moe_bf16_gu_decode<true, true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k,
-                                                                        beta, lbeta, out, ld_out, mact);
+                                                                        beta, lbeta, out, ld_out, mact, table);
     else if (fuse_act)
       k_moe_bf16_gu_decode<true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                  lbeta, out, ld_out, mact);
+                                                                  lbeta, out, ld_out, mact, table);
     else
       k_moe_bf16_gu_decode<false><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                   lbeta, out, ld_out, mact);
+                                                                   lbeta, out, ld_out, mact, table);
     return 0;
   }
   const int chunk = std::max(1, sc->chunk_rows);
@@ -4673,7 +4682,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st, first, opts(L).moe_group_wide);
       grouped = rc == rows ? kMoeBf16PassRows : 0;
       moe_bf16_pass(false, sc->bf16_a, W, W.N, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k, raw,
-                    fuse_act ? W.N : ld_out, L);
+                    fuse_act ? W.N : ld_out, L, gt);
       if (fuse_act) moe_act_rows(raw, W.N, I, mact, ec, oc, ld_out, M, st);
     }
     return grouped;
@@ -4691,13 +4700,16 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     float* oc = out + size_t(r0) * top_k * ld_out;
     if (own)
       k_moe_bf16_grouped<true, false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact);
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
+          table);
     else if (fuse_act)
       k_moe_bf16_grouped<true, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact);
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
+          table);
     else
       k_moe_bf16_grouped<false, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact);
+          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, oc, ld_out, mact,
+          table);
   }
   return rows <= chunk8 ? 8 : 0;
 }
@@ -4915,14 +4927,15 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
   if (sc && sc->down16) throw std::logic_error("moe_pairs_f16: bf16 experts write float32 pairs");
   const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && sc->down_buf &&
                      W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
+  const ExpertGroupTable table = gt ? *gt : ExpertGroupTable{};
   if (!tiled) {
     const dim3 grid(ceil_div(H, kMoeWarps * kBf16RowCols), rows);
     if (bias)
       k_moe_bf16_down_decode<true><<<grid, 32 * kMoeWarps, 0, st>>>(act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out,
-                                                                   ld_out, int(accumulate), bias);
+                                                                   ld_out, int(accumulate), bias, table);
     else
       k_moe_bf16_down_decode<false><<<grid, 32 * kMoeWarps, 0, st>>>(act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out,
-                                                                    ld_out, int(accumulate), bias);
+                                                                    ld_out, int(accumulate), bias, table);
     return false;
   }
   const int chunk = std::max(1, sc->chunk_rows);
@@ -4937,7 +4950,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       if (rc != rows || !tiles_serve(grouped, kMoeBf16PassRows, rc))
         group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st, first, opts(L).moe_group_wide);
       moe_bf16_pass(true, sc->bf16_a, W, H, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k,
-                    sc->down_buf, H, L);
+                    sc->down_buf, H, L, gt);
       launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
                           accumulate, L, true, nullptr, ec, bias);
     }
@@ -4953,7 +4966,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     const dim3 grid(ceil_div(H, kMoeWarps * kBf16DownCols), mt);
     k_moe_bf16_grouped<false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
         act + size_t(r0) * top_k * ld_act, ld_act, W.w, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-        0.f, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H, MoeAct{});
+        0.f, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H, MoeAct{}, table);
     if (!dispatch.defer_reduce)
       launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
                           accumulate, L, true, nullptr, eidx + size_t(r0) * top_k, bias);

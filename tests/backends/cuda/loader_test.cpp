@@ -3495,6 +3495,16 @@ void qsa_free_refused(const char* path) {
     const auto gm = model->generate_tree_manifest(mreq, gopt);
     auto man = gm.manifest;
     require(!man.objects.empty(), ("QSA manifest non-empty: " + man.refusal).c_str());
+    const int visits = int(gm.target_visits.size());
+    require(visits > 0, "the model tree names its target visits");
+    const auto untouched = [&](int visit, int n) {
+      std::vector<uint64_t> hits(size_t(n), UINT64_MAX);
+      return api->router_hits(m, visit, nullptr, nullptr, hits.data(), n) < 0 &&
+             std::all_of(hits.begin(), hits.end(), [](uint64_t h) { return h == UINT64_MAX; });
+    };
+    for (int i = 0; i < visits; ++i)
+      require(untouched(i, std::max(1, gm.target_visits[size_t(i)].experts)),
+              "before the weights are placed no layer counts, and the caller's counts are left alone");
     auto wp = flyx::plan::floor_plan(man);
     wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
     const auto wr = flyx::plan::walk(man, wp);
@@ -3520,23 +3530,22 @@ void qsa_free_refused(const char* path) {
     require(api->place_weights(m, &place_layout) == 0,
             (std::string("materialize QSA model (place): ") + (api->last_error() ? api->last_error() : "")).c_str());
 
-    // The model tree and the live CUDA observations must address the same visits.
-    const int visits = int(gm.target_visits.size());
-    require(visits > 0, "the model tree names its target visits");
+    // The model tree and the live CUDA observations must address the same visits: a routed one's counters answer for
+    // each of its experts (0: nothing has run), and no other visit has any.
     int checked = 0;
     for (int i = 0; i < visits; ++i) {
       const int n = gm.target_visits[size_t(i)].experts;
-      if (n == 0) continue;
-      // The fixture uses unpacked experts. A missing paged histogram must leave the caller's counts alone.
+      if (n == 0) {
+        require(untouched(i, 1), "a visit that routes nothing has no counts");
+        continue;
+      }
       std::vector<uint64_t> hits(size_t(n), UINT64_MAX);
-      require(api->router_hits(m, i, nullptr, nullptr, hits.data(), n) < 0 &&
-                  std::all_of(hits.begin(), hits.end(), [](uint64_t h) { return h == UINT64_MAX; }),
-              "unavailable routing counters leave the output untouched");
+      require(api->router_hits(m, i, nullptr, nullptr, hits.data(), n) == 0 &&
+                  std::all_of(hits.begin(), hits.end(), [](uint64_t h) { return h == 0; }),
+              "a routed visit counts for each of its experts, none before a pass");
       ++checked;
     }
-    std::vector<uint64_t> past(1, UINT64_MAX);
-    require(checked > 0 && api->router_hits(m, visits, nullptr, nullptr, past.data(), 1) < 0 && past[0] == UINT64_MAX,
-            "target observations stop at the last visit");
+    require(checked > 0 && untouched(visits, 1), "target observations stop at the last visit");
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
@@ -4228,10 +4237,11 @@ void mxfp4_pass_needs() {
 // A prefill pass's MoE stage (state.cpp's moe_stage_size).  Experts in bf16 take a pass's rows from its bf16 view
 // (moe_bf16_pass), 2 bytes a value; GGML blocks with 8-bit inputs read the 8-bit views alone, 1.375 bytes a value,
 // and keep 256 rows of the bf16 view: a pass of 256 rows is the same for both, and one of 1,024 rows of 32,768 values
-// (top 8 of an inter of 4,096) 64 MiB against 44.  One projection in bf16 is enough for the whole view.
+// (top 8 of an inter of 4,096) 64 MiB against 44.  One projection in bf16 is enough for the whole view, and a paged
+// layer, whose experts its description alone tells of, has the stage of the same experts bound for good.
 void moe_stage_views() {
   static const uint8_t payload[16] = {};
-  auto bytes = [](bool gate_packed, bool down_packed, int rows) {
+  auto bytes = [](bool gate_packed, bool down_packed, int rows, bool paged = false) {
     auto experts = [](bool packed, int N) {
       ExpertMat w;
       w.n_experts = 8;
@@ -4250,6 +4260,14 @@ void moe_stage_views() {
     f.top_k = 8;
     f.gate_up = experts(gate_packed, 2 * f.inter);
     f.down = experts(down_packed, f.hidden);
+    if (paged) {
+      auto layer = std::make_shared<PagedExpertLayer>();
+      layer->gate_up.layout.format = gate_packed ? ExpertLayout::ggml_blocks : ExpertLayout::bf16_rows;
+      layer->down.layout.format = down_packed ? ExpertLayout::ggml_blocks : ExpertLayout::bf16_rows;
+      layer->gate_up.dtype = gate_packed ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
+      layer->down.dtype = down_packed ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
+      f.described_experts = std::move(layer);
+    }
     flyx_bmodel m;
     m.hidden = 64;
     m.blocks = {f};
@@ -4263,6 +4281,8 @@ void moe_stage_views() {
           "a pass of 1,024 rows: GGML blocks stage it in the 8-bit views, without the bf16 view of it");
   require(bytes(true, false, 1024) == bf16s && bytes(false, true, 1024) == bf16s,
           "one projection in bf16 keeps the bf16 view of the pass");
+  for (const auto& [gate, down] : {std::pair{true, true}, {false, false}, {true, false}, {false, true}})
+    require(bytes(gate, down, 1024, true) == bytes(gate, down, 1024), "a paged layer's experts: the same stage");
 }
 
 // NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
@@ -4882,6 +4902,22 @@ void pass_gather_layer_rule() {
   f.lora.rank[0] = f.lora.in_rank = f.lora.max_rank = 8;
   require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
   require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
+  f.lora = {};
+  // Rows of bf16, in one projection or both: read through the tables, which is all a pass with experts in pageable
+  // memory asks, and never copied (a bank of copies would run the rounds' kernels).
+  static const bf16 rows[1] = {};
+  for (ExpertMat* w : {&f.down, &f.gate_up}) {
+    w->blk = {};
+    w->w = rows;
+    require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
+            "a paged layer with bf16 experts: its prompt passes read the tables and copy none");
+  }
+  BackendOptions no_tables;
+  no_tables.kernels.moe_tables = 0;
+  flyx_bmodel apart(no_tables);
+  apart.paged_weights.reset(new paged::PagedWeightsState());
+  apart.paged_weights->migrated = true;
+  require(!paged_pass_reads_tables(&apart, f), "without the tables no pass reads them");
 }
 
 // A gathered slice's host waits for its count of copies (paged_pass_gather.h) only where no other stream waits for
@@ -8096,9 +8132,12 @@ void capture_only_seq_not_in_active_seqs() {
 // bytes around the planes stay the fill).  Layers: Q4_K with a scale an expert, IQ4_XS without, GGML NVFP4 (a scale
 // an expert, 1 where the file has none), Q4_K gate and up stacked expert by expert (gpt-oss's gate|up) beside a down,
 // NVFP4 gate, up and down stored apart, and a Q4_K layer of more rows than two staging slots (chunks crossing groups)
-// from the core's reads of the file: every range expert_ahead(ws, E, false) queues taken, every byte read once.
-// expert_into allocates no plane (the model's device and host bytes stay 0); it refuses bf16 rows, MXFP4 with MXFP8
-// inputs, a destination of other strides, and weights expert_mat uploaded already.
+// from the core's reads of the file: every range expert_ahead(ws, E, false) queues taken, every byte read once.  Then
+// experts held as bf16 rows: a BF16 file's as they are, an F32 or F16 one's rounded, with a scale an expert and
+// without, stacked expert by expert and apart, beside an NVFP4 down, over two staging slots (an F32 file's reads the
+// longer ones).
+// expert_into allocates no plane (the model's device and host bytes stay 0); it refuses MXFP4 with MXFP8 inputs, a
+// destination of other strides, and weights expert_mat uploaded already.
 void expert_group_delivery() {
   struct WeightSpec {
     const char* name;
@@ -8121,9 +8160,14 @@ void expert_group_delivery() {
     std::vector<flyx_weight> weights(W);
     for (size_t i = 0; i < W; ++i) {
       const WeightSpec& s = specs[i];
-      const size_t file_row = s.K / size_t(flyx_block_values(s.dtype)) * size_t(flyx_block_bytes(s.dtype));
+      const size_t plain = s.dtype == FLYX_DT_F32 ? 4 : s.dtype == FLYX_DT_BF16 || s.dtype == FLYX_DT_F16 ? 2 : 0;
+      const size_t file_row =
+          plain ? s.K * plain : s.K / size_t(flyx_block_values(s.dtype)) * size_t(flyx_block_bytes(s.dtype));
       bytes[i].resize(E * s.N * file_row);
       for (uint8_t& b : bytes[i]) b = uint8_t(next() >> 24);
+      // Numbers of an exponent past a float's least and short of its infinities.
+      for (size_t at = plain ? plain - 1 : bytes[i].size(); at < bytes[i].size(); at += plain)
+        bytes[i][at] = uint8_t((bytes[i][at] & 0x80) | 0x3c);
       // GGML stores four scales before each block's 32 payload bytes. 0xff is not a valid scale.
       if (s.dtype == FLYX_DT_GGML_NVFP4)
         for (size_t block = 0; block < bytes[i].size(); block += size_t(flyx_block_bytes(s.dtype)))
@@ -8164,7 +8208,10 @@ void expert_group_delivery() {
           if (n) CK(cudaMemcpy(v.data(), dev, n, cudaMemcpyDeviceToHost));
           return v;
         };
-        ref[j].data = back(em.q ? static_cast<const void*>(em.q) : em.blk.data, data_bytes);
+        ref[j].data = back(em.q   ? static_cast<const void*>(em.q)
+                           : em.w ? static_cast<const void*>(em.w)
+                                  : em.blk.data,
+                           data_bytes);
         ref[j].scales = back(em.s ? static_cast<const void*>(em.s) : em.blk.scales, scale_bytes);
         if (em.rs) {
           ref[j].rs.resize(E);
@@ -8275,8 +8322,26 @@ void expert_group_delivery() {
   run("Q4_K experts over two staging slots, 16 in groups of 6", 16, 6,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 2048, 4096, true}, {"down", FLYX_DT_GGML_Q4_K, 64, 256, false}},
       {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+  run("BF16 experts with a scale an expert, 6 in groups of 4", 6, 4,
+      {{"gate_up", FLYX_DT_BF16, 40, 136, true}, {"down", FLYX_DT_BF16, 24, 72, false}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+  run("F32 gate|up beside an F16 down, one a group", 5, 1,
+      {{"gate_up", FLYX_DT_F32, 24, 128, false}, {"down", FLYX_DT_F16, 16, 96, true}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+  run("BF16 gate and up stacked expert by expert beside an NVFP4 down, 7 in groups of 3", 7, 3,
+      {{"gate", FLYX_DT_BF16, 16, 128, false},
+       {"up", FLYX_DT_BF16, 16, 128, false},
+       {"down", FLYX_DT_GGML_NVFP4, 24, 128, false}},
+      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+  run("F32 gate, up and down stored apart, 9 in groups of 4", 9, 4,
+      {{"gate", FLYX_DT_F32, 24, 64, true}, {"up", FLYX_DT_F32, 24, 64, true}, {"down", FLYX_DT_F32, 16, 96, true}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, false);
+  // 16 x 512 rows of 8,192 payload bytes, of 16,384 in the file: a chunk is as many rows as one read holds.
+  run("F32 experts over staging slots, 16 in groups of 6", 16, 6,
+      {{"gate_up", FLYX_DT_F32, 512, 4096, true}, {"down", FLYX_DT_BF16, 64, 256, false}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
 
-  // Refusals: bf16 rows, MXFP4 with MXFP8 inputs, other strides, weights expert_mat uploaded.
+  // Refusals: MXFP4 with MXFP8 inputs, other strides (of blocks and of bf16 rows), weights expert_mat uploaded.
   {
     std::vector<uint8_t> bf(4 * 8 * 64 * 2), mx(4 * 8 * 64 / 32 * 17), q4(4 * 8 * 256 / 256 * 144);
     flyx_tensor_view vb{"bf16", FLYX_DT_BF16, 3, {4, 8, 64}, bf.data(), bf.size()};
@@ -8304,7 +8369,8 @@ void expert_group_delivery() {
       return false;
     };
     const ExpertLayout q = expert_layout(ws[2], true);
-    require(refused(0, 8 * 128, 0), "expert_into refuses bf16 rows");
+    require(refused(0, 8 * 128 + 16, 0), "expert_into refuses other strides of bf16 rows");
+    require(!refused(0, 8 * 128, 0), "expert_into takes bf16 rows");
     require(refused(1, 8 * 2 * 16, 0), "expert_into refuses MXFP4 with MXFP8 inputs (E8M0 planes)");
     require(refused(2, 8 * q.payload_row + 16, 8 * q.scales_row), "expert_into refuses other strides");
     require(!refused(2, 8 * q.payload_row, 8 * q.scales_row), "expert_into takes the layout's strides");

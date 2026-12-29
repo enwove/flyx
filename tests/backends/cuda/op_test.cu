@@ -415,6 +415,7 @@ void run_shard_models() {
   test_expert_cache();
   test_dspark();
   test_gemma4();
+  test_bf16_experts_paged();
   test_nemotron_h();
   test_prefill_shapes();
 }
@@ -502,6 +503,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "logprobs_rows") == 0) filtered_test = test_logprobs_rows;
     if (std::strcmp(argv[2], "dense_cpu_mlp") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "expert_cache") == 0) filtered_test = test_expert_cache;
+    if (std::strcmp(argv[2], "bf16_experts") == 0) filtered_test = test_bf16_experts_paged;
     if (std::strcmp(argv[2], "pass_gather") == 0) filtered_test = test_pass_gather;
     if (std::strcmp(argv[2], "head_screen") == 0) filtered_test = test_head_screen;
     if (std::strcmp(argv[2], "swiglu_vec4") == 0) filtered_test = test_swiglu_vec4;
@@ -523,7 +525,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache|head_screen|swiglu_vec4|dsa_fp8|i8_row_q8w]\n");
+                 "expert_cache|bf16_experts|head_screen|swiglu_vec4|dsa_fp8|i8_row_q8w]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
