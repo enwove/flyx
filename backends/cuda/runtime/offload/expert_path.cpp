@@ -1,142 +1,19 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The expert path's decode-option helpers and rates cache file (expert_path.h); nothing here touches the device.
+// The expert path's decode-option helpers and the machine's kept rates (expert_path.h); nothing here touches the
+// device.
 #include "backends/cuda/runtime/offload/expert_path.h"
 
-#include <cerrno>
-#include <climits>
-#include <cmath>
 #include <cstdio>
-#include <cstdlib>
-#include <string_view>
+#include <map>
+#include <mutex>
 #include <vector>
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
 
 namespace flyx::cuda {
 namespace {
-// 1: the rates' method (64 MiB of pinned copies; 256 MiB of NVFP4 rows on the CPU path's and the hybrid's threads).
-// 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
-// 4: visit-level CPU rates at 1 and 4 round rows (with GPU<->Host ticket handoff) and concurrent GPU+CPU hybrid rates.
-// 5: fast cold_dot/cold_q8 split-plane kernels (removed GPU-order CPU rates stay 0) with both q8 and vec hybrid rates.
-// 6: multi-row L2-resident CPU cold-expert compute ceilings (exact_vec_gflops, exact_q8_gflops) for roofline pricing.
-// 7: prune unread CPU-visit (cpu_*_r1/r4) and concurrent hybrid (hybrid_link_*/hybrid_exact_*) probe fields.
-constexpr unsigned kVersion = 7;
-constexpr const char* kMagic = "flyx expert path rates";
-constexpr unsigned kQ4KCacheVersion = 2;
-constexpr const char* kQ4KMagic = "flyx q4k panel rates";
-// Upper bound for plausible GB/s rates (1 PB/s): orders of magnitude above hardware, well below binary64 overflow.
-constexpr double kMaxPlausibleRateGBs = 1e6;
-constexpr int kMaxRateThreads = 4096;
-
-bool rate_valid(double v) { return std::isfinite(v) && v >= 0.0 && v <= kMaxPlausibleRateGBs; }
-bool threads_valid(int n) { return n >= 1 && n <= kMaxRateThreads; }
-
-bool parse_hex_u64(std::string_view s, uint64_t* out) {
-  if (s.empty() || s.size() > 16) return false;
-  uint64_t v = 0;
-  for (const char c : s) {
-    unsigned d = 0;
-    if (c >= '0' && c <= '9') d = unsigned(c - '0');
-    else if (c >= 'a' && c <= 'f') d = unsigned(c - 'a' + 10);
-    else if (c >= 'A' && c <= 'F') d = unsigned(c - 'A' + 10);
-    else return false;
-    v = (v << 4) | d;
-  }
-  *out = v;
-  return true;
-}
-
-bool parse_strict_double(std::string_view s, double* out) {
-  if (s.empty() || s.front() == ' ' || s.front() == '\t') return false;
-  std::string tmp(s);
-  char* end = nullptr;
-  errno = 0;
-  const double v = std::strtod(tmp.c_str(), &end);
-  if (errno == ERANGE || !end || end != tmp.c_str() + tmp.size() || !rate_valid(v)) return false;
-  *out = v;
-  return true;
-}
-
-bool parse_strict_int(std::string_view s, int* out) {
-  if (s.empty() || s.front() == ' ' || s.front() == '\t') return false;
-  std::string tmp(s);
-  char* end = nullptr;
-  errno = 0;
-  const long long v = std::strtoll(tmp.c_str(), &end, 10);
-  if (errno == ERANGE || !end || end != tmp.c_str() + tmp.size() || v < INT_MIN || v > INT_MAX) return false;
-  *out = int(v);
-  return true;
-}
-
-bool split_line_tokens(std::string_view line, std::string_view* tokens, size_t want) {
-  size_t pos = 0, got = 0;
-  while (pos < line.size()) {
-    if (line[pos] == ' ') {
-      if (got == 0) return false;  // no leading spaces
-      ++pos;
-      if (pos >= line.size() || line[pos] == ' ') return false;  // single-space delimiter, no trailing space
-    }
-    const size_t start = pos;
-    while (pos < line.size() && line[pos] != ' ') {
-      if (static_cast<unsigned char>(line[pos]) <= 0x20 || static_cast<unsigned char>(line[pos]) >= 0x7f) return false;
-      ++pos;
-    }
-    if (got >= want) return false;
-    tokens[got++] = line.substr(start, pos - start);
-  }
-  return got == want;
-}
-
-// A record file: `nb` bytes of `body` (snprintf's count into `cap` bytes) closed by "sum <hex>", the body's
-// fingerprint.  Empty when the body did not fit.
-std::string seal_record(const char* body, int nb, size_t cap) {
-  if (nb <= 0 || size_t(nb) >= cap) return {};
-  const std::string text(body, size_t(nb));
-  char sum[40];
-  const int ns = std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                               static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, text.data(),
-                                                                                 text.size())));
-  if (ns <= 0 || size_t(ns) >= sizeof(sum)) return {};
-  return text + std::string(sum, size_t(ns));
-}
-
-// A sealed record's N LF/CRLF-terminated lines (no trailing garbage), the sum checked: the first "<magic> <version>",
-// the second "key <key>".  False for any other text.
-template <size_t N>
-bool open_record(const std::string& text, std::string_view magic, unsigned version, uint64_t key,
-                 std::string_view (&lines)[N]) {
-  if (text.find('\0') != std::string::npos) return false;
-  const size_t at = text.rfind("sum ");
-  if (at == std::string::npos || (at > 0 && text[at - 1] != '\n')) return false;
-  const std::string_view body(text.data(), at);
-  std::string_view tail(text.data() + at, text.size() - at);
-  if (!tail.empty() && tail.back() == '\n') tail.remove_suffix(1);
-  if (!tail.empty() && tail.back() == '\r') tail.remove_suffix(1);
-  if (tail.size() <= 4 || tail.substr(0, 4) != "sum ") return false;
-  uint64_t sum = 0;
-  if (!parse_hex_u64(tail.substr(4), &sum) ||
-      sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
-    return false;
-  size_t pos = 0, n_lines = 0;
-  while (pos < body.size()) {
-    const size_t nl = body.find('\n', pos);
-    if (nl == std::string_view::npos || n_lines >= N) return false;
-    std::string_view line = body.substr(pos, nl - pos);
-    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-    lines[n_lines++] = line;
-    pos = nl + 1;
-  }
-  if (n_lines != N) return false;
-  if (lines[0].size() <= magic.size() + 1 || lines[0].substr(0, magic.size()) != magic ||
-      lines[0][magic.size()] != ' ')
-    return false;
-  int file_version = 0;
-  if (!parse_strict_int(lines[0].substr(magic.size() + 1), &file_version) || file_version != int(version)) return false;
-  std::string_view tok[2];
-  uint64_t file_key = 0;
-  return split_line_tokens(lines[1], tok, 2) && tok[0] == "key" && parse_hex_u64(tok[1], &file_key) &&
-         file_key == key;
-}
+// Bumped where a measurement's method changes: what was read before is another rate's.
+constexpr unsigned kRatesVersion = 8;
 }  // namespace
 
 std::vector<char> draft_moe_blocks(const flyx_model_desc& d) {
@@ -251,104 +128,37 @@ std::filesystem::path expert_path_folder(const std::string& option) {
 }
 
 uint64_t expert_path_key(const std::string& machine) {
-  return fingerprint_bytes(kFingerprintSeed ^ kVersion, machine.data(), machine.size());
+  return fingerprint_bytes(kFingerprintSeed ^ kRatesVersion, machine.data(), machine.size());
+}
+
+std::vector<interfaces::RateReading> machine_rate_readings(const std::string& folder, const char* what,
+                                                           const std::string& id, size_t n,
+                                                           const std::function<std::vector<double>()>& measure,
+                                                           const char** source) {
+  static std::mutex mu;
+  static std::map<std::string, std::vector<interfaces::RateReading>> kept;
+  const uint64_t key = expert_path_key(id);
+  std::lock_guard lock(mu);
+  auto& readings = kept[std::string(what) + "|" + id];
+  if (source) *source = "kept";
+  if (!readings.empty()) return readings;
+  if (source) *source = "cached";
+  std::filesystem::path file = expert_path_folder(folder);
+  if (!file.empty()) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "%s-v%u-%016llx.txt", what, kRatesVersion, static_cast<unsigned long long>(key));
+    file /= name;
+  }
+  readings = interfaces::kept_rate_readings(file, key, n, [&] {
+    if (source) *source = "measured";
+    return measure();
+  });
+  return readings;
 }
 
 uint64_t expert_path_machine_id_from_string(const std::string& machine) {
   constexpr unsigned kMachineKeyVersion = 3;
   return machine.empty() ? 0 : fingerprint_bytes(kFingerprintSeed ^ kMachineKeyVersion, machine.data(), machine.size());
-}
-
-std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key) {
-  char name[40];
-  std::snprintf(name, sizeof(name), "v%u-%016llx.txt", kVersion, static_cast<unsigned long long>(key));
-  return folder / name;
-}
-
-std::string encode_path_rates(uint64_t key, const PathRates& r) {
-  if (!rate_valid(r.link) || !rate_valid(r.link_mapped) || !rate_valid(r.cpu_ggml) || !rate_valid(r.cpu_gpu) ||
-      !rate_valid(r.exact_vec) || !rate_valid(r.exact_q8) || !rate_valid(r.exact_vec_gflops) ||
-      !rate_valid(r.exact_q8_gflops) || !threads_valid(r.cpu_threads) || !threads_valid(r.hybrid_threads))
-    return {};
-  char body[512];
-  const int nb = std::snprintf(
-      body, sizeof(body),
-      "%s %u\nkey %016llx\nrates %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\nflops %.4f %.4f\n",
-      kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.link_mapped, r.cpu_threads, r.hybrid_threads,
-      r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8, r.exact_vec_gflops, r.exact_q8_gflops);
-  return seal_record(body, nb, sizeof(body));
-}
-
-bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
-  // Lines 0 and 1: "flyx expert path rates <version>", "key <hex>"
-  std::string_view lines[5];
-  if (!open_record(text, kMagic, kVersion, key, lines)) return false;
-
-  std::string_view tok[5];
-  PathRates r;
-  // Line 2: "rates <link> <link_mapped> <cpu_threads> <hybrid_threads>"
-  if (!split_line_tokens(lines[2], tok, 5) || tok[0] != "rates" || !parse_strict_double(tok[1], &r.link) ||
-      !parse_strict_double(tok[2], &r.link_mapped) || !parse_strict_int(tok[3], &r.cpu_threads) ||
-      !parse_strict_int(tok[4], &r.hybrid_threads) || !threads_valid(r.cpu_threads) ||
-      !threads_valid(r.hybrid_threads))
-    return false;
-
-  // Line 3: "choices <cpu_ggml> <cpu_gpu> <exact_vec> <exact_q8>"
-  if (!split_line_tokens(lines[3], tok, 5) || tok[0] != "choices" || !parse_strict_double(tok[1], &r.cpu_ggml) ||
-      !parse_strict_double(tok[2], &r.cpu_gpu) || !parse_strict_double(tok[3], &r.exact_vec) ||
-      !parse_strict_double(tok[4], &r.exact_q8))
-    return false;
-
-  // Line 4: "flops <exact_vec_gflops> <exact_q8_gflops>"
-  if (!split_line_tokens(lines[4], tok, 3) || tok[0] != "flops" ||
-      !parse_strict_double(tok[1], &r.exact_vec_gflops) || !parse_strict_double(tok[2], &r.exact_q8_gflops))
-    return false;
-
-  if (out) *out = r;
-  return true;
-}
-
-uint64_t q4k_panel_rates_key(const std::string& cpu_identity) {
-  return fingerprint_bytes(kFingerprintSeed ^ (uint64_t(kQ4KCacheVersion) << 8), cpu_identity.data(),
-                           cpu_identity.size());
-}
-
-std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key) {
-  char name[44];
-  std::snprintf(name, sizeof(name), "q4k-v%u-%016llx.txt", kQ4KCacheVersion, static_cast<unsigned long long>(key));
-  return folder / name;
-}
-
-std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r) {
-  if (!rate_valid(r.bw_gbs) || !rate_valid(r.gflops) || !rate_valid(r.repack_gbs)) return {};
-  for (const double read : r.width_read_gbs)
-    if (!rate_valid(read)) return {};
-  static_assert(Q4KPanelRates::kWidths == 4, "one width and its rate a pair below");
-  char body[384];
-  const int nb = std::snprintf(
-      body, sizeof(body), "%s %u\nkey %016llx\nq4k %.4f %.4f %d %.4f %d %.4f %d %.4f %d %.4f %.4f\n", kQ4KMagic,
-      kQ4KCacheVersion, static_cast<unsigned long long>(key), r.bw_gbs, r.gflops, r.widths[0], r.width_read_gbs[0],
-      r.widths[1], r.width_read_gbs[1], r.widths[2], r.width_read_gbs[2], r.widths[3], r.width_read_gbs[3],
-      r.repack_gbs);
-  return seal_record(body, nb, sizeof(body));
-}
-
-bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* out) {
-  std::string_view lines[3];
-  if (!open_record(text, kQ4KMagic, kQ4KCacheVersion, key, lines)) return false;
-  constexpr size_t kTokens = 4 + 2 * Q4KPanelRates::kWidths;
-  std::string_view tok[kTokens];
-  Q4KPanelRates r;
-  if (!split_line_tokens(lines[2], tok, kTokens) || tok[0] != "q4k" || !parse_strict_double(tok[1], &r.bw_gbs) ||
-      !parse_strict_double(tok[2], &r.gflops))
-    return false;
-  for (int k = 0; k < Q4KPanelRates::kWidths; ++k)
-    if (!parse_strict_int(tok[3 + 2 * k], &r.widths[k]) || r.widths[k] < 0 ||
-        !parse_strict_double(tok[4 + 2 * k], &r.width_read_gbs[k]))
-      return false;
-  if (!parse_strict_double(tok[kTokens - 1], &r.repack_gbs)) return false;
-  if (out) *out = r;
-  return true;
 }
 
 }  // namespace flyx::cuda

@@ -176,7 +176,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->link = r.link * 1e9;
     out->link_mapped = r.link_mapped * 1e9;
     out->cpu_dot[0] = r.cpu_ggml * 1e9;
-    out->cpu_dot[1] = r.cpu_gpu * 1e9;
     out->hybrid_dot[kNvfp4RoundsVec] = r.exact_vec * 1e9;
     out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsVec] = r.exact_vec_gflops * 1e9;

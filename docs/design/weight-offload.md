@@ -699,6 +699,14 @@ The runtime can reuse measurements and planner data across loads. `FLYX_STRATA_P
 the profile directory (backend option `strata_profile=off` or `nocache`: none read or written). The automatic planner uses its `plan_cache` subdirectory. A saved prefill plan
 is a separate, explicit input. A cache hit cannot override the request's shape and budget checks.
 
+The machine's own rates are kept the same way by the planner and by the CUDA backend (`kept_rate_readings` in
+`core/interfaces/atomic_file.h`): the PCIe link, device memory, staging copies and pinned allocation in
+`hw_profile_v5_*`; the expert paths, the CPU kernels, reads in place and the memory shared by CPU and GPU in
+`expert_paths/<rate>-v8-*` (option `expert_path_cache`). Whatever else the machine does while a rate is measured lowers
+it, so no single reading stays: each of the first four loads takes one, later loads one a day, and the best of the last
+eight is the rate. A first reading kept for good was once 3.1 GB/s for the staging copy and 2.4 GB/s for the
+multi-thread copy of a PC (RTX 5070 Ti, Ryzen 7 9800X3D) that ten other first readings give 13 to 18 and 20 to 27.
+
 ## Earlier loader
 
 The [archived loader notes](https://github.com/enwove/flyx/blob/7672238f71cdd9bcd7590d9fd7bbd1231f5fb1ed/docs/design/weight-offload.md#earlier-loader)

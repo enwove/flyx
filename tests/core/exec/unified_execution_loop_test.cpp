@@ -19,6 +19,7 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
@@ -1486,6 +1487,7 @@ struct MockProbeBackendState {
   uint64_t mem_free = 15ull << 30;      // and the part of it free
   double d2d_bytes_per_ms = 838.8608e6;  // the mock device memory's rate: a D2D copy moves 2 * its bytes at it
   uint64_t d2d_bytes = 0;                // the last D2D probe's bytes per buffer
+  double busy = 1.0;                     // how many times slower other work makes every probe
 };
 
 MockProbeBackendState* g_mock_probe = nullptr;
@@ -1512,6 +1514,7 @@ int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*
     g_mock_probe->d2d_bytes = bytes;
     out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
   }
+  out->min_ms *= g_mock_probe->busy;
   out->max_ms = out->min_ms;
   return 0;
 }
@@ -1569,7 +1572,7 @@ int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
 }
 
 void test_p1_single_probe_audit() {
-  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
+  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + the kept rates.
   MockProbeBackendState st{};
   g_mock_probe = &st;
   flyx_backend_api api{};
@@ -1594,9 +1597,7 @@ void test_p1_single_probe_audit() {
   req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));  // non-null sentinel for mock_plan_facts
   req.cache_dir = tmp_dir.string();
 
-  bool cached1 = true;
-  const auto sp1 = probe_hardware(req, &cached1);
-  CHECK(!cached1);
+  const auto sp1 = probe_hardware(req);
   CHECK(st.pcie_calls[0] == 1);
   CHECK(st.pcie_calls[1] == 1);
   CHECK(st.pcie_calls[2] == 1);
@@ -1606,11 +1607,11 @@ void test_p1_single_probe_audit() {
   CHECK(sp1.host_pin_alloc_bytes_per_ms > 0.0);
   CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
   {
-    bool v4_file = false;
+    bool kept = false;
     for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
-      v4_file = v4_file || e.path().filename().string().rfind("hw_profile_v4_", 0) == 0;
+      kept = kept || e.path().filename().string().rfind("hw_profile_v5_", 0) == 0;
     }
-    CHECK(v4_file);
+    CHECK(kept);
   }
   CHECK(st.plan_facts_calls == 1);
   CHECK(st.event_ovh_calls == 1);
@@ -1653,20 +1654,38 @@ void test_p1_single_probe_audit() {
     st.pf_link_mapped = 53.0e9;
   }
 
-  // Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
-  bool cached2 = false;
-  const auto sp2 = probe_hardware(req, &cached2);
-  CHECK(cached2);
-  CHECK(st.pcie_calls[0] == 1);
-  CHECK(st.pcie_calls[1] == 1);
-  CHECK(st.pcie_calls[2] == 1);
-  CHECK(st.host_alloc_calls == 2);
+  // The three loads so far each took a reading; past the fourth a load runs no micro-benchmark again and plans with
+  // the best of them (interfaces::kept_rate_readings).
+  (void)probe_hardware(req);
+  const auto sp2 = probe_hardware(req);
+  CHECK(st.pcie_calls[0] == int(interfaces::kFirstRateReadings));
+  CHECK(st.pcie_calls[1] == int(interfaces::kFirstRateReadings));
+  CHECK(st.pcie_calls[2] == int(interfaces::kFirstRateReadings));
+  CHECK(st.host_alloc_calls == 2 * int(interfaces::kFirstRateReadings));
   CHECK(std::fabs(sp2.gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
   CHECK(std::fabs(sp2.pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.stage_bytes_per_ms - sp1.stage_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.decode_copy_bytes_per_ms - sp1.decode_copy_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.host_pin_alloc_bytes_per_ms - sp1.host_pin_alloc_bytes_per_ms) <=
-        1e-6 * sp1.host_pin_alloc_bytes_per_ms);
+  CHECK(sp2.stage_bytes_per_ms >= sp1.stage_bytes_per_ms * (1.0 - 1e-6));
+  CHECK(sp2.decode_copy_bytes_per_ms >= sp1.decode_copy_bytes_per_ms * (1.0 - 1e-6));
+  CHECK(sp2.host_pin_alloc_bytes_per_ms >= sp1.host_pin_alloc_bytes_per_ms * (1.0 - 1e-6));
+
+  // A first load on a busy machine: its rates are what it read, and the next load's are the machine's.
+  {
+    HardwareProbeRequest other = req;
+    other.cache_dir = (tmp_dir / "busy").string();
+    st.busy = 10.0;
+    const auto sp_busy = probe_hardware(other);
+    st.busy = 1.0;
+    const auto sp_quiet = probe_hardware(other);
+    st.busy = 10.0;
+    const auto sp_busy_again = probe_hardware(other);
+    st.busy = 1.0;
+    CHECK(std::fabs(sp_busy.pcie_h2d_bytes_per_ms * 10.0 - sp1.pcie_h2d_bytes_per_ms) < 10.0);
+    for (const auto* sp : {&sp_quiet, &sp_busy_again}) {
+      CHECK(std::fabs(sp->pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
+      CHECK(std::fabs(sp->pcie_d2h_bytes_per_ms - sp1.pcie_d2h_bytes_per_ms) < 1.0);
+      CHECK(std::fabs(sp->gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
+    }
+  }
 
   // Gate 4 evidence: automatic CPU requires valid backend evidence. The default (no evidence) stays false.
   CHECK(!HardwareSpeeds{}.cpu_cold_bit_exact_with_gpu);

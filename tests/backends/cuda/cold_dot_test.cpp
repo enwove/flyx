@@ -48,29 +48,39 @@
 
 int main() {
   using namespace flyx;
-  // The expert path rates v7 cache file (expert_path.h): its text round-trips, another key, older version,
-  // trailing junk, or broken checksum is not read.
+  // The rates kept of a machine (expert_path.h machine_rate_readings): measured once a process, under a file and a key
+  // of the rate's name and the machine's; the folder "0" keeps none on disk.
   {
-    using cuda::PathRates;
-    PathRates r;
-    r.link = 27.25, r.link_mapped = 26.5, r.cpu_threads = 7, r.hybrid_threads = 6;
-    r.cpu_ggml = 58.5, r.cpu_gpu = 0.0, r.exact_vec = 41.125, r.exact_q8 = 47.5;
-    r.exact_vec_gflops = 312.5, r.exact_q8_gflops = 640.25;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
-    const std::string text = cuda::encode_path_rates(key, r);
-    PathRates back, untouched;
-    std::string broken = text;
-    broken[broken.find("58.5")] = '9';
-    test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link &&
-                    back.link_mapped == r.link_mapped && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
-                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
-                    back.exact_q8 == r.exact_q8 && back.exact_vec_gflops == r.exact_vec_gflops &&
-                    back.exact_q8_gflops == r.exact_q8_gflops &&
-                    !cuda::decode_path_rates(text, key + 1, &untouched) &&
-                    !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
-                    cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
-                    cuda::expert_path_folder("0").empty(),
-                "expert path rates: the v7 file round-trips; another key or a broken checksum is not read");
+    const auto folder = std::filesystem::temp_directory_path() / "flyx_machine_rates_test";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    int measured = 0;
+    const char* source = "";
+    auto read = [&](const std::string& where, const char* what, const char* id, double rate) {
+      return interfaces::best_rates(cuda::machine_rate_readings(
+          where, what, id, 1,
+          [&] {
+            ++measured;
+            return rate > 0 ? std::vector<double>{rate} : std::vector<double>{};
+          },
+          &source));
+    };
+    const std::string dir = folder.string();
+    test::check(read(dir, "dot", "a", 0).empty() && std::string(source) == "measured" && !std::filesystem::exists(folder),
+                "machine rates: a failed measurement keeps nothing");
+    test::check(read(dir, "dot", "a", 5) == std::vector<double>{5} && std::string(source) == "measured" && measured == 2,
+                "machine rates: so the next look measures");
+    test::check(read(dir, "dot", "a", 9) == std::vector<double>{5} && std::string(source) == "kept" && measured == 2,
+                "machine rates: one measurement a process");
+    test::check(read(dir, "dot", "b", 6) == std::vector<double>{6} && read(dir, "link", "a", 7) == std::vector<double>{7},
+                "machine rates: another machine's and another rate are their own");
+    test::check(std::distance(std::filesystem::directory_iterator(folder), std::filesystem::directory_iterator()) == 3,
+                "machine rates: a file each");
+    test::check(read("0", "dot", "c", 8) == std::vector<double>{8} && cuda::expert_path_folder("0").empty() &&
+                    std::distance(std::filesystem::directory_iterator(folder), std::filesystem::directory_iterator()) == 3,
+                "machine rates: folder 0 writes none");
+    std::filesystem::remove_all(folder, ec);
     // The hash every key and checksum file of the offload caches is named by: FNV-1a over the bytes' little-endian
     // 8-byte words, the last one zero-padded, from any address; one value pinned so files written before still match.
     {
@@ -99,56 +109,8 @@ int main() {
       const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
       const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v7 rates key) and maps empty to 0");
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
     }
-    // L1: v7 decoder rejects trailing junk, extra fields, invalid versions/threads, old v6/v5/v4 files, and
-    // implausible extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-
-    // range inputs.
-    {
-      auto with_sum = [](const std::string& body) {
-        char sum[40];
-        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                      static_cast<unsigned long long>(
-                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
-        return body + sum;
-      };
-      char key_hex[32];
-      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
-      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* flops) {
-        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
-               choices + "\nflops " + flops + "\n";
-      };
-      const std::string valid_body =
-          make_body("7", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25");
-      PathRates sentinel;
-      sentinel.link = 123.5;
-      auto rejected = [&](const std::string& bad) {
-        PathRates dst = sentinel;
-        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
-      };
-      test::check(rejected(text + "trailing\n") &&
-                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
-                      rejected(with_sum(valid_body + "extra 1\n")) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25 99.0"))),
-                  "L1: v7 decoder rejects trailing data after checksum or inside body without mutating *out");
-      test::check(rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("5", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "1e300 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "1e9 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "-1.0 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 0 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 7 99999", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("70", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7junk", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))),
-                  "L1: v7 decoder rejects old versions, implausible rates, invalid thread counts, and bad versions");
-      PathRates bad_enc = r;
-      bad_enc.link = 1e9;
-      PathRates bad_thr = r;
-      bad_thr.cpu_threads = 0;
-      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty(),
-                  "L1: encoder refuses out-of-range inputs");
-    }
-
     // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
     // Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
