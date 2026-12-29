@@ -939,8 +939,9 @@ void test_long_prompt_layer_major() {
 // The width ranking prices a layer-major pass by its kernel width and its sub-passes' weight reads.  Work a layer step
 // does whatever its rows (here a fixed amount every layer step computes, as a drafter's context or an in-place read of
 // a cold weight repeats on each sub-pass) only the quote sees.  With the host links at a twentieth and every host copy
-// pinned, a 16K prompt quotes lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking still quotes a layer-major
-// shape first, which now quotes above the whole-prompt pass: the planner takes the pass-major shape.
+// pinned, a 16K prompt quotes lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking
+// still quotes a layer-major shape first, which now quotes above the whole-prompt pass: the planner takes the
+// pass-major shape.
 void test_layer_major_winner_against_pass_major() {
   constexpr int kRows = 16384;
   constexpr double kStepFlops = 1.0e12;  // ~7 ms a layer step at the rig's 140 TFLOP/s
