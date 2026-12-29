@@ -2895,14 +2895,14 @@ void strata_scratch_rows() {
 }
 
 // The copy ring's chunks (flyx_seq::plan_copy_chunks): each holds every key its splits read for rows at every total a
-// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within the ring's buffers
+// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within a chunk's positions
 // (copy_chunk_positions); at the full context no more chunks than asked; at 1M positions a sixteenth of a copy each.
 void copy_chunk_plans() {
   for (const int cap : {3000, 20000, 131072, 400000, 1 << 20}) {
     for (const int splits : {64, 32}) {
       for (const int asked : {1, 4, 16, 64}) {
         const int positions = copy_chunk_positions(cap, splits, asked);
-        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring buffer of whole tiles");
+        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring's chunk of whole tiles");
         const int last = std::max(0, cap - kCopyPlanReach) / 16 * 16;
         for (const int anchor : {0, 16, 4096, 8000, 8064, 8192, cap / 3 / 16 * 16, last, (cap - 17) / 16 * 16}) {
           if (anchor >= cap) continue;
@@ -2913,7 +2913,7 @@ void copy_chunk_plans() {
           const int t1 = int(std::min<long long>(cap, (long long)anchor + kCopyPlanReach));
           for (int c = 0; c < p.n; ++c) {
             require(p.lo[c] % 32 == 0 && p.hi[c] >= p.lo[c] && (p.hi[c] + 31) / 32 * 32 - p.lo[c] <= positions,
-                    "a chunk in a ring buffer");
+                    "a chunk within its positions");
             for (int t = std::min(cap, anchor + 1); t <= t1; ++t)
               for (int sp = p.split[c]; sp < p.split[c + 1]; ++sp) {
                 int ks = 0, ke = 0;
@@ -2962,9 +2962,9 @@ void strata_session(flyx_seq* s, int cap, int device_positions, int hosted) {
 }
 
 // The copy ring a session with copies in host memory makes (copy_ring_geometry), asked for 16 chunks: at 1M positions
-// buffers of a sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered,
-// whole copies in two buffers, which every plan reads in one chunk (each copied once for all of a wide round's rows),
-// one with one copy in host memory; one buffer without stage_ahead.
+// chunks of a sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered,
+// two whole copies, which every plan reads in one chunk (each copied once for all of a wide round's rows),
+// one with one copy in host memory; one chunk without stage_ahead.
 void copy_ring_shapes() {
   const int cap = (1 << 20) + 64;
   BackendOptions chunks;
@@ -2988,31 +2988,31 @@ void copy_ring_shapes() {
             "a whole copy read in one chunk at every anchor");
   strata_session(&s, cap, 0, 1);
   copy_ring_geometry(&m, &s);
-  require(s.copy_ring == 1, "whole copies, one in host memory: one buffer");
+  require(s.copy_ring == 1, "whole copies, one in host memory: room for one");
   BackendOptions unstaged = chunks;
   unstaged.kernels.stage_ahead = false;
   flyx_bmodel n(unstaged);
   n.wide_round = true;
   strata_session(&s, cap, 0, 4);
   copy_ring_geometry(&n, &s);
-  require(s.copy_ring == 1, "without stage_ahead one buffer, copied by the attention's stream");
+  require(s.copy_ring == 1, "without stage_ahead room for one copy, made by the attention's stream");
   n.wide_round = false;
   copy_ring_geometry(&n, &s);
-  require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: one buffer");
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: room for one");
   require(copy_chunk_positions(1 << 20, 32, 64) == copy_chunk_positions(1 << 20, 32, 32),
           "no more chunks than the scan's splits");
 }
 
 // strata_copy_chunks=0 (the default): the ring only where it is what keeps copies on the GPU (copy_ring_buys).  At 1M
 // positions with 4 of 8 copies in host memory and 12,288 positions on the GPU (an RTX 5070 Ti's, 207 MB of them), the
-// ring's 4 buffers take 1.05 GB less than whole copies' 2 and the GPU's positions less than a copy (604 MB): chunks.
-// With 65,536 positions there (1.11 GB), the count asked for: whole copies, as many buffers as copies in host memory.
-// Whole copies where the ring takes no less (at 32K positions its buffers hold a copy's every position twice).
+// ring's 4 chunks take 1.05 GB less than whole copies' 2 and the GPU's positions less than a copy (604 MB): chunks.
+// With 65,536 positions there (1.11 GB), the count asked for: whole copies, room for two of them.
+// Whole copies where the ring takes no less (at 32K positions its chunks hold a copy's every position twice).
 void copy_ring_auto() {
   const size_t mb = 1000 * 1000;
   require(copy_ring_buys(207 * mb, 1050 * mb, 604 * mb) && !copy_ring_buys(604 * mb, 1050 * mb, 604 * mb) &&
               !copy_ring_buys(500 * mb, 400 * mb, 604 * mb) && !copy_ring_buys(0, 0, 604 * mb),
-          "the ring where the GPU's positions take less than a copy and than whole copies' buffers past its own");
+          "the ring where the GPU's positions take less than a copy and than a ring of whole copies past its own");
   const CopyRingTiming timing{57e6, 0.006, 0.85};
   require(!copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, true, timing) &&
               copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing),
@@ -3049,11 +3049,11 @@ void copy_ring_auto() {
           "1M positions, 65,536 on the GPU: whole copies");
   strata_session(&s, cap, 700000, 1);
   copy_ring_geometry(&m, &s);
-  require(s.copy_chunks_cap == 1 && s.copy_ring == 1, "one copy in host memory, whole: one buffer");
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 1, "one copy in host memory, whole: room for one");
   strata_session(&s, 32768, 0, 8);
   copy_ring_geometry(&m, &s);
   require(s.copy_chunks_cap == 1 && s.copy_ring == 2,
-          "32K positions: the ring's 4 buffers of 16,384 take what 2 whole copies do, whole copies");
+          "32K positions: the ring's 4 chunks of 16,384 take what 2 whole copies do, whole copies");
 }
 
 // The room a session's graphs keep for a copy in host memory read through the ring (graph_keep), past what the plan

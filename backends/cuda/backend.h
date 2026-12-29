@@ -215,19 +215,14 @@ inline void destroy_side(SideStream& s) {
 //   hc_wide16=0           a prefill pass of more than 16 rows keeps its hyper-connection streams (hc_wide) in
 //                         float32, not bf16 (regions/layers.cpp hc_wide16_pass): an off switch for measurement
 //   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
-//                         copy ring's buffers, twice as many (and more where the pool holds them anyway) when they
-//                         hold chunks of a copy
+//                         copy ring's bytes, this many whole copies' or twice as many chunks' (and more where the pool
+//                         holds them anyway)
 //   strata_copy_chunks=N  a host Strata copy at the full context streamed through the copy ring N chunks of the scan's
-//                         splits at a time (1 to 64, a power of two; 1: whole copies, as many buffers as
-//                         strata_copy_slots); default 0: 16 chunks where the ring is what keeps copies on the GPU
-//                         (copy_ring_buys), whole copies elsewhere
-//   copy_calendar=0       the copy ring as fixed buffers, the stage lane starting each staging's first copy at
-//                         once, its copies whole (as before the calendar).  The default (1): the copy ring's bytes as
-//                         one ring of positions (runtime/copy_calendar.h): a pass's chunks placed first-in first-out
-//                         in read order, as many in flight as the bytes hold, each waiting for the last item that
-//                         wrote its positions; the stage lane (copies and stage_dma's windows) started strictly in
-//                         read order; its copies in pieces of copy_dma_us=N microseconds of the lane's measured rate
-//                         (150; 0: whole); copy_lead=N: chunks of up to a ring's Nth (0: a fixed buffer's); the same
+//                         splits at a time (1 to 64, a power of two; 1: whole copies); default 0: 16 chunks where the
+//                         ring is what keeps copies on the GPU (copy_ring_buys), whole copies elsewhere
+//   copy_dma_us=N         with copies in host memory, the stage lane's copies (the copy ring's and stage_dma's windows)
+//                         in pieces of what it moves in N microseconds at its measured rate (150; 0: whole)
+//   copy_lead=N           a copy's chunks of up to the copy ring's Nth (0: of strata_copy_chunks' positions); the same
 //                         bits either way
 //   strata_compact=1       remove the structural padding from hosted 256d three-bit Strata copies
 //   mtp_window=N          past 8 N positions of context, the MTP layer's draft steps read its last N positions
@@ -390,10 +385,8 @@ struct BackendOptions {
   int strata_copy_chunks = 0;  // 0: auto (copy_ring_geometry)
   bool strata_copy_timing = false;
   bool wddm_budget = false;    // fit within the live Windows local video-memory budget
-  // copy_calendar (default on; 0: the fixed buffers): the copy ring as one ring of positions, the stage lane in read
-  // order (runtime/tiers.cpp); copy_lead=N: a chunk of up to a ring's Nth (0: of a fixed buffer's positions);
-  // copy_dma_us=N: the lane's copies in pieces of what it moves in N microseconds (0: whole).
-  bool copy_calendar = true;
+  // copy_lead=N: a chunk of up to the copy ring's Nth (0: of copy_chunk_positions); copy_dma_us=N: the stage lane's
+  // copies in pieces of what it moves in N microseconds (0: whole).
   int copy_lead = 0, copy_dma_us = 150;
   // ple_io_depth=N: at most N page reads of a PLE store in flight (0: all the pages one decode round can read).
   int ple_io_depth = 0;
@@ -1071,9 +1064,9 @@ bool vmm_supported();
 size_t pieces_floor();
 // Minimum VRAM reserve floor the backend requires for its device allocations (Windows WDDM: pieces_floor(); 0 elsewhere).
 uint64_t device_reserve_floor();
-// The copy ring (flyx_seq::copy_ring): the positions a buffer holds, a multiple of 32, for a copy read `chunks` of the
-// scan's `splits` at a time at contexts of `cap` positions at most (the keys a chunk's splits read wherever a round
-// graph runs: kCopyPlanReach, and whole tiles); all of a copy (strata_positions) where that is no more.  A buffer's
+// The copy ring (flyx_seq::copy_ring): the positions a chunk takes at most, a multiple of 32, for a copy read `chunks`
+// of the scan's `splits` at a time at contexts of `cap` positions at most (the keys a chunk's splits read wherever a
+// round graph runs: kCopyPlanReach, and whole tiles); all of a copy (strata_positions) where that is no more.  Their
 // bytes for one cache's copy: its codes (whole 16s) and grids, K's and V's, each 256-byte aligned.
 int copy_chunk_positions(int cap, int splits, int chunks);
 size_t copy_chunk_span(const KvBuf& b, int positions);
@@ -1097,9 +1090,9 @@ CopyRingTiming copy_ring_timing(int chunks);
 // positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
 // memory) never take what one more copy on the GPU would (`copy_bytes`) where the room decided the copies' count;
 // past it the count was asked for (--kv-copy-gpu) and the ring would buy positions, not a copy.  Nor where they take
-// what whole copies' buffers take past the ring's (`whole_more`): with those positions given back whole copies fit.
-// Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
-// between them rather than only the ring's buffers' worth.
+// what a ring of whole copies takes past one of chunks (`whole_more`): with those positions given back whole copies
+// fit.  Below both the ring is what holds the copies the GPU keeps; else whole copies, whose DMA overlaps the layers
+// between them rather than only the ring's worth.
 bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted = 0,
                    int copies = 0, int chunks = 1, bool stage_ahead = false, CopyRingTiming timing = {});
 
@@ -1452,7 +1445,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::PathRates plan_rates{};
   bool plan_q4k_rates_ready = false;
   flyx::cuda::Q4KPanelRates plan_q4k_rates{};
-  // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
+  // The pinned host-to-device rate a session's stage lane measured (flyx_seq::lane_piece, pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
   flyx::cuda::GraphPrices graph_prices;  // the device's (graph_prices of its compute capability), set at open
@@ -2258,10 +2251,11 @@ struct flyx_seq {
   unsigned long long pool_va = 0;
   size_t pool_bytes = 0, owned_pool_bytes = 0, staging_bytes = 0, copy_bytes = 0;
   // The copies in host memory: copy_host of the copies (flyx_seq_layout), spread over the layers. A round that reads
-  // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: copy_ring buffers of
-  // copy_chunk_bytes in the pool from copy_stage_off, after the copies on the device, each holding copy_chunk_positions
-  // positions of one copy's K and V codes and grids.  At the full context a copy takes copy_chunks_cap chunks at most
-  // (option strata_copy_chunks, copy_ring_geometry): 1 holds whole copies, as two layers' stagings did.
+  // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: one ring of
+  // positions (ring_layout; copy_calendar.h) in the pool from copy_stage_off, after the copies on the device, sized for
+  // copy_ring chunks (0: no copy in host memory) of copy_chunk_bytes at least, each the K and V codes and grids of
+  // copy_chunk_positions positions of one copy.  At the full context a copy takes copy_chunks_cap chunks at most
+  // (option strata_copy_chunks, copy_ring_geometry): 1 holds whole copies.
   int copy_host = 0, copies = 0, copy_ring = 0, copy_chunk_positions = 0, copy_chunks_cap = 0;
   size_t copy_chunk_bytes = 0, copy_stage_off = 0;
   // The chunks of a pass's copies in host memory: chunk c is splits [split[c], split[c + 1]) of the scan's and holds
@@ -2274,15 +2268,10 @@ struct flyx_seq {
   };
   CopyPlan copy_plan;
   // The fewest chunks of the scan's `splits` (a power of two) whose keys every launch made at `anchor` reads, at
-  // contexts of `cap` positions, fit buffers of `positions` positions each; the pass's (copy_for) for rounds launched
-  // at committed prefix `anchor`; a chunk's buffer and its views, addressed by position as the home is; what
-  // attention_strata reads a copy in host memory through.
+  // contexts of `cap` positions, take `positions` positions each at most; the pass's (copy_for) for rounds launched
+  // at committed prefix `anchor`; what attention_strata reads a copy in host memory through.
   static CopyPlan plan_copy_chunks(int cap, int splits, int positions, int anchor);
   void plan_copies(int anchor);
-  uint8_t* copy_ring_at(int slot) const {
-    return reinterpret_cast<uint8_t*>(pool_va + copy_stage_off) + size_t(slot) * copy_chunk_bytes;
-  }
-  flyx::cuda::StrataChunks::View copy_view(const flyx::cuda::KvBuf& kb, int slot, int first) const;
   void copy_chunks(const flyx::cuda::KvBuf& kb, const flyx::cuda::DevParams* P, int rows, cudaStream_t st,
                    flyx::cuda::StrataChunks* out);
   bool copy_pooled = false, copy_dev = false;
@@ -2396,28 +2385,27 @@ struct flyx_seq {
   // back.
   struct StageItem {
     int kv = -1;        // the cache (index in kv)
-    bool copy = false;  // a chunk of its low-bit copy (copy_plan's `chunk`, in ring buffer `slot`), else its views
+    bool copy = false;  // a chunk of its low-bit copy (copy_plan's `chunk`), else its views
     int from = 0;  // first position the staging kernel copies; for a copy's chunk, DMA handles those before it
     int to = 0, parity = -1;  // prefill window [from, to) at parity
-    int chunk = -1, slot = -1;
-    // copy_calendar: a copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
+    int chunk = -1;
+    // A copy's chunk at ring position `at` (calendar::place), its own copy from position `dma_lo` on
     // (those before it the chunk before wrote, whose positions it continues in the ring).
     int at = -1, dma_lo = -1;
   };
-  // Its events: a pair a staging (K/V's by k's index, then the copies'); copy_calendar: a pair an item of the order.
+  // Its events: a pair a staging (by k's index); with copies in host memory (copy_ring), a pair an item of the order.
   flyx::cuda::StageLane stage_lane;
   std::vector<StageItem> stage_order;
-  // copy_calendar: the ring of positions in the copy ring's bytes (from copy_stage_off), the lane's copies' pieces
-  // (0: whole).
-  bool calendar = false;
+  // The copy ring's positions in its bytes (from copy_stage_off), and the pieces of the lane's copies (0: whole).
   flyx::cuda::calendar::Layout ring_layout{};
   size_t lane_piece = 0;
   // A copy of the lane in lane_piece pieces.
   void lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st) const;
+  // A chunk's views at ring position `at`, addressed by position as the home is.
   flyx::cuda::StrataChunks::View ring_view(const flyx::cuda::KvBuf& kb, int at, int first) const;
-  size_t stage_index(const StageItem& x) const {  // the staging it takes
+  size_t stage_index(const StageItem& x) const {  // the staging an item that is no copy's chunk takes
     const flyx::cuda::KvBuf& b = kv[size_t(x.kv)];
-    return x.copy ? staging.size() + size_t(x.slot) : size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
+    return size_t(x.parity >= 0 ? b.wslot[x.parity] : b.slot);
   }
   // A prefill's windows of a cache's keys: none when its stagings hold what it reads, else the ones
   // past the device part's whole 64s, of the stagings' positions each (the first starts at window_from).

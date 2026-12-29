@@ -990,7 +990,6 @@ const std::vector<OptionSpec>& option_specs() {
          return o.moe_a4_dn_terms != def.moe_a4_dn_terms ? "moe_a4_dn_terms=" + std::to_string(o.moe_a4_dn_terms) : "";
        }},
       flag_opt("strata_compact", &BackendOptions::strata_compact),
-      flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
       flag_opt("wddm_budget", &BackendOptions::wddm_budget),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
