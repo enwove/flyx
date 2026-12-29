@@ -2102,6 +2102,7 @@ void dsa_rules() {
   qsa.attn().index_key_bits = 8;
   qsa.attn().index_w = -1;
   qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+  qsa.attn().index_q_norm.w = qsa.attn().index_k_norm.w = qsa.index_norm;  // (QSA's own, which its layer reads)
   const std::string error = open_refusal(qsa.desc);
   require(error.empty() || left_out(error), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
 }
@@ -6125,8 +6126,8 @@ void drafter_oom_names_drafter() {
     std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // q, k, v and o, all the one projection
     std::vector<std::vector<uint8_t>> mtp_data(3);
     std::vector<uint16_t> emb_w(size_t(64) * MH, 0x3C00u);
-    std::vector<uint16_t> norm_w(MH, 0x3F80u);
-    std::vector<flyx_tensor_view> mtp_views(7);
+    std::vector<uint16_t> norm_w(MH, 0x3F80u), fc_w(size_t(2) * MH * MH, 0x3C00u);
+    std::vector<flyx_tensor_view> mtp_views(8);
     mtp_views[0].name = "square", mtp_views[0].dtype = FLYX_DT_BF16, mtp_views[0].ndim = 2;
     mtp_views[0].shape[0] = MH, mtp_views[0].shape[1] = MH;
     mtp_views[0].data = square.data(), mtp_views[0].nbytes = square.size() * 2;
@@ -6152,8 +6153,11 @@ void drafter_oom_names_drafter() {
     mtp_views[6].name = "norm", mtp_views[6].dtype = FLYX_DT_BF16, mtp_views[6].ndim = 1;
     mtp_views[6].shape[0] = MH;
     mtp_views[6].data = norm_w.data(), mtp_views[6].nbytes = norm_w.size() * 2;
-    flyx_weight mtp_weights[7];
-    for (int w = 0; w < 7; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
+    mtp_views[7].name = "fc", mtp_views[7].dtype = FLYX_DT_BF16, mtp_views[7].ndim = 2;
+    mtp_views[7].shape[0] = MH, mtp_views[7].shape[1] = 2 * MH;
+    mtp_views[7].data = fc_w.data(), mtp_views[7].nbytes = fc_w.size() * 2;
+    flyx_weight mtp_weights[8];
+    for (int w = 0; w < 8; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
     flyx_state mtp_states[2]{};
     mtp_states[0].kind = FLYX_STATE_KV;
     mtp_states[0].layers = 1, mtp_states[0].n_kv = 1, mtp_states[0].head_dim = MH;
@@ -6170,6 +6174,8 @@ void drafter_oom_names_drafter() {
     mtp_blocks[1].attn.theta = 10000.0;
     mtp_blocks[1].attn.body_only = 1;  // no input norm, so nothing to name
     mtp_blocks[1].attn.q_norm.w = mtp_blocks[1].attn.k_norm.w = -1;
+    mtp_blocks[1].attn.q_b = mtp_blocks[1].attn.k_b = mtp_blocks[1].attn.v_b = mtp_blocks[1].attn.o_b = -1;
+    mtp_blocks[1].attn.sinks = -1;
     mtp_blocks[1].attn.kv = 0;
     mtp_blocks[2].kind = FLYX_BLOCK_MOE;
     mtp_blocks[2].moe.hidden = MH;
@@ -6182,20 +6188,20 @@ void drafter_oom_names_drafter() {
     mtp_blocks[2].moe.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[2].moe.post_conv = mtp_blocks[2].moe.res_query = mtp_blocks[2].moe.sconv = -1;
     mtp_blocks[2].moe.shared_router = -1;
+    mtp_blocks[2].moe.gate_b = mtp_blocks[2].moe.up_b = mtp_blocks[2].moe.down_b = mtp_blocks[2].moe.router_logit_b = -1;
     mtp_blocks[3].kind = FLYX_BLOCK_HEAD;
     mtp_blocks[3].head = {MH, 64, {6, 0, 0.0, 1e-6}, 5, 64, 0.f, 0};
     mtp_blocks[4].kind = FLYX_BLOCK_MTP;
     mtp_blocks[4].mtp.embed = 0, mtp_blocks[4].mtp.head = 3, mtp_blocks[4].mtp.attn = 1;
     mtp_blocks[4].mtp.mlp = 2;
     mtp_blocks[4].mtp.ring = 1;
-    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = -1;
-    mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
-    mtp_blocks[4].mtp.fc = -1;
+    mtp_blocks[4].mtp.norm_emb = mtp_blocks[4].mtp.norm_hidden = mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
+    mtp_blocks[4].mtp.fc = 7;
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;
     mtp_desc.vocab = 64;
     mtp_desc.weights = mtp_weights;
-    mtp_desc.n_weights = 7;
+    mtp_desc.n_weights = 8;
     mtp_desc.blocks = mtp_blocks;
     mtp_desc.n_blocks = 5;
     mtp_desc.states = mtp_states;
