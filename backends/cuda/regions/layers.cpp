@@ -13,7 +13,6 @@
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/attn_res_paged.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 
 #include "backends/cuda/regions/layers.h"
@@ -4874,28 +4873,20 @@ static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* m
 // Whether the CPU takes the round's 8-bit rows (staged by the norm, or for it) rather than its float32 ones.
 static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_split_f32_input(hybrid_dtype(ps, g)); }
 
-static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdWorkPlan& cold_plan) {
+// Whether the round hands some of the layer's cold experts to the CPU: what its plan says (the layer's experts as they
+// are published, paged_any_cpu_compute) of a round the workers take.
+static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   const RowView& rv = ps.v;
   if (!ps.round || !rv.b.hybrid_box) return false;
   if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
-  if (!f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
-      f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev) {
-    if (!cold_plan.hand_to_hybrid) return false;
-    const int cls = ps.rows >= kHybridTakeWideRows;
-    const bool pays = !f.paged_hybrid_pays || f.paged_hybrid_pays[cls].load(std::memory_order_relaxed);
-    return pays && hybrid_takes_any(f.paged_hybrid_take[cls], std::min(ps.rows * f.top_k, f.n_experts));
-  }
-  return false;
+  return !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
+         f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
 }
 
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
-static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
-                              const ColdWorkPlan& cold_plan) {
-  const bool paged_down = cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute &&
-                          f.paged_hybrid_ready && f.paged_hybrid_down && f.paged_group_experts > 0 &&
-                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
-  if (!paged_down || f.down_b || !((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1)) return false;
+static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {  // of a hybrid_round
+  if (!f.paged_hybrid_down || f.down_b || !((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1)) return false;
   if (f.down.bf16_rows() || f.gate_up.bf16_rows())
     return f.down.bf16_rows() && f.gate_up.bf16_rows() && moe_round_bf16(f.down, ps.rows, f.top_k, msc);
   return hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
@@ -4920,9 +4911,9 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.rows = ps.rows;
   a.top_k = f.top_k;
   a.experts = f.n_experts;
-  const int cls = ps.rows >= kHybridTakeWideRows;
   a.cpu_ok = f.paged_cpu_ok_dev;
-  a.take = f.paged_hybrid_take[cls];
+  static const HybridTake every = hybrid_share_take(1000);  // the layer's split (paged_split) is what holds it back
+  a.take = every;
   a.split = f.paged_split;
   if (cold_split_f32_input(dtype)) {
     a.xf = x;
@@ -5199,7 +5190,6 @@ struct MoeRun {
   // latent_up adding the routed value to it.
   float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
   const bool mlp_into_x = latent && mlp_y && f.body_only && block<MlpBlock>(s->m, f.mlp).body_only;
-  ColdWorkPlan cold_plan{true, true, 255, true, nullptr};
   const bool zero_copy_body = f.body_only && !f.post_conv;
   const float* moe_in = rv.b.h;
   float* residual = nullptr;
@@ -5522,11 +5512,6 @@ void MoeRun::enter() {
     mlp_body_impl(const_cast<float*>(cur), sm, R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L, fused, false,
                   mlp_y, nullptr, 0, sm_norm_staged, nullptr, false);
   }
-  if (const auto* cpu = s->m->cpu_dispatch())
-    cold_plan = cpu->plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &f, R, !ps.round});
-  if (!cold_plan.supported)
-    throw std::runtime_error(std::string("cold_work_executor: ") +
-                             (cold_plan.refusal ? cold_plan.refusal : "unsupported cold work"));
   if (zero_copy_body) {
     moe_in = cur;
   } else if (f.body_only) {
@@ -5866,8 +5851,7 @@ void MoeRun::paged_experts() {
   if (ps.batch && !f.paged_all_resident)
     throw std::logic_error("moe_layer: a shared round on expert groups off the device");
   // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
-  // Hybrid cold-expert execution (cold_plan.hand_to_hybrid) dispatches directly to paged pinned HostSlabs via
-  // HybridPool.
+  // The CPU's part of a round (hybrid_round) reads the same pinned host slabs, through HybridPool.
   if (f.paged_any_pageable_cold && !f.paged_all_resident) {
     // The decode layout's group tables hold a placeholder for a group kept in pageable memory: a round, and a prompt
     // pass on that layout (seq_limits' bound_rows), stage the groups their rows route to and point the table at them
@@ -6003,13 +5987,13 @@ bool MoeRun::gathered_round() {
 bool MoeRun::takes_hybrid() const {
   if (biased || f.lora) return false;
   const bool q8_round = f.separate_gate_up ? ps.round && sep_tables(R) && rounds_q8(R) && dn_q8() : all_dp4a();
-  return (q8_round || bf16_round()) && hybrid_round(ps, f, msc, cold_plan);
+  return (q8_round || bf16_round()) && hybrid_round(ps, f, msc);
 }
 
 void MoeRun::hybrid_experts() {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const Slice x = slice(0, R);
-  const bool cpu_q8 = hybrid_q8_rows(ps, gate), cpu_down = hybrid_down_round(ps, f, msc, cold_plan);
+  const bool cpu_q8 = hybrid_q8_rows(ps, gate), cpu_down = hybrid_down_round(ps, f, msc);
   const bool q8_in = rows_staged(), q8_ready = q8_in || cpu_q8, bf16 = bf16_round();
   if (cpu_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
   const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, x.idx, nullptr, nullptr, cpu_down);  // the CPU's pairs at -1

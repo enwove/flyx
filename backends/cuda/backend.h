@@ -55,7 +55,6 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -1248,9 +1247,6 @@ struct flyx_bmodel : ModelAllocations {
   // the v2 profile file for the planner (expert_prior_scores, paged::profile_request_boundary).
   std::unique_ptr<flyx::cuda::DecodeExpertProfile> skeleton_profile;
   flyx::cuda::DecodeExpertProfile* expert_profile() const { return skeleton_profile.get(); }
-  flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
-    return cpu_execution ? &cpu_execution->dispatch : nullptr;
-  }
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }

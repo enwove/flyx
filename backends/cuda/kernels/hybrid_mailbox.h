@@ -51,7 +51,7 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs, active_rows;  // the visit's block type, inputs, gate|up columns, jobs and active rows
   int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
-  int32_t work_kind;                       // 0: cold_expert (CpuWorkKind); anything else is refused
+  int32_t work_kind;                       // 0: cold experts; anything else is refused
   int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
   float situ_beta, situ_linear_beta;
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
@@ -97,13 +97,6 @@ inline HybridTake hybrid_share_take(int share_milli) {
   }
   return t;
 }
-// Whether a visit of at most n candidates can hand the CPU any.
-inline bool hybrid_takes_any(const HybridTake& t, int n) {
-  for (int i = 1; i <= n && i < kHybridTakeEntries; ++i)
-    if (t.k[i]) return true;
-  return n >= kHybridTakeEntries && t.k[kHybridTakeEntries - 1];
-}
-
 // Rows held as bfloat16 in the block-type fields here (HybridMailbox::dtype, up_dtype, down_dtype, HybridPublish's):
 // a number of its own, for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.
 constexpr int kColdBf16Rows = 64;
