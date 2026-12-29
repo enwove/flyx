@@ -466,7 +466,7 @@ void test_active_state_bytes_match_reference() {
 // staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
 // detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
 // device counts its host copy whether a step pulls it or none does.
-constexpr uint64_t kWalkDigest = 0x87f6dddfb392c001ull;
+constexpr uint64_t kWalkDigest = 0x71fa7fc2fa1a516full;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -689,6 +689,11 @@ RandomCase random_case(Rng& rng) {
     wp.host_tier.resize(size_t(n_obj));
     for (auto& t : wp.host_tier)
       t = int8_t(rng.pct(50) ? FLYX_RES_HOST_UNSPECIFIED : (rng.pct(50) ? FLYX_RES_HOST_PINNED : FLYX_RES_HOST_PAGEABLE));
+    // A stated tier and the flag agree, as every writer of a plan leaves them.
+    wp.host_pageable.resize(size_t(n_obj));
+    for (size_t id = 0; id < wp.host_tier.size(); ++id)
+      if (wp.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED))
+        wp.host_pageable[id] = wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
   }
   WalkOptions& opt = c.opt;
   opt.detail = rng.pct(15);

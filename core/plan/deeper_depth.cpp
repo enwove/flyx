@@ -17,7 +17,6 @@ using interfaces::ResourceManifest;
 
 double rate_or(double rate, double otherwise) { return std::isfinite(rate) && rate > 0.0 ? rate : otherwise; }
 
-
 // A walked pass as transfers with deadlines: what each step computes, and what the step that uses a transfer waits for,
 // apart from the ring depths it was walked at.  The transfers price_walk_pass times, less what a heuristic leaves out:
 // a stage's wait for an earlier write-back of its object, the host DDR cap, in-place reads sharing the link.
