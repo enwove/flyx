@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The copy ring's calendar (option copy_calendar): where a pass's chunks of copies in host memory go in the copy
+// The copy ring's calendar: where a pass's chunks of copies in host memory go in the copy
 // ring, what each item of the pass's stage order waits for, and which items the stage lane may start, in the order
 // the attentions read them.  Host only: runtime/tiers.cpp and runtime/stage_lane.cpp apply it,
 // tests/backends/cuda/copy_calendar_test.cpp checks it.
@@ -20,7 +20,7 @@
 
 namespace flyx::cuda::calendar {
 
-constexpr size_t kAlign = 256;  // each sub-ring's start, as the buffers' parts were
+constexpr size_t kAlign = 256;  // each sub-ring's start
 constexpr int64_t kTile = 32;   // the scan reads whole 32-position tiles of codes: a chunk's first and its end
 
 inline size_t round_up(size_t v, size_t a) { return (v + a - 1) / a * a; }

@@ -23,9 +23,6 @@ namespace flyx::cuda {
 // MIX and COLLAPSE read no streams (hc_rows reads hc_norm and the gains alone): hc_rows itself runs them.
 void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, int rows, int streams, int hidden,
                   cudaStream_t st, float* wide_copy = nullptr);
-// hc_rmsnorm (k_hc_rmsnorm's arithmetic) on bf16 streams: ldx in elements of wide16.
-void hc_rmsnorm_bf16(const bf16* wide16, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                     int streams, int hidden, cudaStream_t st);
 // tap_copy's HC mean (k_tap_hc_mean's arithmetic: the streams summed in ascending order, times 1 / streams) of bf16
 // streams [rows][streams][H] into feats' slot.
 void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int ld_feats, int slot, int rows,
@@ -85,10 +82,10 @@ void hc_moe_scatter(const HcMoeSum& moe, const float* inject, float* wide, bf16*
 // gemm_q8_0_tma_hc_mix on bf16 streams, the normalized values recomputed from wide16 and inv_rms (as
 // hc_scatter_rmsnorm_bf16 rounds them: the converted stream value times inv_rms, times offset + norm_w): the gains and
 // mix of the float32 kernel on those values.  false (nothing launched): the shapes or pointers do not fit it.
-// q8_out non-null: x's rows also staged in 8 bits there as blocks_stage stages them for a prefill GEMM with options
-// act_group <= 32 and act_fp4 = 0 (k_stage_q8's bits: codes [M][H] into q8_out, d [M][H / 32] into q8_scale_out),
-// so the next block's GEMM reads them as staged (gemm_presplit); only on one run of K (runs == 1 or K == 256), H a
-// multiple of 32, and outputs whose bytes are disjoint from A's and a_scale's (else false).
+// q8_out non-null: x's rows also staged in 8 bits there as blocks_stage stages them for a prefill GEMM (k_stage_q8's
+// bits: codes [M][H] into q8_out, d [M][H / 32] into q8_scale_out), so the next block's GEMM reads them as
+// staged (gemm_presplit); only on one run of K (runs == 1 or K == 256), H a multiple of 32, and outputs
+// whose bytes are disjoint from A's and a_scale's (else false).
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
                                  const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,
                                  float* x, int M, int streams, int H, int K, int runs, cudaStream_t st,
@@ -97,7 +94,7 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
 // The same fused HC mix on per-row INT8 rows for K = 256 (gemm_q8_tma.cu): A [M][256] int8 with one float32 scale a
 // row (a_row_scale [M]: hc_down's epilogue, i8_row_repack_a_q8_0 or i8_row_quant_f32), W_q8 / w_scale the up
 // projection's Q8_0 codes [streams H][256] and binary16 block scales as they are.  The 64 x 64 TMA kernel accumulates
-// exact int32 dots (eight k = 32 MMAs a stream) on W's per-row form and converts float(sum) * a_scale * d once per
+// exact int32 dots (eight k = 32 MMAs a stream) on W's per-row form and converts float(sum) * (a_scale * d) once per
 // stream before the bf16-stream mix.  i8_row_repack_w_q8_0 writes that form into w_row [streams H][256] (16-byte
 // aligned) and w_row_scale [streams H] first; with w_row null the kernel converts W's codes in registers as that
 // does: the same bits.  route: 0 the launcher's choice, 1 W repacked, 2 converted in registers (tests, benchmarks).

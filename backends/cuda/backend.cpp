@@ -392,14 +392,13 @@ OptionSpec bool_choice_opt(const char* name, bool BackendOptions::*ptr, const ch
   };
 }
 
-template <class T>
-OptionSpec kernel_bool_choice_opt(const char* name, T KernelOptions::*ptr, const char* on_name,
+OptionSpec kernel_bool_choice_opt(const char* name, bool KernelOptions::*ptr, const char* on_name,
                                   const char* off_name) {
   return {
       name,
       [ptr, on_name, off_name](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
         if (!check_choice(key, val, {on_name, off_name}, err)) return false;
-        o->kernels.*ptr = static_cast<T>(val == on_name);
+        o->kernels.*ptr = val == on_name;
         return true;
       },
       [name, ptr, on_name, off_name](const BackendOptions& o, const BackendOptions& def) -> std::string {
@@ -523,11 +522,10 @@ bool round_wide_takes(const std::string& key, const std::string& val, int rows, 
   return true;
 }
 
-OptionSpec whole_opt(const char* name, int BackendOptions::*field, int max_val = INT_MAX) {
+OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
   return {name,
-          [field, max_val](const std::string& key, const std::string& value, BackendOptions* options,
-                           std::string* error) {
-            return parse_whole_in(key, value, 0, max_val, &(options->*field), error);
+          [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
+            return parse_whole_in(key, value, 0, INT_MAX, &(options->*field), error);
           },
           [name, field](const BackendOptions& options, const BackendOptions& defaults) {
             return options.*field == defaults.*field ? std::string{} : std::string(name) + "=" + std::to_string(options.*field);
@@ -615,8 +613,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
          return o.expert_cache_mb == def.expert_cache_mb ? "" : "expert_cache_mb=" + std::to_string(o.expert_cache_mb);
        }},
-      whole_opt("expert_cache_static", &BackendOptions::expert_cache_static, 100),  // a percentage
-      whole_opt("expert_cache_prior", &BackendOptions::expert_cache_prior),
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -828,8 +824,6 @@ const std::vector<OptionSpec>& option_specs() {
                                                  : o.draft_experts == FLYX_DT_GGML_IQ4_XS ? "iq4_xs"
                                                                                           : "exact");
        }},
-      kernel_int_choice_opt("act_group", &KernelOptions::act_group, {"32", "64", "128", "256"}),
-      kernel_int_choice_opt("act_fp4", &KernelOptions::act_fp4, {"0", "1", "2"}),
       bool_choice_opt("draft_head", &BackendOptions::full_draft_head, "full", "pick"),
       {"eagle4_tree",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -964,8 +958,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.kernels.strata_from >= 0 ? "strata_from=" + std::to_string(o.kernels.strata_from) : "";
        }},
-      kernel_bool_choice_opt("strata_grid", &KernelOptions::strata_grid, "normal", "range"),
-      with_candidates(kernel_bool_choice_opt("strata_scan", &KernelOptions::strata_mma, "mma", "cores"), {"cores"}),
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
@@ -990,7 +982,6 @@ const std::vector<OptionSpec>& option_specs() {
          return o.moe_a4_dn_terms != def.moe_a4_dn_terms ? "moe_a4_dn_terms=" + std::to_string(o.moe_a4_dn_terms) : "";
        }},
       flag_opt("strata_compact", &BackendOptions::strata_compact),
-      flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
       flag_opt("wddm_budget", &BackendOptions::wddm_budget),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
@@ -1083,11 +1074,10 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, kAttnRelMaxSplits),
       table_whole_opt("attn_round_far", &KernelOptions::attn_round_far, &BackendOptions::attn_round_far_given),
-      kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
       auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
-                           {"mma", "vec", "q8"}),
+                           {"mma", "q8"}),
       auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
@@ -1212,13 +1202,13 @@ const std::vector<OptionSpec>& option_specs() {
            o->qsa_host_store = kQsaStoreExact;
            return true;
          }
-         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
-         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2], names[3], names[4]}, err)) return false;
+         static const char* names[] = {"exact", "q4_0", "k8v4"};
+         if (!check_choice(key, val, {"auto", "0", names[0], names[1], names[2]}, err)) return false;
          o->qsa_host_store = int(std::find(std::begin(names), std::end(names), val) - std::begin(names));
          return true;
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         static const char* names[] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+         static const char* names[] = {"exact", "q4_0", "k8v4"};
          if (o.qsa_host_store == def.qsa_host_store) return "";
          return std::string("qsa_host_store=") +
                 (o.qsa_host_store == kQsaStoreAuto ? "auto" : names[o.qsa_host_store]);
@@ -1257,7 +1247,6 @@ const EnvAlias kEnvAliases[] = {
     // (4 in a build without its kernels, FLYX_TUNE_CANDIDATES off: one block, which is what would run)
     {"FLYX_SC_CLUSTER", "sc_cluster",
      [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 8 || (FLYX_TUNE_CANDIDATES && v == 4) ? v : 1; }},
-    {"FLYX_MOE_VEC", "moe_vec", [](BackendOptions* o, int v) { o->kernels.moe_vec = v != 0; }},
     {"FLYX_WARM", "warm", [](BackendOptions* o, int v) { o->kernels.warm = v & kWarmAll; }},
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
      [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
@@ -1319,12 +1308,11 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
   // and the mapped path where they name the tensor cores' (the hybrid hands no gate|up to the CPU under them).  Resolved
   // here, after every option of the text, so the rest of the backend sees only mapped or hybrid.
   if (o->expert_path == 3) {
-    const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
-    if (!rounds_given) {
+    if (!o->nvfp4_rounds_given) {
       o->kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       o->nvfp4_rounds_given = true;
     }
-    o->expert_path = rounds_given && nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma ? 1 : 2;
+    o->expert_path = o->kernels.moe_nvfp4_rounds == kNvfp4RoundsMma ? 1 : 2;
   }
   return true;
 }

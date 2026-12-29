@@ -63,7 +63,7 @@ struct DenseObject {
   int tid = -1;
   ObjectClass kind = ObjectClass::dense_weights;
   int layer_index = -1;              // physical layer index for dense_weights (-1 for embed/head)
-  std::vector<int> weight_layers;    // all indices in LayerRing::weight_layers() sharing this physical layer
+  std::vector<int> weight_layers;    // all indices in weight_layers() sharing this physical layer
   std::vector<int> blocks;
   std::vector<PagedFixup> fixups;
   size_t packed_bytes = 0;
@@ -100,7 +100,7 @@ struct ExpertGroupEntry {
 
 struct ExpertLayer {
   int physical_layer = -1;
-  std::vector<int> weight_layers;  // all visit indices in LayerRing::weight_layers() sharing this physical layer
+  std::vector<int> weight_layers;  // all visit indices in weight_layers() sharing this physical layer
   std::vector<int> moe_blocks;     // all MoeBlock indices sharing this physical layer
   int n_experts = 0;
   int top_k = 0;

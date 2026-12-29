@@ -56,12 +56,11 @@ void leave_cpu_mlp(WeightPublish& pub, int layer, MlpBlock& mlp) {
 
 // Gives the object's MLPs to the CPU where the plan asks and the CPU's kernel takes them, and to the GPU otherwise.
 void bind_cpu_mlps(WeightPublish& pub, DenseObject& obj, bool wanted, CpuMlps& out) {
-  const auto& kernels = pub.m->opt.kernels;
   bool bound = false;
   for (int blk : obj.blocks) {
     MlpBlock* const mlp = block_as<MlpBlock>(pub.m, blk);
     if (!mlp) continue;
-    if (wanted && dense_mlp_cpu_fit(*mlp, kernels.moe_situ == kSituExact, kernels.act_group, kernels.act_fp4)) {
+    if (wanted && dense_mlp_cpu_fit(*mlp)) {
       take_cpu_mlp(pub, obj.layer_index, *mlp, out);
       bound = true;
     } else {

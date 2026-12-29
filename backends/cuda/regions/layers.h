@@ -176,9 +176,8 @@ void flush_pending_hc_write(const Pass& ps);
 // ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.
 void flush_pending_moe_sum(const Pass& ps);
 // Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/layers.cpp hc_wide16_pass): the
-// model has HC blocks, no MTP layer (whose context and drafts read the streams in float32), and every HC and PLE
-// block of the plan runs fused within the one-CTA-a-row kernels' shapes (hc_row_kernel_takes).  A property of the
-// model and its fused program alone, so the same with and without a drafter.
+// model has HC blocks, and every HC and PLE block of the plan is within the one-CTA-a-row kernels' shapes
+// (hc_row_kernel_takes).
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 // A round's latent MoE routed from side rows (MoeBlock::from_side) whose expert cache copies beside (expert_overlap),

@@ -126,7 +126,6 @@
         "FLYX_UI_API_KEY": "",
         "FLYX_MODELS_DIR": "",
         "FLYX_SC_CLUSTER": "",
-        "FLYX_MOE_VEC": "",
         "FLYX_WARM": "",
         "FLYX_EXPERT_PREFETCH": "",
         "FLYX_GUESS": "",

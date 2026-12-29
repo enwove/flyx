@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
 
 using namespace flyx::cuda;
@@ -135,7 +136,10 @@ Experts expert_scratch(Bench& b) {
   // the 8-bit views hold a whole pass's packed inputs (RowNeeds::moe_mmq_inputs: the Q8_0 layers' down, K x I a row)
   const size_t q8 = std::max(sc.stage_elems, size_t(b.most) * K * I);
   sc.prompt_q8_elems = q8;
-  const size_t a4 = moe_w4a4_supported() ? std::max(moe_a4_bytes(b.most, H), moe_a4_bytes(b.most * K, I)) : 0;
+  const size_t a4 = moe_w4a4_supported()
+                        ? std::max(moe_a4_fast_bytes(b.most, H, kMoeA4Terms),
+                                   moe_a4_fast_bytes(b.most * K, I, kMoeA4Terms))
+                        : 0;
   auto align = [](size_t n) { return (n + 255) / 256 * 256; };
   const size_t q8_a = align(q8), q8_d = align((q8 + 31) / 32 * 4), q8_s = align((q8 + 15) / 16 * 4);
   uint8_t* stage = b.mem.zeroed<uint8_t>(std::max({sc.stage_elems * 2, q8_a + q8_d + q8_s, a4}));

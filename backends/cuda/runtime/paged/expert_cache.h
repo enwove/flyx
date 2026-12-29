@@ -78,7 +78,7 @@ bool expert_cache_dirty(const flyx_bmodel* m);
 // flyx_backend_api::expert_cache_moves' and ::expert_cache_stats' second halves, after a sync.
 int take_expert_moves(flyx_bmodel* m, flyx_expert_move* out, uint32_t capacity, uint32_t* n);
 void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out);
-// flyx_backend_api::expert_cache_layers' second half: the layers that take the cache whose options leave them top-k
+// flyx_backend_api::expert_cache_layers' second half: the layers that take the cache which expert_cache_mb leaves top-k
 // slots (their seeding's refusals but a plan's), in expert layer order.
 void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n);
 
@@ -104,7 +104,7 @@ class ExpertCacheTurn {
 // The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache (its
 // plan and fill kernels, kExpertCacheKernels of them, ahead of their GEMMs, and in a latent block's launch
 // kExpertCacheBesideForks branches, its copies beside the block's projections: expert_cache_beside): the blocks of
-// every layer some plan may give a cache (one that takes it, whose options leave it top-k slots at its most
+// every layer some plan may give a cache (one that takes it, which expert_cache_mb leaves top-k slots at its most
 // residents), whatever the bound plan leaves its cold experts to, or only those of the layers the bound plan gives
 // one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.
 constexpr size_t kExpertCacheKernels = 2;
