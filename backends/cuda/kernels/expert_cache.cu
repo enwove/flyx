@@ -144,6 +144,7 @@ __global__ void __launch_bounds__(kFillThreads)
   const int n = *copies;
   if (n <= 0) return;
   const uint32_t chunks = (units + kFillThreads - 1) / kFillThreads, total = uint32_t(n) * chunks;
+  bool wrote_host = false;
   for (uint32_t c = blockIdx.x; c < total; c += kFillAhead * gridDim.x) {
     uint4 in[kFillAhead], out[kFillAhead];
     uint4 *dst[kFillAhead], *back[kFillAhead];
@@ -162,9 +163,10 @@ __global__ void __launch_bounds__(kFillThreads)
 #pragma unroll
     for (int a = 0; a < kFillAhead; ++a) {
       if (dst[a]) *dst[a] = in[a];
-      if (back[a]) *back[a] = out[a];
+      if (back[a]) *back[a] = out[a], wrote_host = true;
     }
   }
+  if (wrote_host) host_writes_done();  // host memory a later round's kernels read
 }
 
 }  // namespace
