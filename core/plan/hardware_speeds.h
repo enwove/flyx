@@ -281,6 +281,9 @@ class HardwareSpeeds final {
   double pass_expert_read_bytes_per_ms(const interfaces::ResourceStep& st) const;
   // A forced choice (the user's) may hand `physical_layer`'s cold experts to the CPU: the CPU can run them there.
   bool cold_cpu_executable(int physical_layer) const;
+  // Whether the packed layers' capabilities are known and none gives a plan CPU work: a CPU path the user forced has
+  // then nothing to place (WorkBatch::force_host_compute), and the layers are planned as without it.
+  bool plans_no_cpu_work() const;
   // An automatic choice may: the CPU runs them as whole pairs (what cpu_overlap_ms prices), the layer's CPU arithmetic
   // is the GPU kernel's bit for bit, and the global Gate 4 evidence above holds.
   bool cold_cpu_auto_eligible(int physical_layer) const;

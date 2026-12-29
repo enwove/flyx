@@ -523,10 +523,11 @@ bool round_wide_takes(const std::string& key, const std::string& val, int rows, 
   return true;
 }
 
-OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
+OptionSpec whole_opt(const char* name, int BackendOptions::*field, int max_val = INT_MAX) {
   return {name,
-          [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-            return parse_whole_in(key, value, 0, INT_MAX, &(options->*field), error);
+          [field, max_val](const std::string& key, const std::string& value, BackendOptions* options,
+                           std::string* error) {
+            return parse_whole_in(key, value, 0, max_val, &(options->*field), error);
           },
           [name, field](const BackendOptions& options, const BackendOptions& defaults) {
             return options.*field == defaults.*field ? std::string{} : std::string(name) + "=" + std::to_string(options.*field);
@@ -1599,10 +1600,10 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
                                         (path == "mapped" && resolved.expert_hybrid)))
       return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
-    // An option that hands experts to the CPU is refused on a model whose experts it cannot compute.  There
-    // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path.
+    // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path on latent experts.  An
+    // option that hands experts to the CPU is refused on a model whose experts it cannot compute.
+    if (path == "exact" && latent_experts(*desc)) resolved.expert_path = int(ExpertPath::mapped);
     if (const std::string why = cpu_path_refusal(*desc); !why.empty()) {
-      if (path == "exact") resolved.expert_path = int(ExpertPath::mapped);
       const auto given = ExpertPath(resolved.expert_path);
       if (given == ExpertPath::hybrid)
         return fail(why + ". Use expert_path=mapped instead of expert_path=" + expert_path_name(given) + ".");
@@ -2361,7 +2362,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     const auto pub_t2 = std::chrono::steady_clock::now();
     paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
     if (is_decode) paged::settle_paged_weights(m, *plan);
-    if (is_decode && m->paged_any_cpu_decode) {
+    if (is_decode && (m->paged_any_cpu_decode || m->paged_cache_split_decode)) {
       if (auto* pool = m->cpu_workers()) pool->resume();
     }
     m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);

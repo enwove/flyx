@@ -34,12 +34,15 @@ struct PathRates {
   int cpu_threads = 0, hybrid_threads = 0;
 };
 
+// Whether a target MoE block of the model has latent experts (latent > 0, NemoChonk's), whose cold experts no plan gives
+// the CPU (cold_cpu_projection_fit).  An MTP layer's MoE is the drafter's, never a cold layer.
+bool latent_experts(const flyx_model_desc& d);
 // Why the CPU computes none of the model's experts: "moe block N: its experts have no CPU path (latent experts)", for
-// its first target MoE block of latent experts (latent > 0, NemoChonk's), which the CPU's dots do not take
-// (cold_cpu_projection_fit); "" where it has none.  An MTP layer's MoE is the drafter's, never a cold layer.  Such a
-// layer pages through the GPU's paths all the same; open refuses the options that ask the CPU for its experts.
-// Squared-ReLU experts on hidden rows (Nemotron-H's) have no CPU path either; open takes those options for them, the
-// planner giving the CPU none of their work.
+// its first target MoE block of latent experts that are not squared-ReLU MXFP4 ones on 8-bit inputs, the ones whose
+// expert cache may leave the CPU part of its misses (paged::cache_split_fit); "" where it has none.  Such a layer pages
+// through the GPU's paths all the same; open refuses the options that ask the CPU for its experts.  Squared-ReLU
+// experts on hidden rows (Nemotron-H's) have no CPU path either; open takes those options for them, the planner giving
+// the CPU none of their work.
 std::string cpu_path_refusal(const flyx_model_desc& d);
 // The blocks that are an MTP layer's MoE: draft-only experts, which plain decoding never runs (a flag a block; d's
 // blocks given).

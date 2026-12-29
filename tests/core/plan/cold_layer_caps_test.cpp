@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Per physical layer cold-expert capabilities (ABI 112 cold_layer_caps; OFFLOAD_REFACTOR PR A):
 //   * HardwareSpeeds: without caps no layer's cold experts may go to the CPU; a forced choice needs the CPU gate|up
-//     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence;
+//     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence; no CPU work to
+//     plan only where the caps are known and none has any;
 //   * UnifiedPlanner on a synthetic decode manifest of three MoE layers, each left with cold experts: mixed caps put
 //     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
@@ -237,6 +238,11 @@ void test_speeds_rules() {
   sp.cold_layer_caps = {FLYX_COLD_CAP_DENSE_MLP_CPU | FLYX_COLD_CAP_DENSE_MLP_EXACT};
   check(!sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0),
         "dense MLP bits alone never trigger MoE cold_cpu_executable / cold_cpu_auto_eligible");
+  check(!HardwareSpeeds{}.plans_no_cpu_work() && !sp.plans_no_cpu_work(), "no caps, or a dense MLP's: CPU work may be planned");
+  sp.cold_layer_caps = {0, FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_GATHER_MULTI};
+  check(sp.plans_no_cpu_work(), "caps without the CPU: no CPU work to plan");
+  sp.cold_layer_caps.push_back(FLYX_COLD_CAP_CPU_GATE_UP);
+  check(!sp.plans_no_cpu_work(), "one layer the CPU can run: work to plan");
 }
 
 void test_routed_split() {

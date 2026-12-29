@@ -3,6 +3,7 @@
 // round, the bytes at every expert's places to the expert's own, and what a layer's kernels read of its routed experts
 // while the copies run beside them (its times: cuda_bench expert_cache).
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -15,8 +16,7 @@
 namespace flyx::optest {
 namespace {
 
-// The policy on the host: what expert_cache_plan's comment says, a slot at a time.  An expert is its number among those
-// of every layer (E a layer).
+// The policy on the host: what expert_cache_plan's comment says, and expert_cache_plan_split's, a slot at a time.
 struct CacheModel {
   struct Move {
     int expert, slot;
@@ -29,7 +29,8 @@ struct CacheModel {
   std::vector<uint32_t> used;
   std::vector<Move> moves;
 
-  void plan(int layer, const std::vector<int>& ids) {
+  // A nonnegative share splits misses with the CPU when the last visit is answered.
+  void plan(const std::vector<int>& ids, int share, bool answered) {
     ++tick;
     std::vector<char> routed(size_t(per_layer), 0);
     for (int e : ids)
@@ -41,6 +42,25 @@ struct CacheModel {
       if (s == kExpertCacheHost) misses.push_back(layer * per_layer + e);
       else ++hits;
       if (s >= 0) used[size_t(s)] = tick;
+    }
+    handed.assign(size_t(experts), 0);
+    if (share >= 0 && answered) {
+      std::vector<int> order;  // the misses by first occurrence, then stably by their rows
+      for (int e : ids)
+        if (std::find(misses.begin(), misses.end(), e) != misses.end() &&
+            std::find(order.begin(), order.end(), e) == order.end())
+          order.push_back(e);
+      const auto rows = [&](int e) { return std::count(ids.begin(), ids.end(), e); };
+      order.erase(std::remove_if(order.begin(), order.end(), [&](int e) { return rows(e) > kHybridMaxRows; }),
+                  order.end());
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rows(a) < rows(b); });
+      const int most = std::min(int(std::lround(double(misses.size()) * share / 1000.0)), kHybridMaxJobs);
+      for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(order[size_t(i)])] = 1;
+      const size_t before = misses.size();
+      misses.erase(std::remove_if(misses.begin(), misses.end(), [&](int e) { return handed[size_t(e)] != 0; }),
+                   misses.end());
+      taken += before - misses.size();
+      mapped += before - misses.size();
     }
     for (int e : misses) {
       int victim = -1;
@@ -289,107 +309,83 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   cudaStream_t st = nullptr, in = nullptr, out = nullptr;
   cudaEvent_t planned = nullptr, landed = nullptr, read = nullptr, left = nullptr;
   CK(cudaStreamCreate(&st));
-  CK(cudaStreamCreateWithPriority(&in, cudaStreamNonBlocking, -1));
-  CK(cudaStreamCreateWithFlags(&out, cudaStreamNonBlocking));
-  for (cudaEvent_t* e : {&planned, &landed, &read, &left}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-  const auto follow = [](cudaStream_t after, cudaEvent_t e, cudaStream_t before) {
-    CK(cudaEventRecord(e, before));
-    CK(cudaStreamWaitEvent(after, e, 0));
-  };
-  const bool in_line = copies == kInLine;
-  KernelOptions early;
-  early.pdl = true;
-  Launch on;
-  on.st = st;
-  on.opt = &early;
-  // `wide`: copies of more blocks than chunks, or than a few; `cut`: the round ends here.
-  const auto visit = [&](int l, bool wide, bool cut) {
-    const ExpertCacheTables& t = rig.t[size_t(l)];
-    int* const mine = ids + l * pairs;
-    const uint32_t ahead = uint32_t(t.ahead / 4), words = uint32_t(t.bytes / 4);
-    // In a graph the ids are written late, as by the router before it: a plan that starts early waits for them.
-    const LateSpan routed{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)};
-    if (graph) write_late(&routed, 1, st, 2000);
-    expert_cache_plan(t, mine, pairs, on);
-    if (cut && wide) return;
-    const auto copy_in = [&](cudaStream_t on) { wide ? expert_cache_in(t, on, 128) : expert_cache_in(t, on); };
-    if (in_line) copy_in(st);
-    if (copies == kBeside) {
-      follow(in, planned, st);
-      copy_in(in);
-    }
-    if (cut) return;
-    uint32_t* const at = sums + size_t(l) * size_t(pairs) * 2;
-    k_expert_sums<<<pairs, 64, 0, st>>>(rig.table(l, kExpertAheadDue), mine, E, 0, ahead, at);
-    k_expert_sums<<<pairs, 64, 0, st>>>(rig.table(l, kExpertAheadDue | kExpertDownDue), mine, E, ahead, words,
-                                        at + pairs);
-    if (copies == kStalled) {
-      follow(in, planned, st);
-      copy_in(in);
-    }
-    if (!in_line) {
-      follow(out, read, st);
-      follow(out, landed, in);
-    }
-    expert_cache_out(t, in_line ? st : out, wide ? 128 : 4);
-    if (in_line) expert_cache_settle(t, st);
-  };
-  const auto round = [&](bool wide, int cut) {
-    CK(cudaMemsetAsync(sums, 0, n_sums * sizeof(uint32_t), st));
-    for (int l = 0; l < (cut < 0 ? layers : cut + 1); ++l) visit(l, wide, l == cut);
-    if (in_line) return;
-    follow(st, landed, in);
-    follow(st, left, out);
-    expert_cache_settle(rig.t[0], st);
+  ExpertCacheSplit split;
+  HybridMailbox* box = nullptr;
+  if (share >= 0) {
+    void* mapped = nullptr;
+    CK(cudaHostAlloc(&mapped, sizeof(HybridMailbox), cudaHostAllocMapped));
+    std::memset(mapped, 0, sizeof(HybridMailbox));
+    box = static_cast<HybridMailbox*>(mapped);
+    split.box = box;
+    split.visit = dev<HybridVisit>(1);
+    CK(cudaMemset(split.visit, 0, sizeof(HybridVisit)));
+    split.handed = dev<uint8_t>(size_t(E));
+    split.share_milli = share;
+  }
+  const auto plan = [&] {
+    if (share >= 0) expert_cache_plan_split(rig.t, split, ids, pairs, st);
+    else expert_cache_plan(rig.t, ids, pairs, st);
   };
   cudaGraph_t g = nullptr;
   cudaGraphExec_t exec = nullptr;
   if (graph) {
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    round(false, -1);
+    plan();
+    expert_cache_fill(rig.t, st);
     CK(cudaStreamEndCapture(st, &g));
     CK(cudaGraphInstantiate(&exec, g, 0));
   }
   std::string bad;
   int at = 0;
-  for (; at < rounds && bad.empty(); ++at) {
-    std::vector<int> all;
-    const int cut = copies == kBeside && !graph && at % 7 == 6 ? at % layers : -1;
-    for (int l = 0; l < layers; ++l) {
-      auto r = routes(E, rows, top_k, l % 3 == 2 ? 1.0 : 3.0);  // (a layer in three routes to all alike)
-      if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
-      if (cut < 0 || l <= cut) rig.model.plan(l, r);
-      if (in_line) rig.model.settle();
-      all.insert(all.end(), r.begin(), r.end());
+  for (; at < plans && bad.empty(); ++at) {
+    auto r = routes(E, rows, top_k, 3.0);
+    // An empty cache can miss every pair.  Exercise the full count even with a skewed random stream.
+    if (at == 0 && !held && !P && pairs <= E) std::iota(r.begin(), r.end(), 0);
+    if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
+    CK(cuda_copy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
+    const bool answered = at % 7 != 3;
+    if (share >= 0) {
+      const uint32_t gen = uint32_t(at) + 1;
+      CK(cuda_copy(&split.visit->gen, &gen, sizeof gen, cudaMemcpyHostToDevice));
+      box->ticket = !answered ? gen - 1 : at % 7 == 5 ? gen | kHybridRefused : gen;
     }
-    rig.model.settle(cut);
-    CK(cuda_copy(graph ? ids_late : ids, all.data(), n_ids * sizeof(int), cudaMemcpyHostToDevice));
-    if (graph) CK(cudaGraphLaunch(exec, st));
-    else round(at % 3 == 0, cut);
-    bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
-    const auto got = rig.read(sums, n_sums);
-    const uint32_t ahead = uint32_t(rig.t[0].ahead / 4), words = uint32_t(B / 4);
-    for (size_t p = 0; p < all.size() && bad.empty(); ++p) {
-      const size_t l = p / size_t(pairs), first = (p + l * size_t(pairs));
-      if (unsigned(all[p]) >= unsigned(E) || (cut >= 0 && int(l) >= cut)) continue;
-      const auto* own = reinterpret_cast<const uint32_t*>(rig.of(int(l) * E + all[p]));
-      if (got[first] != words_sum(own, 0, ahead) || got[first + size_t(pairs)] != words_sum(own, ahead, words))
-        bad = "layer " + std::to_string(l) + " read other bytes of expert " + std::to_string(all[p]);
+    if (graph) {
+      CK(cudaGraphLaunch(exec, st));
+    } else {
+      plan();
+      const int blocks = at % 3 ? 0 : 7;
+      const size_t part = rig.t.bytes / 32 * 16;  // the copies in two parts, as a latent block's go beside it
+      if (at % 4 == 1 && part) {
+        expert_cache_fill(rig.t, st, blocks, 0, part);
+        expert_cache_fill(rig.t, st, blocks, part);
+      } else {
+        expert_cache_fill(rig.t, st, blocks);
+      }
+    }
+    rig.model.plan(r, share, answered);
+    bad = rig.differs(at % 8 == 7 || at + 1 == plans);
+    if (share >= 0 && bad.empty()) {
+      if (rig.read(split.handed, size_t(E)) != rig.model.handed) bad = "the CPU's experts";
+      if (rig.read(split.visit, 1)[0].copied != rig.model.fills) bad = "the visit's copies";
     }
   }
   const CacheModel& m = rig.model;
-  std::printf("  %-4s %-48s %d rounds: %llu found, %llu copied, %llu left%s%s\n", bad.empty() ? "ok" : "FAIL", what, at,
-              (unsigned long long)m.hits, (unsigned long long)m.fills, (unsigned long long)m.mapped,
-              bad.empty() ? "" : "; round ", bad.c_str());
+  if (bad.empty() && (share > 0) != (m.taken > 0)) bad = "no expert, or one, for the CPU";
+  std::printf("  %-4s %-48s %d plans: %llu fixed, %llu found, %llu copied, %llu left (%llu to the CPU)%s%s\n",
+              bad.empty() ? "ok" : "FAIL", what, at, (unsigned long long)m.pinned, (unsigned long long)m.hits,
+              (unsigned long long)m.fills, (unsigned long long)m.mapped, (unsigned long long)m.taken,
+              bad.empty() ? "" : "; plan ", bad.empty() ? "" : bad.c_str());
   if (!bad.empty()) ++g_fail;
   if (exec) cudaGraphExecDestroy(exec);
   if (g) cudaGraphDestroy(g);
-  for (cudaStream_t s : {st, in, out}) {
-    CK(cudaStreamSynchronize(s));
-    cudaStreamDestroy(s);
+  CK(cudaStreamSynchronize(st));
+  cudaStreamDestroy(st);
+  cudaFree(ids);
+  if (box) {
+    cudaFree(split.visit);
+    cudaFree(split.handed);
+    cudaFreeHost(box);
   }
-  for (cudaEvent_t e : {planned, landed, read, left}) cudaEventDestroy(e);
-  for (void* p : std::initializer_list<void*>{ids, ids_late, sums}) cudaFree(p);
 }
 
 }  // namespace

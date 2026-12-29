@@ -720,6 +720,8 @@ struct MoeBlock {
   // Set while the decode plan's rounds run the layer's expert cache (paged/expert_cache.h): the tables a round plans
   // with once it has routed, ahead of the GEMMs that read them.
   const ExpertCacheTables* paged_cache = nullptr;
+  // Beside it, where those rounds may leave some of the experts they miss to the CPU (ExpertCacheSplit::handed).
+  uint8_t* paged_cache_handed = nullptr;
   bool paged_any_pageable_cold = false;   // true iff >= 1 off-GPU expert_group stays in PageablePool during decode
 };
 

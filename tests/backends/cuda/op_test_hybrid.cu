@@ -2,7 +2,7 @@
 // The hybrid cold experts' fast whole-expert CPU path (the pool's dots on the staged 8-bit inputs, Gate 4)
 // against the rounds' GPU kernels: within accumulation-order tolerance where the CPU takes Q8_0/NVFP4 visits, the
 // GPU's own bits where visits stay on it (other block types, refused, late or busy); the mailbox's
-// slot-reuse, timeout and preemption-safety behavior unchanged.
+// slot-reuse, timeout and preemption-safety behavior unchanged.  Gateless MXFP4 experts: the GPU's bits on either side.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -55,7 +55,7 @@ double f32_gamma(int n) {
   return nu / (1.0 - nu);
 }
 
-// Decode one split-plane weight row (any of the 9 hybrid block types) into exact float64 weights `w[0..K)` and
+// Decode one split-plane weight row (any hybrid block type) into exact float64 weights `w[0..K)` and
 // per-term magnitude `w_abs[0..K)` (for Q4_K, |d*sc*q| + |dmin*m| bounds both fused and separate-min evaluations;
 // for all other types, |w[k]|).
 void decode_split_row_f64(int dtype, const uint8_t* payload_row, const void* scales_row, int K,
@@ -2072,7 +2072,367 @@ void hybrid_mode_switch_case(int dtype, int R) {
   free_experts(down);
 }
 
+// ---- gateless experts (squared ReLU) -------------------------------------------------------------------------------
+
+// The squared ReLU and its 8-bit rows on the GPU against the CPU's (cold_relu2, prepare_cold_q8), bit for bit, limits 0
+// and 16 (NemoChonk's): every float32 from 2^-10 to 2^10 in an order that mixes the magnitudes of a group of 32, then
+// one bit pattern in 128 over all of them, NaN, the infinities, subnormals and both signs too.  swiglu's rows,
+// swiglu_moe_q8's staging and, for the first pairs, hybrid_stage_q8_late's.  Rows with a result that is not finite,
+// which the CPU refuses, are compared as float32 alone.
+void hybrid_relu2_case() {
+  constexpr int I = 4096, kBits = 25, rows = (1 << kBits) / I;
+  constexpr size_t n = size_t(1) << kBits;
+  float* u = dev<float>(n);
+  float* act = dev<float>(n);
+  MoeScratch sc{};
+  sc.stage_elems = n;
+  sc.q8_a = dev<int8_t>(n);
+  sc.q8_d = dev<float>(n / 32);
+  HybridVisit late{};
+  late.count = kHybridMaxPairs;
+  late.late = 1;
+  for (int q = 0; q < late.count; ++q) late.pair[q] = q;
+  HybridVisit* visit = dev<HybridVisit>(1);
+  CK(cuda_copy(visit, &late, sizeof(late), cudaMemcpyHostToDevice));
+  std::vector<float> v(n), want(n);
+  std::vector<ColdQ8> staged(n / 32);
+  std::vector<uint8_t> finite(size_t(rows), 0);
+  const CpuIsa isa = cold_fast_isa();
+  for (const float limit : {0.f, 16.f}) {
+    size_t values = 0, bad_values = 0, bad_staged = 0, bad_late = 0, refused_rows = 0;
+    const auto rows_differ = [&](int count) {
+      const auto q = fetch(sc.q8_a, size_t(count) * I);
+      const auto d = fetch(sc.q8_d, size_t(count) * (I / 32));
+      size_t bad = 0;
+      for (int r = 0; r < count; ++r)
+        for (size_t g = size_t(r) * (I / 32); finite[size_t(r)] && g < size_t(r + 1) * (I / 32); ++g)
+          bad += std::memcmp(&q[g * 32], staged[g].q, 32) != 0 || std::memcmp(&d[g], &staged[g].d, sizeof(float)) != 0;
+      return bad;
+    };
+    for (int chunk = 0; chunk <= 5; ++chunk) {  // four octaves a chunk, then the sparse sweep
+      for (size_t i = 0; i < n; ++i) {
+        const uint32_t dense = (uint32_t(127 - 10 + 4 * chunk) << 23) + (uint32_t(i) * 0x9E3779B1u & uint32_t(n - 1));
+        const uint32_t bits = chunk < 5 ? dense : uint32_t(i) * 128u + (uint32_t(i) * 77u & 127u);
+        std::memcpy(&v[i], &bits, sizeof(bits));
+      }
+      for (int r = 0; r < rows; ++r) {
+        const size_t at = size_t(r) * I;
+        finite[size_t(r)] = cold_relu2(&v[at], I, limit, &want[at], isa);
+        refused_rows += !finite[size_t(r)];
+        if (finite[size_t(r)]) prepare_cold_q8(&want[at], &staged[at / 32], I, isa);
+      }
+      CK(cuda_copy(u, v.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+      swiglu(u, I, I, act, I, rows, TL.st, FLYX_MOE_RELU2, false, limit);
+      swiglu_moe_q8(u, I, I, rows, sc, false, TL.st, FLYX_MOE_RELU2, limit);
+      CK(cudaDeviceSynchronize());
+      const auto got = fetch(act, n);
+      for (size_t i = 0; i < n; ++i)
+        bad_values +=
+            std::memcmp(&got[i], &want[i], sizeof(float)) != 0 && !(std::isnan(got[i]) && std::isnan(want[i]));
+      bad_staged += rows_differ(rows);
+      CK(cudaMemset(sc.q8_a, 0x5a, n));
+      CK(cudaMemset(sc.q8_d, 0x5a, n / 32 * sizeof(float)));
+      hybrid_stage_q8_late(visit, u, I, I, sc, late.count, TL.st, false, true, limit);
+      CK(cudaDeviceSynchronize());
+      bad_late += rows_differ(late.count);
+      values += n;
+    }
+    check(bad_values == 0 && bad_staged == 0 && bad_late == 0 && refused_rows > 0 && refused_rows < size_t(rows) / 2,
+          "relu2 of limit " + std::to_string(int(limit)) + " on the GPU = cold_relu2, and staged = prepare_cold_q8: " +
+              std::to_string(values) + " values, " + std::to_string(bad_values) + " apart; groups apart " +
+              std::to_string(bad_staged) + ", late " + std::to_string(bad_late) + "; rows not finite " +
+              std::to_string(refused_rows));
+  }
+  for (void* p : std::initializer_list<void*>{u, act, sc.q8_a, sc.q8_d, visit}) CK(cudaFree(p));
+}
+
+// The float64 reference of gateless whole experts, as compute_whole_expert_ref's of gated ones: up's sums, relu2 of
+// `limit` over each one's interval (it never falls), its 8-bit groups, down's sums [M * H].
+std::vector<RefVal> gateless_ref(const SplitHostExperts& up, const SplitHostExperts& down,
+                                 const std::vector<double>& x_staged, const std::vector<int>& ids, int E, int top_k,
+                                 int H, int I, int K, double limit) {
+  const int M = int(ids.size());
+  std::vector<RefVal> act(size_t(M) * I), out(size_t(M) * H);
+  std::vector<std::vector<double>> aq(static_cast<size_t>(M)), dq(static_cast<size_t>(M));
+  std::vector<double> w(size_t(std::max(I, K))), w_abs(w.size());
+  std::vector<uint8_t> file_buf;
+  const auto each_row = [&](const SplitHostExperts& p, int e, int n_rows, int cols, auto&& use) {
+    const size_t p_row = cold_row_payload_bytes(p.dtype, cols), s_row = cold_row_scale_bytes(p.dtype, cols);
+    for (int n = 0; n < n_rows; ++n) {
+      decode_split_row_f64(p.dtype, p.payload + size_t(e) * p.expert_payload + size_t(n) * p_row,
+                           p.scales + size_t(e) * p.expert_scales + size_t(n) * s_row, cols, w.data(), w_abs.data(),
+                           file_buf);
+      use(n);
+    }
+  };
+  for (int e = 0; e < E; ++e) {
+    std::vector<int> pairs;
+    for (int p = 0; p < M; ++p)
+      if (ids[size_t(p)] == e) pairs.push_back(p);
+    if (pairs.empty()) continue;
+    each_row(up, e, I, K, [&](int i) {
+      for (int p : pairs) {
+        const RefVal u = dot_ref_f64(w.data(), w_abs.data(), x_staged.data() + size_t(p / top_k) * K, K, up.gains[e]);
+        const double v = ops::relu2(u.val, limit), lo = ops::relu2(u.val - u.tol, limit);
+        const double hi = ops::relu2(u.val + u.tol, limit);
+        act[size_t(p) * I + i] = {v, std::max(v - lo, hi - v) + 16.0 * std::ldexp(hi, -24)};
+      }
+    });
+    for (int p : pairs) stage_act_q8_ref(&act[size_t(p) * I], I, aq[size_t(p)], dq[size_t(p)]);
+    each_row(down, e, H, I, [&](int h) {
+      for (int p : pairs)
+        out[size_t(p) * H + h] =
+            dot_ref_uncertain_f64(w.data(), w_abs.data(), aq[size_t(p)].data(), dq[size_t(p)].data(), I, down.gains[e]);
+    });
+  }
+  return out;
+}
+
+// Whole experts with no gate (up, relu2 of `limit`, down) of NemoChonk's shape, MXFP4 with 8-bit inputs: a latent K,
+// 4,096 columns, 10 experts a row.  The round on the GPU alone against float64; then, on one mailbox, visits the CPU
+// answers in time, refuses (a page it may not read), answers again, leaves unanswered (the GPU computes the pairs
+// itself), and one after that, which hands over nothing.  Each has the first's down rows and weighted sums bit for bit.
+void hybrid_gateless_case(int R, float limit) {
+  constexpr int dtype = FLYX_DT_GGML_MXFP4, E = 24, top_k = 10, K = 768, I = 4096, H = K;
+  const int M = R * top_k;
+  seed("hybrid_gateless", R, int(limit));
+  std::vector<int> ids;
+  for (int r = 0; r < R; ++r) {
+    std::vector<int> all(E);
+    for (int e = 0; e < E; ++e) all[size_t(e)] = e;
+    std::shuffle(all.begin(), all.end(), rng);
+    ids.insert(ids.end(), all.begin(), all.begin() + top_k);
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cuda_copy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * K, 0.25));
+  float* ew = up(randv(size_t(M), 0.5));
+  Vec u_gains(E, 1.0), d_gains(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) d_gains[size_t(e)] = 0.75 + 0.0625 * (e % 7);
+  float* rs_u = up(u_gains);
+  float* rs_d = up(d_gains);
+  const TestExperts ups = test_experts(dtype, E, I, K, rs_u, true);
+  const TestExperts down = test_experts(dtype, E, H, I, rs_d, true);
+
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = std::max(size_t(R) * K, size_t(M) * I);
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.down_buf = dev<float>(size_t(M) * H);
+  float* act = dev<float>(size_t(M) * I);
+  float* out = dev<float>(size_t(R) * H);
+  KernelOptions rounds;
+  Launch L = paired_rounds(dtype, &rounds);
+  L.round_rows = R;
+  L.pass_rows = R;
+  const MoeAct relu2{FLYX_MOE_RELU2, 0.f, limit};
+  const std::string name = "hybrid gateless MXFP4 R=" + std::to_string(R) + " limit " + std::to_string(int(limit));
+
+  // Up gains that put the sums about the limit: their root mean square 12.
+  moe_gate_up(x, K, ups.w, eidx, R, top_k, I, K, relu2, false, act, I, &sc, L);
+  CK(cudaDeviceSynchronize());
+  double squares = 0;
+  for (const float v : fetch(act, size_t(M) * I)) squares += double(v) * v;
+  const double rms = std::sqrt(squares / (double(M) * I));
+  std::vector<float> scaled(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    scaled[size_t(e)] = float((0.75 + 0.0625 * (e % 9)) * 12.0 / rms);
+    u_gains[size_t(e)] = scaled[size_t(e)];
+  }
+  CK(cuda_copy(rs_u, scaled.data(), scaled.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  // The round's experts as a layer runs them: raw up rows, their relu2 in 8 bits, down; of ids_in, where -1 is a pair
+  // that is not the GPU's.
+  const auto gpu_experts = [&](const int* ids_in, BankRange bank, bool defer) {
+    const int grouped =
+        moe_bank_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, false, act, I, &sc, L, true, nullptr, bank);
+    swiglu_moe_q8(act, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, limit);
+    moe_bank_down(act, I, down.w, ids_in, ew, R, top_k, H, I, out, H, false, &sc, L, nullptr, grouped, {bank, defer},
+                  nullptr, true);
+  };
+  moe_stage_q8(x, K, K, R, sc, false, TL.st);
+  CK(cudaDeviceSynchronize());
+  const auto x_f64 = q8_inputs_f64(fetch(sc.q8_a, size_t(R) * K), fetch(sc.q8_d, size_t(R) * (K / 32)), R, K);
+  gpu_experts(eidx, BankRange{}, false);
+  CK(cudaDeviceSynchronize());
+  const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
+  const auto want_out = fetch(out, size_t(R) * H);
+  {
+    const SplitHostExperts h_up{dtype, ups.payload, static_cast<const uint8_t*>(ups.scales), ups.payload_bytes / E,
+                                ups.scale_bytes / E, u_gains.data()};
+    const SplitHostExperts h_down{dtype, down.payload, static_cast<const uint8_t*>(down.scales),
+                                  down.payload_bytes / E, down.scale_bytes / E, d_gains.data()};
+    const auto ref = gateless_ref(h_up, h_down, x_f64, ids, E, top_k, H, I, K, limit);
+    size_t within = 0;
+    double off = 0, size = 0, allowed = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double d = double(want_slots[i]) - ref[i].val;
+      within += std::fabs(d) <= ref[i].tol;
+      off += d * d, size += ref[i].val * ref[i].val, allowed += ref[i].tol * ref[i].tol;
+    }
+    check(within == ref.size() && off < 1e-6 * size,
+          name + ": the GPU's down rows against float64, " + std::to_string(within) + "/" + std::to_string(ref.size()) +
+              " within tolerance, off by " + std::to_string(std::sqrt(off / size)) + " (allowed " +
+              std::to_string(std::sqrt(allowed / size)) + ")");
+  }
+
+  HybridPool pool(4, cold_fast_isa());
+  static constexpr size_t kPage = 4096;
+  const auto pages_of = [](size_t bytes) { return (bytes + kPage - 1) / kPage; };
+  for (const TestExperts* t : {&ups, &down})
+    for (auto [base, bytes] : {std::pair{t->payload, t->payload_bytes},
+                               std::pair{static_cast<const uint8_t*>(t->scales), t->scale_bytes}}) {
+      pool.add_plane(base, pages_of(bytes), kPage);
+      for (size_t p = 0; p < pages_of(bytes); ++p) pool.set_readable(base, p, true);
+    }
+  const auto down_readable = [&](bool readable) {
+    pool.quiesce();
+    for (size_t p = 0; p < pages_of(down.payload_bytes); ++p) pool.set_readable(down.payload, p, readable);
+    pool.resume();
+  };
+  uint8_t* cpu_ok = dev<uint8_t>(E);
+  CK(cudaMemset(cpu_ok, 1, E));
+  HybridMailbox layout{};
+  const size_t box_bytes = hybrid_mailbox_layout(K, std::max(I, H), &layout);
+  void* raw_box = nullptr;
+  CK(cudaHostAlloc(&raw_box, box_bytes, cudaHostAllocMapped));
+  std::memset(raw_box, 0, box_bytes);
+  auto* box = static_cast<HybridMailbox*>(raw_box);
+  *box = layout;
+  pool.add(box);
+  HybridVisit* visit = dev<HybridVisit>(1);
+  CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
+  int* ids_out = dev<int>(ids.size());
+
+  HybridPublish pub;
+  pub.slots = pub.ids = eidx;
+  pub.rows = R;
+  pub.top_k = top_k;
+  pub.experts = E;
+  pub.cpu_ok = cpu_ok;
+  pub.take = hybrid_share_take(500);
+  pub.q8_a = sc.q8_a;
+  pub.q8_d = sc.q8_d;
+  pub.K = K;
+  pub.N = pub.I = I;
+  pub.dtype = pub.down_dtype = dtype;
+  pub.down_N = H;
+  pub.gateless = true;
+  pub.act_limit = limit;
+  pub.payload = ups.payload;
+  pub.scales = ups.scales;
+  pub.expert_payload = ups.payload_bytes / E;
+  pub.expert_scales = ups.scale_bytes / E;
+  pub.gains = rs_u;
+  pub.down_payload = down.payload;
+  pub.down_scales = down.scales;
+  pub.down_expert_payload = down.payload_bytes / E;
+  pub.down_expert_scales = down.scale_bytes / E;
+  pub.down_gains = rs_d;
+  pub.box = box;
+  pub.box_K = box->K_max;
+  pub.box_N = box->N_max;
+  pub.visit = visit;
+  pub.ids_out = ids_out;
+
+  const auto rejects = [&](auto&& change) {
+    HybridPublish bad = pub;
+    change(bad);
+    try {
+      hybrid_publish(bad, TL.st);
+    } catch (const std::logic_error&) {
+      return true;
+    }
+    return false;
+  };
+  check(rejects([](HybridPublish& p) { p.gateless = false; }) && rejects([](HybridPublish& p) { p.N = 2 * p.I; }) &&
+            rejects([](HybridPublish& p) { p.down_dtype = 0; }) &&
+            rejects([](HybridPublish& p) { p.up_dtype = p.dtype; }),
+        name + ": hybrid_publish takes N == I without a gate alone, and gateless experts whole alone");
+
+  enum Answer { in_time, refused, unanswered, none };
+  const auto visits = [&](Answer answer, const std::string& what) {
+    moe_stage_q8(x, K, K, R, sc, false, TL.st);
+    CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
+    CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
+    CK(cudaMemset(out, 0xff, size_t(R) * H * sizeof(float)));
+    CK(cudaDeviceSynchronize());
+    pool.wake();
+    hybrid_publish(pub, TL.st);
+    gpu_experts(ids_out, R > 1 ? BankRange{0, E} : BankRange{}, true);
+    hybrid_wait(box, visit, answer == unanswered ? 300 : kWakeStallMs * 1000, TL.st);
+    const int pairs = std::min(M, kHybridMaxPairs);
+    HybridFinish fin;
+    fin.box = box;
+    fin.visit = visit;
+    fin.top_k = top_k;
+    // Late: the raw up rows where the round's were, which its activation has read by now.
+    fin.q8_a = box->x();
+    fin.q8_d = box->dx();
+    fin.W = ups.w.blk.data;
+    fin.D = ups.w.blk.scales;
+    fin.RS = rs_u;
+    fin.N = fin.I = I;
+    fin.K = K;
+    fin.only_if_late = true;
+    fin.out = act;
+    fin.ld_out = I;
+    hybrid_finish(fin, dtype, false, pairs, TL.st);
+    hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, false, true, limit);
+    fin.q8_a = sc.q8_a;
+    fin.q8_d = sc.q8_d;
+    fin.W = down.w.blk.data;
+    fin.D = down.w.blk.scales;
+    fin.RS = rs_d;
+    fin.N = fin.I = H;
+    fin.K = I;
+    fin.out = sc.down_buf;
+    fin.ld_out = H;
+    hybrid_finish_down(fin, dtype, pairs, TL.st);
+    moe_sum_slots(sc.down_buf, ew, R, top_k, H, out, false, TL.st);
+    CK(cudaDeviceSynchronize());
+    const auto slots = fetch(sc.down_buf, size_t(M) * H);
+    const auto sums = fetch(out, size_t(R) * H);
+    const auto left = fetch(ids_out, ids.size());
+    const auto v = fetch(visit, 1)[0];
+    const int handed = int(std::count(left.begin(), left.end(), -1));
+    const bool state = answer == none ? v.count == 0 && handed == 0
+                                      : v.count > 0 && v.count == handed && v.late == (answer != in_time);
+    const bool same = std::memcmp(slots.data(), want_slots.data(), slots.size() * sizeof(float)) == 0 &&
+                      std::memcmp(sums.data(), want_out.data(), sums.size() * sizeof(float)) == 0;
+    check(state && same, name + ", " + what + ": the GPU round's bits (" + std::to_string(v.count) + " of " +
+                             std::to_string(M) + " pairs handed over, late " + std::to_string(v.late) + ")");
+  };
+  visits(in_time, "in time");
+  down_readable(false);
+  visits(refused, "refused");
+  down_readable(true);
+  visits(in_time, "in time after a refusal");
+  pool.remove(box);
+  visits(unanswered, "late");
+  visits(none, "none while a visit is unanswered");
+
+  CK(cudaFreeHost(raw_box));
+  for (void* p : std::initializer_list<void*>{eidx, x, ew, rs_u, rs_d, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
+                                              sc.down_buf, act, out, cpu_ok, visit, ids_out})
+    CK(cudaFree(p));
+  free_experts(ups);
+  free_experts(down);
+}
+
 }  // namespace
+
+void test_hybrid_gateless() {
+  hybrid_relu2_case();
+  for (int R : {1, 4, 16})
+    for (float limit : {0.f, 16.f}) hybrid_gateless_case(R, limit);
+}
 
 void sweep_hybrid_split() {
   for (int rows : {1, 4, 8})

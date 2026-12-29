@@ -26,11 +26,58 @@ struct Parts {
         chunks{(units[0] + kCopyThreads - 1) / kCopyThreads, (units[1] + kCopyThreads - 1) / kCopyThreads} {}
 };
 
+// The missing experts (miss: a word of the layer's mask each) that ExpertCacheSplit gives the CPU: out of `miss`, into
+// split.handed.  Threads take the round's pairs, as k_hybrid_publish's do.
+__device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
+                                             int pairs, uint32_t* miss, int misses) {
+  __shared__ int s_id[kHybridPublishPairs], s_rows[kHybridPublishPairs];  // rows: 0 where the pair is no candidate
+  __shared__ int s_take;
+  static_assert(kHybridPublishPairs <= kPlanThreads);
+  const int p = threadIdx.x;
+  for (int e = p; e < t.experts; e += kPlanThreads) split.handed[e] = 0;
+  if (p == 0) {
+    // A round can miss more experts than the last entry of the hybrid workers' take table.
+    int take = min(kHybridMaxJobs, (misses * split.share_milli + 500) / 1000);
+    // The ticket is in host memory. Read it only when there is CPU work.
+    if (take > 0 && (split.box->ticket & ~kHybridRefused) != split.visit->gen) take = 0;
+    s_take = take;
+  }
+  if (p < pairs) s_id[p] = ids[p];
+  __syncthreads();
+  const int take = s_take;
+  if (!take) return;
+  int rows = 0;
+  if (p < pairs) {
+    const int e = s_id[p];
+    if (unsigned(e) < unsigned(t.experts) && ((miss[e >> 5] >> (e & 31)) & 1u) && t.hosts[e]) {
+      bool first = true;
+      for (int q = 0; q < pairs; ++q) {
+        if (s_id[q] != e) continue;
+        first &= q >= p;
+        ++rows;
+      }
+      if (!first || rows > kHybridMaxRows) rows = 0;
+    }
+    s_rows[p] = rows;
+  }
+  __syncthreads();
+  if (rows) {
+    int rank = 0;
+    for (int q = 0; q < pairs; ++q) rank += s_rows[q] && (s_rows[q] < rows || (s_rows[q] == rows && q < p));
+    if (rank < take) {
+      const int e = s_id[p];
+      split.handed[e] = 1;
+      atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
+    }
+  }
+  __syncthreads();
+}
+
 // One block: experts are dealt to threads by id, 32 consecutive ones to a warp, so a warp's ballot is a word of the
-// layer's expert mask and a miss's place in the list is the bits before it.  The slots' turns to be
-// replaced, the least first, lie in the shared memory the launch asks for, [most_slots].
-__global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheTables t, const int* ids, int pairs) {
-  extern __shared__ __align__(16) uint32_t s_turn[];
+// layer's expert mask and a miss's place in the list is the bits before it.
+template <bool kSplit>
+__device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const ExpertCacheSplit* split, const int* ids,
+                                             int pairs) {
   __shared__ uint8_t s_routed[kExpertCacheExperts];
   __shared__ uint32_t s_hit[kMaskWords], s_miss[kMaskWords];
   __shared__ uint16_t s_list[kExpertCacheExperts], s_victim[kExpertCacheExperts];
@@ -78,7 +125,14 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
 
   int misses = 0;
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
-  const int most = min(misses, t.room_experts - moves);
+  int handed = 0;
+  if constexpr (kSplit) {
+    split_misses(t, *split, ids, pairs, s_miss, misses);
+    handed = misses;
+    misses = 0;
+    for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
+    handed -= misses;
+  }
   int fills = 0;
   if (most > 0) {
     for (int w = warp; w < words; w += kPlanThreads / 32) {
@@ -133,15 +187,23 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
     h.tick = tick;
     for (int w = 0; w < words; ++w) h.hits += __popc(s_hit[w]);
     h.fills += fills;
-    h.mapped += misses - fills;
-    h.moves = moves + fills;
+    h.mapped += handed + misses - fills;
     *t.head = h;
-    t.visit->first = moves;
-    t.visit->n = fills;
+    *t.copies = fills;
+    if constexpr (kSplit) split->visit->copied += fills;
   }
 }
 
-enum class Step { in, out, settle };
+__global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheTables t, const int* ids, int pairs) {
+  plan_experts<false>(t, nullptr, ids, pairs);
+}
+__global__ void __launch_bounds__(kPlanThreads)
+    k_expert_cache_plan_split(ExpertCacheTables t, ExpertCacheSplit split, const int* ids, int pairs) {
+  plan_experts<true>(t, &split, ids, pairs);
+}
+
+constexpr int kFillThreads = 256;
+constexpr int kFillAhead = 4;  // chunks a block has on the bus at once
 
 // One step's bytes of its moves (settle: of all, else of the layer's last plan), a chunk at a time, dealt round the
 // blocks across the moves, so that one expert's copy is spread as wide as several.
@@ -261,14 +323,44 @@ void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, co
   launch_dependent_smem(k_expert_cache_plan, dim3(1), dim3(kPlanThreads), ages, L, t, ids, pairs);
 }
 
-void expert_cache_in(const ExpertCacheTables& t, cudaStream_t st, int blocks) { copy_step<Step::in>(t, st, blocks); }
+void expert_cache_plan_split(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids, int pairs,
+                             cudaStream_t st) {
+  if (!t.head || t.experts < 1 || t.experts > kExpertCacheExperts || !split.box || !split.visit || !split.handed)
+    throw std::logic_error("expert_cache_plan_split: no cache tables for the layer, or no mailbox for the CPU's experts");
+  if (pairs < 1 || pairs > kHybridPublishPairs) throw std::logic_error("expert_cache_plan_split: pairs out of range");
+  if (split.share_milli < 0 || split.share_milli > 1000)
+    throw std::logic_error("expert_cache_plan_split: CPU share out of range");
+  k_expert_cache_plan_split<<<1, kPlanThreads, 0, st>>>(t, split, ids, pairs);
+}
 
-void expert_cache_out(const ExpertCacheTables& t, cudaStream_t st, int blocks) { copy_step<Step::out>(t, st, blocks); }
+void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, size_t lo, size_t hi) {
+  if (!t.copies || !t.bytes || t.bytes % 16 || t.bytes / 16 > UINT32_MAX)
+    throw std::logic_error("expert_cache_fill: an expert's bytes are no multiple of 16");
+  if (!hi) hi = t.bytes;
+  if (lo % 16 || hi % 16 || lo >= hi || hi > t.bytes)
+    throw std::logic_error("expert_cache_fill: no range of an expert's 16-byte units");
+  k_expert_cache_fill<<<blocks > 0 ? blocks : kExpertCacheFillBlocks, kFillThreads, 0, st>>>(
+      t.copies, t.copy, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
+}
 
-void expert_cache_settle(const ExpertCacheTables& t, cudaStream_t st) {
-  constexpr int kBlocks = 512;  // (device to device: as many as run at once)
-  copy_step<Step::settle>(t, st, kBlocks);
-  k_expert_cache_moved<<<1, 64, 0, st>>>(t);
+void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
+                         cudaEvent_t fork, cudaEvent_t join, size_t first, cudaEvent_t first_join,
+                         const ExpertCacheSplit* split) {
+  if (first && (!first_join || first % 16 || first >= t.bytes))
+    throw std::logic_error("expert_cache_beside: a first part of the copies that is none of an expert's");
+  if (split) expert_cache_plan_split(t, *split, ids, pairs, st);
+  else expert_cache_plan(t, ids, pairs, st);
+  if (cudaEventRecord(fork, st) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)
+    throw std::runtime_error("expert_cache_beside: the copies' fork");
+  if (first) {
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
+    if (cudaEventRecord(first_join, side) != cudaSuccess)
+      throw std::runtime_error("expert_cache_beside: the first copies' join");
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
+  } else {
+    expert_cache_fill(t, side, kExpertCacheBesideBlocks);
+  }
+  if (cudaEventRecord(join, side) != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' join");
 }
 
 }  // namespace flyx::cuda

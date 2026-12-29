@@ -187,10 +187,12 @@ automatic choice on a server. See [plan files](../../tools/plans/README.md) for 
 Leave the expert options unset for automatic routing. Use `expert_path=mapped` or
 `expert_hybrid=0` for GPU-only execution. On supported layers `expert_path=hybrid` or
 `expert_hybrid=1` / `2` requests CPU work for eligible pinned groups. Conflicting choices
-fail at load. NemoChonk's experts (squared ReLU, on latent rows) run on the GPU's paths
-only: resident, read in place from host memory, or paged in groups. No plan gives them to
-the CPU, and `expert_path=hybrid` and `expert_hybrid=1` / `2` fail at load for them, naming
-the layer. Use a prefill plan to control placement. See [backend options](../server.md).
+fail at load. No plan gives NemoChonk's experts (squared ReLU, on latent rows) to the CPU:
+they are resident, read in place from host memory, or paged in groups. With MXFP4 experts,
+`expert_hybrid=1` / `2` has the CPU compute part of what the decode expert cache misses
+([below](#decode-expert-cache)); with others, `expert_path=hybrid` and `expert_hybrid=1` / `2`
+fail at load, naming the layer. Use a prefill plan to control placement. See
+[backend options](../server.md).
 
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
 Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
@@ -542,6 +544,20 @@ memory. A prompt pass moves no expert: it reads those in host memory there, or i
 ([above](#prompt-passes-over-cold-experts)). Rounds of one session or of several at once, and prompt passes, follow one
 another on the GPU while a cache is live.
 
+**The CPU's part.** With `expert_hybrid=1` (or `2`), a session's own rounds in a latent block of MXFP4 experts leave
+part of the experts they miss to the CPU while the link copies the rest: `expert_cache_cpu_share` thousandths of them,
+rounded to the nearest, at most 8 a round and none routed to by more than 16 rows, the experts of the fewest rows
+first, then in the order the round routes to them. `expert_cache_plan_split` chooses them as it plans the slots; such
+an expert keeps its host address in the table, takes no slot and ages none, so a later round that misses it may copy
+it. The round's 8-bit rows go to the hybrid workers' mailbox before the GPU waits for its copies; the workers compute
+whole experts (up, squared ReLU, down) from pinned host memory in the GPU kernels' own arithmetic, and their rows
+take their pairs' places before the sum, which runs over all pairs in the round's order: the bits are those of a round
+without the CPU. Where the answer is later than `expert_hybrid_wait_us`, or the workers refuse the visit, the GPU
+computes those experts itself from host memory, to the same bits. A plan that finds the visit before it still
+unanswered leaves the CPU none; a refused visit is an answer. Rounds of several sessions at once, prompt passes, the
+MTP layer's own experts and `expert_overlap=0` do not split. With `-v` each reply ends in a line of the experts the
+CPU took, those that came late or were refused, the experts copied and the mean time a layer visit waited for the CPU.
+
 **Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
 for the rounds and brings its object table to what the slots and the host places hold: two experts that changed places
 swap names and keys, and keep their addresses (`ObjectTable::exchange_names`), then each host place goes to the expert
@@ -563,7 +579,8 @@ share the rest. It keeps the experts the device holds, so a new reply waits for 
 passes overwrote. The first layout takes the hottest experts of the prompt's routes,
 of the learned decode expert profile (the `expert_profile` backend option,
 [server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
-reply's first rounds give slots up starts from the prompt's routes. None of these layers' misses go to the CPU. Every
+reply's first rounds give slots up starts from the prompt's routes. The plan gives none of these layers' misses to the
+CPU, nor prices the part a round leaves it (**The CPU's part**, above). Every
 other layer is planned as it is without the cache. A mid-decode rebalance leaves out the layers the bound layout gives
 a cache: their rounds bring in what they route to. The round prices the load seeds once its decode layout is published
 (`plan::price_decode_round`) read a cache layer's routed experts from the device where neither expert heat nor the

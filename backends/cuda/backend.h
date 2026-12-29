@@ -341,7 +341,14 @@ struct BackendOptions {
   // beside its GEMMs too (else right before them).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
-  bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
+  // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
+  // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache).
+  int expert_cache_mb = -1;
+  // Beside expert_hybrid: the thousandths of a cached layer's missing experts that a sequence's own round leaves to the
+  // CPU (kernels/launchers/expert_cache.cuh ExpertCacheSplit) in the layers whose experts it computes to the GPU's bits
+  // (paged::cache_split_fit), while the others are copied.
+  // No share given: auto uses measured costs and an explicit hybrid path takes half.
+  int expert_cache_cpu_share = -1;
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
@@ -848,6 +855,8 @@ struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
+  size_t split_at_count = 0;      // ... and that split its misses with the CPU
+  size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
@@ -1262,6 +1271,9 @@ struct flyx_bmodel : ModelAllocations {
   // there.
   bool paged_pass_unread = false;
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
+  // True when the active decode plan's rounds may split a cached layer's misses with the CPU
+  // (MoeBlock::paged_cache_handed): the plan leaves the CPU nothing, and rounds of several sequences run as ever.
+  bool paged_cache_split_decode = false;
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
   // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
   // (no captured graph) and one sequence at a time.
@@ -2064,6 +2076,7 @@ struct flyx_seq {
   // capture_only: a sequence whose rounds are captured, never run (graphs.cpp count_round_graphs): its device arena
   // one piece of physical memory under all its addresses (device_alias), not zeroed.
   bool capture_only = false;
+  flyx::cuda::HybridVisit reported_visits{};  // the visits' counts at the last report (report_split_misses)
   // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's paged objects, its session's own
   // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;

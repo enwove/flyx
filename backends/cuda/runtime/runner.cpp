@@ -937,6 +937,7 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       if (!begin) s->bus_bill->end_decode();
       s->bus_bill->mark(s);
     }
+    if (!begin) report_split_misses(s);
     paged::profile_request_boundary(s->m, s, s->st, begin != 0);
     s->m->residency_barrier.store(nullptr);
     s->residency_request_open = begin != 0;

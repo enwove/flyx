@@ -4221,7 +4221,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   if (wb.speculation) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.sequential_draft_steps);
   wb.expert_group_size = default_expert_group_size();
   wb.allow_host_compute = placement_.allow_host_compute;
-  wb.force_host_compute = placement_.force_host_compute;
+  wb.force_host_compute = placement_.force_host_compute && !hardware_speeds_.plans_no_cpu_work();
   return wb;
 }
 

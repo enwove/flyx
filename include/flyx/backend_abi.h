@@ -1992,7 +1992,7 @@ typedef struct flyx_expert_cache_stats {
   uint64_t rounds;            /* layer visits that planned the cache */
   uint64_t hits;              /* routed experts found in a slot */
   uint64_t fills;             /* ... copied into one */
-  uint64_t mapped;            /* ... read from host memory: more of them than there are slots */
+  uint64_t mapped;            /* ... read from host memory: past the layer's slots, or left to the CPU */
   uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
 } flyx_expert_cache_stats;
 

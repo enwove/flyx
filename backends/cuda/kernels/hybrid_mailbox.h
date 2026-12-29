@@ -24,6 +24,7 @@ constexpr int kHybridMaxRows = 16;  // a round's rows (FLYX_MAX_ROWS)
 using interfaces::kHybridMaxJobs;  // experts one layer visit hands the CPU at most (the planner prices the same)
 // A visit's CPU pairs: an expert takes a row at most once.
 constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
+constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
 constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation
 constexpr uint32_t kHybridWaitedLate = 0xffffffffu;  // HybridMailbox::waited_ns of an answer late or refused
 // The generation after `gen`: 31 bits, from 1, past 0x7fffffff back to 1 (0: a new mailbox, nothing rung), so a
@@ -54,6 +55,9 @@ struct HybridMailbox {
   int32_t work_kind;                       // 0: cold experts; anything else is refused
   int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
   float situ_beta, situ_linear_beta;
+  // Whole experts without a gate (1): N == I up columns, relu2 of act_limit (0: the plain square) in place of SiTU.
+  int32_t gateless;
+  float act_limit;
   // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
   // (0: the answer was there; kHybridWaitedLate: late or refused), for the CPU's online take (HybridPool::tune).
   alignas(64) volatile uint32_t waited_gen, waited_ns;
@@ -107,7 +111,7 @@ constexpr int kColdBf16Rows = 64;
 // (kColdBf16Rows, no scales; cold_bf16.cpp: the round kernels' bits). Every other block type stays on the GPU (refusal
 // path). The byte counts below are layout facts used for mailbox sizing, admission, and bounds checks.
 constexpr int kColdSplitMaxK = 32768;  // a wider visit exceeds the in-graph mailbox the pool was sized for
-FLYX_HYBRID_HD inline bool cold_split_dot_type(int dtype) {
+FLYX_HYBRID_HD constexpr bool cold_split_dot_type(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ1_S:
     case FLYX_DT_GGML_IQ2_XXS:
@@ -116,6 +120,7 @@ FLYX_HYBRID_HD inline bool cold_split_dot_type(int dtype) {
     case FLYX_DT_GGML_IQ3_XXS:
     case FLYX_DT_GGML_Q4_K:
     case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_GGML_MXFP4:
     case FLYX_DT_GGML_NVFP4:
     case kColdBf16Rows: return true;
     default: return false;
@@ -124,7 +129,8 @@ FLYX_HYBRID_HD inline bool cold_split_dot_type(int dtype) {
 FLYX_HYBRID_HD inline int cold_split_block_align(int dtype) {
   switch (dtype) {
     case kColdBf16Rows:
-    case FLYX_DT_GGML_Q8_0: return 32;
+    case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_GGML_MXFP4: return 32;
     case FLYX_DT_GGML_NVFP4: return 64;
     case FLYX_DT_GGML_Q4_K:
     case FLYX_DT_GGML_IQ1_S:
@@ -135,12 +141,12 @@ FLYX_HYBRID_HD inline int cold_split_block_align(int dtype) {
     default: return 0;
   }
 }
-FLYX_HYBRID_HD inline bool cold_hybrid_down_type(int dtype) {
+FLYX_HYBRID_HD constexpr bool cold_hybrid_down_type(int dtype) {
   return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K ||
-         dtype == FLYX_DT_GGML_IQ3_XXS;
+         dtype == FLYX_DT_GGML_IQ3_XXS || dtype == FLYX_DT_GGML_MXFP4;
 }
 // Whether the type's mailbox rows are float32 (bf16 rows) rather than staged 8-bit rows.
-FLYX_HYBRID_HD inline bool cold_split_f32_input(int dtype) { return dtype == kColdBf16Rows; }
+FLYX_HYBRID_HD constexpr bool cold_split_f32_input(int dtype) { return dtype == kColdBf16Rows; }
 // Whether a gate and an up stored apart read the visit's inputs in one form (bf16 rows' are packed for their kernel).
 FLYX_HYBRID_HD inline bool cold_hybrid_same_inputs(int gate, int up) {
   return (gate == kColdBf16Rows) == (up == kColdBf16Rows);
@@ -150,6 +156,10 @@ FLYX_HYBRID_HD inline bool cold_hybrid_same_inputs(int gate, int up) {
 FLYX_HYBRID_HD inline bool cold_hybrid_whole_pair(int gate_up, int down) {
   if (gate_up == kColdBf16Rows || down == kColdBf16Rows) return gate_up == down;
   return cold_hybrid_down_type(down);
+}
+// A gateless visit hands over a whole expert on 8-bit inputs. The bf16 workers compute gated activations only.
+FLYX_HYBRID_HD inline bool cold_hybrid_gateless(int dtype, int up, int down, float limit) {
+  return !cold_split_f32_input(dtype) && !up && down && limit >= 0.f;
 }
 FLYX_HYBRID_HD inline size_t cold_row_payload_bytes(int dtype, int K) {
   switch (dtype) {
@@ -161,6 +171,7 @@ FLYX_HYBRID_HD inline size_t cold_row_payload_bytes(int dtype, int K) {
     case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 144;
     case FLYX_DT_GGML_Q8_0: return size_t(K);
     case kColdBf16Rows: return size_t(K) * 2;
+    case FLYX_DT_GGML_MXFP4:
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 2;
     default: return 0;
   }
@@ -172,7 +183,8 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
-    case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
+    case FLYX_DT_GGML_Q8_0:
+    case FLYX_DT_GGML_MXFP4: return size_t(K / 32) * 2;
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
     default: return 0;
   }
@@ -196,8 +208,11 @@ inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
 // the CPU did not answer in time, refused, or was still busy).
 struct HybridVisit {
   uint32_t gen = 0;
-  int32_t count = 0, late = 0;
+  int32_t count = 0, late = 0, jobs = 0;  // jobs: this visit's CPU experts
   uint32_t handed = 0, landed_late = 0;  // the visits that handed the CPU pairs, and those the GPU then computed
+  // Since the sequence was built: the experts of either, the time waited for the CPU's answers, and the experts the
+  // decode cache copied in the rounds that split its misses with the CPU (ExpertCacheSplit).
+  uint64_t experts = 0, late_experts = 0, waited_ns = 0, copied = 0;
   int32_t pair[kHybridMaxPairs]{};
   int32_t slot[kHybridMaxPairs]{};
 };

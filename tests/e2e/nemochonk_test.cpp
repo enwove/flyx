@@ -83,6 +83,7 @@
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
 #include "tests/common/mistral_template.h"
@@ -1356,7 +1357,9 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // every layout's rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows
 // of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
 // experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
-// (expert_cache=0), whose rounds copy none.
+// (expert_cache_mb=0), whose rounds copy none.
+// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_hybrid=1), in time or late,
+// as checked in the backend's verbose report. The F32 sets refuse this option (test_refusals).
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1380,6 +1383,10 @@ void test_offload(const FileSet& set) {
        Json::array({host}), 1, true},
       {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache=0",
        Json::array({host}), 1, true},
+      {"mapped, an expert an object, a few in rounds, the CPU computing part of the misses", "expert_hybrid=1",
+       Json::array({host}), 1, true},
+      {"mapped, an expert an object, a few in rounds, the CPU computing misses, its answers late",
+       "expert_hybrid=1,expert_cache_cpu_share=1000,expert_hybrid_wait_us=0", Json::array({host}), 1, true},
   };
   const int few = set.flavour == "nano" ? 6 : 8;  // of 16 and 24 experts, 4 and 6 of them a token's
   const auto start = ints(long_case(set).at("prompt"));
@@ -1396,6 +1403,12 @@ void test_offload(const FileSet& set) {
     for (const Residency& r : placements) {
       const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
+      const bool split = r.options.find("expert_hybrid=1") != std::string::npos;
+      if (split && set.name == "F32") continue;
+      std::unique_ptr<flyx::test::StderrCapture> log;
+      if (split)
+        log = std::make_unique<flyx::test::StderrCapture>(std::filesystem::temp_directory_path() /
+                                                          "nemochonk_test_split.log");
       try {
         test::PlacementPlan plan(passes.rows, r.rules, r.group, passes.sub_rows);
         EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
@@ -1404,6 +1417,7 @@ void test_offload(const FileSet& set) {
         o.max_ctx = 512;
         o.resource_plan_file = plan.path();
         if (r.few) o.decode_experts = few;
+        if (split) o.verbose = 1;
         auto e = load(set, o);
         check(mtp_round(e.get()) != nullptr, what + ": the MTP's rounds");
         const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
@@ -1473,6 +1487,15 @@ void test_offload(const FileSet& set) {
           check(named > 0 ? cache.fills > 0 : cache.hits + cache.fills == 0,
                 what + (named > 0 ? ": its rounds copied cold experts into the cache's slots"
                                   : ": no round found or copied an expert in a cache"));
+        }
+        if (split) {
+          e.reset();
+          const std::string said = log->finish();
+          const long cpu = flyx::test::reported_before(said, " experts taken by the CPU");
+          const long missed = flyx::test::reported_before(said, " of them late or refused");
+          check(cpu > 0 && (r.options.find("wait_us=0") == std::string::npos || missed > 0),
+                what + ": the CPU took " + std::to_string(cpu) + " missing experts, " + std::to_string(missed) +
+                    " late or refused");
         }
       } catch (const std::exception& err) {
         check(false, what + ": " + err.what());
@@ -1857,13 +1880,23 @@ void test_refusals(const FileSet& set, const std::string& backend, bool fused) {
     o.drafter = "dflash2";
     refused(o, "the model file has no DFlash2 drafter", "--drafter dflash2");
   }
-  // The expert paths that hand experts to the CPU, which has none for NemoChonk's: each refused, naming the one that
-  // runs them.
-  for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
-    if (backend != "cuda") break;
-    EngineOptions o = options(set, backend, fused, Mode::kPlain);
-    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
-    refused(o, std::string("Use expert_path=mapped instead of ") + given + ".", given);
+  // The expert paths that hand experts to the CPU, which computes NemoChonk's in MXFP4 alone: refused on the F32 set,
+  // naming the path that runs its experts, and taken on the MXFP4 one.
+  for (const FileSet& s : sets) {
+    if (backend != "cuda" || s.flavour != "nano" || s.name == "BF16") continue;
+    for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
+      EngineOptions o = options(s, backend, fused, Mode::kPlain);
+      o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
+      if (s.name == "F32") {
+        Engine e;
+        std::string err;
+        const bool loaded = e.load(s.model, o, &err);
+        check(!loaded && err.find(std::string("Use expert_path=mapped instead of ") + given + ".") != std::string::npos,
+              s.label() + ", " + given + ": refused, naming expert_path=mapped (" + err + ")");
+      } else {
+        check(load(s, o) != nullptr, s.label() + ", " + given + ": loads");
+      }
+    }
   }
 }
 

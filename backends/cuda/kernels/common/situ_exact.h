@@ -2,7 +2,7 @@
 // SiTU (and SwiGLU) as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest even, so a GPU
 // and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the hybrid's
 // CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
-// keeps tanhf and __expf, whose results are the GPU's own.
+// keeps tanhf and __expf, whose results are the GPU's own.  A gateless expert's squared ReLU (relu2) is exact under either.
 //
 // exp: x = k ln2 + r with k the nearest integer of x log2(e) and r by two fused multiply-adds with a two-part ln2;
 // e^r = 1 + (e^r - 1), the latter by its Taylor series to r^9 / 9! in Horner form (|r| <= ln2/2: the next term is under
@@ -95,16 +95,22 @@ constexpr float kLog2e = 1.44269502f;              // log2(e), rounded
 constexpr float kLn2Hi = 0.693145752f;             // 0x3f317200: ln2's leading 15 bits
 constexpr float kLn2Lo = 1.42860677e-06f;          // ln2 - kLn2Hi, rounded
 constexpr float kHalfLn2 = 0.346573591f;           // ln2 / 2, rounded
-// e^r - 1 for |r| <= ln2 / 2: r (1 + r (1/2! + r (1/3! + ... + r / 9!))), each 1/n! rounded to binary32.
+// 1/n!, each rounded to binary32.
+constexpr float kInvFact9 = 2.75573188e-06f, kInvFact8 = 2.48015876e-05f, kInvFact7 = 0.000198412701f;
+constexpr float kInvFact6 = 0.00138888892f, kInvFact5 = 0.00833333377f, kInvFact4 = 0.0416666679f;
+constexpr float kInvFact3 = 0.166666672f;
+constexpr float kTanhLinear = 2.44140625e-4f;  // 2^-12: tanh(z) = z within half an ulp below it
+constexpr float kTanhOne = 9.1f;               // tanh rounds to 1 from 9.01 on
+// e^r - 1 for |r| <= ln2 / 2: r (1 + r (1/2! + r (1/3! + ... + r / 9!))).
 FLYX_SITU_FN float expm1_small(float r) {
-  float p = 2.75573188e-06f;     // 1/9!
-  p = fma(p, r, 2.48015876e-05f);  // 1/8!
-  p = fma(p, r, 0.000198412701f);  // 1/7!
-  p = fma(p, r, 0.00138888892f);   // 1/6!
-  p = fma(p, r, 0.00833333377f);   // 1/5!
-  p = fma(p, r, 0.0416666679f);    // 1/4!
-  p = fma(p, r, 0.166666672f);     // 1/3!
-  p = fma(p, r, 0.5f);             // 1/2!
+  float p = kInvFact9;
+  p = fma(p, r, kInvFact8);
+  p = fma(p, r, kInvFact7);
+  p = fma(p, r, kInvFact6);
+  p = fma(p, r, kInvFact5);
+  p = fma(p, r, kInvFact4);
+  p = fma(p, r, kInvFact3);
+  p = fma(p, r, 0.5f);
   p = fma(p, r, 1.f);
   return mul(p, r);
 }
@@ -135,9 +141,9 @@ FLYX_SITU_FN float tanh(float z) {
   const float a = from_bits(to_bits(z) & 0x7fffffffu);
   if (!(a == a)) return z;
   float t;
-  if (a < 2.44140625e-4f) {  // 2^-12: tanh(z) = z within half an ulp
+  if (a < kTanhLinear) {
     t = a;
-  } else if (a >= 9.1f) {    // tanh rounds to 1 from 9.01 on
+  } else if (a >= kTanhOne) {
     t = 1.f;
   } else {
     const float e = expm1(add(a, a));
@@ -157,6 +163,18 @@ FLYX_SITU_FN float situ(float g, float u, float beta, float linear_beta) {
     return mul(act, lin);
   }
   return mul(div(g, add(1.f, exp(-g))), u);
+}
+
+// relu(v)^2 (ops::relu2), limit > 0 its act_limit: (limit tanh(max(v, 0) / limit))^2.  A v <= 0 gives the +0 its
+// product would, without the quotient of a 0, which takes a GPU division's slow path (half of the values are such).  A
+// NaN stays one, as ops::relu2's std::max keeps it.
+FLYX_SITU_FN float relu2(float v, float limit) {
+  if (limit > 0.f) {
+    const bool off = v <= 0.f;
+    const float t = mul(limit, tanh(div(off ? limit : v, limit)));
+    return off ? 0.f : mul(t, t);
+  }
+  return v < 0.f ? 0.f : mul(v, v);
 }
 
 }  // namespace flyx::cuda::situ_exact

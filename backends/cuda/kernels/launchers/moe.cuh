@@ -505,7 +505,6 @@ void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int ex
 // sequence's mailbox: hybrid_publish picks them and rings, the GPU's gate|up GEMM runs on ids_out (their pairs -1),
 // hybrid_wait takes the CPU's answer or, past wait_us, gives up on it, and hybrid_finish writes those pairs' gate|up
 // (the CPU's sums, or its own) where the GEMM writes the others'.
-constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
 struct HybridPublish {
   const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
   const int* ids = nullptr;     // the gate|up GEMM's expert ids for them (the slots, or gather_plan's)
@@ -533,6 +532,8 @@ struct HybridPublish {
   // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
   int down_dtype = 0, down_N = 0, I = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  bool gateless = false;  // whole experts of up alone (N == I), relu2 of act_limit (0: the plain square) for SiTU
+  float act_limit = 0.f;
   const uint8_t* down_payload = nullptr;
   const void* down_scales = nullptr;
   size_t down_expert_payload = 0, down_expert_scales = 0;
@@ -607,9 +608,10 @@ struct HybridFinish {
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type).
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when
-// visit->late != 0.
+// visit->late != 0.  gateless: act holds the raw up rows of experts with no gate (hybrid_finish unfused, N == I), and
+// relu2 of act_limit of them is staged, as swiglu_moe_q8 stages the round's.
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
-                          int pairs, cudaStream_t st, bool mins = false);
+                          int pairs, cudaStream_t st, bool mins = false, bool gateless = false, float act_limit = 0.f);
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 

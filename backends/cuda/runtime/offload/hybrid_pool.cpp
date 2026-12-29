@@ -573,7 +573,12 @@ bool HybridPool::take_chunk(int worker_index) {
               continue;
             }
             float* act = v.act_float.data() + q * size_t(v.I);
-            cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+            if (!v.gateless) {
+              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+            } else if (!cold_relu2(gu, v.I, v.act_limit, act, isa_)) {
+              v.failed.store(true, std::memory_order_relaxed);  // not finite: the GPU computes the visit
+              break;
+            }
             if (v.down_dtype == FLYX_DT_GGML_Q4_K)
               quantize_q8_cuda(act, v.act_q8_cuda.data() + q * size_t(v.I / 256), v.I, isa_);
             else
@@ -636,7 +641,7 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
         ok = q4k_raw_project_cuda_exact(payload, p_row, half, v.K, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0,
                                         c1, p_isa);
       }
-    } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4) {
+    } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
       const int q8_units = v.K / 32;
       for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
@@ -691,7 +696,8 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
         ok = q4k_raw_project_cuda_exact(payload, p_row, v.down_N, v.I, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out,
                                         ld_out, c0, c1, p_isa);
       }
-    } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4) {
+    } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4 ||
+               v.down_dtype == FLYX_DT_GGML_MXFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
       const int q8_units = v.I / 32;
       for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.act_q8.data() + size_t(hj.out_rows[r]) * size_t(q8_units);
@@ -801,6 +807,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   if (up_dtype) {
     if (!block_ok(up_dtype, K) || !cold_hybrid_same_inputs(dtype, up_dtype) || N % 2 != 0) return false;
   }
+  const bool gateless = m.gateless != 0;
+  if (gateless && up_dtype) return false;
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
@@ -927,6 +935,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.I = I;
   v.situ_beta = m.situ_beta;
   v.situ_linear_beta = m.situ_linear_beta;
+  v.gateless = gateless;
+  v.act_limit = m.act_limit;
   if (down_dtype) {
     const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, down_N), down_N);
     v.down_columns = dcols;

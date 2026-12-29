@@ -119,11 +119,63 @@ int main() {
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
                   "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
     }
-    // Fast-path hybrid eligibility (Gate 4): all 8 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
-    // Q8_0, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
+    // L1: the decoder rejects trailing junk, extra fields, other versions, invalid threads, and
+    // implausible extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-
+    // range inputs.
+    {
+      auto with_sum = [](const std::string& body) {
+        char sum[40];
+        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
+                      static_cast<unsigned long long>(
+                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
+        return body + sum;
+      };
+      char key_hex[32];
+      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
+      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* flops) {
+        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
+               choices + "\nflops " + flops + "\n";
+      };
+      const std::string valid_body = make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25");
+      PathRates sentinel;
+      sentinel.link = 123.5;
+      auto rejected = [&](const std::string& bad) {
+        PathRates dst = sentinel;
+        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
+      };
+      PathRates accepted;
+      test::check(cuda::decode_path_rates(with_sum(valid_body), key, &accepted) && accepted.exact_q8 == 47.5 &&
+                      accepted.exact_q8_gflops == 640.25,
+                  "L1: the decoder reads the body the rejected ones are made from");
+      test::check(rejected(text + "trailing\n") &&
+                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
+                      rejected(with_sum(valid_body + "extra 1\n")) &&
+                      rejected(with_sum(make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25 99.0"))),
+                  "L1: the decoder rejects trailing data after checksum or inside body without mutating *out");
+      test::check(rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "1e300 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "1e9 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "-1.0 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "27.25 26.5 0 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "27.25 26.5 7 99999", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("80", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8junk", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))),
+                  "L1: the decoder rejects other versions, implausible rates, invalid thread counts, and bad versions");
+      PathRates bad_enc = r;
+      bad_enc.link = 1e9;
+      PathRates bad_thr = r;
+      bad_thr.cpu_threads = 0;
+      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty(),
+                  "L1: encoder refuses out-of-range inputs");
+    }
+
+    // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
+    // Q8_0, MXFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
       for (int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4})
+                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_MXFP4,
+                     FLYX_DT_GGML_NVFP4})
         test::check(cuda::cold_split_dot_type(dt), "cold_split_dot_type accepts dtype " + std::to_string(dt));
       test::check(cuda::cold_split_block_align(FLYX_DT_GGML_Q8_0) == 32 &&
                       cuda::cold_split_block_align(FLYX_DT_GGML_NVFP4) == 64 &&
@@ -144,9 +196,13 @@ int main() {
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_NVFP4, 256) == 128 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_NVFP4, 256) == 16 &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_Q6_K) &&
-                      !cuda::cold_split_dot_type(FLYX_DT_GGML_MXFP4) &&
+                      cuda::cold_split_block_align(FLYX_DT_GGML_MXFP4) == 32 &&
+                      cuda::cold_hybrid_down_type(FLYX_DT_GGML_MXFP4) &&
+                      cuda::cold_row_payload_bytes(FLYX_DT_GGML_MXFP4, 256) == 128 &&
+                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_MXFP4, 256) == 16 &&
+                      !cuda::cold_split_f32_input(FLYX_DT_GGML_MXFP4) &&
                       !cuda::cold_split_dot_type(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
-                  "fast path: all 8 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
+                  "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
       test::check(cuda::cold_split_dot_type(cuda::kColdBf16Rows) && cuda::cold_split_f32_input(cuda::kColdBf16Rows) &&
                       cuda::cold_row_payload_bytes(cuda::kColdBf16Rows, 256) == 512 &&
                       cuda::cold_row_scale_bytes(cuda::kColdBf16Rows, 256) == 0 &&
@@ -1394,7 +1450,7 @@ int main() {
 
       uint32_t gen = 0;
       // Mode 1: all 6 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS)
-      // and unsupported dtypes (Q6_K, MXFP4) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
+      // and unsupported dtypes (Q6_K, Q5_0, BF16) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
       for (int ok_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS,
                         FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS}) {
         constexpr int N = 128;
@@ -1453,7 +1509,7 @@ int main() {
         const uint32_t ticket = run_visit(box, gen);
         test::check(ticket == gen, "HybridPool mode 2 whole-expert accepts down dtype " + std::to_string(dn_dt));
       }
-      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_MXFP4}) {
+      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q5_0, FLYX_DT_BF16}) {
         constexpr int N = 512;
         const auto [p, s] = make_weights(bad_dt, N, K);
         box->dtype = bad_dt;

@@ -3,6 +3,10 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/paged/paged_weights_state.h"
+
+#include <cstddef>
+#include <utility>
 
 namespace flyx::cuda {
 CpuExecution::CpuExecution() = default;
@@ -34,5 +38,24 @@ void detach_cpu_session(flyx_bmodel* m, const flyx_seq* sequence) {
                    "computed by the GPU (late or refused)\n",
                    v.handed, v.landed_late);
   }
+}
+
+void report_split_misses(flyx_seq* s) {
+  if (!s || !s->m || !s->m->verbose || !s->own.hybrid_box || !s->own.hybrid_visit || !paged::cache_split_asked(s->m))
+    return;
+  HybridVisit v{};
+  CK(cudaStreamSynchronize(s->st));
+  CK(cudaMemcpy(&v, s->own.hybrid_visit, offsetof(HybridVisit, pair), cudaMemcpyDeviceToHost));
+  const HybridVisit seen = std::exchange(s->reported_visits, v);
+  const uint64_t experts = v.experts - seen.experts, copied = v.copied - seen.copied;
+  if (!experts && !copied) return;
+  const uint32_t visits = v.handed - seen.handed;
+  std::fprintf(stderr,
+               "flyx-cuda: the reply's expert cache misses: %llu experts taken by the CPU, %llu of them late or refused; "
+               "%llu experts copied; %.1f us waited for the CPU on average in %u layer visits\n",
+               static_cast<unsigned long long>(experts),
+               static_cast<unsigned long long>(v.late_experts - seen.late_experts),
+               static_cast<unsigned long long>(copied),
+               visits ? double(v.waited_ns - seen.waited_ns) / 1e3 / visits : 0.0, visits);
 }
 }  // namespace flyx::cuda

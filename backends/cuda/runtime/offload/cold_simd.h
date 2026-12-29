@@ -28,9 +28,9 @@ constexpr int kMaxTile = 8;  // input rows that share one decode of a weight row
 
 // A tile's input rows as the split-plane kernels read them, packed once a call (Q8Set::pack): each row's bytes back to
 // back, its group scales, and the sums of each group's two halves.  The kernels read weight codes with an unsigned
-// offset (NVFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every integer sum
-// stays exact.  Groups past the row are zeros up to a whole kPackUnits: a kernel's last step reads no input past the
-// buffer, and its zero sums times zero scales leave the float32 streams as they were (no stream is ever -0).
+// offset (NVFP4 and MXFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every
+// integer sum stays exact.  Groups past the row are zeros up to a whole kPackUnits: a kernel's last step reads no input
+// past the buffer, and its zero sums times zero scales leave the float32 streams as they were (no stream is ever -0).
 constexpr int kPackUnits = 16;
 struct Packed {
   const int8_t* q[kMaxTile];    // 32 bytes a group
@@ -52,7 +52,9 @@ struct Q8Set {
   QuantDot q8_0;
   const SplitTiles* nvfp4_split;
   const SplitTiles* q8_0_split;
+  const SplitTiles* mxfp4_split;
   Pack pack;
+  Relu2 relu2;
 };
 
 // The cold_dot.cpp kernels of one instruction set: one row, or 2, 4 or 8 rows sharing one decode of a weight row.

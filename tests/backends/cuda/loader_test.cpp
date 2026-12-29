@@ -3625,9 +3625,9 @@ void backend_abilities_report() {
           "kept taps: their rows, a read of the drafter's context weights a FLYX_MAX_ROWS of them (settle_kept)");
 }
 
-// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's
-// squared-ReLU experts on latent rows, and SwiGLU's on latent rows too; squared-ReLU experts on hidden rows are refused
-// nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
+// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones but squared-ReLU
+// ones in MXFP4 on 8-bit inputs (NemoChonk's, whose expert cache leaves the CPU part of its misses), both projections
+// so; squared-ReLU experts on hidden rows are refused nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
 // path, exact (which names no processor) and no option are not refused for it.  An MTP layer's MoE is the drafter's: it
 // refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
 // none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
@@ -3635,7 +3635,19 @@ void experts_without_cpu_path() {
   using M = ::flyx::test::LatentExperts;
   const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
   M model;
-  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");
+  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts in float32");
+  {
+    M mx;
+    const flyx_moe_block& e = mx.blocks[M::kMoe].moe;
+    for (const int w : {e.gate_up, e.down}) {
+      require(!cpu_path_refusal(mx.desc).empty(), "one of the two projections in MXFP4 on 8-bit inputs: refused");
+      mx.views[size_t(w)].dtype = FLYX_DT_GGML_MXFP4;
+      mx.weights[size_t(w)].activations = FLYX_ACT_Q8;
+    }
+    require(cpu_path_refusal(mx.desc).empty() && latent_experts(mx.desc), "both in MXFP4 on 8-bit inputs: taken");
+    mx.weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
+    require(cpu_path_refusal(mx.desc) == at + "(latent experts)", "MXFP4 on other inputs: refused");
+  }
   {
     M wide;  // its latent layer dense: the squared-ReLU experts on hidden rows alone
     wide.blocks[M::kMoe] = wide.blocks[M::kSwiglu];
@@ -5874,6 +5886,14 @@ void env_aliases() {
     o.expert_hybrid = want ? 0 : 1;
     std::string err;
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
+  }
+  // expert_cache_cpu_share: thousandths.
+  for (const auto& [text, want] : {std::pair{"expert_cache_cpu_share=0", 0}, std::pair{"expert_cache_cpu_share=1000", 1000},
+                                   std::pair{"expert_cache_cpu_share=1001", -1},
+                                   std::pair{"expert_cache_cpu_share=-1", -1}}) {
+    BackendOptions o;
+    std::string err;
+    require(parse_options(text, &o, &err) == (want >= 0) && (want < 0 || o.expert_cache_cpu_share == want), text);
   }
   // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
   // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).

@@ -3947,10 +3947,11 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
-template <bool MINS>
+template <bool MINS, bool RELU2>
 __global__ void __launch_bounds__(256)
     k_hybrid_stage_q8_late(const HybridVisit* __restrict__ visit, const float* __restrict__ x, int ldx, int K,
-                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d, float* __restrict__ q8_s) {
+                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d, float* __restrict__ q8_s,
+                           float limit) {
   const HybridVisit& v = *visit;
   const int q = int(blockIdx.x);
   if (!v.late || q >= v.count) return;
@@ -3966,6 +3967,8 @@ __global__ void __launch_bounds__(256)
       const float* src = x + row_at + size_t(grp) * 32 + 4 * sub;
       if (aligned4) val = *reinterpret_cast<const float4*>(src);
       else val = make_float4(src[0], src[1], src[2], src[3]);
+      if constexpr (RELU2)
+        val = make_float4(relu2(val.x, limit), relu2(val.y, limit), relu2(val.z, limit), relu2(val.w, limit));
     }
     float m = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
 #pragma unroll
@@ -3990,12 +3993,12 @@ __global__ void __launch_bounds__(256)
 }
 
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
-                          int pairs, cudaStream_t st, bool mins) {
+                          int pairs, cudaStream_t st, bool mins, bool gateless, float act_limit) {
   if (pairs <= 0) return;
-  if (mins && sc.q8_s)
-    k_hybrid_stage_q8_late<true><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sc.q8_s);
-  else
-    k_hybrid_stage_q8_late<false><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, nullptr);
+  const bool sums = mins && sc.q8_s;
+  const auto kernel = gateless ? (sums ? k_hybrid_stage_q8_late<true, true> : k_hybrid_stage_q8_late<false, true>)
+                               : (sums ? k_hybrid_stage_q8_late<true, false> : k_hybrid_stage_q8_late<false, false>);
+  kernel<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sums ? sc.q8_s : nullptr, act_limit);
 }
 
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
