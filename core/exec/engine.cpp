@@ -1510,7 +1510,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
       incoming->pages.device_bytes += mapped;
     } else {
       incoming->pages.ram_bytes += mapped;
-      if (layout.host_pageable.empty() || !layout.host_pageable[obj.id]) incoming->pages.pinned_bytes += mapped;
+      if (!plan::host_copy_pageable(layout, size_t(obj.id))) incoming->pages.pinned_bytes += mapped;
     }
   }
   return {};

@@ -195,8 +195,7 @@ bool decode_weight_pageable(const UnifiedPlan& d, const RuntimeStateSnapshot& st
   const size_t id = size_t(o.id);
   const uint64_t k = object_key_of(o);
   if (o.id < 0 || st.session_resident_keys.count(k) != 0) return false;
-  return st.pageable_weight(k) || (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
-                                                            : id < wp.host_pageable.size() && wp.host_pageable[id]);
+  return st.pageable_weight(k) || host_copy_pageable(wp, id);
 }
 
 // Whether a prompt pass of `rows` rows reads every weight of decode layout `d` where its own layout would put it
@@ -1396,10 +1395,7 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   for (const ResourceObject& o : from.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
-    was[object_key_of(o)] = {resident(from, o),
-                             id < from.walk_plan.host_tier.size() &&
-                                 from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE),
-                             cpu_mlp_bytes(from, o) > 0};
+    was[object_key_of(o)] = {resident(from, o), host_copy_pageable(from.walk_plan, id), cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
   uint64_t added = 0, evicted = 0, laid_out = 0;

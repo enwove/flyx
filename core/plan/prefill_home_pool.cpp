@@ -193,7 +193,7 @@ std::optional<HomePool::Sparing> HomePool::cheapest_eviction(const ResourceManif
   int trials = 0;
   for (size_t i = 0; i < order.size() && trials < kTrials; ++i) {
     const size_t id = order[i];
-    const bool pageable = id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
+    const bool pageable = host_copy_pageable(wp, id);
     wp.keep[id] = Keep::streamed;
     if (id < wp.ownership.size()) wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
     if (id < wp.host_tier.size()) wp.host_tier[id] = int8_t(pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED);
