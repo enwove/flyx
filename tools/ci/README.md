@@ -7,7 +7,7 @@ test of it. The GPU suite runs on a maintainer's machine (`tools/ci/gpu.sh`, bel
 |---|---|---|---|
 | [`ci.yml`](../../.github/workflows/ci.yml) | `cpu` | every pull request, every push to `main` | `tools/ci/cpu.sh`: the `cpu` preset's build and every test (`ctest --preset cpu`), the static checks |
 | [`cuda-compile.yml`](../../.github/workflows/cuda-compile.yml) | `cuda-compile` | a pull request that changes what the CUDA build compiles or how (its `paths`: `backends/cuda`, `ops`, `bench/microbench`, `tests/backends/cuda`, `core/interfaces`, `include`, `tools/codegen`, CMake files) | `tools/ci/cuda-compile.sh`: the `dev` preset with CUDA 13.5's `nvcc` from PyPI, `FLYX_CUDA_ARCHS=120-real`, compiled, nothing run |
-| [`nightly.yml`](../../.github/workflows/nightly.yml) | `cuda-compile`, `windows-cpu` | every night (18:17 UTC) on `main`; by hand (Actions, Nightly, Run workflow) | the CUDA build with `dev`; on Windows the `cpu-windows` build, its quick tier, then the rest |
+| [`nightly.yml`](../../.github/workflows/nightly.yml) | `cuda-compile`, `windows-cpu` | every night (18:17 UTC) on `main`; by hand (Actions, Nightly, Run workflow) | the CUDA build with `dev`; on Windows the full `cpu-windows` build and suite with quick tier timings from the same report |
 | [`release-smoke.yml`](../../.github/workflows/release-smoke.yml) | `checksums`, `linux`, `windows` | a release published; by hand with its tag | the release's assets as people download them, on machines without a GPU (below) |
 
 A pull request's `cuda-compile` check appears only when it touches its paths; the nightly `cuda-compile` compiles
@@ -28,19 +28,27 @@ another architecture's `#if`: only the release package's build (`80`, `89`, `90`
 
 ## Caches
 
-The hosted workflows compile through ccache (`CMakeLists.txt` picks it up when installed, `nvcc`'s compiles too)
-and keep its directory per commit: `ccache-<os>-<commit>` for the CPU jobs, `ccache-cuda-<os>-<commit>` for the CUDA one.
-A run restores the newest cache saved under its prefix (its pull request's last push, else `main`'s last run:
-the nightly's for the CUDA build) and compiles only what changed. The CUDA job has ccache tell
-compilers apart by their bytes (`CCACHE_COMPILERCHECK=content`): by default
-it goes by a compiler file's time, and pip installs `nvcc` anew on every run. A run on `main` is never cancelled
-once it has started; a pull request's newer push cancels its older run.
+The Ubuntu jobs restore ccache by commit, falling back to the latest snapshot for that build. CPU and CUDA
+use separate prefixes (`ccache-<os>-` and `ccache-cuda-<os>-`). The CUDA job identifies compilers by their bytes
+(`CCACHE_COMPILERCHECK=content`) because installing `nvcc` from PyPI gives it a new timestamp on every run.
 
-The tests' fixtures (`tests/e2e/make_tiny.py`) are made again only when what they are made from changed (the Python
-reference, the converter, the chat templates, the versions of the packages that build them): their digest
-(`python tests/e2e/make_tiny.py --digest --group core`) and stamp in the assets directory (`.inputs-core`). The `cpu`
-job caches the assets as `fixtures-core-<os>-<core digest>`. A stamp, not the cache's name, decides on every run what
-is made again, so a cache made from other inputs is made over, never trusted.
+A pull request can read [caches on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
+A cache it writes is private to that pull request and counts towards the repository's storage limit. To keep
+the shared caches available, only `main` publishes Ubuntu pip downloads and refreshes compiler snapshots
+(on push for CPU, nightly for CUDA). A pull request starting without a compiler snapshot saves one for later
+pushes. A new push cancels a pull request's previous run. A running job on `main` finishes.
+
+The Ubuntu and Windows CPU jobs share [one fixture cache action](../../.github/actions/cache-test-fixtures/action.yml).
+It caches two directories under [the build's assets directory](../../docs/testing.md#2-tiers-labels-and-presets)
+independently on each OS.
+
+- `core/` uses the digest from `python tests/e2e/make_tiny.py --digest --group core` plus the GGUF generator
+  sources and package pins. A change to the GGUF scripts can reuse the same tiny models.
+- `nemochonk/` uses `python tests/e2e/make_nemochonk.py --digest`, the same digest as `nemochonk.stamp`.
+
+CTest still runs the setup tests. Each generator checks its stamps and expected files before reusing any output.
+Keep new independent fixtures in their own subdirectory. Only cache a directory if its generator can validate
+restored files and rebuilding them is expensive.
 
 ## Release smoke test
 
