@@ -13,10 +13,10 @@ RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t 
                             const std::function<int()>& launch) {
   const auto& api = *engine.api();
   const auto captures = [&] {
-    uint64_t made = 0;
-    if (api.graph_captures)
-      for (size_t i = 0; i < n; ++i) made += api.graph_captures(seqs[i]);
-    return made;
+    uint64_t attempts = 0;
+    if (api.graph_capture_attempts)
+      for (size_t i = 0; i < n; ++i) attempts += api.graph_capture_attempts(seqs[i]);
+    return attempts;
   };
   RoundLaunch out;
   const uint64_t before = captures();

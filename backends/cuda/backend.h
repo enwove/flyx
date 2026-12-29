@@ -1969,6 +1969,7 @@ struct flyx_seq {
   unsigned long long graph_retry = 0;  // no capture before this seq_no: the last one found no room
   bool graph_short = false;            // a round ran without its graph for want of room (said once, verbose)
   flyx_graph_stats graph_stats{};      // its rounds from a graph and without, its captures, its graphs' parameters
+  uint64_t graph_capture_attempts = 0;  // includes graphs that did not fit or failed to instantiate
 
   // Option profile=1: rounds run without graphs and every node is timed.
   struct Prof {

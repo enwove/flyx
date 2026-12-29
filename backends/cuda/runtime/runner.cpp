@@ -927,6 +927,7 @@ bool prewarm_round_graph(flyx_seq* s) {
       Captured c;
       GraphSize size{};
       const bool use_cond = r.device_stops;
+      ++s->graph_capture_attempts;
       if (!capture_whole_round(p, s, r, use_cond, &c.graph, &size)) continue;
       plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either,
                    size.extra_graph_segs, size.extra_fork_segs, size.forks);
@@ -1111,6 +1112,7 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         GraphSize size{};
         std::vector<CapturedSegment> captured_segs;
         Captured c;
+        ++s->graph_capture_attempts;
         if (!(segmented ? capture_segmented_round(s, r, plan_segs, &captured_segs, &size)
                         : capture_whole_round(p, s, r, use_cond, &c.graph, &size))) {
           failed = true;

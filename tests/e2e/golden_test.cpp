@@ -4080,8 +4080,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
               std::string("graph memory, ") + c.what + ": rounds of two sessions batched");
       for (auto& s : kept) {
         const flyx_graph_stats st = graph_stats(e.get(), *s);
-        check(e->api()->graph_captures && e->api()->graph_captures(s->seq()) == st.captured,
-              std::string("graph memory, ") + c.what + ": launch counter agrees with full graph statistics");
+        check(e->api()->graph_capture_attempts && e->api()->graph_capture_attempts(s->seq()) >= st.captured,
+              std::string("graph memory, ") + c.what + ": the clock sees at least every graph kept");
         t.held += int64_t(st.held);
         t.room += int64_t(st.room);
         t.from_graph += int64_t(st.from_graph);
@@ -4181,6 +4181,12 @@ void graph_after_batch(const std::string& model, const std::string& backend, con
     from.push_back(graph_stats(e.get(), a).from_graph);
   }
   const flyx_graph_stats after = graph_stats(e.get(), a);
+  // The first round alone tries to capture its own graph. Even when the recent batch graphs leave it no room,
+  // the capture held up the host. A retry that fits is a separate attempt.
+  const uint64_t attempts = e->api()->graph_capture_attempts ? e->api()->graph_capture_attempts(a.seq()) : 0;
+  check(attempts >= after.captured + (after.without_graph > before.without_graph ? 1u : 0u),
+        "graph after batches: " + std::to_string(attempts) + " capture attempts for " +
+            std::to_string(after.captured) + " graphs kept");
   const uint64_t last = ok ? from.back() - from[size_t(kAlone - 21)] : 0;  // of its last 20 rounds alone
   check(ok && before.from_graph >= 16 && last == 20 && after.held <= after.room,
         "graph after batches: of 48 batched rounds " + std::to_string(before.from_graph) +
@@ -4284,6 +4290,9 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       ran = false;
       why = std::string("graph_stats: ") + api->last_error();
     }
+    if (ran)
+      check(api->graph_capture_attempts && api->graph_capture_attempts(s.seq()) == st.captured,
+            "round graphs: one capture attempt per graph when every plan fits");
   }
   const uint64_t new_captured = st.captured - st_before.captured;
   flyx_seq_size counted{}, run{};

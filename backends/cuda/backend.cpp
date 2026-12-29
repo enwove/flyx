@@ -665,7 +665,7 @@ void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
   }
 }
 
-static uint64_t graph_captures(const flyx_seq* s) { return s->graph_stats.captured; }
+static uint64_t graph_capture_attempts(const flyx_seq* s) { return s->graph_capture_attempts; }
 
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
@@ -702,7 +702,7 @@ const flyx_backend_api kApi = {
     expert_cache_layers,
     read_logprobs,        // ABI 145: runtime/runner.cpp
     score_head,           // ABI 145: runtime/runner.cpp
-    graph_captures,
+    graph_capture_attempts,
 };
 
 }  // namespace flyx::cuda

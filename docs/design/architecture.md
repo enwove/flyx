@@ -366,7 +366,7 @@ its blocks carve at their widest, and the engine writes them into the manifest's
 (`core/exec/step_workspaces.h`); the models no longer estimate them. `flyx_res_step` loses `workspace_carry_bytes`, and
 a decode round's steps state none: a round runs in its sequence's own row buffers, which `seq_size` counts.
 
-ABI 160 adds `graph_captures`. The device clock reads this counter before and after a launch to exclude capture time. CUDA returns the sequence's own and shared capture count without recalculating its graph memory budget. CPU reference leaves the callback null.
+ABI 160 adds `graph_capture_attempts`. The device clock reads this counter before and after a launch to exclude capture time even when a graph does not fit. CUDA counts attempts for the sequence's own and shared graphs without recalculating its graph memory budget. The CPU reference leaves the callback null.
 
 ## 6. Core Invariants
 

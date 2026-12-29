@@ -4580,7 +4580,7 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_cache_layers
     read_logprobs,
     score_head,
-    nullptr,  // graph_captures: no graphs
+    nullptr,  // graph_capture_attempts: no graphs
 };
 
 }  // namespace
