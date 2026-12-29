@@ -1989,8 +1989,9 @@ struct TimedDevice {
   static inline std::atomic<double> now_ms{0.0};
   static inline thread_local bool schedules = false;  // this thread is the scheduler's, known by its first prompt pass
   const flyx_backend_api* cpu = nullptr;
-  double launch_ms = 0.0;  // the host's part of a launch of rounds, beside the device
-  int capture_every = 0;   // of these launches one captures a graph (0: none), kCaptureMs before the round begins
+  double launch_ms = 0.0;    // the host's part of a launch of rounds, beside the device
+  bool synchronous = false;  // a batch runs to completion in the launch
+  int capture_every = 0;     // of these launches one captures a graph (0: none), kCaptureMs before the round begins
   int launches = 0;
   uint64_t captured = 0;
   double free_at = 0.0;
@@ -1998,6 +1999,7 @@ struct TimedDevice {
   std::unordered_map<flyx_seq*, double> idle_at;           // when all the sequence launched is over
   std::shared_future<void> pass_waits;  // the next prompt pass, for the test to have sent its requests
   static void passes(double ms) { now_ms = now_ms + ms; }
+  static double device_time() { return now_ms; }
   static double read_clock() {
     if (schedules) passes(kStepMs);
     return now_ms;
@@ -2035,7 +2037,10 @@ flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
     const double began = timed_device.launch_began();
     const int rc = timed_device.cpu->launch_batch(p, s, g, n);
     for (int32_t i = 0; rc == 0 && i < n; ++i) timed_device.launched(s[i], began, i ? 0.0 : TimedDevice::kRoundMs, true);
-    TimedDevice::passes(timed_device.launch_ms);
+    if (timed_device.synchronous && rc == 0)
+      TimedDevice::now_ms = timed_device.free_at;
+    else
+      TimedDevice::passes(timed_device.launch_ms);
     return rc;
   };
   mock.graph_captures = [](const flyx_seq*) { return timed_device.captured; };
@@ -2154,13 +2159,16 @@ void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, Sch
   eo.speculative = false;
   eo.lookup = false;
   so.max_sessions = 2;
-  struct Launches { int sessions; double ms; int capture_every; };
-  for (const Launches& l : {Launches{1, 2.0, 0}, Launches{2, 2.0, 0}, Launches{1, 0.0, 32}, Launches{2, 0.0, 32}}) {
+  struct Launches { int sessions; double ms; int capture_every; bool synchronous = false; };
+  for (const Launches& l : {Launches{1, 2.0, 0}, Launches{2, 2.0, 0}, Launches{1, 0.0, 32}, Launches{2, 0.0, 32},
+                            Launches{2, 0.0, 0, true}}) {
     const auto mock = on_timed_device(cpu);
     timed_device.launch_ms = l.ms;
+    timed_device.synchronous = l.synchronous;
     timed_device.capture_every = l.capture_every;
     flyx_test_delegate(&mock);
-    const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
+    // With synchronous batches no round hides the host's work between calls. Set that work to zero.
+    const os::ScopedNowMsForTest clock(l.synchronous ? TimedDevice::device_time : TimedDevice::read_clock);
     {
       Scheduler sched(model, eo, so);
       if (!sched.ok(&err)) return check(false, "beside launches: " + err);
@@ -2179,7 +2187,8 @@ void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, Sch
       check(captures == (l.capture_every ? 9.0 : 0.0) && told.read >= decoded - 2 && told.read <= decoded &&
                 told.timed >= warm - 2 - 2 * captures * l.sessions &&
                 told.timed <= warm - std::max(0.0, captures - 1) * l.sessions && as_the_device_ran(told),
-            "beside launches of " + std::to_string(l.ms) + " ms, " + std::to_string(timed_device.captured) +
+            (l.synchronous ? "synchronous launches, " : "beside launches of " + std::to_string(l.ms) + " ms, ") +
+                std::to_string(timed_device.captured) +
                 " capturing, " + std::to_string(l.sessions) + " decoding: " + told.text());
     }
     flyx_test_delegate(nullptr);

@@ -9,8 +9,9 @@
 
 namespace flyx {
 
-RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, size_t n,
+RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t n,
                             const std::function<int()>& launch) {
+  const auto& api = *engine.api();
   const auto captures = [&] {
     uint64_t made = 0;
     if (api.graph_captures)
@@ -21,9 +22,12 @@ RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, 
   const uint64_t before = captures();
   const double called_at = os::now_ms();
   out.rc = launch();
-  const double took_ms = os::now_ms() - called_at;
+  const double returned_at = os::now_ms();
+  if (out.rc != 0) return out;
   out.captured = captures() != before;
-  out.paced_ms = out.captured ? 0.0 : took_ms;
+  // A backend can run the whole round in the call. A graph capture holds the host before the round runs.
+  out.job = engine.device_clock().launched(out.captured ? returned_at : called_at, returned_at);
+  out.paced_ms = out.captured ? 0.0 : returned_at - called_at;
   return out;
 }
 

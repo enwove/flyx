@@ -1231,14 +1231,11 @@ bool Scheduler::launch_rounds() {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
       const uint64_t epoch_before = engine_->plan_allocator().epoch();
-      exec::DeviceClock::Job job;  // the last launch's
       const auto launch = [&](size_t first, size_t count) {
-        last_launch = launch_round_of(*api, batch_seqs_.data() + first, count, [&] {
+        last_launch = launch_round_of(*engine_, batch_seqs_.data() + first, count, [&] {
           return api->launch_batch(batch_plans_.data() + first, batch_seqs_.data() + first, batch_gens_.data() + first,
                                    static_cast<int32_t>(count));
         });
-        const double now = os::now_ms();
-        if (last_launch.rc == 0) job = engine_->device_clock().launched(now, now);
         return last_launch.rc == 0;
       };
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
@@ -1260,7 +1257,7 @@ bool Scheduler::launch_rounds() {
             return true;
           },
           [&] { return launch(0, n); }, [&](size_t i) { return launch(i, 1); },
-          [&](size_t i) { gen_at(i)->launched(batch_nr_[i], job, last_launch.paced_ms); },
+          [&](size_t i) { gen_at(i)->launched(batch_nr_[i], last_launch); },
           [&](size_t i) {
             gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch.rc));
           });

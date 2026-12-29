@@ -246,7 +246,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     }
     went.epoch = e_->generation_epoch();
     flyx_seq* const seq = s_->seq();
-    call = launch_round_of(*api_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
+    call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
   if (call.rc != 0) return refused("launch", call.rc);
   // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
@@ -275,8 +275,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   }
   decide_anew();
   result_.rounds_behind += in_flight_ > 0;
-  const double launched_at = os::now_ms();
-  went.job = e_->device_clock().launched(call.captured ? launched_at : launching, launched_at);
+  went.job = call.job;
   if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, went.job, call.paced_ms);
   launched_[in_flight_++] = went;
   result_.adaptive_rounds += params.stop_policy != nullptr;  // as launched(): the adaptive plan's rounds

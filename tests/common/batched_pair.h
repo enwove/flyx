@@ -62,6 +62,7 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b, int* b
       if (!b.done()) b.advance(true);
       continue;
     }
+    RoundLaunch call;
     {
       // An OFF session may have prefilled last, and the second member's publication may have evicted the first's: every
       // member's decode home is active before the launch, under one lock, as in Scheduler::launch_rounds.
@@ -73,16 +74,15 @@ inline int run_batched_pair(Engine& engine, Generation& a, Generation& b, int* b
           !engine.plan_allocator().has_active_decode_session(ready[0]->session()->plan_session_id()) &&
           !ready[0]->ensure_decode_home(&err))
         throw std::runtime_error("batch publish: " + err);
-      if (engine.api()->launch_batch(plans, seqs, gens, n) != 0)
+      call = launch_round_of(engine, seqs, n, [&] { return engine.api()->launch_batch(plans, seqs, gens, n); });
+      if (call.rc != 0)
         throw std::runtime_error(std::string("launch_batch: ") + engine.api()->last_error());
     }
     if (n == 2) {
       ++paired;
       if (behind) *behind += ready[0]->in_flight() > 0 && ready[1]->in_flight() > 0;
     }
-    const double now = os::now_ms();
-    const exec::DeviceClock::Job job = engine.device_clock().launched(now, now);
-    for (int32_t i = 0; i < n; ++i) ready[i]->launched(rounds[i], job, 0.0);
+    for (int32_t i = 0; i < n; ++i) ready[i]->launched(rounds[i], call);
   }
   if (a.failed() || b.failed()) throw std::runtime_error("batched generation: " + (a.failed() ? a.error() : b.error()));
   return paired;

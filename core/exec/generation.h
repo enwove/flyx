@@ -220,10 +220,11 @@ inline constexpr const char* kZeroThinkingBudget = "a thinking budget is at leas
 // The backend's launch of a round of `seqs`, by `launch`.
 struct RoundLaunch {
   int rc = 0;
+  exec::DeviceClock::Job job;  // shared by every member of a successful launch
   bool captured = false;  // a graph of the round: the host was held while the device may have run out of work
   double paced_ms = 0.0;  // what it took keeping pace with the device: none of a capture
 };
-RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, size_t n,
+RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t n,
                             const std::function<int()>& launch);
 
 class Generation {
@@ -321,10 +322,10 @@ class Generation {
   // Follow with commit_round() for the selected candidate before launching (room: its plan::ScheduledRound's).
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
-  void launched(const NextRound& r, const exec::DeviceClock::Job& job, double paced_ms) {
-    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, job, paced_ms);
+  void launched(const NextRound& r, const RoundLaunch& call) {
+    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, call.job, call.paced_ms);
     result_.rounds_behind += in_flight_ > 0;
-    launched_[in_flight_++] = {r.round, job};  // the time between reads is the batch's
+    launched_[in_flight_++] = {r.round, call.job};  // the time between reads is the batch's
     decide_anew();
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
