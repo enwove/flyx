@@ -31,11 +31,12 @@ class DeviceClock {
     std::lock_guard<std::mutex> lock(mu_);
     return {.place = ++launched_, .launched_ms = launched_ms, .watched_ms = now_ms};
   }
-  // The host spent `ms` just now on the launch of a round behind `job`, which keeps pace with the device: watched for
-  // that long too, since it was last watched or the job before it was found done.
-  void kept_pace(Job* job, double ms) {
+  // A launch immediately behind this job can account for time the host spent keeping pace with it.
+  // An intervening prompt pass or another session's round could have held up the launch instead.
+  void kept_pace(Job* job, const Job& behind, double ms) {
+    if (behind.place != job->place + 1) return;
     std::lock_guard<std::mutex> lock(mu_);
-    job->watched_ms = std::max(job->watched_ms, found_ms_) + ms;
+    job->watched_ms = std::min(behind.watched_ms, std::max(job->watched_ms, found_ms_) + ms);
   }
   // `job` is found done now by a host that turned to it at `asked_ms`, waiting from then on where it had to: the time
   // it took, if that is known.  Of jobs launched together the first found done has their time.

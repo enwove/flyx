@@ -86,10 +86,20 @@ void test_launch_keeps_pace() {
   for (double now = 4.0; known && now < 40.0; now += 4.0) {
     ahead = behind;
     behind = clock.launched(now, now + 2.0);
-    clock.kept_pace(&ahead, 2.0);
+    clock.kept_pace(&ahead, behind, 2.0);
     known = took(clock, ahead, now + 2.1, now + 4.0, 4.0);
   }
   check(known, "a launch of half a round behind each: known");
+
+  // The host launches a pass between this session's rounds. Its second launch waits for both jobs.
+  ahead = clock.launched(50.0, 50.5);
+  const Job pass = clock.launched(51.0, 52.0);
+  behind = clock.launched(62.0, 62.0);
+  clock.kept_pace(&ahead, behind, 10.0);
+  check(untold(clock, ahead, 62.0, 62.0) && untold(clock, pass, 62.1, 62.1),
+        "a launch behind a pass cannot credit its wait to the round before the pass");
+  behind.watched_ms = 65.9;
+  check(took(clock, behind, 66.0, 66.0, 3.9), "a later observation can time the following round");
 }
 
 void test_launched_together() {

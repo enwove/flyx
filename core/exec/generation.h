@@ -322,7 +322,7 @@ class Generation {
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r, const exec::DeviceClock::Job& job, double paced_ms) {
-    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, paced_ms);
+    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, job, paced_ms);
     result_.rounds_behind += in_flight_ > 0;
     launched_[in_flight_++] = {r.round, job};  // the time between reads is the batch's
     decide_anew();

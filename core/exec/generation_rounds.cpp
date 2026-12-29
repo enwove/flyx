@@ -277,7 +277,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   result_.rounds_behind += in_flight_ > 0;
   const double launched_at = os::now_ms();
   went.job = e_->device_clock().launched(call.captured ? launched_at : launching, launched_at);
-  if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, call.paced_ms);
+  if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, went.job, call.paced_ms);
   launched_[in_flight_++] = went;
   result_.adaptive_rounds += params.stop_policy != nullptr;  // as launched(): the adaptive plan's rounds
   return true;

@@ -372,7 +372,8 @@ planner (`UnifiedPlanner::round_read`), with its own time on the device where th
 the end of the job launched before it where that is later, to its own end (`exec::DeviceClock`, one for the engine, told
 of the prompts' passes too, so that a round beside one is not given its time). The host finds a job done late where
 something held it since it last watched the device: a prompt planned or launched, a layout published, a request admitted,
-a graph captured. The launch of a round keeps pace with the device and holds nothing (`DeviceClock::kept_pace`).
+a graph captured. Only a launch immediately behind the round in device order counts as watching that round
+(`DeviceClock::kept_pace`). A launch after an intervening pass can spend time waiting for the pass too.
 A round for which that doubt, about its start and its end, is more than half of its time, or behind a job not found done,
 is not timed; it counts for what decoding does, and neither pays for a trial nor ends one. The planner keeps for each
 prepared layout the rounds timed in it, by the sessions then decoding and by the kind of round (`plan::TimedKind`: one of
