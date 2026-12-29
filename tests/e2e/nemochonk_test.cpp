@@ -16,10 +16,10 @@
 //                  (pass_rule);
 //   test_alone     CUDA: tokens each alone in a sequence, from a plain round and from a pass, within 0.04 of the CUDA
 //                  copy (the MXFP4 set's: half or more of them);
-//   test_greedy    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
+//   test_decode    every case's tokens (every set's: the cases are those every engine copy decodes alike); with its
 //                  penalties, theirs; CUDA's on the MXFP4 set may part from them where cpu_ref, given CUDA's own
 //                  tokens, puts every one of them near its best, printed;
-//   test_mtp       the MTP's drafts and accepted counts the set's engine copy's, round by round (CUDA's: most of its
+//                  the MTP's drafts and accepted counts the set's engine copy's, round by round (CUDA's: most of its
 //                  drafts, their margins near the copy's: mtp_rule); the oracle's accepted counts; gate 4: the MTP's
 //                  tokens are plain decoding's, greedy, sampled (three seeds) and after reuse; after reuse its rounds
 //                  are bit for bit a fresh session's (CUDA's after a rewind: a session's that stopped there); two
@@ -576,30 +576,6 @@ void check_greedy(Engine* cpu, double near, const std::vector<int32_t>& prompt, 
   check(furthest <= near, what + ": the case's, or each near cpu_ref's best");
 }
 
-void test_greedy(const FileSet& set, const std::string& backend, bool fused) {
-  auto plain = load(set, options(set, backend, fused, Mode::kPlain));
-  const auto cpu =
-      backend == "cuda" && steps(set) ? load(set, options(set, "cpu_ref", true, Mode::kPlain)) : nullptr;
-  const double near = 2 * typical_move(set);  // each of two tokens' logits as far as a typical row's move
-  int k = 0;
-  for (const Json& c : set.golden->at("cases")) {
-    const auto prompt = ints(c.at("prompt")), want = ints(c.at("tokens"));
-    const std::string what =
-        set.label() + " case " + std::to_string(k++) + " (" + std::to_string(prompt.size()) + " tokens)";
-    check_greedy(cpu.get(), near, prompt, {}, fresh(plain.get(), prompt, int(want.size())).tokens, want,
-                 what + ": greedy tokens");
-    const Json& pen = c.at("penalty");
-    if (pen.is_null()) continue;
-    SamplingParams sp;
-    sp.presence_penalty = pen.at("presence").get<float>();
-    sp.frequency_penalty = pen.at("frequency").get<float>();
-    check_greedy(cpu.get(), near, prompt, sp, fresh(plain.get(), prompt, int(want.size()), sp).tokens,
-                 ints(pen.at("tokens")),
-                 what + ": greedy tokens with penalties" +
-                     (pen.at("differs").get<bool>() ? " (not those without)" : ""));
-  }
-}
-
 // ---- MTP
 
 bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std::vector<Session*>& sessions,
@@ -732,8 +708,11 @@ void compare_rounds(const std::vector<flyx_round_result>& trace, const Json& rou
   }
 }
 
-void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
+void test_decode(const FileSet& set, const std::string& backend, bool fused) {
   auto plain = load(set, options(set, backend, fused, Mode::kPlain));
+  const auto cpu =
+      backend == "cuda" && steps(set) ? load(set, options(set, "cpu_ref", true, Mode::kPlain)) : nullptr;
+  const double near = 2 * typical_move(set);  // each of two tokens' logits as far as a typical row's move
   auto mtp = load(set, options(set, backend, fused, Mode::kMtp));
   check(std::string(mtp->drafter()) == "mtp" && mtp->width() == 3, set.label() + ": the MTP drafts 3 a round");
   const bool exact = backend != "cuda";
@@ -752,8 +731,20 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
   for (const Json& c : set.golden->at("cases")) {
     const auto prompt = ints(c.at("prompt")), theirs = ints(c.at("tokens"));
     const int N = int(theirs.size()), P = int(prompt.size()), V = plain->model().desc().vocab;
-    const std::string what = set.label() + " case " + std::to_string(k++);
-    const auto want = fresh(plain.get(), prompt, N).tokens;  // plain decoding's (test_greedy holds them to the case's)
+    const std::string what = set.label() + " case " + std::to_string(k++) + " (" + std::to_string(P) + " tokens)";
+    // Check the plain session against the golden, compare the MTP to its actual tokens, then rewind both sessions.
+    Session p(plain.get());
+    init(p);
+    const auto want = gen(p, prompt, N).tokens;
+    check_greedy(cpu.get(), near, prompt, {}, want, theirs, what + ": greedy tokens");
+    if (const Json& pen = c.at("penalty"); !pen.is_null()) {
+      SamplingParams sp;
+      sp.presence_penalty = pen.at("presence").get<float>();
+      sp.frequency_penalty = pen.at("frequency").get<float>();
+      check_greedy(cpu.get(), near, prompt, sp, fresh(plain.get(), prompt, N, sp).tokens, ints(pen.at("tokens")),
+                   what + ": greedy tokens with penalties" +
+                       (pen.at("differs").get<bool>() ? " (not those without)" : ""));
+    }
     // What follows takes plain decoding's tokens by position (the oracle writes N of them past the prompt): a request
     // that gave fewer (one refused) fails the case here.
     check(int(want.size()) == N, what + ": plain decoding's " + std::to_string(N) + " tokens");
@@ -815,9 +806,6 @@ void test_mtp(const FileSet& set, const std::string& backend, bool fused) {
     // reuse, and a fresh session's rounds, bit for bit: from a checkpoint at a prefill chunk's end the passes are the
     // fresh session's.  Rewound, CUDA has from rounds what a fresh session takes from passes, which round otherwise:
     // its rounds are those of a session that had decoded no further than `upto`.
-    Session p(plain.get());
-    init(p);
-    gen(p, prompt, N);
     for (int back : {2, 8}) {
       auto upto = prompt;
       upto.insert(upto.end(), want.begin(), want.end() - back);
@@ -973,7 +961,7 @@ void test_state(const FileSet& set, const std::string& backend, bool fused) {
   const Json& c = long_case(set);
   const auto prompt = ints(c.at("prompt"));
   const int N = int(c.at("tokens").size()), V = plain->model().desc().vocab;
-  const auto want = fresh(plain.get(), prompt, N).tokens;  // plain decoding's (test_greedy holds them to the case's)
+  const auto want = fresh(plain.get(), prompt, N).tokens;  // plain decoding's (test_decode holds them to the case's)
   const std::string what = set.label() + " state";
   // What follows reads plain decoding's tokens by position: a request that gave fewer (one refused) ends here.
   check(int(want.size()) == N, what + ": plain decoding's " + std::to_string(N) + " tokens");
@@ -985,35 +973,38 @@ void test_state(const FileSet& set, const std::string& backend, bool fused) {
   // A checkpoint kept mid-prompt (a message boundary), then a prompt that leaves the first one there: restored (from
   // the last boundary of the backend's prefill chunks before it: every position's on cpu_ref), the rest prefilled,
   // decoding as a fresh session does.
-  for (Engine* e : {plain.get(), mtp.get()}) {
-    const std::string who = what + (e == mtp.get() ? " (MTP)" : "");
-    for (const int cut : {32, int(prompt.size()) / 2, int(prompt.size()) - 4}) {
+  for (const int cut : {32, int(prompt.size()) / 2, int(prompt.size()) - 4}) {
+    auto edited = prompt;
+    edited[size_t(cut)] = edited[size_t(cut)] == 100 ? 101 : 100;
+    const auto expected = fresh(plain.get(), edited, N).tokens;
+    for (Engine* e : {plain.get(), mtp.get()}) {
       Session s(e);
       init(s);
       gen(s, prompt, 2, {}, nullptr, {}, {cut});
-      auto edited = prompt;
-      edited[size_t(cut)] = edited[size_t(cut)] == 100 ? 101 : 100;
       const Out o = gen(s, edited, N);
-      check(o.result.usage.reused_tokens == cut / e->prefill_align() * e->prefill_align() &&
-                o.tokens == fresh(plain.get(), edited, N).tokens,
-            who + ": a checkpoint kept at " + std::to_string(cut) + " restored (" +
-                std::to_string(o.result.usage.reused_tokens) + " reused), then decoding as a fresh session");
+      check(o.result.usage.reused_tokens == cut / e->prefill_align() * e->prefill_align() && o.tokens == expected,
+            what + (e == mtp.get() ? " (MTP)" : "") + ": a checkpoint kept at " + std::to_string(cut) +
+                " restored (" + std::to_string(o.result.usage.reused_tokens) +
+                " reused), then decoding as a fresh session");
     }
-    // Continuing from an earlier point of the reply, and an edited last token.
+  }
+  // Continuing from an earlier point of the reply, and an edited last token.
+  auto further = prompt;
+  further.insert(further.end(), want.begin(), want.begin() + N / 2);
+  auto last = prompt;
+  last.back() = (last.back() + 1) % V;
+  const auto edited_reply = fresh(plain.get(), last, N).tokens;
+  for (Engine* e : {plain.get(), mtp.get()}) {
+    const std::string who = what + (e == mtp.get() ? " (MTP)" : "");
     Session r(e);
     init(r);
     gen(r, prompt, N);
-    auto further = prompt;
-    further.insert(further.end(), want.begin(), want.begin() + N / 2);
     const Out f = gen(r, further, N - N / 2);
     check(f.result.usage.reused_tokens > 0 && std::equal(f.tokens.begin(), f.tokens.end(), want.begin() + N / 2) &&
               int(f.tokens.size()) == N - N / 2,
           who + ": continued from inside the reply (" + std::to_string(f.result.usage.reused_tokens) + " of " +
               std::to_string(further.size()) + " reused)");
-    auto last = prompt;
-    last.back() = (last.back() + 1) % V;
-    check(gen(r, last, N).tokens == fresh(plain.get(), last, N).tokens,
-          who + ": an edited last token, as a fresh session");
+    check(gen(r, last, N).tokens == edited_reply, who + ": an edited last token, as a fresh session");
   }
   // Prompts below the indexer's top_k (dense attention), extended past it (sparse): as a fresh session.
   const int top_k = set.golden->at("top_k").get<int>();
@@ -1846,8 +1837,7 @@ int main(int argc, char** argv) {
         test_passes(set, fused);
         test_alone(set, fused);
       }
-      test_greedy(set, backend, fused);
-      test_mtp(set, backend, fused);
+      test_decode(set, backend, fused);
       test_state(set, backend, fused);
       if (backend == "cuda" && fused) test_fusion(set);
     }
