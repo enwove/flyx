@@ -8,9 +8,8 @@
 // constant) proposes `width` drafts as a tree rooted at the anchor:
 //
 //   * a child c of node u (depth(u) = d < depths) has the edge probability q_c, its share of the softmax of the k
-//     candidates' pick scores: greedy, their scores; sampling (TreeSampling), the scores as the kernel holds them
-//     (float) over T plus the target's noise at the child's position (position + 1 + d, coupled_draft_score), so the
-//     node's most probable child is the walk's choice (k_selector_walk) either way;
+//     candidates' pick scores: greedy, their scores; sampling (DraftSampling), couple_drafts' at the child's position
+//     (position + 1 + d), so the node's most probable child is the walk's choice (k_selector_walk) either way;
 //   * its edge is worth tree_edge(log q_c, a[d], b[d]) = log sigmoid(a[d] logit(q_c) + b[d]): the chance the round
 //     accepts the child once it accepted u, as the drafter's verified
 //     rounds taught it depth by depth (flyx_tree_calibration, Platt scaling: core/speculation/tree_calibration.h; no
@@ -43,12 +42,31 @@
 
 namespace flyx::ops {
 
-// The sampling a tree's pick scores are coupled to (sampling: temperature > 0; greedy: 0, the scores themselves).
-struct TreeSampling {
+// The sampling a walk's or a tree's pick scores follow (sampling: temperature > 0; greedy: 0, the scores themselves).
+struct DraftSampling {
   float temperature = 0.f;
   uint64_t seed = 0;
   int64_t position = 0;  // the anchor's (DevParams::position)
+  float top_p = 1.f;
+  int top_k = 0;
 };
+
+// The scores of a position's k candidates (tokens cand [k]), d positions past the anchor's next, made the ones a
+// drafter picks by: the largest is its draft (ops/sampling/sampling.h draft_pick_score).
+inline void couple_drafts(std::vector<float>* scores, const int32_t* cand, const DraftSampling& g, int d) {
+  if (!(g.temperature > 0.f)) return;
+  std::vector<float>& z = *scores;
+  const int k = static_cast<int>(z.size());
+  float top = -std::numeric_limits<float>::infinity();
+  for (const float s : z) top = std::fmax(top, s);
+  for (float& s : z) s = (s - top) / g.temperature;
+  std::vector<uint32_t> mass(z.size());
+  std::vector<float> picks(z.size());
+  for (int c = 0; c < k; ++c) mass[size_t(c)] = draft_mass(z.data(), k, c, g.top_k);
+  for (int c = 0; c < k; ++c)
+    picks[size_t(c)] = draft_pick_score(z.data(), mass.data(), k, c, g.top_p, g.seed, g.position + 1 + d, cand[c]);
+  z = std::move(picks);
+}
 
 // A calibration's slope and bias as a tree reads them: within [FLYX_TREE_SLOPE_MIN, FLYX_TREE_SLOPE_MAX] and
 // +-FLYX_TREE_BIAS_MAX, a NaN the low end (as fminf(fmaxf(v, lo), hi) takes it).
@@ -85,7 +103,7 @@ inline double dflash2_selector_score(double unary, double edge, double softcap =
 // for the calibration to learn from.
 template <class Score>
 void best_first_tree(int width, int depths, int k, int32_t anchor, const int32_t* cand, Score score, int32_t* drafts,
-                     int32_t* parents, const flyx_tree_calibration* calibration = nullptr, TreeSampling sampling = {},
+                     int32_t* parents, const flyx_tree_calibration* calibration = nullptr, DraftSampling sampling = {},
                      double* edge_prob = nullptr) {
   const double none = -std::numeric_limits<double>::infinity();
   // The edges to node n's children (0: the anchor, i + 1: draft i) at edge[n * k + c], their log q at lq[n * k + c].
@@ -96,16 +114,13 @@ void best_first_tree(int width, int depths, int k, int32_t anchor, const int32_t
   for (int n = 0; n < width; ++n) {
     const int d = depth[size_t(n)];
     if (d < depths && value[size_t(n)] != none) {  // node n's children (none at depth `depths`, nor a duplicate's)
-      double m = none;
-      for (int c = 0; c < k; ++c) {
-        const double sc = score(token[size_t(n)], d, c);
-        const int32_t tok = cand[size_t(d) * size_t(k) + size_t(c)];
-        s[size_t(c)] = sampling.temperature > 0.f ? double(coupled_draft_score(float(sc), sampling.temperature,
-                                                                               sampling.seed, sampling.position + 1 + d,
-                                                                               tok))
-                                                  : sc;
-        m = std::max(m, s[size_t(c)]);
+      for (int c = 0; c < k; ++c) s[size_t(c)] = score(token[size_t(n)], d, c);
+      if (sampling.temperature > 0.f) {  // (as the kernel holds them: float)
+        std::vector<float> picks(s.begin(), s.end());
+        couple_drafts(&picks, cand + size_t(d) * size_t(k), sampling, d);
+        s.assign(picks.begin(), picks.end());
       }
+      const double m = *std::max_element(s.begin(), s.end());
       double z = 0;
       for (int c = 0; c < k; ++c) z += std::exp(s[size_t(c)] - m);
       const int at = std::min(d, FLYX_MAX_ROWS - 1);

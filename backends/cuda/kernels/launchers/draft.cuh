@@ -173,8 +173,8 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
                               float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
                               const Launch& L, bool stage = false, bool q8 = false, bool hi_only = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
-// P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
-// at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
+// P->oracle_len > 0.  Each step takes the best score, with G sampling (temperature > 0) of ops::couple_drafts' (the
+// draft's position: P->position + 1 + s).  When prob_out or
 // margin_out is non-null, writes each step's post-selector truncated softmax probability and top-2 score margin
 // (for s < FLYX_MAX_ROWS).  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
 // rank > 0, k <= kWalkPairMax and width <= FLYX_MAX_ROWS, the scores of every step's candidates after each of the step
@@ -192,7 +192,7 @@ constexpr size_t walk_pair_floats(int k) {
 }
 // The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
 // (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
-// best_first_tree; sampling, the coupled scores), candidates at `depths` positions: drafts in chain-first order (the
+// best_first_tree; sampling, ops::couple_drafts' scores), candidates at `depths` positions: drafts in chain-first order (the
 // walk's chain as far as the tree reaches down it, selector_walk's), the round's TreeRows, and when not null each
 // draft's own edge probability (prob_out) and a margin of 0 (margin_out).  The oracle tokens as a chain when
 // P->oracle_len > 0.  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where

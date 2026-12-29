@@ -4,7 +4,7 @@
 // online depth by depth (Platt scaling: PlattScaler) from every verified round of the drafter.
 //
 // q is the draft's own edge probability, its share of the softmax of its parent's candidates' scores (sampling: of
-// their coupled scores, ops::coupled_draft_score), which the round's result gives (flyx_round_result::draft_prob):
+// the scores ops::couple_drafts makes of them), which the round's result gives (flyx_round_result::draft_prob):
 //   * a tree round's drafts each, the drafter's tree rated by a calibration;
 //   * a chain round's draft at each position, its walk's choice there (each node's best candidate: a tree's chain);
 // so a reply that drafts chains only teaches the trees its drafter would draft (where its drafts at a depth are

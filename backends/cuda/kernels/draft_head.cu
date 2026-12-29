@@ -713,10 +713,9 @@ k_draft_combine_cands(const float* add, int ld_add, const float* __restrict__ bi
 }
 
 // One warp per row: the top k of the candidates by exact logit, high to low, the lowest index on ties.
-// When G && P && G->temperature > 0 && k_out == 1, applies coupled Gumbel-Max sampling over the exact scored
-// candidates with the same top_k/top_p/kSampleZMin filters and ops::sample_uniform(G->seed, pos, vid) noise as
-// k_sample (ops/sampling/sampling.h), so probabilistic drafters couple directly to target verification while keeping
-// the same CUDA graph for greedy and sampled requests.
+// When G && P && G->temperature > 0 && k_out == 1, the pick is the best ops::coupled_draft_score of the exact scored
+// candidates that k_sample's own filters keep (top_k, top_p, kSampleZMin: ops/sampling/sampling.h), in the same CUDA
+// graph for greedy and sampled requests.
 // When prob_out or margin_out is non-null, records the top candidate's truncated softmax probability over all scored
 // candidates and its logit margin above the runner-up (in Gumbel-perturbed logit space when sampling).
 // One row (a warp): its outputs idx_out [k_out], val_out [k_out] (may be null), *prob_out and *margin_out (may be
@@ -793,8 +792,7 @@ __device__ __forceinline__ void draft_topk_row(float* row, int k_out, int* __res
       const float z = s_z[c];
       if (!(z > ops::kSampleZMin) || ops::float_key(__float_as_uint(z)) < thr) continue;
       const int vid = cand_i[c];
-      const float u = ops::sample_uniform(G->seed, pos, vid);
-      const float gs = z - __logf(-__logf(u));
+      const float gs = ops::coupled_draft_score(z, G->seed, pos, vid);
       if (score_better(gs, vid, best, bi)) best = gs, bi = vid, bc = c;
     }
 #pragma unroll
@@ -810,8 +808,7 @@ __device__ __forceinline__ void draft_topk_row(float* row, int k_out, int* __res
       for (int c = lane; c < count; c += 32) {
         const float z = s_z[c];
         if (!(z > ops::kSampleZMin) || ops::float_key(__float_as_uint(z)) < thr) continue;
-        const float u = ops::sample_uniform(G->seed, pos, cand_i[c]);
-        const float gs = z - __logf(-__logf(u));
+        const float gs = ops::coupled_draft_score(z, G->seed, pos, cand_i[c]);
         zsum += expf(gs - s1);
         if (c != c1 && gs > s2) s2 = gs;
       }

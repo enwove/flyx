@@ -245,6 +245,29 @@ inline std::vector<int> down_i(const int* p, size_t n) {
   return v;
 }
 
+// What a drafter picks a position's candidates (tokens tok, scores score) by where the reply samples, in float64 and
+// written apart from ops::draft_pick_score: z = (score - best) / T, dropped where it is -cut or less, where top_k
+// others lie above it, or where those above it hold top_p of what is left by then; a dropped one loses `drop`.
+inline Vec draft_oracle(const Vec& score, const std::vector<int>& tok, double T, double top_p, int top_k,
+                        uint64_t noise, int64_t pos, double cut = ops::kDraftDropped,
+                        double drop = ops::kDraftDropped) {
+  const double top = *std::max_element(score.begin(), score.end());
+  Vec mass, pick;
+  for (const double s : score) {
+    const bool out = !((s - top) / T > -cut);
+    const auto above = std::count_if(score.begin(), score.end(), [&](double o) { return o > s; });
+    mass.push_back(out || (top_k > 0 && above >= top_k) ? 0.0 : std::exp((s - top) / T));
+  }
+  for (size_t c = 0; c < score.size(); ++c) {
+    double sum = 0, above = 0;
+    for (size_t j = 0; j < score.size(); ++j) sum += mass[j], above += score[j] > score[c] ? mass[j] : 0.0;
+    const bool kept = mass[c] > 0 && (above == 0 || above < top_p * sum);
+    pick.push_back(ops::kDraftSharpness * (score[c] - top) / T -
+                   std::log(-std::log(double(ops::sample_uniform(noise, pos, tok[c])))) - (kept ? 0.0 : drop));
+  }
+  return pick;
+}
+
 // max |a-b| / max(|b|) for a pair of finite outputs.
 inline double relative_error(const Vec& got, const Vec& want) {
   if (got.size() != want.size()) return std::numeric_limits<double>::infinity();

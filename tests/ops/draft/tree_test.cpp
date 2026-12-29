@@ -66,24 +66,23 @@ Block make_block(int depths, int k, double spread, bool confident, std::mt19937_
   return b;
 }
 
-struct Sampling {
-  float temperature = 0.f;
-  uint64_t seed = 0;
-};
+using Sampling = flyx::ops::DraftSampling;
 
-// Candidate c's pick score at depth d after `prev` (sampling: coupled to the target's noise at its position).
-double pick(const Block& b, int32_t prev, int d, int c, Sampling smp) {
-  const double s = b(prev, d, c);
+// The candidates' pick scores at depth d after `prev` (sampling: couple_drafts').
+std::vector<double> picks(const Block& b, int32_t prev, int d, const Sampling& smp) {
+  std::vector<double> s(size_t(b.k));
+  for (int c = 0; c < b.k; ++c) s[size_t(c)] = b(prev, d, c);
   if (!(smp.temperature > 0.f)) return s;
-  return double(flyx::ops::coupled_draft_score(float(s), smp.temperature, smp.seed, kPosition + 1 + d,
-                                               b.cand[size_t(d) * size_t(b.k) + size_t(c)]));
+  std::vector<float> f(s.begin(), s.end());
+  flyx::ops::couple_drafts(&f, b.cand.data() + size_t(d) * size_t(b.k), smp, d);
+  return {f.begin(), f.end()};
 }
 
 // log q of a node's children (q: each one's share of the softmax of the k pick scores).
 std::vector<double> log_shares(const Block& b, int32_t prev, int d, Sampling smp) {
-  std::vector<double> s(size_t(b.k));
-  double m = kNone, z = 0;
-  for (int c = 0; c < b.k; ++c) m = std::max(m, s[size_t(c)] = pick(b, prev, d, c, smp));
+  std::vector<double> s = picks(b, prev, d, smp);
+  const double m = *std::max_element(s.begin(), s.end());
+  double z = 0;
   for (int c = 0; c < b.k; ++c) z += std::exp(s[size_t(c)] - m);
   for (int c = 0; c < b.k; ++c) s[size_t(c)] = s[size_t(c)] - m - std::log(z);
   return s;
@@ -95,11 +94,8 @@ std::vector<int32_t> walk(const Block& b, int n, Sampling smp = {}) {
   std::vector<int32_t> out;
   int32_t prev = kAnchor;
   for (int d = 0; d < n; ++d) {
-    int best = 0;
-    double bs = kNone;
-    for (int c = 0; c < b.k; ++c)
-      if (const double v = pick(b, prev, d, c, smp); v > bs) bs = v, best = c;
-    prev = b.cand[size_t(d) * size_t(b.k) + size_t(best)];
+    const std::vector<double> s = picks(b, prev, d, smp);
+    prev = b.cand[size_t(d) * size_t(b.k) + size_t(std::max_element(s.begin(), s.end()) - s.begin())];
     out.push_back(prev);
   }
   return out;
@@ -124,7 +120,7 @@ struct Tree {
 Tree draft_tree(const Block& b, int width, const flyx_tree_calibration* cal = nullptr, Sampling smp = {}) {
   Tree t{std::vector<int32_t>(size_t(width)), std::vector<int32_t>(size_t(width)), std::vector<double>(size_t(width))};
   flyx::ops::best_first_tree(width, b.depths, b.k, kAnchor, b.cand.data(), b, t.drafts.data(), t.parents.data(), cal,
-                             flyx::ops::TreeSampling{smp.temperature, smp.seed, kPosition}, t.prob.data());
+                             smp, t.prob.data());
   return t;
 }
 
@@ -334,7 +330,7 @@ void cold_start(std::mt19937_64& rng) {
   for (int width : {9, 11, 15})
     for (int depths : {7, 15}) {
       const Block b = make_block(depths, 16, 1.0, false, rng);
-      for (Sampling smp : {Sampling{}, Sampling{0.8f, 91}}) {
+      for (Sampling smp : {Sampling{}, Sampling{0.8f, 91, kPosition}, Sampling{0.8f, 91, kPosition, 0.9f, 5}}) {
         const std::string what = "cold start, tree of " + std::to_string(width) + " over " + std::to_string(depths) +
                                  (smp.temperature > 0.f ? ", sampled" : ", greedy");
         Tree none, ident;
@@ -350,7 +346,7 @@ void cold_start(std::mt19937_64& rng) {
 void blocks(std::mt19937_64& rng) {
   for (int depths : {7, 15})
     for (int width : {9, 11, 15})
-      for (Sampling smp : {Sampling{}, Sampling{0.8f, 7}}) {
+      for (Sampling smp : {Sampling{}, Sampling{0.8f, 7, kPosition}, Sampling{0.8f, 7, kPosition, 0.9f, 5}}) {
         const std::string at = "tree of " + std::to_string(width) + " over " + std::to_string(depths) + " positions" +
                                (smp.temperature > 0.f ? ", sampled" : ", greedy");
         const Block uncertain = make_block(depths, 16, 1.0, false, rng);
@@ -390,7 +386,7 @@ void calibrated_branching(std::mt19937_64& rng) {
     flyx_tree_calibration cal{};
     for (int d = 0; d < FLYX_MAX_ROWS; ++d) cal.a[d] = float(slope(rng)), cal.b[d] = float(bias(rng));
     const Block b = make_block(trial % 2 ? 15 : 7, 8 + trial, 1.0 + 0.2 * trial, false, rng);
-    for (Sampling smp : {Sampling{}, Sampling{0.6f, uint64_t(trial)}})
+    for (Sampling smp : {Sampling{}, Sampling{0.6f, uint64_t(trial), kPosition, 0.95f, 20}})
       check_tree(b, 9 + 2 * (trial % 4), &cal, smp,
                  "random calibration " + std::to_string(trial) + (smp.temperature > 0.f ? ", sampled" : ", greedy"));
   }

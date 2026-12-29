@@ -1748,21 +1748,18 @@ void draft_block(RefSeq* s, const flyx_dflash2_block& d, int width) {
     topk(logits.data(), V, K, cand.data(), val.data());
     if (d.sel_hid >= 0) lin(M, d.sel_hid, hn.data(), 1, H, Rk, hid.data(), 1);
     else std::fill(hid.begin(), hid.end(), 1.0);  // no sel_hid: a unit gate
-    int best = 0;
-    double best_score = -INFINITY;
     for (int c = 0; c < K; ++c) {
       double e = 0;
       for (int i = 0; i < Rk; ++i)
         e += load(pred, size_t(prev) * Rk + i) * hid[i] * load(succ, size_t(cand[c]) * Rk + i);
-      double sc = flyx::ops::dflash2_selector_score(val[c], e, double(d.softcap), d.softcap_mode);
-      if (s->gen.temperature > 0.f)  // sampling: coupled to the target's noise at the draft's position
-        sc = flyx::ops::coupled_draft_score(float(sc), s->gen.temperature, s->gen.seed, int64_t(ctx) + 1 + st, cand[c]);
-      if (sc > best_score) {
-        best_score = sc;
-        best = c;
-      }
+      val[c] = flyx::ops::dflash2_selector_score(val[c], e, double(d.softcap), d.softcap_mode);
     }
-    prev = cand[best];
+    if (const auto& g = s->gen; g.temperature > 0.f) {
+      std::vector<float> picks(val.begin(), val.end());
+      flyx::ops::couple_drafts(&picks, cand.data(), {g.temperature, g.seed, int64_t(ctx), g.top_p, g.top_k}, st);
+      val.assign(picks.begin(), picks.end());
+    }
+    prev = cand[std::max_element(val.begin(), val.end()) - val.begin()];
     s->drafts[st] = prev;
   }
   if (forced_drafts(s))

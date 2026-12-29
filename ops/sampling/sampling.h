@@ -95,83 +95,78 @@ FLYX_HD float sample_uniform(uint64_t seed, int64_t pos, int32_t v) {
   return fminf(u, 0x1.fffffep-1f);
 }
 
-// A drafter's score for token v at position pos when the reply samples (temperature T > 0): its own score s over T
-// plus the Gumbel noise the target's choice at pos adds to v (above).  A drafter that takes the argmax of these drafts
-// the token the target would sample from the drafter's distribution with the target's noise: where the two
-// distributions agree the draft is the target's choice (accepted with probability near 1 - TV between them, against
-// p(draft) for the drafter's argmax), and the output, the target's choice, is unchanged.  T <= 0: s.
-FLYX_HD float coupled_draft_score(float s, float T, uint64_t seed, int64_t pos, int32_t v) {
-  if (!(T > 0.f)) return s;
-  const float u = sample_uniform(seed, pos, v);
-  return s / T - logf(-logf(u));
+// What a drafter drafts when the reply samples: the token it takes to be the target's choice at pos.  The target takes
+// the largest z + noise of the tokens its filters keep, and the noise is known before the target runs, a function of
+// (seed, pos, token).  So a drafter takes the largest coupled_draft_score of its candidates, kDraftSharpness times the
+// candidate's z (its score less the best one's, over T) plus the target's noise, those the filters would drop, judged
+// among the candidates alone, put behind the rest (draft_pick_score).  The output is the target's choice either way.
+//
+// Were the drafter's distribution the target's, a sharpness of 1 would draft the target's choice every time.  But a
+// drafter knows less of the text (a block drafter nothing of the tokens between), so its distribution is the average of
+// the sharper ones the target may turn out to have: noise on it as it stands drafts too often a token that the target
+// gives little, and where the target is all but certain the best draft is the likeliest token, whatever the noise.
+// 2 was the best or level with it on three drafters (docs/design/tree-verification.md, "What a drafter drafts").
+constexpr float kDraftSharpness = 2.f;
+// What a candidate loses that a filter drops, or whose z is no more than this below 0: a chain takes it for no other
+// (e^-8), and a tree has it left once the kept ones are taken.
+constexpr float kDraftDropped = 8.f;
+
+FLYX_HD float coupled_draft_score(float z, uint64_t seed, int64_t pos, int32_t v) {
+  return kDraftSharpness * z - logf(-logf(sample_uniform(seed, pos, v)));
+}
+
+// Candidate c's share of the mass top_p is taken of, in 2^-20 of the best one's probability (whole numbers, so that a
+// sum is the same in any order): 0 where z or top_k drops it.  z [k]: every candidate's.
+FLYX_HD uint32_t draft_mass(const float* z, int k, int c, int top_k) {
+  if (!(z[c] > -kDraftDropped)) return 0;
+  int above = 0;
+  for (int j = 0; j < k; ++j) above += z[j] > z[c];
+  return top_k > 0 && above >= top_k ? 0u : uint32_t(expf(z[c]) * 0x1p20f);
+}
+
+// The score candidate c (token v) is picked by (mass [k]: draft_mass of every candidate; top_p drops those with at
+// least top_p of its sum above them).
+FLYX_HD float draft_pick_score(const float* z, const uint32_t* mass, int k, int c, float top_p, uint64_t seed,
+                               int64_t pos, int32_t v) {
+  uint32_t sum = 0, above = 0;
+  for (int j = 0; mass[c] && j < k; ++j) {
+    sum += mass[j];
+    if (z[j] > z[c]) above += mass[j];
+  }
+  const bool kept = mass[c] && !(above > 0 && float(above) >= top_p * float(sum));
+  return coupled_draft_score(z[c], seed, pos, v) - (kept ? 0.f : kDraftDropped);
 }
 
 // How many of its best logits a sequential drafter (MTP) drafts from (fewer with a smaller vocabulary).
 constexpr int kMtpCands = 16;
 
-// A sequential drafter's draft from its k <= kMtpCands best logits (cand, logit: best first; count: each candidate's
-// count in the reply as the row verifying the draft counts it, or null), by the target's rule (sample_rows) applied to
-// the candidates alone: their penalties, then greedy the largest logit (the lower token on a tie); sampling, z = the
-// logit less the best over T, those with z > kSampleZMin, top_k keeping every candidate tied with the k-th, top_p the
-// fewest best whose mass (ties at the cut kept) reaches top_p of the kept candidates' (not the vocabulary's), and of
-// those the largest z plus the target's noise at the draft's position pos, the lower token on a tie.  Where the
-// drafter's logits are the target's within the candidates the draft is the target's choice; the output is the
-// target's either way.  A candidate outside [0, vocab) or of NaN logit is not one; with none, token 0 (a draft only
-// proposes: the round verifies it).
+// A sequential drafter's draft from its k <= kMtpCands best logits (cand, logit; count: each candidate's count in the
+// reply as the row verifying the draft counts it, or null): their penalties, then greedy the largest logit, sampling
+// the best draft_pick_score, the lower token on a tie.  A candidate outside [0, vocab) or of NaN logit is not one; with
+// none, token 0 (a draft only proposes: the round verifies it).
 FLYX_HD int32_t draft_choice(const int32_t* cand, const float* logit, const int* count, int k, int vocab, float T,
                              float top_p, int top_k, float presence, float frequency, uint64_t seed, int64_t pos) {
-  float l[kMtpCands];
-  int o[kMtpCands];  // the usable candidates, larger logit first, then lower token
-  int n = 0;
-  for (int c = 0; c < k && c < kMtpCands; ++c) {
-    if (cand[c] < 0 || cand[c] >= vocab || logit[c] != logit[c]) continue;
-    l[c] = logit[c] - (count ? penalty(presence, frequency, count[c]) : 0.f);
-    int at = n++;
-    while (at > 0 && (l[c] > l[o[at - 1]] || (l[c] == l[o[at - 1]] && cand[c] < cand[o[at - 1]]))) {
-      o[at] = o[at - 1];
-      --at;
-    }
-    o[at] = c;
+  float z[kMtpCands], best = -INFINITY;
+  uint32_t mass[kMtpCands];
+  int at = -1;
+  const auto take = [&](int c, float score) {
+    if (at < 0 || score > best || (score == best && cand[c] < cand[at])) best = score, at = c;
+  };
+  if (k > kMtpCands) k = kMtpCands;
+  for (int c = 0; c < k; ++c) {
+    const bool usable = cand[c] >= 0 && cand[c] < vocab && logit[c] == logit[c];
+    z[c] = usable ? logit[c] - (count ? penalty(presence, frequency, count[c]) : 0.f) : -INFINITY;
+    if (usable) take(c, z[c]);
   }
-  if (n == 0) return 0;
-  if (!(T > 0.f)) return cand[o[0]];
-  const float top = l[o[0]], inv = 1.f / T;
-  float z[kMtpCands];
-  int keep = 0;
-  for (; keep < n; ++keep) {
-    const float d = l[o[keep]] - top;
-    z[keep] = inv == INFINITY ? d / T : d * inv;  // as the target scales a logit (scaled_logit)
-    if (!(z[keep] > kSampleZMin)) break;
-  }
-  // no logit finite to scale from (the best infinite: every difference NaN): the best, as greedy takes it
-  if (keep == 0) return cand[o[0]];
-  if (top_k > 0 && top_k < keep) {
-    int m = top_k;
-    while (m < keep && z[m] >= z[top_k - 1]) ++m;
-    keep = m;
-  }
-  if (top_p < 1.f) {
-    float mass = 0.f;
-    for (int c = 0; c < keep; ++c) mass += expf(z[c]);
-    float acc = 0.f;
-    for (int c = 0; c < keep; ++c) {
-      acc += expf(z[c]);
-      if (acc >= top_p * mass) {
-        int m = c + 1;
-        while (m < keep && z[m] == z[c]) ++m;
-        keep = m;
-        break;
-      }
-    }
-  }
-  float best = -INFINITY;
-  int32_t bi = INT32_MAX;
-  for (int c = 0; c < keep; ++c) {
-    const int32_t v = cand[o[c]];
-    const float g = z[c] - logf(-logf(sample_uniform(seed, pos, v)));
-    if (g > best || (g == best && v < bi)) best = g, bi = v;
-  }
-  return bi;
+  if (at < 0) return 0;
+  if (!(T > 0.f)) return cand[at];
+  const float top = best;
+  for (int c = 0; c < k; ++c) z[c] = (z[c] - top) / T;  // (an infinite best: NaN, no candidate, and the best stays)
+  for (int c = 0; c < k; ++c) mass[c] = draft_mass(z, k, c, top_k);
+  best = -INFINITY;
+  for (int c = 0; c < k; ++c)
+    if (z[c] > -INFINITY) take(c, draft_pick_score(z, mass, k, c, top_p, seed, pos, cand[c]));
+  return cand[at];
 }
 
 // Reflect negative encodings around the key of zero so equal values, including both zeros, share a key.

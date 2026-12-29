@@ -656,7 +656,8 @@ bool chain_first_rows(const std::vector<int32_t>& drafts, const std::vector<int3
 // parent), each draft's edge probability as the reference's (inverted from its edge on the device: a few float ulps),
 // margins 0, the rows chain first (the leading rows that continue the row before them are selector_walk's chain, and no
 // later row continues the chain's last); confident scores draft the walk's chain as far as the tree reaches, uncertain
-// ones branch; no draft continues a node at the last position.
+// ones branch (greedy and uncalibrated: the noise and the calibration can make a chain worth more than any branch); no
+// draft continues a node at the last position.
 void test_selector_tree_calibrated() {
   seed("selector tree calibrated");
   const int k = 16, rank = 32, Vt = 8192, positions = FLYX_MAX_ROWS - 1;
@@ -669,9 +670,8 @@ void test_selector_tree_calibrated() {
   hp.position = 10;
   hp.anchor = 1234;
   CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-  const float temp = 0.8f;
-  const uint64_t sample_seed = 4242;
-  DevGen* G = gen_params(temp, 1.f, 0, sample_seed);
+  const ops::DraftSampling sampling{0.8f, 4242, 10, 0.9f, 12};
+  DevGen* G = gen_params(sampling.temperature, sampling.top_p, sampling.top_k, sampling.seed);
   int *dr = dev<int>(16), *dw = dev<int>(16);
   float *dprob = dev<float>(16), *dmargin = dev<float>(16);
   TreeRows* dt = dev<TreeRows>(1);
@@ -720,8 +720,8 @@ void test_selector_tree_calibrated() {
             std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
             std::vector<double> wprob(static_cast<size_t>(tw));
             ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
-                                 calibrated ? &cal : nullptr,
-                                 ops::TreeSampling{sampled ? temp : 0.f, sample_seed, 10}, wprob.data());
+                                 calibrated ? &cal : nullptr, sampled ? sampling : ops::DraftSampling{},
+                                 wprob.data());
             bool same = t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
             double prob_err = 0;
             bool margins = true;
@@ -745,7 +745,7 @@ void test_selector_tree_calibrated() {
             }
             for (int i = 0; same && i < lead; ++i) same = wd[size_t(i)] == chain[size_t(i)];  // the walk's chain
             const int reach = std::min(tw, depths);
-            const bool form = confident ? lead == reach && deepest == reach : calibrated || branches > 0;
+            const bool form = confident ? lead == reach && deepest == reach : sampled || calibrated || branches > 0;
             same = same && lead >= 1 && form && margins && prob_err < 1e-3;
             std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s, %s: chain %d, depth %d, %d off "
                         "the chain, edge probability error %.1e\n",
@@ -1011,32 +1011,30 @@ void test_select() {
         }
         std::printf("  %-4s candidate walk over %d candidates\n", got_w == want_w ? "ok" : "FAIL", kw);
         g_fail += got_w != want_w;
-        // Sampling: each step the best score over T plus the target's Gumbel noise at the draft's position
-        // (P->position + 1 + step, ops::coupled_draft_score), so the drafts follow the target's own choice.
-        const float temp = 0.7f;
-        const uint64_t seed = 12345;
-        selector_walk(P, wi, wv, kw, up(ones), rk, up_bf16(pr), up_bf16(sc), wd, nullptr, dr, 0, 0.f,
-                      FLYX_DFLASH2_SOFTCAP_BEFORE, gen_params(temp, 1.f, 0, seed));
-        const auto got_c = down_i(dr, wd);
-        std::vector<int> want_c;
-        pv = 1234;
-        for (int st = 0; st < wd; ++st) {
-          int best = 0;
-          double bs = -1e300;
-          for (int c = 0; c < kw; ++c) {
-            const int cid = want_i[size_t(st) * kw + c];
-            double e = 0;
-            for (int i = 0; i < rk; ++i) e += pr[size_t(pv) * rk + i] * sc[size_t(cid) * rk + i];
-            const double v =
-                ops::coupled_draft_score(float(want_v[size_t(st) * kw + c] + e), temp, seed, 10 + 1 + st, cid);
-            if (v > bs) bs = v, best = c;
+        // Sampling: each step the best pick score at the draft's position (P->position + 1 + step), without filters
+        // and with them.
+        for (const auto& [top_p, top_k] : {std::pair{1.f, 0}, std::pair{0.9f, 0}, std::pair{0.95f, 40}}) {
+          const float temp = 0.7f;
+          const uint64_t seed = 12345;
+          selector_walk(P, wi, wv, kw, up(ones), rk, up_bf16(pr), up_bf16(sc), wd, nullptr, dr, 0, 0.f,
+                        FLYX_DFLASH2_SOFTCAP_BEFORE, gen_params(temp, top_p, top_k, seed));
+          const auto got_c = down_i(dr, wd);
+          std::vector<int> want_c;
+          pv = 1234;
+          for (int st = 0; st < wd; ++st) {
+            const std::vector<int> tok(want_i.begin() + st * kw, want_i.begin() + (st + 1) * kw);
+            Vec score(want_v.begin() + st * kw, want_v.begin() + (st + 1) * kw);
+            for (int c = 0; c < kw; ++c)
+              for (int i = 0; i < rk; ++i)
+                score[size_t(c)] += pr[size_t(pv) * rk + i] * sc[size_t(tok[size_t(c)]) * rk + i];
+            const Vec pick = draft_oracle(score, tok, temp, top_p, top_k, seed, 10 + 1 + st);
+            pv = tok[size_t(std::max_element(pick.begin(), pick.end()) - pick.begin())];
+            want_c.push_back(pv);
           }
-          pv = want_i[size_t(st) * kw + best];
-          want_c.push_back(pv);
+          std::printf("  %-4s candidate walk, sampled (T %.1f, top_p %.2f, top_k %d)\n",
+                      got_c == want_c ? "ok" : "FAIL", temp, top_p, top_k);
+          g_fail += got_c != want_c;
         }
-        std::printf("  %-4s candidate walk coupled to the sampler's noise (T %.1f)\n", got_c == want_c ? "ok" : "FAIL",
-                    temp);
-        g_fail += got_c != want_c;
         // The tree over 256 and 1024 candidates a position (DSpark's; 1024: past 48 KB of shared memory), against
         // ops::best_first_tree.
         auto wscore = [&](int32_t prev, int d, int c) {
@@ -1100,7 +1098,7 @@ void test_select() {
                 same ? "ok" : "FAIL");
     g_fail += !same;
   }
-  {  // MTP's draft against a float64 oracle of the target's rule over the candidates, written apart from
+  {  // MTP's draft against a float64 oracle (draft_oracle), written apart from
      // ops::draft_choice: small vocabularies, slots outside the vocabulary (unfilled: INT32_MAX) or of NaN logit, ties
      // at top_k's and top_p's cut and at the best logit, penalties; the kernel and the host function, 40 seeds each.
     struct Case {
@@ -1126,49 +1124,21 @@ void test_select() {
         {"penalties", 50, {40, 41, 42, 43}, {2.f, 1.8f, 1.f, 0.9f}, {3, 0, 1, 0}, 0.7f, 0.9f, 0, 0.4f, 0.3f},
         {"greedy with penalties", 50, {40, 41, 42}, {2.f, 1.8f, 1.f}, {2, 0, 0}, 0.f, 1.f, 0, 0.5f, 0.f},
     };
-    // the oracle: float64, every candidate kept or not by value (no running order)
     auto oracle = [](const Case& c, uint64_t seed, int64_t pos) -> int32_t {
-      std::vector<std::pair<int32_t, double>> u;  // usable: (token, penalized logit)
+      std::vector<int> tok;
+      Vec score;  // the usable candidates' penalized logits
       for (size_t i = 0; i < c.cand.size(); ++i) {
         if (c.cand[i] < 0 || c.cand[i] >= c.vocab || std::isnan(c.logit[i])) continue;
         const int n = c.count.empty() ? 0 : c.count[i];
-        u.push_back({c.cand[i], double(c.logit[i]) - (c.presence * (n > 0) + c.frequency * n)});
+        tok.push_back(c.cand[i]);
+        score.push_back(double(c.logit[i]) - (c.presence * (n > 0) + c.frequency * n));
       }
-      if (u.empty()) return 0;
-      auto better = [](const std::pair<int32_t, double>& a, const std::pair<int32_t, double>& b) {
-        return a.second > b.second || (a.second == b.second && a.first < b.first);
-      };
-      if (!(c.temp > 0.f)) return std::min_element(u.begin(), u.end(), better)->first;
-      double top = -INFINITY;
-      for (auto& [t, l] : u) top = std::max(top, l);
-      std::vector<std::pair<int32_t, double>> z;  // (token, z) with z above the cut
-      for (auto& [t, l] : u)
-        if ((l - top) / c.temp > ops::kSampleZMin) z.push_back({t, (l - top) / c.temp});
-      if (c.top_k > 0 && c.top_k < int(z.size())) {
-        std::vector<double> v;
-        for (auto& [t, x] : z) v.push_back(x);
-        std::sort(v.rbegin(), v.rend());
-        const double cut = v[size_t(c.top_k - 1)];
-        z.erase(std::remove_if(z.begin(), z.end(), [&](auto& e) { return e.second < cut; }), z.end());
-      }
-      if (c.top_p < 1.f) {
-        double mass = 0;
-        for (auto& [t, x] : z) mass += std::exp(x);
-        double cut = -INFINITY;  // the largest value whose candidates at or above it hold top_p of the mass
-        for (auto& [t, x] : z) {
-          double m = 0;
-          for (auto& [t2, x2] : z) m += x2 >= x ? std::exp(x2) : 0;
-          if (m >= c.top_p * mass) cut = std::max(cut, x);
-        }
-        z.erase(std::remove_if(z.begin(), z.end(), [&](auto& e) { return e.second < cut; }), z.end());
-      }
-      int32_t best = INT32_MAX;
-      double bs = -INFINITY;
-      for (auto& [t, x] : z) {
-        const double g = x - std::log(-std::log(double(ops::sample_uniform(seed, pos, t))));
-        if (g > bs || (g == bs && t < best)) bs = g, best = t;
-      }
-      return best;
+      if (tok.empty()) return 0;
+      if (c.temp > 0.f) score = draft_oracle(score, tok, c.temp, c.top_p, c.top_k, seed, pos);
+      size_t best = 0;
+      for (size_t i = 1; i < tok.size(); ++i)
+        if (score[i] > score[best] || (score[i] == score[best] && tok[i] < tok[best])) best = i;
+      return tok[best];
     };
     int* mtok = dev<int>(2);
     int* dcount = dev<int>(64);
@@ -1378,7 +1348,7 @@ void test_selector_walk_pairs() {
   for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
   int* d_oracle = dev<int>(64);
   CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
-  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+  DevGen* G = gen_params(0.8f, 0.9f, 12, 4242ull);
   float* pairs = dev<float>(walk_pair_floats(kWalkPairMax));
   int *d_one = dev<int>(rows), *d_two = dev<int>(rows);
   float *p_one = dev<float>(rows), *p_two = dev<float>(rows), *m_one = dev<float>(rows), *m_two = dev<float>(rows);
@@ -1494,7 +1464,7 @@ void test_selector_tree_pairs() {
   for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
   int* d_oracle = dev<int>(64);
   CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
-  DevGen* G = gen_params(0.8f, 1.f, 0, 4242ull);
+  DevGen* G = gen_params(0.8f, 0.9f, 12, 4242ull);
 
   flyx_tree_calibration cal{};
   for (int d = 0; d < FLYX_MAX_ROWS; ++d) {
