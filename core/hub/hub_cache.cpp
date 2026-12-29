@@ -358,12 +358,25 @@ bool write_aliased(const Repo& r, const PathAllowFn& allow_path) {
 // to make links) a hard link, else a copy.  The copy is made beside the blob (blobs/<id>.flyx-copy, a name no listing
 // reads) and renamed into place, so an interrupted copy leaves no short entry; where the copy is made but cannot be
 // renamed there (the blobs on another volume), copied in place.  A failed copy leaves neither.
+// On Windows whether links can be made is asked beside the blob (blobs/<id>.flyx-link), not at dst: without the right,
+// it makes a file of the link's name and deletes it, and while a scanner still has that file open, nothing else can
+// take the name.
 bool place(const fs::path& blob, const fs::path& dst, std::string* err) {
   std::error_code ec, rm;
   fs::create_directories(dst.parent_path(), ec);
   fs::remove(dst, ec);
-  fs::create_symlink(fs::relative(blob, dst.parent_path(), ec), dst, ec);
-  if (!ec) return true;
+  bool links = true;
+#if defined(_WIN32)
+  const fs::path asked = fs::path(blob).concat(".flyx-link");
+  fs::remove(asked, rm);
+  fs::create_symlink(blob.filename(), asked, ec);
+  links = !ec;
+  fs::remove(asked, rm);
+#endif
+  if (links) {
+    fs::create_symlink(fs::relative(blob, dst.parent_path(), ec), dst, ec);
+    if (!ec) return true;
+  }
   ec.clear();
   fs::create_hard_link(blob, dst, ec);
   if (!ec) return true;

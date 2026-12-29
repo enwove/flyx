@@ -58,9 +58,10 @@ bool swappable(const ExpertLayer& el) {
 }
 
 // Whether a decode round reads this matrix's experts through the layer's group tables (moe_layer): the blocks' rounds
-// on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's but the vector kernels'.  Any other round reads each group at its own
-// address (paged_groups), which for a cached layer is the host copy.
+// on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's but the vector kernels', and bf16 rows' rounds.  Any other round
+// reads each group at its own address (paged_groups), which for a cached layer is the host copy.
 bool rounds_read_tables(const ExpertMat& w, bool biased, const Launch& round) {
+  if (w.bf16_rows()) return true;
   if (!w.packed()) return w.q && !moe_nvfp4_vec(round, 1) && (!biased || moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8);
   if (w.blk.mxfp8) return false;
   return w.blk.bf16 ? w.blk.dtype == FLYX_DT_GGML_MXFP4 : w.blk.q8;

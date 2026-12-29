@@ -234,11 +234,11 @@ class WeightLoader {
   // parts with per-expert scales of their own are stacked under the first's, the caller taking the others' ratios to
   // them elsewhere.
   ExpertMat expert_mat(const std::vector<int>& ws, bool first_scales = false);
-  // The same packed experts (NVFP4 or GGML blocks, every expert of the layer, one weight or a stack as expert_mat's)
+  // The same experts (NVFP4, GGML blocks or bf16 rows, every one of the layer, one weight or a stack as expert_mat's)
   // laid straight into the paged expert_group objects `dest` names (expert_group_destination: paged_group_offsets'
   // planes, each group's experts at its plane + (e - first) x stride, logical order), without a whole-layer plane:
   // expert_mat's packing and file reads (queue them ahead with expert_ahead(ws, E, false)), the per-expert scales at
-  // rs_off.  Refuses bf16 rows, E8M0 planes, a load order other than the identity, a destination that does not take
+  // rs_off.  Refuses E8M0 planes, a load order other than the identity, a destination that does not take
   // the packed layout (check_expert_destination) and weights expert_mat uploaded already; keeps nothing (a later
   // expert_mat of ws reads the file again).  Host groups are written when it returns, device groups' copies done.
   void expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales = false,
@@ -289,8 +289,8 @@ class WeightLoader {
     size_t all = 0, E = 0, N = 0, K = 0;  // experts in the file, experts copied to the device, rows each, columns
     bool direct = false;                  // mapped experts: every expert's rows copied, the cold ones to host pages
     std::span<const int> order;           // direct: the experts in the order copied (empty: the file's)
-    // The NVFP4 and GGML-block copies, a staging slot's rows at a time (chunk 0: another format, copied otherwise):
-    // rows copied in all: one weight's each file_row bytes of the file from `file` on, a stack's in its parts.
+    // Copied a staging slot's rows at a time: rows copied in all: one weight's each file_row bytes of the file from
+    // `file` on, a stack's in its parts.
     const uint8_t* file = nullptr;
     size_t rows = 0, file_row = 0, chunk = 0;
     // Weights stacked expert by expert (gpt-oss's gate and up, stored apart; none for one weight): an expert's rows of
@@ -301,7 +301,7 @@ class WeightLoader {
       size_t rows = 0;  // an expert's
     };
     std::vector<Part> parts;
-    bool reads() const { return chunk && order.empty(); }  // the chunks in the file's order: the core's reads of them
+    bool reads() const { return order.empty(); }  // the chunks in the file's order: the core's reads of them
     const uint8_t* at(size_t r0) const { return file + r0 * file_row; }  // one weight's (a stack's: part_run)
     size_t rows_at(size_t r0) const { return std::min(chunk, rows - r0); }
     // A stack's part p among its rows r0 .. r1 - 1 in the file's order: one run of the part's own rows (its rows of an
@@ -324,8 +324,8 @@ class WeightLoader {
     uint8_t* e8 = nullptr;      // destination E8M0 plane at this run's first row (null when e8_row == 0)
   };
   using ExpertRunPlan = std::function<void(size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs)>;
-  // copy's NVFP4 or GGML-block rows packed a staging slot at a time from the core's reads (or the mapping) into the
-  // runs `plan` supplies for each chunk: expert_mat's and expert_into's one packing.
+  // copy's rows packed a staging slot at a time (NVFP4, GGML blocks or bf16) from the core's reads (or the mapping)
+  // into the runs `plan` supplies for each chunk: expert_mat's and expert_into's one packing.
   void pack_expert_chunks(const std::vector<int>& ws, const ExpertCopy& copy, const ExpertLayout& layout,
                           const std::vector<size_t>& part_rows,
                           const std::vector<const flyx_tensor_view*>& part_views, const ExpertRunPlan& plan);

@@ -248,10 +248,11 @@ void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
   if (a.rows < 1 || a.rows > kHybridMaxRows || a.rows * a.top_k > kHybridPublishPairs || align <= 0 || a.K <= 0 ||
       a.K % align || a.K > kColdSplitMaxK || a.K > int(a.box_K) || a.N <= 0 || a.N > int(a.box_N) ||
       (a.up_dtype && (up_align <= 0 || a.K % up_align || a.N % 2 != 0 ||
-                      cold_split_f32_input(a.up_dtype) != cold_split_f32_input(a.dtype))) ||
+                      !cold_hybrid_same_inputs(a.dtype, a.up_dtype))) ||
       (a.down_dtype &&
-       (cold_split_f32_input(a.dtype) || !cold_hybrid_down_type(a.down_dtype) || a.I <= 0 || 2 * a.I != a.N ||
-        down_align <= 0 || a.I % down_align || a.I > kColdSplitMaxK || a.down_N <= 0 || a.down_N > int(a.box_N))))
+       (!cold_hybrid_whole_pair(a.dtype, a.down_dtype) || a.I <= 0 || 2 * a.I != a.N || down_align <= 0 ||
+        a.I % down_align || a.I > kColdSplitMaxK || a.down_N <= 0 || a.down_N > int(a.box_N))) ||
+      (cold_split_f32_input(a.dtype) && !a.xf))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");
   k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
 }

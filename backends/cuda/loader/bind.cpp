@@ -3574,14 +3574,17 @@ bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f) {
   if (dl->biased || dl->separate || f.separate_gate_up || f.act.bias || f.down_b || f.lora) return false;
   // gpt-oss's passes run GroupedMoe::mxfp4, which no gather takes.
   if (m->need.moe_mxfp4) return false;
-  // The prompt MMQ kernel, or the 8-bit MXFP4 pass kernel with its bits, for every bank, read through the tables.
+  // The prompt MMQ kernel, the 8-bit MXFP4 pass kernel with its bits, or bf16 experts' kernels.
   const KernelOptions& o = m->opt.kernels;
-  return o.moe_tables && moe_pass_mmq_weights(f.gate_up, o) && moe_pass_mmq_weights(f.down, o);
+  const auto reads = [&](const ExpertMat& w) { return moe_pass_mmq_weights(w, o) || w.bf16_rows(); };
+  return o.moe_tables && reads(f.gate_up) && reads(f.down);
 }
 
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f) {
   if (!m || !m->opt.pass_gather || !paged::has_paged_weights(m) || !paged_pass_reads_tables(m, f)) return false;
   if (f.n_experts <= 0 || f.n_experts > kPassGatherExperts) return false;
+  // GEMMs that take a bank of copies with the bits of all the experts (a bank of bf16 rows runs other kernels).
+  if (!moe_pass_mmq_weights(f.gate_up, m->opt.kernels) || !moe_pass_mmq_weights(f.down, m->opt.kernels)) return false;
   // Its down pairs in float32 (moe_pairs16_view).
   const KernelOptions& o = m->opt.kernels;
   return !(o.moe_pairs_f16 && f.latent == 0 && moe_blocks_pairs16(f.down.blk.dtype, f.down.blk.q8, f.inter, o));
@@ -3855,9 +3858,9 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
     if (sd.blocks[i].kind == FLYX_BLOCK_MOE) any_moe_block = true;
 
   // A MoE block's routed experts as expert layer `p` where they pack (sk.expert_layers[p] and its keys); false where
-  // they cannot be paged.  expert_into packs NVFP4 and GGML blocks without E8M0 exponent planes.  Gate and up stored
-  // apart (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert biases
-  // stay with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's paged groups).
+  // they cannot be paged: expert_into packs every format but E8M0 exponent planes.  Gate and up stored apart
+  // (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert biases stay
+  // with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's paged groups).
   const auto page_experts = [&](int p, const flyx_moe_block& moe) {
     try {
       auto layer = std::make_shared<PagedExpertLayer>(
@@ -3866,7 +3869,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       layer->group(moe.n_experts);
       for (const PagedExpertProjection* pr :
            {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
-        if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) return false;
         if (pr->shape.e8) return false;
       }
       sk.expert_layers[p] = std::move(layer);
@@ -3889,7 +3891,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
           packable_moe_ok = page_experts(int(p), b.moe);
         }
         if (b.kind == FLYX_BLOCK_MOE && !packable_moe_ok) {
-          sk.block_is_paged[size_t(bi)] = 0;  // e.g. bf16_rows MoE in tiny golden_test: bind fixed on GPU
+          sk.block_is_paged[size_t(bi)] = 0;  // e.g. MXFP4 experts with MXFP8 inputs: bound fixed on the GPU
         } else {
           sk.block_is_paged[size_t(bi)] = 1;
         }
