@@ -1312,7 +1312,7 @@ struct flyx_bmodel : ModelAllocations {
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
   int prefill_launch_rows = 65535;
-  int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
+  bool res16 = false;     // whether the model's prefill passes keep the residual in bf16 (backends/common/residual_rule.h)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's row buffers for rounds hold this many rows (build_seq); its GDN and ShortConv
   // replay buffers hold the rows of the widest round plan lowered and not yet freed as the sequence is built

@@ -368,6 +368,9 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 # writer before routed_from_side.
 flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
 add_test(NAME abi_checks COMMAND abi_checks_test)
+# The residual's precision in prefill passes and the form of a mixed stack, which both backends read from backends/common.
+flyx_add_unit_test(residual_rule_test backends/common/residual_rule_test.cpp)
+add_test(NAME residual_rule COMMAND residual_rule_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)

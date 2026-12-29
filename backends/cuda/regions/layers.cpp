@@ -166,44 +166,9 @@ void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int 
   norm_project(v.b.x, v.b.h, v.b.proj, v.ld_proj, R, n, w, N, H, v.L, fused);
 }
 
-bool residual16_model(flyx_bmodel* m) {
-  if (m->res16 < 0) {  // every block of the stack: the embedding a bf16 table, each residual add a W4A4 GEMM
-    bool ok = m->opt.kernels.prefill_fp4 && gemm_w4a4_supported();
-    // the drafters' layers (the MTP layer's blocks, the assistant's) add to no residual here
-    std::vector<bool> drafter_parts(m->blocks.size(), false);
-    for (const Block& b : m->blocks)
-      if (const auto* t = std::get_if<MtpBlock>(&b)) {
-        if (t->attn >= 0) drafter_parts[size_t(t->attn)] = true;
-        if (t->mlp >= 0) drafter_parts[size_t(t->mlp)] = true;
-      } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
-        for (int j = 0; j < 2 * g->layers; ++j) drafter_parts[size_t(g->first_layer + j)] = true;
-      }
-    for (size_t i = 0; i < m->blocks.size() && ok; ++i) {
-      if (drafter_parts[i]) continue;
-      const Block& b = m->blocks[i];
-      if (const auto* e = std::get_if<EmbedBlock>(&b)) ok = e->table != nullptr && !e->has_norm && e->scale == 1.f;
-      else if (const auto* g = std::get_if<GdnBlock>(&b))  // a gated delta product's rows stay float32 (gdn_layer)
-        ok = g->w_in.q && g->w_out.q && g->hidden % 128 == 0 && g->v_width() % 128 == 0 && !g->lora &&
-             g->gd.updates == 1 && !g->gd.gate_first && !g->gd.norm_per_head;
-      else if (const auto* a = std::get_if<AttnBlock>(&b))  // adapters (ABI 43) add float32 products: float32 rows
-        ok = a->w_in.q && a->w_out.q && a->hidden % 128 == 0 && a->nh * a->hd % 128 == 0 && !a->lora &&
-             a->index_state < 0 &&  // a QSA indexer reads the float32 rows (attn_layer)
-             !a->post_norm.w;       // so does a norm after o
-      else if (const auto* f = std::get_if<MlpBlock>(&b))
-        ok = f->w_gu.q && f->w_down.q && f->hidden % 128 == 0 && f->inter % 128 == 0 && !f->lora && !f->body_only &&
-             f->plain();
-      else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b) ||
-               std::holds_alternative<HcBlock>(b) || std::holds_alternative<PleBlock>(b))
-        ok = false;  // hyper-connections keep their wide residual and their bodies' rows in float32
-    }
-    m->res16 = ok ? 1 : 0;
-  }
-  return m->res16 == 1;
-}
-
 bool residual16_pass(const Pass& ps) {
   if (ps.round || ps.rows <= 16) return false;
-  return residual16_model(ps.s->m);
+  return ps.s->m->res16;
 }
 
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && !ps.capture && residual16_pass(ps); }

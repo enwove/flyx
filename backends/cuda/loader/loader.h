@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/common/target_stacks.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/expert_destination.h"
 #include "backends/cuda/loader/file_reads.h"
@@ -79,6 +80,8 @@ struct StateMap {
   std::vector<int> kv, gdn, sconv, index;  // per description state: index in StateTable::kv / ::gdn / ::sconv, else -1
   std::vector<bool> ring;
 };
+
+using flyx::backends::StackForm;  // the form a stack of several formats is held in
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
 Adapters shape_adapters(const flyx_lora* l, int n);

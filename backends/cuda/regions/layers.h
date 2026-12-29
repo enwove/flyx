@@ -19,7 +19,7 @@ inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int r
   scale_rows(x, e.hidden, e.hidden, e.scale, rows, st);  // Gemma's sqrt(hidden); none at 1
 }
 // A prefill pass whose residual rows are bf16 (as vLLM, SGLang and basalt keep them): more than 16 rows, NVFP4
-// inputs in the scratch, and a model whose every residual add is a W4A4 GEMM (layers.cpp).  The fused producers
+// inputs in the scratch, and a model whose every residual add is a W4A4 GEMM (flyx_bmodel::res16).  The fused producers
 // keep the rows in bf16 in RowBufs::x's memory (residual16, x16_of); the generic ops (fusion=0) keep them as float32
 // rows of bf16 values, each add's sum rounded once (add_rows_bf16): the same bits (AGENTS.md rule 2).
 // A prompt pass's MoE layer on binary16 down pairs (option moe_pairs_f16; runtime/moe_pairs16.h): msc with
@@ -29,8 +29,6 @@ const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, boo
                                    MoeScratch& store);
 bool residual16_pass(const Pass& ps);
 bool residual16(const Pass& ps);
-// The model's part of it, decided once (flyx_bmodel::res16): open_model reports it (-v).
-bool residual16_model(flyx_bmodel* m);
 inline bf16* x16_of(const RowView& v) { return reinterpret_cast<bf16*>(v.b.x); }
 // A view of sc shifted by row_offset rows of width K (matching kernels/common/launch.cu split_out_slice): lets a
 // per-sequence fused producer write its rows directly into its slice of the shared batch staging buffer before one

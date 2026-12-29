@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "core/interfaces/target_blocks.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::backends::abi_checks {
@@ -192,15 +193,6 @@ inline bool any_adapter(const flyx_lora* l, int n) {
   return false;
 }
 
-// The MLP beside the experts of an MTP layer's MoE (flyx_moe_block::has_mlp), which that MoE runs on the same rows in
-// the layer's draft step, a block of the layer; -1 where the layer's FFN is an MLP, or an MoE without one, or where
-// has_mlp names no MLP block (which open refuses).
-inline int mtp_beside_mlp(const flyx_model_desc& d, const flyx_mtp_block& t) {
-  if (t.mlp < 0 || t.mlp >= d.n_blocks || d.blocks[t.mlp].kind != FLYX_BLOCK_MOE) return -1;
-  const flyx_moe_block& e = d.blocks[t.mlp].moe;
-  return e.has_mlp && e.mlp >= 0 && e.mlp < d.n_blocks && d.blocks[e.mlp].kind == FLYX_BLOCK_MLP ? e.mlp : -1;
-}
-
 // The rules of a target's HC READ and WRITE (backend_abi.h flyx_hc_block): the first refusal, empty where the
 // description keeps them.  The target's blocks are those of no drafter (an MTP's layer and HC blocks, a kv-shared
 // MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor WRITE is held to none.
@@ -210,27 +202,7 @@ inline int mtp_beside_mlp(const flyx_model_desc& d, const flyx_mtp_block& t) {
 // (hc_dynamic_beside_refusal).
 inline std::string hc_read_write_refusal(const flyx_model_desc& d) {
   const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
-  std::vector<char> outside(static_cast<size_t>(n), 0);
-  auto mark = [&](int j) {
-    if (j >= 0 && j < n) outside[size_t(j)] = 1;
-  };
-  for (int i = 0; i < n; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.attn);
-      mark(b.mtp.mlp);
-      if (b.mtp.has_hc) {
-        mark(b.mtp.hc_attn);
-        mark(b.mtp.hc_ffn);
-        mark(b.mtp.hc_head);
-      }
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      const int layers = std::clamp(b.kv_shared_mtp.layers, 0, n);
-      for (int j = 0; j < 2 * layers; ++j) mark(b.kv_shared_mtp.first_layer + j);
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
+  const std::vector<char> outside = interfaces::blocks_beside_target_layers(d);
   auto target_hc = [&](int j) -> const flyx_hc_block* {
     return j >= 0 && j < n && !outside[size_t(j)] && d.blocks[j].kind == FLYX_BLOCK_HC ? &d.blocks[j].hc : nullptr;
   };

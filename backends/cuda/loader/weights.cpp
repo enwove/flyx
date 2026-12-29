@@ -711,43 +711,39 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // small gate projections apart: BF16 or NVFP4 beside Q5_K, BF16 beside NVFP4) takes the form of most of its
   // weights, the others quantized into it as they are uploaded: Q8_0 blocks beside GGML blocks, NVFP4 planes beside
   // NVFP4 ones (a bf16 copy of the whole would hold the large ones at 2 bytes a weight).
-  enum Form { kBlocks, kFp4, kDense };
   const int64_t K0 = t(ws[0])->shape[1];
-  auto form = [&](int w) { return packable(w) && t(w)->shape[1] == K0 ? kBlocks : is_fp4(w) ? kFp4 : kDense; };
-  size_t weights_of[3] = {};
-  for (int w : ws) weights_of[form(w)] += numel(t(w));
-  const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
-  const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
-  const bool mixed = weights_of[major] != [&] {
-    size_t all = 0;
-    for (size_t n : weights_of) all += n;
-    return all;
-  }();
+  auto form = [&](int w) {
+    const StackForm f = flyx::backends::weight_form(weights_[w]);
+    return f == StackForm::blocks && !(packable(w) && t(w)->shape[1] == K0) ? StackForm::dense : f;
+  };
+  const StackForm major = flyx::backends::stack_form(weights_, n_weights_, ws, form);
+  const bool mixed = std::any_of(ws.begin(), ws.end(), [&](int w) { return form(w) != major; });
   for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads, their
-    if (mixed && major != kDense && form(w) != major) {  // rows within the staging slots (before any allocation)
+    if (mixed && major != StackForm::dense && form(w) != major) {  // rows within the staging slots (before allocating)
       if (t(w)->ndim != 2 || t(w)->shape[1] != K0 || !numbers(t(w)))
         throw std::runtime_error(std::string(t(w)->name) + ": a stack member of another width or format");
       quant_row_bytes(size_t(K0), t(w)->name);
     }
   if (mixed)
     mixed_.emplace(ws, std::string(t(ws[0])->name) +
-                           (major == kBlocks ? ": the others quantized to Q8_0"
-                            : major == kFp4  ? ": the others quantized to NVFP4"
-                                             : ": all of it decoded to bf16"));
-  if (major == kBlocks) {
+                           (major == StackForm::blocks ? ": the others quantized to Q8_0"
+                            : major == StackForm::fp4  ? ": the others quantized to NVFP4"
+                                                       : ": all of it decoded to bf16"));
+  if (major == StackForm::blocks) {
     int rows = 0;
     int first = -1;  // the first member kept as stored: how the stack's inputs round
     for (int w : ws)
-      if (form(w) == kBlocks) {
+      if (form(w) == StackForm::blocks) {
         if (first < 0) first = w;
         if (weights_[w].activations != weights_[first].activations)
           throw std::runtime_error(std::string(t(w)->name) + ": a stack of tensors that round their inputs apart");
       }
     const bool q8 = weights_[first].activations == FLYX_ACT_Q8;
     for (size_t i = 0; i < ws.size();) {
-      const bool kept = form(ws[i]) == kBlocks;
+      const bool kept = form(ws[i]) == StackForm::blocks;
       const size_t end = stack_run_end(
-          i, ws.size(), [&](size_t j) { return form(ws[j]) == kBlocks; }, [&](size_t j) { return t(ws[j])->dtype; });
+          i, ws.size(), [&](size_t j) { return form(ws[j]) == StackForm::blocks; },
+          [&](size_t j) { return t(ws[j])->dtype; });
       std::vector<int> run(ws.begin() + i, ws.begin() + end);
       std::vector<RowOrder> run_orders;
       for (size_t j = i; j < end; ++j) run_orders.push_back(j < orders.size() ? orders[j] : RowOrder{});
@@ -772,7 +768,7 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     return L;
   }
   // NVFP4, ModelOpt's or GGML's (repacked: ggml_nvfp4_planes_with).
-  const bool fp4 = major == kFp4;
+  const bool fp4 = major == StackForm::fp4;
   if (!fp4) {
     if (K0 <= 0 || K0 % 8 != 0)
       throw std::runtime_error(std::string(t(ws[0])->name) + ": CUDA GEMM requires K (" + std::to_string(K0) +

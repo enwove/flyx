@@ -10,6 +10,7 @@
 // * Recurrent state uses FLYX_ROUND_SLOTS slots; each round keeps its per-row inputs, so
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
+#include "backends/common/residual_rule.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/runtime/paged/class_bindings.h"
@@ -1796,9 +1797,10 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       m->file_reads = opts ? opts->file_reads : nullptr;
       bind_skeleton(m.get(), *desc);
     }
-    if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
+    m->res16 = flyx::backends::residual_in_bf16(*desc);
+    if (m->verbose)
       std::fprintf(stderr, "flyx-cuda: prefill passes of more than 16 rows keep the residual in %s\n",
-                   residual16_model(m.get()) ? "bf16" : "float32");
+                   m->res16 ? "bf16" : "float32");
     std::string why;
     for (const Block& b : m->blocks)
       if (!supported(m.get(), b, &why)) return fail(why);

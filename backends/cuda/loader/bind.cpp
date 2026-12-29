@@ -21,6 +21,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/drafter_kv.h"
+#include "core/interfaces/target_blocks.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
 #include "ops/sampling/sampling.h"
@@ -2038,7 +2039,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
     if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
       continue;
     for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
-    if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
+    if (const int beside = flyx::interfaces::mtp_beside_mlp(d, t); beside >= 0) out[size_t(beside)] = 1;
     if (t.has_hc) {
       for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
     }
@@ -2069,87 +2070,65 @@ bool is_block_drafter_kind(int k) {
 
 DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
   const size_t n = size_t(std::max(d.n_blocks, 0));
-  DrafterBlocks out{std::vector<char>(n, 0), std::vector<char>(n, 0)};
-  auto ref = [&](int owner, int j, int kind, const char* what) {
-    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
+  DrafterBlocks out;
+  out.mtp = flyx::interfaces::drafter_layer_blocks(d);
+  auto need = [&](int owner, int j, std::initializer_list<int> kinds, const char* what) {
+    expect(j >= 0 && j < d.n_blocks && std::count(kinds.begin(), kinds.end(), d.blocks[j].kind) > 0,
            "block " + std::to_string(owner) + " names no " + what + " block");
-    return size_t(j);
   };
-  auto mtp = [&](size_t i) { out.draft[i] = out.mtp[i] = 1; };
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     if (b.kind == FLYX_BLOCK_MTP) {
-      mtp(size_t(i));
-      mtp(ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention"));
-      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-             "block " + std::to_string(i) + " names no MLP or MoE block");
-      mtp(size_t(b.mtp.mlp));
-      if (const int beside = flyx::backends::abi_checks::mtp_beside_mlp(d, b.mtp); beside >= 0) mtp(size_t(beside));
+      out.mtp[size_t(i)] = 1;
+      need(i, b.mtp.attn, {FLYX_BLOCK_ATTN}, "attention");
+      need(i, b.mtp.mlp, {FLYX_BLOCK_MLP, FLYX_BLOCK_MOE}, "MLP or MoE");
       if (b.mtp.has_hc) {
-        mtp(ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn"));
-        mtp(ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn"));
-        mtp(ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head"));
+        need(i, b.mtp.hc_attn, {FLYX_BLOCK_HC}, "HC attn");
+        need(i, b.mtp.hc_ffn, {FLYX_BLOCK_HC}, "HC ffn");
+        need(i, b.mtp.hc_head, {FLYX_BLOCK_HC}, "HC head");
       }
     } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
       const auto& g = b.kv_shared_mtp;
       expect(g.layers >= 1 && g.first_layer >= 0 && int64_t(g.first_layer) + 2 * int64_t(g.layers) <= d.n_blocks,
              "the kv-shared MTP drafter names layers past the blocks");
-      mtp(size_t(i));
+      out.mtp[size_t(i)] = 1;
       for (int j = 0; j < g.layers; ++j) {
-        mtp(ref(i, g.first_layer + 2 * j, FLYX_BLOCK_ATTN, "attention"));
-        mtp(ref(i, g.first_layer + 2 * j + 1, FLYX_BLOCK_MLP, "MLP"));
+        need(i, g.first_layer + 2 * j, {FLYX_BLOCK_ATTN}, "attention");
+        need(i, g.first_layer + 2 * j + 1, {FLYX_BLOCK_MLP}, "MLP");
       }
-    } else if (is_block_drafter_kind(b.kind)) {  // EAGLE-4's bound beside the block drafters
-      out.draft[size_t(i)] = 1;
     }
   }
+  out.draft = out.mtp;
+  for (size_t i = 0; i < n; ++i)
+    if (is_block_drafter_kind(d.blocks[i].kind)) out.draft[i] = 1;  // EAGLE-4's bound beside the block drafters
   return out;
 }
 
-enum class TargetQuant { kFloat, kNvfp4, kPacked };
-
-TargetQuant linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
-  if (w < 0 || w >= d.n_weights || !d.weights[w].t) return TargetQuant::kFloat;
+StackForm linear_format(const flyx_model_desc& d, int w, bool packed_blocks) {
+  if (w < 0 || w >= d.n_weights || !d.weights[w].t) return StackForm::dense;
+  const StackForm form = flyx::backends::weight_form(d.weights[w]);
+  if (form != StackForm::blocks) return form;
   const auto& t = *d.weights[w].t;
-  if (t.dtype == FLYX_DT_NVFP4 || t.dtype == FLYX_DT_GGML_NVFP4) return TargetQuant::kNvfp4;
   if (packed_blocks && (t.ndim == 2 || t.ndim == 3)) {
     const int64_t k = t.shape[t.ndim - 1];
-    if (k > 0 && k <= INT_MAX && blocks_supported(t.dtype, int(k))) return TargetQuant::kPacked;
+    if (k > 0 && k <= INT_MAX && blocks_supported(t.dtype, int(k))) return StackForm::blocks;
   }
-  return TargetQuant::kFloat;
-}
-
-// The format WeightLoader::lin_stack holds a fixed stack (q|k|v, gate|up or the GDN input) in: that of most of its
-// weights (packed blocks, then NVFP4, on a tie), the others quantized into it.
-TargetQuant stack_format(const flyx_model_desc& d, const std::vector<int>& ws, bool packed_blocks) {
-  uint64_t weights_of[3] = {};
-  for (int w : ws) {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) continue;
-    uint64_t n = 1;
-    for (int i = 0; i < d.weights[w].t->ndim; ++i) n *= uint64_t(d.weights[w].t->shape[i]);
-    weights_of[int(linear_format(d, w, packed_blocks))] += n;
-  }
-  const uint64_t packed = weights_of[int(TargetQuant::kPacked)], fp4 = weights_of[int(TargetQuant::kNvfp4)],
-                 dense = weights_of[int(TargetQuant::kFloat)];
-  if (packed + fp4 + dense == 0) return TargetQuant::kFloat;  // no weights: nothing held
-  const StackForm held = stack_majority(packed, fp4, dense);
-  return held == StackForm::blocks ? TargetQuant::kPacked
-         : held == StackForm::fp4  ? TargetQuant::kNvfp4
-                                   : TargetQuant::kFloat;
+  return StackForm::dense;
 }
 
 // Both preflight and the binder choose AUTO from the same resident target linears, a fixed stack in its format.
-TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_draft, bool packed_blocks) {
-  TargetQuant result = TargetQuant::kFloat;
+StackForm target_quant(const flyx_model_desc& d, const std::vector<char>& is_draft, bool packed_blocks) {
+  StackForm result = StackForm::dense;
   auto format = [&](int w) { return linear_format(d, w, packed_blocks); };
-  auto saw = [&](TargetQuant q) {
-    if (q == TargetQuant::kNvfp4 || result == TargetQuant::kFloat) result = q;
+  auto saw = [&](StackForm q) {
+    if (q == StackForm::fp4 || result == StackForm::dense) result = q;
   };
   auto linears = [&](std::initializer_list<int> ws) {
     for (int w : ws) saw(format(w));
   };
-  auto stack = [&](std::initializer_list<int> ws) { saw(stack_format(d, ws, packed_blocks)); };
+  auto stack = [&](std::initializer_list<int> ws) {
+    saw(flyx::backends::stack_form(d.weights, d.n_weights, ws, format));
+  };
   for (int i = 0; i < d.n_blocks; ++i) {
     if (is_draft[size_t(i)]) continue;
     const auto& b = d.blocks[i];
@@ -2194,7 +2173,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
 // width of its own (its fc and its ring are its target's), so only a test model's is narrow, and none was measured.
 constexpr int kNarrowSequentialDrafterWidth = 512;
 
-DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeightsMode mode, TargetQuant tq) {
+DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeightsMode mode, StackForm tq) {
   using Mode = interfaces::DraftWeightsMode;
   if (mode != Mode::kAuto) {
     const DraftQuant q = mode == Mode::kNvfp4 ? DraftQuant::kNvfp4
@@ -2202,9 +2181,9 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
                                                 : DraftQuant::kNone;
     return {q, q, q, q, q};
   }
-  const DraftQuant block = tq == TargetQuant::kNvfp4 ? DraftQuant::kNvfp4
-                           : tq == TargetQuant::kPacked ? DraftQuant::kQ8
-                                                        : DraftQuant::kNone;
+  const DraftQuant block = tq == StackForm::fp4      ? DraftQuant::kNvfp4
+                           : tq == StackForm::blocks ? DraftQuant::kQ8
+                                                     : DraftQuant::kNone;
   DraftQuants q{DraftQuant::kNvfp4, block, block, block, block};
   // The kv-shared MTP drafter's float linears (its layers take q.mtp) beside any target: what its block asks for (as
   // stored, Q8_0 or NVFP4), else as stored where narrow (kNarrowSequentialDrafterWidth), MTP's NVFP4 where wider.
@@ -2237,9 +2216,9 @@ DraftQuants resolve_draft_quant(const flyx_model_desc& d, interfaces::DraftWeigh
 // hc_quant=0 (default) keeps file precision; hc_quant=1 forces Q8_0; hc_quant=auto (-1) enables Q8_0 on quantized
 // models (packed GGML / NVFP4) while keeping pure float checkpoints exact. Ignored with blocks=bf16; K % 32 != 0
 // tensors stay floating-point.
-DraftQuant resolve_hc_quant(const BackendOptions& o, TargetQuant tq) {
+DraftQuant resolve_hc_quant(const BackendOptions& o, StackForm tq) {
   if (!o.packed_blocks || o.hc_quant == 0) return DraftQuant::kNone;
-  if (o.hc_quant == 1 || tq != TargetQuant::kFloat) return DraftQuant::kQ8;
+  if (o.hc_quant == 1 || tq != StackForm::dense) return DraftQuant::kQ8;
   return DraftQuant::kNone;
 }
 
@@ -3044,7 +3023,7 @@ const char* held_precision(const std::vector<const Lin*>& lins) {
 DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options) {
   return resolve_hc_quant(options, options.packed_blocks && options.hc_quant < 0
                                        ? target_quant(d, draft, options.packed_blocks)
-                                       : TargetQuant::kFloat);
+                                       : StackForm::dense);
 }
 
 void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
@@ -3786,7 +3765,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   const DrafterBlocks db = drafter_blocks(sd);
   sk.is_draft = db.draft;
   sk.is_mtp = db.mtp;
-  const TargetQuant tq = target_quant(sd, sk.is_draft, m->opt.packed_blocks);
+  const StackForm tq = target_quant(sd, sk.is_draft, m->opt.packed_blocks);
   sk.dq = resolve_draft_quant(sd, m->opt.draft_weights, tq);
   sk.hc_dq = resolve_hc_quant(m->opt, tq);
 

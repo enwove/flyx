@@ -191,8 +191,8 @@ int decode_once_first_width(const flyx_bmodel* m) {
 }
 
 // The MLP beside the experts of an MTP layer's MoE (MoeBlock::mlp), which that MoE runs on the same rows in the
-// MTP's draft step: a block of the layer (loader/bind.cpp mtp_beside_mlp).  -1 where the layer's FFN is an MLP, or an
-// MoE without one.
+// MTP's draft step: a block of the layer (core/interfaces/target_blocks.h mtp_beside_mlp, of the bound blocks).  -1
+// where the layer's FFN is an MLP, or an MoE without one.
 int mtp_beside_mlp(const flyx_bmodel* m, const MtpBlock& t) {
   const auto* e = t.mlp >= 0 && size_t(t.mlp) < m->blocks.size() ? std::get_if<MoeBlock>(&m->blocks[size_t(t.mlp)])
                                                                   : nullptr;
@@ -855,8 +855,6 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   v.L.round_rows = bufs == nullptr;  // the sequence's own buffers hold rounds; prefill passes borrow the shared ones
   return v;
 }
-
-bool residual16_model(flyx_bmodel* m);  // regions/layers.cpp
 
 const char* layer_major_refusal(const flyx_model_desc& d) {
   auto adapted = [](const auto& linears) {
