@@ -26,12 +26,14 @@ struct PagedGroupOffsets {
   bool has_rs = false;
 };
 
-// The planes in the order gate|up (or gate) payload, its scales, [up payload, up scales,] down payload, down scales,
-// then the per-expert scales [gate|up (or gate), [up,] down].  Every plane after the first starts 16-byte aligned
-// (the kernels' vector loads), and the object takes a multiple of 256 bytes, so objects of one expert packed back to
-// back in a host slab, the staging buffer or a coalesced arena run start on 256-byte boundaries.  Without `up` the
-// offsets are the gate|up layout's: a plane of no bytes adds neither bytes nor alignment, and a gate|up matrix without
-// its own per-expert scales starts down's at the same offset (the shared has_rs reads one table for both).
+// The planes in the order gate|up (or gate) payload, its scales, [up payload, up scales,] the per-expert scales
+// [gate|up (or gate), [up,] down], down payload, down scales: all that the first GEMMs read lies ahead of the down
+// payload, so that they can start on an expert whose down planes are still on their way (expert_cache_beside).  Every
+// plane after the first starts 16-byte aligned (the kernels' vector loads), a down payload behind per-expert scales
+// 256-byte aligned (its rows' cache lines), and the object takes a multiple of 256 bytes, so objects of one expert
+// packed back to back in a host slab, the staging buffer or a coalesced arena run start on 256-byte boundaries.  A
+// plane of no bytes adds neither bytes nor alignment, and a gate|up matrix without its own per-expert scales starts
+// down's at the same offset (the shared has_rs reads one table for both).
 inline PagedGroupOffsets paged_group_offsets(int group_experts, const PagedProjectionBytes& gu,
                                              const PagedProjectionBytes* up, const PagedProjectionBytes& dn) {
   if (group_experts <= 0) throw std::invalid_argument("paged expert_group: invalid group_experts");
@@ -50,8 +52,6 @@ inline PagedGroupOffsets paged_group_offsets(int group_experts, const PagedProje
     plane(up->data, o.up_data);
     plane(up->scales, o.up_scales);
   }
-  plane(dn.data, o.dn_data);
-  plane(dn.scales, o.dn_scales);
   o.has_rs = gu.rs || dn.rs || (up && up->rs);
   if (o.has_rs) {
     off = align_up(off, 16);
@@ -62,7 +62,10 @@ inline PagedGroupOffsets paged_group_offsets(int group_experts, const PagedProje
     gains(gu.rs, o.gu_rs);
     if (up) gains(up->rs, o.up_rs);
     gains(dn.rs, o.dn_rs);
+    off = align_up(off, 256);
   }
+  plane(dn.data, o.dn_data);
+  plane(dn.scales, o.dn_scales);
   o.bytes = align_up(off, 256);
   return o;
 }

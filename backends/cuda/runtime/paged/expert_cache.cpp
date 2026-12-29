@@ -373,8 +373,8 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
   }
 }
 
-ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) {
-  ExpertCacheBlocks n;
+size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) {
+  size_t n = 0;
   if (!m || !m->paged_weights) return n;
   const PagedWeightsState& st = *m->paged_weights;
   const ExpertCacheState& c = st.expert_cache;
@@ -383,11 +383,7 @@ ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int 
     const ExpertLayer& el = st.expert_layers[li];
     if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el) && slots_can_serve(m, c, l, el))) continue;
     const bool drafter = st.drafter_expert_layer >= 0 && el.physical_layer == st.drafter_expert_layer;
-    const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
-    for (int b : el.moe_blocks) {
-      n.blocks += launches;
-      if (std::get<MoeBlock>(m->blocks[size_t(b)]).latent > 0) n.beside += launches;
-    }
+    n += el.moe_blocks.size() * (drafter ? size_t(std::max(mtp_steps, 0)) : 1);
   }
   return n;
 }

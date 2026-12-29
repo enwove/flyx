@@ -241,7 +241,7 @@ void cache_trace(const char* what, int E, int S, int P, int held, int alone, siz
     } else {
       expert_cache_plan(rig.t, ids, pairs, st);
       const int blocks = at % 3 ? 0 : 7;
-      const size_t part = rig.t.bytes / 32 * 16;  // the copies in two parts, as a latent block's go beside it
+      const size_t part = rig.t.bytes / 32 * 16;  // the copies in two parts, as a round's go beside its GEMMs
       if (at % 4 == 1 && part) {
         expert_cache_fill(rig.t, st, blocks, 0, part);
         expert_cache_fill(rig.t, st, blocks, part);

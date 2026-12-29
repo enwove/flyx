@@ -5151,22 +5151,16 @@ struct MoeRun {
   // whose expert calls take H and I.
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
-  // The layer's expert cache (paged_experts).  In a round of a latent block, its copies run beside what this stream
-  // does between the router and the experts' GEMMs (latent_down, and the MLP beside the experts; from the side rows'
-  // READ on, the mixer too: routes_ahead): the plan right after the router (route_experts), the copies on the gather
-  // stream, which paged_experts waits for.  The same kernels in the same order on the cache's tables; the work beside
-  // them reads none of what they write.
+  // The layer's expert cache (paged_experts), whose rounds always run direct (direct_experts: a layer that gathers or
+  // leaves experts to the CPU has none).  A round's copies run on the gather stream beside this one's work, in two
+  // parts (expert_cache_beside): the plan right after the router (route_experts), then the planes ahead of the down
+  // planes beside what lies between the router and the experts' GEMMs (a latent block's latent_down, and the MLP
+  // beside its experts; from the side rows' READ on, the mixer too: routes_ahead), then the down planes beside the
+  // gate|up GEMM and its activation (gather_gate: the first part's end; the gather stream's join: the copies').  The
+  // same kernels in the same order on the cache's tables; the work beside them reads none of what they write.
   const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
-  const bool cache_beside = cache_runs && latent && ps.round && !ps.batch && s->m->opt.expert_overlap &&
-                            s->gather_side.st && st == s->st;
-  // Copies made beside in two parts (expert_cache_beside's first): an expert's gate|up planes, which its object holds
-  // ahead of its down planes, and the rest, so that the gate|up GEMM and its activation run while the down planes
-  // copy (gather_gate: the first part's end; the gather stream's join: the copies'); where the round's experts run
-  // direct (direct_experts: neither gathered nor on the CPU) and no per-expert scale lies past the down planes.
-  const size_t cache_first = cache_beside && !f.separate_gate_up && !f.paged_has_rs && !f.paged_any_cpu_compute &&
-                                     !f.paged_gather_multi && !f.paged_gather_r1
-                                 ? f.paged_dn.data_off
-                                 : 0;
+  const bool cache_beside =
+      cache_runs && ps.round && !ps.batch && s->m->opt.expert_overlap && s->gather_side.st && st == s->st;
   float* const gu_out = fuse_act ? rv.b.moe_act : rv.b.moe_gu;  // the gate|up GEMM's: activations [I], or its rows
   const int gu_ld = fuse_act ? I : 2 * I;
   const int ldu = s->m->need.lora;
@@ -5616,8 +5610,8 @@ void MoeRun::route_experts(const float* r_rows) {
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, nullptr, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   if (cache_beside)
-    expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
-                        s->gather_side.join, cache_first, s->gather_gate);
+    expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, f.paged_dn.data_off, st, s->gather_side.st,
+                        s->gather_side.fork, s->gather_gate, s->gather_side.join);
 }
 
 void MoeRun::place_shared_expert() {
@@ -5886,11 +5880,10 @@ void MoeRun::paged_experts() {
   // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
   // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
   // wait (moe_bank_down) starts after that kernel's, so after the copies.  Copies made beside (cache_beside,
-  // route_experts) are waited for here, before that kernel: their first part alone where they come in two
-  // (cache_first), the rest before the down GEMM (direct_experts).  A pass of more pairs than a plan takes reads the
-  // experts where they are.
+  // route_experts): their first part is waited for here, before that kernel, the rest before the down GEMM
+  // (direct_experts).  A pass of more pairs than a plan takes reads the experts where they are.
   if (cache_beside) {
-    CK(cudaStreamWaitEvent(st, cache_first ? s->gather_gate : s->gather_side.join, 0));
+    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
   } else if (cache_runs) {
     expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
     expert_cache_fill(*f.paged_cache, st);
@@ -6066,7 +6059,7 @@ void MoeRun::direct_experts() {
     Activations a;
     if (f.separate_gate_up) direct_gate_and_up(x, a);
     else direct_gate_up(x, a);
-    if (cache_first) CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));  // the down planes' copies (paged_experts)
+    if (cache_beside) CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));  // the down planes' copies (paged_experts)
     direct_down(x, a);
     lora_down(x);
   }

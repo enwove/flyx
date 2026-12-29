@@ -336,8 +336,8 @@ struct BackendOptions {
   int eagle4_beam = 4, eagle4_steps = 0;
   bool draft_kv16 = false;       // draft_kv=16: MTP, DFlash2 and DSpine caches in binary16 beside a scaled target
   bool expert_gather = true;
-  // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
-  // copies beside its projections (else right before its experts' GEMMs).
+  // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a round's expert cache copies
+  // beside its GEMMs too (else right before them).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
   // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
@@ -839,7 +839,6 @@ struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
-  size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
@@ -1670,7 +1669,7 @@ struct flyx_seq {
   // nor before Launch::side's GEMMs.
   flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
-  // gate|up copies are in, a gather's or the expert cache's first part: MoeRun::cache_first).
+  // gate|up copies are in, a gather's or the expert cache's: MoeRun::cache_beside).
   flyx::cuda::SideStream gather_side{};
   // A drafted round's start: the fold of its gated delta nets the round before it left (gdn_fold_due) beside its
   // drafting (Pass::fold_ahead).

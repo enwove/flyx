@@ -46,7 +46,6 @@ struct Model {
   bool cpu = true;      // expert_hybrid=1 loads (squared-ReLU experts have no CPU path)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
   bool loop_bits = true;  // the per-group loop (moe_tables=0) gives the table kernels' bits
-  bool latent = false;    // its MoE blocks run on latent rows (a cache's copies beside the block's projections)
   // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
   // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
   // they did.
@@ -409,7 +408,7 @@ void served(const Model& m, const std::string& what) {
 }
 
 // A reply's rounds run from their graph: the room a session keeps for its graphs counts the cache's kernels ahead of
-// each cached block's GEMMs, and a latent block's branches to its copies beside them (expert_overlap=1), which the
+// each cached block's GEMMs, and the branches to its copies beside them (expert_overlap=1), which the
 // rounds the load counted ran without (no decode plan was bound yet).  Plain rounds alone (no lookup), so the room
 // holds their graph and no other; no gathers, whose flags would have the rounds counted again.  And the MTP layer's
 // rounds (mtp), with the cache live on the target's layers (the MTP layer's experts are part of the drafter's weights,
@@ -489,7 +488,7 @@ void model_cases(const Model& m, const char* only) {
                                    {"expert_cache_mb=0", Case::kNone},
                                    // Rounds that read each expert at an address of its own: no layer has a cache.
                                    {"moe_tables=0", Case::kNone},
-                                   // A latent block's copies in line, before its experts.
+                                   // The copies in line, before the experts.
                                    {"expert_overlap=0", Case::kCache},
                                    // The CPU computes the cold experts it has kernels for; the others are cached.
                                    {"expert_hybrid=1", Case::kEither}};
@@ -509,9 +508,7 @@ void model_cases(const Model& m, const char* only) {
     wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
-    if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits) ||
-        (c.options == "expert_overlap=0" && !m.latent))
-      continue;
+    if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits)) continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
     std::unique_ptr<AheadLog> ahead;
@@ -608,12 +605,12 @@ int main(int argc, char** argv) {
         {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, true, false},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
-         false, false, true, true},
+         false, false, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
-         false, false, true, true},
+         false, false, true},
         // A router of 512 experts, as the real models': its rounds route ahead of the mixer.
         {nemo + "/nemochonk-wide-MXFP4.gguf", "nemochonk_wide", 6, true, nemo + "/mtp-nemochonk-wide-MXFP4.gguf",
-         false, false, true, true, true},
+         false, false, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);

@@ -188,22 +188,19 @@ void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, 
       t.copies, t.copy, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
 }
 
-void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
-                         cudaEvent_t fork, cudaEvent_t join, size_t first, cudaEvent_t first_join) {
-  if (first && (!first_join || first % 16 || first >= t.bytes))
-    throw std::logic_error("expert_cache_beside: a first part of the copies that is none of an expert's");
+void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, size_t first, cudaStream_t st,
+                         cudaStream_t side, cudaEvent_t fork, cudaEvent_t first_join, cudaEvent_t join) {
+  const auto ok = [](cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' fork and joins");
+  };
+  if (!first) throw std::logic_error("expert_cache_beside: no planes ahead of the down planes");
   expert_cache_plan(t, ids, pairs, st);
-  if (cudaEventRecord(fork, st) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)
-    throw std::runtime_error("expert_cache_beside: the copies' fork");
-  if (first) {
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
-    if (cudaEventRecord(first_join, side) != cudaSuccess)
-      throw std::runtime_error("expert_cache_beside: the first copies' join");
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
-  } else {
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks);
-  }
-  if (cudaEventRecord(join, side) != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' join");
+  ok(cudaEventRecord(fork, st));
+  ok(cudaStreamWaitEvent(side, fork, 0));
+  expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
+  ok(cudaEventRecord(first_join, side));
+  expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
+  ok(cudaEventRecord(join, side));
 }
 
 }  // namespace flyx::cuda
