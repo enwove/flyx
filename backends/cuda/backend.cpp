@@ -1074,11 +1074,10 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, kAttnRelMaxSplits),
       table_whole_opt("attn_round_far", &KernelOptions::attn_round_far, &BackendOptions::attn_round_far_given),
-      kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
       auto_name_choice_opt("moe_nvfp4_rounds", &KernelOptions::moe_nvfp4_rounds, &BackendOptions::nvfp4_rounds_given,
-                           {"mma", "vec", "q8"}),
+                           {"mma", "q8"}),
       auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
@@ -1248,7 +1247,6 @@ const EnvAlias kEnvAliases[] = {
     // (4 in a build without its kernels, FLYX_TUNE_CANDIDATES off: one block, which is what would run)
     {"FLYX_SC_CLUSTER", "sc_cluster",
      [](BackendOptions* o, int v) { o->kernels.sc_cluster = v == 8 || (FLYX_TUNE_CANDIDATES && v == 4) ? v : 1; }},
-    {"FLYX_MOE_VEC", "moe_vec", [](BackendOptions* o, int v) { o->kernels.moe_vec = v != 0; }},
     {"FLYX_WARM", "warm", [](BackendOptions* o, int v) { o->kernels.warm = v & kWarmAll; }},
     {"FLYX_EXPERT_PREFETCH", "expert_prefetch",
      [](BackendOptions* o, int v) { o->kernels.expert_prefetch = v == 0 || v == 2 ? v : 1; }},
@@ -1310,12 +1308,11 @@ bool parse_options(const char* text, BackendOptions* o, std::string* err) {
   // and the mapped path where they name the tensor cores' (the hybrid hands no gate|up to the CPU under them).  Resolved
   // here, after every option of the text, so the rest of the backend sees only mapped or hybrid.
   if (o->expert_path == 3) {
-    const bool rounds_given = o->nvfp4_rounds_given || o->kernels.moe_vec;
-    if (!rounds_given) {
+    if (!o->nvfp4_rounds_given) {
       o->kernels.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       o->nvfp4_rounds_given = true;
     }
-    o->expert_path = rounds_given && nvfp4_rounds_of(o->kernels) == kNvfp4RoundsMma ? 1 : 2;
+    o->expert_path = o->kernels.moe_nvfp4_rounds == kNvfp4RoundsMma ? 1 : 2;
   }
   return true;
 }

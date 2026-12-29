@@ -329,8 +329,8 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       }
 
       // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
-      // never std::max across unrelated vec/q8 kernels!
-      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      // never std::max across other rounds' kernels!
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 2) ? pf.rounds : -1;
       // Gate 4 (docs/design/numerics.md): backend sets pf.cpu_gpu_order=true only when every MoE layer's CPU
       // split-plane kernel matches GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP), paired with exact SiTU/SwiGLU.
       out.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order && pf.exact_situ);

@@ -570,7 +570,7 @@ void Engine::refresh_cold_layer_caps() {
     flyx_plan_facts pf{};
     if (api_->plan_facts(bm_, &pf) == 0) {
       hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
-      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 2) ? pf.rounds : -1;
       if (rounds_idx >= 0 && pf.hybrid_dot[rounds_idx] > 0.0) {
         const double bw = pf.hybrid_dot[rounds_idx] / 1000.0;
         if (hardware_speeds_.param_stamps[size_t(plan::SpeedParam::cpu_cold)].source == plan::ParamProvenance::kPrior) {

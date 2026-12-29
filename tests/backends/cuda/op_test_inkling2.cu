@@ -4077,11 +4077,10 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     sc.q8_s = dev<float>(sc.stage_elems / 16);
     sc.down_buf = dev<float>(size_t(Mmax) * std::max(2 * I, H));
 
-    KernelOptions ko_q8 = opts(TL), ko_mma = opts(TL), ko_vec = opts(TL);
+    KernelOptions ko_q8 = opts(TL), ko_mma = opts(TL);
     ko_q8.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     ko_q8.moe_dp4a = -1;
     ko_mma.moe_nvfp4_rounds = kNvfp4RoundsMma;
-    ko_vec.moe_nvfp4_rounds = kNvfp4RoundsVec;
     Launch RL = TL;
     RL.opt = &ko_q8;
     RL.round_rows = true;
@@ -4092,11 +4091,10 @@ void test_nvfp4_moe_q8_mma_and_gather() {
                             (gc.has_rs ? " rs)" : ")");
     const bool gate_ok = paged_gather_shape_refusal(l) != nullptr &&
                          paged_gather_shape_refusal(l, &ko_mma) != nullptr &&
-                         paged_gather_shape_refusal(l, &ko_vec) != nullptr &&
                          paged_gather_shape_refusal(l, &ko_q8) == nullptr &&
                          paged_gather_refusal(l, Rmax, &sc, RL) == nullptr &&
                          paged_gather_refusal(l, Rmax, &sc, RL_mma) != nullptr;
-    std::printf("  %-4s %-56s\n", gate_ok ? "ok" : "FAIL", (tag + " admits q8 only, refuses default/mma/vec").c_str());
+    std::printf("  %-4s %-56s\n", gate_ok ? "ok" : "FAIL", (tag + " admits q8 only, refuses default/mma").c_str());
     if (!gate_ok) ++g_fail;
 
     float* x = up(randv(size_t(Rmax) * H, 0.25));
@@ -5936,19 +5934,11 @@ void test_inkling2_moe() {
   msc.max_experts = E;
   msc.max_top_k = top_k;
 
-  // NVFP4 experts in either arithmetic contract at every width: bf16 inputs on tensor cores (the default,
-  // moe_nvfp4_rounds=mma) or float32 inputs on the vector kernels (moe_vec=1), each against float64 with its own input
-  // rounding.  moe_nvfp4_rounds=vec takes the vector kernels for rounds and passes of 16 rows or fewer and the tensor
-  // cores for longer prompt passes (checked below against both).
-  bool vec_nvfp4 = false;
+  // NVFP4 experts on the tensor cores (moe_nvfp4_rounds=mma) at every width, against float64 with bf16 inputs.
   const KernelOptions* const default_opts = TL.opt;
-  KernelOptions vec_opts = opts(TL), mma_opts = opts(TL);
-  vec_opts.moe_vec = true;
+  KernelOptions mma_opts = opts(TL);
   mma_opts.moe_nvfp4_rounds = kNvfp4RoundsMma;
-  auto set_moe_vec = [&](bool vec) {
-    vec_nvfp4 = vec;
-    TL.opt = vec ? &vec_opts : &mma_opts;
-  };
+  TL.opt = &mma_opts;
   ExpertMat nvfp4_down{};
   // Single-launch grouped-expert decode and grouped gather (backends/cuda/kernels/expert_groups.h): split the E
   // experts across independent fixed-VA buffers (first half on device, second half in mapped pinned host memory
@@ -6238,7 +6228,7 @@ void test_inkling2_moe() {
     // kernel in the scratch's chunks: the same bits, checked below).
     const KernelOptions* entry_opts = TL.opt;
     KernelOptions legacy_opts = opts(TL);
-    const bool nvfp4_tiles = round_a16 && w_gu.q && !w_gu.packed() && !vec_nvfp4;
+    const bool nvfp4_tiles = round_a16 && w_gu.q && !w_gu.packed();
     const std::string pk = w_gu.packed() ? "moe_mmq " : "moe_nvfp4 ";
     if ((round_q8 && w_gu.packed()) || nvfp4_tiles) {
       float* d_want_in = up(want_act);
@@ -6468,21 +6458,20 @@ void test_inkling2_moe() {
         Vec staged = down(d_act_unfused, elems);
         const Vec y = down(d_y_direct, size_t(rows) * H);
 
-        const bool bf16_down = moe_round_bf16_down(nvfp4_down, rows, top_k, I, &msc, TL);
-        if (bf16_down == vec_nvfp4) {
+        if (!moe_round_bf16_down(nvfp4_down, rows, top_k, I, &msc, TL)) {
           std::printf("  FAIL mixed MoE down input representation %s\n", tag.c_str());
           ++g_fail;
+          continue;
         }
-        if (bf16_down) round_bf16(staged);
+        round_bf16(staged);
         moe_stage_q8(d_x, H, H, rows, msc, moe_q8_mins(scaled_gu), TL.st);
         CK(cudaMemset(d_y_direct, 0, size_t(rows) * H * sizeof(float)));  // an accidental restage sees zeros
         CK(cudaMemset(d_act_unfused, 0xFF, elems * sizeof(float)));
         moe_gate_up(d_y_direct, H, scaled_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
-                    bf16_down ? nullptr : d_act_unfused, I, &msc, TL, true, bf16_down ? packed_act : nullptr);
-        const Vec got = bf16_down ? down_bf16(packed_act, elems) : down(d_act_unfused, elems);
+                    nullptr, I, &msc, TL, true, packed_act);
+        const Vec got = down_bf16(packed_act, elems);
         expect_bits("mixed MoE fused SiTU == generic " + tag, got, staged);
-        moe_down(bf16_down ? nullptr : d_act_unfused, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I,
-                 d_y_direct, H, false, &msc, TL, bf16_down ? packed_act : nullptr);
+        moe_down(nullptr, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I, d_y_direct, H, false, &msc, TL, packed_act);
         expect_bits("mixed MoE NVFP4 down fused == generic " + tag, down(d_y_direct, size_t(rows) * H), y);
         if (rows == 1) solo = got;
         else expect_bits("mixed SiTU row alone == grouped " + tag, solo, Vec(got.begin(), got.begin() + solo.size()));
@@ -6503,7 +6492,7 @@ void test_inkling2_moe() {
         bool within = true;
         for (size_t i = 0; i < elems; ++i) {
           const double lo = from_bf16(to_bf16(ref[i] - tolerance)), hi = from_bf16(to_bf16(ref[i] + tolerance));
-          within &= bf16_down ? (lo <= got[i] && got[i] <= hi) : std::fabs(ref[i] - got[i]) <= tolerance;
+          within &= lo <= got[i] && got[i] <= hi;
         }
         std::printf("  %-4s mixed MoE SiTU against float64 %s\n", within ? "ok" : "FAIL", tag.c_str());
         if (!within) ++g_fail;
@@ -6596,10 +6585,10 @@ void test_inkling2_moe() {
     expect_bits("expert bank down " + label, down(d_y_direct, size_t(R) * H), prefill_bf16 ? chunks_y : got_y_grp);
     // A staged prompt pass's banks (the CPU cold-expert path's streamed_prefill): each bank takes the whole pass, which
     // the dispatcher splits into its own chunks (8 rows a chunk, room staged for 16 to 32), the deferred down pairs
-    // each at its place for the one sum.  The one GEMM's bits.  (NVFP4's vector kernels take 16 rows a call there.)
+    // each at its place for the one sum.  The one GEMM's bits.
     Launch whole_pass = TL;
     whole_pass.pass_rows = R;
-    if (!(w_gu.q && moe_nvfp4_vec(whole_pass, R))) {
+    {
       auto whole = msc;
       whole.chunk_rows = 8;
       whole.group_rows = R;
@@ -6625,7 +6614,7 @@ void test_inkling2_moe() {
     // read them from the stage buffer: the input rows are poisoned (NaN) after that first call wherever it left them
     // staged whole, so a later call that staged again, or read them directly, would read the poison.  Types whose
     // kernels read the float32 rows (bf16, a16h) stage nothing and keep their inputs.  The one GEMM's bits.
-    if (!(w_gu.q && moe_nvfp4_vec(whole_pass, R))) {
+    {
       auto once = msc;  // chunk_rows R: one chunk for the whole pass
       once.group_rows = R;
       float* x_in = dev<float>(size_t(R) * H);
@@ -6670,7 +6659,7 @@ void test_inkling2_moe() {
     float* d_y_1 = dev<float>(size_t(H));
     const MoeScratch* sc_gu_1 = (w_gu.packed() && w_gu.blk.q8) ? &msc : nullptr;
     // NVFP4 weights' tensor-core down GEMM refuses to run without a scratch.
-    const MoeScratch* sc_dn_1 = (w_dn.q ? !vec_nvfp4 : w_dn.packed() && w_dn.blk.q8) ? &msc : nullptr;
+    const MoeScratch* sc_dn_1 = (w_dn.q || (w_dn.packed() && w_dn.blk.q8)) ? &msc : nullptr;
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                 beta, lb}, true, d_act_1, I,
                 sc_gu_1, TL);
@@ -6780,58 +6769,9 @@ void test_inkling2_moe() {
              false, &msc, TL);
     Vec got_y8 = down(d_y_8, size_t(8) * H);
     if (prefill_bf16) expect("moe R=8 grouped vs float64 on float32 inputs " + label, got_y8, round_rows(r8_0, 8), tol);
-    if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
-      const auto a = want_act.begin() + ptrdiff_t(r8_0) * top_k * I;
-      const auto y = want_out.begin() + ptrdiff_t(r8_0) * H;
-      expect("NVFP4 R=8 SiTU vs float64", down(d_act_8, size_t(8) * top_k * I), Vec(a, a + 8 * top_k * I), 1.5e-4);
-      expect("NVFP4 R=8 down vs float64", got_y8, Vec(y, y + 8 * H), 1.5e-4);
-    }
     Vec got_y8_rr(got_y8.begin() + ptrdiff_t(rr - r8_0) * H, got_y8.begin() + ptrdiff_t(rr - r8_0 + 1) * H);
     if (!prefill_bf16) expect_bits("moe R=8 grouped == R=37 grouped " + label, got_y8_rr, got_ygrp_rr);
     expect_bits("moe R=8 grouped == R=1 staged " + label, got_y8_rr, got_y1_staged);
-
-    if (w_gu.q && !w_gu.packed() && vec_nvfp4) {
-      // Repeat reference rows across the scratch/microtile boundaries. Shift the input and output of gate/up
-      // by a float and pad the input stride so both aligned and scalar loads must produce the same bits.
-      constexpr int max_rows = 257;
-      const int stride = H + 1;
-      Vec padded(1 + size_t(max_rows) * stride), weights(size_t(max_rows) * top_k);
-      std::vector<int> ids(size_t(max_rows) * top_k);
-      Vec acts(size_t(max_rows) * top_k * I), outputs(size_t(max_rows) * H);
-      for (int r = 0; r < max_rows; ++r) {
-        const int src = r % R;
-        std::copy_n(x.data() + src * H, H, padded.data() + 1 + r * stride);
-        std::copy_n(eidx.data() + src * top_k, top_k, ids.data() + r * top_k);
-        std::copy_n(ew.data() + src * top_k, top_k, weights.data() + r * top_k);
-        std::copy_n(got_act_f.data() + src * top_k * I, top_k * I, acts.data() + r * top_k * I);
-        std::copy_n(got_y_grp.data() + src * H, H, outputs.data() + r * H);
-      }
-      float* input = up(padded);
-      float* weight = up(weights);
-      int* expert = dev<int>(ids.size());
-      CK(cuda_copy(expert, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-      float* activation = dev<float>(1 + acts.size());
-      float* output = dev<float>(outputs.size());
-      const MoeScratch* scratch_modes[] = {&msc, nullptr};
-      for (const MoeScratch* scratch : scratch_modes) {
-        for (int nr : {1, 8, 16, 17, 37, 256, 257}) {
-          const int grouped = moe_gate_up(input + 1, stride, w_gu, expert, nr, top_k, I, H, MoeAct{FLYX_MOE_SITU,
-                                          beta, lb}, true,
-                                          activation + 1, I, scratch, TL);
-          moe_down(activation + 1, I, w_dn, expert, weight, nr, top_k, H, I, output, H, false, scratch, TL,
-                   nullptr, grouped);
-          const size_t ac = size_t(nr) * top_k * I, yc = size_t(nr) * H;
-          const std::string tag = std::to_string(nr) + (scratch ? " with scratch" : " without scratch");
-          expect_bits("NVFP4 gate/up R=" + tag, down(activation + 1, ac), Vec(acts.begin(), acts.begin() + ac));
-          expect_bits("NVFP4 down R=" + tag, down(output, yc), Vec(outputs.begin(), outputs.begin() + yc));
-        }
-      }
-      CK(cudaFree(input));
-      CK(cudaFree(weight));
-      CK(cudaFree(expert));
-      CK(cudaFree(activation));
-      CK(cudaFree(output));
-    }
 
     // The down GEMM takes over the grouping by expert that the gate|up GEMM leaves (moe_gate_up's return) where its
     // tiles are the ones it would make, else groups again: the same bits either way, at row counts where the two
@@ -7094,14 +7034,10 @@ void test_inkling2_moe() {
     Vec gu_f64, dn_f64;
     make_nvfp4_experts(gu_raw, 2 * I, H, &w_gu, &gu_f64);
     make_nvfp4_experts(dn_raw, H, I, &nvfp4_down, &dn_f64);
-    for (bool vec : {false, true}) {
-      set_moe_vec(vec);
-      run_and_check(vec ? "nvfp4 moe_vec" : "nvfp4 mma", w_gu, nvfp4_down, gu_f64, dn_f64, !vec, false, false, 3e-5);
-    }
-    // moe_nvfp4_rounds=vec: a call's bits are moe_vec's where its pass has 16 rows or fewer or it is a round's
-    // (Launch::round_rows, a wide round of 37 here), the tensor cores' where its pass is longer (Launch::pass_rows: a
-    // call of 4 rows of a pass of 37 too), gate|up SiTU and the down GEMM both.  The default: the tensor cores' bits in
-    // every one of those calls.
+    run_and_check("nvfp4 mma", w_gu, nvfp4_down, gu_f64, dn_f64, true, false, false, 3e-5);
+    // The kernels' default: the tensor cores' bits in every call of a round or a pass, a wide round of 37
+    // (Launch::round_rows) and a call of 4 rows of a pass of 37 (Launch::pass_rows) too, gate|up SiTU and the down GEMM
+    // both.
     {
       auto run = [&](const KernelOptions* o, int r0, int rows, int pass, bool round) {
         Launch l = TL;
@@ -7121,36 +7057,21 @@ void test_inkling2_moe() {
         cudaFree(y);
         return got;
       };
+      KernelOptions defaults = opts(TL);
+      defaults.moe_nvfp4_rounds = KernelOptions{}.moe_nvfp4_rounds;
       struct Case {
         int r0, rows, pass;
-        bool round, vec;
+        bool round;
         const char* what;
       };
-      for (const Case& c : {Case{19, 1, 0, false, true, "1 row"}, Case{16, 8, 0, false, true, "8 rows"},
-                            Case{0, 16, 0, false, true, "16 rows"}, Case{0, R, 0, false, false, "a pass of 37"},
-                            Case{R - 4, 4, R, false, false, "4 rows of a pass of 37"},
-                            Case{0, R, 0, true, true, "a wide round of 37"}}) {
-        KernelOptions vec_rounds = opts(TL), defaults = opts(TL);
-        vec_rounds.moe_vec = defaults.moe_vec = false;
-        vec_rounds.moe_nvfp4_rounds = kNvfp4RoundsVec;
-        defaults.moe_nvfp4_rounds = KernelOptions{}.moe_nvfp4_rounds;
-        expect_bits(std::string("nvfp4 moe_nvfp4_rounds=vec: ") + c.what + (c.vec ? " == moe_vec" : " == mma"),
-                    run(&vec_rounds, c.r0, c.rows, c.pass, c.round),
-                    run(c.vec ? &vec_opts : &mma_opts, c.r0, c.rows, c.pass, c.round));
+      for (const Case& c : {Case{19, 1, 0, false, "1 row"}, Case{16, 8, 0, false, "8 rows"},
+                            Case{0, 16, 0, false, "16 rows"}, Case{0, R, 0, false, "a pass of 37"},
+                            Case{R - 4, 4, R, false, "4 rows of a pass of 37"},
+                            Case{0, R, 0, true, "a wide round of 37"}})
         expect_bits(std::string("nvfp4 default: ") + c.what + " == mma", run(&defaults, c.r0, c.rows, c.pass, c.round),
                     run(&mma_opts, c.r0, c.rows, c.pass, c.round));
-      }
-      KernelOptions vec_rounds = opts(TL);
-      vec_rounds.moe_vec = false;
-      vec_rounds.moe_nvfp4_rounds = kNvfp4RoundsVec;
-      Launch lv{};
-      lv.opt = &vec_rounds;
-      const bool rounds = moe_nvfp4_vec(lv, 16) && !moe_nvfp4_vec(lv, 17) &&
-                          !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, lv);
-      std::printf("  %-4s nvfp4 moe_nvfp4_rounds=vec: 16 rows or fewer on the vector kernels, float32 down inputs\n",
-                  rounds ? "ok" : "FAIL");
-      if (!rounds) ++g_fail;
-      const bool mma = moe_nvfp4_rounds_kind(Launch{}, 1) == kNvfp4RoundsMma && !moe_nvfp4_vec(Launch{}, 16) &&
+      const bool mma = moe_nvfp4_rounds_kind(Launch{}, 1) == kNvfp4RoundsMma &&
+                       moe_nvfp4_rounds_kind(Launch{}, 16) == kNvfp4RoundsMma &&
                        moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, Launch{});
       std::printf("  %-4s nvfp4 default: the tensor cores at every width, bf16 down inputs\n", mma ? "ok" : "FAIL");
       if (!mma) ++g_fail;
@@ -7159,10 +7080,9 @@ void test_inkling2_moe() {
     // against float64 on those inputs (the rows and the activations rounded to 8 bits a 32-value group, as the GGML
     // block experts' rounds take theirs): calls of 1, 8 and 16 rows and a wide round of 37, gate|up raw, SiTU and down;
     // fused == unfused (situ_rows); every row's bits those it has alone (class R), gate|up and down; and a pass of
-    // more than 16 rows (37, and a call of 4 of its rows) the tensor cores' bits, as the other rounds' kinds keep.
+    // more than 16 rows (37, and a call of 4 of its rows) the tensor cores' bits.
     {
       KernelOptions q8_opts = opts(TL);
-      q8_opts.moe_vec = false;
       q8_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
       struct Got {
         Vec raw, act, unfused, out;
@@ -7245,7 +7165,7 @@ void test_inkling2_moe() {
       Launch lq{};
       lq.opt = &q8_opts;
       const bool kinds = moe_nvfp4_rounds_kind(lq, 16) == kNvfp4RoundsQ8 &&
-                         moe_nvfp4_rounds_kind(lq, 17) == kNvfp4RoundsMma && !moe_nvfp4_vec(lq, 1) &&
+                         moe_nvfp4_rounds_kind(lq, 17) == kNvfp4RoundsMma &&
                          !moe_round_bf16_down(nvfp4_down, 4, top_k, I, &msc, lq) &&
                          moe_round_q8(w_gu, 4, top_k, H, &msc, lq) && !moe_round_q8(w_gu, 4, top_k, H, &msc, Launch{});
       std::printf("  %-4s nvfp4 q8 rounds: 16 rows or fewer staged in 8 bits, float32 down inputs\n",
@@ -7820,7 +7740,6 @@ void test_inkling2_moe() {
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
       }
     }
-    set_moe_vec(false);
     // DIRECT_R1 fused down combine (L.scratch->round_count) vs unfused k_moe_weighted_sum (L.scratch == nullptr):
     // bit-identical for both accumulate=false and accumulate=true, including partial trailing tiles (H % 32 != 0)
     // and top_k > 2, with all ceil_div(H, 32) split counters reset to zero.
@@ -8058,36 +7977,25 @@ void test_inkling2_moe() {
         moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, L0);
         expect_bits("moe_nvfp4=2 a round's 37 rows == moe_nvfp4=0", round_act, down(act_s, size_t(R) * top_k * I));
       }
-      // moe_vec=1 + moe_nvfp4=2 decoupling: prompt passes (> 16 rows) keep W4A4 bits; rounds keep F32 vector bits.
+      // moe_nvfp4_rounds=q8 with moe_nvfp4=2: prompt passes (> 16 rows) keep W4A4's bits; rounds the q8 rounds' bits.
       {
-        KernelOptions vec_a4_opts = a4_opts;
-        vec_a4_opts.moe_vec = true;
-        Launch Lv4 = TL;
-        Lv4.opt = &vec_a4_opts;
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, Lv4);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt gate|up == moe_nvfp4=2", down(act_s, size_t(R) * top_k * I),
-                    got_act);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 prompt down == moe_nvfp4=2", down(y_s, size_t(R) * H), y37);
-
-        Launch Lv4_round = Lv4;
-        Lv4_round.round_rows = true;
-        KernelOptions vec_only_opts = a4_opts;
-        vec_only_opts.moe_nvfp4 = 1;
-        vec_only_opts.moe_vec = true;
-        Launch Lv1_round = TL;
-        Lv1_round.opt = &vec_only_opts;
-        Lv1_round.round_rows = true;
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m,
-                    Lv4_round);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv4_round);
-        const Vec got_vr_act = down(act_s, size_t(R) * top_k * I), got_vr_y = down(y_s, size_t(R) * H);
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m,
-                    Lv1_round);
-        moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, Lv1_round);
-        expect_bits("moe_vec=1 + moe_nvfp4=2 round gate|up == moe_vec=1", got_vr_act,
-                    down(act_s, size_t(R) * top_k * I));
-        expect_bits("moe_vec=1 + moe_nvfp4=2 round down == moe_vec=1", got_vr_y, down(y_s, size_t(R) * H));
+        KernelOptions q8_a4_opts = a4_opts, q8_only_opts = a4_opts;
+        q8_a4_opts.moe_nvfp4_rounds = q8_only_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+        q8_only_opts.moe_nvfp4 = 1;
+        auto run = [&](const KernelOptions* o, bool round) {
+          Launch l = TL;
+          l.opt = o;
+          l.round_rows = round;
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_s, I, &m, l);
+          moe_down(act_s, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &m, l);
+          return std::pair{down(act_s, size_t(R) * top_k * I), down(y_s, size_t(R) * H)};
+        };
+        const auto pass = run(&q8_a4_opts, false);
+        expect_bits("q8 rounds + moe_nvfp4=2 prompt gate|up == moe_nvfp4=2", pass.first, got_act);
+        expect_bits("q8 rounds + moe_nvfp4=2 prompt down == moe_nvfp4=2", pass.second, y37);
+        const auto both = run(&q8_a4_opts, true), q8_only = run(&q8_only_opts, true);
+        expect_bits("q8 rounds + moe_nvfp4=2 round gate|up == q8 rounds", both.first, q8_only.first);
+        expect_bits("q8 rounds + moe_nvfp4=2 round down == q8 rounds", both.second, q8_only.second);
       }
       // The 37 rows over and over in a pass of 300, and in passes of 260 and 257 grouped 256 rows at a time.
       for (const auto& [RR, group] : {std::pair{300, 300}, std::pair{260, 256}, std::pair{257, 256}}) {
@@ -8196,11 +8104,6 @@ void test_inkling2_moe() {
       make_blk_experts(H, I, use_q8 != 0, &w_dn, &dn_f64);
       run_and_check(std::string(bt.name) + (use_q8 ? "_q8" : "_a16h"), w_gu, w_dn, gu_f64, dn_f64, false,
                     use_q8 != 0, use_q8 == 0, 5e-5);
-      if (dt == FLYX_DT_GGML_Q4_K && use_q8) {  // the mixed MoE's float32 SiTU into the vector NVFP4 down GEMM
-        set_moe_vec(true);
-        run_and_check(std::string(bt.name) + "_q8 moe_vec", w_gu, w_dn, gu_f64, dn_f64, false, true, false, 5e-5);
-        set_moe_vec(false);
-      }
       cudaFree(const_cast<uint8_t*>(w_gu.blk.data));
       cudaFree(const_cast<uint16_t*>(w_gu.blk.scales));
       cudaFree(const_cast<uint8_t*>(w_dn.blk.data));
@@ -8211,7 +8114,7 @@ void test_inkling2_moe() {
   cudaFree(const_cast<uint8_t*>(nvfp4_down.q));
   cudaFree(const_cast<uint8_t*>(nvfp4_down.s));
   cudaFree(const_cast<float*>(nvfp4_down.rs));
-  TL.opt = default_opts;  // set_moe_vec's options live in this function: the tests after it take the defaults again
+  TL.opt = default_opts;  // mma_opts lives in this function: the tests after it take the defaults again
 
   // (d) Multi-span non-power-of-2 K (Inkling-2 dimensions: H = 2304 -> 3 spans tail 8; I = 1152 -> 2 spans tail 4), in
   // passes of 19 and of 70 rows (4 experts, 2 a row: 9.5 and 35 rows an expert on average).  Under the tests' options

@@ -327,7 +327,7 @@ ABI 151 adds no callback. `flyx_open_options::prompt_attention` says how prompt 
 
 ABI 152 adds no callback. `flyx_backend_abilities::draft_pick_rows` says what a drafter's pick through a head reads of it: where the backend scans a 1-bit copy of the head packed with the drafter's weights (in their bytes), the rows it scores exactly for each row drafted (CUDA: its `kDraftCandCap`, 512, under `draft_head=pick` and any `draft_weights` but `exact`, for a head of whole groups of 128 values and 1025 tokens or more; a pick of more than `kDraftCands` candidates, a DeepSpec DSpark's 1024, scores up to twice its candidates and is priced at 512 all the same); 0, the whole head. A round's price reads the head as the pick does.
 
-ABI 153 adds no callback. `flyx_expert_cache_layer` loses `fixed_percent`: rounds may replace every resident of the layer with a pinned host copy, up to `most_slots` of them.
+ABI 153 adds no callback. `flyx_expert_cache_layer` loses `fixed_percent`: rounds may replace every resident of the layer with a pinned host copy, up to `most_slots` of them. `flyx_plan_facts` holds the hybrid's and the CPU's rates for the two kinds of NVFP4 rounds there are: `mma` (0) and `q8` (1).
 
 ## 6. Core Invariants
 

@@ -4855,27 +4855,23 @@ const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, boo
 // a host expert for every pair), or whose visits are expected to save less than its kernels cost (the placement's
 // look at the layer's routes, hybrid_pays_for), records none of it.
 // The round's own gate|up kernel is the one the CPU reproduces: 8-bit inputs on dp4a for the GGML block types and for
-// NVFP4 under the q8 rounds (moe_nvfp4_rounds=q8: FLYX_DT_GGML_NVFP4 to the CPU), the vector kernels for NVFP4 under
-// the vector rounds (moe_nvfp4_vec: FLYX_DT_NVFP4) and the bf16 rows' round kernels (kColdBf16Rows), these two on the
-// round's float32 inputs, with the scratch's grouping for a bank.
-static int hybrid_dtype(const Pass& ps, const ExpertMat& g) {
+// NVFP4 under the q8 rounds (moe_nvfp4_rounds=q8: FLYX_DT_GGML_NVFP4 to the CPU), and the bf16 rows' round
+// kernels (kColdBf16Rows) on the round's float32 inputs, with the scratch's grouping for a bank.
+static int hybrid_dtype(const ExpertMat& g) {
   if (g.packed()) return g.blk.dtype;
   if (g.bf16_rows()) return kColdBf16Rows;
-  return moe_nvfp4_rounds_kind(ps.v.L, ps.rows) == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_NVFP4;
+  return FLYX_DT_GGML_NVFP4;
 }
 static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
   if (!moe_act_base(f.act)) return false;  // what the CPU applies (hybrid_ring)
   auto ok = [&](const ExpertMat& g) {
-    if (g.packed()) return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
     if (g.bf16_rows()) return moe_round_bf16(g, ps.rows, f.top_k, msc);
-    return g.q && (hybrid_dtype(ps, g) == FLYX_DT_NVFP4 || moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L));
+    return moe_round_q8(g, ps.rows, f.top_k, f.hidden, msc, ps.v.L);
   };
   if (!ok(f.gate_up)) return false;
   if (!f.separate_gate_up) return true;
-  return ok(f.up) && cold_hybrid_same_inputs(hybrid_dtype(ps, f.gate_up), hybrid_dtype(ps, f.up));
+  return ok(f.up) && cold_hybrid_same_inputs(hybrid_dtype(f.gate_up), hybrid_dtype(f.up));
 }
-// Whether the CPU takes the round's 8-bit rows (staged by the norm, or for it) rather than its float32 ones.
-static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_split_f32_input(hybrid_dtype(ps, g)); }
 
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdWorkPlan& cold_plan) {
   const RowView& rv = ps.v;
@@ -4901,7 +4897,7 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
   if (!paged_down || f.down_b || !((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1)) return false;
   if (f.down.bf16_rows() || f.gate_up.bf16_rows())
     return f.down.bf16_rows() && f.gate_up.bf16_rows() && moe_round_bf16(f.down, ps.rows, f.top_k, msc);
-  return hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
+  return msc && msc->down_buf && msc->q8_a &&
          (!moe_q8_mins(f.down) || msc->q8_s) &&
          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
@@ -4915,7 +4911,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   if (!moe_act_base(f.act)) throw std::logic_error("hybrid_ring: an activation the hybrid's CPU does not apply");
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
-  const int dtype = hybrid_dtype(ps, g);
+  const int dtype = hybrid_dtype(g);
   HybridPublish a;
   a.slots = rv.b.moe_idx;
   a.ids = ids;
@@ -4947,7 +4943,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.expert_scales = f.paged_gu.scales_stride;
   if (f.separate_gate_up) {
     const ExpertMat& u = f.up;
-    a.up_dtype = hybrid_dtype(ps, u);
+    a.up_dtype = hybrid_dtype(u);
     a.paged_up_has_rs = int(f.paged_has_rs && u.rs != nullptr);
     a.paged_up_data_off = f.paged_up.data_off;
     a.paged_up_scales_off = f.paged_up.scales_off;
@@ -4957,7 +4953,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   }
   if (with_down) {
     const ExpertMat& d = f.down;
-    a.down_dtype = hybrid_dtype(ps, d);
+    a.down_dtype = hybrid_dtype(d);
     a.down_N = d.N;
     a.I = f.inter;
     a.situ_beta = moe_situ_beta(f.act);
@@ -4997,12 +4993,6 @@ static void hybrid_finish_planes(HybridFinish& a, int dtype, const HybridRows& r
     if (up) a.W_up = reinterpret_cast<const uint8_t*>(up->w);
     return;
   }
-  if (cold_split_f32_input(dtype)) {
-    a.xf = rows.x;
-    a.W = w.q;
-    a.S = w.s;
-    return;
-  }
   const ExpertMat blocks = nvfp4_q8_view(w);  // the planes as the q8 rounds' blocks; a packed mat as it is
   a.q8_a = rows.q8_a;
   a.q8_d = rows.q8_d;
@@ -5031,7 +5021,7 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
     HybridFinish a;
     a.box = rv.b.hybrid_box;
     a.visit = rv.b.hybrid_visit;
-    const int dtype = hybrid_dtype(ps, w);
+    const int dtype = hybrid_dtype(w);
     hybrid_finish_planes(a, dtype, {x, sc.q8_a, sc.q8_d, sc.q8_s}, w, up);
     a.N = w.N;
     a.I = f.inter;
@@ -5075,7 +5065,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
   const bool float_act = f.down.bf16_rows();
   // Late-only gate|up + exact SiTU into moe_act using the round's untouched gate|up inputs.
   {
-    const int dtype = hybrid_dtype(ps, g);
+    const int dtype = hybrid_dtype(g);
     const HybridMailbox& box = *rv.b.hybrid_box;
     HybridFinish a;
     a.box = &box;
@@ -5100,7 +5090,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
   if (!float_act)
     hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st, moe_q8_mins(d));
   {
-    const int down_dtype = hybrid_dtype(ps, d);
+    const int down_dtype = hybrid_dtype(d);
     HybridFinish a;
     a.box = rv.b.hybrid_box;
     a.visit = rv.b.hybrid_visit;
@@ -6012,7 +6002,7 @@ bool MoeRun::takes_hybrid() const {
 void MoeRun::hybrid_experts() {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const Slice x = slice(0, R);
-  const bool cpu_q8 = hybrid_q8_rows(ps, gate), cpu_down = hybrid_down_round(ps, f, msc, cold_plan);
+  const bool cpu_q8 = !gate.bf16_rows(), cpu_down = hybrid_down_round(ps, f, msc, cold_plan);
   const bool q8_in = rows_staged(), q8_ready = q8_in || cpu_q8, bf16 = bf16_round();
   if (cpu_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
   const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, x.idx, nullptr, nullptr, cpu_down);  // the CPU's pairs at -1

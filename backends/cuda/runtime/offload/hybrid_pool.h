@@ -2,7 +2,7 @@
 // The CPU side of the hybrid cold experts (weight-offload.md).  Worker threads watch the sequences' mailboxes while
 // rounds run: a visit's jobs split into column chunks that the workers take in turn, each computing its columns' raw
 // gate|up (and, whole-expert mode, down) using exact 32-stream CUDA-order SIMD on GGML_NVFP4 / Q8_0 (cold_q8.cpp),
-// 16-row panel Q4_K (q4k_panel.cpp) and bf16 rows (cold_bf16.cpp), or float32 dots on IQ* / vec NVFP4 (cold_dot.cpp),
+// 16-row panel Q4_K (q4k_panel.cpp) and bf16 rows (cold_bf16.cpp), or float32 dots on IQ* (cold_dot.cpp),
 // and the worker finishing the last chunk answers with the visit's generation.  The GPU rings a mailbox only once its
 // last generation is answered, so a mailbox never changes under the workers, and it waits a bounded time for each answer
 // before computing the same pairs itself: the workers' speed, their absence or a refusal changes no value on bit-exact
@@ -36,7 +36,6 @@ inline size_t hybrid_float_row(int cols, bool bf16) { return bf16 ? cold_bf16_pa
 // scratch.
 struct HybridScratchShape {
   int max_K = 0;            // widest hybrid gate|up hidden width (0: none)
-  bool need_f32 = false;    // any eligible gate|up takes float32 inputs (kColdBf16Rows, FLYX_DT_NVFP4)
   bool bf16 = false;        // any eligible gate|up or down is bf16 rows, whose float inputs are packed
   bool need_q8 = false;     // any eligible gate|up takes 8-bit mailbox inputs
   int max_down_I = 0;       // widest whole-expert down intermediate width (0: none)
@@ -175,7 +174,7 @@ class HybridPool {
     std::atomic<bool> answered{false};
     // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
     // outputs, SiTU/SwiGLU float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / GGML_NVFP4 / IQ*;
-    // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (bf16 rows' and FLYX_DT_NVFP4 vec rounds').  A bf16
+    // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (bf16 rows').  A bf16
     // down's float outputs and a bf16 gate|up's float inputs are packed for the pool's instruction set.
     std::vector<float> gu_scratch;
     std::vector<float> act_float;

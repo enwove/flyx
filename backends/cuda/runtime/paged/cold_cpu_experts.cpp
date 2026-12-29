@@ -17,7 +17,7 @@ namespace flyx::cuda::paged {
 int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds) {
   if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
   if (planes.q && planes.s)
-    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : 0;
   return planes.w ? kColdBf16Rows : 0;
 }
 
@@ -43,7 +43,7 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   const auto sync_t0 = std::chrono::steady_clock::now();
   const size_t prev_count = pool->panel_count();
   const size_t prev_bytes = pool->panel_bytes();
-  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  const int rounds = m->opt.kernels.moe_nvfp4_rounds;
   std::vector<HybridPool::Q4KPanelDesc> descs;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
@@ -116,7 +116,7 @@ void sync_hybrid_planes(PagedWeightsState& st, const ObjectTable& tbl) {
 ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo,
                                         HybridScratchShape* scratch, int* max_K, int* max_N) {
   ColdCpuLayerFit fit;
-  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  const int rounds = m->opt.kernels.moe_nvfp4_rounds;
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
   const auto gu = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
   const auto dn = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
@@ -151,12 +151,6 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
       fit.why = "its separate up dtype has no matching CPU dot";
       return fit;
     }
-    // Paged separate rounds of blocks run through ExpertGroupTable Q8 dp4a kernels (sep_table): refuse float32-input
-    // vec mode.
-    if (cold_split_f32_input(gu_dt) && !bf16) {
-      fit.why = "its separate gate and up require 8-bit round staging";
-      return fit;
-    }
   }
   fit.gate_up = true;
   const int gu_N = moe.separate_gate_up ? 2 * lo.gu_template.N : lo.gu_template.N;
@@ -164,11 +158,7 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
   if (max_N) *max_N = std::max(*max_N, gu_N);
   if (scratch) {
     auto track_gu = [&](int dt) {
-      if (cold_split_f32_input(dt)) {
-        scratch->need_f32 = true;
-      } else {
-        scratch->need_q8 = true;
-      }
+      if (dt != kColdBf16Rows) scratch->need_q8 = true;
       if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_Q4_K && dt != kColdBf16Rows) {
         scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
       }
@@ -347,7 +337,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
   const PagedWeightsState* st = m ? m->paged_weights.get() : nullptr;
   if (!st || !st->migrated) return 0;  // nothing bound yet: no layer is known to run anywhere
   const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
-  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  const int rounds = m->opt.kernels.moe_nvfp4_rounds;
   uint32_t n = 0;
   for (size_t li = 0; li < st->expert_layers.size(); ++li) {
     const ExpertLayer& el = st->expert_layers[li];

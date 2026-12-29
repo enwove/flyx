@@ -239,7 +239,6 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
     };
     if (nvfp4) {
       run_case(kNvfp4RoundsMma, -1, -1, "mma", false);
-      run_case(kNvfp4RoundsVec, -1, -1, "vec", false);
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
         const std::string name = c < 0 ? default_label() : (std::string("q8:") + moe_dp4a_name(c));

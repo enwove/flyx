@@ -45,16 +45,25 @@
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
 
+namespace {
+
+// The compressed CPU GEMV's float dot of one weight row on the widest set up to limit.
+float float_dot(int dtype, const uint8_t* row, const float* x, int cols, flyx::cuda::CpuIsa limit) {
+  const auto dot = flyx::cuda::cold_float_kernel(dtype, cols, limit);
+  return dot ? dot(row, x, cols) : flyx::cuda::cold_dot_scalar(dtype, row, x, cols);
+}
+
+}  // namespace
+
 int main() {
   using namespace flyx;
-  // The expert path rates v7 cache file (expert_path.h): its text round-trips, another key, older version,
+  // The expert path rates cache file (expert_path.h): its text round-trips, another key, older version,
   // trailing junk, or broken checksum is not read.
   {
     using cuda::PathRates;
     PathRates r;
     r.link = 27.25, r.link_mapped = 26.5, r.cpu_threads = 7, r.hybrid_threads = 6;
-    r.cpu_ggml = 58.5, r.cpu_gpu = 0.0, r.exact_vec = 41.125, r.exact_q8 = 47.5;
-    r.exact_vec_gflops = 312.5, r.exact_q8_gflops = 640.25;
+    r.cpu_ggml = 58.5, r.cpu_gpu = 0.0, r.exact_q8 = 47.5, r.exact_q8_gflops = 640.25;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
     const std::string text = cuda::encode_path_rates(key, r);
     PathRates back, untouched;
@@ -62,14 +71,13 @@ int main() {
     broken[broken.find("58.5")] = '9';
     test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link &&
                     back.link_mapped == r.link_mapped && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
-                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu && back.exact_vec == r.exact_vec &&
-                    back.exact_q8 == r.exact_q8 && back.exact_vec_gflops == r.exact_vec_gflops &&
-                    back.exact_q8_gflops == r.exact_q8_gflops &&
+                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu &&
+                    back.exact_q8 == r.exact_q8 && back.exact_q8_gflops == r.exact_q8_gflops &&
                     !cuda::decode_path_rates(text, key + 1, &untouched) &&
                     !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
                     cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
                     cuda::expert_path_folder("0").empty(),
-                "expert path rates: the v7 file round-trips; another key or a broken checksum is not read");
+                "expert path rates: the file round-trips; another key or a broken checksum is not read");
     // The hash every key and checksum file of the offload caches is named by: FNV-1a over the bytes' little-endian
     // 8-byte words, the last one zero-padded, from any address; one value pinned so files written before still match.
     {
@@ -98,9 +106,9 @@ int main() {
       const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
       const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from v7 rates key) and maps empty to 0");
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates key) and maps empty to 0");
     }
-    // L1: v7 decoder rejects trailing junk, extra fields, invalid versions/threads, old v6/v5/v4 files, and
+    // L1: the decoder rejects trailing junk, extra fields, other versions, invalid threads, and
     // implausible extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-
     // range inputs.
     {
@@ -117,29 +125,32 @@ int main() {
         return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
                choices + "\nflops " + flops + "\n";
       };
-      const std::string valid_body =
-          make_body("7", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25");
+      const std::string valid_body = make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25");
       PathRates sentinel;
       sentinel.link = 123.5;
       auto rejected = [&](const std::string& bad) {
         PathRates dst = sentinel;
         return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
       };
+      PathRates accepted;
+      test::check(cuda::decode_path_rates(with_sum(valid_body), key, &accepted) && accepted.exact_q8 == 47.5 &&
+                      accepted.exact_q8_gflops == 640.25,
+                  "L1: the decoder reads the body the rejected ones are made from");
       test::check(rejected(text + "trailing\n") &&
                       rejected(text.substr(0, text.size() - 1) + " junk\n") &&
                       rejected(with_sum(valid_body + "extra 1\n")) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25 99.0"))),
-                  "L1: v7 decoder rejects trailing data after checksum or inside body without mutating *out");
-      test::check(rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("5", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "1e300 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "1e9 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "-1.0 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 0 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7", "27.25 26.5 7 99999", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("70", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))) &&
-                      rejected(with_sum(make_body("7junk", "27.25 26.5 7 6", "58.5 0.0 41.125 47.5", "312.5 640.25"))),
-                  "L1: v7 decoder rejects old versions, implausible rates, invalid thread counts, and bad versions");
+                      rejected(with_sum(make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25 99.0"))),
+                  "L1: the decoder rejects trailing data after checksum or inside body without mutating *out");
+      test::check(rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "1e300 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "1e9 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "-1.0 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "27.25 26.5 0 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8", "27.25 26.5 7 99999", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("80", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
+                      rejected(with_sum(make_body("8junk", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))),
+                  "L1: the decoder rejects other versions, implausible rates, invalid thread counts, and bad versions");
       PathRates bad_enc = r;
       bad_enc.link = 1e9;
       PathRates bad_thr = r;
@@ -148,16 +159,14 @@ int main() {
                   "L1: encoder refuses out-of-range inputs");
     }
 
-    // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
-    // Q8_0, FLYX_DT_NVFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
+    // Fast-path hybrid eligibility (Gate 4): all 8 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
+    // Q8_0, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
       for (int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4,
-                     FLYX_DT_GGML_NVFP4})
+                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4})
         test::check(cuda::cold_split_dot_type(dt), "cold_split_dot_type accepts dtype " + std::to_string(dt));
       test::check(cuda::cold_split_block_align(FLYX_DT_GGML_Q8_0) == 32 &&
                       cuda::cold_split_block_align(FLYX_DT_GGML_NVFP4) == 64 &&
-                      cuda::cold_split_block_align(FLYX_DT_NVFP4) == 64 &&
                       cuda::cold_split_block_align(FLYX_DT_GGML_Q4_K) == 256 &&
                       cuda::cold_split_block_align(FLYX_DT_GGML_IQ3_XXS) == 256 &&
                       cuda::cold_hybrid_down_type(FLYX_DT_GGML_NVFP4) &&
@@ -171,14 +180,13 @@ int main() {
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_Q4_K, 256) == 0 &&
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 96 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_IQ3_XXS, 256) == 2 &&
-                      !cuda::cold_split_f32_input(FLYX_DT_GGML_Q8_0) &&
                       cuda::cold_split_dot_type(FLYX_DT_GGML_NVFP4) &&
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_NVFP4, 256) == 128 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_NVFP4, 256) == 16 &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_Q6_K) &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_MXFP4) &&
-                      cuda::cold_split_f32_input(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
-                  "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
+                      !cuda::cold_split_dot_type(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
+                  "fast path: all 8 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
       test::check(cuda::cold_split_dot_type(cuda::kColdBf16Rows) && cuda::cold_split_f32_input(cuda::kColdBf16Rows) &&
                       cuda::cold_row_payload_bytes(cuda::kColdBf16Rows, 256) == 512 &&
                       cuda::cold_row_scale_bytes(cuda::kColdBf16Rows, 256) == 0 &&
@@ -194,13 +202,12 @@ int main() {
       const cuda::Nvfp4Decode c = cuda::nvfp4_decode_for(file, rounds, exact);
       return std::tuple{c.rounds, c.exact_situ};
     };
-    test::check(decode(true, -1, -1) == std::tuple{2, true} &&
+    test::check(decode(true, -1, -1) == std::tuple{1, true} &&
                     decode(false, -1, -1) == std::tuple{0, false} &&
-                    decode(false, 2, -1) == std::tuple{2, false},
+                    decode(false, 1, -1) == std::tuple{1, false},
                 "NVFP4 decode: q8exact on an NVFP4 expert file only; given q8 rounds elsewhere keep the fast SiTU");
     test::check(decode(true, 0, -1) == std::tuple{0, false} &&
-                    decode(true, 1, -1) == std::tuple{1, false} &&
-                    decode(true, -1, 0) == std::tuple{2, false} &&
+                    decode(true, -1, 0) == std::tuple{1, false} &&
                     decode(true, 0, 1) == std::tuple{0, true},
                 "NVFP4 decode: a given option keeps its value, the others follow the bundle only where it holds");
     const int base_cores = cuda::cpu_static_threads(0);
@@ -816,7 +823,7 @@ int main() {
       }
       const float expected = dtype == FLYX_DT_GGML_MXFP4 ? std::ldexp(1.f, 127) : 0.f;
       for (int bits : {0, 256, 512})
-        test::check(cuda::cold_dot_limited(dtype, w, x, 64, cuda::cpu_isa_limit(bits)) == expected,
+        test::check(float_dot(dtype, w, x, 64, cuda::cpu_isa_limit(bits)) == expected,
                     "FP4 extreme scale");
     }
   }
@@ -892,8 +899,8 @@ int main() {
       }
     }
     for (int isa : {0, 256, 512}) {
-      test::check(std::fabs(cuda::cold_dot_limited(dtype, data.data(), x.data(), cols, cuda::cpu_isa_limit(isa)) -
-                            expected) <= 2e-6 * norm,
+      test::check(std::fabs(float_dot(dtype, data.data(), x.data(), cols, cuda::cpu_isa_limit(isa)) - expected) <=
+                      2e-6 * norm,
                   "compressed CPU GEMV vs float64 for dtype " + std::to_string(dtype));
     }
   }
@@ -1031,15 +1038,15 @@ int main() {
     }
 
     // The hybrid workers' fast split-plane integer SIMD (cold_split_q8_dot / cold_split_q8_project for Q8_0 and
-    // mapped GGML_NVFP4) AND float/IQ split-plane kernels (cold_split_f32_dot / cold_split_project across all 9
-    // hybrid block types), matching float64 within accumulation tolerance and identical across SIMD widths.
+    // mapped GGML_NVFP4) AND cold_split_project across all 8 hybrid block types (Q4_K on float32 inputs, the
+    // others on ColdQ8 inputs), matching float64 within accumulation tolerance and identical across SIMD widths.
     for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_NVFP4,
-                      FLYX_DT_GGML_NVFP4}) {
+                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4}) {
       std::mt19937_64 split_rng(0x5A170000ULL + uint64_t(dtype));
       const int align = cuda::cold_split_block_align(dtype);
-      const bool is_nvfp4 = dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4;
-      const bool is_q8_split = dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4;
+      const bool is_nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
+      const bool is_q8_split = dtype == FLYX_DT_GGML_Q8_0 || is_nvfp4;
+      const bool use_f32 = dtype == FLYX_DT_GGML_Q4_K;
       const std::vector<int> col_list = align == 32    ? std::vector<int>{32, 96, 256, 1152}
                                         : align == 64  ? std::vector<int>{64, 192, 256, 1152}
                                                        : std::vector<int>{256, 512, 1024};
@@ -1107,6 +1114,15 @@ int main() {
           cuda::quantize_ggml_q8_0(x.data() + size_t(r) * cols, xq.data() + size_t(r) * units, cols, CpuIsa::scalar);
 
         std::vector<uint8_t> tmp(cuda::cold_split_scratch_bytes(cols));
+        // One weight row (codes, scales) times one input row through cold_split_project.
+        auto project_one = [&](int dt, const uint8_t* codes, const uint8_t* s_ptr, int r, int n_cols, float gain,
+                               cuda::CpuIsa isa, float* out) {
+          const float* in = x.data() + size_t(r) * cols;
+          const cuda::ColdQ8* qin = xq.data() + size_t(r) * units;
+          const int row = 0;
+          return cuda::cold_split_project(dt, codes, p_row, s_ptr, s_row, 0, 1, n_cols, use_f32 ? nullptr : &qin,
+                                          use_f32 ? &in : nullptr, &row, 1, gain, out, 1, tmp.data(), isa);
+        };
         bool bounded = true, q8_bounded = true, q8_same = true, proj_same = true;
         for (int r = 0; r < kInputs; ++r) {
           const float* in = x.data() + size_t(r) * cols;
@@ -1141,13 +1157,14 @@ int main() {
               }
             }
             const double u = std::ldexp(1., -24);
-            const double bound = cols * u / (1 - cols * u) * magnitude + 1e-6;
-            const double q8_bound = (double(cols / (dtype == FLYX_DT_GGML_NVFP4 ? 64 : 32)) + 5.0) * u * mag_q8 + 1e-6;
+            const double bound = cols * u / (1 - cols * u) * (use_f32 ? magnitude : mag_q8) + 1e-6;
+            const double q8_bound = (double(cols / (is_nvfp4 ? 64 : 32)) + 5.0) * u * mag_q8 + 1e-6;
             float q8_scalar_v = 0.f;
             for (int bits : {0, 256, 512}) {
               const auto isa = cuda::cpu_isa_limit(bits);
-              const float via_planes = cuda::cold_split_f32_dot(dtype, p_col, s_col, in, cols, tmp.data(), isa);
-              bounded = bounded && std::fabs(double(via_planes) - exact) <= bound;
+              float via_planes = 0.f;
+              bounded = bounded && project_one(dtype, p_col, s_col, r, cols, 1.f, isa, &via_planes) &&
+                        std::fabs(double(via_planes) - (use_f32 ? exact : exact_q8)) <= bound;
               if (is_q8_split) {
                 const float split_q8 = cuda::cold_split_q8_dot(dtype, p_col, s_col, qin, cols, isa);
                 if (bits == 0) q8_scalar_v = split_q8;
@@ -1182,7 +1199,6 @@ int main() {
                                 gain * cuda::cold_split_q8_dot(dtype, payload.data() + size_t(w) * p_row,
                                                                scales.data() + size_t(w) * s_row, q8_ptrs[r], cols, isa);
           } else {
-            const bool use_f32 = dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_Q4_K;
             const bool ok = cuda::cold_split_project(
                 dtype, payload.data(), p_row, scales.data(), s_row, 0, kRows, cols, use_f32 ? nullptr : q8_ptrs.data(),
                 use_f32 ? f32_ptrs.data() : nullptr, out_rows.data(), kInputs, gain, proj_out.data(), size_t(kRows),
@@ -1191,19 +1207,10 @@ int main() {
             for (int r = 0; r < kInputs; ++r)
               for (int w = 0; w < kRows; ++w) {
                 const float v = proj_out[size_t(r) * kRows + size_t(w)];
-                if (use_f32)
-                  proj_same = proj_same &&
-                              v == gain * cuda::cold_split_f32_dot(dtype, payload.data() + size_t(w) * p_row,
-                                                              scales.data() + size_t(w) * s_row, f32_ptrs[r], cols,
-                                                              tmp.data(), isa);
-                else {
-                  float one = -999.f;
-                  const int zero = 0;
-                  const bool single = cuda::cold_split_project(
-                      dtype, payload.data() + size_t(w) * p_row, p_row, scales.data() + size_t(w) * s_row, s_row, 0, 1,
-                      cols, &q8_ptrs[size_t(r)], nullptr, &zero, 1, gain, &one, 1, tmp.data(), isa);
-                  proj_same = proj_same && single && std::isfinite(v) && v == one;
-                }
+                float one = -999.f;
+                const bool single = project_one(dtype, payload.data() + size_t(w) * p_row,
+                                                scales.data() + size_t(w) * s_row, r, cols, gain, isa, &one);
+                proj_same = proj_same && single && std::isfinite(v) && v == one;
               }
           }
         }
@@ -1211,10 +1218,10 @@ int main() {
         test::check(bounded, "fast split-plane dot within float64 tolerance: " + name);
         test::check(q8_same && q8_bounded, "fast split-plane integer SIMD exact across widths & accurate: " + name);
         test::check(proj_same, "fast split-plane tiled project matches single-row dots: " + name);
-        test::check(cuda::cold_split_f32_dot(FLYX_DT_GGML_Q6_K, payload.data(), scales.data(), x.data(), cols,
-                                        tmp.data()) == 0.f &&
-                        cuda::cold_split_f32_dot(dtype, payload.data(), scales.data(), x.data(), cols - 16,
-                                            tmp.data()) == 0.f,
+        float refused = 0.f;
+        test::check(!project_one(FLYX_DT_GGML_Q6_K, payload.data(), scales.data(), 0, cols, 1.f, CpuIsa::avx512,
+                                 &refused) &&
+                        !project_one(dtype, payload.data(), scales.data(), 0, cols - 16, 1.f, CpuIsa::avx512, &refused),
                     "fast whole-expert dot refuses non-hybrid dtypes and partial blocks: " + name);
       }
     }
@@ -1246,7 +1253,7 @@ int main() {
     }
 
     // HybridPool::start() with small column counts (half < 32 and down_N < 32): must clamp cleanly without UB and
-    // match the fast whole-expert reference (cold_split_f32_dot + fast SiTU/SwiGLU) bit-for-bit — the pool and the
+    // match the fast whole-expert reference (cold_split_q8_dot + exact SiTU or SwiGLU) bit-for-bit — the pool and the
     // reference run the same dots on the same bytes.
     {
       const CpuIsa isa = cuda::cold_fast_isa();
@@ -1527,10 +1534,10 @@ int main() {
       }
 
       uint32_t gen = 0;
-      // Mode 1: all 7 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS, FLYX_DT_NVFP4)
+      // Mode 1: all 6 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS)
       // and unsupported dtypes (Q6_K, MXFP4) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
       for (int ok_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS,
-                        FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_NVFP4}) {
+                        FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS}) {
         constexpr int N = 128;
         const auto [p, s] = make_weights(ok_dt, N, K);
         box->dtype = ok_dt;
@@ -1545,11 +1552,6 @@ int main() {
         box->I = 0;
         box->situ_beta = 0.f;
         box->situ_linear_beta = 0.f;
-        if (ok_dt == FLYX_DT_NVFP4) {
-          float* xf = reinterpret_cast<float*>(box->x());
-          for (int r = 0; r < R; ++r)
-            for (int k = 0; k < K; ++k) xf[size_t(r) * K + k] = 0.125f * float((k % 17) - 8);
-        }
         cuda::HybridJob& hj = box->job[0];
         hj = {};
         hj.payload = reinterpret_cast<uintptr_t>(p);
@@ -1560,11 +1562,6 @@ int main() {
         gen = cuda::hybrid_next_gen(gen);
         const uint32_t ticket = run_visit(box, gen);
         test::check(ticket == gen, "HybridPool accepts restored dtype " + std::to_string(ok_dt));
-      }
-      // Restore staged q8 rows for subsequent visits.
-      for (int r = 0; r < R; ++r) {
-        for (int k = 0; k < K; ++k) box->x()[size_t(r) * K + k] = int8_t(int(rng() % 255) - 127);
-        for (int u = 0; u < K / 32; ++u) box->dx()[size_t(r) * (K / 32) + u] = 0.03125f * float(1 + (rng() % 16));
       }
       // Whole-expert down accepts Q4_K and IQ3_XXS in addition to Q8_0 and GGML_NVFP4.
       for (int dn_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS}) {
@@ -1780,9 +1777,8 @@ int main() {
         fresh.remove(box);
       }
 
-      // Blocking #1: HybridPool real execution at dtype-aligned widths Q8_0 K=288 and NVFP4/GGML_NVFP4 K=320.
-      for (const auto& [dt, k_w] :
-           {std::pair{FLYX_DT_GGML_Q8_0, 288}, std::pair{FLYX_DT_GGML_NVFP4, 320}, std::pair{FLYX_DT_NVFP4, 320}}) {
+      // Blocking #1: HybridPool real execution at dtype-aligned widths Q8_0 K=288 and GGML_NVFP4 K=320.
+      for (const auto& [dt, k_w] : {std::pair{FLYX_DT_GGML_Q8_0, 288}, std::pair{FLYX_DT_GGML_NVFP4, 320}}) {
         constexpr int N = 32, rows = 2;
         const auto [p, s] = make_weights(dt, N, k_w);
         cuda::HybridMailbox l{};
@@ -1792,20 +1788,13 @@ int main() {
         *b = l;
         pool.add(b);
         pool.wake();
-        std::vector<float> xf_in(size_t(rows) * k_w, 0.f);
         std::vector<cuda::ColdQ8> q8_in(size_t(rows) * (k_w / 32));
-        if (dt == FLYX_DT_NVFP4) {
-          float* dst = reinterpret_cast<float*>(b->x());
-          for (int r = 0; r < rows; ++r)
-            for (int k = 0; k < k_w; ++k) dst[size_t(r) * k_w + k] = xf_in[size_t(r) * k_w + k] = 0.125f * float(((k + r) % 13) - 6);
-        } else {
-          for (int r = 0; r < rows; ++r) {
-            for (int k = 0; k < k_w; ++k) b->x()[size_t(r) * k_w + k] = int8_t(((k + r) % 41) - 20);
-            for (int u = 0; u < k_w / 32; ++u) b->dx()[size_t(r) * (k_w / 32) + u] = 0.0625f * float(1 + (u % 5));
-            for (int u = 0; u < k_w / 32; ++u) {
-              q8_in[size_t(r) * (k_w / 32) + u].d = b->dx()[size_t(r) * (k_w / 32) + u];
-              std::memcpy(q8_in[size_t(r) * (k_w / 32) + u].q, b->x() + size_t(r) * k_w + size_t(u) * 32, 32);
-            }
+        for (int r = 0; r < rows; ++r) {
+          for (int k = 0; k < k_w; ++k) b->x()[size_t(r) * k_w + k] = int8_t(((k + r) % 41) - 20);
+          for (int u = 0; u < k_w / 32; ++u) b->dx()[size_t(r) * (k_w / 32) + u] = 0.0625f * float(1 + (u % 5));
+          for (int u = 0; u < k_w / 32; ++u) {
+            q8_in[size_t(r) * (k_w / 32) + u].d = b->dx()[size_t(r) * (k_w / 32) + u];
+            std::memcpy(q8_in[size_t(r) * (k_w / 32) + u].q, b->x() + size_t(r) * k_w + size_t(u) * 32, 32);
           }
         }
         b->dtype = dt;
@@ -1826,15 +1815,11 @@ int main() {
         gen = cuda::hybrid_next_gen(gen);
         const uint32_t ticket = run_visit(b, gen);
         bool match = ticket == gen;
-        std::vector<uint8_t> tmp(cuda::cold_split_scratch_bytes(k_w));
         const size_t p_row = cuda::cold_row_payload_bytes(dt, k_w), s_row = cuda::cold_row_scale_bytes(dt, k_w);
         for (int r = 0; r < rows && match; ++r)
           for (int c = 0; c < N && match; ++c) {
-            const float want = dt == FLYX_DT_NVFP4
-                                   ? 0.75f * cuda::cold_split_f32_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
-                                                                 xf_in.data() + size_t(r) * k_w, k_w, tmp.data(), isa)
-                                   : 0.75f * cuda::cold_split_q8_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
-                                                                     q8_in.data() + size_t(r) * (k_w / 32), k_w, isa);
+            const float want = 0.75f * cuda::cold_split_q8_dot(dt, p + size_t(c) * p_row, s + size_t(c) * s_row,
+                                                               q8_in.data() + size_t(r) * (k_w / 32), k_w, isa);
             match = b->out()[size_t(r) * b->ld_out + c] == want;
           }
         pool.remove(b);
@@ -1857,7 +1842,6 @@ int main() {
         cuda::HybridScratchShape shape;
         shape.max_K = kW;
         shape.need_q8 = true;
-        shape.need_f32 = true;
         shape.max_down_I = 0;
         shape.worker_K = kW;
         const bool reserved = p3.reserve_scratch(shape);

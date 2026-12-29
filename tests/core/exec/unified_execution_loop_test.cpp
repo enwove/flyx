@@ -1545,8 +1545,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
-  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
-  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
+  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (mma)!
+  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel â€” MUST NOT be picked via std::max!
   out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;

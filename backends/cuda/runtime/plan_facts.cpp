@@ -127,7 +127,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->hybrid_threads = eff_threads;
       return 0;
     }
-    out->rounds = nvfp4_rounds_of(m->opt.kernels);
+    out->rounds = m->opt.kernels.moe_nvfp4_rounds;
     // Split-plane CPU cold kernels (cold_q8.cpp for NVFP4/Q8_0, q4k_panel.cpp panel_cu32 for Q4_K) reproduce GPU
     // k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream warp xor-tree). Report cpu_gpu_order=true only when every
     // target MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases
@@ -172,9 +172,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->link_mapped = r.link_mapped * 1e9;
     out->cpu_dot[0] = r.cpu_ggml * 1e9;
     out->cpu_dot[1] = r.cpu_gpu * 1e9;
-    out->hybrid_dot[kNvfp4RoundsVec] = r.exact_vec * 1e9;
     out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
-    out->cpu_cold_flops[kNvfp4RoundsVec] = r.exact_vec_gflops * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsQ8] = r.exact_q8_gflops * 1e9;
     // Calibrate Q4_K 16-row panel CUDA-exact throughput (panel_cu32) when target MoE blocks use Q4_K so the planner
     // sees the true ~45-51 GB/s panel streaming rate and multi-row GFLOP/s instead of the NVFP4 probe or zero.

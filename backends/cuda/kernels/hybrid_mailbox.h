@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid cold experts' mailbox (weight-offload.md): a sequence's mapped host memory through which a round's MoE
 // layer hands some of its host-resident experts' gate|up to the CPU's workers (runtime/offload/hybrid_pool.h).  The
-// GPU writes the jobs and the round's inputs (8-bit, or float32 for bf16 rows and the vector rounds' NVFP4), then
+// GPU writes the jobs and the round's inputs (8-bit, or float32 for bf16 rows), then
 // `doorbell` with the visit's generation; the CPU writes the jobs' raw gate|up, or their down, into `out`, then
 // `ticket` (with kHybridRefused set where it will not compute them).  Plain data for both compilers.
 #pragma once
@@ -123,7 +123,6 @@ FLYX_HYBRID_HD inline bool cold_split_dot_type(int dtype) {
     case FLYX_DT_GGML_IQ3_XXS:
     case FLYX_DT_GGML_Q4_K:
     case FLYX_DT_GGML_Q8_0:
-    case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4:
     case kColdBf16Rows: return true;
     default: return false;
@@ -133,7 +132,6 @@ FLYX_HYBRID_HD inline int cold_split_block_align(int dtype) {
   switch (dtype) {
     case kColdBf16Rows:
     case FLYX_DT_GGML_Q8_0: return 32;
-    case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4: return 64;
     case FLYX_DT_GGML_Q4_K:
     case FLYX_DT_GGML_IQ1_S:
@@ -148,17 +146,17 @@ FLYX_HYBRID_HD inline bool cold_hybrid_down_type(int dtype) {
   return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K ||
          dtype == FLYX_DT_GGML_IQ3_XXS;
 }
-// Whether the type's mailbox rows are float32 (bf16 rows, 3D NVFP4 vector rounds) rather than staged 8-bit rows.
-FLYX_HYBRID_HD inline bool cold_split_f32_input(int dtype) { return dtype == FLYX_DT_NVFP4 || dtype == kColdBf16Rows; }
+// Whether the type's mailbox rows are float32 (bf16 rows) rather than staged 8-bit rows.
+FLYX_HYBRID_HD inline bool cold_split_f32_input(int dtype) { return dtype == kColdBf16Rows; }
 // Whether a gate and an up stored apart read the visit's inputs in one form (bf16 rows' are packed for their kernel).
 FLYX_HYBRID_HD inline bool cold_hybrid_same_inputs(int gate, int up) {
-  return cold_split_f32_input(gate) == cold_split_f32_input(up) && (gate == kColdBf16Rows) == (up == kColdBf16Rows);
+  return (gate == kColdBf16Rows) == (up == kColdBf16Rows);
 }
 // Whether the workers take a whole pair, a down of `down` rows after a gate|up of `gate_up`: bf16 rows after bf16
 // rows, the activations in float32; else both on 8-bit rows.
 FLYX_HYBRID_HD inline bool cold_hybrid_whole_pair(int gate_up, int down) {
   if (gate_up == kColdBf16Rows || down == kColdBf16Rows) return gate_up == down;
-  return !cold_split_f32_input(gate_up) && cold_hybrid_down_type(down);
+  return cold_hybrid_down_type(down);
 }
 FLYX_HYBRID_HD inline size_t cold_row_payload_bytes(int dtype, int K) {
   switch (dtype) {
@@ -170,7 +168,6 @@ FLYX_HYBRID_HD inline size_t cold_row_payload_bytes(int dtype, int K) {
     case FLYX_DT_GGML_Q4_K: return size_t(K / 256) * 144;
     case FLYX_DT_GGML_Q8_0: return size_t(K);
     case kColdBf16Rows: return size_t(K) * 2;
-    case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 2;
     default: return 0;
   }
@@ -183,7 +180,6 @@ FLYX_HYBRID_HD inline size_t cold_row_scale_bytes(int dtype, int K) {
     case FLYX_DT_GGML_IQ2_S:
     case FLYX_DT_GGML_IQ3_XXS: return size_t(K / 256) * 2;
     case FLYX_DT_GGML_Q8_0: return size_t(K / 32) * 2;
-    case FLYX_DT_NVFP4:
     case FLYX_DT_GGML_NVFP4: return size_t(K) / 16;
     default: return 0;
   }

@@ -490,7 +490,7 @@ without it.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one
 size, when every expert has a pinned host copy the GPU reads in place, when its rounds read the experts through
-the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4 but on the vector kernels, `BF16` rows), when
+the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4, `BF16` rows), when
 it has at least as many slots as a row routes to, and when no adapter is on its experts. An expert the plan holds without
 a host copy keeps its place. Other layers run as [routed experts](#routed-experts) do.
 

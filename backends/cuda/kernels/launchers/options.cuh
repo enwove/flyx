@@ -18,16 +18,14 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // The kernels' value is the one a load resolved (resolve_nvfp4_decode: q8 on an NVFP4 expert file unless given, else
 // mma, the value here):
 //   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width;
-//   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
-//                    CPU reproduces;
 //   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
 //                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
 //                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
-inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsQ8 = 1;
 // The experts' and a dense SwiGLU MLP's activation in the rounds' kernels of 8-bit inputs and of experts held as bf16
 // rows (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and __expf; kSituExact situ_exact.h's sequence of
-// rounded binary32 operations, which a CPU reproduces.  Another
-// arithmetic contract, not a tuning.  A load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on
+// rounded binary32 operations, which a CPU reproduces.  Another arithmetic contract.
+// A load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on
 // an NVFP4 expert file under the q8 rounds, on a file of bf16 experts the CPU has a kernel for (bf16_expert_file) and
 // on a dense Q4_K SwiGLU file, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
@@ -161,8 +159,6 @@ struct KernelOptions {
   int loop_gate_two = 0;      // the rows times controllers of a loop_control launch from which a gate block takes
   int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
                               // (gemm_tuning_loop_gate)
-  bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
-                              // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_situ = kSituFast;   // the experts' and a dense SwiGLU MLP's activation in the 8-bit (and bf16 experts')
                               // rounds and passes of 16 rows or fewer (moe_situ_exact, mlp_body_impl): tanhf and
                               // __expf, or the CPU-reproducible sequence (kSituExact)
@@ -295,7 +291,5 @@ const KernelOptions& opts(const Launch& L);
 // reads by the table): its tuning table, or -1, none, where the GPU runs that table as an architecture's
 // (KernelOptions::tuning_arch).
 inline int own_table(const KernelOptions& o) { return o.tuning_arch ? -1 : o.tuning; }
-// The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
-inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
 
 }  // namespace flyx::cuda

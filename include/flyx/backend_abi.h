@@ -1212,18 +1212,18 @@ typedef struct {
 #define FLYX_MAX_DDR_POINTS 8
 #define FLYX_DENSE_CPU_WIDTHS 4
 typedef struct {
-  int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 vector, 2 8-bit inputs (q8) */
+  int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
   int32_t exact_situ;
   int32_t cpu_threads, hybrid_threads;
   int32_t n_ddr;         /* points of the shared DDR envelope in ddr (0: not probed) */
   double link;           /* pinned host-to-device copies */
   double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
-  double hybrid_dot[3];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
+  double hybrid_dot[2];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
   flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
   /* measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
-  double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
+  double cpu_cold_flops[2];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
   double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
                                    * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
